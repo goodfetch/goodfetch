@@ -28,6 +28,7 @@ pub mod plugin_quarantine;
 pub mod rate_limit;
 pub mod sns;
 pub mod subscriptions;
+mod sync;
 pub mod webhook;
 
 /// What `goodfetch-notification` contributes to an engine composition: its

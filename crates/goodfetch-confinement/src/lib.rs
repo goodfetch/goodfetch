@@ -19,4 +19,6 @@ pub mod macos;
 pub mod policy;
 pub mod probes;
 pub mod seccomp;
+#[cfg(target_os = "linux")]
+mod sync;
 pub mod windows;

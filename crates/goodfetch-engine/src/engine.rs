@@ -510,6 +510,9 @@ impl Engine {
         reached_at: Option<RunOwner>,
         install: Option<InstallDatabase>,
     ) -> (Runs, Events, EngineContext) {
+        self.dispatch
+            .masks
+            .bind_owner(owner.part("masks").state_owner());
         dependencies.run_state.work = self.metrics.counted_work().clone();
         dependencies.run_state.metrics = Some(self.metrics.clone());
         dependencies.politeness.work = self.metrics.counted_work().clone();

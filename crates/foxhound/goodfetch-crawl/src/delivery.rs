@@ -308,7 +308,10 @@ pub(crate) async fn drive(
             .unwrap_or_default(),
         races,
         light: FetchTiers::light_allowed(settings.resolved()),
-        in_flight: std::sync::Arc::new(tokio::sync::Mutex::new(InFlight::default())),
+        in_flight: std::sync::Arc::new(crate::sync::AsyncMutex::owned(
+            InFlight::default(),
+            run.identity.owner().state_owner(),
+        )),
         untouched,
         code_free: code_free.map(std::sync::Arc::new),
         hooks,
@@ -3285,9 +3288,16 @@ async fn opened(
     arrivals: &Opened,
 ) -> Option<(Admission, RunState)> {
     match open(run, settings, arrivals).await {
-        Ok((admission, (pool, opening), stored)) => {
-            Some((admission, RunState::new(pool, choices, opening, stored)))
-        }
+        Ok((admission, (pool, opening), stored)) => Some((
+            admission,
+            RunState::owned(
+                pool,
+                choices,
+                opening,
+                stored,
+                run.identity.owner().state_owner(),
+            ),
+        )),
         Err(error) => {
             tracing::error!(%error, run_id = %run.identity.id(), "the crawl's admission could not open");
             run.end(failed(&run.identity, &error)).await;

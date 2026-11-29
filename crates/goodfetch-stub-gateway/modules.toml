@@ -1,7 +1,8 @@
 # Which of goodfetch-stub-gateway's top-level modules may import which
 # (ADR 0126).
 [modules]
-engines = []
+engines = ["sync"]
 index = ["engines"]
-relay = ["engines", "index"]
+relay = ["engines", "index", "sync"]
 site = ["relay"]
+sync = []

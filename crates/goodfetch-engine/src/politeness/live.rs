@@ -47,7 +47,7 @@ pub type OnStoreDegraded = Box<dyn Fn(watch::Receiver<StoreDegradedStatus>) + Se
 /// engine of the user.
 pub struct SharedPoliteness {
     file: OnceCell<Politeness>,
-    store: tokio::sync::Mutex<Option<(PolitenessStoreConfiguration, Politeness)>>,
+    store: crate::sync::AsyncMutex<Option<(PolitenessStoreConfiguration, Politeness)>>,
     path: PathBuf,
     options: PolitenessOptions,
     tables: Vec<PolitenessTables>,
@@ -86,7 +86,7 @@ impl SharedPoliteness {
     pub fn new(parts: SharedPolitenessParts) -> Self {
         Self {
             file: OnceCell::new(),
-            store: tokio::sync::Mutex::new(None),
+            store: crate::sync::AsyncMutex::new(None),
             path: parts.path,
             options: parts.options,
             tables: parts.tables,
@@ -205,7 +205,7 @@ struct Opening {
     shared: Arc<SharedPoliteness>,
     opened: OnceCell<Politeness>,
     /// The Politeness of its own that its admission comes to hold.
-    own: tokio::sync::Mutex<OwnHolding>,
+    own: crate::sync::AsyncMutex<OwnHolding>,
     run_id: String,
     epoch: u64,
     folder: PathBuf,
@@ -230,6 +230,8 @@ pub struct RunPolitenessParts {
     pub on_storage_failures: OnStorageFailures,
     /// What watches degraded periods of the Politeness store once opened.
     pub on_store_degraded: Option<OnStoreDegraded>,
+    /// The Run's owner, notified if a panic interrupts this lock (ADR 0148).
+    pub owner: crate::sync::StateOwner,
 }
 
 impl RunPoliteness {
@@ -238,11 +240,14 @@ impl RunPoliteness {
         Self(Arc::new(Opening {
             shared: parts.shared,
             opened: OnceCell::new(),
-            own: tokio::sync::Mutex::new(if parts.admits {
-                OwnHolding::Before
-            } else {
-                OwnHolding::After
-            }),
+            own: crate::sync::AsyncMutex::owned(
+                if parts.admits {
+                    OwnHolding::Before
+                } else {
+                    OwnHolding::After
+                },
+                parts.owner,
+            ),
             run_id: parts.run_id,
             epoch: parts.epoch,
             folder: parts.folder,

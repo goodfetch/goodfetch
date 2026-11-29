@@ -142,11 +142,7 @@ struct Inner {
     /// waited for, by a change that is a step in memory (a charge or a
     /// reservation its Slices cover, a settlement), which calls nothing
     /// that blocks; never held across an await.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the ledger's calls block: one Mutex guards a Run's charging, taken inside them, or tried without waiting, with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
-    )]
-    charging: std::sync::Mutex<Option<Charging>>,
+    charging: crate::sync::Mutex<Option<Charging>>,
     identity: RunIdentity,
     state: RunState,
     stop: StopAsker,
@@ -158,22 +154,16 @@ struct Inner {
 impl Inner {
     /// Its charging, locked: called inside the ledger's blocking calls,
     /// and as the Run is made, before anything else can hold it.
-    fn charging(&self) -> std::sync::MutexGuard<'_, Option<Charging>> {
-        self.charging
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn charging(&self) -> crate::sync::MutexGuard<'_, Option<Charging>> {
+        self.charging.lock()
     }
 
     /// Its charging, when nothing else holds it: for a step in memory,
     /// outside the blocking calls, which never waits for the lock. A
     /// ledger call holds it, a claim's journal as it is queued, and
     /// another task's step in memory on a runtime of several threads.
-    fn charging_if_free(&self) -> Option<std::sync::MutexGuard<'_, Option<Charging>>> {
-        match self.charging.try_lock() {
-            Ok(held) => Some(held),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        }
+    fn charging_if_free(&self) -> Option<crate::sync::MutexGuard<'_, Option<Charging>>> {
+        self.charging.try_lock()
     }
 }
 
@@ -189,12 +179,9 @@ impl RunCharging {
             storage_failed,
             on_crossings,
         } = parts;
+        let owner = identity.owner().state_owner();
         Self(Arc::new(Inner {
-            #[expect(
-                clippy::disallowed_types,
-                reason = "the Run's charging, the Mutex its field declares (ADR 0060)"
-            )]
-            charging: std::sync::Mutex::new(Some(charging)),
+            charging: crate::sync::Mutex::owned(Some(charging), owner),
             identity,
             state,
             stop,
@@ -208,6 +195,12 @@ impl RunCharging {
     /// start read its Limits with it.
     pub(crate) fn hold(&self, charging: Charging) {
         *self.0.charging() = Some(charging);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(&self, work: impl FnOnce()) {
+        let _guard = self.0.charging();
+        work();
     }
 
     /// The wall time now, which places each charge in its period.
@@ -270,7 +263,13 @@ impl RunCharging {
         let now = self.now();
         writer
             .blocking(move || {
-                let Some(mut charging) = inner.charging().take() else {
+                let Some(mut guard) = inner.charging.lock_if_live() else {
+                    tracing::warn!(
+                        "the Run's charging was interrupted by a panic; its Slices are left for the next engine to reclaim"
+                    );
+                    return Ok(Vec::new());
+                };
+                let Some(mut charging) = guard.take() else {
                     return Ok(Vec::new());
                 };
                 if let Err(error) = charging.give_back() {

@@ -70,7 +70,7 @@ impl RecordingDispatcher {
     }
 
     fn traceparents(&self) -> Vec<Option<String>> {
-        self.seen_traceparents.lock().unwrap().clone()
+        self.seen_traceparents.lock().clone()
     }
 }
 
@@ -98,7 +98,7 @@ impl LocalDispatcher for RecordingDispatcher {
                 "forwarded traceparent must parse as a valid remote parent span"
             );
         }
-        self.seen_traceparents.lock().unwrap().push(traceparent);
+        self.seen_traceparents.lock().push(traceparent);
         let member = self.member.clone();
         Box::pin(async move {
             let mut out = serde_json::to_vec(&json!({
@@ -176,7 +176,7 @@ impl StubSessions {
 
 impl WatchedSessions for StubSessions {
     fn watch(&self, session: &SessionId) -> Option<WatchedSession> {
-        let guard = self.sessions.lock().unwrap();
+        let guard = self.sessions.lock();
         let tx = guard.get(session)?;
         Some(WatchedSession {
             tabs: tx.subscribe(),

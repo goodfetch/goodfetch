@@ -313,7 +313,7 @@ fn spawn_cutoff_http_server(responses: Vec<(u16, &'static str, &'static str)>) -
                     Ok(n) => remaining -= n,
                 }
             }
-            recorded_bg.lock().unwrap().push((method, target));
+            recorded_bg.lock().push((method, target));
             let resp = format!(
                 "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
                 body.len()
@@ -394,7 +394,7 @@ fn s3_multipart_cutoff_aborts_upload_and_never_completes() {
         ),
         "expected S3 AccessDenied on part 2 cutoff, got {result:?}"
     );
-    let calls = server.recorded.lock().unwrap().clone();
+    let calls = server.recorded.lock().clone();
     assert_eq!(calls.len(), 4, "calls: {calls:?}");
     assert_eq!(calls[0].0, "POST");
     assert!(calls[0].1.contains("uploads="), "{calls:?}");
@@ -470,7 +470,7 @@ fn azure_block_cutoff_never_commits_block_list() {
         ),
         "expected Azure AccessDenied on block 2 cutoff, got {result:?}"
     );
-    let calls = server.recorded.lock().unwrap().clone();
+    let calls = server.recorded.lock().clone();
     assert_eq!(calls.len(), 2, "calls: {calls:?}");
     assert!(calls[0].1.contains("comp=block&"), "{calls:?}");
     assert!(calls[1].1.contains("comp=block&"), "{calls:?}");

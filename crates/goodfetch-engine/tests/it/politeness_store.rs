@@ -850,6 +850,7 @@ fn run_politeness_for(env: &TestEnv, shared: Arc<SharedPoliteness>, id: &str) ->
         admits: false,
         on_storage_failures: Box::new(|_, _| {}),
         on_store_degraded: None,
+        owner: goodfetch_engine::sync::StateOwner::new(|| {}),
     })
 }
 

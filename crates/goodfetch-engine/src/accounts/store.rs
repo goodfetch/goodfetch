@@ -12,14 +12,11 @@
 //! up to its own minor. Its one connection is opened with every statement
 //! prepared, so no call prepares one (ADR 0140), and its calls block:
 //! callers run them under their owner's blocking policy.
-#![expect(
-    clippy::disallowed_types,
-    reason = "one Mutex guards the store's one connection for the length of one blocking call, with nothing else under it and never across an `.await`, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use goodfetch_protocol::accounts::StoredAccount;
@@ -368,16 +365,9 @@ impl AccountsStore {
         work(&connection).map_err(|error| sqlite_error(&self.path, &error))
     }
 
-    /// Its connection. One a call that panicked held is taken back, its
-    /// transaction, if one was left open, rolled back.
+    /// Its connection; an interrupted lock is never read past (ADR 0148).
     fn connection(&self) -> MutexGuard<'_, Connection> {
-        self.connection.lock().unwrap_or_else(|poisoned| {
-            let connection = poisoned.into_inner();
-            if !connection.is_autocommit() {
-                let _ = sqlite_store::run_cached(&connection, ROLLBACK);
-            }
-            connection
-        })
+        self.connection.lock()
     }
 }
 

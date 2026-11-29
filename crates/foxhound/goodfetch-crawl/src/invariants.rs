@@ -146,6 +146,7 @@ impl Invariants {
         (run, state): (&RunIdentity, &RunState),
         beside: &[&'static str],
     ) {
+        self.frontier.bind_owner(run.owner().state_owner());
         let mut statements = goodfetch_frontier::admission_statements(&self.frontier);
         statements.extend_from_slice(beside);
         if let Err(error) = state.prepare(statements).await {

@@ -41,7 +41,9 @@ use goodfetch_protocol::page::proxy::{CountryCode, ProxyKind, ProxyServer};
 use goodfetch_protocol::run::RunWarning;
 use goodfetch_protocol::run::warning::PROXY_EXIT_MAY_CHANGE;
 use goodfetch_protocol::usage::PROXY_BYTES;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
+
+use crate::sync::AsyncMutex as Mutex;
 
 /// A GB, the unit a metered proxy is priced in.
 const GB: u128 = 1_000_000_000;

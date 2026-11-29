@@ -12,14 +12,12 @@
     unsafe_code,
     reason = "DuckDB's table functions hand their extra info as a raw pointer and their BIGINT and DOUBLE columns as raw storage (STYLE.md, `unsafe`)"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "DuckDB calls the table function on its own threads, outside the engine's tasks, so its state is guarded by std's Mutex, which no loom model reaches (ADR 0060)"
-)]
 
 use std::error::Error;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use duckdb::core::{DataChunkHandle, Inserter as _, LogicalTypeHandle, LogicalTypeId};
 use duckdb::vtab::{BindInfo, InitInfo, TableFunctionInfo, VTab};
@@ -239,11 +237,7 @@ impl VTab for MatchesFunction {
         output: &mut DataChunkHandle,
     ) -> Result<(), Box<dyn Error>> {
         let bound = function.get_bind_data();
-        let mut done = function
-            .get_init_data()
-            .done
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut done = function.get_init_data().done.lock();
         if *done {
             output.set_len(0);
             return Ok(());

@@ -10,7 +10,7 @@
 //! ownership check, route cache, and mTLS peer link helper.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use data_encoding::HEXLOWER;
@@ -86,47 +86,27 @@ pub(super) struct RouteCache {
 
 impl RouteCache {
     pub(super) fn get_run(&self, run_id: &RunId) -> Option<MemberRoute> {
-        self.runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(run_id)
-            .cloned()
+        self.runs.lock().get(run_id).cloned()
     }
 
     pub(super) fn insert_run(&self, run_id: RunId, route: MemberRoute) {
-        self.runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(run_id, route);
+        self.runs.lock().insert(run_id, route);
     }
 
     pub(super) fn invalidate_run(&self, run_id: &RunId) {
-        self.runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(run_id);
+        self.runs.lock().remove(run_id);
     }
 
     pub(super) fn get_session(&self, session: &SessionId) -> Option<MemberRoute> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(session)
-            .cloned()
+        self.sessions.lock().get(session).cloned()
     }
 
     pub(super) fn insert_session(&self, session: SessionId, route: MemberRoute) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(session, route);
+        self.sessions.lock().insert(session, route);
     }
 
     pub(super) fn invalidate_session(&self, session: &SessionId) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(session);
+        self.sessions.lock().remove(session);
     }
 }
 
@@ -140,40 +120,23 @@ pub(super) struct MemberDirectory {
 
 impl MemberDirectory {
     pub(super) fn upsert(&self, record: MemberRecord) {
-        self.members
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(record.name.clone(), record);
+        self.members.lock().insert(record.name.clone(), record);
     }
 
     pub(super) fn get(&self, name: &str) -> Option<MemberRecord> {
-        self.members
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-            .cloned()
+        self.members.lock().get(name).cloned()
     }
 
     pub(super) fn remove(&self, name: &str) {
-        self.members
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(name);
+        self.members.lock().remove(name);
     }
 
     pub(super) fn register_session(&self, session: SessionId, owner: String) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(session, owner);
+        self.sessions.lock().insert(session, owner);
     }
 
     pub(super) fn session_owner(&self, session: &SessionId) -> Option<String> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(session)
-            .cloned()
+        self.sessions.lock().get(session).cloned()
     }
 }
 
@@ -195,7 +158,7 @@ impl LiveViewTokens {
         getrandom::fill(&mut bytes).map_err(|error| internal(&error))?;
         let token = HEXLOWER.encode(&bytes);
         let expires_at = now + LIVE_VIEW_TOKEN_TTL;
-        let mut guard = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.tokens.lock();
         guard.retain(|_, (_, exp)| *exp > now);
         guard.insert(token.clone(), (session, expires_at));
         Ok(DaemonToken::new(token))
@@ -204,7 +167,7 @@ impl LiveViewTokens {
     /// Verifies and consumes `token` for `session` at `now`; returns `true` at
     /// most once while unexpired.
     pub(super) fn consume(&self, session: &SessionId, token: &str, now: SystemTime) -> bool {
-        let mut guard = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.tokens.lock();
         guard.retain(|_, (_, exp)| *exp > now);
         let Some((expected, expires_at)) = guard.get(token) else {
             return false;
@@ -229,19 +192,11 @@ pub(super) struct MovedRuns {
 
 impl MovedRuns {
     pub(super) fn mark_moved(&self, run_id: RunId, new_owner: Option<String>) {
-        self.runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(run_id, new_owner);
+        self.runs.lock().insert(run_id, new_owner);
     }
 
     pub(super) fn get(&self, run_id: &RunId) -> Option<MovedTarget> {
-        self.runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(run_id)
-            .cloned()
-            .map(MovedTarget)
+        self.runs.lock().get(run_id).cloned().map(MovedTarget)
     }
 }
 

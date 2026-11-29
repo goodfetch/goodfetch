@@ -78,7 +78,9 @@ use goodfetch_protocol::checkpoint::{
     RUN_ABORTING, RUN_CHECKPOINTING, RUN_MIGRATING, RUN_STOPPING, RunAborting, RunBinding,
     RunCheckpointing, RunMigrating, RunStatePosition, RunStopping,
 };
-use goodfetch_protocol::connection::{ProductVersion, StoppedBy, Surface};
+use goodfetch_protocol::connection::{
+    ENGINE_PANICKED, EnginePanickedDetails, PanicEnded, ProductVersion, StoppedBy, Surface,
+};
 use goodfetch_protocol::formats::Compatibility;
 use goodfetch_protocol::governor::RUN_SHARE;
 use goodfetch_protocol::jsonrpc::ErrorObject;
@@ -1304,6 +1306,9 @@ enum End {
     Finished(Vec<CompletenessReason>),
     Failed(EndingError),
     Stopped(StopReason),
+    /// Its run file's writer panicked (ADR 0148): its end cannot be written,
+    /// so it stops its tasks, drops its lock, and is left interrupted.
+    WriterPanicked,
 }
 
 impl End {
@@ -1311,7 +1316,7 @@ impl End {
     fn event(&self) -> RunEvent {
         match self {
             Self::Finished(_) => RunEvent::Finish,
-            Self::Failed(_) => RunEvent::Fail,
+            Self::Failed(_) | Self::WriterPanicked => RunEvent::Fail,
             Self::Stopped(reason) => match reason {
                 StopReason::Abort { .. } => RunEvent::Abort,
                 StopReason::Pause => RunEvent::Pause,
@@ -1387,6 +1392,8 @@ enum Command {
         oneshot::Sender<Result<Waiting, RunError>>,
     ),
     End(RunId, End),
+    /// One of the Run's own tasks or its run file's writer panicked (ADR 0148).
+    Panicked(RunId),
     Uses(RunId, Product),
     Ended(RunId, Box<Ended>),
     StopAll(Cause, oneshot::Sender<Vec<watch::Receiver<Option<Ended>>>>),
@@ -1468,6 +1475,7 @@ impl Command {
             | Self::ProgressMessage(run_id, ..)
             | Self::Abort(run_id, ..)
             | Self::End(run_id, _)
+            | Self::Panicked(run_id)
             | Self::Uses(run_id, _)
             | Self::Live(run_id, _)
             | Self::Checkpoint(run_id, ..)
@@ -3672,11 +3680,12 @@ async fn wait_for(mut report: watch::Receiver<Option<Ended>>) -> Result<RunRepor
     match ended.clone().expect("invariant: the wait ends on an end") {
         Ended::Report(report) | Ended::Unwritten(report) => Ok(*report),
         Ended::Unrecorded(exhausted, _) => Err(RunError::ResourcesExhausted(exhausted)),
+        Ended::Interrupted(run_id) => Err(RunError::Interrupted(run_id)),
     }
 }
 
-/// How a Run's end went: its report, or a stop its run file could not
-/// record, which leaves it interrupted (ADR 0122).
+/// How a Run's end went: its report, a stop its run file could not record
+/// (ADR 0122), or a writer panic that left the Run interrupted (ADR 0148).
 #[derive(Clone, Debug)]
 enum Ended {
     /// Its end and its report are in its run file.
@@ -3689,14 +3698,17 @@ enum Ended {
     /// carrying how much uncommitted work was rolled back so a later resume's
     /// report states it (ADRs 0122 and 0142).
     Unrecorded(Box<StorageExhausted>, goodfetch_protocol::run::RedoneReport),
+    /// Its run file's writer panicked, so its end could not be written and it
+    /// is left interrupted with no live writer (ADR 0148).
+    Interrupted(RunId),
 }
 
 impl Ended {
-    /// Its report, unless its stop went unrecorded.
+    /// Its report, unless its end went unrecorded or interrupted.
     fn report(&self) -> Option<&RunReport> {
         match self {
             Self::Report(report) | Self::Unwritten(report) => Some(report),
-            Self::Unrecorded(..) => None,
+            Self::Unrecorded(..) | Self::Interrupted(_) => None,
         }
     }
 }
@@ -4173,6 +4185,7 @@ impl Registry {
             }
             // An ended Run's report is read for no one.
             Command::End(run_id, end) => _ = self.end_or_report(&run_id, end).await,
+            Command::Panicked(run_id) => self.panicked(&run_id).await,
             Command::Uses(run_id, product) => self.uses(&run_id, product),
             Command::Ended(run_id, ended) => self.ended(run_id, *ended),
             Command::StopAll(cause, answer) => {
@@ -4567,7 +4580,7 @@ impl Registry {
             sessions: Vec::new(),
             folder: None,
         };
-        if let Err(error) = run.shared.warnings.warn_once(warning).await {
+        if let Err(error) = run.shared.warnings.warn_once_if_masks_live(warning).await {
             tracing::warn!(%error, %run_id, "the Run's `engine_panicked` warning was not kept");
         }
     }
@@ -4666,7 +4679,64 @@ impl Registry {
                 }
                 self.unrecorded.insert(run_id, exhausted);
             }
+            Ended::Interrupted(_) => {}
         }
+    }
+
+    /// Watches `run`'s task owner and `live`'s run-file writer owner, telling
+    /// the registry once either panics so the registry ends the Run from
+    /// outside (ADR 0148). Exits once the Run ends or the registry stops.
+    fn watch_panics(&self, live: &Live, run: &LiveRun) {
+        let run_id = live.id.clone();
+        let registry = self.runs.clone();
+        let run_panicked = run.owner.panicked();
+        let writer_panicked = live.writer.panicked();
+        let mut ended = live.report.subscribe();
+        let stopping = self.for_one_run.token().clone();
+        self.for_one_run.spawn(async move {
+            let panicked = tokio::select! {
+                biased;
+                () = writer_panicked => true,
+                () = run_panicked => true,
+                _ = ended.wait_for(Option::is_some) => false,
+                () = stopping.cancelled() => false,
+            };
+            if panicked && let Some(registry) = registry.upgrade() {
+                let _ = registry.send(Command::Panicked(run_id)).await;
+            }
+        });
+    }
+
+    /// Ends the live Run `run_id` when one of its own tasks or its run file's
+    /// writer panicked (ADR 0148): `failed` with `engine_panicked` (`ended:
+    /// run`) for a task of the Run, or left interrupted when its writer
+    /// panicked. A Run whose end was already decided is left to that end.
+    async fn panicked(&mut self, run_id: &RunId) {
+        let Some(live) = self.live.get(run_id) else {
+            return;
+        };
+        if live.lifecycle != Lifecycle::Running {
+            return;
+        }
+        let writer_panicked = live.writer.has_panicked();
+        let crash_report = if writer_panicked {
+            None
+        } else {
+            let Some(run) = live.run.as_ref() else {
+                return;
+            };
+            if !run.owner.has_panicked() {
+                return;
+            }
+            run.owner.panicked_crash_report().map(str::to_owned)
+        };
+        self.setup.metrics.panicked(PanicEnded::Run);
+        let end = if writer_panicked {
+            End::WriterPanicked
+        } else {
+            End::Failed(run_panicked_error(run_id, crash_report))
+        };
+        let _ = self.end_or_report(run_id, end).await;
     }
 
     /// The live Runs that stop as the Daemon's Connection `connection`
@@ -5175,6 +5245,7 @@ impl Registry {
         let read_interval = ledger_read_interval(settings.as_ref());
         let thresholds = usage_thresholds(settings.as_ref());
         let owner = Arc::new(self.owner.child_for(OwnerKind::Run));
+        keys.secrets.bind_owner(owner.state_owner());
         let (trace_owner, trace) =
             self.new_trace(kind, folder, resolved, keys.secrets.mask().clone());
         let (identity, stop) = RunIdentity::new(run_identity::Parts {
@@ -5207,6 +5278,7 @@ impl Registry {
                 self.setup.events.clone(),
                 warnings.clone(),
             )),
+            owner: owner.state_owner(),
         });
         let governor = self.setup.governor.join_run(share, folder.to_owned());
         let files = RunFiles::new(
@@ -5247,7 +5319,7 @@ impl Registry {
                 own_robots_txt: OwnCopies::new(state.clone()),
                 files,
                 trace,
-                entropy: RunEntropy::new(self.setup.entropy.fork()),
+                entropy: RunEntropy::owned(self.setup.entropy.fork(), owner.state_owner()),
                 send_window,
             }),
             identity,
@@ -5467,8 +5539,10 @@ impl Registry {
         };
         let stopping = match &end {
             End::Stopped(cause) => Some(cause.clone()),
-            End::Finished(_) | End::Failed(_) => None,
+            End::Finished(_) | End::Failed(_) | End::WriterPanicked => None,
         };
+        let panic_counted = matches!(&end, End::WriterPanicked)
+            || matches!(&end, End::Failed(error) if error.code == ENGINE_PANICKED.name);
         if let Some(cause) = &stopping {
             announce_stop(&events, run_id, cause).await;
         }
@@ -5524,6 +5598,8 @@ impl Registry {
             run_end_observers: self.setup.run_end_observers.clone(),
             engine: self.setup.engine.clone(),
             product: self.setup.product,
+            metrics: self.setup.metrics.clone(),
+            panic_counted,
             raw_endings: endings_rx,
         };
         let recording = Recording {
@@ -6448,6 +6524,15 @@ impl Recording {
             _ => {}
         }
         let Some(report) = ended.report() else {
+            if matches!(ended, Ended::Interrupted(_)) {
+                let row = RunIndexRow {
+                    owner: None,
+                    ..self.row
+                };
+                if let Err(error) = self.index.write(row).await {
+                    tracing::warn!(%error, "the Run index row was not updated; `runs reindex` restores it");
+                }
+            }
             if let Some(registry) = self.registry.upgrade() {
                 let _ = registry.send(Command::Ended(run_id, Box::new(ended))).await;
             }
@@ -6531,9 +6616,76 @@ struct Closing {
     engine: EngineContext,
     /// Product running this engine.
     product: Product,
+    /// The engine's metrics, for counting a writer panic that happens during
+    /// the Run's end.
+    metrics: Metrics,
+    /// Whether this Run's panic was already counted on `metrics`.
+    panic_counted: bool,
     /// Concurrent raw ending entries arriving after the Run's end was decided,
     /// drained before the Run trace writer stops (ADR 0099, issue 3183).
     raw_endings: mpsc::Receiver<ClosingEnding>,
+}
+
+/// The `engine_panicked` error that fails a Run whose own task panicked
+/// (ADR 0148): names the Run and the crash report, never the panic's own text.
+fn run_panicked_error(run_id: &RunId, crash_report: Option<String>) -> EndingError {
+    let details = EnginePanickedDetails {
+        ended: PanicEnded::Run,
+        id: Some(run_id.to_string()),
+        crash_report,
+    };
+    let Value::Object(details) =
+        serde_json::to_value(details).expect("invariant: `EnginePanickedDetails` serializes")
+    else {
+        unreachable!("invariant: `EnginePanickedDetails` serializes as a JSON object");
+    };
+    EndingError {
+        code: ENGINE_PANICKED.name.to_owned(),
+        message: format!(
+            "The engine hit a bug in Goodfetch while it served the Run `{run_id}`, which ended the Run; resume it with its Run ID"
+        ),
+        details,
+    }
+}
+
+/// Finishes teardown for a Run whose run-file writer panicked: counts the
+/// panic once if not yet counted, stops the trace and writer owners, drops
+/// its lock, and leaves the Run interrupted (ADR 0148).
+async fn finish_writer_panicked(
+    run_id: RunId,
+    state: RunState,
+    writer: Arc<TaskOwner>,
+    trace_owner: &TaskOwner,
+    lock: Arc<File>,
+    metrics: &Metrics,
+    panic_counted: bool,
+) -> Ended {
+    if !panic_counted {
+        metrics.panicked(PanicEnded::Run);
+    }
+    drop(state);
+    trace_owner.stop().await;
+    writer.stop().await;
+    drop(lock);
+    Ended::Interrupted(run_id)
+}
+
+/// Finishes teardown for a Run whose end could not be masked because the
+/// engine's masks were interrupted by an earlier panic (ADR 0148): stops the
+/// trace and writer cleanly, drops the lock, and leaves the Run interrupted
+/// without counting a separate Run panic.
+async fn finish_masks_interrupted(
+    run_id: RunId,
+    state: RunState,
+    writer: Arc<TaskOwner>,
+    trace_owner: &TaskOwner,
+    lock: Arc<File>,
+) -> Ended {
+    drop(state);
+    trace_owner.stop().await;
+    writer.stop().await;
+    drop(lock);
+    Ended::Interrupted(run_id)
 }
 
 impl Closing {
@@ -6542,7 +6694,8 @@ impl Closing {
     /// run state with its report, assembled there (ADR 0102), as its
     /// writer's last write, a stop's Checkpoint after it, waits for its
     /// writer and frees its lock. An end whose commit meets a full disk or
-    /// an I/O error is unrecorded (ADR 0122).
+    /// an I/O error is unrecorded (ADR 0122); one whose run-file writer
+    /// panicked leaves the Run interrupted (ADR 0148).
     ///
     /// The end waits for the Run's tasks and for the writes queued before
     /// its record, never for the handles on the Run left anywhere else: its
@@ -6551,7 +6704,6 @@ impl Closing {
     /// the run file after its end (#1763, #1736).
     async fn end(self) -> Ended {
         let trace_owner = Arc::clone(&self.run.trace_owner);
-        let trace = self.run.shared.trace.clone();
         if let End::Stopped(reason) = &self.end {
             // Kept, unless one was asked before, as what a call in flight
             // reads once the Run's tasks are cancelled (ADR 0113), waking
@@ -6559,6 +6711,48 @@ impl Closing {
             self.run.shared.stop.at_once(reason.clone());
         }
         self.run.owner.stop().await;
+        if matches!(self.end, End::WriterPanicked) || self.writer.has_panicked() {
+            tracing::warn!(
+                run_id = %self.run.identity.id(),
+                "the Run's run-file writer panicked; its end cannot be written and it is left interrupted"
+            );
+            let _ = self.run.shared.charging.give_back(&self.writer).await;
+            let (run_id, state) = (self.run.identity.id().clone(), self.run.state.clone());
+            drop(self.run);
+            return finish_writer_panicked(
+                run_id,
+                state,
+                self.writer,
+                &trace_owner,
+                self.lock,
+                &self.metrics,
+                self.panic_counted,
+            )
+            .await;
+        }
+        if self
+            .run
+            .shared
+            .keys
+            .secrets()
+            .mask()
+            .masks()
+            .is_interrupted()
+        {
+            tracing::warn!(
+                run_id = %self.run.identity.id(),
+                "the engine's masks were interrupted; the Run's end cannot be masked and it is left interrupted"
+            );
+            let _ = self.run.shared.charging.give_back(&self.writer).await;
+            let (run_id, state) = (self.run.identity.id().clone(), self.run.state.clone());
+            drop(self.run);
+            return finish_masks_interrupted(run_id, state, self.writer, &trace_owner, self.lock)
+                .await;
+        }
+        Box::pin(self.record_and_finish()).await
+    }
+
+    async fn build_end_facts(&mut self, no_trace_folder: Option<String>) -> EndFacts {
         // Each declared Effect's body still running is cut short now, its
         // judgement in the report (ADR 0106).
         self.run
@@ -6566,8 +6760,40 @@ impl Closing {
             .send_window
             .settle(Some(self.clock.now()))
             .await;
+        let end = std::mem::replace(&mut self.end, End::WriterPanicked);
+        let (stop_reason, error, finished) = match end {
+            End::Finished(reasons) => (None, None, reasons),
+            End::Failed(error) => (None, Some(error), Vec::new()),
+            End::Stopped(reason) => (Some(reason), None, Vec::new()),
+            End::WriterPanicked => unreachable!("invariant: handled in `end`"),
+        };
         let limits = self.run.shared.charging.give_back(&self.writer).await;
         exceptions_used(&self.run, self.clock).await;
+        EndFacts {
+            run_id: self.run.identity.id().clone(),
+            kind: self.kind,
+            lifecycle: self.lifecycle,
+            stop_reason,
+            started_at: self.started_at,
+            ended_at: self.clock.point_in_time(),
+            policy_version: self.policy_version.take(),
+            weakened: std::mem::take(&mut self.weakened),
+            settings: kept_settings(&self.run),
+            checkpoint: None,
+            limits,
+            error,
+            finished,
+            no_trace_folder,
+            cache_mode: replay_cache_mode(&self.run.identity),
+        }
+    }
+
+    /// Settles effects, gives back charging, writes the Run's end and report,
+    /// notifies observers, takes any stop Checkpoint, drains the Run trace,
+    /// and releases the lock.
+    async fn record_and_finish(mut self) -> Ended {
+        let trace_owner = Arc::clone(&self.run.trace_owner);
+        let trace = self.run.shared.trace.clone();
         let (run_id, folder) = (
             self.run.identity.id().clone(),
             self.run.identity.folder().to_owned(),
@@ -6575,27 +6801,23 @@ impl Closing {
         let no_trace = trace
             .is_stopped()
             .then(|| folder.join("trace").display().to_string());
-        let facts = build_end_facts(
-            &run_id,
-            self.kind,
-            self.lifecycle,
-            self.end,
-            self.started_at,
-            self.clock.point_in_time(),
-            self.policy_version,
-            self.weakened,
-            kept_settings(&self.run),
-            limits,
-            no_trace,
-            replay_cache_mode(&self.run.identity),
-        );
-        let (state, mask) = (
-            self.run.state.clone(),
-            self.run.shared.keys.secrets().mask().clone(),
-        );
+        let facts = self.build_end_facts(no_trace).await;
+        let state = self.run.state.clone();
         let rolled_back = state.rolled_back();
+        // The Run's values stay in the engine's masks until its report,
+        // which its error and warnings may hold, is masked and kept.
+        let mask = self.run.shared.keys.secrets().mask().clone();
         drop(self.run);
-        let unwritten = report::masked(report::unwritten(&facts, &self.parts), mask.masks());
+        let Some(unwritten) =
+            report::masked_if_live(report::unwritten(&facts, &self.parts), mask.masks())
+        else {
+            tracing::warn!(
+                run_id = %run_id,
+                "the engine's masks were interrupted while recording the Run's end; it is left interrupted"
+            );
+            return finish_masks_interrupted(run_id, state, self.writer, &trace_owner, self.lock)
+                .await;
+        };
         let ended = write_end_and_notify(
             &state,
             facts,
@@ -6608,44 +6830,127 @@ impl Closing {
             &run_id,
         )
         .await;
-        let written = ended.is_ok();
-        let (mut report, kept): (_, fn(Box<RunReport>) -> Ended) = match ended {
-            Ok(report) => (report, Ended::Report),
-            Err(RunStateError::Storage { message, .. }) => {
-                tracing::warn!(%message, run_id = %run_id, "the Run's stop was not recorded: its run file met a full disk or an I/O error, and it is left interrupted");
-                drop(state);
-                let exhausted = unrecorded(run_id, folder, &self.governor, &self.writer).await;
-                finish_trace(self.raw_endings, &trace, &trace_owner).await;
-                self.writer.wait().await;
-                drop(self.lock);
-                return Ended::Unrecorded(exhausted, rolled_back);
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the Run's end was not written to its run state");
-                (unwritten, Ended::Unwritten)
-            }
-        };
-        report.checkpoint = self.last_checkpoint;
-        if let Some(to) = self.checkpoint_to
-            && written
-        {
-            take_closing_checkpoint(
-                &mut report,
-                run_id,
-                folder,
-                to,
+        Box::pin(finish_written_end(
+            ended,
+            unwritten,
+            rolled_back,
+            (run_id, folder, state, trace, trace_owner),
+            (
+                self.last_checkpoint,
+                self.checkpoint_to,
                 self.clock,
-                &self.writer,
-                state.epoch(),
+                self.governor,
+                self.raw_endings,
+                self.writer,
+                self.lock,
+                self.metrics,
+                self.panic_counted,
+            ),
+        ))
+        .await
+    }
+}
+
+#[expect(
+    clippy::type_complexity,
+    reason = "internal helper splitting record_and_finish so neither exceeds clippy::too_many_lines"
+)]
+async fn finish_written_end(
+    ended: WriteEnd,
+    unwritten: RunReport,
+    rolled_back: goodfetch_protocol::run::RedoneReport,
+    (run_id, folder, state, trace, trace_owner): (
+        RunId,
+        PathBuf,
+        RunState,
+        RunTrace,
+        Arc<TaskOwner>,
+    ),
+    (
+        last_checkpoint,
+        checkpoint_to,
+        clock,
+        governor,
+        raw_endings,
+        writer,
+        lock,
+        metrics,
+        panic_counted,
+    ): (
+        Option<Checkpoint>,
+        Option<CheckpointTo>,
+        Clock,
+        Governor,
+        mpsc::Receiver<ClosingEnding>,
+        Arc<TaskOwner>,
+        Arc<File>,
+        Metrics,
+        bool,
+    ),
+) -> Ended {
+    let written = matches!(ended, WriteEnd::Written(_));
+    // A report its run file holds, or the unwritten one, the only one there is.
+    let (mut report, kept): (_, fn(Box<RunReport>) -> Ended) = match ended {
+        WriteEnd::Written(report) => (report, Ended::Report),
+        WriteEnd::MasksInterrupted => {
+            tracing::warn!(run_id = %run_id, "the engine's masks were interrupted while writing the Run's end; it is left interrupted");
+            return finish_masks_interrupted(run_id, state, writer, &trace_owner, lock).await;
+        }
+        WriteEnd::Failed(error) if writer.has_panicked() => {
+            tracing::warn!(%error, run_id = %run_id, "the Run's run-file writer panicked while recording its end; it is left interrupted");
+            return finish_writer_panicked(
+                run_id,
+                state,
+                writer,
+                &trace_owner,
+                lock,
+                &metrics,
+                panic_counted,
             )
             .await;
         }
-        drop(state);
-        finish_trace(self.raw_endings, &trace, &trace_owner).await;
-        self.writer.wait().await;
-        drop(self.lock);
-        kept(Box::new(report))
+        WriteEnd::Failed(RunStateError::Storage { message, .. }) => {
+            tracing::warn!(%message, run_id = %run_id, "the Run's stop was not recorded: its run file met a full disk or an I/O error, and it is left interrupted");
+            drop(state);
+            let exhausted = unrecorded(run_id, folder, &governor, &writer).await;
+            finish_trace_and_unlock(raw_endings, &trace, &trace_owner, &writer, lock).await;
+            return Ended::Unrecorded(exhausted, rolled_back);
+        }
+        WriteEnd::Failed(error) => {
+            tracing::warn!(%error, "the Run's end was not written to its run state");
+            (Box::new(unwritten), Ended::Unwritten)
+        }
+    };
+    report.checkpoint = last_checkpoint;
+    if let Some(to) = checkpoint_to
+        && written
+    {
+        take_closing_checkpoint(
+            &mut report,
+            run_id,
+            folder,
+            to,
+            clock,
+            &writer,
+            state.epoch(),
+        )
+        .await;
     }
+    drop(state);
+    finish_trace_and_unlock(raw_endings, &trace, &trace_owner, &writer, lock).await;
+    kept(report)
+}
+
+async fn finish_trace_and_unlock(
+    raw_endings: mpsc::Receiver<ClosingEnding>,
+    trace: &RunTrace,
+    trace_owner: &TaskOwner,
+    writer: &TaskOwner,
+    lock: Arc<File>,
+) {
+    finish_trace(raw_endings, trace, trace_owner).await;
+    writer.wait().await;
+    drop(lock);
 }
 
 /// Drains late-arriving concurrent raw ending entries into the Run trace before
@@ -6680,48 +6985,6 @@ async fn finish_trace(
     trace_owner.stop().await;
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper assembling EndFacts so Ending::end stays concise"
-)]
-fn build_end_facts(
-    run_id: &RunId,
-    kind: RunKind,
-    lifecycle: Lifecycle,
-    end: End,
-    started_at: std::time::SystemTime,
-    ended_at: std::time::SystemTime,
-    policy_version: Option<String>,
-    weakened: Vec<WeakenedSetting>,
-    settings: Option<Vec<ExplainedSetting>>,
-    limits: Vec<goodfetch_protocol::run::AppliedLimit>,
-    no_trace_folder: Option<String>,
-    cache_mode: Option<String>,
-) -> EndFacts {
-    let (stop_reason, error, finished) = match end {
-        End::Finished(reasons) => (None, None, reasons),
-        End::Failed(error) => (None, Some(error), Vec::new()),
-        End::Stopped(reason) => (Some(reason), None, Vec::new()),
-    };
-    EndFacts {
-        run_id: run_id.clone(),
-        kind,
-        lifecycle,
-        stop_reason,
-        started_at,
-        ended_at,
-        policy_version,
-        weakened,
-        settings,
-        checkpoint: None,
-        limits,
-        error,
-        finished,
-        no_trace_folder,
-        cache_mode,
-    }
-}
-
 async fn take_closing_checkpoint(
     report: &mut RunReport,
     run_id: RunId,
@@ -6752,6 +7015,12 @@ async fn take_closing_checkpoint(
     }
 }
 
+enum WriteEnd {
+    Written(Box<RunReport>),
+    MasksInterrupted,
+    Failed(RunStateError),
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper splitting `end()` so run-end observation stays readable"
@@ -6766,7 +7035,7 @@ async fn write_end_and_notify(
     engine: &EngineContext,
     product: Product,
     run_id: &RunId,
-) -> Result<RunReport, RunStateError> {
+) -> WriteEnd {
     let mut active_observers = Vec::new();
     for observer in observers {
         if observer.has_work().await {
@@ -6774,30 +7043,44 @@ async fn write_end_and_notify(
         }
     }
     if active_observers.is_empty() {
-        return state
+        return match state
             .write_last(move |connection| {
-                let report =
-                    report::masked(report::assemble(connection, &facts, &parts)?, mask.masks());
+                let assembled = report::assemble(connection, &facts, &parts)?;
+                let Some(report) = report::masked_if_live(assembled, mask.masks()) else {
+                    return Ok(None);
+                };
                 write_end(connection, &report)?;
                 if let Some(pending) = pending_redone {
                     report::add_redone(connection, pending)?;
                 }
-                Ok(report)
+                Ok(Some(report))
             })
-            .await;
+            .await
+        {
+            Ok(Some(report)) => WriteEnd::Written(Box::new(report)),
+            Ok(None) => WriteEnd::MasksInterrupted,
+            Err(error) => WriteEnd::Failed(error),
+        };
     }
-    let written = state
+    let written = match state
         .write(move |connection| {
-            let report =
-                report::masked(report::assemble(connection, &facts, &parts)?, mask.masks());
+            let assembled = report::assemble(connection, &facts, &parts)?;
+            let Some(report) = report::masked_if_live(assembled, mask.masks()) else {
+                return Ok(None);
+            };
             write_end(connection, &report)?;
             if let Some(pending) = pending_redone {
                 report::add_redone(connection, pending)?;
             }
-            Ok(report)
+            Ok(Some(report))
         })
-        .await;
-    if let Ok(ref report) = written {
+        .await
+    {
+        Ok(Some(report)) => WriteEnd::Written(Box::new(report)),
+        Ok(None) => return WriteEnd::MasksInterrupted,
+        Err(error) => WriteEnd::Failed(error),
+    };
+    if let WriteEnd::Written(ref report) = written {
         let context = RunEndedContext {
             report,
             state,

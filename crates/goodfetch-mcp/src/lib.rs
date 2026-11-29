@@ -14,6 +14,7 @@ pub mod projection;
 pub mod resources;
 pub mod revisions;
 pub mod server;
+mod sync;
 pub mod transports;
 
 #[cfg(test)]

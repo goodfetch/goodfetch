@@ -16,7 +16,8 @@ use goodfetch_protocol::group::{
     ErasureTarget, GROUP_ERASURE, PEER_PROTOCOL_VERSION, PeerErasureParams, PeerErasureResult,
 };
 use rustls::pki_types::CertificateDer;
-use tokio::sync::Mutex;
+
+use crate::sync::AsyncMutex as Mutex;
 
 use super::{Asked, Peering, ask_lead, ask_peer, presented_name};
 use crate::call_error::CallError;

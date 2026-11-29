@@ -28,7 +28,7 @@ mod tests;
 mod values;
 
 use std::io;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::catalog::Product;
@@ -280,20 +280,12 @@ impl Settings {
     /// machine-specific settings apply on this member alone (ADRs 0028 and
     /// 0055).
     pub fn set_group_member(&self, member: Option<String>) {
-        *self
-            .0
-            .group_member
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = member;
+        *self.0.group_member.lock() = member;
     }
 
     /// This engine's Group member name, if it belongs to a Daemon group.
     pub fn group_member(&self) -> Option<String> {
-        self.0
-            .group_member
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.0.group_member.lock().clone()
     }
 
     /// Subscribes to notifications sent whenever this engine writes its

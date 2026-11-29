@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use data_encoding::HEXLOWER;
@@ -95,7 +95,7 @@ impl TokenCheckCache {
         expires_at: Option<SystemTime>,
         now: SystemTime,
     ) {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.entries.lock();
         entries.retain(|_, entry| {
             let elapsed = now
                 .duration_since(entry.checked_at)
@@ -131,7 +131,7 @@ impl TokenCheckCache {
         token_sha256: &str,
         now: SystemTime,
     ) -> Result<Option<String>, CallError> {
-        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entries = self.entries.lock();
         let Some(entry) = entries.get(token_sha256) else {
             return Err(lead_unreachable_error(
                 "the Lead Daemon is unreachable and this token has no cached check",
@@ -171,10 +171,7 @@ impl LeadReachability {
     /// Returns `Some(changed)` when `reachable` differs from the last reported
     /// state (or is the first unreachable observation).
     pub(super) fn observe(&self, reachable: bool) -> bool {
-        let mut guard = self
-            .last_reachable
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.last_reachable.lock();
         let prev = *guard;
         if prev == Some(reachable) {
             return false;

@@ -4,9 +4,10 @@
     reason = "the sync module is the one place that names std's locks (ADR 0060)"
 )]
 
-use std::sync::MutexGuard;
+pub(crate) use std::sync::MutexGuard;
 
-/// A mutual-exclusion lock whose holder never panics while holding it.
+/// A mutual-exclusion lock carrying the interrupted-state rule (ADR 0148):
+/// taking an interrupted lock panics rather than reading past a prior panic.
 #[derive(Default)]
 pub(crate) struct Mutex<T>(std::sync::Mutex<T>);
 
@@ -15,10 +16,10 @@ impl<T> Mutex<T> {
         Self(std::sync::Mutex::new(value))
     }
 
-    /// Takes the lock.
+    /// Takes the lock, panicking if an earlier panic interrupted its state.
     pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
         self.0
             .lock()
-            .expect("invariant: no holder of a Proving ground lock panics")
+            .expect("state interrupted by an earlier panic")
     }
 }

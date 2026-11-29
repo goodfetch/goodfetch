@@ -383,16 +383,8 @@ pub fn point_in_time(at: Timestamp) -> SystemTime {
 /// Shared group-ledger hook slots cloned alongside a [`Ledger`].
 #[derive(Default)]
 struct GroupHooks {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "RwLock only guards an Option<Arc<...>> swap/clone, never held across I/O or .await (ADR 0060)"
-    )]
-    authority: std::sync::RwLock<Option<Arc<dyn SliceAuthority>>>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "RwLock only guards this Group member's own name string, never held across I/O or .await (ADR 0060)"
-    )]
-    own_redirect_member: std::sync::RwLock<Option<String>>,
+    authority: crate::sync::RwLock<Option<Arc<dyn SliceAuthority>>>,
+    own_redirect_member: crate::sync::RwLock<Option<String>>,
     /// Persistent SQLite connection reused by Lead Daemon peer-ledger RPCs so
     /// taking a Slice costs 0 opens and 1 SQLite transaction (ADR 0140 E3).
     direct_connection: crate::sync::Mutex<Option<Connection>>,
@@ -401,21 +393,8 @@ struct GroupHooks {
 impl std::fmt::Debug for GroupHooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GroupHooks")
-            .field(
-                "has_authority",
-                &self
-                    .authority
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_some(),
-            )
-            .field(
-                "own_redirect_member",
-                &*self
-                    .own_redirect_member
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )
+            .field("has_authority", &self.authority.read().is_some())
+            .field("own_redirect_member", &*self.own_redirect_member.read())
             .finish_non_exhaustive()
     }
 }
@@ -449,42 +428,26 @@ impl Ledger {
     /// Installs or clears the group [`SliceAuthority`] used by a non-lead
     /// Group member (ADR 0055).
     pub fn set_authority(&self, authority: Option<Arc<dyn SliceAuthority>>) {
-        *self
-            .group
-            .authority
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = authority;
+        *self.group.authority.write() = authority;
         self.changed();
     }
 
     /// Returns the directly installed group [`SliceAuthority`], if any.
     pub fn direct_authority(&self) -> Option<Arc<dyn SliceAuthority>> {
-        self.group
-            .authority
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.group.authority.read().clone()
     }
 
     /// Records this engine's own Group member name so it ignores its own
     /// *group redirect* row when reading the per-user ledger locally.
     pub fn set_own_redirect_member(&self, member: Option<String>) {
-        *self
-            .group
-            .own_redirect_member
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = member;
+        *self.group.own_redirect_member.write() = member;
         self.changed();
     }
 
     /// This engine's own Group member name, if it is currently writing a
     /// *group redirect* row into this ledger.
     pub fn own_redirect_member(&self) -> Option<String> {
-        self.group
-            .own_redirect_member
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.group.own_redirect_member.read().clone()
     }
 
     /// Subscribes to Limit change notifications committed through this process.
@@ -637,11 +600,7 @@ impl Ledger {
     /// All non-redirect Limit rows in this local SQLite ledger, reusing the
     /// Lead Daemon's kept connection.
     pub fn non_redirect_limits(&self) -> Result<Vec<StoredLimit>, LedgerError> {
-        let mut kept = self
-            .group
-            .direct_connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut kept = self.group.direct_connection.lock();
         Ok(self
             .limits_on(&mut kept)?
             .into_iter()
@@ -656,11 +615,7 @@ impl Ledger {
         stored: &StoredLimit,
         now: Timestamp,
     ) -> Result<u64, LedgerError> {
-        let mut kept = self
-            .group
-            .direct_connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut kept = self.group.direct_connection.lock();
         self.left_on(&mut kept, stored, now)
     }
 
@@ -697,22 +652,14 @@ impl Ledger {
         needing: u64,
         thresholds: &[u64],
     ) -> Result<(Option<Slice>, Vec<ThresholdCrossing>), LedgerError> {
-        let mut kept = self
-            .group
-            .direct_connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut kept = self.group.direct_connection.lock();
         self.take_slice_with_thresholds(&mut kept, stored, holder, now, sizing, needing, thresholds)
     }
 
     /// Gives back Slices directly on this local SQLite ledger, reusing the
     /// Lead Daemon's kept connection.
     pub fn give_back_direct(&self, used: &[(SliceId, u64)]) -> Result<(), LedgerError> {
-        let mut kept = self
-            .group
-            .direct_connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut kept = self.group.direct_connection.lock();
         self.give_back(&mut kept, used)
     }
 
@@ -724,11 +671,7 @@ impl Ledger {
         if charges.is_empty() {
             return Ok(());
         }
-        let mut kept = self
-            .group
-            .direct_connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut kept = self.group.direct_connection.lock();
         self.on_created(&mut kept, |connection| {
             immediate(connection, |transaction| {
                 let mut statement = transaction.prepare_cached(

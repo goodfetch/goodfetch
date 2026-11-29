@@ -21,6 +21,7 @@ pub mod forwarding;
 pub mod handoff;
 pub mod rendezvous;
 pub mod store;
+mod sync;
 pub mod validation;
 
 pub use coordinator::contribution;

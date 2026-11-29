@@ -15,6 +15,10 @@
     clippy::disallowed_types,
     reason = "a `tracing` writer cannot await: one Mutex guards the bytes a `CapturedLog` captured, with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
 )]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test-only support fixture: a panicking test leaves captured log bytes inspectable"
+)]
 
 use std::fmt;
 use std::io;

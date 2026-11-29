@@ -5,16 +5,12 @@
 //! peer-link RPC/extension handlers (`crawl.start`, `run.*`, `dataset.*`,
 //! `partition.*`) kept together so every Partition fan-out, forwarder lifecycle,
 //! and local/SQLite state transition shares one state registry.
-#![expect(
-    clippy::disallowed_types,
-    reason = "short in-memory coordinator metadata locks held across no await, outside loom"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use goodfetch_crawl::CrawlRuntime;
@@ -81,6 +77,7 @@ use crate::store::{
     self, ArchivedPartition, PartitionedCrawlRecord, RUN_STATE_TABLES, STORE,
     read_partition_limit_scopes, write_partition_membership,
 };
+use crate::sync::{Mutex, RwLock};
 use crate::validation::{
     PartitionedStartCheck, ValidatedPartitions, check_session_source_for_partitions,
     validate_and_select,
@@ -218,7 +215,6 @@ impl State {
     fn record_activated(&self, run_id: &RunId, domain_key: &str, map_epoch: u64) -> bool {
         self.activated_domains
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .insert((run_id.clone(), domain_key.to_owned(), map_epoch))
     }
 
@@ -227,10 +223,7 @@ impl State {
         crawl_id: &RunId,
         initial: PartitionMap,
     ) -> Arc<RwLock<Arc<PartitionMap>>> {
-        let mut guard = self
-            .live_maps
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.live_maps.write();
         Arc::clone(
             guard
                 .entry(crawl_id.clone())
@@ -239,14 +232,8 @@ impl State {
     }
 
     fn update_live_map(&self, crawl_id: &RunId, new_map: PartitionMap) {
-        if let Some(handle) = self
-            .live_maps
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(crawl_id)
-            .cloned()
-        {
-            let mut slot = handle.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = self.live_maps.read().get(crawl_id).cloned() {
+            let mut slot = handle.write();
             if new_map.map_epoch >= slot.map_epoch {
                 *slot = Arc::new(new_map);
             }
@@ -254,10 +241,7 @@ impl State {
     }
 
     fn record_domains(&self, crawl_id: &RunId, domains: impl IntoIterator<Item = String>) {
-        let mut guard = self
-            .known_domains
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.known_domains.write();
         guard.entry(crawl_id.clone()).or_default().extend(domains);
     }
 
@@ -265,16 +249,11 @@ impl State {
         let mut set: BTreeSet<String> = self
             .known_domains
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(crawl_id)
             .cloned()
             .unwrap_or_default();
         if let Some(record) = self.get_known(crawl_id) {
-            let folders = self
-                .run_folders
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
+            let folders = self.run_folders.lock().clone();
             for slot in &record.map.slots {
                 if let Some(folder) = folders.get(&slot.run_id) {
                     set.extend(distinct_domains_in_run_file(&folder.join("run.sqlite")));
@@ -285,18 +264,11 @@ impl State {
     }
 
     fn peer(&self) -> Option<Arc<dyn GroupPeer>> {
-        self.peer_weak
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .and_then(Weak::upgrade)
+        self.peer_weak.lock().as_ref().and_then(Weak::upgrade)
     }
 
     fn run_index(&self) -> Option<RunIndex> {
-        self.run_index
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.run_index.lock().clone()
     }
 
     fn cache_record(&self, record: PartitionedCrawlRecord) {
@@ -309,10 +281,7 @@ impl State {
         }
         let dk = (!record.domain_keys.is_empty())
             .then(|| Arc::new(DomainKeys::new(record.domain_keys.clone())));
-        let mut by_part = self
-            .by_partition_run
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut by_part = self.by_partition_run.write();
         for slot in &record.map.slots {
             by_part.insert(
                 slot.run_id.clone(),
@@ -323,17 +292,11 @@ impl State {
             }
         }
         drop(by_part);
-        self.known
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(record.crawl_id.clone(), record);
+        self.known.write().insert(record.crawl_id.clone(), record);
     }
 
     fn remember_store_path(&self, context: &CallContext) {
-        let mut slot = self
-            .store_path
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut slot = self.store_path.lock();
         if slot.is_none() {
             let path = context
                 .engine()
@@ -343,21 +306,15 @@ impl State {
             *slot = Some(path);
         }
         drop(slot);
-        let mut blocking = self.blocking.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut blocking = self.blocking.lock();
         if blocking.is_none() {
             *blocking = Some(context.engine().task_starter().blocking_threads());
         }
         drop(blocking);
         if let Some(peer) = context.engine().group_peer() {
-            *self
-                .peer_weak
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&peer));
+            *self.peer_weak.lock() = Some(Arc::downgrade(&peer));
         }
-        let mut ri = self
-            .run_index
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut ri = self.run_index.lock();
         if ri.is_none() {
             *ri = Some(context.engine().run_index().clone());
         }
@@ -368,16 +325,12 @@ impl State {
     /// synchronously.
     fn hydrate_if_needed(&self, context: &CallContext) {
         self.remember_store_path(context);
-        let mut hydrated = self.hydrated.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut hydrated = self.hydrated.lock();
         if *hydrated {
             return;
         }
         *hydrated = true;
-        let path = self
-            .store_path
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let path = self.store_path.lock().clone();
         let Some(path) = path else {
             return;
         };
@@ -397,29 +350,20 @@ impl State {
     }
 
     fn get_known(&self, crawl_id: &RunId) -> Option<PartitionedCrawlRecord> {
-        self.known
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(crawl_id)
-            .cloned()
+        self.known.read().get(crawl_id).cloned()
     }
 
     fn partition_of(&self, partition_run_id: &RunId) -> Option<(PartitionedCrawlRecord, u32)> {
         let (crawl_id, idx) = self
             .by_partition_run
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(partition_run_id)
             .cloned()?;
         self.get_known(&crawl_id).map(|record| (record, idx))
     }
 
     fn persist_local_sqlite(&self, record: &PartitionedCrawlRecord) {
-        let path = self
-            .store_path
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let path = self.store_path.lock().clone();
         let Some(path) = path else {
             return;
         };
@@ -571,15 +515,11 @@ impl State {
     fn insert_prepared(&self, prepared: PreparedPartition) {
         self.prepared
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .insert(prepared.run_id.clone(), prepared);
     }
 
     fn take_prepared(&self, run_id: &RunId) -> Option<PreparedPartition> {
-        self.prepared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(run_id)
+        self.prepared.lock().remove(run_id)
     }
 
     fn domain_keys_for(
@@ -607,51 +547,35 @@ impl State {
         }
         self.domain_keys
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(run_id)
             .cloned()
             .unwrap_or_else(|| Arc::new(DomainKeys::default()))
     }
 
     fn set_domain_keys(&self, run_id: RunId, domain_keys: Arc<DomainKeys>) {
-        self.domain_keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(run_id, domain_keys);
+        self.domain_keys.lock().insert(run_id, domain_keys);
     }
 
     fn ensure_run_folder(&self, run_id: RunId, fallback_folder: PathBuf) {
         self.run_folders
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .entry(run_id)
             .or_insert(fallback_folder);
     }
 
     fn set_run_folder(&self, run_id: RunId, folder: PathBuf) {
-        self.run_folders
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(run_id, folder);
+        self.run_folders.lock().insert(run_id, folder);
     }
 
     fn run_folder(&self, run_id: &RunId) -> Option<PathBuf> {
-        self.run_folders
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(run_id)
-            .cloned()
+        self.run_folders.lock().get(run_id).cloned()
     }
 
     async fn run_blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> T {
-        let blocking = self
-            .blocking
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let blocking = self.blocking.lock().clone();
         match blocking {
             Some(threads) => threads.run(work).await,
             None => work(),
@@ -659,18 +583,12 @@ impl State {
     }
 
     fn all_known_crawls(&self) -> Vec<PartitionedCrawlRecord> {
-        self.known
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect()
+        self.known.read().values().cloned().collect()
     }
 
     fn local_partitions_for_member(&self, member: &str) -> Vec<(RunId, RunId, u32)> {
         self.by_partition_run
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter_map(|(part_run_id, (crawl_id, part_idx))| {
                 let record = self.get_known(crawl_id)?;
@@ -681,18 +599,11 @@ impl State {
     }
 
     fn get_start_params(&self, crawl_id: &RunId) -> Option<CrawlStartParams> {
-        self.start_params
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(crawl_id)
-            .cloned()
+        self.start_params.read().get(crawl_id).cloned()
     }
 
     fn set_start_params(&self, crawl_id: RunId, params: CrawlStartParams) {
-        self.start_params
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(crawl_id, params);
+        self.start_params.write().insert(crawl_id, params);
     }
 }
 
@@ -713,7 +624,7 @@ struct LivePartitionRouter {
 
 impl LivePartitionRouter {
     fn current_map(&self) -> Arc<PartitionMap> {
-        Arc::clone(&self.map.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.map.read())
     }
 }
 
@@ -755,10 +666,7 @@ impl PartitionRouter for LivePartitionRouter {
     }
 
     fn on_start_fetch(&self, domain_key: &str) {
-        let mut counts = self
-            .active_fetches
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut counts = self.active_fetches.lock();
         let count = counts.entry(domain_key.to_owned()).or_insert(0);
         if *count == 0 {
             trace_start_fetch(domain_key, &self.member_name);
@@ -767,10 +675,7 @@ impl PartitionRouter for LivePartitionRouter {
     }
 
     fn on_finish_fetch(&self, domain_key: &str) {
-        let mut counts = self
-            .active_fetches
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut counts = self.active_fetches.lock();
         if let Some(count) = counts.get_mut(domain_key) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -825,7 +730,7 @@ fn spawn_forwarder(
                         pending_items.extend(more);
                     }
                     loop {
-                        let map = Arc::clone(&target.map.read().unwrap_or_else(PoisonError::into_inner));
+                        let map = Arc::clone(&target.map.read());
                         let mut overflow = enqueue_outbound_items(&mut windows, pending_items, &map);
                         let forwarder_ctx = ForwarderDrainContext {
                             target: &target,
@@ -949,7 +854,7 @@ async fn drain_outbound_windows(
     let starter = ctx.starter;
     let mut not_live_streak: BTreeMap<u32, u32> = BTreeMap::new();
     loop {
-        let map = Arc::clone(&map_handle.read().unwrap_or_else(PoisonError::into_inner));
+        let map = Arc::clone(&map_handle.read());
         absorb_ready_outbound(windows, rx, deferred, &map);
         let mut any_sent = false;
         let mut any_failed = false;

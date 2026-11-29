@@ -19,7 +19,7 @@
 //! lead-epoch gate, and refusal path.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use data_encoding::BASE64;
@@ -74,7 +74,7 @@ use crate::response_cache::ResponseCache;
 use crate::run_index::RunIndex;
 use crate::runs::Runs;
 use crate::settings::Settings;
-use crate::sync::Mutex;
+use crate::sync::{AsyncMutex, Mutex};
 use crate::tasks::TaskOwner;
 use crate::transport::{PeerListener, PeerStream, listen_peer};
 use crate::user_store::UserStore;
@@ -181,11 +181,11 @@ pub(super) struct Peering {
     clock: Clock,
     /// The lead epochs every peer link durably records; held across the
     /// SQLite write so no concurrent link observes an unpersisted raise.
-    epochs: tokio::sync::Mutex<LeadEpochs>,
+    epochs: AsyncMutex<LeadEpochs>,
     /// Lead Daemon confirmation and fencing state (ADR 0055).
     leadership: Mutex<Leadership>,
     /// Replicated read-mostly control-state snapshots and versions (ADR 0055).
-    control_state: tokio::sync::Mutex<ReplicatedState>,
+    control_state: AsyncMutex<ReplicatedState>,
     /// Wakes the Lead Daemon's control-state replicator on new writes or joins.
     control_wake: Arc<tokio::sync::Notify>,
     /// Last observed Lead Daemon reachability for metrics & events.
@@ -705,7 +705,6 @@ impl Peering {
             .as_ref()
             .and_then(|slot| {
                 slot.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
                     .as_ref()
                     .and_then(|held| Arc::clone(held).downcast::<LiveView>().ok())
             })
@@ -791,9 +790,9 @@ impl Peering {
             presenting: Mutex::new(Presenting::of(kept, clock)?),
             store,
             clock,
-            epochs: tokio::sync::Mutex::new(LeadEpochs::for_member(kept.name.clone(), lead_epoch)),
+            epochs: AsyncMutex::new(LeadEpochs::for_member(kept.name.clone(), lead_epoch)),
             leadership: Mutex::new(leadership),
-            control_state: tokio::sync::Mutex::new(control_state),
+            control_state: AsyncMutex::new(control_state),
             control_wake: Arc::new(tokio::sync::Notify::new()),
             lead_reachability: limits::LeadReachability::default(),
             token_cache: limits::TokenCheckCache::default(),
@@ -814,18 +813,12 @@ impl Peering {
 
     /// Whether this Lead Daemon is still waiting for majority confirmation.
     pub(super) fn is_unconfirmed(&self) -> bool {
-        self.leadership
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_unconfirmed()
+        self.leadership.lock().is_unconfirmed()
     }
 
     /// Last-known Group members that have not yet confirmed this Lead Daemon.
     pub(super) fn unconfirmed_peers(&self) -> Vec<String> {
-        self.leadership
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .unconfirmed_peers()
+        self.leadership.lock().unconfirmed_peers()
     }
 
     /// Records the lead epoch `peer_epoch` that `peer` answered with.
@@ -836,43 +829,30 @@ impl Peering {
     ) -> ExchangeOutcome {
         self.leadership
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .record_peer_exchange(peer, peer_epoch)
     }
 
     /// Fences this Lead Daemon when a higher lead epoch is observed.
     fn fence_if_higher(&self, higher: LeadEpoch) {
-        self.leadership
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .fence_if_higher(higher);
+        self.leadership.lock().fence_if_higher(higher);
     }
 
     /// Requires that this Daemon is a confirmed Lead Daemon before acting.
     pub(super) fn require_confirmed_lead(&self) -> Result<LeadEpoch, CallError> {
-        self.leadership
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .can_act()
-            .map_err(lead_refusal)
+        self.leadership.lock().can_act().map_err(lead_refusal)
     }
 
     /// Confirms this Lead Daemon by hand (`group lead --confirm`).
     pub(super) fn confirm_by_operator(&self) -> Result<LeadSnapshot, CallError> {
         self.leadership
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .confirm_by_operator()
             .map_err(lead_refusal)
     }
 
     /// Current Lead Daemon confirmation status (`group lead`).
     pub(super) fn lead_status(&self) -> Result<LeadSnapshot, CallError> {
-        self.leadership
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .status()
-            .map_err(lead_refusal)
+        self.leadership.lock().status().map_err(lead_refusal)
     }
 
     /// Builds a [`GroupMembershipContext`] for contribution hooks when this
@@ -897,10 +877,7 @@ impl Peering {
 
     /// Records an admitted Group member once confirmed.
     pub(super) fn on_member_added(&self, member: String) {
-        self.leadership
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .on_member_added(member);
+        self.leadership.lock().on_member_added(member);
     }
 
     /// Notifies contribution membership hooks after a Group member is admitted.
@@ -923,10 +900,7 @@ impl Peering {
     /// Records a removed Group member once confirmed.
     pub(super) fn on_member_removed(&self, member: &str) {
         self.directory.remove(member);
-        self.leadership
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .on_member_removed(member);
+        self.leadership.lock().on_member_removed(member);
         if self.services.group_membership_hooks.is_empty() {
             return;
         }
@@ -961,10 +935,7 @@ impl Peering {
                 None
             }
         };
-        let mut presenting = self
-            .presenting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut presenting = self.presenting.lock();
         if let Some(kept) = kept
             && (kept.certificate != presenting.certificate
                 || kept.revocations != presenting.revocations)

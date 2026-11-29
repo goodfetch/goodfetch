@@ -27,7 +27,9 @@
 //! sends.
 
 use std::fmt::Debug;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use bytestring::ByteString;
 use goodfetch_counted_work::{ParsedHtml, Row};
@@ -54,11 +56,7 @@ pub enum KeptFrom {
 pub struct KeptTree {
     reads: mpsc::Sender<Job>,
     /// Its owner until the first read starts it.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "one value taken in one step, never held across another lock or an `.await` (ADR 0060)"
-    )]
-    unstarted: Arc<std::sync::Mutex<Option<Unstarted>>>,
+    unstarted: Arc<Mutex<Option<Unstarted>>>,
 }
 
 /// A kept tree's owner, not started yet: its Run, the channel it will take
@@ -147,11 +145,7 @@ impl KeptTree {
     {
         // Taken in a statement of its own, so the lock is released before
         // the owner starts.
-        let unstarted = self
-            .unstarted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let unstarted = self.unstarted.lock().take();
         if let Some(unstarted) = unstarted {
             unstarted.start();
         }

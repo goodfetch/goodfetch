@@ -368,6 +368,17 @@ impl TaskStarter {
         self.token.is_cancelled()
     }
 
+    /// A handle that tells this owner's parent when a panic interrupts a
+    /// change to state this owner owns, ending the owner by its panic rule
+    /// (ADR 0148).
+    #[must_use]
+    pub fn state_owner(&self) -> crate::sync::StateOwner {
+        let panics = self.panics.clone();
+        crate::sync::StateOwner::new(move || {
+            panics.tell(crash_report::last_written().as_deref());
+        })
+    }
+
     /// Its blocking policy.
     pub fn policy(&self) -> BlockingPolicy {
         self.policy

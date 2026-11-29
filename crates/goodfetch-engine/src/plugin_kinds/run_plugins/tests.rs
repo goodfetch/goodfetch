@@ -374,7 +374,7 @@ fn start_direct(
     use goodfetch_confinement::deny_list::Places;
     use goodfetch_protocol::run::PluginRun;
 
-    struct RecordingPlugins(tokio::sync::Mutex<Vec<PluginRun>>);
+    struct RecordingPlugins(crate::sync::AsyncMutex<Vec<PluginRun>>);
 
     impl super::PluginRunRecorder for RecordingPlugins {
         fn record(&self, plugin: PluginRun) -> futures_util::future::BoxFuture<'_, ()> {
@@ -414,7 +414,7 @@ fn start_direct(
         local_app_data: None,
     });
     let run_id = RunId::parse("direct-run").unwrap();
-    let recorder = Arc::new(RecordingPlugins(tokio::sync::Mutex::new(Vec::new())));
+    let recorder = Arc::new(RecordingPlugins(crate::sync::AsyncMutex::new(Vec::new())));
 
     let (started, report_plugins) = goodfetch_test_support::runtime().block_on(async {
         let secrets = Secrets::new(
@@ -729,7 +729,7 @@ fn start_on_unconfining_host(
     use goodfetch_confinement::deny_list::Places;
     use goodfetch_protocol::run::PluginRun;
 
-    struct RecordingPlugins(tokio::sync::Mutex<Vec<PluginRun>>);
+    struct RecordingPlugins(crate::sync::AsyncMutex<Vec<PluginRun>>);
 
     impl super::PluginRunRecorder for RecordingPlugins {
         fn record(&self, plugin: PluginRun) -> futures_util::future::BoxFuture<'_, ()> {
@@ -772,7 +772,7 @@ fn start_on_unconfining_host(
         app_data: None,
         local_app_data: None,
     });
-    let recorder = Arc::new(RecordingPlugins(tokio::sync::Mutex::new(Vec::new())));
+    let recorder = Arc::new(RecordingPlugins(crate::sync::AsyncMutex::new(Vec::new())));
     let run_id = RunId::parse(&format!("reduced-{plugin_name}")).unwrap();
     goodfetch_test_support::runtime().block_on(async {
         let secrets = Secrets::new(

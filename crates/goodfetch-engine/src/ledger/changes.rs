@@ -15,7 +15,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Weak};
+
+use crate::sync::StaticMutex;
 
 use tokio::sync::broadcast;
 
@@ -45,8 +47,9 @@ impl Changes {
     /// ledger this process makes of that path, as SQLite keeps one state
     /// for a process's connections to one file.
     pub(super) fn of(path: &Path) -> Arc<Self> {
-        static FILES: Mutex<BTreeMap<PathBuf, Weak<Changes>>> = Mutex::new(BTreeMap::new());
-        let mut files = FILES.lock().unwrap_or_else(PoisonError::into_inner);
+        static FILES: StaticMutex<BTreeMap<PathBuf, Weak<Changes>>> =
+            StaticMutex::new(BTreeMap::new());
+        let mut files = FILES.lock();
         files.retain(|_, changes| changes.strong_count() > 0);
         if let Some(changes) = files.get(path).and_then(Weak::upgrade) {
             return changes;

@@ -23,7 +23,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
 use std::path::Path;
-use std::sync::PoisonError;
 use std::time::SystemTime;
 
 use goodfetch_counted_work::{CountedWork, Row};
@@ -66,11 +65,11 @@ impl Commits {
     }
 
     fn row(&self) -> Row {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.0.lock()
     }
 
     fn count_on(&self, row: Row) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = row;
+        *self.0.lock() = row;
     }
 }
 

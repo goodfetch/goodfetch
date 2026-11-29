@@ -27,7 +27,9 @@ use goodfetch_protocol::foxhound::crawl::CRAWL_MAX_STAGED_ENQUEUES;
 use goodfetch_protocol::foxhound::search::DATASET_SEARCH_INDEX;
 use goodfetch_protocol::foxhound::settings::DATASET_RECORDS;
 use goodfetch_protocol::run::RunId;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::sync::AsyncMutex as Mutex;
 
 use crate::crawl_run::CrawlRun;
 use crate::intake::Intake;
@@ -113,11 +115,7 @@ const JOINING: usize = 16;
 #[derive(Clone, Default)]
 pub(crate) struct Crawls {
     live: Arc<Mutex<BTreeMap<RunId, Live>>>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "short in-memory PartitionRouter map lock held across no await, outside loom"
-    )]
-    routers: Arc<std::sync::Mutex<BTreeMap<RunId, Arc<dyn PartitionRouter>>>>,
+    routers: Arc<crate::sync::Mutex<BTreeMap<RunId, Arc<dyn PartitionRouter>>>>,
 }
 
 /// Whether the crawl `run` keeps Records, its `dataset.records` (ADR 0138):
@@ -198,19 +196,12 @@ impl Crawls {
 
     /// Registers a [`PartitionRouter`] for `run_id` so a resume re-attaches it.
     pub(crate) fn register_router(&self, run_id: RunId, router: Arc<dyn PartitionRouter>) {
-        self.routers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(run_id, router);
+        self.routers.lock().insert(run_id, router);
     }
 
     /// Looks up the registered [`PartitionRouter`] for `run_id`, if any.
     pub(crate) fn router(&self, run_id: &RunId) -> Option<Arc<dyn PartitionRouter>> {
-        self.routers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(run_id)
-            .cloned()
+        self.routers.lock().get(run_id).cloned()
     }
 
     /// What adds to the live crawl `run_id`, if this engine runs it.

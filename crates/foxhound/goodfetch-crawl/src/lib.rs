@@ -46,6 +46,7 @@ mod servable;
 mod serving;
 mod staging;
 mod start;
+mod sync;
 mod tier_choice;
 mod tier_race;
 mod work_items;

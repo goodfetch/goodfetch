@@ -66,12 +66,17 @@ impl Entropy {
 /// forks an `Entropy` of its own from, in the order they ask. Clones share
 /// the stream.
 #[derive(Clone, Debug)]
-pub struct RunEntropy(Arc<tokio::sync::Mutex<Entropy>>);
+pub struct RunEntropy(Arc<crate::sync::AsyncMutex<Entropy>>);
 
 impl RunEntropy {
     /// The entropy of a Run whose stream is `stream`.
     pub fn new(stream: Entropy) -> Self {
-        Self(Arc::new(tokio::sync::Mutex::new(stream)))
+        Self(Arc::new(crate::sync::AsyncMutex::new(stream)))
+    }
+
+    /// As [`Self::new`], binding the stream lock to `owner` (ADR 0148).
+    pub fn owned(stream: Entropy, owner: crate::sync::StateOwner) -> Self {
+        Self(Arc::new(crate::sync::AsyncMutex::owned(stream, owner)))
     }
 
     /// An `Entropy` of its own for one of the Run's owners, forked from the

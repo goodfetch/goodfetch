@@ -18,7 +18,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use std::time::SystemTime;
 
@@ -663,7 +663,7 @@ impl Stores {
                 work,
             )
             .watching(governor.sample(cache_folder), governor.storage()),
-            recordings: Recordings::default(),
+            recordings: Recordings::owned(owner.state_owner()),
             run_index: RunIndex::of(home.run_index(version), version, vfs.clone(), connections),
             ledger: Ledger::at(home.usage_ledger(), vfs),
             owner,
@@ -799,6 +799,7 @@ impl EngineContext {
             plugin_shim,
             masks,
         } = host;
+        let engine_owner = stores.owner.state_owner();
         Self {
             stores: Arc::new(stores),
             home,
@@ -812,26 +813,26 @@ impl EngineContext {
                 person,
                 zone,
                 display,
-                entropy: Mutex::new(entropy),
+                entropy: Mutex::owned(entropy, engine_owner.clone()),
                 places: places.map(Arc::new),
                 daemon,
-                peer_link: Mutex::new(None),
+                peer_link: Mutex::owned(None, engine_owner.clone()),
                 control_stores,
                 events,
                 metrics,
                 governor,
                 sigterm_is_removal,
-                erasure: Mutex::new(None),
+                erasure: Mutex::owned(None, engine_owner.clone()),
                 has_group_router: AtomicBool::new(false),
-                group_router: Mutex::new(None),
-                group_peer: Mutex::new(None),
+                group_router: Mutex::owned(None, engine_owner.clone()),
+                group_peer: Mutex::owned(None, engine_owner.clone()),
                 peer_extensions,
                 group_membership_hooks,
                 notifier,
                 secrets,
-                local_dispatcher: Mutex::new(None),
-                runs_handle: Mutex::new(None),
-                live_view_handle: Arc::new(Mutex::new(None)),
+                local_dispatcher: Mutex::owned(None, engine_owner.clone()),
+                runs_handle: Mutex::owned(None, engine_owner.clone()),
+                live_view_handle: Arc::new(Mutex::owned(None, engine_owner)),
                 websub,
                 plugin_index_trust_root,
                 plugin_attestation_trust_root,
@@ -1106,7 +1107,6 @@ impl EngineContext {
             .held
             .peer_link
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .replace(HeldPeerLink { owner: link, state });
         if let Some(before) = before {
             before.owner.cancel();
@@ -1118,7 +1118,6 @@ impl EngineContext {
         self.held
             .peer_link
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .and_then(|held| Arc::clone(&held.state).downcast::<T>().ok())
     }
@@ -1126,12 +1125,7 @@ impl EngineContext {
     /// Stops the tasks of the Daemon group's peer link, if an owner of them
     /// is held: once this answers, they have ended.
     pub(crate) async fn stop_peer_link(&self) {
-        let held = self
-            .held
-            .peer_link
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let held = self.held.peer_link.lock().take();
         if let Some(link) = held {
             link.owner.stop().await;
         }
@@ -1140,11 +1134,7 @@ impl EngineContext {
     /// A draw of 64 random bits from the handlers' own stream of the
     /// engine's entropy (ADR 0059), such as the random part of a ULID.
     pub fn draw_u64(&self) -> u64 {
-        self.held
-            .entropy
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .next_u64()
+        self.held.entropy.lock().next_u64()
     }
 
     /// The user's store `kind`, which a contribution declared with
@@ -1210,11 +1200,7 @@ impl EngineContext {
     /// Registers or clears the Daemon group Client router (ADR 0055).
     pub(crate) fn set_group_router(&self, router: Option<Arc<dyn GroupRouter>>) {
         let present = router.is_some();
-        *self
-            .held
-            .group_router
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = router;
+        *self.held.group_router.lock() = router;
         self.held.has_group_router.store(present, Ordering::Release);
     }
 
@@ -1223,31 +1209,19 @@ impl EngineContext {
         if !self.has_group_router() {
             return None;
         }
-        self.held
-            .group_router
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.held.group_router.lock().clone()
     }
 
     /// Registers or clears the public Daemon group peer handle (ADR 0054/0087).
     pub(crate) fn set_group_peer(&self, peer: Option<Arc<dyn GroupPeer>>) {
-        *self
-            .held
-            .group_peer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = peer;
+        *self.held.group_peer.lock() = peer;
     }
 
     /// The running Daemon group peer handle, if this engine belongs to a Daemon
     /// group.
     #[must_use]
     pub fn group_peer(&self) -> Option<Arc<dyn GroupPeer>> {
-        self.held
-            .group_peer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.held.group_peer.lock().clone()
     }
 
     /// The contribution-registered peer-link extension handlers.
@@ -1265,30 +1239,17 @@ impl EngineContext {
     /// Registers the local RPC dispatcher used to execute forwarded unary peer
     /// calls on the owning Group member (ADR 0055).
     pub(crate) fn set_local_dispatcher(&self, dispatcher: Option<Arc<dyn LocalDispatcher>>) {
-        *self
-            .held
-            .local_dispatcher
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = dispatcher;
+        *self.held.local_dispatcher.lock() = dispatcher;
     }
 
     /// The local RPC dispatcher, if wired.
     pub(crate) fn local_dispatcher(&self) -> Option<Arc<dyn LocalDispatcher>> {
-        self.held
-            .local_dispatcher
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.held.local_dispatcher.lock().clone()
     }
 
     /// Stores the engine's `Runs` registry handle for group peer handlers.
     pub(crate) fn set_runs_handle<T: Send + Sync + 'static>(&self, handle: Option<Arc<T>>) {
-        *self
-            .held
-            .runs_handle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) =
-            handle.map(|h| h as Arc<dyn std::any::Any + Send + Sync>);
+        *self.held.runs_handle.lock() = handle.map(|h| h as Arc<dyn std::any::Any + Send + Sync>);
     }
 
     /// Retrieves the engine's `Runs` registry handle as `T`.
@@ -1296,18 +1257,13 @@ impl EngineContext {
         self.held
             .runs_handle
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .and_then(|held| Arc::clone(held).downcast::<T>().ok())
     }
 
     /// Stores the Daemon's `LiveView` driver handle for group peer handlers.
     pub(crate) fn set_live_view_handle<T: Send + Sync + 'static>(&self, handle: Option<Arc<T>>) {
-        *self
-            .held
-            .live_view_handle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) =
+        *self.held.live_view_handle.lock() =
             handle.map(|h| h as Arc<dyn std::any::Any + Send + Sync>);
     }
 
@@ -1316,7 +1272,6 @@ impl EngineContext {
         self.held
             .live_view_handle
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .and_then(|held| Arc::clone(held).downcast::<T>().ok())
     }
@@ -1334,62 +1289,25 @@ impl EngineContext {
     /// `Runs`, `Events`, `Peering`, or `EngineContext` alive past shutdown.
     pub(crate) fn clear_runtime_handles(&self) {
         self.held.has_group_router.store(false, Ordering::Release);
-        *self
-            .held
-            .group_router
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        *self
-            .held
-            .group_peer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        *self
-            .held
-            .local_dispatcher
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        *self
-            .held
-            .runs_handle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        *self
-            .held
-            .live_view_handle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        *self
-            .held
-            .erasure
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        *self
-            .held
-            .peer_link
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self.held.group_router.lock() = None;
+        *self.held.group_peer.lock() = None;
+        *self.held.local_dispatcher.lock() = None;
+        *self.held.runs_handle.lock() = None;
+        *self.held.live_view_handle.lock() = None;
+        *self.held.erasure.lock() = None;
+        *self.held.peer_link.lock() = None;
         self.ledger().set_authority(None);
     }
 
     /// Registers or clears the Daemon group erasure broadcaster (ADR 0055).
     pub(crate) fn set_erasure_broadcaster(&self, broadcaster: Option<Arc<dyn ErasureBroadcaster>>) {
-        *self
-            .held
-            .erasure
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = broadcaster;
+        *self.held.erasure.lock() = broadcaster;
     }
 
     /// Broadcasts `target` to every Group member if this engine belongs to a
     /// Daemon group; a no-op outside a group.
     pub(crate) async fn broadcast_erasure(&self, target: ErasureTarget) -> Result<(), CallError> {
-        let broadcaster = self
-            .held
-            .erasure
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let broadcaster = self.held.erasure.lock().clone();
         if let Some(broadcaster) = broadcaster {
             broadcaster.broadcast(target).await?;
         }
@@ -1413,16 +1331,16 @@ impl EngineContext {
         &self,
         token_sha256: &str,
     ) -> Result<Option<String>, CallError> {
-        let broadcaster = self
-            .held
-            .erasure
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let broadcaster = self.held.erasure.lock().clone();
         match broadcaster {
             Some(broadcaster) => broadcaster.check_named_token(token_sha256.to_owned()).await,
             None => Ok(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn masks(&self) -> &Masks {
+        &self.held.masks
     }
 
     /// Records the Daemon's bound HTTP listener origin (such as

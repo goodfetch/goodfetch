@@ -981,7 +981,7 @@ struct RecordingStorageNotifier {
 
 impl RecordingStorageNotifier {
     fn sent(&self) -> Vec<crate::notification::EngineNotification> {
-        self.sent.lock().unwrap().clone()
+        self.sent.lock().clone()
     }
 }
 
@@ -993,7 +993,7 @@ impl crate::notification::NotificationDispatcher for RecordingStorageNotifier {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
         let sent = Arc::clone(&self.sent);
         Box::pin(async move {
-            sent.lock().unwrap().push(notification);
+            sent.lock().push(notification);
             true
         })
     }

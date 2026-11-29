@@ -1248,7 +1248,7 @@ struct RecordingNotifier {
 
 impl RecordingNotifier {
     fn sent(&self) -> Vec<crate::notification::EngineNotification> {
-        self.sent.lock().unwrap().clone()
+        self.sent.lock().clone()
     }
 }
 
@@ -1258,7 +1258,7 @@ impl crate::notification::NotificationDispatcher for RecordingNotifier {
         _context: crate::EngineContext,
         notification: crate::notification::EngineNotification,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
-        self.sent.lock().unwrap().push(notification);
+        self.sent.lock().push(notification);
         Box::pin(async { true })
     }
 }

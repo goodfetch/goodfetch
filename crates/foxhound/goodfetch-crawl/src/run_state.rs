@@ -338,7 +338,7 @@ pub(crate) struct RunState {
     /// has not heard yet: no page waits for one (#2168). Only `&mut self`
     /// reaches them, so their lock is never contended: it only lets a
     /// shared Run state cross threads.
-    claims: tokio::sync::Mutex<FuturesUnordered<Claim>>,
+    claims: crate::sync::AsyncMutex<FuturesUnordered<Claim>>,
     /// The work items leased whose request needs the browser and waits
     /// for a Session of the browser client to have room, or for a
     /// browser-page place, in the order they were leased (#2178).
@@ -360,6 +360,7 @@ impl RunState {
     /// counts its requests on from `tally`, what is still the run file's
     /// read and written through `stored`, holding its pending work items
     /// `whole` when they fit within the Run's memory budget.
+    #[cfg(test)]
     pub(crate) fn new(
         pool: SessionPool,
         choices: TierChoices,
@@ -374,7 +375,29 @@ impl RunState {
             stored,
             kept: Kept::new(whole),
             revisits: RevisitTracker::from_opened(revisits),
-            claims: tokio::sync::Mutex::new(FuturesUnordered::new()),
+            claims: crate::sync::AsyncMutex::new(FuturesUnordered::new()),
+            undrawn: VecDeque::new(),
+            escalations: BTreeMap::new(),
+            transport_refusals: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn owned(
+        pool: SessionPool,
+        choices: TierChoices,
+        (tally, whole, revisits): Opening,
+        stored: Stored,
+        owner: goodfetch_engine::sync::StateOwner,
+    ) -> Self {
+        Self {
+            pool,
+            learned: Learned::from(choices),
+            latencies: Latencies::default(),
+            tally: Arc::new(tally),
+            stored,
+            kept: Kept::new(whole),
+            revisits: RevisitTracker::from_opened(revisits),
+            claims: crate::sync::AsyncMutex::owned(FuturesUnordered::new(), owner),
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),

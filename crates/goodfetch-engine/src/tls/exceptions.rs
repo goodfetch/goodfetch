@@ -25,13 +25,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::sync::AsyncMutex as Mutex;
 use goodfetch_protocol::audit::{Actor, CERTIFICATE_ANY_USED, CERTIFICATE_PINNED};
 use goodfetch_protocol::catalog::SharedTypeValue;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::tls::{CERTIFICATE_CHANGED, CertificateChangedDetails, CertificateFailure};
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
 use super::InvalidDomain;
 use crate::audit::{AuditLog, Origin};
@@ -191,12 +191,21 @@ impl CertificateExceptions {
                 .insert(domain, entry)
                 .map_err(|host_name::NoHost(domain)| InvalidDomain { domain })?;
         }
+        let run = match reached.state_owner() {
+            Some(owner) => Arc::new(Mutex::owned(RunState::default(), owner)),
+            None => Arc::default(),
+        };
         Ok(Self {
             listed,
             book: Some(book),
             reached,
-            run: Arc::default(),
+            run,
         })
+    }
+
+    /// The owner bound to this Run's certificate exceptions, if any.
+    pub(crate) fn state_owner(&self) -> Option<crate::sync::StateOwner> {
+        self.reached.state_owner()
     }
 
     /// The entry of `host`'s most specific listed domain.

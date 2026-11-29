@@ -46,12 +46,7 @@ fn session(id: &str) -> SessionId {
 }
 
 fn kept_count(sessions: &SessionTransports) -> usize {
-    sessions
-        .built
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .transports
-        .len()
+    sessions.built.lock().transports.len()
 }
 
 /// After the last Session holding a local source closes, the tier holds no

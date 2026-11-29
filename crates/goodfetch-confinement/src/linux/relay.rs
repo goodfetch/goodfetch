@@ -55,8 +55,12 @@ pub(crate) fn bring_up_loopback() -> io::Result<()> {
     ifr.ifr_ifru.ifru_flags = i16::try_from(libc::IFF_UP | libc::IFF_LOOPBACK | libc::IFF_RUNNING)
         .expect("invariant: IFF_UP|IFF_LOOPBACK|IFF_RUNNING fits i16");
 
+    // `libc::Ioctl` is `c_ulong` on glibc and `c_int` on musl while
+    // `SIOCSIFFLAGS` (`0x8914`) is `c_ulong` in `libc` on Linux.
+    let request = libc::Ioctl::try_from(libc::SIOCSIFFLAGS)
+        .expect("invariant: SIOCSIFFLAGS fits libc::Ioctl");
     // SAFETY: `ifr` is initialized and valid for `SIOCSIFFLAGS` on `sock`.
-    let rc = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFFLAGS, &raw mut ifr) };
+    let rc = unsafe { libc::ioctl(sock.as_raw_fd(), request, &raw mut ifr) };
     if rc == -1 {
         return Err(io::Error::last_os_error());
     }

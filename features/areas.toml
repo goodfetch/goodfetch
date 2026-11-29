@@ -895,6 +895,13 @@ number = 4
 kind = "error"
 prefix = "secret_"
 
+# Area 4's Exposed Daemon first-time setup (#668, ADR 0049): the Error code
+# refusing calls until `daemon.setup` completes.
+[[area]]
+number = 4
+kind = "error"
+prefix = "setup_required"
+
 # Area 4's session export bundles (#663): the Error code an import fails
 # with when a bundle does not open, and the format of what one holds.
 [[area]]

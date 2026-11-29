@@ -19,6 +19,10 @@
 //!
 //! The relay is a translation point (ADR 0127): how the site's handshake
 //! failed becomes the `certificate_invalid` failure [`failure_of`] names.
+//!
+//! Size: one concern — the terminating relay's BoringSSL handshake (mirroring
+//! the browser's ClientHello, verifying the site's chain before presenting any
+//! client certificate, and accepting the browser leg with the chosen protocol).
 
 use std::collections::VecDeque;
 use std::io;

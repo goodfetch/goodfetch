@@ -11835,6 +11835,16 @@
       ]
     },
     {
+      "id": "setting:fetch.backend_capabilities",
+      "kind": "setting",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:fetch.block_classification",
       "kind": "setting",
       "area": 5,

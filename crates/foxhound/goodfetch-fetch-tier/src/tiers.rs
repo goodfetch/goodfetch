@@ -1110,6 +1110,26 @@ impl FetchTiers {
         Ok(())
     }
 
+    /// Checks that every Fetch backend capability required by
+    /// `fetch.backend_capabilities` is proved before the crawl Run starts
+    /// (ADR 0033; spec #597, issue 1124).
+    ///
+    /// # Errors
+    ///
+    /// `capability_unavailable` when any required capability is unproved,
+    /// failed, or missing.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe. Reads Plugin store metadata without mutating any state.
+    pub async fn check_backend_capabilities(
+        settings: &Resolved,
+        home: &goodfetch_engine::home::Home,
+        blocking: &goodfetch_engine::tasks::BlockingThreads,
+    ) -> Result<(), CallError> {
+        backend::check_required_capabilities(settings, home, blocking).await
+    }
+
     /// Starts reading what the formats of `run`'s served documents take
     /// beside their markup, once the engine's pages were handed over
     /// ([`BrowserPages::prepare_served_formats`]): a crawl whose pages read

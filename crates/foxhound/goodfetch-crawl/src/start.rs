@@ -816,7 +816,7 @@ async fn start_with_options(
     let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
     labels.sends_from_login_pools(settings.resolved())?;
     let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
-    FetchTiers::check(settings.resolved(), &labels.settings)?;
+    check_fetch_tiers(settings.resolved(), &labels.settings, &context).await?;
     sinks.check(settings.resolved(), datasets.declarations(), &own_sinks)?;
     let unpacked = UnpackedPartitionOptions::from_option(partition_options);
     let invariants = Invariants::of_settings(
@@ -1244,6 +1244,22 @@ async fn record_label_trap_links_off(
             "the Label-level trap-links switch-off was not recorded in the Audit log"
         );
     }
+}
+
+/// Validates `fetch.*` settings and any proved capabilities required by
+/// `fetch.backend_capabilities` (ADRs 0020 and 0033; issue 1124).
+async fn check_fetch_tiers(
+    settings: &Resolved,
+    labels: &goodfetch_fetch_tier::LabelSettings,
+    context: &CallContext,
+) -> Result<(), CallError> {
+    FetchTiers::check(settings, labels)?;
+    FetchTiers::check_backend_capabilities(
+        settings,
+        context.engine().home(),
+        &context.engine().owner().blocking_threads(),
+    )
+    .await
 }
 
 /// Starts delivery for a newly created crawl Run after applying its Limits.

@@ -14,24 +14,33 @@ use goodfetch_engine::client::Client;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::framing::Received;
+use goodfetch_engine::home::Home;
 use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::plugin_host::instance::{CallFailure, CallOptions, PluginInstance};
+use goodfetch_engine::plugin_index::PluginIndexStore;
 use goodfetch_engine::plugin_kinds::run_plugins::{RunKindPlugin, StartError};
 use goodfetch_engine::plugin_kinds::{Accounts, Failure, PluginCall, call_sdk_handler};
+use goodfetch_engine::plugin_store::PluginStore;
 use goodfetch_engine::run::accounts::RunAccounts;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::tasks::BlockingThreads;
 use goodfetch_engine::{CallError, named};
 use goodfetch_page::BrowserRun;
 use goodfetch_protocol::catalog::OperationClass;
 use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::foxhound::fetch::{
-    FETCH_BACKEND, FETCH_BACKEND_KIND, FETCH_BACKEND_UNAVAILABLE, FETCH_HANDLER_FAILED, FETCH_KIND,
-    FETCH_REQUEST, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, FetchRequestParams,
-    FetchRequestResult,
+    FETCH_BACKEND, FETCH_BACKEND_CAPABILITIES, FETCH_BACKEND_KIND, FETCH_BACKEND_UNAVAILABLE,
+    FETCH_HANDLER_FAILED, FETCH_KIND, FETCH_REQUEST, FetchBackendUnavailableDetails,
+    FetchHandlerFailedDetails, FetchRequestParams, FetchRequestResult,
 };
+use goodfetch_protocol::page::access_mode::BROWSER_ACCESS_MODE;
 use goodfetch_protocol::plugin::net::{NetFetchBody, NetFetchHeader};
+use goodfetch_protocol::result_document::Outcome;
 use goodfetch_protocol::run::PluginConfinement;
+use goodfetch_protocol::settings::{
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer,
+};
 
 use crate::driver::{
     Body, CallFailure as DriverCallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
@@ -472,6 +481,157 @@ pub(crate) fn validate_name(name: &str) -> Result<(), &'static str> {
         return Err("must name a Fetch backend Plugin or registered handler with no path in it");
     }
     Ok(())
+}
+
+/// Name of the Fetch backend conformance suite in recorded `ConformanceResult`
+/// entries (`conformance/fetch-backend/cases.toml`).
+const FETCH_BACKEND_SUITE: &str = "fetch-backend";
+
+/// Verifies that every capability listed in `fetch.backend_capabilities` is
+/// proved before a crawl Run starts (ADR 0033; spec #597, issue 1124).
+///
+/// When `fetch.backend` names a Plugin, each required capability must be
+/// recorded as [`Outcome::Proved`] in its `fetch-backend` conformance result
+/// (preferring local `plugin test` results over the signed Plugin index).
+/// When `fetch.backend` is unset, the engine's own client supplies `http2` and
+/// `proxies`, and `tls_impersonation` only under `access.mode: stealth`.
+///
+/// # Errors
+///
+/// `capability_unavailable` naming `fetch.backend_capabilities` when any
+/// required capability is unproved, failed, or missing.
+///
+/// # Cancel safety
+///
+/// Cancel safe. Reads Plugin store metadata without mutating any state.
+pub(crate) async fn check_required_capabilities(
+    settings: &Resolved,
+    home: &Home,
+    blocking: &BlockingThreads,
+) -> Result<(), CallError> {
+    let required: Vec<String> = settings
+        .value(&FETCH_BACKEND_CAPABILITIES)
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if required.is_empty() {
+        return Ok(());
+    }
+    let layer = settings
+        .effective(&FETCH_BACKEND_CAPABILITIES)
+        .map_or(SettingsLayer::Run, |effective| effective.layer);
+    let backend_name = settings.value(&FETCH_BACKEND).as_str().map(str::to_owned);
+    let Some(backend) = backend_name else {
+        let stealth = settings.value(&BROWSER_ACCESS_MODE).as_str() == Some("stealth");
+        for capability in required {
+            if capability == "tls_impersonation" && !stealth {
+                return Err(unproved_capability_error(
+                    None,
+                    &capability,
+                    None,
+                    layer,
+                    "set `browser.access_mode: stealth` or choose a Fetch backend whose `tls_impersonation` capability is proved",
+                ));
+            }
+        }
+        return Ok(());
+    };
+
+    let plugins_dir = home.plugins();
+    let index_dir = home.plugin_index();
+    let lookup_name = backend.clone();
+    let outcomes = blocking
+        .run(move || fetch_backend_outcomes(&plugins_dir, &index_dir, &lookup_name))
+        .await;
+
+    for capability in required {
+        let outcome = outcomes
+            .as_ref()
+            .and_then(|map| map.get(&capability).copied());
+        if outcome != Some(Outcome::Proved) {
+            let fix = format!(
+                "run `goodfetch-foxhound plugin test {backend}` to prove `{capability}` or remove `{capability}` from `fetch.backend_capabilities`"
+            );
+            return Err(unproved_capability_error(
+                Some(&backend),
+                &capability,
+                outcome,
+                layer,
+                &fix,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reads the `fetch-backend` capability outcomes for an installed Fetch
+/// backend Plugin, preferring local `plugin test` results over index results.
+fn fetch_backend_outcomes(
+    plugins_dir: &std::path::Path,
+    index_dir: &std::path::Path,
+    name: &str,
+) -> Option<std::collections::BTreeMap<String, Outcome>> {
+    let installed = PluginStore::new(plugins_dir.to_path_buf())
+        .resolve(name, &FETCH_KIND)
+        .ok()?;
+    if let Some(local) = installed
+        .conformance
+        .iter()
+        .find(|result| result.suite == FETCH_BACKEND_SUITE)
+    {
+        return Some(local.capabilities.clone());
+    }
+    let digest = installed.digest.as_deref()?;
+    let bundle = PluginIndexStore::new(index_dir.to_path_buf())
+        .load_bundle()
+        .ok()
+        .flatten()?;
+    let entry = bundle
+        .payload
+        .plugins
+        .iter()
+        .find(|entry| entry.name == name && entry.digest == digest)?;
+    entry
+        .conformance
+        .iter()
+        .find(|result| result.suite == FETCH_BACKEND_SUITE)
+        .map(|result| result.capabilities.clone())
+}
+
+fn unproved_capability_error(
+    backend: Option<&str>,
+    capability: &str,
+    outcome: Option<Outcome>,
+    layer: SettingsLayer,
+    fix: &str,
+) -> CallError {
+    let status = match outcome {
+        Some(Outcome::Failed) => "failed",
+        Some(Outcome::Proved) => "proved",
+        Some(Outcome::Unproved) | None => "unproved",
+    };
+    let subject = match backend {
+        Some(name) => format!("Fetch backend `{name}`"),
+        None => "the engine's HTTP client".to_owned(),
+    };
+    CallError::new(
+        &CAPABILITY_UNAVAILABLE,
+        format!(
+            "The Run requires Fetch backend capability `{capability}` in {}, but {subject} reports it as `{status}`: {fix}.",
+            named::setting(FETCH_BACKEND_CAPABILITIES.name),
+        ),
+        &CapabilityUnavailableDetails {
+            key: FETCH_BACKEND_CAPABILITIES.name.to_owned(),
+            layer,
+            kind: capability.to_owned(),
+            fix: fix.to_owned(),
+        },
+    )
 }
 
 /// Builds `fetch_handler_failed` for a process Plugin whose answer could not be

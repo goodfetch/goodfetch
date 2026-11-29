@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{EngineInstance, Form, Surface};
+use goodfetch_protocol::connection::{DaemonEndpoint, EngineInstance, Form, Surface};
 use goodfetch_protocol::events::EventsSubscribeParams;
 use goodfetch_protocol::governor::GovernorLevel;
 use goodfetch_protocol::group::{
@@ -705,6 +705,97 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
         lv_owner_b.stop().await;
         lv_owner_c.stop().await;
         member_a_owner.stop().await;
+        lead_owner.stop().await;
+    });
+}
+
+/// A Run owned directly by the Lead Daemon (`RunOwner::Daemon(_)`) resolves to
+/// Lead's own route on `lookup_run_owner`, and forwarding a newly placed
+/// `run.start` caches that route so an immediate follow-up call forwards to
+/// the placed owner before any async Run index report arrives.
+///
+/// Covers: story:3-109, story:3-110
+#[test]
+fn lead_lookup_routes_lead_owned_daemon_run_and_caches_placed_start() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let disp_b = RecordingDispatcher::new("member-b");
+        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_b = spawn_member(
+            &lead,
+            "member-b",
+            clock,
+            PeerServices {
+                local_dispatcher: Some(Arc::clone(&disp_b) as Arc<dyn LocalDispatcher>),
+                ..PeerServices::default()
+            },
+        )
+        .await;
+
+        // 1. A Run recorded in Lead's Run index with `RunOwner::Daemon(_)`
+        //    (how Lead's own local Runs are indexed) resolves to Lead.
+        let lead_run = RunId::parse("run-on-lead").unwrap();
+        let mut lead_row = index_row(lead_run.as_str(), "lead");
+        lead_row.owner = Some(RunOwner::Daemon(DaemonEndpoint::Tcp(
+            "127.0.0.1:7600".parse().unwrap(),
+        )));
+        lead_index.write(lead_row).await.unwrap();
+
+        let looked_up = member_a
+            .peering
+            .lookup_run_owner(&lead_run, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            looked_up.as_ref().map(|r| r.member.as_str()),
+            Some("lead"),
+            "worker lookup of a Run owned by Lead's local Daemon must route to `lead`"
+        );
+
+        // 2. Forwarding a newly placed `run.start` to `member-b` caches its
+        //    route so an immediate follow-up call forwards to `member-b` even
+        //    before `member-b` has reported the Run to Lead's Run index.
+        let placed_run = RunId::parse("run-placed-b").unwrap();
+        let start_call = ForwardedCall {
+            id: RequestId::Number(1),
+            method: "run.start".to_owned(),
+            params_raw: Some(json!({ "run_id": placed_run.as_str() }).to_string()),
+            surface: Surface::Cli,
+            form: Form::Catalog,
+            behind_gateway: false,
+            answers_as_a_person: false,
+        };
+        let placement = PlacementRequest {
+            receiving_member: "member-a".to_owned(),
+            group_member: Some("member-b".to_owned()),
+            ..PlacementRequest::default()
+        };
+        let started = member_a
+            .peering
+            .route_unary_call(start_call, Some(placed_run.clone()), Some(placement))
+            .await
+            .unwrap();
+        assert!(matches!(started, RoutedCall::Forwarded(_)));
+
+        let follow_up = sample_progress_call(
+            &placed_run,
+            "00-11111111111111111111111111111111-2222222222222222-01",
+        );
+        let routed = member_a
+            .peering
+            .route_unary_call(follow_up, Some(placed_run.clone()), None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(routed, RoutedCall::Forwarded(_)),
+            "follow-up call immediately after placed run.start must forward to placed owner"
+        );
+        assert_eq!(disp_b.calls.load(Ordering::Relaxed), 2);
+
+        drop(member_b);
+        drop(member_a);
         lead_owner.stop().await;
     });
 }

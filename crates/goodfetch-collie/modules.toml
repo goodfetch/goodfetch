@@ -11,6 +11,7 @@ executable = ["deploy_templates", "engine_choice", "linked", "pins", "plugin_sui
 linked = ["composition", "engine_choice", "pins", "runtime", "trace_context"]
 pins = []
 plugin_suites = []
+readme_doctests = []
 runtime = []
 sample = []
 testing = ["collie", "engine_choice", "linked"]

@@ -1,8 +1,8 @@
 #:schema ./journey.schema.json
 # Crawl configured from a prompt (AI-16), area 9's Foxhound spec (#603). The
 # variants it makes proved, and the tickets that make each one proved:
-# - cli, mcp-stdio, mcp-http: `run.crawl_from_prompt` (#1127) and its CLI and
-#   MCP projection (area 11, spec #604).
+# - cli, mcp-stdio, mcp-http: `run.crawl_from_prompt` and its CLI projection
+#   (#1717), plus its MCP projection (area 11, spec #604).
 id = "J-154"
 title = "Configure a crawl from a prompt, review it, then run it"
 goal = """

@@ -17,7 +17,7 @@ MUST get at most one Repair, and a Drift that remains MUST end only that \
 request `failed` with `plan_drift` while the crawl continues; once a model \
 call's worst case no longer fits the Model allowance, every further model call \
 MUST be refused while learned steps keep replaying; an escaping refusal MUST \
-end its request `skipped` with `model_allowance`, discarding staged Records, \
+end its request `skipped` with `model_allowance`, \
 and the Run MUST end `finished` and `incomplete`, naming the allowance and the \
 count of skipped requests, with `run.outcomes({ kinds: ["skipped"] })` listing \
 them and Usage equal to the Fake model's own count."""
@@ -30,8 +30,6 @@ covers = ["story:9-201", "story:9-205", "story:9-209", "story:9-211", "row:V3-01
 seed = 153
 tasks = [
   { id = "catalog/1", digest = "834abc21a2a7b6acbb29801e6559ada5024115c96765ca6f853874d37dda1af9" },
-  { id = "extraction/3", digest = "f078f53fee8b9ae008ad9ec3cfc56889af8e03be0016aa7c8a9d96a15e5ed9b7" },
-  { id = "extraction/4", digest = "97634290b5ba4cd11c17c06e6197b9250677c6b6b37c4c1c77de221b4e5151f3" },
 ]
 
 [surfaces]

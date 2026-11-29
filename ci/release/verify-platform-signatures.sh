@@ -89,8 +89,21 @@ if [[ -d "$chromium_dir" ]]; then
       stapler_ok=true
     fi
     # ADR 0039: `allow-jit` is allowed only on renderer and GPU helpers, never on
-    # the main `.app` bundle or other binaries.
+    # the main `.app` bundle or any other nested helper binary.
     allow_jit_outside_helpers=$(has_allow_jit "$app")
+    if [[ "$allow_jit_outside_helpers" == "false" && -d "$app/Contents" ]]; then
+      while IFS= read -r -d '' helper; do
+        case "$(basename "$helper")" in
+          *"Helper (Renderer).app"|*"Helper (GPU).app") ;;
+          *)
+            if [[ "$(has_allow_jit "$helper")" == "true" ]]; then
+              allow_jit_outside_helpers=true
+              break
+            fi
+            ;;
+        esac
+      done < <(find "$app/Contents" -type d -name '*.app' -print0 2>/dev/null || true)
+    fi
     app_entries=$(jq -cn \
       --argjson arr "$app_entries" \
       --arg target "$(basename "$(dirname "$app")")" \

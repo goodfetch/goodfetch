@@ -184,10 +184,20 @@ jobs:
         uses: ./.github/actions/xtask # zizmor: ignore[self-repository] actionlint lacks the $/ form
       - name: Install gitleaks
         run: ci/host/gitleaks.sh
-      - name: Stage release installers into assets
+      - name: Stage release installers and Clean-up rules into assets
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.validate-version.outputs.version }}
         run: |
           cp install/collie.sh install/collie.ps1 install/foxhound.sh install/foxhound.ps1 \
             target/release-packaged/assets/
+          release_line="${RELEASE_VERSION%%-*}"
+          release_line="${release_line%.*}"
+          cargo run --quiet --locked --bin xtask -- release pin-clean-up-rules \
+            --line "$release_line" \
+            --registry https://ghcr.io \
+            --out-assets target/release-packaged/assets \
+            --out-notes target/release-packaged/clean-up-rules-notes.md
           cargo run --quiet --locked --bin xtask -- release assets \
             --folder target/release-packaged/assets
       - name: Install cosign for keyless Sigstore signatures
@@ -507,6 +517,10 @@ jobs:
           fi
           {
             printf 'Goodfetch Collie and Goodfetch Foxhound v%s.\n\n' "$RELEASE_VERSION"
+            if [[ -f target/release-attested/clean-up-rules-notes.md ]]; then
+              cat target/release-attested/clean-up-rules-notes.md
+              printf '\n'
+            fi
             printf '## Sizes\n\n'
             cat target/release-size-table/release-size-table.md
             if [[ -f target/cloud-run-notes/candidate-notes.md ]]; then
@@ -525,7 +539,8 @@ jobs:
             --title "v${RELEASE_VERSION}" \
             --notes-file target/release-notes.md \
             target/release-attested/assets/* \
-            target/release-attested/wheels/*.whl
+            target/release-attested/wheels/*.whl \
+            target/release-attested/wheels/*.whl.sigstore.json
 
   publish-crates:
     name: publish-crates

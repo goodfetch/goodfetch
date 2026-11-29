@@ -289,6 +289,13 @@ fn only_signing_jobs_use_release_environment_and_run_in_fixed_order() {
     assert!(win_script.contains("goodfetch-collie.exe"));
     assert!(win_script.contains("goodfetch-foxhound.exe"));
 
+    let verify_macos =
+        std::fs::read_to_string(root().join("ci/release/verify-platform-signatures.sh")).unwrap();
+    assert!(
+        verify_macos.contains("Helper (Renderer).app") && verify_macos.contains("Helper (GPU).app"),
+        "macOS verifier must inspect nested non-Renderer/non-GPU helpers for forbidden allow-jit (ADR 0039)"
+    );
+
     let smoke_script =
         std::fs::read_to_string(root().join("ci/release/smoke-signed-chromium.sh")).unwrap();
     assert!(smoke_script.contains("/json/version"));

@@ -227,11 +227,24 @@ fn release_nightly_workflow_enforces_fixed_order_oidc_and_channel_exclusions() {
     assert!(!raw.contains("twine upload"));
     assert!(!raw.contains("uv publish"));
     assert!(!raw.contains("homebrew-tap"));
+    assert!(
+        raw.contains("target/release-attested/wheels/*.whl.sigstore.json"),
+        "nightly pre-release must upload wheel Sigstore bundles so python-index links provenance (issues 143, 205)"
+    );
+    assert!(
+        raw.contains("goodfetch-${product}-nightly${variant}.tar"),
+        "nightly Linux channel smoke must stage all five OCI tags for both Products (issues 143, 202)"
+    );
 
-    // 5. verify-bytes.sh checks --version, attached-engine hello handshake, wheels and npm.
+    // 5. verify-bytes.sh checks --version, attached-engine hello handshake, wheels and npm;
+    //    smoke-channel.sh checks all five OCI tags offline, Clean-up rules, and slim `browser_not_installed`.
     let verify_script = std::fs::read_to_string(root().join("ci/release/verify-bytes.sh")).unwrap();
     assert!(verify_script.contains("attached-engine"));
     assert!(verify_script.contains("method:\"hello\""));
     assert!(verify_script.contains("goodfetch-collie"));
     assert!(verify_script.contains("goodfetch-foxhound"));
+
+    let smoke_script = std::fs::read_to_string(root().join("ci/release/smoke-channel.sh")).unwrap();
+    assert!(smoke_script.contains("clean-up-rules/manifest.json"));
+    assert!(smoke_script.contains("browser_not_installed"));
 }

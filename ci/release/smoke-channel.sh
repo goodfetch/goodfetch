@@ -143,13 +143,31 @@ if [[ -d "$staged/npm" ]] && ls "$staged/npm"/*.tgz >/dev/null 2>&1; then
   done
 fi
 
-# 4. Verify staged GHCR `nightly` OCI images on Linux start each Product's executable.
+# 4. Verify every staged GHCR `nightly` OCI tag on Linux (`nightly`, `-slim`,
+#    `-full`, `-node`, `-python`) offline under `--network none` (ADR 0047,
+#    ADR 0049, ADR 0115; issues 143 and 202):
+#    - executable prints `$version`;
+#    - full Clean-up rules set is present read-only under `$GOODFETCH_BROWSERS_PATH`;
+#    - `-slim` (no browser build) refuses browser launch with `browser_not_installed`.
 if [[ -d "$staged/oci" ]] && command -v docker >/dev/null 2>&1; then
   for product in collie foxhound; do
-    img_tar="$staged/oci/goodfetch-$product-nightly.tar"
-    if [[ -f "$img_tar" ]]; then
-      loaded=$(docker load -i "$img_tar" | awk '/Loaded image:/ {print $3}' | tail -n 1)
-      docker run --rm --network none "$loaded" --version | grep -F "$version" >/dev/null
-    fi
+    for variant in "" -slim -full -node -python; do
+      img_tar="$staged/oci/goodfetch-${product}-nightly${variant}.tar"
+      if [[ -f "$img_tar" ]]; then
+        loaded=$(docker load -i "$img_tar" | awk '/Loaded image:/ {print $3}' | tail -n 1)
+        docker run --rm --network none "$loaded" --version | grep -F "$version" >/dev/null
+        docker run --rm --network none --entrypoint /bin/sh "$loaded" -c \
+          'test -f "$GOODFETCH_BROWSERS_PATH/clean-up-rules/manifest.json"'
+        if [[ "$variant" == "-slim" ]]; then
+          slim_rpc=$(printf '%s\n%s\n' \
+            "$(jq -cn --arg needs "$product" --arg product_version "$version" '{jsonrpc:"2.0",id:1,method:"hello",params:{protocol_version:"0.1",surface:"cli",needs:$needs,product_version:$product_version}}')" \
+            '{"jsonrpc":"2.0","id":2,"method":"session.open","params":{}}')
+          slim_reply=$(printf '%s\n' "$slim_rpc" \
+            | docker run --rm -i --network none "$loaded" attached-engine 2>/dev/null \
+            | tail -n 1)
+          printf '%s\n' "$slim_reply" | jq -e '.error.data.code == "browser_not_installed"' >/dev/null
+        fi
+      fi
+    done
   done
 fi

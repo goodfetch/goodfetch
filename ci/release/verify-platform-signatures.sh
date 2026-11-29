@@ -26,11 +26,29 @@ trap cleanup EXIT
 
 has_allow_jit() {
   local path=$1
-  if codesign -d --entitlements :- "$path" 2>/dev/null | grep -q 'com.apple.security.cs.allow-jit'; then
+  local entitlements
+  if ! entitlements=$(codesign -d --entitlements :- "$path" 2>/dev/null); then
+    echo "error: codesign failed to read entitlements for $path" >&2
+    return 1
+  fi
+  if printf '%s\n' "$entitlements" | grep -q 'com.apple.security.cs.allow-jit'; then
     echo "true"
   else
     echo "false"
   fi
+}
+
+is_macho() {
+  local path=$1
+  case "$path" in
+    *.class) return 1 ;;
+  esac
+  local magic
+  magic=$(od -An -tx1 -N4 "$path" 2>/dev/null | tr -d ' \n')
+  case "$magic" in
+    feedface|cefaedfe|feedfacf|cffaedfe|cafebabe|bebafeca|cafebabf|bfbafeca) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 macos_entries="[]"
@@ -89,20 +107,35 @@ if [[ -d "$chromium_dir" ]]; then
       stapler_ok=true
     fi
     # ADR 0039: `allow-jit` is allowed only on renderer and GPU helpers, never on
-    # the main `.app` bundle or any other nested helper binary.
+    # the main `.app` bundle or any other nested helper bundle or Mach-O binary.
     allow_jit_outside_helpers=$(has_allow_jit "$app")
     if [[ "$allow_jit_outside_helpers" == "false" && -d "$app/Contents" ]]; then
       while IFS= read -r -d '' helper; do
         case "$(basename "$helper")" in
           *"Helper (Renderer).app"|*"Helper (GPU).app") ;;
           *)
-            if [[ "$(has_allow_jit "$helper")" == "true" ]]; then
+            helper_jit=$(has_allow_jit "$helper")
+            if [[ "$helper_jit" == "true" ]]; then
               allow_jit_outside_helpers=true
               break
             fi
             ;;
         esac
-      done < <(find "$app/Contents" -type d -name '*.app' -print0 2>/dev/null || true)
+      done < <(find "$app/Contents" -type d -name '*.app' -prune -print0)
+    fi
+    if [[ "$allow_jit_outside_helpers" == "false" && -d "$app/Contents" ]]; then
+      while IFS= read -r -d '' candidate; do
+        case "$candidate" in
+          *"Helper (Renderer).app/"*|*"Helper (GPU).app/"*) continue ;;
+        esac
+        if is_macho "$candidate"; then
+          candidate_jit=$(has_allow_jit "$candidate")
+          if [[ "$candidate_jit" == "true" ]]; then
+            allow_jit_outside_helpers=true
+            break
+          fi
+        fi
+      done < <(find "$app/Contents" -type f -print0)
     fi
     app_entries=$(jq -cn \
       --argjson arr "$app_entries" \
@@ -113,7 +146,7 @@ if [[ -d "$chromium_dir" ]]; then
       --argjson stapler_ok "$stapler_ok" \
       --argjson allow_jit_outside_helpers "$allow_jit_outside_helpers" \
       '$arr + [{target: $target, bundle: $bundle, codesign_deep: $deep, spctl_ok: $spctl_ok, stapler_valid: $stapler_ok, allow_jit_outside_helpers: $allow_jit_outside_helpers}]')
-  done < <(find "$chromium_dir" "$inspect_dir" -maxdepth 5 -type d -name '*.app' -print0)
+  done < <(find "$chromium_dir" "$inspect_dir" -maxdepth 5 -type d -name '*.app' -prune -print0)
 fi
 
 jq -n --argjson macos "$macos_entries" --argjson macos_apps "$app_entries" \

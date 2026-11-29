@@ -16,7 +16,7 @@
 
 use goodfetch_engine::browser_cache::{
     BuildPlatform, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, PROVING_GROUND, PROVING_GROUND_SEED,
-    PinnedArtifact,
+    PinnedArtifact, single_file_tree_digest,
 };
 use goodfetch_engine::pinned_download::Digest;
 use goodfetch_engine::plugin_shim::host_platform;
@@ -58,7 +58,7 @@ pub(crate) fn proving_ground_pins(version: &ProductVersion) -> ProvingGroundPins
 /// Builds the Proving ground pins for `version`, pinning `binary_digest`
 /// (`sha256:<64-hex>`) when supplied by the release build.
 #[must_use]
-pub(crate) fn proving_ground_pins_with_digest(
+fn proving_ground_pins_with_digest(
     version: &ProductVersion,
     binary_digest: Option<&str>,
 ) -> ProvingGroundPins {
@@ -69,6 +69,10 @@ pub(crate) fn proving_ground_pins_with_digest(
         text.parse::<Digest>()
             .expect("invariant: build.rs validated GOODFETCH_PROVING_GROUND_BINARY_DIGEST")
     });
+    let tree_digest = parsed_binary_digest.map_or_else(
+        || Digest::of(&[]),
+        |file_digest| single_file_tree_digest(&binary_name, file_digest),
+    );
     let binary = PinnedArtifact {
         id: ArtifactId {
             kind: ArtifactKind::ProvingGround,
@@ -78,7 +82,7 @@ pub(crate) fn proving_ground_pins_with_digest(
         platform: None,
         url: format!("{PROVING_GROUND_STORAGE}/v{version}/{platform}/{binary_name}"),
         archive_digest: parsed_binary_digest,
-        digest: parsed_binary_digest.unwrap_or_else(|| Digest::of(&[])),
+        digest: tree_digest,
         application_settings: BTreeMap::new(),
     };
     let seed = PinnedArtifact {

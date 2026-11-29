@@ -215,11 +215,12 @@ upstream = true
 [settings.ops]
 address = "0.0.0.0:8081"
 EOF
+  chmod 644 "$policy"
   local k_service="goodfetch-${product}-smoke"
   local k_revision="goodfetch-${product}-smoke-00001"
   local cid
   cid=$(docker run -d \
-    -p 127.0.0.1::8081 \
+    --network host \
     -v "${policy}:/home/goodfetch/.goodfetch/${major_folder}/operator-policy.toml:ro" \
     -e PORT=8080 \
     -e "K_SERVICE=${k_service}" \
@@ -229,26 +230,39 @@ EOF
     -e "GOODFETCH_PROVING_GROUND_URL=${pg_url}" \
     "$image" daemon run)
   trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' RETURN
-  local ops_port
-  ops_port=$(docker port "$cid" 8081/tcp | head -n 1)
   local ready=0
+  local daemon_code=""
   for _ in $(seq 40); do
-    if curl -fsS -H "X-Forwarded-Proto: https" "http://${ops_port}/livez" >/dev/null 2>&1; then
-      ready=1
-      break
+    if curl -fsS -H "X-Forwarded-Proto: https" "http://127.0.0.1:8081/livez" >/dev/null 2>&1; then
+      daemon_code=$(curl -sS -o /dev/null -w '%{http_code}' \
+        -H "X-Forwarded-Proto: https" \
+        -H "X-Forwarded-Host: 127.0.0.1:8080" \
+        "http://127.0.0.1:8080/" 2>/dev/null || true)
+      if [[ "$daemon_code" =~ ^(101|200|400|403|404|426)$ ]]; then
+        ready=1
+        break
+      fi
     fi
     sleep 0.25
   done
-  [[ $ready -eq 1 ]]
+  if [[ $ready -ne 1 ]]; then
+    echo "cloud-run ${product}: readiness probe failed (ops /livez or daemon PORT=8080, daemon_code=${daemon_code:-none})" >&2
+    docker logs "$cid" >&2 || true
+    return 1
+  fi
   docker stop --signal SIGTERM --time 10 "$cid" >/dev/null
   local exit_code
   exit_code=$(docker inspect -f '{{.State.ExitCode}}' "$cid")
-  [[ "$exit_code" == "0" || "$exit_code" == "143" ]]
+  if [[ "$exit_code" != "0" && "$exit_code" != "143" ]]; then
+    echo "cloud-run ${product}: unexpected SIGTERM exit code ${exit_code}" >&2
+    return 1
+  fi
 }
 
 run_browser_host() {
   local product=$1
-  local exe="$root/target/x86_64-unknown-linux-gnu/ci/goodfetch-${product}"
+  local bin_dir="${GOODFETCH_DEPLOY_SMOKE_BIN_DIR:-$root/target/x86_64-unknown-linux-gnu/ci}"
+  local exe="${bin_dir}/goodfetch-${product}"
   [[ -x "$exe" ]] || return 77
   local token_file="$scratch/browser-host-${product}.token"
   printf 'deploy-smoke-token-%s\n' "$product" >"$token_file"
@@ -258,18 +272,32 @@ run_browser_host() {
   "$exe" browser-host --listen ws://127.0.0.1:0 --token-file "$token_file" \
     >"$ready_json" 2>"$bh_log" &
   local bh_pid=$!
-  trap 'kill "'"$bh_pid"'" 2>/dev/null || true; wait "'"$bh_pid"'" 2>/dev/null || true' RETURN
+  trap 'if [[ -n "${bh_pid:-}" ]]; then kill "$bh_pid" 2>/dev/null || true; wait "$bh_pid" 2>/dev/null || true; fi' RETURN
   local listening=0
   for _ in $(seq 40); do
     if [[ -s "$ready_json" ]] && jq -e '.address | type == "string" and length > 0' "$ready_json" >/dev/null 2>&1; then
       listening=1
       break
     fi
+    if ! kill -0 "$bh_pid" 2>/dev/null; then
+      break
+    fi
     sleep 0.25
   done
-  [[ $listening -eq 1 ]]
-  kill -TERM "$bh_pid" 2>/dev/null || true
-  wait "$bh_pid" 2>/dev/null || true
+  if [[ $listening -ne 1 ]]; then
+    echo "browser-host ${product}: did not report a listening address" >&2
+    [[ -s "$bh_log" ]] && cat "$bh_log" >&2
+    return 1
+  fi
+  kill -TERM "$bh_pid"
+  local bh_rc=0
+  wait "$bh_pid" || bh_rc=$?
+  bh_pid=""
+  if [[ "$bh_rc" -ne 0 && "$bh_rc" -ne 143 ]]; then
+    echo "browser-host ${product}: unclean shutdown (exit ${bh_rc})" >&2
+    [[ -s "$bh_log" ]] && cat "$bh_log" >&2
+    return 1
+  fi
 }
 
 run_target() {
@@ -321,7 +349,7 @@ for product in "${products[@]}"; do
   for target in "${targets[@]}"; do
     total=$((total + 1))
     set +e
-    out=$(run_target "$product" "$target" 2>&1)
+    out=$(set -euo pipefail; run_target "$product" "$target" 2>&1)
     rc=$?
     set -e
     if [[ $rc -eq 0 ]]; then

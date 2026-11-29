@@ -6,6 +6,9 @@ use std::path::Path;
 use std::process::Command;
 
 #[cfg(unix)]
+use rstest::rstest;
+
+#[cfg(unix)]
 use crate::workspace::{Workspace, write_executable};
 
 fn repo_root() -> &'static Path {
@@ -96,20 +99,7 @@ fn deploy_smoke_covers_all_targets_for_both_products_and_fails_on_skip_or_failur
         "{skip_xml}"
     );
 
-    // 3. Omitting any required target (including `cloud-run` or `browser-host`) fails the job.
-    for omitted_csv in [
-        "compose,kind,systemd,lambda,edge,cloud-run",
-        "compose,kind,systemd,lambda,edge,browser-host",
-    ] {
-        let omitted_junit = workspace.path().join("omitted.xml");
-        let omitted = run_deploy_smoke(&script, &omitted_junit, &pass_runner, Some(omitted_csv));
-        assert!(
-            !omitted.status.success(),
-            "omitting a required target ({omitted_csv}) must fail the job"
-        );
-    }
-
-    // 4. A failed target on Foxhound fails the job.
+    // 3. A failed target on Foxhound fails the job.
     let fail_runner = workspace.path().join("fail.sh");
     write_executable(
         &fail_runner,
@@ -118,6 +108,70 @@ fn deploy_smoke_covers_all_targets_for_both_products_and_fails_on_skip_or_failur
     let fail_junit = workspace.path().join("fail.xml");
     let fail = run_deploy_smoke(&script, &fail_junit, &fail_runner, None);
     assert!(!fail.status.success(), "a red smoke run must fail the job");
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::omits_browser_host("compose,kind,systemd,lambda,edge,cloud-run")]
+#[case::omits_cloud_run("compose,kind,systemd,lambda,edge,browser-host")]
+fn deploy_smoke_refuses_omitting_required_target(#[case] omitted_csv: &str) {
+    let workspace = Workspace::from_fixture("empty");
+    let script = repo_root().join("ci/release/deploy-smoke/run.sh");
+    let pass_runner = workspace.path().join("pass.sh");
+    write_executable(&pass_runner, "#!/usr/bin/env bash\nexit 0\n");
+    let omitted_junit = workspace.path().join("omitted.xml");
+
+    let omitted = run_deploy_smoke(&script, &omitted_junit, &pass_runner, Some(omitted_csv));
+
+    assert!(
+        !omitted.status.success(),
+        "omitting a required target ({omitted_csv}) must fail the job"
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::clean_ready_and_sigterm_zero(
+    "#!/usr/bin/env bash\ntrap 'exit 0' TERM\necho '{\"address\":\"127.0.0.1:4242\"}'\nwhile true; do sleep 0.1; done\n",
+    true
+)]
+#[case::crashes_without_address("#!/usr/bin/env bash\nexit 1\n", false)]
+#[case::unclean_shutdown_exit_code(
+    "#!/usr/bin/env bash\ntrap 'exit 2' TERM\necho '{\"address\":\"127.0.0.1:4242\"}'\nwhile true; do sleep 0.1; done\n",
+    false
+)]
+fn run_browser_host_checks_readiness_and_shutdown_exit_code(
+    #[case] stub_body: &str,
+    #[case] expect_testcase_pass: bool,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    let script = repo_root().join("ci/release/deploy-smoke/run.sh");
+    let bin_dir = workspace.path().join("bins");
+    std::fs::create_dir_all(&bin_dir).expect("create stub bin dir");
+    write_executable(&bin_dir.join("goodfetch-collie"), stub_body);
+    let junit = workspace.path().join("bh.xml");
+
+    let _ = Command::new("bash")
+        .arg(&script)
+        .args([
+            "--junit",
+            &junit.to_string_lossy(),
+            "--products",
+            "collie",
+            "--targets",
+            "browser-host",
+        ])
+        .env("GOODFETCH_DEPLOY_SMOKE_BIN_DIR", &bin_dir)
+        .output()
+        .expect("run deploy-smoke browser-host");
+
+    let xml = std::fs::read_to_string(&junit).expect("read browser-host JUnit XML");
+    let passed_case = r#"<testcase classname="deploy-smoke.collie" name="browser-host"/>"#;
+    assert_eq!(
+        xml.contains(passed_case),
+        expect_testcase_pass,
+        "unexpected browser-host result in JUnit:\n{xml}"
+    );
 }
 
 /// Covers: story:1-15
@@ -160,6 +214,9 @@ fn release_suite_wires_deploy_smoke_under_deny_and_covers_cloud_run_and_browser_
         "PORT=8080",
         "K_SERVICE=",
         "daemon.tls.upstream",
+        "chmod 644 \"$policy\"",
+        "--network host",
+        "http://127.0.0.1:8080/",
         "${major_folder}/operator-policy.toml",
         "/livez",
         "SIGTERM",

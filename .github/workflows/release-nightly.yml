@@ -408,22 +408,24 @@ jobs:
           for product in collie foxhound; do
             for variant in "" -slim -full -node -python; do
               oci_tar="target/release-attested/oci/images/${product}-${RELEASE_VERSION}${variant}.oci.tar"
-              if [[ -f "$oci_tar" ]]; then
-                digest_file="target/oci-digests/${product}${variant}.digest"
-                cargo run --quiet --locked --bin xtask -- release oci-push \
-                  --layout "$oci_tar" \
-                  --registry "https://${OCI_REGISTRY}" \
-                  --repository "goodfetch/${product}" \
-                  --tag "${RELEASE_VERSION}${variant}" \
-                  --digest-out "$digest_file"
-                cargo run --quiet --locked --bin xtask -- release oci-push \
-                  --layout "$oci_tar" \
-                  --registry "https://${OCI_REGISTRY}" \
-                  --repository "goodfetch/${product}" \
-                  --tag "nightly${variant}"
-                digest=$(cat "$digest_file")
-                cosign sign --yes "${OCI_REGISTRY}/goodfetch/${product}@${digest}"
+              if [[ ! -f "$oci_tar" ]]; then
+                echo "error: missing required OCI image tar: $oci_tar" >&2
+                exit 1
               fi
+              digest_file="target/oci-digests/${product}${variant}.digest"
+              cargo run --quiet --locked --bin xtask -- release oci-push \
+                --layout "$oci_tar" \
+                --registry "https://${OCI_REGISTRY}" \
+                --repository "goodfetch/${product}" \
+                --tag "${RELEASE_VERSION}${variant}" \
+                --digest-out "$digest_file"
+              cargo run --quiet --locked --bin xtask -- release oci-push \
+                --layout "$oci_tar" \
+                --registry "https://${OCI_REGISTRY}" \
+                --repository "goodfetch/${product}" \
+                --tag "nightly${variant}"
+              digest=$(cat "$digest_file")
+              cosign sign --yes "${OCI_REGISTRY}/goodfetch/${product}@${digest}"
             done
             chart_dir="target/release-attested/oci/charts/${product}"
             if [[ -d "$chart_dir" ]]; then
@@ -453,7 +455,7 @@ jobs:
         with:
           name: nightly-oci-digests
           path: target/oci-digests
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   publish-github-prerelease:
     name: publish-github-prerelease
@@ -582,12 +584,14 @@ jobs:
           for product in collie foxhound; do
             for variant in "" -slim -full -node -python; do
               digest_file="target/channel-staged/oci-digests/${product}${variant}.digest"
-              if [[ -f "$digest_file" ]]; then
-                digest=$(cat "$digest_file")
-                image_ref="ghcr.io/goodfetch/${product}@${digest}"
-                docker pull "$image_ref"
-                docker save -o "target/channel-staged/oci/goodfetch-${product}-nightly${variant}.tar" "$image_ref"
+              if [[ ! -f "$digest_file" ]]; then
+                echo "error: missing required OCI digest file: $digest_file" >&2
+                exit 1
               fi
+              digest=$(cat "$digest_file")
+              image_ref="ghcr.io/goodfetch/${product}@${digest}"
+              docker pull "$image_ref"
+              docker save -o "target/channel-staged/oci/goodfetch-${product}${variant}.tar" "$image_ref"
             done
           done
       - name: Download nightly Python simple index before outbound-traffic deny

@@ -2,7 +2,7 @@
 # and 0052; issue 1534). Runs with read-only permissions and zero secrets:
 # every submitted Plugin is fetched by pinned digest only, verified for
 # provenance attestation, checked against ADR 0052's description policy, and
-# executed only inside the confinement of `plugins test`.
+# executed only inside the confinement of `plugin test`.
 name: plugin index review
 
 on:
@@ -30,11 +30,12 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Install xtask
-        uses: ./.github/actions/xtask # zizmor: ignore[self-repository] actionlint lacks the $/ form
-      - name: Install gitleaks
-        run: ci/host/gitleaks.sh
-      - name: Validate changed Plugin index entries by digest and confined plugins test
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools # zizmor: ignore[self-repository] actionlint lacks the $/ form
+        with:
+          target: x86_64-unknown-linux-gnu
+          runtimes: pre-merge
+      - name: Validate changed Plugin index entries by digest and confined plugin test
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -44,11 +45,62 @@ jobs:
           git diff --name-only --diff-filter=AM "$BASE_SHA" "$HEAD_SHA" -- 'plugin-index/entries/*.json' \
             > target/plugin-index-review/changed.txt
           if [[ -s target/plugin-index-review/changed.txt ]]; then
-            cargo build --locked --profile ci \
+            cargo build --locked --profile ci --target x86_64-unknown-linux-gnu \
               -p goodfetch-collie --bin goodfetch-collie --features executable \
-              -p goodfetch-foxhound --bin goodfetch-foxhound --features executable
-            export GOODFETCH_COLLIE_BIN="$PWD/target/ci/goodfetch-collie"
-            export GOODFETCH_FOXHOUND_BIN="$PWD/target/ci/goodfetch-foxhound"
+              -p goodfetch-foxhound --bin goodfetch-foxhound --features executable \
+              -p goodfetch-proving-ground --bin goodfetch-proving-ground
+            export GOODFETCH_COLLIE_BIN="$PWD/target/x86_64-unknown-linux-gnu/ci/goodfetch-collie"
+            export GOODFETCH_FOXHOUND_BIN="$PWD/target/x86_64-unknown-linux-gnu/ci/goodfetch-foxhound"
+            pg_bin="$PWD/target/x86_64-unknown-linux-gnu/ci/goodfetch-proving-ground"
+            browsers_dir="$PWD/target/plugin-index-review/browsers"
+            version=$("$GOODFETCH_COLLIE_BIN" --version | awk '{print $NF}')
+            python3 - "$browsers_dir" "$pg_bin" "$version" <<'PY'
+          import hashlib, json, os, pathlib, shutil, sys
+
+          root = pathlib.Path(sys.argv[1])
+          pg_bin = pathlib.Path(sys.argv[2])
+          version = sys.argv[3]
+
+          def single_file_tree_digest(name: str, file_path: pathlib.Path) -> str:
+              file_hash = hashlib.sha256(file_path.read_bytes()).digest()
+              tree = hashlib.sha256()
+              tree.update(name.encode("utf-8"))
+              tree.update(b"\x00f\x00")
+              tree.update(file_hash)
+              tree.update(b"\n")
+              return "sha256:" + tree.hexdigest()
+
+          def write_entry(name: str, build: str, file_name: str, write_file) -> None:
+              entry_dir = root / "proving_ground" / name / build
+              files_dir = entry_dir / "files"
+              files_dir.mkdir(parents=True, exist_ok=True)
+              target = files_dir / file_name
+              write_file(target)
+              digest = single_file_tree_digest(file_name, target)
+              meta = {
+                  "format_version": "0.1",
+                  "artifact": {"kind": "proving_ground", "name": name, "build": build},
+                  "digest": digest,
+                  "installed_at": "2026-11-28T00:00:00Z",
+                  "used_at": "2026-11-28T00:00:00Z",
+              }
+              (entry_dir / "entry.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+              (entry_dir / "lock").write_bytes(b"")
+
+          write_entry(
+              "proving-ground",
+              f"{version}-linux-x64",
+              "goodfetch-proving-ground",
+              lambda dst: (shutil.copy2(pg_bin, dst), os.chmod(dst, 0o755)),
+          )
+          write_entry(
+              "proving-ground-seed",
+              version,
+              "seed.txt",
+              lambda dst: dst.write_text("1\n", encoding="utf-8"),
+          )
+          PY
+            export GOODFETCH_BROWSERS_PATH="$browsers_dir"
           fi
           while IFS= read -r entry; do
             [[ -n "$entry" ]] || continue

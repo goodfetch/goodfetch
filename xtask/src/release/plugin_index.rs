@@ -3,27 +3,40 @@
 //! provenance attestation, `plugin test`, and ADR 0052 policy checks
 //! (ADRs 0033 and 0052; issue 1534).
 
-use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::{self, Cursor, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command as Process, ExitCode};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use flate2::read::GzDecoder;
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::plugin::PluginKindName;
-use goodfetch_protocol::plugin::index::{ConformanceResult, IndexEntry, PluginIndex};
-use goodfetch_protocol::result_document::{self, LoadedDocument, TargetIdentity};
+use goodfetch_protocol::plugin::index::{
+    ConformanceResult, IndexEntry, PluginIndex, SignerIdentity,
+};
+use goodfetch_protocol::result_document::{self, LoadedDocument};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tar::Archive;
 use ureq::Agent;
 
+use super::publish::oci::{
+    MAX_OCI_LAYER_BYTES, MAX_OCI_MANIFEST_BYTES, OciPullClient, is_loopback_base_url,
+    validate_remote_url, validate_sha256_digest,
+};
 use crate::output;
 
 /// Expiry window of every signed Plugin index: 14 days from signing (ADR 0033).
 const EXPIRY_DAYS: i64 = 14;
+
+/// Maximum tar entries admitted while unpacking a Plugin bundle (ADR 0067).
+const MAX_UNPACK_ENTRIES: usize = 65_536;
+
+/// Maximum decompressed bytes admitted while unpacking a Plugin bundle (ADR 0067).
+const MAX_UNPACK_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Phrases indicating a Plugin presents itself as a way past Walls, crawler
 /// verification, or paywalls (ADR 0052).
@@ -93,6 +106,10 @@ pub(crate) struct ValidateArguments {
     /// `goodfetch-foxhound` for Foxhound-only kinds (ADR 0094; issue 212).
     #[arg(long)]
     plugins_test: Option<PathBuf>,
+    /// Permits fetching OCI artifacts over loopback HTTP/HTTPS (test stand-in
+    /// only; never set in pull-request validation workflows).
+    #[arg(long, hide = true)]
+    allow_loopback_registry: bool,
 }
 
 /// Pull-request submission file combining the canonical [`IndexEntry`] with
@@ -192,27 +209,28 @@ fn validate(root: &Path, args: &ValidateArguments) -> Result<ExitCode> {
     let mut submission: SubmissionEntry =
         serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
 
-    check_digest_and_policy(&submission)?;
+    check_digest_and_policy(&submission, args.allow_loopback_registry)?;
     verify_provenance(root, &submission.entry, args.attestation_verify.as_deref())?;
 
     let _fetched_bundle;
-    let target = match args.bundle.as_deref() {
-        Some(bundle) => {
-            let resolved = resolve(root, bundle);
-            ensure!(
-                resolved.exists(),
-                "Plugin bundle path does not exist: {}",
-                resolved.display()
-            );
-            resolved.to_string_lossy().into_owned()
-        }
-        None if args.plugins_test.is_some() => submission.entry.digest.clone(),
-        None => {
-            let unpacked = fetch_oci_bundle(&submission.entry.reference, &submission.entry.digest)?;
-            let dir = unpacked.path().to_string_lossy().into_owned();
-            _fetched_bundle = Some(unpacked);
-            dir
-        }
+    let target = if let Some(bundle) = args.bundle.as_deref() {
+        let resolved = resolve(root, bundle);
+        ensure!(
+            resolved.exists(),
+            "Plugin bundle path does not exist: {}",
+            resolved.display()
+        );
+        _fetched_bundle = None;
+        resolved.to_string_lossy().into_owned()
+    } else {
+        let unpacked = fetch_oci_bundle(
+            &submission.entry.reference,
+            &submission.entry.digest,
+            args.allow_loopback_registry,
+        )?;
+        let dir = unpacked.path().to_string_lossy().into_owned();
+        _fetched_bundle = Some(unpacked);
+        dir
     };
 
     let mut results = Vec::with_capacity(submission.entry.kinds.len());
@@ -237,7 +255,201 @@ fn validate(root: &Path, args: &ValidateArguments) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn check_digest_and_policy(submission: &SubmissionEntry) -> Result<()> {
+struct ParsedOciReference<'a> {
+    scheme: &'static str,
+    registry: &'a str,
+    repository: &'a str,
+}
+
+fn parse_oci_reference(reference: &str, allow_loopback: bool) -> Result<ParsedOciReference<'_>> {
+    ensure!(
+        !reference.is_empty()
+            && !reference.bytes().any(|byte| {
+                byte.is_ascii_whitespace()
+                    || byte.is_ascii_control()
+                    || matches!(byte, b'@' | b'?' | b'#')
+            }),
+        "invalid OCI reference {reference:?}: contains forbidden characters"
+    );
+    let (registry, repository) = reference.split_once('/').with_context(|| {
+        format!("invalid OCI reference {reference:?} (expected <registry>/<repo>)")
+    })?;
+    ensure!(
+        is_valid_registry_authority(registry),
+        "invalid OCI registry {registry:?} in reference {reference:?}"
+    );
+    ensure!(
+        !repository.is_empty()
+            && repository.len() <= 255
+            && !repository.contains(':')
+            && repository.split('/').all(is_oci_path_component),
+        "invalid OCI repository {repository:?} in reference {reference:?}"
+    );
+    let scheme = if allow_loopback && is_loopback_base_url(&format!("http://{registry}")) {
+        "http"
+    } else {
+        "https"
+    };
+    validate_remote_url(&format!("{scheme}://{registry}/v2/"), allow_loopback)?;
+    Ok(ParsedOciReference {
+        scheme,
+        registry,
+        repository,
+    })
+}
+
+fn is_valid_registry_authority(registry: &str) -> bool {
+    if let Some(after_open) = registry.strip_prefix('[') {
+        let Some((host, rest)) = after_open.split_once(']') else {
+            return false;
+        };
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b':')
+        {
+            return false;
+        }
+        return if rest.is_empty() {
+            true
+        } else {
+            rest.strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port != 0))
+        };
+    }
+    let (host, port) = registry
+        .split_once(':')
+        .map_or((registry, None), |(host, port)| (host, Some(port)));
+    let host_ok = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-']);
+    let port_ok = port.is_none_or(|port| port.parse::<u16>().is_ok_and(|port| port != 0));
+    host_ok && port_ok
+}
+
+fn is_oci_path_component(component: &str) -> bool {
+    let bytes = component.as_bytes();
+    let is_alnum = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let mut index = 0;
+    loop {
+        let start = index;
+        while index < bytes.len() && is_alnum(bytes[index]) {
+            index += 1;
+        }
+        if index == start {
+            return false;
+        }
+        if index == bytes.len() {
+            return true;
+        }
+        let separator = index;
+        while index < bytes.len() && !is_alnum(bytes[index]) {
+            index += 1;
+        }
+        let ok = match &bytes[separator..index] {
+            b"." | b"_" | b"__" => true,
+            hyphens => hyphens.iter().all(|byte| *byte == b'-'),
+        };
+        if !ok {
+            return false;
+        }
+    }
+}
+
+struct ParsedSigner {
+    repo: String,
+    workflow_path: String,
+    source_ref: Option<String>,
+    issuer: String,
+}
+
+fn is_repo_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('-')
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn parse_signer_identity(entry_name: &str, signer: &SignerIdentity) -> Result<ParsedSigner> {
+    let raw_repo = signer
+        .repository
+        .strip_prefix("https://github.com/")
+        .or_else(|| signer.repository.strip_prefix("github.com/"))
+        .unwrap_or(&signer.repository);
+    let Some((owner, repo_name)) = raw_repo.split_once('/') else {
+        bail!(
+            "entry {entry_name} signer.repository {:?} must name `github.com/<owner>/<repo>` or `<owner>/<repo>`",
+            signer.repository
+        );
+    };
+    ensure!(
+        !repo_name.contains('/') && is_repo_segment(owner) && is_repo_segment(repo_name),
+        "entry {entry_name} signer.repository {:?} must be strict `<owner>/<repo>`",
+        signer.repository
+    );
+
+    let issuer = signer.issuer.trim();
+    ensure!(
+        issuer == signer.issuer
+            && issuer.starts_with("https://")
+            && issuer.len() > "https://".len()
+            && !issuer
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control()),
+        "entry {entry_name} signer.issuer {:?} must be a non-empty HTTPS URL",
+        signer.issuer
+    );
+
+    let raw_workflow = signer.workflow.trim();
+    ensure!(
+        raw_workflow == signer.workflow
+            && !raw_workflow.is_empty()
+            && !raw_workflow.starts_with('-')
+            && !raw_workflow.bytes().any(|byte| {
+                byte.is_ascii_whitespace() || byte.is_ascii_control() || matches!(byte, b'?' | b'#')
+            }),
+        "entry {entry_name} signer.workflow {:?} must be a non-empty workflow path or URL",
+        signer.workflow
+    );
+    let without_scheme = raw_workflow
+        .strip_prefix("https://")
+        .unwrap_or(raw_workflow);
+    let (workflow_path, source_ref) = match without_scheme.split_once('@') {
+        Some((path, git_ref)) => {
+            ensure!(
+                !git_ref.is_empty() && !git_ref.starts_with('-') && !git_ref.contains('@'),
+                "entry {entry_name} signer.workflow {:?} has invalid ref suffix",
+                signer.workflow
+            );
+            (path, Some(git_ref.to_owned()))
+        }
+        None => (without_scheme, None),
+    };
+    ensure!(
+        !workflow_path.is_empty()
+            && !workflow_path.starts_with(['-', '/'])
+            && !workflow_path.ends_with('/')
+            && workflow_path.contains('/'),
+        "entry {entry_name} signer.workflow {:?} must name `[host/]<owner>/<repo>/<path>`",
+        signer.workflow
+    );
+
+    Ok(ParsedSigner {
+        repo: format!("{owner}/{repo_name}"),
+        workflow_path: workflow_path.to_owned(),
+        source_ref,
+        issuer: issuer.to_owned(),
+    })
+}
+
+fn check_digest_and_policy(submission: &SubmissionEntry, allow_loopback: bool) -> Result<()> {
     let entry = &submission.entry;
     ensure!(
         !entry.kinds.is_empty(),
@@ -245,17 +457,12 @@ fn check_digest_and_policy(submission: &SubmissionEntry) -> Result<()> {
         entry.name
     );
 
-    // 1. Validate by pinned SHA-256 digest only (never mutable tags).
-    let hex = entry
-        .digest
-        .strip_prefix("sha256:")
-        .with_context(|| format!("entry {} must pin a sha256:<hex> digest", entry.name))?;
-    ensure!(
-        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
-        "entry {} has invalid digest {:?}",
-        entry.name,
-        entry.digest
-    );
+    // 1. Validate pinned SHA-256 digest, strict OCI reference, and signer identity.
+    let _ = validate_sha256_digest(&entry.digest)
+        .with_context(|| format!("entry {} must pin a sha256:<64-hex> digest", entry.name))?;
+    let _ = parse_oci_reference(&entry.reference, allow_loopback)
+        .with_context(|| format!("entry {} has invalid OCI reference", entry.name))?;
+    let _ = parse_signer_identity(&entry.name, &entry.signer)?;
 
     // 2. Refuse descriptions presenting the Plugin as a way past Walls,
     //    crawler verification, or paywalls (ADR 0052).
@@ -276,6 +483,7 @@ fn verify_provenance(
     entry: &IndexEntry,
     attestation_verify: Option<&Path>,
 ) -> Result<()> {
+    let signer = parse_signer_identity(&entry.name, &entry.signer)?;
     let att_out = if let Some(verifier) = attestation_verify {
         let verifier = resolve(root, verifier);
         Process::new(&verifier)
@@ -284,20 +492,22 @@ fn verify_provenance(
             .with_context(|| format!("running provenance verifier {}", verifier.display()))?
     } else {
         let reference = format!("oci://{}@{}", entry.reference, entry.digest);
-        let repo = entry
-            .signer
-            .repository
-            .strip_prefix("https://github.com/")
-            .or_else(|| entry.signer.repository.strip_prefix("github.com/"))
-            .unwrap_or(&entry.signer.repository);
-        ensure!(
-            repo.contains('/') && !repo.starts_with('/') && !repo.ends_with('/'),
-            "entry {} signer.repository {:?} must name `github.com/<owner>/<repo>` or `<owner>/<repo>`",
-            entry.name,
-            entry.signer.repository
-        );
-        Process::new("gh")
-            .args(["attestation", "verify", &reference, "--repo", repo])
+        let mut command = Process::new("gh");
+        command.args([
+            "attestation",
+            "verify",
+            "--repo",
+            &signer.repo,
+            "--signer-workflow",
+            &signer.workflow_path,
+            "--cert-oidc-issuer",
+            &signer.issuer,
+        ]);
+        if let Some(source_ref) = &signer.source_ref {
+            command.args(["--source-ref", source_ref]);
+        }
+        command
+            .args(["--", &reference])
             .output()
             .context("running `gh attestation verify`")?
     };
@@ -323,6 +533,35 @@ fn product_binary_for_kind(kind: &PluginKindName) -> PathBuf {
     }
 }
 
+fn query_engine_version(binary: &Path) -> Result<String> {
+    let output = Process::new(binary)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("running `{} --version`", binary.display()))?;
+    ensure!(
+        output.status.success(),
+        "`{} --version` failed:\n{}",
+        binary.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first_line = stdout
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .with_context(|| format!("`{} --version` produced empty output", binary.display()))?;
+    let token = first_line
+        .split_whitespace()
+        .last()
+        .with_context(|| format!("`{} --version` printed no version token", binary.display()))?;
+    let parsed = ProductVersion::parse(token).with_context(|| {
+        format!(
+            "`{} --version` printed invalid Product version {token:?}",
+            binary.display()
+        )
+    })?;
+    Ok(parsed.to_string())
+}
+
 fn run_plugin_test(
     root: &Path,
     plugin_name: &str,
@@ -332,6 +571,7 @@ fn run_plugin_test(
 ) -> Result<ConformanceResult> {
     let binary =
         override_binary.map_or_else(|| product_binary_for_kind(kind), |path| resolve(root, path));
+    let engine_version = query_engine_version(&binary)?;
     let output = Process::new(&binary)
         .args(["plugin", "test", target, "--kind", kind.as_str(), "--json"])
         .output()
@@ -373,10 +613,6 @@ fn run_plugin_test(
         .iter()
         .map(|cap| (cap.name().to_owned(), cap.outcome()))
         .collect();
-    let engine_version = match &document.header().target.identity {
-        TargetIdentity::Version(version) => version.clone(),
-        TargetIdentity::Digest(digest) => digest.as_str().to_owned(),
-    };
     Ok(ConformanceResult {
         suite: document.header().suite.name.clone(),
         passed: true,
@@ -420,35 +656,30 @@ struct OciPlatform {
 /// Fetches a Plugin OCI artifact strictly by pinned `sha256:<hex>` digest,
 /// verifies every manifest and layer digest, and unpacks the host platform's
 /// bundle into a temporary directory (ADR 0033; issue 1534).
-fn fetch_oci_bundle(reference: &str, digest: &str) -> Result<tempfile::TempDir> {
-    let (registry, repository) = reference.split_once('/').with_context(|| {
-        format!("invalid OCI reference {reference:?} (expected <registry>/<repo>)")
-    })?;
-    let scheme = if registry.starts_with("127.0.0.1:")
-        || registry.starts_with("localhost:")
-        || registry.starts_with("[::1]:")
-    {
-        "http"
-    } else {
-        "https"
-    };
-    let base = format!("{scheme}://{registry}");
+fn fetch_oci_bundle(
+    reference: &str,
+    digest: &str,
+    allow_loopback: bool,
+) -> Result<tempfile::TempDir> {
+    let oci_ref = parse_oci_reference(reference, allow_loopback)?;
+    let _ = validate_sha256_digest(digest)?;
+    let base = format!("{}://{}", oci_ref.scheme, oci_ref.registry);
+    let repository = oci_ref.repository;
     let agent: Agent = Agent::config_builder()
         .http_status_as_error(false)
+        .max_redirects(0)
         .user_agent("goodfetch-xtask (https://github.com/goodfetch/goodfetch)")
         .build()
         .into();
+    let mut client = OciPullClient::new(&agent, repository, None, allow_loopback);
 
     let accept =
         "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json";
-    let mut bearer: Option<String> = None;
-    let index_bytes = oci_get_verified(
-        &agent,
-        &mut bearer,
-        repository,
+    let index_bytes = client.get_verified(
         &format!("{base}/v2/{repository}/manifests/{digest}"),
         Some(accept),
         digest,
+        MAX_OCI_MANIFEST_BYTES,
     )?;
     let parsed: OciIndexOrManifest = serde_json::from_slice(&index_bytes)
         .with_context(|| format!("parsing OCI manifest/index {reference}@{digest}"))?;
@@ -470,13 +701,12 @@ fn fetch_oci_bundle(reference: &str, digest: &str) -> Result<tempfile::TempDir> 
                     "OCI image index {reference}@{digest} has no manifest for {want_os}/{want_arch}"
                 )
             })?;
-        let plat_bytes = oci_get_verified(
-            &agent,
-            &mut bearer,
-            repository,
+        let _ = validate_sha256_digest(&chosen.digest)?;
+        let plat_bytes = client.get_verified(
             &format!("{base}/v2/{repository}/manifests/{}", chosen.digest),
             Some("application/vnd.oci.image.manifest.v1+json"),
             &chosen.digest,
+            MAX_OCI_MANIFEST_BYTES,
         )?;
         serde_json::from_slice(&plat_bytes)
             .with_context(|| format!("parsing platform manifest {}", chosen.digest))?
@@ -486,23 +716,34 @@ fn fetch_oci_bundle(reference: &str, digest: &str) -> Result<tempfile::TempDir> 
         .layers
         .first()
         .with_context(|| format!("OCI manifest for {reference}@{digest} has no bundle layer"))?;
-    let layer_bytes = oci_get_verified(
-        &agent,
-        &mut bearer,
-        repository,
+    let _ = validate_sha256_digest(&layer.digest)?;
+    let layer_bytes = client.get_verified(
         &format!("{base}/v2/{repository}/blobs/{}", layer.digest),
         None,
         &layer.digest,
+        MAX_OCI_LAYER_BYTES,
     )?;
 
     let out_dir = tempfile::tempdir().context("creating temporary Plugin bundle folder")?;
     let is_gzip = layer.media_type.ends_with("+gzip") || layer_bytes.starts_with(&[0x1f, 0x8b]);
     if is_gzip {
-        let mut archive = Archive::new(GzDecoder::new(Cursor::new(layer_bytes)));
-        unpack_safely(&mut archive, out_dir.path())?;
+        let limited = GzDecoder::new(Cursor::new(layer_bytes)).take(MAX_UNPACK_BYTES + 1);
+        let mut archive = Archive::new(limited);
+        unpack_safely(
+            &mut archive,
+            out_dir.path(),
+            MAX_UNPACK_ENTRIES,
+            MAX_UNPACK_BYTES,
+        )?;
     } else {
-        let mut archive = Archive::new(Cursor::new(layer_bytes));
-        unpack_safely(&mut archive, out_dir.path())?;
+        let limited = Cursor::new(layer_bytes).take(MAX_UNPACK_BYTES + 1);
+        let mut archive = Archive::new(limited);
+        unpack_safely(
+            &mut archive,
+            out_dir.path(),
+            MAX_UNPACK_ENTRIES,
+            MAX_UNPACK_BYTES,
+        )?;
     }
     Ok(out_dir)
 }
@@ -520,83 +761,139 @@ fn host_oci_platform() -> (&'static str, &'static str) {
     (os, arch)
 }
 
-fn oci_get_verified(
-    agent: &Agent,
-    bearer: &mut Option<String>,
-    repository: &str,
-    url: &str,
-    accept: Option<&str>,
-    expected_digest: &str,
-) -> Result<Vec<u8>> {
-    let send = |token: Option<&str>| {
-        let mut req = agent.get(url);
-        if let Some(accept) = accept {
-            req = req.header("Accept", accept);
-        }
-        if let Some(token) = token {
-            req = req.header("Authorization", &format!("Bearer {token}"));
-        }
-        req.call()
-    };
-    let mut resp = send(bearer.as_deref())?;
-    if resp.status() == 401
-        && let Some(header) = resp
-            .headers()
-            .get("www-authenticate")
-            .and_then(|value| value.to_str().ok())
-    {
-        let scope = format!("repository:{repository}:pull");
-        let token =
-            super::publish::oci::exchange_bearer_token(agent, header, repository, &scope, None)?;
-        *bearer = Some(token);
-        resp = send(bearer.as_deref())?;
-    }
-    ensure!(resp.status() == 200, "{url} answered {}", resp.status());
-    let bytes = resp.body_mut().read_to_vec()?;
-    let expected_hex = expected_digest
-        .strip_prefix("sha256:")
-        .with_context(|| format!("unsupported OCI digest {expected_digest:?}"))?;
-    let actual_hex = format!("{:x}", Sha256::digest(&bytes));
-    ensure!(
-        actual_hex.eq_ignore_ascii_case(expected_hex),
-        "OCI digest mismatch for {url}: expected {expected_digest}, got sha256:{actual_hex}"
-    );
-    Ok(bytes)
-}
+fn unpack_safely<R: io::Read>(
+    archive: &mut Archive<R>,
+    dest: &Path,
+    max_entries: usize,
+    max_bytes: u64,
+) -> Result<()> {
+    let mut seen_files: BTreeSet<String> = BTreeSet::new();
+    let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut total_bytes: u64 = 0;
 
-fn unpack_safely<R: std::io::Read>(archive: &mut Archive<R>, dest: &Path) -> Result<()> {
-    for entry in archive
-        .entries()
-        .context("reading Plugin bundle tar entries")?
-    {
+    for (count, entry) in (1_usize..).zip(
+        archive
+            .entries()
+            .context("reading Plugin bundle tar entries")?,
+    ) {
+        ensure!(
+            count <= max_entries,
+            "Plugin bundle tar exceeds maximum entry count ({max_entries})"
+        );
         let mut entry = entry.context("reading Plugin bundle tar entry")?;
         let rel = entry.path().context("reading tar entry path")?.into_owned();
-        ensure!(
-            !rel.is_absolute()
-                && !rel.components().any(|component| matches!(
-                    component,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )),
-            "refusing unsafe tar path {}",
-            rel.display()
-        );
+        let clean = normalize_tar_path(&rel)?;
+        let folded = clean.to_string_lossy().to_ascii_lowercase();
         let entry_type = entry.header().entry_type();
         ensure!(
             entry_type.is_file() || entry_type.is_dir(),
             "refusing non-regular tar entry {}",
             rel.display()
         );
-        let out_path = dest.join(&rel);
+        if entry_type.is_dir() && clean.as_os_str().is_empty() {
+            continue;
+        }
+        ensure!(
+            !clean.as_os_str().is_empty(),
+            "refusing empty tar file path {}",
+            rel.display()
+        );
+        // Reject any entry placed below an already-unpacked file.
+        for ancestor in clean.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            let folded_ancestor = ancestor.to_string_lossy().to_ascii_lowercase();
+            ensure!(
+                !seen_files.contains(&folded_ancestor),
+                "refusing tar entry {} beneath file {}",
+                clean.display(),
+                ancestor.display()
+            );
+            seen_dirs.insert(folded_ancestor);
+        }
+
+        let out_path = dest.join(&clean);
         if entry_type.is_dir() {
+            ensure!(
+                !seen_files.contains(&folded),
+                "refusing tar directory {} colliding with existing file",
+                clean.display()
+            );
+            seen_dirs.insert(folded);
             std::fs::create_dir_all(&out_path)?;
         } else {
+            ensure!(
+                !seen_files.contains(&folded) && !seen_dirs.contains(&folded),
+                "refusing duplicate or colliding tar entry {}",
+                clean.display()
+            );
+            seen_files.insert(folded);
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            entry
-                .unpack(&out_path)
-                .with_context(|| format!("unpacking {}", rel.display()))?;
+            let remaining = max_bytes.saturating_sub(total_bytes);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)
+                .with_context(|| format!("creating {}", clean.display()))?;
+            let written = io::copy(&mut entry.by_ref().take(remaining + 1), &mut file)
+                .with_context(|| format!("unpacking {}", clean.display()))?;
+            total_bytes = total_bytes.saturating_add(written);
+            ensure!(
+                total_bytes <= max_bytes,
+                "Plugin bundle tar exceeds maximum unpacked byte limit ({max_bytes} bytes)"
+            );
+            normalize_file_permissions(&out_path, entry.header().mode().unwrap_or(0o644))?;
         }
     }
+    Ok(())
+}
+
+fn normalize_tar_path(rel: &Path) -> Result<PathBuf> {
+    ensure!(
+        !rel.is_absolute(),
+        "refusing unsafe tar path {}",
+        rel.display()
+    );
+    let mut clean = PathBuf::new();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let text = part
+                    .to_str()
+                    .with_context(|| format!("refusing non-UTF-8 tar path {}", rel.display()))?;
+                ensure!(
+                    !text.contains('\\') && !text.bytes().any(|byte| byte.is_ascii_control()),
+                    "refusing unsafe tar path {}",
+                    rel.display()
+                );
+                clean.push(text);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("refusing unsafe tar path {}", rel.display());
+            }
+        }
+    }
+    Ok(clean)
+}
+
+#[cfg(unix)]
+fn normalize_file_permissions(path: &Path, archive_mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mode = if archive_mode & 0o111 != 0 {
+        0o755
+    } else {
+        0o644
+    };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("setting permissions on {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn normalize_file_permissions(_path: &Path, _archive_mode: u32) -> Result<()> {
     Ok(())
 }

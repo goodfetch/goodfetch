@@ -301,3 +301,129 @@ fn only_signing_jobs_use_release_environment_and_run_in_fixed_order() {
     assert!(smoke_script.contains("/json/version"));
     assert!(!smoke_script.contains(" --no-sandbox"));
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_platform_signatures_prunes_nested_apps_and_scans_macho_helpers() {
+    use std::process::Command;
+
+    use crate::workspace::write_executable;
+
+    let workspace = Workspace::from_fixture("empty");
+    let script = root().join("ci/release/verify-platform-signatures.sh");
+    let stub_bin = workspace.path().join("stub-bin");
+    std::fs::create_dir_all(&stub_bin).expect("stub bin dir");
+
+    write_executable(
+        &stub_bin.join("codesign"),
+        r#"#!/usr/bin/env bash
+if [[ "$1" == "-d" ]]; then
+  target="${@: -1}"
+  if [[ "$target" == *"chrome_crashpad_handler"* || "$target" == *"Helper (Renderer).app"* ]]; then
+    echo '<key>com.apple.security.cs.allow-jit</key><true/>'
+  fi
+  exit 0
+fi
+exit 0
+"#,
+    );
+    write_executable(&stub_bin.join("spctl"), "#!/usr/bin/env bash\nexit 0\n");
+    write_executable(&stub_bin.join("xcrun"), "#!/usr/bin/env bash\nexit 0\n");
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let bins_dir = workspace.path().join("bins");
+    let chrom_dir = workspace.path().join("chromium");
+    let app_root = chrom_dir.join("aarch64-apple-darwin/Goodfetch Chromium.app/Contents");
+    std::fs::create_dir_all(
+        app_root.join("Helpers/Goodfetch Helper (Renderer).app/Contents/MacOS"),
+    )
+    .expect("nested renderer dir");
+    std::fs::create_dir_all(app_root.join("MacOS")).expect("macos dir");
+
+    // Minimal Mach-O 64-bit little-endian magic header (`cf fa ed fe`) in a bare nested helper.
+    let macho_magic = [0xcf_u8, 0xfa, 0xed, 0xfe, 0x00, 0x00, 0x00, 0x00];
+    std::fs::write(app_root.join("MacOS/chrome_crashpad_handler"), macho_magic)
+        .expect("write bare Mach-O helper");
+    std::fs::write(
+        app_root.join("Helpers/Goodfetch Helper (Renderer).app/Contents/MacOS/renderer"),
+        macho_magic,
+    )
+    .expect("write renderer binary");
+
+    let out_json = workspace.path().join("out.json");
+    let run = Command::new("bash")
+        .arg(&script)
+        .args([
+            bins_dir.to_string_lossy().as_ref(),
+            chrom_dir.to_string_lossy().as_ref(),
+            out_json.to_string_lossy().as_ref(),
+        ])
+        .env("PATH", &path_env)
+        .output()
+        .expect("run verify-platform-signatures.sh");
+    assert!(
+        run.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let parsed: Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_json).expect("read out.json"))
+            .expect("parse out.json");
+    let apps = parsed["macos_apps"].as_array().expect("macos_apps array");
+    assert_eq!(apps.len(), 1, "expected 1 top-level .app, got: {parsed}");
+    assert_eq!(apps[0]["bundle"], json!("Goodfetch Chromium.app"));
+    assert_eq!(
+        apps[0]["allow_jit_outside_helpers"],
+        json!(true),
+        "bare Mach-O helper with allow-jit must be detected: {parsed}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_platform_signatures_fails_closed_when_codesign_entitlements_errors() {
+    use std::process::Command;
+
+    use crate::workspace::write_executable;
+
+    let workspace = Workspace::from_fixture("empty");
+    let script = root().join("ci/release/verify-platform-signatures.sh");
+    let fail_bins = workspace.path().join("fail-bins");
+    std::fs::create_dir_all(fail_bins.join("aarch64-apple-darwin")).expect("fail-bins dir");
+    std::fs::write(
+        fail_bins.join("aarch64-apple-darwin/goodfetch-collie"),
+        b"dummy",
+    )
+    .expect("write dummy bin");
+    let fail_stub = workspace.path().join("fail-stub");
+    std::fs::create_dir_all(&fail_stub).expect("fail stub dir");
+    write_executable(
+        &fail_stub.join("codesign"),
+        "#!/usr/bin/env bash\n[[ \"$1\" == \"-d\" ]] && exit 1\nexit 0\n",
+    );
+    let fail_path = format!(
+        "{}:{}",
+        fail_stub.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let fail_out = workspace.path().join("fail.json");
+    let failed = Command::new("bash")
+        .arg(&script)
+        .args([
+            fail_bins.to_string_lossy().as_ref(),
+            workspace.path().join("no-chrom").to_string_lossy().as_ref(),
+            fail_out.to_string_lossy().as_ref(),
+        ])
+        .env("PATH", &fail_path)
+        .output()
+        .expect("run verify-platform-signatures fail-closed");
+    assert!(
+        !failed.status.success(),
+        "codesign -d failure must fail closed"
+    );
+}

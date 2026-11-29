@@ -46,6 +46,7 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
 
 use super::errors::{internal, lead_unconfirmed, not_lead, store_failed};
 use super::identity::KeptIdentity;
@@ -203,11 +204,36 @@ pub(super) struct Peering {
     live_view_tokens: routing::LiveViewTokens,
     /// Runs that have moved off this Group member (ADR 0055).
     moved_runs: routing::MovedRuns,
+    /// Active authenticated peer links by ID, so revoking a Group member
+    /// immediately closes its existing open link(s) (ADR 0055, issue 670).
+    active_links: Mutex<ActiveLinks>,
     /// Engine services (settings, Run index, endpoint refusals, ledger, cache).
     services: PeerServices,
     /// Weak self-handle set once at `peering::start` so membership hooks can
     /// build a [`GroupPeer`] without forming a strong `Arc` cycle.
     self_peer: std::sync::OnceLock<std::sync::Weak<Self>>,
+}
+
+/// Active authenticated peer links currently served by [`Peering`].
+#[derive(Default)]
+struct ActiveLinks {
+    next_id: u64,
+    links: BTreeMap<u64, (CertificateDer<'static>, CancellationToken)>,
+}
+
+/// RAII guard removing an authenticated peer link from [`ActiveLinks`] when
+/// [`Peering::answer`] finishes.
+struct ActiveLinkGuard<'a> {
+    peering: &'a Peering,
+    id: u64,
+}
+
+impl Drop for ActiveLinkGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut active) = self.peering.active_links.lock_on_drop() {
+            active.links.remove(&self.id);
+        }
+    }
 }
 
 /// The TLS side of the listener, and the certificate and revocation list
@@ -801,6 +827,7 @@ impl Peering {
             directory: routing::MemberDirectory::default(),
             live_view_tokens: routing::LiveViewTokens::default(),
             moved_runs: routing::MovedRuns::default(),
+            active_links: Mutex::new(ActiveLinks::default()),
             services,
             self_peer: std::sync::OnceLock::new(),
         })
@@ -897,8 +924,11 @@ impl Peering {
         });
     }
 
-    /// Records a removed Group member once confirmed.
+    /// Records a removed Group member once confirmed and immediately closes
+    /// any existing open peer link(s) authenticated with its certificate
+    /// (ADR 0055, issue 670).
     pub(super) fn on_member_removed(&self, member: &str) {
+        self.close_links_for_member(member);
         self.directory.remove(member);
         self.leadership.lock().on_member_removed(member);
         if self.services.group_membership_hooks.is_empty() {
@@ -1006,28 +1036,66 @@ impl Peering {
         GroupAuthority::restore(kept).map_err(|error| internal(&error))
     }
 
+    /// Registers an open authenticated peer link so revocation can close it.
+    fn register_active_link(
+        &self,
+        certificate: CertificateDer<'static>,
+    ) -> (ActiveLinkGuard<'_>, CancellationToken) {
+        let token = CancellationToken::new();
+        let mut active = self.active_links.lock();
+        active.next_id = active.next_id.wrapping_add(1);
+        let id = active.next_id;
+        active.links.insert(id, (certificate, token.clone()));
+        drop(active);
+        (ActiveLinkGuard { peering: self, id }, token)
+    }
+
+    /// Cancels every currently open peer link whose presented certificate
+    /// names `member` (ADR 0055).
+    fn close_links_for_member(&self, member: &str) {
+        let Ok(name) = GroupMemberName::new(member) else {
+            return;
+        };
+        let server_name = name.server_name();
+        let tokens: Vec<CancellationToken> = {
+            let active = self.active_links.lock();
+            active
+                .links
+                .values()
+                .filter(|(cert, _)| {
+                    ParsedCertificate::try_from(cert).is_ok_and(|parsed| {
+                        rustls::client::verify_server_name(&parsed, &server_name).is_ok()
+                    })
+                })
+                .map(|(_, token)| token.clone())
+                .collect()
+        };
+        for token in tokens {
+            token.cancel();
+        }
+    }
+
     /// Answers the peer link `stream` until it closes: a Group member's
     /// messages or its one `group.renew` or `group.leave`, or a Daemon's
     /// one `group.join`.
     async fn answer(&self, stream: PeerStream) {
         let mut lines = Lines::new();
-        let opened = tokio::select! {
-            opened = async {
+        let accepted = tokio::select! {
+            accepted = async {
                 let Some(presenting) = self.presenting().await else {
                     tracing::debug!("a peer link reached a Daemon that left its group");
                     return Ok(None);
                 };
-                let mut stream = presenting.acceptor.accept(stream).await?;
-                let first = lines.next(&mut stream).await;
-                Ok::<_, std::io::Error>(first.map(|first| (presenting.revocations, stream, first)))
-            } => opened,
+                let stream = presenting.acceptor.accept(stream).await?;
+                Ok::<_, std::io::Error>(Some((presenting.revocations, stream)))
+            } => accepted,
             () = self.clock.sleep(OPENING_TIMEOUT) => {
-                tracing::debug!("a peer link sent no opening message in time");
+                tracing::debug!("a peer link did not complete its handshake in time");
                 return;
             }
         };
-        let (revocations, mut stream, first) = match opened {
-            Ok(Some(opened)) => opened,
+        let (revocations, mut stream) = match accepted {
+            Ok(Some(accepted)) => accepted,
             Ok(None) => return,
             Err(error) => {
                 tracing::debug!(%error, "a peer link's handshake failed");
@@ -1043,9 +1111,41 @@ impl Peering {
             .peer_certificates()
             .and_then(|chain| chain.first())
             .cloned();
-        let reply = if let Some(presented) = presented {
-            self.dispatch_authenticated(&presented, &revocations, first, &mut stream, &mut lines)
-                .await
+        let active_link = presented
+            .as_ref()
+            .map(|cert| self.register_active_link(cert.clone()));
+        let first = if let Some((_, ref link_token)) = active_link {
+            tokio::select! {
+                first = lines.next(&mut stream) => first,
+                () = link_token.cancelled() => {
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+                () = self.clock.sleep(OPENING_TIMEOUT) => {
+                    tracing::debug!("a peer link sent no opening message in time");
+                    return;
+                }
+            }
+        } else {
+            tokio::select! {
+                first = lines.next(&mut stream) => first,
+                () = self.clock.sleep(OPENING_TIMEOUT) => {
+                    tracing::debug!("a peer link sent no opening message in time");
+                    return;
+                }
+            }
+        };
+        let Some(first) = first else {
+            return;
+        };
+        let reply = if let (Some(presented), Some((_, link_token))) = (&presented, &active_link) {
+            tokio::select! {
+                reply = self.dispatch_authenticated(presented, &revocations, first, &mut stream, &mut lines) => reply,
+                () = link_token.cancelled() => {
+                    tracing::debug!("a revoked Group member's existing peer link was closed");
+                    None
+                }
+            }
         } else {
             self.join(first, &revocations).await
         };

@@ -600,3 +600,34 @@ fn the_protocols_client_transcript_replays_against_the_daemon() {
     let recorded = without_engine_instances(&mut expected);
     assert_eq!((received, named), (expected, recorded));
 }
+
+/// The CLI's `--group-member` flag pins a Run start to the named Group member
+/// on the wire (ADR 0055, issue 1358).
+///
+/// Covers: story:11-133
+#[test]
+fn cli_group_member_flag_pins_run_start_on_the_wire() {
+    let env = TestEnv::new();
+    let daemon = scripted_daemon(&env, "daemon/cli-group-member.json");
+
+    let output = cli(&env, COLLIE)
+        .args([
+            "run",
+            "start",
+            "--group-member",
+            "member-a",
+            "--daemon",
+            "--json",
+        ])
+        .run()
+        .unwrap();
+    let status = daemon.child().wait().unwrap();
+
+    assert_eq!(output.exit, Some(0), "stderr: {}", output.stderr);
+    assert!(
+        status.success(),
+        "scripted daemon did not match group_member"
+    );
+    let parsed: Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(parsed["run_id"], json!("01ke6p4ym0j8x3v5wq2rtbn7hc"));
+}

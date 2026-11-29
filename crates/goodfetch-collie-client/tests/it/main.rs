@@ -21,6 +21,7 @@ mod connection;
 mod cookies_and_storage;
 #[cfg(unix)]
 mod daemon;
+mod daemon_group;
 mod effects;
 mod ending_a_run;
 mod errors_and_outcomes;

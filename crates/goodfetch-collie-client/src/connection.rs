@@ -53,7 +53,7 @@ use crate::logging;
 use crate::published::Published;
 use crate::raw_call::RawCall;
 use crate::relink::Relinking;
-use crate::rpc::{self, Heard, Outgoing, Sender};
+use crate::rpc::{self, Heard, Outgoing, OutgoingParams, RedirectConfig, Sender};
 use crate::sync::{AtomicBool, Mutex, MutexGuard};
 use crate::trace_context::{self, TraceContextSource};
 use crate::transport::{self, Endpoint, Network};
@@ -338,24 +338,15 @@ impl ClientConnection {
         };
         match said {
             Ok(said) => {
-                let sender = &connection.0.0.sender;
-                if let Some(cap) = said.max_calls_in_flight {
-                    sender.cap_calls_in_flight(cap);
-                }
-                // A remote Daemon is reached again once its link drops
-                // (spec 606).
-                if matches!(endpoint, Endpoint::Exposed(_)) {
-                    let relinking = Relinking::new(
-                        network,
-                        endpoint,
-                        hello,
-                        log_level,
-                        deadline.map(|(after, _)| after),
-                        connection.0.0.handle.clone(),
-                        connection.0.0.tasks.clone(),
-                    );
-                    sender.relink_with(relinking, said.engine_instance.clone());
-                }
+                connection.finish_opening(
+                    network,
+                    endpoint,
+                    hello,
+                    log_level,
+                    bounds,
+                    deadline.as_ref().map(|(after, _)| *after),
+                    &said,
+                );
                 Ok((connection, said))
             }
             Err(error) => {
@@ -370,6 +361,81 @@ impl ClientConnection {
                 })
             }
         }
+    }
+
+    /// Configures call cap, `run_moved` redirector, and relinking after `hello`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "post-hello setup fields moved directly from open_within"
+    )]
+    fn finish_opening(
+        &self,
+        network: Network,
+        endpoint: Endpoint,
+        hello: HelloParams,
+        log_level: Arc<Mutex<LogLevel>>,
+        bounds: CallBounds,
+        connect_timeout: Option<Duration>,
+        said: &HelloResult,
+    ) {
+        let sender = &self.0.0.sender;
+        if let Some(cap) = said.max_calls_in_flight {
+            sender.cap_calls_in_flight(cap);
+        }
+        // Follow `run_moved` redirects to a Group member's
+        // `advertise_url` once on Daemon connections (ADR 0055).
+        if self.0.0.is_daemon {
+            self.attach_redirector(
+                &endpoint,
+                network.clone(),
+                hello.clone(),
+                bounds,
+                connect_timeout,
+            );
+        }
+        // A remote Daemon is reached again once its link drops (spec 606).
+        if matches!(endpoint, Endpoint::Exposed(_)) {
+            let relinking = Relinking::new(
+                network,
+                endpoint,
+                hello,
+                log_level,
+                connect_timeout,
+                self.0.0.handle.clone(),
+                self.0.0.tasks.clone(),
+            );
+            sender.relink_with(relinking, said.engine_instance.clone());
+        }
+    }
+
+    /// Attaches the `run_moved` redirect follower to this Connection's sender.
+    fn attach_redirector(
+        &self,
+        endpoint: &Endpoint,
+        network: Network,
+        hello: HelloParams,
+        bounds: CallBounds,
+        connect_timeout: Option<Duration>,
+    ) {
+        let ca_file = match endpoint {
+            Endpoint::Exposed(exposed) => exposed.ca_file.clone(),
+            _ => None,
+        };
+        let log_level = Arc::clone(&self.0.0.log_level);
+        self.0
+            .0
+            .sender
+            .set_redirector(Arc::new(rpc::Redirector::new(RedirectConfig {
+                network,
+                hello,
+                log_level: Arc::new(move || *log_level.lock()),
+                streams: self.0.0.streams.clone(),
+                bounds,
+                ca_file,
+                connect_timeout,
+                runtime: self.0.0.handle.clone(),
+                tracker: self.0.0.tasks.clone(),
+            })));
     }
 
     /// The call of `method` with `params`, whose reply reads as `T`.
@@ -820,12 +886,23 @@ impl Core {
         timeout: Option<Duration>,
         mut saving: Saving,
     ) -> Result<Value, Error> {
+        let method_arc: Arc<str> = Arc::from(method);
+        let deadline = timeout.map(call::kept_by_client);
+        let (call_params, redirect_saved) = if self.0.sender.redirector().is_some() {
+            let shared = Arc::new(params);
+            (
+                OutgoingParams::Shared(Arc::clone(&shared)),
+                Some((Arc::clone(&method_arc), shared)),
+            )
+        } else {
+            (OutgoingParams::Owned(params), None)
+        };
         let (notified, mut heard) = mpsc::channel(CHUNKS_AHEAD as usize + 1);
         let (reply, mut replied) = oneshot::channel();
         self.0.sender.call(Outgoing {
-            method,
-            params,
-            timeout: timeout.map(call::kept_by_client),
+            method: method_arc,
+            params: call_params,
+            timeout: deadline,
             reply,
             notified: Some(notified),
             streams_itself: true,
@@ -842,7 +919,55 @@ impl Core {
             Ok(Err(error)) => error.is_answer(),
             Err(_) => false,
         };
-        let result = result??;
+        let result = match result? {
+            Ok(value) => value,
+            Err(error)
+                if saving.file.is_none()
+                    && error.code() == ErrorCode::RUN_MOVED
+                    && let Some(advertise_url) =
+                        error.detail_text("advertise_url").map(str::to_owned)
+                    && let Some(redirector) = self.0.sender.redirector()
+                    && let Some((redir_method, shared)) = redirect_saved =>
+            {
+                let guard = redirector
+                    .open_channel(&advertise_url, deadline, error)
+                    .await?;
+                saving.sender = guard.sender().clone();
+                saving.id = None;
+                saving.answered = false;
+                let (notified, mut redir_heard) = mpsc::channel(CHUNKS_AHEAD as usize + 1);
+                let (reply, mut redir_replied) = oneshot::channel();
+                guard.sender().call(Outgoing {
+                    method: redir_method,
+                    params: OutgoingParams::Shared(shared),
+                    timeout: deadline,
+                    reply,
+                    notified: Some(notified),
+                    streams_itself: true,
+                });
+                let redir_result = loop {
+                    tokio::select! {
+                        biased;
+                        Some(heard) = redir_heard.recv() => self.hear(heard, &mut saving).await?,
+                        result = &mut redir_replied => break result.map_err(|_| Error::closed()),
+                    }
+                };
+                saving.answered = match &redir_result {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(err)) => err.is_answer(),
+                    Err(_) => false,
+                };
+                let value = redir_result??;
+                while let Ok(heard) = redir_heard.try_recv() {
+                    self.hear(heard, &mut saving).await?;
+                }
+                if value.get("written").and_then(Value::as_bool) != Some(true) {
+                    self.finish(saving).await?;
+                }
+                return Ok(value);
+            }
+            Err(error) => return Err(error),
+        };
         while let Ok(heard) = heard.try_recv() {
             self.hear(heard, &mut saving).await?;
         }
@@ -856,7 +981,7 @@ impl Core {
         match heard {
             Heard::Sent(id) => {
                 saving.id = Some(id);
-                self.0.sender.credit(id, CHUNKS_AHEAD);
+                saving.sender.credit(id, CHUNKS_AHEAD);
                 Ok(())
             }
             Heard::Notified { method, params } if method == CHUNK => {
@@ -879,7 +1004,7 @@ impl Core {
                     .await?;
                 saving.file = Some(file);
                 if let Some(id) = saving.id {
-                    self.0.sender.credit(id, 1);
+                    saving.sender.credit(id, 1);
                 }
                 Ok(())
             }
@@ -950,8 +1075,8 @@ impl Core {
         trace_context::carry(&mut params, self.0.sender.trace_context());
         let (reply, _dropped) = oneshot::channel();
         self.0.sender.call(Outgoing {
-            method: method.to_owned(),
-            params,
+            method: Arc::from(method),
+            params: OutgoingParams::Owned(params),
             timeout: None,
             reply,
             notified: None,

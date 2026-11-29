@@ -17,7 +17,6 @@ goes into `hello` alone, never into a log, an error or `EngineInfo` (ADR
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import math
 import os
@@ -25,11 +24,14 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, TypeAlias, cast, overload
-from urllib.parse import urlsplit
 
 import anyio
 
 from goodfetch_collie_client._attached_engine import is_executable_file
+from goodfetch_collie_client._remote_transport import (
+    open_tcp,
+    parse_remote_address,
+)
 from goodfetch_collie_client._rpc import phase_exceeded
 from goodfetch_collie_client._websocket_transport import open_websocket
 from goodfetch_collie_client.connection import connect_limit
@@ -138,6 +140,8 @@ class DaemonReach:
     """
     endpoint: tuple[Literal["unix", "tcp"], str] | None = None
     """The local Daemon's `(kind, address)` endpoint; `None` for a remote Daemon."""
+    cafile: str | None = None
+    """Optional `SSL_CERT_FILE` PEM bundle used by TLS connections and redirects."""
 
     @property
     def kind(self) -> Literal["daemon", "remote"]:
@@ -216,7 +220,7 @@ def _remote_of_environment(env: Mapping[str, str]) -> RemoteDaemon | None:
     url = _variable(env, URL_VARIABLE)
     if url is None:
         return None
-    _remote_address(url, URL_VARIABLE)
+    parse_remote_address(url, URL_VARIABLE)
     token = _variable(env, TOKEN_VARIABLE)
     if token is None:
         raise SettingInvalidError(
@@ -248,17 +252,6 @@ class _Deadline:
         return self.started_at + self.connect[0] / 1000
 
 
-@dataclass(frozen=True)
-class _RemoteAddress:
-    """Validated remote Daemon coordinates and handshake origin."""
-
-    host: str
-    port: int
-    origin: str
-    tls: bool
-    server_hostname: str | None
-
-
 async def _reach_remote(
     remote: RemoteDaemon,
     source: str,
@@ -271,13 +264,13 @@ async def _reach_remote(
     `deadline`, which `hello` shares.
     """
     url = remote.url
-    address = _remote_address(url, source)
+    address = parse_remote_address(url, source)
     cafile = _variable(env, "SSL_CERT_FILE")
     stream: ByteStream | None = None
     connect = deadline.connect
 
     async def open_remote() -> ByteStream | None:
-        socket = await _open_tcp(
+        socket = await open_tcp(
             address.host,
             address.port,
             tls=address.tls,
@@ -341,101 +334,8 @@ async def _reach_remote(
         closed_at_hello=lambda: _unreachable(_closed_at_hello(url), fix),
         runtime_file=None,
         reopen=reopen,
+        cafile=cafile,
     )
-
-
-def _remote_address(url: str, source: str) -> _RemoteAddress:
-    """The address a remote Daemon's URL names, and its origin.
-
-    `wss://<host>[:<port>]` (default port 443) on any host, or `ws://` with a
-    loopback IP address or `localhost` and an explicit port, and nothing else,
-    so no credential in it reaches a log, an error or `EngineInfo`. The origin
-    is what its WebSocket handshake sends, as a Client outside a browser does
-    (ADR 0049).
-
-    Raises:
-        SettingInvalidError: Naming `source` otherwise, without the URL when
-            it is no URL or holds more than an address, which may be a secret.
-    """
-
-    def refused(why: str, *, shown: bool = True) -> SettingInvalidError:
-        what = f"{url} {why}" if shown else why
-        return SettingInvalidError(
-            f"{source} {what}",
-            fix=(
-                f"Give {source} a TLS Daemon's address, wss://<host>[:<port>], "
-                "or a loopback Daemon's address, ws://<address>:<port> "
-                "(such as ws://127.0.0.1:7878)."
-            ),
-            details={"key": source, "reason": what},
-        )
-
-    try:
-        parsed = urlsplit(url)
-        port = parsed.port
-    except ValueError:
-        raise refused("is no URL", shown=False) from None
-    if not parsed.scheme or not parsed.netloc:
-        raise refused("is no URL", shown=False)
-    if (
-        parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise refused(
-            "holds more than an address: a Daemon's address has no user, "
-            "password, query or fragment, and its token goes in its own setting",
-            shown=False,
-        )
-    if parsed.scheme not in ("ws", "wss"):
-        raise refused(
-            "names no Daemon: give wss://<host>[:<port>] or ws://<address>:<port>"
-        )
-    if parsed.path not in ("", "/"):
-        raise refused("has a path, where a Daemon's address has none")
-    hostname = parsed.hostname or ""
-    if parsed.scheme == "wss":
-        if not hostname:
-            raise refused("has no host")
-        resolved_port = 443 if port is None else port
-        bracketed = f"[{hostname}]" if ":" in hostname else hostname
-        authority = (
-            bracketed if resolved_port == 443 else f"{bracketed}:{resolved_port}"
-        )
-        return _RemoteAddress(
-            host=hostname,
-            port=resolved_port,
-            origin=f"https://{authority.lower()}",
-            tls=True,
-            server_hostname=hostname,
-        )
-    if port is None:
-        raise refused("has no port, where a ws:// Daemon's address has a port")
-    host = "127.0.0.1" if hostname == "localhost" else hostname
-    if not _is_loopback(host):
-        raise refused(
-            "names an address beyond loopback over plain ws://, where its "
-            "token would cross the network in the clear: use wss:// or a "
-            "loopback forwarder"
-        )
-    # A host's name is the same in any case; the Daemon's own Origin is
-    # sent as the Rust and TypeScript SDKs send it, in lowercase.
-    return _RemoteAddress(
-        host=host,
-        port=port,
-        origin=f"http://{parsed.netloc.lower()}",
-        tls=False,
-        server_hostname=None,
-    )
-
-
-def _is_loopback(host: str) -> bool:
-    """Whether `host`, an IP address, is a loopback one."""
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 async def _reach_daemon(
@@ -597,7 +497,7 @@ async def _running_daemon(
     else:
         host, _, port = address.rpartition(":")
         stream = (
-            await _open_tcp(host.removeprefix("[").removesuffix("]"), int(port))
+            await open_tcp(host.removeprefix("[").removesuffix("]"), int(port))
             if port.isdigit()
             else None
         )
@@ -677,57 +577,11 @@ async def _open_unix(path: str) -> SocketStream | None:
     except (ConnectionRefusedError, FileNotFoundError):
         return None
     except OSError as cause:
-        raise _unopened() from cause
-
-
-async def _open_tcp(
-    host: str,
-    port: int,
-    *,
-    tls: bool = False,
-    server_hostname: str | None = None,
-    cafile: str | None = None,
-) -> ByteStream | None:
-    """A connected stream to `host:port`; `None` when nothing listens there.
-
-    Raises:
-        DaemonUnreachableError: For any other error than nothing listening.
-    """
-    if tls:
-        import ssl
-
-        context = ssl.create_default_context(cafile=cafile)
-        try:
-            return await anyio.connect_tcp(
-                host,
-                port,
-                tls=True,
-                ssl_context=context,
-                tls_hostname=server_hostname,
-            )
-        except (OSError, ssl.SSLError) as error:
-            if isinstance(error, (ConnectionRefusedError, ssl.SSLError)) or isinstance(
-                error.__cause__, ConnectionRefusedError
-            ):
-                return None
-            raise _unopened() from error
-    try:
-        return await anyio.connect_tcp(host, port)
-    except OSError as error:
-        # anyio raises its own error, caused by each attempt's.
-        if isinstance(error, ConnectionRefusedError) or isinstance(
-            error.__cause__, ConnectionRefusedError
-        ):
-            return None
-        raise _unopened() from error
-
-
-def _unopened() -> DaemonUnreachableError:
-    return _unreachable(
-        "The Daemon's endpoint could not be opened",
-        "Check that the Daemon's socket is yours and reachable, or connect with "
-        "engine attached.",
-    )
+        raise _unreachable(
+            "The Daemon's endpoint could not be opened",
+            "Check that the Daemon's socket is yours and reachable, or connect with "
+            "engine attached.",
+        ) from cause
 
 
 async def open_endpoint(kind: Literal["unix", "tcp"], address: str) -> ByteStream:
@@ -738,7 +592,7 @@ async def open_endpoint(kind: Literal["unix", "tcp"], address: str) -> ByteStrea
     else:
         host, _, port = address.rpartition(":")
         stream = (
-            await _open_tcp(host.removeprefix("[").removesuffix("]"), int(port))
+            await open_tcp(host.removeprefix("[").removesuffix("]"), int(port))
             if port.isdigit()
             else None
         )
@@ -746,29 +600,6 @@ async def open_endpoint(kind: Literal["unix", "tcp"], address: str) -> ByteStrea
         raise _unreachable(
             f"Nothing listens at the engine endpoint {address}",
             "Check that the engine or Daemon that started the crawl is still running.",
-        )
-    return stream
-
-
-async def open_remote_transport(url: str) -> ByteStream:
-    """Opens a WebSocket stream to a remote Daemon for a worker process."""
-    address = _remote_address(url, "engine")
-    socket = await _open_tcp(
-        address.host,
-        address.port,
-        tls=address.tls,
-        server_hostname=address.server_hostname,
-    )
-    stream = (
-        None
-        if socket is None
-        else await open_websocket(socket, url, origin=address.origin)
-    )
-    if stream is None:
-        raise _unreachable(
-            f"No Daemon at {url} opened a WebSocket of subprotocol "
-            f"{WEBSOCKET_SUBPROTOCOL}",
-            "Check that the remote Daemon is still running and reachable.",
         )
     return stream
 

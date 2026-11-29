@@ -4927,6 +4927,18 @@
             "null"
           ]
         },
+        "warning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunWarning"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Current non-fatal warning on the Run, such as `lead_unreachable` when a\nDaemon group's Lead Daemon cannot be reached (ADR 0055)."
+        },
         "writer": {
           "$ref": "#/$defs/RunWriter",
           "arrived_in": "0.1",
@@ -23724,6 +23736,18 @@
           "arrived_in": "0.1",
           "description": "The worst storage level among the filesystems the Run writes to,\nonce one is above `normal` (ADR 0122)."
         },
+        "warning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunWarning"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Current non-fatal warning on the Run, such as `lead_unreachable` when a\nDaemon group's Lead Daemon cannot be reached (ADR 0055)."
+        },
         "writer": {
           "$ref": "#/$defs/RunWriter",
           "arrived_in": "0.1",
@@ -36095,7 +36119,8 @@
               "run_state",
               "home",
               "trace",
-              "temp"
+              "temp",
+              "warc"
             ]
           }
         ],
@@ -36115,7 +36140,8 @@
               "run_state",
               "home",
               "trace",
-              "temp"
+              "temp",
+              "warc"
             ]
           }
         ],
@@ -36135,7 +36161,8 @@
               "run_state",
               "home",
               "trace",
-              "temp"
+              "temp",
+              "warc"
             ]
           }
         ],
@@ -53911,6 +53938,13 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "The Goodfetch home: the Usage ledger and the Politeness file.",
+        "name": "home",
+        "product": "collie",
+        "type": "sampled_folder"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "A Session's human input fell back to plain input.",
         "name": "human_input_fallback",
         "product": "collie",
@@ -53963,6 +53997,13 @@
         "description": "A sitemap file of at least 10 entries carried the same `<lastmod>` on at least 90 % of its entries, so its dates were ignored as generated at build time.",
         "name": "lastmod_generated",
         "product": "foxhound",
+        "type": "run_warning_code"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The Daemon group's Lead Daemon cannot be reached; live Runs keep spending held Slices until they need a new one (ADR 0055).",
+        "name": "lead_unreachable",
+        "product": "collie",
         "type": "run_warning_code"
       },
       {
@@ -54443,6 +54484,13 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "The run folders: the run files and their Checkpoints.",
+        "name": "run_state",
+        "product": "collie",
+        "type": "sampled_folder"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "A Run was stopped, by a Limit, a person or a program.",
         "name": "run_stopped",
         "product": "collie",
@@ -54618,6 +54666,13 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "The engine's temporary folder.",
+        "name": "temp",
+        "product": "collie",
+        "type": "sampled_folder"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "An Exposed Daemon started with `daemon.tls.upstream`, TLS terminated in front of it (ADR 0049).",
         "name": "tls_terminated_upstream",
         "product": "collie",
@@ -54629,6 +54684,13 @@
         "name": "token",
         "product": "collie",
         "type": "limit_scope"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A Run trace's folder.",
+        "name": "trace",
+        "product": "collie",
+        "type": "sampled_folder"
       },
       {
         "arrived_in": "0.1",
@@ -54685,6 +54747,13 @@
         "name": "wall_refetch_stopped",
         "product": "collie",
         "type": "needs_you_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A crawl's WARC output folder; only Foxhound's engine reports it (ADR 0122).",
+        "name": "warc",
+        "product": "foxhound",
+        "type": "sampled_folder"
       },
       {
         "arrived_in": "0.1",

@@ -1942,6 +1942,11 @@ export interface CrawlRunProgress {
    */
   waiting?: WaitGroup[] | null;
   /**
+   * Current non-fatal warning on the Run, such as `lead_unreachable` when a
+   * Daemon group's Lead Daemon cannot be reached (ADR 0055).
+   */
+  warning?: RunWarning | null;
+  /**
    * Whether an engine works it.
    */
   writer: RunWriter;

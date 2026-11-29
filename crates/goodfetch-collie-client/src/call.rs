@@ -10,17 +10,19 @@
 
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::entries;
+use goodfetch_protocol::error_code::ErrorCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::error::Error;
-use crate::rpc::{CallId, Deadline, KeptBy, Outgoing, Sender};
+use crate::rpc::{CallId, Deadline, KeptBy, Outgoing, OutgoingParams, Sender};
 use crate::trace_context::{self, TraceContext};
 
 /// A call's reply, as `.await` gives it.
@@ -331,7 +333,7 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Query<T, P
 /// What a call or a query sends.
 struct Request<P> {
     sender: Sender,
-    method: String,
+    method: Arc<str>,
     params: Result<P, Error>,
     note: Option<Note>,
     settled: Option<Settled>,
@@ -341,7 +343,7 @@ impl<P> Request<P> {
     fn new(sender: Sender, method: &str, params: Result<P, Error>) -> Self {
         Self {
             sender,
-            method: method.to_owned(),
+            method: Arc::from(method),
             params,
             note: None,
             settled: None,
@@ -376,23 +378,54 @@ impl<P: Serialize> Request<P> {
         edit(&mut params);
         trace_context::carry(&mut params, trace_context);
         let (reply, replied) = oneshot::channel();
+        let (call_method, call_params, redirect_saved) = if self.sender.redirector().is_some() {
+            let shared = Arc::new(params);
+            (
+                Arc::clone(&self.method),
+                OutgoingParams::Shared(Arc::clone(&shared)),
+                Some((self.method, shared)),
+            )
+        } else {
+            (self.method, OutgoingParams::Owned(params), None)
+        };
+        let engine_cancels = cancellable(&call_method);
         let call = Outgoing {
-            method: self.method,
-            params,
+            method: call_method,
+            params: call_params,
             timeout,
             reply,
             notified: None,
             streams_itself: false,
         };
-        let engine_cancels = cancellable(&call.method);
         let mut waiting = Waiting {
             call: self.sender.call_noted(call, engine_cancels),
-            sender: self.sender,
+            sender: self.sender.clone(),
             replied: false,
         };
         let replied = replied.await;
         waiting.replied = true;
-        let result = replied.map_err(|_| Error::closed())??;
+        let result = match replied.map_err(|_| Error::closed())? {
+            Ok(value) => value,
+            Err(error)
+                if error.code() == ErrorCode::RUN_MOVED
+                    && let Some(advertise_url) =
+                        error.detail_text("advertise_url").map(str::to_owned)
+                    && let Some(redirector) = self.sender.redirector()
+                    && let Some((method, shared)) = redirect_saved =>
+            {
+                redirector
+                    .follow_once(
+                        &advertise_url,
+                        method,
+                        OutgoingParams::Shared(shared),
+                        timeout,
+                        engine_cancels,
+                        error,
+                    )
+                    .await?
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(note) = self.note {
             note(&result);
         }

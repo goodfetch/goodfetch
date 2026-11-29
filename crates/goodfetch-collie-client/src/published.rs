@@ -28,7 +28,7 @@ use tokio_util::task::TaskTracker;
 use crate::error::Error;
 use crate::listener_queue::ListenerQueue;
 use crate::logging;
-use crate::rpc::{CallId, Heard, Outgoing, Sender};
+use crate::rpc::{CallId, Heard, Outgoing, OutgoingParams, Sender};
 use crate::sync::{Mutex, MutexGuard};
 
 /// The credits a stream of events grants when its call is sent, the
@@ -267,8 +267,8 @@ impl Published {
             .expect("invariant: `events.subscribe`'s params serialize");
         let call = self.0.sender.call_granting(
             Outgoing {
-                method: EVENTS_SUBSCRIBE.name.to_owned(),
-                params,
+                method: Arc::from(EVENTS_SUBSCRIBE.name),
+                params: OutgoingParams::Owned(params),
                 timeout: None,
                 reply,
                 notified: Some(notified),

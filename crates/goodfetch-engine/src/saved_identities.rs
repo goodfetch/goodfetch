@@ -626,9 +626,29 @@ impl SavedIdentityStore {
         Ok(deleted)
     }
 
-    /// Returns every non-expired Saved identity whose earliest persistent
-    /// cookie expiry has not yet been recorded as notified (ADR 0056). Returns
+    /// All active Saved identities whose cookies have a recorded expiry,
+    /// including ones already notified by a Daemon (ADR 0056: Attached engines
+    /// warn at run start regardless of Daemon notification state). Returns
     /// empty without creating the store file when none exists yet.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] on SQLite, format, or metadata failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future discards only the read query.
+    pub async fn cookie_expiries(
+        &self,
+        now: SystemTime,
+        max_unused_age: Option<Duration>,
+    ) -> Result<Vec<CookieExpiryEntry>, StoreError> {
+        self.read_cookie_expiries(now, max_unused_age, false).await
+    }
+
+    /// All active Saved identities whose cookies have a recorded expiry and
+    /// whose cookie expiry has not yet been recorded as notified (ADR 0056).
+    /// Returns empty without creating the store file when none exists yet.
     ///
     /// # Errors
     ///
@@ -642,27 +662,38 @@ impl SavedIdentityStore {
         now: SystemTime,
         max_unused_age: Option<Duration>,
     ) -> Result<Vec<CookieExpiryEntry>, StoreError> {
+        self.read_cookie_expiries(now, max_unused_age, true).await
+    }
+
+    async fn read_cookie_expiries(
+        &self,
+        now: SystemTime,
+        max_unused_age: Option<Duration>,
+        exclude_notified: bool,
+    ) -> Result<Vec<CookieExpiryEntry>, StoreError> {
         self.store
             .read(Some(Vec::new()), move |file, connection| {
                 file.in_transaction(connection, false, |connection| {
-                    let has_notifications_table: bool = connection
-                        .prepare_cached(
-                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cookie_expiry_notifications'",
-                        )?
-                        .query_row([], |_| Ok(true))
-                        .optional()?
-                        .unwrap_or(false);
                     let mut notified = BTreeMap::<String, StoredTime>::new();
-                    if has_notifications_table {
-                        let mut notif_stmt = connection.prepare_cached(
-                            "SELECT name, earliest_expiry FROM cookie_expiry_notifications",
-                        )?;
-                        let rows = notif_stmt.query_map([], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, StoredTime>(1)?))
-                        })?;
-                        for item in rows {
-                            let (name, expiry) = item?;
-                            notified.insert(name, expiry);
+                    if exclude_notified {
+                        let has_notifications_table: bool = connection
+                            .prepare_cached(
+                                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cookie_expiry_notifications'",
+                            )?
+                            .query_row([], |_| Ok(true))
+                            .optional()?
+                            .unwrap_or(false);
+                        if has_notifications_table {
+                            let mut notif_stmt = connection.prepare_cached(
+                                "SELECT name, earliest_expiry FROM cookie_expiry_notifications",
+                            )?;
+                            let rows = notif_stmt.query_map([], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, StoredTime>(1)?))
+                            })?;
+                            for item in rows {
+                                let (name, expiry) = item?;
+                                notified.insert(name, expiry);
+                            }
                         }
                     }
                     let mut stmt = connection.prepare_cached(
@@ -682,7 +713,7 @@ impl SavedIdentityStore {
                         let last_used_at = row.get::<_, StoredTime>(2)?.0;
                         Ok((name, domain_expiries, last_used_at))
                     })?;
-                    let mut pending = Vec::new();
+                    let mut entries = Vec::new();
                     for item in rows {
                         let (name, domain_expiries, last_used_at) = item?;
                         if let Some(max_age) = max_unused_age
@@ -695,19 +726,20 @@ impl SavedIdentityStore {
                         let Some(earliest) = earliest_domain_expiry(&domain_expiries) else {
                             continue;
                         };
-                        if notified
-                            .get(&name)
-                            .is_some_and(|sent| same_stored_time(*sent, earliest.earliest_expiry))
+                        if exclude_notified
+                            && notified
+                                .get(&name)
+                                .is_some_and(|sent| same_stored_time(*sent, earliest.earliest_expiry))
                         {
                             continue;
                         }
-                        pending.push(CookieExpiryEntry {
+                        entries.push(CookieExpiryEntry {
                             name,
                             domain: earliest.domain.clone(),
                             earliest_expiry: earliest.earliest_expiry,
                         });
                     }
-                    Ok(pending)
+                    Ok(entries)
                 })
             })
             .await

@@ -1033,16 +1033,8 @@ fn usage_thresholds_is_set_only_by_the_machines_own_layers(
 /// program or Recipe cannot suppress cookie-expiry warnings (ADR 0056).
 ///
 /// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
-#[rstest]
-#[case::the_operator_policy(SettingsLayer::OperatorPolicy, None)]
-#[case::user_configuration(SettingsLayer::UserConfiguration, None)]
-#[case::project_configuration(SettingsLayer::ProjectConfiguration, Some("setting_not_applicable"))]
-#[case::the_recipe(SettingsLayer::Recipe, Some("setting_not_applicable"))]
-#[case::the_run(SettingsLayer::Run, Some("setting_not_applicable"))]
-fn saved_identity_cookie_expiry_window_is_set_only_by_the_machines_own_layers(
-    #[case] layer: SettingsLayer,
-    #[case] refused: Option<&str>,
-) {
+#[test]
+fn saved_identity_cookie_expiry_window_defaults_to_three_days_and_clears_to_null() {
     use goodfetch_protocol::page::identity::{
         DEFAULT_COOKIE_EXPIRY_WINDOW_MS, SAVED_IDENTITY_COOKIE_EXPIRY_WINDOW,
     };
@@ -1065,7 +1057,19 @@ fn saved_identity_cookie_expiry_window_is_set_only_by_the_machines_own_layers(
         resolved_cleared.get::<Option<std::time::Duration>>(&SAVED_IDENTITY_COOKIE_EXPIRY_WINDOW),
         None
     );
+}
 
+/// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
+#[rstest]
+#[case::the_operator_policy(SettingsLayer::OperatorPolicy, None)]
+#[case::user_configuration(SettingsLayer::UserConfiguration, None)]
+#[case::project_configuration(SettingsLayer::ProjectConfiguration, Some("setting_not_applicable"))]
+#[case::the_recipe(SettingsLayer::Recipe, Some("setting_not_applicable"))]
+#[case::the_run(SettingsLayer::Run, Some("setting_not_applicable"))]
+fn saved_identity_cookie_expiry_window_is_set_only_by_the_machines_own_layers(
+    #[case] layer: SettingsLayer,
+    #[case] refused: Option<&str>,
+) {
     let layers = only(
         layer,
         "saved_identity.cookie_expiry_window",

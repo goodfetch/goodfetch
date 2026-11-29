@@ -76,18 +76,20 @@ def _target_for(proving_ground: ProvingGround) -> ProvingGroundTarget:
 @pytest.mark.covers("story:11-233")
 @pytest.mark.parametrize(("transport", "revision"), PYTHON_CELLS)
 def test_python_mcp_matrix_cell(
-    test_env: TestEnv,
-    proving_ground: ProvingGround,
+    request: pytest.FixtureRequest,
     transport: McpTransportKind,
     revision: McpRevision,
 ) -> None:
     """Every Python client matrix cell passes against `goodfetch-collie mcp`."""
     # ADR 0070 (#1369): Pre-merge runs the newest revision on TS v2 only; Release
-    # runs every cell on Linux and the stdio cells on every OS.
+    # runs every cell on Linux and the stdio cells on every OS. Resolve fixtures
+    # lazily so skipped cells do not spawn TestEnv + ProvingGround subprocesses.
     if os.environ.get("GOODFETCH_TEST_SUITE") == "pre-merge":
         return
     if sys.platform != "linux" and transport != "stdio":
         return
+    test_env = cast("TestEnv", request.getfixturevalue("test_env"))
+    proving_ground = cast("ProvingGround", request.getfixturevalue("proving_ground"))
     cell = MatrixCell(client="python", transport=transport, revision=revision)
     target = _target_for(proving_ground)
     collie = test_env.tools.path(Tool.COLLIE)

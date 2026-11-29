@@ -2062,25 +2062,11 @@ impl Runs {
     ///
     /// Dropping the future loses only the answer.
     pub async fn saved_identity_max_unused_age(&self) -> Option<Duration> {
-        use goodfetch_protocol::page::identity::{
-            DEFAULT_MAX_UNUSED_AGE_MS, SAVED_IDENTITY_MAX_UNUSED_AGE,
-        };
-        let snapshot = self.engine.settings().snapshot().await;
-        match snapshot.resolved() {
-            Ok(resolved) => resolved.get::<Option<Duration>>(&SAVED_IDENTITY_MAX_UNUSED_AGE),
-            Err(_) => Some(Duration::from_millis(DEFAULT_MAX_UNUSED_AGE_MS)),
-        }
-    }
-
-    /// Configured `saved_identity.cookie_expiry_window` duration from the
-    /// machine's resolved settings (default 3 days; `None` when cleared to
-    /// `null`, ADR 0056).
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future loses only the answer.
-    pub async fn saved_identity_cookie_expiry_window(&self) -> Option<Duration> {
-        crate::notification::cookie_expiry_window(&self.engine).await
+        self.engine
+            .settings()
+            .snapshot()
+            .await
+            .saved_identity_max_unused_age()
     }
 
     /// Resolves the key-encryption key for writing to the Saved identity store

@@ -45,46 +45,50 @@ describe("MCP TypeScript client matrix (#416)", () => {
   test.override("provingGroundSeed", MATRIX_SEED);
 
   for (const cell of TS_CELLS) {
-    test(
-      `${cell.client} / ${cell.transport} / ${cell.revision}`,
-      { tags: ["story:11-233"] },
-      async ({ provingGround, testEnv }) => {
-        // ADR 0070 (#1369): Pre-merge runs the newest revision with TypeScript v2
-        // over both transports on Linux; Release runs every cell on Linux and the
-        // stdio cells on every OS.
-        const suite = process.env["GOODFETCH_TEST_SUITE"];
-        if (
-          suite === "pre-merge" &&
-          (process.platform !== "linux" ||
-            cell.client !== "typescript-v2" ||
-            cell.revision !== "2026-07-28")
-        ) {
-          return;
-        }
-        if (process.platform !== "linux" && cell.transport !== "stdio") {
-          return;
-        }
-        const url = await taskStartUrl(provingGround, "catalog/2");
-        const resolve = Object.fromEntries(
-          Object.entries(provingGround.resolve).map(([host, addr]) => [host, [addr]]),
-        );
-        const result = await runTsMatrixCell(cell, {
-          binary: toolPath(testEnv.tools, "collie"),
-          provingGround: {
-            url,
-            resolve,
-            privateRanges: Object.keys(provingGround.resolve),
-            countObservations: async () =>
-              (await provingGroundObservations(provingGround)).requests.length,
-          },
-        });
+    // ADR 0070 (#1369): Pre-merge runs the newest revision with TypeScript v2
+    // over both transports on Linux; Release runs every cell on Linux and the
+    // stdio cells on every OS. Evaluate skip conditions before fixture setup so
+    // skipped cells do not spawn TestEnv + ProvingGround subprocesses.
+    const suite = process.env["GOODFETCH_TEST_SUITE"];
+    const skipped =
+      (suite === "pre-merge" &&
+        (process.platform !== "linux" ||
+          cell.client !== "typescript-v2" ||
+          cell.revision !== "2026-07-28")) ||
+      (process.platform !== "linux" && cell.transport !== "stdio");
+    if (skipped) {
+      test(
+        `${cell.client} / ${cell.transport} / ${cell.revision}`,
+        { tags: ["story:11-233"] },
+        () => {},
+      );
+    } else {
+      test(
+        `${cell.client} / ${cell.transport} / ${cell.revision}`,
+        { tags: ["story:11-233"] },
+        async ({ provingGround, testEnv }) => {
+          const url = await taskStartUrl(provingGround, "catalog/2");
+          const resolve = Object.fromEntries(
+            Object.entries(provingGround.resolve).map(([host, addr]) => [host, [addr]]),
+          );
+          const result = await runTsMatrixCell(cell, {
+            binary: toolPath(testEnv.tools, "collie"),
+            provingGround: {
+              url,
+              resolve,
+              privateRanges: Object.keys(provingGround.resolve),
+              countObservations: async () =>
+                (await provingGroundObservations(provingGround)).requests.length,
+            },
+          });
 
-        expect(result.negotiatedVersion).toBe(cell.revision);
-        expect(result.toolCount).toBeGreaterThan(0);
-        expect(result.cancelledCleanly).toBe(true);
-        expect(result.docsPreview).toContain("Goodfetch Collie");
-      },
-    );
+          expect(result.negotiatedVersion).toBe(cell.revision);
+          expect(result.toolCount).toBeGreaterThan(0);
+          expect(result.cancelledCleanly).toBe(true);
+          expect(result.docsPreview).toContain("Goodfetch Collie");
+        },
+      );
+    }
   }
 
   // Covers: story:11-1134, mcp-profile:crawl

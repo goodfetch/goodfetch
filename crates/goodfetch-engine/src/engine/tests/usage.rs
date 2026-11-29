@@ -30,7 +30,7 @@ use tokio::io::AsyncBufReadExt as _;
 use tokio::io::BufReader;
 
 use super::run::call;
-use super::{Client, attached_on, dependencies, engine_with, hello};
+use super::{Client, RecordingNotifier, attached_on, dependencies, engine_with, hello};
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Contribution, Handler};
 use crate::engine::Dependencies;
@@ -1238,32 +1238,7 @@ fn a_run_reads_its_limits_again_at_the_interval_its_user_configuration_sets(
     );
 }
 
-/// Recording Notification dispatcher used by engine tests to prove that
-/// crossings, dead-engine reclaims and concurrent multi-engine races each
-/// deliver the expected `limit_threshold` Notifications once.
-#[derive(Clone, Default)]
-struct RecordingNotifier {
-    sent: std::sync::Arc<crate::sync::Mutex<Vec<crate::notification::EngineNotification>>>,
-}
-
-impl RecordingNotifier {
-    fn sent(&self) -> Vec<crate::notification::EngineNotification> {
-        self.sent.lock().clone()
-    }
-}
-
-impl crate::notification::NotificationDispatcher for RecordingNotifier {
-    fn dispatch(
-        &self,
-        _context: crate::EngineContext,
-        notification: crate::notification::EngineNotification,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
-        self.sent.lock().push(notification);
-        Box::pin(async { true })
-    }
-}
-
-fn engine_with_notifier(notifier: RecordingNotifier) -> crate::Engine {
+fn engine_with_notifier(notifier: super::RecordingNotifier) -> crate::Engine {
     engine_with(
         Product::Collie,
         Some(charging().with_notification_dispatcher(std::sync::Arc::new(notifier))),

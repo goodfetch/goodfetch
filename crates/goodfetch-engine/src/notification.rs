@@ -9,10 +9,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::notifications::NotificationEvent;
-use goodfetch_protocol::page::identity::{
-    DEFAULT_COOKIE_EXPIRY_WINDOW_MS, DEFAULT_MAX_UNUSED_AGE_MS,
-    SAVED_IDENTITY_COOKIE_EXPIRY_WINDOW, SAVED_IDENTITY_MAX_UNUSED_AGE,
-};
 use goodfetch_protocol::run::RunId;
 use tokio_util::sync::CancellationToken;
 
@@ -138,6 +134,55 @@ pub(crate) async fn dispatch_threshold_crossings(
     }
 }
 
+/// Deterministic, Standard Webhooks-safe event ID: 1 to 128 ASCII letters,
+/// digits, `_` or `-` (never `.`, which would make a webhook's signed text
+/// ambiguous). When `middle` contains sanitized characters or the full ID
+/// would exceed 128 bytes, hashes raw `middle` (12 hex chars of SHA-256) and
+/// truncates the sanitized prefix *before* appending `_{hash}_{suffix}` so the
+/// suffix (epoch or expiry timestamp) is never chopped and distinct long or
+/// differently-punctuated inputs do not collide.
+fn bounded_event_id(prefix: &str, middle: &str, suffix: &str) -> String {
+    use std::fmt::Write as _;
+
+    use sha2::{Digest as _, Sha256};
+
+    const MAX_LEN: usize = 128;
+    const HASH_HEX_LEN: usize = 12;
+
+    let sanitized: String = middle
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let changed = sanitized != middle;
+    let plain_len = prefix.len() + 1 + sanitized.len() + 1 + suffix.len();
+    if !changed && plain_len <= MAX_LEN {
+        return format!("{prefix}_{sanitized}_{suffix}");
+    }
+    let digest = Sha256::digest(middle.as_bytes());
+    let mut hash = String::with_capacity(HASH_HEX_LEN);
+    for byte in &digest[..(HASH_HEX_LEN / 2)] {
+        let _ = write!(&mut hash, "{byte:02x}");
+    }
+    let fixed_len = prefix.len() + 1 + 1 + HASH_HEX_LEN + 1 + suffix.len();
+    let max_middle = MAX_LEN.saturating_sub(fixed_len);
+    let kept = if sanitized.len() <= max_middle {
+        sanitized.as_str()
+    } else {
+        &sanitized[..max_middle]
+    };
+    if kept.is_empty() {
+        format!("{prefix}_{hash}_{suffix}")
+    } else {
+        format!("{prefix}_{kept}_{hash}_{suffix}")
+    }
+}
+
 /// Builds ADR 0027's `run_incomplete` [`EngineNotification`] for a Run stopped
 /// at the `critical` storage level or by a failed essential write (ADR 0122).
 #[must_use]
@@ -148,23 +193,11 @@ pub fn storage_critical_stop_notification(
     folder: Option<&str>,
     occurred_at: SystemTime,
 ) -> EngineNotification {
-    let sanitized_run_id: String = run_id
-        .as_str()
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let raw_id = format!("run_incomplete_storage_{sanitized_run_id}_{epoch}");
-    let event_id = if raw_id.len() <= 128 {
-        raw_id
-    } else {
-        raw_id[..128].to_owned()
-    };
+    let event_id = bounded_event_id(
+        "run_incomplete_storage",
+        run_id.as_str(),
+        &epoch.to_string(),
+    );
     let title = format!("Run `{run_id}` stopped: storage critical");
     let text = match folder {
         Some(folder) => format!(
@@ -195,9 +228,11 @@ const COOKIE_EXPIRY_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 /// Daemon so it can take over cookie-expiry timers (ADR 0056).
 const GROUP_LEAD_RECHECK: Duration = Duration::from_secs(30);
 
-/// Upper bound on one monotonic timer sleep so far-future cookie expiries
-/// (such as post-2106 cookies) never overflow Tokio's timer wheel.
-const MAX_TIMER_SLEEP: Duration = Duration::from_hours(720);
+/// Upper bound between rescans of `saved-identities.sqlite` so a Daemon picks
+/// up Saved identities written or refreshed by another process (such as CLI
+/// `identity import` or an Attached engine), and so far-future cookie expiries
+/// never overflow Tokio's timer wheel.
+const CROSS_PROCESS_RESCAN: Duration = Duration::from_hours(1);
 
 /// Builds ADR 0056's `identity_cookie_expiry` [`EngineNotification`] for
 /// `entry` on `product`.
@@ -237,44 +272,53 @@ pub fn cookie_expiry_notification(
 /// Deterministic, Standard Webhooks-safe event ID for one Saved identity
 /// cookie-expiry warning: 1 to 128 ASCII letters, digits, `_` or `-`.
 fn cookie_expiry_event_id(name: &str, earliest_expiry: SystemTime) -> String {
-    let sanitized_name: String = name
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect();
     let stamp = match earliest_expiry.duration_since(UNIX_EPOCH) {
         Ok(since) => since.as_secs().to_string(),
         Err(before) => format!("neg_{}", before.duration().as_secs()),
     };
-    let raw = format!("identity_cookie_expiry_{sanitized_name}_{stamp}");
-    if raw.len() <= 128 {
-        raw
-    } else {
-        raw[..128].to_owned()
-    }
+    bounded_event_id("identity_cookie_expiry", name, &stamp)
 }
 
-/// Configured `saved_identity.cookie_expiry_window` from `context`'s resolved
-/// machine settings (default 3 days; `None` when cleared to `null`, ADR 0056).
-pub(crate) async fn cookie_expiry_window(context: &EngineContext) -> Option<Duration> {
+async fn cookie_expiry_settings(context: &EngineContext) -> (Option<Duration>, Option<Duration>) {
     let snapshot = context.settings().snapshot().await;
-    match snapshot.resolved() {
-        Ok(resolved) => resolved.get::<Option<Duration>>(&SAVED_IDENTITY_COOKIE_EXPIRY_WINDOW),
-        Err(_) => Some(Duration::from_millis(DEFAULT_COOKIE_EXPIRY_WINDOW_MS)),
-    }
+    (
+        snapshot.saved_identity_cookie_expiry_window(),
+        snapshot.saved_identity_max_unused_age(),
+    )
 }
 
-async fn saved_identity_max_unused_age(context: &EngineContext) -> Option<Duration> {
-    let snapshot = context.settings().snapshot().await;
-    match snapshot.resolved() {
-        Ok(resolved) => resolved.get::<Option<Duration>>(&SAVED_IDENTITY_MAX_UNUSED_AGE),
-        Err(_) => Some(Duration::from_millis(DEFAULT_MAX_UNUSED_AGE_MS)),
+/// Splits `entries` into those whose earliest cookie expiry is already inside
+/// `window` (sorted by earliest expiry, then name) and the shortest wait until
+/// the next entry enters `window`. Returns empty and `None` when `window` is
+/// `None` (`saved_identity.cookie_expiry_window = null`, ADR 0056).
+fn due_cookie_expiries(
+    mut entries: Vec<CookieExpiryEntry>,
+    now: SystemTime,
+    window: Option<Duration>,
+) -> (Vec<CookieExpiryEntry>, Option<Duration>) {
+    let Some(window) = window else {
+        return (Vec::new(), None);
+    };
+    entries.sort_by(|left, right| {
+        left.earliest_expiry
+            .cmp(&right.earliest_expiry)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    let mut due = Vec::new();
+    let mut next_wait: Option<Duration> = None;
+    for entry in entries {
+        let remaining = entry
+            .earliest_expiry
+            .duration_since(now)
+            .unwrap_or(Duration::ZERO);
+        if remaining <= window {
+            due.push(entry);
+        } else {
+            let until_window = remaining.saturating_sub(window);
+            next_wait = min_duration(next_wait, Some(until_window));
+        }
     }
+    (due, next_wait)
 }
 
 /// Logs a run-start warning on an Attached engine for any Saved identity whose
@@ -282,34 +326,36 @@ async fn saved_identity_max_unused_age(context: &EngineContext) -> Option<Durati
 /// (ADR 0056). Does nothing and opens no store when `saved-identities.sqlite`
 /// does not exist.
 pub(crate) async fn warn_attached_cookie_expiries(context: &EngineContext) {
-    let Some(window) = cookie_expiry_window(context).await else {
+    let (window, max_unused_age) = cookie_expiry_settings(context).await;
+    if window.is_none() {
         return;
-    };
-    let max_unused_age = saved_identity_max_unused_age(context).await;
+    }
     let now = context.clock().wall();
-    let Ok(entries) = context
+    let entries = match context
         .saved_identities()
-        .pending_cookie_expiries(now, max_unused_age)
+        .cookie_expiries(now, max_unused_age)
         .await
-    else {
-        return;
-    };
-    for entry in entries {
-        let remaining = entry
-            .earliest_expiry
-            .duration_since(now)
-            .unwrap_or(Duration::ZERO);
-        if remaining <= window {
-            let expires_rfc3339 = crate::clock::rfc3339(entry.earliest_expiry);
+    {
+        Ok(entries) => entries,
+        Err(error) => {
             tracing::warn!(
-                identity = %entry.name,
-                domain = %entry.domain,
-                earliest_expiry = %expires_rfc3339,
-                "Saved identity `{}` ({}) cookies expire on {expires_rfc3339}",
-                entry.name,
-                entry.domain
+                %error,
+                "could not read Saved identity cookie expiries at run start"
             );
+            return;
         }
+    };
+    let (due, _) = due_cookie_expiries(entries, now, window);
+    for entry in due {
+        let expires_rfc3339 = crate::clock::rfc3339(entry.earliest_expiry);
+        tracing::warn!(
+            identity = %entry.name,
+            domain = %entry.domain,
+            earliest_expiry = %expires_rfc3339,
+            "Saved identity `{}` ({}) cookies expire on {expires_rfc3339}",
+            entry.name,
+            entry.domain
+        );
     }
 }
 
@@ -333,6 +379,7 @@ pub(crate) async fn run_cookie_expiry_monitor(
             break;
         }
         let next_wait = cookie_expiry_tick(&context, product, clock).await;
+        let wait = next_wait.map_or(CROSS_PROCESS_RESCAN, |w| w.min(CROSS_PROCESS_RESCAN));
         tokio::select! {
             () = token.cancelled() => break,
             changed = identity_changes.changed() => {
@@ -346,7 +393,7 @@ pub(crate) async fn run_cookie_expiry_monitor(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
-            () = sleep_bounded(clock, next_wait), if next_wait.is_some() => {}
+            () = clock.sleep(wait) => {}
         }
     }
 }
@@ -365,10 +412,10 @@ async fn cookie_expiry_tick(
             return Some(GROUP_LEAD_RECHECK);
         }
     }
-    let window = cookie_expiry_window(context).await?;
-    let max_unused_age = saved_identity_max_unused_age(context).await;
+    let (window, max_unused_age) = cookie_expiry_settings(context).await;
+    window?;
     let now = clock.wall();
-    let mut entries = match context
+    let entries = match context
         .saved_identities()
         .pending_cookie_expiries(now, max_unused_age)
         .await
@@ -382,42 +429,28 @@ async fn cookie_expiry_tick(
             return Some(COOKIE_EXPIRY_RETRY_BACKOFF);
         }
     };
-    entries.sort_by(|left, right| {
-        left.earliest_expiry
-            .cmp(&right.earliest_expiry)
-            .then_with(|| left.name.cmp(&right.name))
-    });
-    let mut next_wait: Option<Duration> = None;
-    for entry in entries {
-        let remaining = entry
-            .earliest_expiry
-            .duration_since(now)
-            .unwrap_or(Duration::ZERO);
-        if remaining <= window {
-            let notification = cookie_expiry_notification(&entry, product, clock.point_in_time());
-            let delivered = context.dispatch_notification(notification).await;
-            if delivered {
-                if let Err(error) = context
-                    .saved_identities()
-                    .mark_cookie_expiry_notified(entry.name.clone(), entry.earliest_expiry, now)
-                    .await
-                {
-                    tracing::warn!(
-                        %error,
-                        identity = %entry.name,
-                        "a delivered Saved identity cookie-expiry Notification could not be marked sent"
-                    );
-                }
-            } else {
+    let (due, mut next_wait) = due_cookie_expiries(entries, now, window);
+    for entry in due {
+        let notification = cookie_expiry_notification(&entry, product, clock.point_in_time());
+        let delivered = context.dispatch_notification(notification).await;
+        if delivered {
+            if let Err(error) = context
+                .saved_identities()
+                .mark_cookie_expiry_notified(entry.name.clone(), entry.earliest_expiry, now)
+                .await
+            {
                 tracing::warn!(
+                    %error,
                     identity = %entry.name,
-                    "a Saved identity cookie-expiry Notification was not delivered; it remains pending"
+                    "a delivered Saved identity cookie-expiry Notification could not be marked sent"
                 );
-                next_wait = min_duration(next_wait, Some(COOKIE_EXPIRY_RETRY_BACKOFF));
             }
         } else {
-            let until_window = remaining.saturating_sub(window);
-            next_wait = min_duration(next_wait, Some(until_window));
+            tracing::warn!(
+                identity = %entry.name,
+                "a Saved identity cookie-expiry Notification was not delivered; it remains pending"
+            );
+            next_wait = min_duration(next_wait, Some(COOKIE_EXPIRY_RETRY_BACKOFF));
         }
     }
     next_wait
@@ -432,8 +465,41 @@ fn min_duration(current: Option<Duration>, candidate: Option<Duration>) -> Optio
     }
 }
 
-async fn sleep_bounded(clock: Clock, wait: Option<Duration>) {
-    if let Some(wait) = wait {
-        clock.sleep(wait.min(MAX_TIMER_SLEEP)).await;
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::doc_markdown,
+        reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+    )]
+
+    use super::*;
+
+    /// Clearing `saved_identity.cookie_expiry_window` to `null` (`None`)
+    /// suppresses both Daemon Notifications and Attached run-start warnings,
+    /// even for already-expired cookies (ADR 0056).
+    ///
+    /// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
+    #[test]
+    fn null_cookie_expiry_window_suppresses_all_due_expiries() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+        let entries = vec![
+            CookieExpiryEntry {
+                name: "already-expired".to_owned(),
+                domain: "expired.example".to_owned(),
+                earliest_expiry: now - Duration::from_hours(1),
+            },
+            CookieExpiryEntry {
+                name: "expiring-soon".to_owned(),
+                domain: "soon.example".to_owned(),
+                earliest_expiry: now + Duration::from_hours(1),
+            },
+        ];
+
+        let (due, next_wait) = due_cookie_expiries(entries, now, None);
+        assert!(
+            due.is_empty(),
+            "expected no due entries when window is None"
+        );
+        assert_eq!(next_wait, None);
     }
 }

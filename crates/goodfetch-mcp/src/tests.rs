@@ -3861,9 +3861,30 @@ async fn make_negotiation_server(tasks: &TaskTracker) -> McpServer {
     )
 }
 
+async fn exchange_single_mcp_request(request: &Value) -> Value {
+    let tasks = TaskTracker::new();
+    let server = make_negotiation_server(&tasks).await;
+    let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+    let (server_read, mut client_write) = tokio::io::duplex(64 * 1024);
+    tasks.spawn(async move {
+        let _ = transports::serve_io(server, server_read, server_write).await;
+    });
+
+    write_line(&mut client_write, request).await;
+
+    let mut lines = BufReader::new(client_read).lines();
+    let reply_line = lines.next_line().await.unwrap().expect("JSON-RPC reply");
+    let reply: Value = serde_json::from_str(&reply_line).unwrap();
+    drop(client_write);
+
+    tasks.close();
+    tasks.wait().await;
+    reply
+}
+
 /// Covers: story:11-233
 #[test]
-fn four_mcp_revisions_and_negotiation_in_memory() {
+fn supported_mcp_revisions_list_all_four_in_order() {
     use rmcp::ServerHandler as _;
 
     let supported: Vec<&str> = crate::revisions::SUPPORTED
@@ -3878,84 +3899,90 @@ fn four_mcp_revisions_and_negotiation_in_memory() {
     let rt = test_runtime();
     rt.block_on(async {
         let tasks = TaskTracker::new();
-
         let server = make_negotiation_server(&tasks).await;
         assert_eq!(
             server.supported_protocol_versions().as_ref(),
             crate::revisions::SUPPORTED
         );
         server.shutdown().await;
-
-        // Older unsupported (`2024-11-05`) and unknown newer (`2099-01-01`)
-        // `initialize` requests both receive `DEFAULT_HANDSHAKE_VERSION` (`2025-11-25`).
-        for requested in ["2024-11-05", "2099-01-01"] {
-            let server = make_negotiation_server(&tasks).await;
-            let (client_read, server_write) = tokio::io::duplex(64 * 1024);
-            let (server_read, mut client_write) = tokio::io::duplex(64 * 1024);
-            tasks.spawn(async move {
-                let _ = transports::serve_io(server, server_read, server_write).await;
-            });
-
-            write_line(
-                &mut client_write,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": requested,
-                        "capabilities": {},
-                        "clientInfo": { "name": "test-negotiation", "version": "1.0.0" }
-                    }
-                }),
-            )
-            .await;
-
-            let mut lines = BufReader::new(client_read).lines();
-            let reply_line = lines.next_line().await.unwrap().expect("initialize reply");
-            let reply: Value = serde_json::from_str(&reply_line).unwrap();
-            assert_eq!(
-                reply["result"]["protocolVersion"],
-                crate::revisions::DEFAULT_HANDSHAKE_VERSION.as_str(),
-                "requested {requested}: {reply}"
-            );
-            drop(client_write);
-        }
-
-        // `2026-07-28` request with a missing or stale `_meta` version is rejected.
-        for bad_params in [
-            json!({}),
-            json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": "2024-11-05" } }),
-        ] {
-            let server = make_negotiation_server(&tasks).await;
-            let (client_read, server_write) = tokio::io::duplex(64 * 1024);
-            let (server_read, mut client_write) = tokio::io::duplex(64 * 1024);
-            tasks.spawn(async move {
-                let _ = transports::serve_io(server, server_read, server_write).await;
-            });
-
-            write_line(
-                &mut client_write,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/list",
-                    "params": bad_params,
-                }),
-            )
-            .await;
-
-            let mut lines = BufReader::new(client_read).lines();
-            let reply_line = lines.next_line().await.unwrap().expect("error reply");
-            let reply: Value = serde_json::from_str(&reply_line).unwrap();
-            assert!(
-                reply.get("error").is_some(),
-                "expected JSON-RPC error for missing/stale _meta: {reply}"
-            );
-            drop(client_write);
-        }
-
         tasks.close();
         tasks.wait().await;
     });
+}
+
+fn initialize_request(requested: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": requested,
+            "capabilities": {},
+            "clientInfo": { "name": "test-negotiation", "version": "1.0.0" }
+        }
+    })
+}
+
+/// Covers: story:11-233
+#[test]
+fn initialize_with_older_unsupported_revision_falls_back_to_default_handshake_version() {
+    let reply = test_runtime().block_on(exchange_single_mcp_request(&initialize_request(
+        "2024-11-05",
+    )));
+    assert_eq!(
+        reply["result"]["protocolVersion"],
+        crate::revisions::DEFAULT_HANDSHAKE_VERSION.as_str(),
+        "reply: {reply}"
+    );
+}
+
+/// Covers: story:11-233
+#[test]
+fn initialize_with_unknown_newer_revision_falls_back_to_default_handshake_version() {
+    let reply = test_runtime().block_on(exchange_single_mcp_request(&initialize_request(
+        "2099-01-01",
+    )));
+    assert_eq!(
+        reply["result"]["protocolVersion"],
+        crate::revisions::DEFAULT_HANDSHAKE_VERSION.as_str(),
+        "reply: {reply}"
+    );
+}
+
+/// Covers: story:11-233
+#[test]
+fn tools_list_without_meta_version_returns_invalid_params() {
+    let reply = test_runtime().block_on(exchange_single_mcp_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {},
+    })));
+    assert_eq!(
+        reply["error"]["code"],
+        json!(rmcp::model::ErrorCode::INVALID_PARAMS.0),
+        "reply: {reply}"
+    );
+}
+
+/// Covers: story:11-233
+#[test]
+fn tools_list_with_stale_meta_version_returns_unsupported_protocol_version() {
+    let reply = test_runtime().block_on(exchange_single_mcp_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2024-11-05",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": { "name": "test-negotiation", "version": "1.0.0" }
+            }
+        },
+    })));
+    assert_eq!(
+        reply["error"]["code"],
+        json!(rmcp::model::ErrorCode::UNSUPPORTED_PROTOCOL_VERSION.0),
+        "reply: {reply}"
+    );
 }

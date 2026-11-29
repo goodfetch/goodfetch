@@ -134,6 +134,22 @@ fn extracted_file_holds_the_rendered_sample(#[case] file: &str, #[case] expected
 }
 
 #[test]
+fn extract_writes_rust_doctest_include_files_for_both_products() {
+    let workspace = Workspace::from_fixture("docs-samples");
+
+    let outcome = workspace.xtask(&["docs-samples", "extract"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stdout);
+    let collie = workspace.read_text(&sample("rust/collie/include.rs"));
+    let foxhound = workspace.read_text(&sample("rust/foxhound/include.rs"));
+    assert!(collie.contains("rust/collie/docs/guide.md"), "{collie}");
+    assert!(
+        foxhound.contains("rust/foxhound/docs/guide.md"),
+        "{foxhound}"
+    );
+}
+
+#[test]
 fn mcp_pair_is_one_json_document() {
     let workspace = Workspace::from_fixture("docs-samples");
 

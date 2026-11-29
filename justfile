@@ -917,7 +917,36 @@ test suite *packages:
             done
           fi
           if [[ ${#doc_packages[@]} -gt 0 ]]; then
+            # Start a local Proving ground via `goodfetch-test-env` when available
+            # so Rust doctests from `docs/` read `GOODFETCH_DOCS_ORIGIN` (ADR 0068).
+            doc_env_pid=""
+            doc_env_fifo=""
+            if [[ -z "${GOODFETCH_DOCS_ORIGIN:-}" && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
+              test_env_bin=$(jq -r '.test_env // empty' "$GOODFETCH_TEST_TOOLS")
+              if [[ -n "$test_env_bin" && -x "$test_env_bin" ]]; then
+                doc_env_fifo=$(mktemp -u "${TMPDIR:-/tmp}/goodfetch-doctest-env.XXXXXX")
+                mkfifo "$doc_env_fifo"
+                doc_env_out=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-out.XXXXXX")
+                "$test_env_bin" --proving-ground 0 < "$doc_env_fifo" > "$doc_env_out" &
+                doc_env_pid=$!
+                exec 9>"$doc_env_fifo"
+                for _ in $(seq 1 100); do
+                  if [[ -s "$doc_env_out" ]]; then break; fi
+                  sleep 0.1
+                done
+                pg_addr=$(jq -r '.proving_ground.address // empty' "$doc_env_out" 2>/dev/null || true)
+                rm -f "$doc_env_out"
+                if [[ -n "$pg_addr" ]]; then
+                  export GOODFETCH_DOCS_ORIGIN="http://${pg_addr}"
+                fi
+              fi
+            fi
             cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} || runner_failed doctests $?
+            if [[ -n "$doc_env_pid" ]]; then
+              exec 9>&- || true
+              wait "$doc_env_pid" 2>/dev/null || true
+              rm -f "$doc_env_fifo"
+            fi
           else
             echo "Doctests: no selected package has a library target"
           fi

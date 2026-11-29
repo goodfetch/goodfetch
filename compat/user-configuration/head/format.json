@@ -5097,6 +5097,19 @@
           "saved_identity": {
             "additionalProperties": false,
             "properties": {
+              "cookie_expiry_window": {
+                "anyOf": [
+                  {
+                    "description": "A duration in milliseconds.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only."
+              },
               "max_unused_age": {
                 "anyOf": [
                   {

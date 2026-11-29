@@ -392,6 +392,14 @@ status = "retired"
 reason = "The Console left both Products (ADR 0137), and this story was its alone."
 
 [[story]]
+id = 117
+title = "As a person, I want the Live view and event streams to follow a Group member's redirect to the member that owns the run, or be forwarded when it has no reachable `advertise_url`, so that watching works on any pod (ADR 0055)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 120
 title = "As a user, I want every run listed with the Product it needs, so that I know which engine can resume it (ADR 0098)."
 milestone = "M1 Core"

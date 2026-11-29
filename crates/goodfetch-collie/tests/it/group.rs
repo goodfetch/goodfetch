@@ -1202,3 +1202,307 @@ fn runs_adopt_brings_leftover_run_into_group_and_restarted_member_resumes_only_a
         "restarted worker-a keeps stay-on-a-1 assigned to it"
     );
 }
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test picks a free loopback port and opens WebSocket channels"
+)]
+fn free_loopback_address() -> SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .unwrap()
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test opens a WebSocket channel to the Daemon's Live view listener"
+)]
+fn open_live_view_ws(
+    address: SocketAddr,
+    token: &str,
+    session: &str,
+) -> tungstenite::WebSocket<std::net::TcpStream> {
+    let request = tungstenite::http::Request::builder()
+        .uri(format!(
+            "ws://{address}{}",
+            goodfetch_protocol::live_view::CHANNEL_PATH
+        ))
+        .header("Host", address.to_string())
+        .header("Origin", format!("http://{address}"))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tungstenite::handshake::client::generate_key(),
+        )
+        .body(())
+        .unwrap();
+    let stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let (mut socket, _) = tungstenite::client(request, stream).unwrap();
+    let open = json!({
+        "kind": "open",
+        "token": token,
+        "session": session,
+        "screen": { "width": 640, "height": 480, "device_pixel_ratio": 1.0 },
+    });
+    socket
+        .send(tungstenite::Message::Text(open.to_string().into()))
+        .unwrap();
+    socket
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test reads JSON frames from a Live view WebSocket channel"
+)]
+fn read_ws_json(socket: &mut tungstenite::WebSocket<std::net::TcpStream>) -> Option<Value> {
+    loop {
+        match socket.read() {
+            Ok(tungstenite::Message::Text(text)) => {
+                return Some(serde_json::from_str(&text).unwrap());
+            }
+            Ok(tungstenite::Message::Ping(bytes)) => {
+                let _ = socket.send(tungstenite::Message::Pong(bytes));
+            }
+            Ok(tungstenite::Message::Close(_)) | Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+}
+
+fn start_group_page(env: &TestEnv, member: &str, run_id: &str) -> String {
+    let rt = RuntimeFile::read(&runtime_file(env)).unwrap();
+    let mut client = DaemonClient::connect_within(&rt.endpoint, Duration::from_secs(30));
+    let hello = client.open(
+        &Hello::needing(Product::Collie)
+            .id("hello")
+            .surface(goodfetch_protocol::connection::Surface::Cli)
+            .token(&rt.token),
+    );
+    assert!(hello.get("result").is_some(), "{hello}");
+    let started = client.call(
+        1,
+        "run.start",
+        &json!({ "run_id": run_id, "group_member": member }),
+    );
+    assert!(started.get("result").is_some(), "{run_id}: {started}");
+    let page = client.call(2, "run.new_page", &json!({ "run_id": run_id }));
+    page["result"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected session_id for {run_id}: {page}"))
+        .to_owned()
+}
+
+fn assert_group_events_redirect_and_forward(
+    lead: &TestEnv,
+    adv_url: &str,
+    run_adv: &str,
+    run_plain: &str,
+) {
+    let lead_rt = RuntimeFile::read(&runtime_file(lead)).unwrap();
+    let mut client = DaemonClient::connect_within(&lead_rt.endpoint, Duration::from_secs(20));
+    let hello = client.open(
+        &Hello::needing(Product::Collie)
+            .id("hello")
+            .surface(goodfetch_protocol::connection::Surface::Cli)
+            .token(&lead_rt.token),
+    );
+    assert!(hello.get("result").is_some(), "{hello}");
+
+    // Event stream for advertised member redirects to its `daemon.advertise_url`.
+    let sub_adv = client.call(1, "events.subscribe", &json!({ "run_id": run_adv }));
+    assert_eq!(
+        sub_adv["result"]["redirect"]["url"].as_str(),
+        Some(adv_url),
+        "events.subscribe must redirect to worker-adv's advertise_url: {sub_adv}"
+    );
+    assert_eq!(
+        sub_adv["result"]["redirect"]["owner"].as_str(),
+        Some("worker-adv")
+    );
+
+    // Event stream for unadvertised member forwards live events over the peer link.
+    // Pass a foreign `after` so `events.resync` arrives once the forwarded
+    // subscription is active on worker-plain before triggering `run.finish`.
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "events.subscribe",
+        "params": {
+            "run_id": run_plain,
+            "after": { "engine_instance": "foreign-instance", "position": 1 },
+        },
+    }));
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": 2, "credits": 8 },
+    }));
+    let resync_msg = client.next().expect("expected forwarded events.resync");
+    assert_eq!(
+        resync_msg["method"],
+        json!("$/events"),
+        "expected $/events resync: {resync_msg}"
+    );
+
+    let mut trigger = DaemonClient::connect_within(&lead_rt.endpoint, Duration::from_secs(20));
+    let _ = trigger.open(
+        &Hello::needing(Product::Collie)
+            .id("trigger")
+            .surface(goodfetch_protocol::connection::Surface::Cli)
+            .token(&lead_rt.token),
+    );
+    let finished = trigger.call(1, "run.finish", &json!({ "run_id": run_plain }));
+    assert!(finished.get("result").is_some(), "{finished}");
+    drop(trigger);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut saw_axes_changed = false;
+    while Instant::now() < deadline {
+        let Some(msg) = client.next() else {
+            break;
+        };
+        if msg.get("method").and_then(Value::as_str) == Some("$/events") {
+            let events = msg["params"]["events"].as_array().unwrap();
+            if events.iter().any(|ev| {
+                ev["event"] == json!("run.axes_changed") && ev["data"]["run_id"] == json!(run_plain)
+            }) {
+                saw_axes_changed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_axes_changed,
+        "expected forwarded run.axes_changed event from worker-plain"
+    );
+}
+
+/// Live view and event streams follow a Group member's redirect (with a
+/// single-use, session-scoped Live view channel token) when `advertise_url` is
+/// set, and forward/relay over the peer link when unset (ADRs 0055 and 0149).
+///
+/// Covers: story:12-117
+#[test]
+fn live_view_and_event_streams_redirect_when_advertised_and_forward_otherwise() {
+    let lead = TestEnv::new();
+    let worker_adv = TestEnv::new();
+    let worker_plain = TestEnv::new();
+    let cache = goodfetch_test_support::browser_cache(&lead).unwrap();
+    let browsers = cache.to_str().unwrap();
+
+    let lead_lv = free_loopback_address();
+    let adv_lv = free_loopback_address();
+    let plain_lv = free_loopback_address();
+    let adv_url = format!("http://{adv_lv}");
+
+    for (env, lv_addr) in [
+        (&lead, lead_lv),
+        (&worker_adv, adv_lv),
+        (&worker_plain, plain_lv),
+    ] {
+        let layout = HomeLayout::of(env.home());
+        std::fs::create_dir_all(layout.per_major()).unwrap();
+        env.user_configuration(&format!(
+            "daemon.idle_timeout = 60000\ndaemon.address = \"{lv_addr}\"\n"
+        ));
+    }
+    let lead_layout = HomeLayout::of(lead.home());
+    std::fs::write(
+        lead_layout.operator_policy(),
+        format!(
+            "version = \"0.1\"\n\n[settings.politeness]\nsharing = \"per_daemon\"\n\n[group_member.worker-adv.daemon]\nadvertise_url = \"{adv_url}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let _proc_lead = spawn_launched_daemon(&lead, browsers);
+    let _proc_adv = spawn_launched_daemon(&worker_adv, browsers);
+    let _proc_plain = spawn_launched_daemon(&worker_plain, browsers);
+    let _stops = [&lead, &worker_adv, &worker_plain].map(|env| StopsTheDaemon::of(env, COLLIE));
+
+    let formed = answered_with_browsers(
+        &lead,
+        browsers,
+        &[
+            "group",
+            "init",
+            "--name",
+            "lead",
+            "--peer-address",
+            "127.0.0.1:0",
+        ],
+        "GroupFormed",
+    );
+    let lead_peer = formed["peer_address"].as_str().unwrap();
+    let auth_key = formed["authority_key"].as_str().unwrap();
+    for (env, name) in [(&worker_adv, "worker-adv"), (&worker_plain, "worker-plain")] {
+        let minted =
+            answered_with_browsers(&lead, browsers, &["group", "token"], "JoinTokenMinted");
+        let _ = answered_with_browsers(
+            env,
+            browsers,
+            &join(lead_peer, minted["token"].as_str().unwrap(), auth_key, name),
+            "GroupJoined",
+        );
+    }
+
+    // Wait for Lead's replicated Operator policy (`advertise_url`) to reach worker-adv
+    // and for worker-adv's headroom/capability report to populate Lead's directory.
+    wait_for_explained_setting(
+        &worker_adv,
+        "daemon.advertise_url",
+        &json!(adv_url),
+        "group_member",
+    );
+
+    let session_adv = start_group_page(&lead, "worker-adv", "run-stream-adv");
+    let session_plain = start_group_page(&lead, "worker-plain", "run-stream-plain");
+    wait_for_member_owners(&lead, "worker-adv", &["run-stream-adv"]);
+    wait_for_member_owners(&lead, "worker-plain", &["run-stream-plain"]);
+
+    // Live view redirect: connect to lead for worker-adv's Session -> Redirect with single-use token.
+    let lead_rt = RuntimeFile::read(&runtime_file(&lead)).unwrap();
+    let mut redirect_ws = open_live_view_ws(lead_lv, &lead_rt.token, &session_adv);
+    let redirected = read_ws_json(&mut redirect_ws).expect("expected Redirect message");
+    assert_eq!(redirected["kind"], json!("redirect"), "{redirected}");
+    assert_eq!(redirected["url"], json!(adv_url));
+    assert_eq!(redirected["owner"], json!("worker-adv"));
+    let one_time_token = redirected["token"].as_str().unwrap().to_owned();
+    let _ = redirect_ws.close(None);
+
+    // Wrong session with the minted token is refused without consuming it.
+    let mut wrong_session_ws = open_live_view_ws(adv_lv, &one_time_token, &session_plain);
+    assert!(
+        read_ws_json(&mut wrong_session_ws).is_none(),
+        "wrong session must be refused unanswered"
+    );
+
+    // Following the redirect to worker-adv with the single-use token opens the channel.
+    let mut direct_ws = open_live_view_ws(adv_lv, &one_time_token, &session_adv);
+    let opened = read_ws_json(&mut direct_ws).expect("expected Opened on redirected member");
+    assert_eq!(opened["kind"], json!("opened"), "{opened}");
+    assert_eq!(opened["session"], json!(session_adv));
+    let _ = direct_ws.close(None);
+
+    // Reusing the same single-use token is refused unanswered.
+    let mut replay_ws = open_live_view_ws(adv_lv, &one_time_token, &session_adv);
+    assert!(
+        read_ws_json(&mut replay_ws).is_none(),
+        "reused single-use redirect token must be refused unanswered"
+    );
+
+    // Live view peer relay: connect to lead for worker-plain's Session (no advertise_url).
+    let mut peer_ws = open_live_view_ws(lead_lv, &lead_rt.token, &session_plain);
+    let relayed_open = read_ws_json(&mut peer_ws).expect("expected relayed Opened message");
+    assert_eq!(relayed_open["kind"], json!("opened"), "{relayed_open}");
+    assert_eq!(relayed_open["session"], json!(session_plain));
+    let _ = peer_ws.close(None);
+
+    // Event stream redirect (worker-adv) and forwarding (worker-plain, triggering `run.finish`).
+    assert_group_events_redirect_and_forward(&lead, &adv_url, "run-stream-adv", "run-stream-plain");
+}

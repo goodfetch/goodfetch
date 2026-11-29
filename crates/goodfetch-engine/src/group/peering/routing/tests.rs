@@ -32,6 +32,7 @@ use tokio::sync::watch;
 
 use super::super::loopback::{self, Lead, clock_at, identity, now, opened_store};
 use super::super::{PeerServices, Peering, ask_lead};
+use super::{LIVE_VIEW_TOKEN_TTL, LiveViewTokens};
 use crate::engine_context::{
     EventsRoute, ForwardedCall, LiveViewRoute, LocalDispatcher, RoutedCall,
 };
@@ -953,6 +954,370 @@ fn placed_run_start_error_reply_does_not_cache_route() {
 
         drop(member_b);
         drop(member_a);
+        lead_owner.stop().await;
+    });
+}
+
+/// A Live view redirect token is single-use, scoped to the Session it was
+/// minted for, and expires after one minute (ADRs 0055 and 0149).
+///
+/// Covers: story:12-117
+#[test]
+fn live_view_redirect_token_is_single_use_session_scoped_and_expires_after_one_minute() {
+    let tokens = LiveViewTokens::default();
+    let t0 = now();
+    let session_a = SessionId("run-1.session-1".to_owned());
+    let session_b = SessionId("run-1.session-2".to_owned());
+
+    let tok_a = tokens.mint(session_a.clone(), t0).unwrap();
+    // Wrong session is refused and does not consume the token.
+    assert!(!tokens.consume(&session_b, tok_a.expose(), t0));
+    // Valid just before the 60-second expiry, once only.
+    let almost_expired = t0 + LIVE_VIEW_TOKEN_TTL - Duration::from_secs(1);
+    assert!(tokens.consume(&session_a, tok_a.expose(), almost_expired));
+    assert!(!tokens.consume(&session_a, tok_a.expose(), almost_expired));
+
+    // At exactly 60 seconds (and past), an unused token is expired and refused.
+    let tok_expiring = tokens.mint(session_a.clone(), t0).unwrap();
+    assert!(!tokens.consume(&session_a, tok_expiring.expose(), t0 + LIVE_VIEW_TOKEN_TTL));
+    assert!(!tokens.consume(
+        &session_a,
+        tok_expiring.expose(),
+        t0 + LIVE_VIEW_TOKEN_TTL + Duration::from_secs(1),
+    ));
+}
+
+async fn report_member_advertise(
+    member: &PeerNode,
+    name: &str,
+    url: Option<&str>,
+    clock: crate::clock::Clock,
+) {
+    let kept = store::identity(&member.peering.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    let report = PeerHeadroomReportParams {
+        protocol_version: PEER_PROTOCOL_VERSION,
+        product: identity().product,
+        product_version: identity().product_version,
+        lead_epoch: LeadEpoch::new(1),
+        member: name.to_owned(),
+        headroom: MemberHeadroom {
+            http_available: 16,
+            browser_available: 8,
+            model_available: 4,
+            level: GovernorLevel::Normal,
+            ready: true,
+        },
+        capabilities: MemberCapabilities {
+            advertise_url: url.map(str::to_owned),
+            product_version: identity().product_version,
+            ..MemberCapabilities::default()
+        },
+    };
+    let _: PeerHeadroomReportResult = ask_lead(&kept, clock, GROUP_HEADROOM_REPORT, &report)
+        .await
+        .unwrap();
+}
+
+async fn assert_live_view_redirect_retry_once(
+    member_a: &PeerNode,
+    member_b: &PeerNode,
+    member_c: &PeerNode,
+    lead_index: &crate::run_index::RunIndex,
+    run_redirect: &RunId,
+    session_redirect: &SessionId,
+    clock: crate::clock::Clock,
+) {
+    lead_index
+        .write(index_row(run_redirect.as_str(), "member-b"))
+        .await
+        .unwrap();
+    let first = member_a
+        .peering
+        .route_live_view_for(session_redirect)
+        .await
+        .unwrap();
+    assert!(matches!(
+        first,
+        LiveViewRoute::Redirect { ref owner, .. } if owner == "member-b"
+    ));
+
+    lead_index
+        .write(index_row(run_redirect.as_str(), "member-c"))
+        .await
+        .unwrap();
+    member_b
+        .peering
+        .mark_run_moved(run_redirect, Some("member-c".to_owned()));
+
+    let retried = member_a
+        .peering
+        .route_live_view_for(session_redirect)
+        .await
+        .unwrap();
+    let LiveViewRoute::Redirect { url, token, owner } = retried else {
+        panic!("expected Redirect to member-c after run_moved retry");
+    };
+    assert_eq!(owner, "member-c");
+    assert_eq!(url, "https://member-c.example.test");
+    assert!(member_c.peering.live_view_tokens.consume(
+        session_redirect,
+        token.expose(),
+        clock.wall()
+    ));
+
+    member_c.peering.mark_run_moved(run_redirect, None);
+    let Err(err) = member_a.peering.route_live_view_for(session_redirect).await else {
+        panic!("second run_moved must stop after 1 retry");
+    };
+    assert_eq!(err.code(), RUN_MOVED.name);
+}
+
+async fn assert_live_view_relay_retry_once(
+    member_a: &PeerNode,
+    member_b: &PeerNode,
+    member_c: &PeerNode,
+    lead_index: &crate::run_index::RunIndex,
+    run_relay: &RunId,
+    session_relay: &SessionId,
+    clock: crate::clock::Clock,
+) {
+    report_member_advertise(member_b, "member-b", None, clock).await;
+    report_member_advertise(member_c, "member-c", None, clock).await;
+    lead_index
+        .write(index_row(run_relay.as_str(), "member-c"))
+        .await
+        .unwrap();
+    member_b
+        .peering
+        .mark_run_moved(run_relay, Some("member-c".to_owned()));
+
+    let screen = LiveViewScreen {
+        width: 640,
+        height: 480,
+        device_pixel_ratio: 1.0,
+    };
+    let mut relay = member_a
+        .peering
+        .open_live_view_relay_stream(
+            "member-b".to_owned(),
+            member_b.peer_address.clone(),
+            session_relay.clone(),
+            screen,
+        )
+        .await
+        .unwrap();
+    let opened_msg = relay
+        .from_owner
+        .recv()
+        .await
+        .expect("relayed Opened arrives");
+    let parsed: LiveViewEngineMessage = serde_json::from_str(&opened_msg).unwrap();
+    assert!(matches!(
+        parsed,
+        LiveViewEngineMessage::Opened { ref session, .. } if session == session_relay
+    ));
+    drop(relay);
+
+    member_c.peering.mark_run_moved(run_relay, None);
+    let Err(relay_err) = member_a
+        .peering
+        .open_live_view_relay_stream(
+            "member-b".to_owned(),
+            member_b.peer_address.clone(),
+            session_relay.clone(),
+            screen,
+        )
+        .await
+    else {
+        panic!("second relay run_moved must stop after 1 retry");
+    };
+    assert_eq!(relay_err.code(), RUN_MOVED.name);
+}
+
+async fn assert_events_forward_retry_once(
+    member_a: &PeerNode,
+    member_b: &PeerNode,
+    member_c: &PeerNode,
+    events_c: &Events,
+    lead_index: &crate::run_index::RunIndex,
+    run_events: &RunId,
+) {
+    lead_index
+        .write(index_row(run_events.as_str(), "member-c"))
+        .await
+        .unwrap();
+    member_b
+        .peering
+        .mark_run_moved(run_events, Some("member-c".to_owned()));
+    let mut ev_rx = member_a
+        .peering
+        .forward_events_stream(
+            "member-b".to_owned(),
+            member_b.peer_address.clone(),
+            EventsSubscribeParams {
+                after: None,
+                system_info: false,
+                run_id: Some(run_events.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    events_c
+        .publish_axes(RunAxes {
+            run_id: run_events.clone(),
+            lifecycle: Lifecycle::Running,
+            verdict: None,
+            completeness: None,
+        })
+        .await;
+    let batch = ev_rx
+        .recv()
+        .await
+        .expect("forwarded event arrives from member-c");
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].event, "run.axes_changed");
+    drop(ev_rx);
+
+    member_c.peering.mark_run_moved(run_events, None);
+    let ev_err = member_a
+        .peering
+        .forward_events_stream(
+            "member-b".to_owned(),
+            member_b.peer_address.clone(),
+            EventsSubscribeParams {
+                after: None,
+                system_info: false,
+                run_id: Some(run_events.clone()),
+            },
+        )
+        .await
+        .expect_err("second events run_moved must stop after 1 retry");
+    assert_eq!(ev_err.code(), RUN_MOVED.name);
+}
+
+async fn spawn_stream_member(
+    lead: &Lead,
+    name: &str,
+    sessions: &[SessionId],
+    clock: crate::clock::Clock,
+) -> (PeerNode, Events, TaskOwner, TaskOwner) {
+    let lv_owner = TaskOwner::root(BlockingPolicy::Inline);
+    let watched: Vec<Arc<dyn WatchedSessions>> = sessions
+        .iter()
+        .cloned()
+        .map(|s| StubSessions::with(s) as Arc<dyn WatchedSessions>)
+        .collect();
+    let lv = LiveView::new(watched.into(), &lv_owner, clock);
+    let events_owner = TaskOwner::root(BlockingPolicy::Inline);
+    let events = Events::start(
+        EventsOptions::default(),
+        EngineInstance::new(format!("{name}-inst")),
+        &events_owner,
+        CountedWork::default(),
+    );
+    let node = spawn_member(
+        lead,
+        name,
+        clock,
+        PeerServices {
+            events: Some(events.clone()),
+            live_view: Some(lv),
+            ..PeerServices::default()
+        },
+    )
+    .await;
+    (node, events, lv_owner, events_owner)
+}
+
+/// Live view redirects, Live view peer relays, and forwarded event streams
+/// refresh from the Lead Daemon and retry once on `run_moved`, then stop after
+/// one retry if the replacement owner has also moved (ADR 0055).
+///
+/// Covers: story:12-117
+#[test]
+fn live_view_and_event_streams_retry_once_on_run_moved() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let member_a_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let member_a = spawn_member(
+            &lead,
+            "member-a",
+            clock,
+            PeerServices {
+                owner: Some(Arc::clone(&member_a_owner)),
+                ..PeerServices::default()
+            },
+        )
+        .await;
+
+        let run_redirect = RunId::parse("run-lv-redir").unwrap();
+        let session_redirect = SessionId(format!("{run_redirect}.session-1"));
+        let run_relay = RunId::parse("run-lv-relay").unwrap();
+        let session_relay = SessionId(format!("{run_relay}.session-1"));
+        let run_events = RunId::parse("run-ev-move").unwrap();
+        let sessions = [session_redirect.clone(), session_relay.clone()];
+
+        let (member_b, _events_b, lv_owner_b, events_owner_b) =
+            spawn_stream_member(&lead, "member-b", &sessions, clock).await;
+        let (member_c, events_c, lv_owner_c, events_owner_c) =
+            spawn_stream_member(&lead, "member-c", &sessions, clock).await;
+
+        report_member_advertise(
+            &member_b,
+            "member-b",
+            Some("https://member-b.example.test"),
+            clock,
+        )
+        .await;
+        report_member_advertise(
+            &member_c,
+            "member-c",
+            Some("https://member-c.example.test"),
+            clock,
+        )
+        .await;
+
+        assert_live_view_redirect_retry_once(
+            &member_a,
+            &member_b,
+            &member_c,
+            &lead_index,
+            &run_redirect,
+            &session_redirect,
+            clock,
+        )
+        .await;
+        assert_live_view_relay_retry_once(
+            &member_a,
+            &member_b,
+            &member_c,
+            &lead_index,
+            &run_relay,
+            &session_relay,
+            clock,
+        )
+        .await;
+        assert_events_forward_retry_once(
+            &member_a,
+            &member_b,
+            &member_c,
+            &events_c,
+            &lead_index,
+            &run_events,
+        )
+        .await;
+
+        events_owner_b.stop().await;
+        events_owner_c.stop().await;
+        lv_owner_b.stop().await;
+        lv_owner_c.stop().await;
+        member_a_owner.stop().await;
         lead_owner.stop().await;
     });
 }

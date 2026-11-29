@@ -14,6 +14,7 @@ use std::time::Duration;
 use futures_util::stream::SplitSink;
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
 use goodfetch_protocol::audit::RefusalReason;
+use goodfetch_protocol::group::RUN_MOVED;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::live_view::{
     CONTROL_IDLE_RELEASE, CONTROL_IDLE_WARNING, CONTROL_REQUEST_TIMEOUT, LIVE_VIEW_VIEWER_LIMIT,
@@ -563,16 +564,33 @@ async fn serve_remote_group_session<S>(
             Ok(LiveViewRoute::Relay {
                 owner,
                 peer_address,
-            }) => {
-                if let Ok(relay) = router
-                    .open_live_view_relay(owner, peer_address, session.clone(), screen)
-                    .await
-                {
+            }) => match router
+                .open_live_view_relay(owner, peer_address, session.clone(), screen)
+                .await
+            {
+                Ok(relay) => {
                     relay_websocket(relay, sink, stream, &channel.masks, closing).await;
                     return;
                 }
-            }
+                Err(error) if error.code() == RUN_MOVED.name => {
+                    let last = error_message(&error);
+                    end(sink, stream, channel.clock, Some((last, &channel.masks))).await;
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        session = %session.0,
+                        %error,
+                        "failed to open remote Live view relay"
+                    );
+                }
+            },
             Ok(LiveViewRoute::Local) => {}
+            Err(error) if error.code() == RUN_MOVED.name => {
+                let last = error_message(&error);
+                end(sink, stream, channel.clock, Some((last, &channel.masks))).await;
+                return;
+            }
             Err(error) => {
                 tracing::warn!(
                     session = %session.0,

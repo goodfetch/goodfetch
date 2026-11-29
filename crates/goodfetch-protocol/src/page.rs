@@ -4,7 +4,9 @@
 //! `page.go_forward` navigate a page and answer the document's `Response`,
 //! or none for a file the browser downloads, which `page.download` reports;
 //! `locator.click`, `locator.fill` and `locator.press` act on the one
-//! element a locator matches, through the guard (ADR 0019); and the Error
+//! element a locator matches, through the guard (ADR 0019); its `input`
+//! module `page.keyboard`, `page.mouse` and `page.touchscreen`, input with
+//! no target, each call marked unguarded; and the Error
 //! codes a page's browser, its navigations, its locators and the URL
 //! patterns its calls pass fail with. Its `route` module holds the page's
 //! and the Session's routes, its `session` module a Run's own Sessions,
@@ -52,18 +54,27 @@ use crate::settings::SettingLimit;
 
 pub mod access_mode;
 pub mod ai_work;
+pub mod borrow;
+pub mod browser_host;
+pub mod cdp_session;
 pub mod cdp_url;
 pub mod dialog;
 pub mod emulation;
 pub mod events;
 pub mod functions;
+pub mod identity;
+pub mod input;
+pub mod lend;
+pub mod pause;
 pub mod proxy;
 pub mod read;
+pub mod recovery;
 pub mod request;
 pub mod route;
 pub mod session;
 pub mod session_pages;
 pub mod signing_key;
+pub mod storage;
 pub mod waits;
 
 use self::ai_work::{NOT_VERIFIED, PAGE_NAVIGATED_DURING_CALL};
@@ -281,13 +292,25 @@ pub enum WaitUntil {
     Load,
 }
 
-/// What `page.reload`, `page.go_back` and `page.go_forward` take: the page.
+/// What `page.reload`, `page.go_back` and `page.go_forward` take: the page
+/// and when the navigation times out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PageParams {
     /// The page.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub page_id: PageId,
+    /// How long the navigation may take, in milliseconds, at least 1:
+    /// absent for `timeout.navigation`, `null` for none, though an
+    /// enclosing timeout still applies (ADR 0080). Its waits for permits
+    /// count against it no more than against the setting.
+    #[serde(
+        default,
+        deserialize_with = "crate::settings::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(extend("arrived_in" = "0.1", "setting" = "timeout.navigation"))]
+    pub timeout: Option<Option<u64>>,
 }
 
 /// The response to a request of a page, such as a navigation's document.
@@ -395,6 +418,20 @@ pub struct LoggedOutDetails {
     /// What judged it a login page.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub judged_by: JudgedBy,
+    /// Each step of the recovery ladder and why it was skipped or did not
+    /// recover (ADRs 0006 and 0092; ticket #747).
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub steps: Vec<recovery::RecoveryStepRecord>,
+    /// The exception raised by the program's `login` function, when it ran
+    /// and failed and no later step recovered (ADR 0092).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub login_error: Option<String>,
+    /// How many recovery attempts were made on this page (capped at 2).
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub recoveries: u32,
 }
 
 /// What `blocked` details (ADRs 0092 and 0118), their cause Collie's
@@ -770,16 +807,23 @@ pub struct ClickParams {
 }
 
 /// What `locator.fill` takes: the locator whose field it fills, and the
-/// text.
+/// text or Secret placeholder name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FillParams {
     /// The locator.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub locator: Locator,
-    /// The text the field holds afterwards; an empty text clears it.
+    /// The text the field holds afterwards, or a `%name%` Secret placeholder
+    /// (ADR 0092); an empty text clears it (or accompanies `secret`).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub value: String,
+    /// A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
+    /// resolved at the moment of use only when the target field's frame is on
+    /// the placeholder's bound domains and no other code may read the browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub secret: Option<String>,
 }
 
 /// What `locator.press` takes: the locator whose element gets the key, and
@@ -990,7 +1034,7 @@ pub const PAGE_GOTO: Operation = Operation {
 /// `page.reload`.
 pub const PAGE_RELOAD: Operation = Operation {
     name: "page.reload",
-    description: "Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, and one another navigation supersedes before it committed `navigation_interrupted`.",
+    description: "Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`.",
     class: OperationClass::Effect,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -1008,7 +1052,7 @@ pub const PAGE_RELOAD: Operation = Operation {
 /// `page.go_back`.
 pub const PAGE_GO_BACK: Operation = Operation {
     name: "page.go_back",
-    description: "Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121).",
+    description: "Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.",
     class: OperationClass::Effect,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -1026,7 +1070,7 @@ pub const PAGE_GO_BACK: Operation = Operation {
 /// `page.go_forward`.
 pub const PAGE_GO_FORWARD: Operation = Operation {
     name: "page.go_forward",
-    description: "Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121).",
+    description: "Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.",
     class: OperationClass::Effect,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -1974,6 +2018,18 @@ pub const ENTRIES: Entries = Entries {
         LOCATOR_CLICK,
         LOCATOR_FILL,
         LOCATOR_PRESS,
+        input::PAGE_KEYBOARD_DOWN,
+        input::PAGE_KEYBOARD_UP,
+        input::PAGE_KEYBOARD_PRESS,
+        input::PAGE_KEYBOARD_TYPE,
+        input::PAGE_KEYBOARD_INSERT_TEXT,
+        input::PAGE_MOUSE_MOVE,
+        input::PAGE_MOUSE_DOWN,
+        input::PAGE_MOUSE_UP,
+        input::PAGE_MOUSE_CLICK,
+        input::PAGE_MOUSE_DBLCLICK,
+        input::PAGE_MOUSE_WHEEL,
+        input::PAGE_TOUCHSCREEN_TAP,
         PAGE_ROUTE,
         SESSION_ROUTE,
         ROUTE_CONTINUE,
@@ -2003,6 +2059,23 @@ pub const ENTRIES: Entries = Entries {
         LOCATOR_WAIT_FOR_FUNCTION,
         LOCATOR_WAIT_FOR,
         LOCATOR_WAIT_FOR_COUNT,
+        pause::PAGE_PAUSE,
+        pause::PAGE_PAUSE_ANSWER,
+        pause::NEEDS_YOU_ANSWER_APPROVAL,
+        session::SESSION_SAVE_IDENTITY,
+        storage::SESSION_COOKIES,
+        storage::SESSION_ADD_COOKIES,
+        storage::SESSION_CLEAR_COOKIES,
+        storage::PAGE_LOCAL_STORAGE,
+        storage::PAGE_SESSION_STORAGE,
+        recovery::SESSION_ON_LOGIN,
+        cdp_session::PAGE_NEW_CDP_SESSION,
+        cdp_session::CDP_SESSION_SEND,
+        cdp_session::CDP_SESSION_CLOSE,
+        cdp_session::CDP_SESSION_ON,
+        lend::PAGE_LEND,
+        lend::CDP_ENDPOINT_CLOSE,
+        borrow::RUN_BORROW,
     ],
     events: &[
         PAGE_DOWNLOAD,
@@ -2022,8 +2095,9 @@ pub const ENTRIES: Entries = Entries {
         PAGE_CLOSE,
         PAGE_POPUP,
         SESSION_PAGE,
+        cdp_session::CDP_SESSION_EVENT,
     ],
-    handler_requests: &[ROUTE_HANDLE, DIALOG_HANDLE],
+    handler_requests: &[ROUTE_HANDLE, DIALOG_HANDLE, recovery::SESSION_LOGIN_HANDLE],
     error_codes: &[
         BODY_NOT_FOUND,
         BODY_UNAVAILABLE,
@@ -2052,7 +2126,18 @@ pub const ENTRIES: Entries = Entries {
         PAGE_VALUE_INVALID,
         NOT_VERIFIED,
         PAGE_NAVIGATED_DURING_CALL,
+        pause::HUMAN_PAUSE_DECLINED,
+        session::PROFILE_DIRECTORY_IN_USE,
+        session::PROFILE_DIRECTORY_BROWSER_MISMATCH,
+        session::PROFILE_DIRECTORY_NEWER_THAN_BROWSER,
+        session::SESSION_NOT_SAVABLE,
+        session::REMOTE_DEBUGGING_DISABLED_BY_POLICY,
+        session::RUNNING_BROWSER_UNSUPPORTED,
         BROWSER_BORROWED,
+        session::DOMAIN_NOT_ALLOWED,
+        cdp_session::CDP_COMMAND_REFUSED,
+        lend::SESSION_RESERVED,
+        borrow::BORROW_REQUIRES_CDP,
     ],
     plugin_kinds: &[],
     metrics: &[],
@@ -2062,13 +2147,19 @@ pub const ENTRIES: Entries = Entries {
         BROWSER_CDP_COMMAND_LOG,
         BROWSER_BLOCK_RESOURCES,
         BROWSER_SERVICE_WORKERS,
+        browser_host::BROWSER_HOST,
         LIVE_VIEW_HIDING,
         CONTENT_EXTRACTOR,
         EXTRACTION_REMOVAL_SHARE,
         EXTRACTION_READABILITY,
     ],
     hook_stages: &[],
-    shared_type_values: &[],
+    shared_type_values: &[
+        cdp_session::CDP_SESSION_ATTACHED,
+        session::LOGIN_IMPORTED,
+        session::LOGIN_BORROWED,
+        pause::APPROVAL_REQUESTED,
+    ],
 };
 
 #[cfg(test)]

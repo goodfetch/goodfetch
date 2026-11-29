@@ -7,9 +7,11 @@
 //! the guard and its owner. A domain's approval and the waits are tested
 //! without a browser.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::cdp::ConsentAcceptedItems;
 use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_engine::clock::Clock;
@@ -70,6 +72,7 @@ enum FirstPass {
 #[derive(Default)]
 struct Page {
     wall: Option<Wall>,
+    ask_domain: Option<String>,
     pass: Option<FirstPass>,
 }
 
@@ -89,6 +92,25 @@ impl Walls {
     /// The page shows `wall`.
     pub(crate) fn put(&self, wall: Wall) {
         self.lock().wall = Some(wall);
+    }
+
+    /// The page shows `wall` under `consent.on_wall: ask` on `domain`: raises
+    /// a Human pause naming `domain` (ADR 0048; ticket #2380).
+    pub(crate) fn put_ask(&self, wall: Wall, domain: String) {
+        let mut page = self.lock();
+        page.wall = Some(wall);
+        page.ask_domain = Some(domain);
+    }
+
+    /// Takes the domain and wall pending a `consent.on_wall: ask` Human pause,
+    /// if any, clearing the pending wall so it is not also raised as `blocked`
+    /// while the pause runs; callers put `wall` back when the pause times out
+    /// or is declined so `blocked` (`consent_required`) is raised.
+    pub(crate) fn take_ask(&self) -> Option<(String, Option<Wall>)> {
+        let mut page = self.lock();
+        let domain = page.ask_domain.take()?;
+        let wall = page.wall.take();
+        Some((domain, wall))
     }
 
     /// The wall the page showed, taken, so it is raised once.
@@ -146,6 +168,38 @@ impl Walls {
 
     fn lock(&self) -> MutexGuard<'_, Page> {
         self.0.page.lock()
+    }
+}
+
+/// Per-Session record of consent-set cookies and `localStorage` entries, keyed
+/// by registrable domain (ADR 0048; ticket #2380).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ConsentAcceptedState {
+    by_domain: BTreeMap<String, ConsentAcceptedItems>,
+}
+
+impl ConsentAcceptedState {
+    /// Records `items` set by a consent acceptance on registrable `domain`.
+    pub(crate) fn record(&mut self, domain: &str, items: ConsentAcceptedItems) {
+        if items.is_empty() {
+            return;
+        }
+        self.by_domain
+            .entry(domain.to_ascii_lowercase())
+            .or_default()
+            .extend(items);
+    }
+
+    /// Whether no domain has recorded consent-set items.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_domain.is_empty()
+    }
+
+    /// Iterates `(registrable_domain, items)` pairs.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &ConsentAcceptedItems)> {
+        self.by_domain
+            .iter()
+            .map(|(domain, items)| (domain.as_str(), items))
     }
 }
 

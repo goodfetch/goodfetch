@@ -13,7 +13,7 @@ from typing_extensions import deprecated
 from goodfetch_collie_client.caller import AsyncCaller, Caller, result_of
 from goodfetch_collie_client.markers import warn_deprecated, warn_deprecated_settings, warn_experimental
 
-from .models import Acted, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonState, DaemonStopping, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, LimitUsage, LocatorEvaluateAllParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageExchange, PageFormats, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SessionClosed, SessionOnEnded, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams
+from .models import Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonState, DaemonStopping, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorEvaluateAllParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams
 from .settings import DEPRECATED_SETTINGS
 
 
@@ -72,6 +72,38 @@ class AsyncCollieOperations:
         warn_experimental("catalog_run.start")
         warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
         return result_of(RunStarted, await self._caller.call("catalog_run.start", params))
+
+    async def cdp_endpoint_close(self, params: CdpEndpointCloseParams) -> CdpEndpointClosed:
+        """Ends a Lent page's attach, revokes its token, closes pages the library created, re-applies the Session's state, and returns the Session to `Open`; closing an already-closed endpoint succeeds (ADR 0089).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("cdp_endpoint.close")
+        return result_of(CdpEndpointClosed, await self._caller.call("cdp_endpoint.close", params))
+
+    async def cdp_session_close(self, params: CdpSessionCloseParams) -> CdpSessionClosed:
+        """Closes the raw CDP session, releasing its page hold and external-reader mark; closing an already-closed CDP session succeeds.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("cdp_session.close")
+        return result_of(CdpSessionClosed, await self._caller.call("cdp_session.close", params))
+
+    async def cdp_session_on(self, params: CdpSessionOnParams) -> CdpSessionOnEnded:
+        """Subscribes to a raw CDP event on the CDP session's page target until cancelled or the session, page or lease ends.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("cdp_session.on")
+        return result_of(CdpSessionOnEnded, await self._caller.call("cdp_session.on", params))
+
+    async def cdp_session_send(self, params: CdpSessionSendParams) -> CdpSessionAnswer:
+        """Sends a raw CDP command on the CDP session's page target without queuing behind a Collie call (ADR 0085). Refuses commands that attach or close other targets, close the target, or close a Borrowed browser with `cdp_command_refused`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("cdp_session.send")
+        return result_of(CdpSessionAnswer, await self._caller.call("cdp_session.send", params))
 
     async def certs_list(self, params: CertsListParams) -> CertsListed:
         """Lists the caller's pins in the known-certificates store: each host whose invalid certificate was accepted on first use, the SHA-256 of its public key, when and by which Run. Another person's pins on a shared Daemon are never listed. A row the engine cannot read is listed without its hash; it stops its host as a changed key.
@@ -221,6 +253,38 @@ class AsyncCollieOperations:
         """
         warn_experimental("group.token")
         return result_of(JoinTokenMinted, await self._caller.call("group.token", params))
+
+    async def identity_delete(self, params: IdentityDeleteParams) -> IdentityDeleted:
+        """Deletes the named Saved identity from this Product major's encrypted store, wiping its secret fields and recording the deletion in the Audit log (ADR 0035).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("identity.delete")
+        return result_of(IdentityDeleted, await self._caller.call("identity.delete", params))
+
+    async def identity_export(self, params: IdentityExportParams) -> IdentityExported:
+        """Exports the named Saved identity as an `age`-encrypted `session-export` bundle to an `age` public key or a passphrase Secret reference, preserving its Access mode, Identity profile seed, proxy binding and machine binding, and recording the export in the Audit log (ADRs 0015, 0035 and 0056).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("identity.export")
+        return result_of(IdentityExported, await self._caller.call("identity.export", params))
+
+    async def identity_import(self, params: IdentityImportParams) -> SavedIdentityInfo:
+        """Imports cookies and storage from a Session source (`state_file`, `cookie_header`, etc.) into the encrypted per-major Saved identity store under `name`, replacing any existing identity of that name under the install-wide lock and recording the import in the Audit log (ADRs 0035 and 0056).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("identity.import")
+        return result_of(SavedIdentityInfo, await self._caller.call("identity.import", params))
+
+    async def identity_list(self, params: IdentityListParams) -> IdentityList:
+        """Lists every non-expired Saved identity in this Product major's store, with its metadata and domains, never secret values (ADR 0035).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("identity.list")
+        return result_of(IdentityList, await self._caller.call("identity.list", params))
 
     async def key_value_store_delete(self, params: KeyValueStoreKeyParams) -> KeyValueStoreDeleted:
         """Removes a key from a live Run's Key-value store and answers whether it existed. Through a crawl attempt (`attempt`), the removal is staged with the attempt, and whether the key existed counts what the attempt staged.
@@ -399,7 +463,7 @@ class AsyncCollieOperations:
         return result_of(PageFormats, await self._caller.call("page.formats", params))
 
     async def page_go_back(self, params: PageParams) -> Navigated:
-        """Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121).
+        """Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -407,7 +471,7 @@ class AsyncCollieOperations:
         return result_of(Navigated, await self._caller.call("page.go_back", params))
 
     async def page_go_forward(self, params: PageParams) -> Navigated:
-        """Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121).
+        """Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -421,6 +485,118 @@ class AsyncCollieOperations:
         """
         warn_experimental("page.goto")
         return result_of(Navigated, await self._caller.call("page.goto", params))
+
+    async def page_keyboard_down(self, params: KeyboardKeyParams) -> Acted:
+        """Presses a key down, as a keyboard does, on whatever has focus, and holds it until `page.keyboard.up` releases it: a modifier held so is held for every later input. A key already down repeats. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.down")
+        return result_of(Acted, await self._caller.call("page.keyboard.down", params))
+
+    async def page_keyboard_insert_text(self, params: KeyboardInsertTextParams) -> Acted:
+        """Inserts a text where the focused element's selection is, as an input method commits it: an `input` event, and no key event. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.insert_text")
+        return result_of(Acted, await self._caller.call("page.keyboard.insert_text", params))
+
+    async def page_keyboard_press(self, params: KeyboardPressParams) -> Acted:
+        """Presses a key or a combination, as a keyboard does, on whatever has focus: each key goes down in order, then comes up in the reverse order, with the keys `page.keyboard.down` holds. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.press")
+        return result_of(Acted, await self._caller.call("page.keyboard.press", params))
+
+    async def page_keyboard_type(self, params: KeyboardTypeParams) -> Acted:
+        """Types a text into whatever has focus, one character at a time: a character a US keyboard has is pressed as a key, a line break as `Enter`, and any other is inserted as an input method commits it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.type")
+        return result_of(Acted, await self._caller.call("page.keyboard.type", params))
+
+    async def page_keyboard_up(self, params: KeyboardKeyParams) -> Acted:
+        """Releases a key, as a keyboard does, on whatever has focus. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.up")
+        return result_of(Acted, await self._caller.call("page.keyboard.up", params))
+
+    async def page_lend(self, params: PageLendParams) -> CdpEndpointOpened:
+        """Opens a scoped WebSocket CDP endpoint for a third-party automation library (Playwright, Puppeteer, Browser Use) showing only the lent page's Session (ADR 0089). Checks `Host`, `Origin` and a per-attach header token, marks the Session `Lent` (refusing a second lend on the Session with `session_reserved`), marks program results unguarded, stops Secret typing while attached, and re-applies Session state when the attach ends. Raises `capability_unavailable` on Firefox, WebKit, or a `stealth` Session without `stealth.allow_runtime`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.lend")
+        return result_of(CdpEndpointOpened, await self._caller.call("page.lend", params))
+
+    async def page_local_storage(self, params: PageStorageParams) -> PageStorageResult:
+        """Reads or mutates `window.localStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.local_storage")
+        return result_of(PageStorageResult, await self._caller.call("page.local_storage", params))
+
+    async def page_mouse_click(self, params: MouseClickParams) -> Acted:
+        """Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.click")
+        return result_of(Acted, await self._caller.call("page.mouse.click", params))
+
+    async def page_mouse_dblclick(self, params: MouseDblclickParams) -> Acted:
+        """Moves the mouse to a point of the page's viewport and double-clicks there: two clicks, the second a `dblclick`. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.dblclick")
+        return result_of(Acted, await self._caller.call("page.mouse.dblclick", params))
+
+    async def page_mouse_down(self, params: MouseButtonParams) -> Acted:
+        """Presses a mouse button where the mouse is, and holds it until `page.mouse.up` releases it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.down")
+        return result_of(Acted, await self._caller.call("page.mouse.down", params))
+
+    async def page_mouse_move(self, params: MouseMoveParams) -> Acted:
+        """Moves the mouse to a point of the page's viewport, through `steps` moves, with the buttons and keys held down. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.move")
+        return result_of(Acted, await self._caller.call("page.mouse.move", params))
+
+    async def page_mouse_up(self, params: MouseButtonParams) -> Acted:
+        """Releases a mouse button where the mouse is. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.up")
+        return result_of(Acted, await self._caller.call("page.mouse.up", params))
+
+    async def page_mouse_wheel(self, params: MouseWheelParams) -> Acted:
+        """Turns the mouse wheel where the mouse is: a `wheel` event, which scrolls what is under the mouse unless the page cancels it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.wheel")
+        return result_of(Acted, await self._caller.call("page.mouse.wheel", params))
+
+    async def page_new_cdp_session(self, params: PageNewCdpSessionParams) -> CdpSessionOpened:
+        """Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.new_cdp_session")
+        return result_of(CdpSessionOpened, await self._caller.call("page.new_cdp_session", params))
 
     async def page_on(self, params: PageOnParams) -> PageOnEnded:
         """Listens to one of the page's events, armed when the call arrives: the call stays in flight, and the engine sends that event of the page on the call itself, in `$/events` batches naming it, never more than the credits granted it with `$/credit`, its positions counting the call's own events from 1. Only the Connection that armed it gets them, never the engine's shared event stream. Lossless: past 1,024 events unsent, as when its Client grants too few credits, the call raises `page_events_lost` once it sent those. Cancelling the call, as closing its `Subscription` does, removes the listener; it answers when the page closes or its Run ends, once it sent the events it holds. The page's console and uncaught exceptions, its out-of-process frames' included, are read only while a call listens to `console` or `page_error`.
@@ -438,6 +614,14 @@ class AsyncCollieOperations:
         warn_experimental("page.on_dialog")
         return result_of(DialogsEnded, await self._caller.call("page.on_dialog", params))
 
+    async def page_pause(self, params: PagePauseParams) -> HumanPauseResult:
+        """Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.pause")
+        return result_of(HumanPauseResult, await self._caller.call("page.pause", params))
+
     async def page_read(self, params: PageReadParams) -> PageRead:
         """Reads the named fields from the page's current document in one call and answers each one's value: a value field's from the first element its CSS or XPath locator finds, its text or one attribute, optionally a `match` group, then its Value transform; a list's from every element its locator finds; rows' from each element a base locator finds, each row one object of its fields read under that element. A value the page does not give is null, and `unread` names it with why: a row lacking a field keeps its other fields. It never waits: an absent element is an answer. It needs neither layout nor pixels, so every tier serves it, and in the browser it is one read of the page whatever the number of fields.
 
@@ -447,7 +631,7 @@ class AsyncCollieOperations:
         return result_of(PageRead, await self._caller.call("page.read", params))
 
     async def page_reload(self, params: PageParams) -> Navigated:
-        """Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, and one another navigation supersedes before it committed `navigation_interrupted`.
+        """Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -469,6 +653,22 @@ class AsyncCollieOperations:
         """
         warn_experimental("page.route")
         return result_of(RouteEnded, await self._caller.call("page.route", params))
+
+    async def page_session_storage(self, params: PageStorageParams) -> PageStorageResult:
+        """Reads or mutates `window.sessionStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin (per-page tab storage). Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.session_storage")
+        return result_of(PageStorageResult, await self._caller.call("page.session_storage", params))
+
+    async def page_touchscreen_tap(self, params: TouchscreenTapParams) -> Acted:
+        """Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.touchscreen.tap")
+        return result_of(Acted, await self._caller.call("page.touchscreen.tap", params))
 
     async def page_wait_for_function(self, params: WaitForFunctionParams) -> Evaluated:
         """Runs a page function in the page's main frame, as `page.evaluate` does, again at each polling interval and in each new document, until its result is truthy, and answers that result as JSON. A value outside JSON raises `page_value_invalid`, an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -606,6 +806,14 @@ class AsyncCollieOperations:
         """
         warn_experimental("run.abort")
         return result_of(RunReport, await self._caller.call("run.abort", params))
+
+    async def run_borrow(self, params: RunBorrowParams) -> BorrowEnded:
+        """Relays the program's own Chromium-family browser (Playwright or Puppeteer) over the SDK's JSON-RPC connection with no port, under credits (ADRs 0056, 0078 and 0089). Each borrowed browser context maps to one Session of the Run, never closed by Collie; results are unguarded, Secrets raise `secret_input_refused`, `session.save_identity` raises `session_not_savable`, and Playwright's Firefox or WebKit raises `borrow_requires_cdp`. `$/cancel` or retiring the browser ends the borrow.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.borrow")
+        return result_of(BorrowEnded, await self._caller.call("run.borrow", params))
 
     async def run_checkpoint(self, params: RunCheckpointParams) -> Checkpoint:
         """Writes a Checkpoint of a live Run now, through SQLite's online backup, where the engine keeps the Run's Checkpoints, or where `location` says, a path on the engine's machine that only the catalog's caller gives, an SDK's `checkpoint()` taking none, and answers it once its file is complete, with its size, digest, run epoch and journal position. A Checkpoint the engine cannot write fails with `file_write_failed` and leaves no file.
@@ -799,6 +1007,22 @@ class AsyncCollieOperations:
         warn_experimental("schedule.preview")
         return result_of(SchedulePreview, await self._caller.call("schedule.preview", params))
 
+    async def session_add_cookies(self, params: AddCookiesParams) -> SessionCookiesChanged:
+        """Adds cookies to a Session's browser context, affecting subsequent navigations and `page.request` calls. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.add_cookies")
+        return result_of(SessionCookiesChanged, await self._caller.call("session.add_cookies", params))
+
+    async def session_clear_cookies(self, params: ClearCookiesParams) -> SessionCookiesChanged:
+        """Clears cookies from a Session's browser context, optionally filtered by `name`, `domain`, or `path`. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.clear_cookies")
+        return result_of(SessionCookiesChanged, await self._caller.call("session.clear_cookies", params))
+
     async def session_close(self, params: SessionParams) -> SessionClosed:
         """Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing.
 
@@ -806,6 +1030,14 @@ class AsyncCollieOperations:
         """
         warn_experimental("session.close")
         return result_of(SessionClosed, await self._caller.call("session.close", params))
+
+    async def session_cookies(self, params: SessionCookiesParams) -> SessionCookiesResult:
+        """Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.cookies")
+        return result_of(SessionCookiesResult, await self._caller.call("session.cookies", params))
 
     async def session_new_page(self, params: NewSessionPageParams) -> PageOpened:
         """Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
@@ -824,6 +1056,14 @@ class AsyncCollieOperations:
         warn_experimental("session.on")
         return result_of(SessionOnEnded, await self._caller.call("session.on", params))
 
+    async def session_on_login(self, params: SessionOnLoginParams) -> SessionLoginEnded:
+        """Registers the program's scripted `login` function on a Session for the lost-login recovery ladder (ADRs 0006, 0081 and 0092). Stays open until cancelled or the Session closes; when a page meets a login page, the engine sends `session.login` to this Client while yielding the page's turn.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.on_login")
+        return result_of(SessionLoginEnded, await self._caller.call("session.on_login", params))
+
     async def session_pages(self, params: SessionParams) -> SessionPages:
         """Lists the Session's open pages, in the order they opened: those the program opened and the popups its pages opened. Once the Session is closed, it raises `closed`.
 
@@ -839,6 +1079,14 @@ class AsyncCollieOperations:
         """
         warn_experimental("session.route")
         return result_of(RouteEnded, await self._caller.call("session.route", params))
+
+    async def session_save_identity(self, params: SaveIdentityParams) -> IdentitySaved:
+        """Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.save_identity")
+        return result_of(IdentitySaved, await self._caller.call("session.save_identity", params))
 
     async def signing_key_create(self, params: SigningKeyCreateParams) -> SigningKeyCreated:
         """Makes a new Ed25519 key for an `identified` Session's Web Bot Auth signatures, from the OS generator, and keeps it as a private JSON Web Key in the item a `keychain:` or `secretfile:` Secret reference names; answers the reference, the key's ID and its public key, never the private key. An item that holds an Ed25519 key already keeps it and answers it with `created` false; one that holds anything else is refused. Set `identified.signing_key` to the reference, then export the key directory with `signing_key.directory`.
@@ -944,6 +1192,38 @@ class CollieOperations:
         warn_experimental("catalog_run.start")
         warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
         return result_of(RunStarted, self._caller.call("catalog_run.start", params))
+
+    def cdp_endpoint_close(self, params: CdpEndpointCloseParams) -> CdpEndpointClosed:
+        """Ends a Lent page's attach, revokes its token, closes pages the library created, re-applies the Session's state, and returns the Session to `Open`; closing an already-closed endpoint succeeds (ADR 0089).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("cdp_endpoint.close")
+        return result_of(CdpEndpointClosed, self._caller.call("cdp_endpoint.close", params))
+
+    def cdp_session_close(self, params: CdpSessionCloseParams) -> CdpSessionClosed:
+        """Closes the raw CDP session, releasing its page hold and external-reader mark; closing an already-closed CDP session succeeds.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("cdp_session.close")
+        return result_of(CdpSessionClosed, self._caller.call("cdp_session.close", params))
+
+    def cdp_session_on(self, params: CdpSessionOnParams) -> CdpSessionOnEnded:
+        """Subscribes to a raw CDP event on the CDP session's page target until cancelled or the session, page or lease ends.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("cdp_session.on")
+        return result_of(CdpSessionOnEnded, self._caller.call("cdp_session.on", params))
+
+    def cdp_session_send(self, params: CdpSessionSendParams) -> CdpSessionAnswer:
+        """Sends a raw CDP command on the CDP session's page target without queuing behind a Collie call (ADR 0085). Refuses commands that attach or close other targets, close the target, or close a Borrowed browser with `cdp_command_refused`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("cdp_session.send")
+        return result_of(CdpSessionAnswer, self._caller.call("cdp_session.send", params))
 
     def certs_list(self, params: CertsListParams) -> CertsListed:
         """Lists the caller's pins in the known-certificates store: each host whose invalid certificate was accepted on first use, the SHA-256 of its public key, when and by which Run. Another person's pins on a shared Daemon are never listed. A row the engine cannot read is listed without its hash; it stops its host as a changed key.
@@ -1093,6 +1373,38 @@ class CollieOperations:
         """
         warn_experimental("group.token")
         return result_of(JoinTokenMinted, self._caller.call("group.token", params))
+
+    def identity_delete(self, params: IdentityDeleteParams) -> IdentityDeleted:
+        """Deletes the named Saved identity from this Product major's encrypted store, wiping its secret fields and recording the deletion in the Audit log (ADR 0035).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("identity.delete")
+        return result_of(IdentityDeleted, self._caller.call("identity.delete", params))
+
+    def identity_export(self, params: IdentityExportParams) -> IdentityExported:
+        """Exports the named Saved identity as an `age`-encrypted `session-export` bundle to an `age` public key or a passphrase Secret reference, preserving its Access mode, Identity profile seed, proxy binding and machine binding, and recording the export in the Audit log (ADRs 0015, 0035 and 0056).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("identity.export")
+        return result_of(IdentityExported, self._caller.call("identity.export", params))
+
+    def identity_import(self, params: IdentityImportParams) -> SavedIdentityInfo:
+        """Imports cookies and storage from a Session source (`state_file`, `cookie_header`, etc.) into the encrypted per-major Saved identity store under `name`, replacing any existing identity of that name under the install-wide lock and recording the import in the Audit log (ADRs 0035 and 0056).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("identity.import")
+        return result_of(SavedIdentityInfo, self._caller.call("identity.import", params))
+
+    def identity_list(self, params: IdentityListParams) -> IdentityList:
+        """Lists every non-expired Saved identity in this Product major's store, with its metadata and domains, never secret values (ADR 0035).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("identity.list")
+        return result_of(IdentityList, self._caller.call("identity.list", params))
 
     def key_value_store_delete(self, params: KeyValueStoreKeyParams) -> KeyValueStoreDeleted:
         """Removes a key from a live Run's Key-value store and answers whether it existed. Through a crawl attempt (`attempt`), the removal is staged with the attempt, and whether the key existed counts what the attempt staged.
@@ -1271,7 +1583,7 @@ class CollieOperations:
         return result_of(PageFormats, self._caller.call("page.formats", params))
 
     def page_go_back(self, params: PageParams) -> Navigated:
-        """Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121).
+        """Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -1279,7 +1591,7 @@ class CollieOperations:
         return result_of(Navigated, self._caller.call("page.go_back", params))
 
     def page_go_forward(self, params: PageParams) -> Navigated:
-        """Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121).
+        """Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -1293,6 +1605,118 @@ class CollieOperations:
         """
         warn_experimental("page.goto")
         return result_of(Navigated, self._caller.call("page.goto", params))
+
+    def page_keyboard_down(self, params: KeyboardKeyParams) -> Acted:
+        """Presses a key down, as a keyboard does, on whatever has focus, and holds it until `page.keyboard.up` releases it: a modifier held so is held for every later input. A key already down repeats. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.down")
+        return result_of(Acted, self._caller.call("page.keyboard.down", params))
+
+    def page_keyboard_insert_text(self, params: KeyboardInsertTextParams) -> Acted:
+        """Inserts a text where the focused element's selection is, as an input method commits it: an `input` event, and no key event. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.insert_text")
+        return result_of(Acted, self._caller.call("page.keyboard.insert_text", params))
+
+    def page_keyboard_press(self, params: KeyboardPressParams) -> Acted:
+        """Presses a key or a combination, as a keyboard does, on whatever has focus: each key goes down in order, then comes up in the reverse order, with the keys `page.keyboard.down` holds. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.press")
+        return result_of(Acted, self._caller.call("page.keyboard.press", params))
+
+    def page_keyboard_type(self, params: KeyboardTypeParams) -> Acted:
+        """Types a text into whatever has focus, one character at a time: a character a US keyboard has is pressed as a key, a line break as `Enter`, and any other is inserted as an input method commits it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.type")
+        return result_of(Acted, self._caller.call("page.keyboard.type", params))
+
+    def page_keyboard_up(self, params: KeyboardKeyParams) -> Acted:
+        """Releases a key, as a keyboard does, on whatever has focus. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.up")
+        return result_of(Acted, self._caller.call("page.keyboard.up", params))
+
+    def page_lend(self, params: PageLendParams) -> CdpEndpointOpened:
+        """Opens a scoped WebSocket CDP endpoint for a third-party automation library (Playwright, Puppeteer, Browser Use) showing only the lent page's Session (ADR 0089). Checks `Host`, `Origin` and a per-attach header token, marks the Session `Lent` (refusing a second lend on the Session with `session_reserved`), marks program results unguarded, stops Secret typing while attached, and re-applies Session state when the attach ends. Raises `capability_unavailable` on Firefox, WebKit, or a `stealth` Session without `stealth.allow_runtime`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.lend")
+        return result_of(CdpEndpointOpened, self._caller.call("page.lend", params))
+
+    def page_local_storage(self, params: PageStorageParams) -> PageStorageResult:
+        """Reads or mutates `window.localStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.local_storage")
+        return result_of(PageStorageResult, self._caller.call("page.local_storage", params))
+
+    def page_mouse_click(self, params: MouseClickParams) -> Acted:
+        """Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.click")
+        return result_of(Acted, self._caller.call("page.mouse.click", params))
+
+    def page_mouse_dblclick(self, params: MouseDblclickParams) -> Acted:
+        """Moves the mouse to a point of the page's viewport and double-clicks there: two clicks, the second a `dblclick`. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.dblclick")
+        return result_of(Acted, self._caller.call("page.mouse.dblclick", params))
+
+    def page_mouse_down(self, params: MouseButtonParams) -> Acted:
+        """Presses a mouse button where the mouse is, and holds it until `page.mouse.up` releases it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.down")
+        return result_of(Acted, self._caller.call("page.mouse.down", params))
+
+    def page_mouse_move(self, params: MouseMoveParams) -> Acted:
+        """Moves the mouse to a point of the page's viewport, through `steps` moves, with the buttons and keys held down. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.move")
+        return result_of(Acted, self._caller.call("page.mouse.move", params))
+
+    def page_mouse_up(self, params: MouseButtonParams) -> Acted:
+        """Releases a mouse button where the mouse is. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.up")
+        return result_of(Acted, self._caller.call("page.mouse.up", params))
+
+    def page_mouse_wheel(self, params: MouseWheelParams) -> Acted:
+        """Turns the mouse wheel where the mouse is: a `wheel` event, which scrolls what is under the mouse unless the page cancels it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.wheel")
+        return result_of(Acted, self._caller.call("page.mouse.wheel", params))
+
+    def page_new_cdp_session(self, params: PageNewCdpSessionParams) -> CdpSessionOpened:
+        """Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.new_cdp_session")
+        return result_of(CdpSessionOpened, self._caller.call("page.new_cdp_session", params))
 
     def page_on(self, params: PageOnParams) -> PageOnEnded:
         """Listens to one of the page's events, armed when the call arrives: the call stays in flight, and the engine sends that event of the page on the call itself, in `$/events` batches naming it, never more than the credits granted it with `$/credit`, its positions counting the call's own events from 1. Only the Connection that armed it gets them, never the engine's shared event stream. Lossless: past 1,024 events unsent, as when its Client grants too few credits, the call raises `page_events_lost` once it sent those. Cancelling the call, as closing its `Subscription` does, removes the listener; it answers when the page closes or its Run ends, once it sent the events it holds. The page's console and uncaught exceptions, its out-of-process frames' included, are read only while a call listens to `console` or `page_error`.
@@ -1310,6 +1734,14 @@ class CollieOperations:
         warn_experimental("page.on_dialog")
         return result_of(DialogsEnded, self._caller.call("page.on_dialog", params))
 
+    def page_pause(self, params: PagePauseParams) -> HumanPauseResult:
+        """Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.pause")
+        return result_of(HumanPauseResult, self._caller.call("page.pause", params))
+
     def page_read(self, params: PageReadParams) -> PageRead:
         """Reads the named fields from the page's current document in one call and answers each one's value: a value field's from the first element its CSS or XPath locator finds, its text or one attribute, optionally a `match` group, then its Value transform; a list's from every element its locator finds; rows' from each element a base locator finds, each row one object of its fields read under that element. A value the page does not give is null, and `unread` names it with why: a row lacking a field keeps its other fields. It never waits: an absent element is an answer. It needs neither layout nor pixels, so every tier serves it, and in the browser it is one read of the page whatever the number of fields.
 
@@ -1319,7 +1751,7 @@ class CollieOperations:
         return result_of(PageRead, self._caller.call("page.read", params))
 
     def page_reload(self, params: PageParams) -> Navigated:
-        """Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, and one another navigation supersedes before it committed `navigation_interrupted`.
+        """Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -1341,6 +1773,22 @@ class CollieOperations:
         """
         warn_experimental("page.route")
         return result_of(RouteEnded, self._caller.call("page.route", params))
+
+    def page_session_storage(self, params: PageStorageParams) -> PageStorageResult:
+        """Reads or mutates `window.sessionStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin (per-page tab storage). Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.session_storage")
+        return result_of(PageStorageResult, self._caller.call("page.session_storage", params))
+
+    def page_touchscreen_tap(self, params: TouchscreenTapParams) -> Acted:
+        """Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.touchscreen.tap")
+        return result_of(Acted, self._caller.call("page.touchscreen.tap", params))
 
     def page_wait_for_function(self, params: WaitForFunctionParams) -> Evaluated:
         """Runs a page function in the page's main frame, as `page.evaluate` does, again at each polling interval and in each new document, until its result is truthy, and answers that result as JSON. A value outside JSON raises `page_value_invalid`, an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -1478,6 +1926,14 @@ class CollieOperations:
         """
         warn_experimental("run.abort")
         return result_of(RunReport, self._caller.call("run.abort", params))
+
+    def run_borrow(self, params: RunBorrowParams) -> BorrowEnded:
+        """Relays the program's own Chromium-family browser (Playwright or Puppeteer) over the SDK's JSON-RPC connection with no port, under credits (ADRs 0056, 0078 and 0089). Each borrowed browser context maps to one Session of the Run, never closed by Collie; results are unguarded, Secrets raise `secret_input_refused`, `session.save_identity` raises `session_not_savable`, and Playwright's Firefox or WebKit raises `borrow_requires_cdp`. `$/cancel` or retiring the browser ends the borrow.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.borrow")
+        return result_of(BorrowEnded, self._caller.call("run.borrow", params))
 
     def run_checkpoint(self, params: RunCheckpointParams) -> Checkpoint:
         """Writes a Checkpoint of a live Run now, through SQLite's online backup, where the engine keeps the Run's Checkpoints, or where `location` says, a path on the engine's machine that only the catalog's caller gives, an SDK's `checkpoint()` taking none, and answers it once its file is complete, with its size, digest, run epoch and journal position. A Checkpoint the engine cannot write fails with `file_write_failed` and leaves no file.
@@ -1671,6 +2127,22 @@ class CollieOperations:
         warn_experimental("schedule.preview")
         return result_of(SchedulePreview, self._caller.call("schedule.preview", params))
 
+    def session_add_cookies(self, params: AddCookiesParams) -> SessionCookiesChanged:
+        """Adds cookies to a Session's browser context, affecting subsequent navigations and `page.request` calls. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.add_cookies")
+        return result_of(SessionCookiesChanged, self._caller.call("session.add_cookies", params))
+
+    def session_clear_cookies(self, params: ClearCookiesParams) -> SessionCookiesChanged:
+        """Clears cookies from a Session's browser context, optionally filtered by `name`, `domain`, or `path`. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.clear_cookies")
+        return result_of(SessionCookiesChanged, self._caller.call("session.clear_cookies", params))
+
     def session_close(self, params: SessionParams) -> SessionClosed:
         """Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing.
 
@@ -1678,6 +2150,14 @@ class CollieOperations:
         """
         warn_experimental("session.close")
         return result_of(SessionClosed, self._caller.call("session.close", params))
+
+    def session_cookies(self, params: SessionCookiesParams) -> SessionCookiesResult:
+        """Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.cookies")
+        return result_of(SessionCookiesResult, self._caller.call("session.cookies", params))
 
     def session_new_page(self, params: NewSessionPageParams) -> PageOpened:
         """Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
@@ -1696,6 +2176,14 @@ class CollieOperations:
         warn_experimental("session.on")
         return result_of(SessionOnEnded, self._caller.call("session.on", params))
 
+    def session_on_login(self, params: SessionOnLoginParams) -> SessionLoginEnded:
+        """Registers the program's scripted `login` function on a Session for the lost-login recovery ladder (ADRs 0006, 0081 and 0092). Stays open until cancelled or the Session closes; when a page meets a login page, the engine sends `session.login` to this Client while yielding the page's turn.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.on_login")
+        return result_of(SessionLoginEnded, self._caller.call("session.on_login", params))
+
     def session_pages(self, params: SessionParams) -> SessionPages:
         """Lists the Session's open pages, in the order they opened: those the program opened and the popups its pages opened. Once the Session is closed, it raises `closed`.
 
@@ -1711,6 +2199,14 @@ class CollieOperations:
         """
         warn_experimental("session.route")
         return result_of(RouteEnded, self._caller.call("session.route", params))
+
+    def session_save_identity(self, params: SaveIdentityParams) -> IdentitySaved:
+        """Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.save_identity")
+        return result_of(IdentitySaved, self._caller.call("session.save_identity", params))
 
     def signing_key_create(self, params: SigningKeyCreateParams) -> SigningKeyCreated:
         """Makes a new Ed25519 key for an `identified` Session's Web Bot Auth signatures, from the OS generator, and keeps it as a private JSON Web Key in the item a `keychain:` or `secretfile:` Secret reference names; answers the reference, the key's ID and its public key, never the private key. An item that holds an Ed25519 key already keeps it and answers it with `created` false; one that holds anything else is refused. Set `identified.signing_key` to the reference, then export the key directory with `signing_key.directory`.
@@ -1767,6 +2263,10 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "cache.stats",
     "cache.verify",
     "catalog_run.start",
+    "cdp_endpoint.close",
+    "cdp_session.close",
+    "cdp_session.on",
+    "cdp_session.send",
     "certs.list",
     "checkpoint.save_as",
     "checkpoint.stream",
@@ -1783,6 +2283,10 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "group.leave",
     "group.revoke",
     "group.token",
+    "identity.delete",
+    "identity.export",
+    "identity.import",
+    "identity.list",
     "key_value_store.delete",
     "key_value_store.get",
     "key_value_store.get_bytes",
@@ -1807,12 +2311,29 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "page.go_back",
     "page.go_forward",
     "page.goto",
+    "page.keyboard.down",
+    "page.keyboard.insert_text",
+    "page.keyboard.press",
+    "page.keyboard.type",
+    "page.keyboard.up",
+    "page.lend",
+    "page.local_storage",
+    "page.mouse.click",
+    "page.mouse.dblclick",
+    "page.mouse.down",
+    "page.mouse.move",
+    "page.mouse.up",
+    "page.mouse.wheel",
+    "page.new_cdp_session",
     "page.on",
     "page.on_dialog",
+    "page.pause",
     "page.read",
     "page.reload",
     "page.request",
     "page.route",
+    "page.session_storage",
+    "page.touchscreen.tap",
     "page.wait_for_function",
     "page.wait_for_load_state",
     "page.wait_for_request",
@@ -1830,6 +2351,7 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "route.fetch",
     "route.fulfill",
     "run.abort",
+    "run.borrow",
     "run.checkpoint",
     "run.discard",
     "run.finish",
@@ -1854,11 +2376,16 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "schedule.info",
     "schedule.list",
     "schedule.preview",
+    "session.add_cookies",
+    "session.clear_cookies",
     "session.close",
+    "session.cookies",
     "session.new_page",
     "session.on",
+    "session.on_login",
     "session.pages",
     "session.route",
+    "session.save_identity",
     "signing_key.create",
     "signing_key.directory",
     "trace.save_as",
@@ -1880,6 +2407,10 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "cache.stats": "read",
     "cache.verify": "read",
     "catalog_run.start": "idempotent_write",
+    "cdp_endpoint.close": "idempotent_write",
+    "cdp_session.close": "idempotent_write",
+    "cdp_session.on": "read",
+    "cdp_session.send": "effect",
     "certs.list": "read",
     "checkpoint.save_as": "idempotent_write",
     "checkpoint.stream": "read",
@@ -1901,6 +2432,10 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "group.leave": "effect",
     "group.revoke": "effect",
     "group.token": "effect",
+    "identity.delete": "effect",
+    "identity.export": "effect",
+    "identity.import": "effect",
+    "identity.list": "read",
     "key_value_store.delete": "idempotent_write",
     "key_value_store.get": "read",
     "key_value_store.get_bytes": "read",
@@ -1927,12 +2462,29 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "page.go_back": "effect",
     "page.go_forward": "effect",
     "page.goto": "effect",
+    "page.keyboard.down": "effect",
+    "page.keyboard.insert_text": "effect",
+    "page.keyboard.press": "effect",
+    "page.keyboard.type": "effect",
+    "page.keyboard.up": "effect",
+    "page.lend": "effect",
+    "page.local_storage": "effect",
+    "page.mouse.click": "effect",
+    "page.mouse.dblclick": "effect",
+    "page.mouse.down": "effect",
+    "page.mouse.move": "effect",
+    "page.mouse.up": "effect",
+    "page.mouse.wheel": "effect",
+    "page.new_cdp_session": "effect",
     "page.on": "read",
     "page.on_dialog": "idempotent_write",
+    "page.pause": "effect",
     "page.read": "read",
     "page.reload": "effect",
     "page.request": "effect",
     "page.route": "idempotent_write",
+    "page.session_storage": "effect",
+    "page.touchscreen.tap": "effect",
     "page.wait_for_function": "effect",
     "page.wait_for_load_state": "read",
     "page.wait_for_request": "read",
@@ -1950,6 +2502,7 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "route.fetch": "effect",
     "route.fulfill": "effect",
     "run.abort": "idempotent_write",
+    "run.borrow": "effect",
     "run.checkpoint": "effect",
     "run.discard": "idempotent_write",
     "run.finish": "idempotent_write",
@@ -1974,11 +2527,16 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "schedule.info": "read",
     "schedule.list": "read",
     "schedule.preview": "read",
+    "session.add_cookies": "effect",
+    "session.clear_cookies": "idempotent_write",
     "session.close": "idempotent_write",
+    "session.cookies": "read",
     "session.new_page": "effect",
     "session.on": "read",
+    "session.on_login": "effect",
     "session.pages": "read",
     "session.route": "idempotent_write",
+    "session.save_identity": "effect",
     "signing_key.create": "idempotent_write",
     "signing_key.directory": "read",
     "trace.save_as": "idempotent_write",

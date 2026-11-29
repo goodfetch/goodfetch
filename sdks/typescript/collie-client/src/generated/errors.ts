@@ -11,7 +11,7 @@ import {
   type ErrorIdentity,
   type ErrorLimit,
 } from "../goodfetch-error.ts";
-import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateInvalidDetails, CheckpointBehindDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
+import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateInvalidDetails, CheckpointBehindDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
 import { collieWire } from "./wire.ts";
 
 export {
@@ -273,6 +273,22 @@ export class BodyUnavailableError extends UnavailableError<"body_unavailable"> {
 }
 
 /**
+ * `run.borrow()` requires a Chromium-family browser speaking CDP: Playwright's Firefox and WebKit expose no CDP and cannot be borrowed (ADRs 0056 and 0089).
+ */
+export class BorrowRequiresCDPError extends ProgramError<"borrow_requires_cdp"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<BorrowRequiresCdpDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "BorrowRequiresCDPError", code: "borrow_requires_cdp", group: "program", retryable: false });
+    this.typedDetails = detailsOf<BorrowRequiresCdpDetails>(fields.details, ["browser"]);
+  }
+}
+
+/**
  * A Borrowed browser serves one Run at a time and cannot be shared across a second Run or across multiple Partitions of a Partitioned crawl.
  */
 export class BrowserBorrowedError extends RefusedError<"browser_borrowed"> {
@@ -392,6 +408,22 @@ export class CapabilityUnavailableError extends UnavailableError<"capability_una
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "CapabilityUnavailableError", code: "capability_unavailable", group: "unavailable", retryable: false });
     this.typedDetails = detailsOf<CapabilityUnavailableDetails>(fields.details, ["key", "layer", "kind"]);
+  }
+}
+
+/**
+ * The engine refused a raw CDP command sent through a CDP session or a Lent page: commands that attach or close other targets, close the target, or on a Borrowed browser close or crash the browser are refused. The details name the `method` and `reason`.
+ */
+export class CDPCommandRefusedError extends RefusedError<"cdp_command_refused"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<CdpCommandRefusedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "CDPCommandRefusedError", code: "cdp_command_refused", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<CdpCommandRefusedDetails>(fields.details, ["method", "reason"]);
   }
 }
 
@@ -636,6 +668,15 @@ export class DialogAlreadyHandledError extends ProgramError<"dialog_already_hand
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "DialogAlreadyHandledError", code: "dialog_already_handled", group: "program", retryable: false });
     this.typedDetails = detailsOf<DialogAlreadyHandledDetails>(fields.details, ["dialogId"], { path: { type: "DialogAlreadyHandledDetails" }, types: collieWire.types });
+  }
+}
+
+/**
+ * A top-level navigation, new tab, or cookie operation targeted a registrable domain outside the Session source's bound `domains` (ADRs 0056 and 0092).
+ */
+export class DomainNotAllowedError extends RefusedError<"domain_not_allowed"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "DomainNotAllowedError", code: "domain_not_allowed", group: "refused", retryable: false });
   }
 }
 
@@ -959,6 +1000,15 @@ export class HookFailedError extends ProgramError<"hook_failed"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "HookFailedError", code: "hook_failed", group: "program", retryable: true });
     this.typedDetails = detailsOf<HookFailedDetails>(fields.details, ["stage", "hook", "exceptionType", "exceptionMessage", "exceptionStack"], { path: { type: "HookFailedDetails" }, types: collieWire.types });
+  }
+}
+
+/**
+ * A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.
+ */
+export class HumanPauseDeclinedError extends RefusedError<"human_pause_declined"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "HumanPauseDeclinedError", code: "human_pause_declined", group: "refused", retryable: false });
   }
 }
 
@@ -1780,6 +1830,33 @@ export class PolicyConflictError extends RefusedError<"policy_conflict"> {
 }
 
 /**
+ * The Profile directory was written by a different browser family than `session.source.browser` names, so launching on it would corrupt it (ADR 0056).
+ */
+export class ProfileDirectoryBrowserMismatchError extends ProgramError<"profile_directory_browser_mismatch"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ProfileDirectoryBrowserMismatchError", code: "profile_directory_browser_mismatch", group: "program", retryable: false });
+  }
+}
+
+/**
+ * The Profile directory holds an active browser lock (`SingletonLock`, `lockfile`, `parent.lock`, `.parentlock`) or is a browser's default user data directory, which must be reached via `running_browser` instead (ADR 0056).
+ */
+export class ProfileDirectoryInUseError extends RefusedError<"profile_directory_in_use"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ProfileDirectoryInUseError", code: "profile_directory_in_use", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * The Profile directory was last written by a newer browser version than the engine would launch, so opening it in place would downgrade and corrupt its databases (ADR 0056).
+ */
+export class ProfileDirectoryNewerThanBrowserError extends UnavailableError<"profile_directory_newer_than_browser"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ProfileDirectoryNewerThanBrowserError", code: "profile_directory_newer_than_browser", group: "unavailable", retryable: false });
+  }
+}
+
+/**
  * The engine does not speak the protocol version the Client's `hello` names: it accepts its own major with the same or an older minor. Upgrade the older side.
  */
 export class ProtocolVersionUnsupportedError extends UnavailableError<"protocol_version_unsupported"> {
@@ -1888,6 +1965,15 @@ export class RecordingInvalidError extends ProgramError<"recording_invalid"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "RecordingInvalidError", code: "recording_invalid", group: "program", retryable: false });
     this.typedDetails = detailsOf<RecordingInvalidDetails>(fields.details, ["recording", "reason"]);
+  }
+}
+
+/**
+ * An administrator policy (such as `RemoteDebuggingAllowed = false` or `DeveloperToolsAvailability = 2`) has disabled consented remote debugging on the named running browser (ADR 0056).
+ */
+export class RemoteDebuggingDisabledByPolicyError extends RefusedError<"remote_debugging_disabled_by_policy"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "RemoteDebuggingDisabledByPolicyError", code: "remote_debugging_disabled_by_policy", group: "refused", retryable: false });
   }
 }
 
@@ -2207,11 +2293,52 @@ export class RunTargetUnbuiltError extends UnavailableError<"run_target_unbuilt"
 }
 
 /**
+ * The named running browser does not implement consented remote debugging (for example Firefox, Safari, or Brave); use Chrome or Edge, or import cookies via `installed_browser` or `state_file` (ADR 0056).
+ */
+export class RunningBrowserUnsupportedError extends ProgramError<"running_browser_unsupported"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "RunningBrowserUnsupportedError", code: "running_browser_unsupported", group: "program", retryable: false });
+  }
+}
+
+/**
  * The sample operation refused the text.
  */
 export class SampleRefusedError extends RefusedError<"sample_refused"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "SampleRefusedError", code: "sample_refused", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with.
+ */
+export class SavedIdentityMismatchError extends RefusedError<"saved_identity_mismatch"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<SavedIdentityMismatchDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "SavedIdentityMismatchError", code: "saved_identity_mismatch", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<SavedIdentityMismatchDetails>(fields.details, ["name", "field", "expected", "actual"]);
+  }
+}
+
+/**
+ * No Saved identity of that name exists in this Product major's store, or it expired after going unused past `saved_identity.max_unused_age` (ADR 0035).
+ */
+export class SavedIdentityNotFoundError extends ProgramError<"saved_identity_not_found"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<SavedIdentityNotFoundDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "SavedIdentityNotFoundError", code: "saved_identity_not_found", group: "program", retryable: false });
+    this.typedDetails = detailsOf<SavedIdentityNotFoundDetails>(fields.details, ["name"]);
   }
 }
 
@@ -2408,6 +2535,31 @@ export class SessionExportOpenFailedError extends ProgramError<"session_export_o
 }
 
 /**
+ * This Session's source cannot be saved as a Saved identity directly (for example, a Profile directory used in place or a Borrowed browser); import via the named alternative instead (ADRs 0056 and 0092).
+ */
+export class SessionNotSavableError extends ProgramError<"session_not_savable"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "SessionNotSavableError", code: "session_not_savable", group: "program", retryable: false });
+  }
+}
+
+/**
+ * The Session already has an open lending attach (`page.lend()`): a second lend on the same Session is refused until the active attach ends so one attach's end never restores state under another (ADR 0089).
+ */
+export class SessionReservedError extends RefusedError<"session_reserved"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<SessionReservedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "SessionReservedError", code: "session_reserved", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<SessionReservedDetails>(fields.details, ["sessionId"], { path: { type: "SessionReservedDetails" }, types: collieWire.types });
+  }
+}
+
+/**
  * A value of the wrong type or out of the setting's own range, an empty or unparsable deployment variable, or a settings file that does not parse.
  */
 export class SettingInvalidError extends ProgramError<"setting_invalid"> {
@@ -2594,6 +2746,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   blocked: BlockedError,
   body_not_found: BodyNotFoundError,
   body_unavailable: BodyUnavailableError,
+  borrow_requires_cdp: BorrowRequiresCDPError,
   browser_borrowed: BrowserBorrowedError,
   browser_host_outdated: BrowserHostOutdatedError,
   browser_host_unreachable: BrowserHostUnreachableError,
@@ -2603,6 +2756,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   browser_sandbox_unavailable: BrowserSandboxUnavailableError,
   call_cancelled: CallCancelledError,
   capability_unavailable: CapabilityUnavailableError,
+  cdp_command_refused: CDPCommandRefusedError,
   cdp_url_not_allowed: CDPURLNotAllowedError,
   cdp_url_not_browser: CDPURLNotBrowserError,
   cdp_url_unauthorized: CDPURLUnauthorizedError,
@@ -2620,6 +2774,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   daemon_unreachable: DaemonUnreachableError,
   detach_unsupported: DetachUnsupportedError,
   dialog_already_handled: DialogAlreadyHandledError,
+  domain_not_allowed: DomainNotAllowedError,
   edge_handlers_unsupported: EdgeHandlersUnsupportedError,
   effect_key_invalid: EffectKeyInvalidError,
   effect_key_reused: EffectKeyReusedError,
@@ -2645,6 +2800,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   header_value_invalid: HeaderValueInvalidError,
   hook_duplicate: HookDuplicateError,
   hook_failed: HookFailedError,
+  human_pause_declined: HumanPauseDeclinedError,
   join_token_refused: JoinTokenRefusedError,
   lead_cannot_leave: LeadCannotLeaveError,
   lead_epoch_stale: LeadEpochStaleError,
@@ -2703,6 +2859,9 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   plugin_revoked: PluginRevokedError,
   plugin_signer_changed: PluginSignerChangedError,
   policy_conflict: PolicyConflictError,
+  profile_directory_browser_mismatch: ProfileDirectoryBrowserMismatchError,
+  profile_directory_in_use: ProfileDirectoryInUseError,
+  profile_directory_newer_than_browser: ProfileDirectoryNewerThanBrowserError,
   protocol_version_unsupported: ProtocolVersionUnsupportedError,
   proxy_auth_failed: ProxyAuthFailedError,
   proxy_provider_unavailable: ProxyProviderUnavailableError,
@@ -2710,6 +2869,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   proxy_unavailable: ProxyUnavailableError,
   recipe_invalid: RecipeInvalidError,
   recording_invalid: RecordingInvalidError,
+  remote_debugging_disabled_by_policy: RemoteDebuggingDisabledByPolicyError,
   replay_not_allowed: ReplayNotAllowedError,
   resources_exhausted: ResourcesExhaustedError,
   response_limit_exceeded: ResponseLimitExceededError,
@@ -2731,7 +2891,10 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   run_state_filesystem_unsupported: RunStateFilesystemUnsupportedError,
   run_state_unavailable: RunStateUnavailableError,
   run_target_unbuilt: RunTargetUnbuiltError,
+  running_browser_unsupported: RunningBrowserUnsupportedError,
   sample_refused: SampleRefusedError,
+  saved_identity_mismatch: SavedIdentityMismatchError,
+  saved_identity_not_found: SavedIdentityNotFoundError,
   schedule_cap_exceeded: ScheduleCapExceededError,
   schedule_exists: ScheduleExistsError,
   schedule_not_found: ScheduleNotFoundError,
@@ -2744,6 +2907,8 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   secret_unbound: SecretUnboundError,
   session_bound_to_machine: SessionBoundToMachineError,
   session_export_open_failed: SessionExportOpenFailedError,
+  session_not_savable: SessionNotSavableError,
+  session_reserved: SessionReservedError,
   setting_invalid: SettingInvalidError,
   setting_locked: SettingLockedError,
   setting_not_applicable: SettingNotApplicableError,
@@ -2767,6 +2932,7 @@ export type CollieErrorCode =
   | "blocked"
   | "body_not_found"
   | "body_unavailable"
+  | "borrow_requires_cdp"
   | "browser_borrowed"
   | "browser_host_outdated"
   | "browser_host_unreachable"
@@ -2776,6 +2942,7 @@ export type CollieErrorCode =
   | "browser_sandbox_unavailable"
   | "call_cancelled"
   | "capability_unavailable"
+  | "cdp_command_refused"
   | "cdp_url_not_allowed"
   | "cdp_url_not_browser"
   | "cdp_url_unauthorized"
@@ -2794,6 +2961,7 @@ export type CollieErrorCode =
   | "deadline_exceeded"
   | "detach_unsupported"
   | "dialog_already_handled"
+  | "domain_not_allowed"
   | "edge_handlers_unsupported"
   | "effect_key_invalid"
   | "effect_key_reused"
@@ -2819,6 +2987,7 @@ export type CollieErrorCode =
   | "header_value_invalid"
   | "hook_duplicate"
   | "hook_failed"
+  | "human_pause_declined"
   | "internal"
   | "join_token_refused"
   | "lead_cannot_leave"
@@ -2878,6 +3047,9 @@ export type CollieErrorCode =
   | "plugin_revoked"
   | "plugin_signer_changed"
   | "policy_conflict"
+  | "profile_directory_browser_mismatch"
+  | "profile_directory_in_use"
+  | "profile_directory_newer_than_browser"
   | "protocol_version_unsupported"
   | "proxy_auth_failed"
   | "proxy_provider_unavailable"
@@ -2885,6 +3057,7 @@ export type CollieErrorCode =
   | "proxy_unavailable"
   | "recipe_invalid"
   | "recording_invalid"
+  | "remote_debugging_disabled_by_policy"
   | "replay_not_allowed"
   | "resources_exhausted"
   | "response_limit_exceeded"
@@ -2906,7 +3079,10 @@ export type CollieErrorCode =
   | "run_state_filesystem_unsupported"
   | "run_state_unavailable"
   | "run_target_unbuilt"
+  | "running_browser_unsupported"
   | "sample_refused"
+  | "saved_identity_mismatch"
+  | "saved_identity_not_found"
   | "schedule_cap_exceeded"
   | "schedule_exists"
   | "schedule_not_found"
@@ -2919,6 +3095,8 @@ export type CollieErrorCode =
   | "secret_unbound"
   | "session_bound_to_machine"
   | "session_export_open_failed"
+  | "session_not_savable"
+  | "session_reserved"
   | "setting_invalid"
   | "setting_locked"
   | "setting_not_applicable"
@@ -2932,7 +3110,7 @@ export type CollieErrorCode =
   | "value_invalid"
   | "webhook_invalid";
 
-const collieErrorCodes: ReadonlySet<string> = new Set<CollieErrorCode>(["address_family_unavailable", "artifact_download_failed", "artifact_unavailable_offline", "authority_key_mismatch", "blocked", "body_not_found", "body_unavailable", "browser_borrowed", "browser_host_outdated", "browser_host_unreachable", "browser_launch_failed", "browser_needs_gui_session", "browser_not_installed", "browser_sandbox_unavailable", "call_cancelled", "capability_unavailable", "cdp_url_not_allowed", "cdp_url_not_browser", "cdp_url_unauthorized", "cdp_url_unreachable", "certificate_changed", "certificate_invalid", "challenge_unsolved", "checkpoint_behind", "closed", "confinement_unavailable", "connection_forked", "connection_lost", "connection_overloaded", "daemon_draining", "daemon_unreachable", "deadline_exceeded", "detach_unsupported", "dialog_already_handled", "edge_handlers_unsupported", "effect_key_invalid", "effect_key_reused", "effect_output_invalid", "effect_uncertain", "egress_refused", "engine_exited", "engine_not_found", "engine_output_invalid", "engine_panicked", "event_loop_mismatch", "executable_blocked_by_smart_app_control", "extract_handler_failed", "extractor_unavailable", "file_write_failed", "format_version_unsupported", "group_exists", "group_lead_unreachable", "group_member_exists", "group_member_unknown", "group_politeness_unshared", "header_forbidden", "header_value_invalid", "hook_duplicate", "hook_failed", "internal", "join_token_refused", "lead_cannot_leave", "lead_epoch_stale", "lead_unconfirmed", "lead_unreachable", "limit_not_understood", "limit_raise_refused", "limit_reached", "listener_events_lost", "listener_failed", "live_view_viewer_limit", "local_address_unavailable", "logged_out", "model_unavailable", "name_lookup_failed", "name_not_resolved", "navigation_failed", "navigation_interrupted", "not_a_daemon", "not_in_a_group", "not_in_product", "not_lead_daemon", "not_verified", "notification_channel_unavailable", "notification_handler_failed", "page_check_failed", "page_crashed", "page_events_lost", "page_function_failed", "page_handler_failed", "page_memory_exceeded", "page_navigated_during_call", "page_value_invalid", "path_not_writable", "path_unsafe", "pattern_unsupported", "person_required", "plugin_artifact_refused", "plugin_attestation_invalid", "plugin_call_back_refused", "plugin_changed", "plugin_crashed", "plugin_digest_mismatch", "plugin_fetch_failed", "plugin_index_stale", "plugin_installed", "plugin_limit_exceeded", "plugin_lockfile_invalid", "plugin_manifest_mismatch", "plugin_name_ambiguous", "plugin_not_allowed", "plugin_permission_denied", "plugin_price_unknown", "plugin_protocol_unsupported", "plugin_quarantined", "plugin_revoked", "plugin_signer_changed", "policy_conflict", "protocol_version_unsupported", "proxy_auth_failed", "proxy_provider_unavailable", "proxy_relay_unavailable", "proxy_unavailable", "recipe_invalid", "recording_invalid", "replay_not_allowed", "resources_exhausted", "response_limit_exceeded", "response_not_json", "response_not_recorded", "response_truncated", "route_already_handled", "run_busy", "run_conflict", "run_ended", "run_id_invalid", "run_in_use", "run_interrupted", "run_key_mismatch", "run_live", "run_moved", "run_not_found", "run_not_owned", "run_state_filesystem_unsupported", "run_state_unavailable", "run_target_unbuilt", "sample_refused", "schedule_cap_exceeded", "schedule_exists", "schedule_not_found", "schedule_trigger_invalid", "schema_validator_failed", "secret_domain_not_allowed", "secret_input_refused", "secret_provider_not_shared", "secret_unavailable", "secret_unbound", "session_bound_to_machine", "session_export_open_failed", "setting_invalid", "setting_locked", "setting_not_applicable", "setting_unknown", "site_preferences_refused", "skill_install_refused", "target_not_unique", "too_many_calls", "too_many_redirects", "upgrade_source_unsupported", "value_invalid", "webhook_invalid"]);
+const collieErrorCodes: ReadonlySet<string> = new Set<CollieErrorCode>(["address_family_unavailable", "artifact_download_failed", "artifact_unavailable_offline", "authority_key_mismatch", "blocked", "body_not_found", "body_unavailable", "borrow_requires_cdp", "browser_borrowed", "browser_host_outdated", "browser_host_unreachable", "browser_launch_failed", "browser_needs_gui_session", "browser_not_installed", "browser_sandbox_unavailable", "call_cancelled", "capability_unavailable", "cdp_command_refused", "cdp_url_not_allowed", "cdp_url_not_browser", "cdp_url_unauthorized", "cdp_url_unreachable", "certificate_changed", "certificate_invalid", "challenge_unsolved", "checkpoint_behind", "closed", "confinement_unavailable", "connection_forked", "connection_lost", "connection_overloaded", "daemon_draining", "daemon_unreachable", "deadline_exceeded", "detach_unsupported", "dialog_already_handled", "domain_not_allowed", "edge_handlers_unsupported", "effect_key_invalid", "effect_key_reused", "effect_output_invalid", "effect_uncertain", "egress_refused", "engine_exited", "engine_not_found", "engine_output_invalid", "engine_panicked", "event_loop_mismatch", "executable_blocked_by_smart_app_control", "extract_handler_failed", "extractor_unavailable", "file_write_failed", "format_version_unsupported", "group_exists", "group_lead_unreachable", "group_member_exists", "group_member_unknown", "group_politeness_unshared", "header_forbidden", "header_value_invalid", "hook_duplicate", "hook_failed", "human_pause_declined", "internal", "join_token_refused", "lead_cannot_leave", "lead_epoch_stale", "lead_unconfirmed", "lead_unreachable", "limit_not_understood", "limit_raise_refused", "limit_reached", "listener_events_lost", "listener_failed", "live_view_viewer_limit", "local_address_unavailable", "logged_out", "model_unavailable", "name_lookup_failed", "name_not_resolved", "navigation_failed", "navigation_interrupted", "not_a_daemon", "not_in_a_group", "not_in_product", "not_lead_daemon", "not_verified", "notification_channel_unavailable", "notification_handler_failed", "page_check_failed", "page_crashed", "page_events_lost", "page_function_failed", "page_handler_failed", "page_memory_exceeded", "page_navigated_during_call", "page_value_invalid", "path_not_writable", "path_unsafe", "pattern_unsupported", "person_required", "plugin_artifact_refused", "plugin_attestation_invalid", "plugin_call_back_refused", "plugin_changed", "plugin_crashed", "plugin_digest_mismatch", "plugin_fetch_failed", "plugin_index_stale", "plugin_installed", "plugin_limit_exceeded", "plugin_lockfile_invalid", "plugin_manifest_mismatch", "plugin_name_ambiguous", "plugin_not_allowed", "plugin_permission_denied", "plugin_price_unknown", "plugin_protocol_unsupported", "plugin_quarantined", "plugin_revoked", "plugin_signer_changed", "policy_conflict", "profile_directory_browser_mismatch", "profile_directory_in_use", "profile_directory_newer_than_browser", "protocol_version_unsupported", "proxy_auth_failed", "proxy_provider_unavailable", "proxy_relay_unavailable", "proxy_unavailable", "recipe_invalid", "recording_invalid", "remote_debugging_disabled_by_policy", "replay_not_allowed", "resources_exhausted", "response_limit_exceeded", "response_not_json", "response_not_recorded", "response_truncated", "route_already_handled", "run_busy", "run_conflict", "run_ended", "run_id_invalid", "run_in_use", "run_interrupted", "run_key_mismatch", "run_live", "run_moved", "run_not_found", "run_not_owned", "run_state_filesystem_unsupported", "run_state_unavailable", "run_target_unbuilt", "running_browser_unsupported", "sample_refused", "saved_identity_mismatch", "saved_identity_not_found", "schedule_cap_exceeded", "schedule_exists", "schedule_not_found", "schedule_trigger_invalid", "schema_validator_failed", "secret_domain_not_allowed", "secret_input_refused", "secret_provider_not_shared", "secret_unavailable", "secret_unbound", "session_bound_to_machine", "session_export_open_failed", "session_not_savable", "session_reserved", "setting_invalid", "setting_locked", "setting_not_applicable", "setting_unknown", "site_preferences_refused", "skill_install_refused", "target_not_unique", "too_many_calls", "too_many_redirects", "upgrade_source_unsupported", "value_invalid", "webhook_invalid"]);
 
 /** An error with one of the Error codes Collie raises, which its `code` narrows to the code's class. */
 export type CollieError =
@@ -2943,6 +3121,7 @@ export type CollieError =
   | BlockedError
   | BodyNotFoundError
   | BodyUnavailableError
+  | BorrowRequiresCDPError
   | BrowserBorrowedError
   | BrowserHostOutdatedError
   | BrowserHostUnreachableError
@@ -2952,6 +3131,7 @@ export type CollieError =
   | BrowserSandboxUnavailableError
   | CallCancelledError
   | CapabilityUnavailableError
+  | CDPCommandRefusedError
   | CDPURLNotAllowedError
   | CDPURLNotBrowserError
   | CDPURLUnauthorizedError
@@ -2970,6 +3150,7 @@ export type CollieError =
   | DeadlineExceededError<"deadline_exceeded">
   | DetachUnsupportedError
   | DialogAlreadyHandledError
+  | DomainNotAllowedError
   | EdgeHandlersUnsupportedError
   | EffectKeyInvalidError
   | EffectKeyReusedError
@@ -2995,6 +3176,7 @@ export type CollieError =
   | HeaderValueInvalidError
   | HookDuplicateError
   | HookFailedError
+  | HumanPauseDeclinedError
   | InternalError<"internal">
   | JoinTokenRefusedError
   | LeadCannotLeaveError
@@ -3054,6 +3236,9 @@ export type CollieError =
   | PluginRevokedError
   | PluginSignerChangedError
   | PolicyConflictError
+  | ProfileDirectoryBrowserMismatchError
+  | ProfileDirectoryInUseError
+  | ProfileDirectoryNewerThanBrowserError
   | ProtocolVersionUnsupportedError
   | ProxyAuthFailedError
   | ProxyProviderUnavailableError
@@ -3061,6 +3246,7 @@ export type CollieError =
   | ProxyUnavailableError
   | RecipeInvalidError
   | RecordingInvalidError
+  | RemoteDebuggingDisabledByPolicyError
   | ReplayNotAllowedError
   | ResourcesExhaustedError
   | ResponseLimitExceededError
@@ -3082,7 +3268,10 @@ export type CollieError =
   | RunStateFilesystemUnsupportedError
   | RunStateUnavailableError
   | RunTargetUnbuiltError
+  | RunningBrowserUnsupportedError
   | SampleRefusedError
+  | SavedIdentityMismatchError
+  | SavedIdentityNotFoundError
   | ScheduleCapExceededError
   | ScheduleExistsError
   | ScheduleNotFoundError
@@ -3095,6 +3284,8 @@ export type CollieError =
   | SecretUnboundError
   | SessionBoundToMachineError
   | SessionExportOpenFailedError
+  | SessionNotSavableError
+  | SessionReservedError
   | SettingInvalidError
   | SettingLockedError
   | SettingNotApplicableError

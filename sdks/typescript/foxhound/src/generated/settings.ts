@@ -80,6 +80,12 @@ export interface FoxhoundSettings {
      */
     readonly headlessShell?: boolean;
     /**
+     * The Browser host a Run's Sessions drive their browsers through (ADRs 0022 and 0096): `{ address, token_file }` or `{ address, token }`, where `token` is a Secret reference such as `env:BROWSER_HOST_TOKEN`. Left unset (`null`), Sessions launch browsers locally; changing this setting alone moves the same program between a local browser and a Browser host. A non-loopback address without TLS (`wss://`) is refused. Only the program's own code, configuration and Operator policy set it.
+     *
+     * `browser.host`.
+     */
+    readonly host?: { readonly address: string; readonly mode?: "hosted" | "personal" | null; readonly token?: string | null; readonly tokenFile?: string | null } | null;
+    /**
      * Whether the Session's pages emulate a mobile viewport (`meta viewport` tag and mobile layout): `false` by default (Playwright's `isMobile`). Chromium only: `true` outside Chromium raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.
      *
      * `browser.is_mobile`.
@@ -246,6 +252,12 @@ export interface FoxhoundSettings {
      */
     readonly version?: string | null;
   };
+  /**
+   * Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.
+   *
+   * `code_sources`.
+   */
+  readonly codeSources?: { readonly [key: string]: { readonly from?: string | null; readonly kind: { readonly host: string; readonly mailbox?: string; readonly password: string; readonly port?: number; readonly tls?: boolean | null; readonly type: "imap"; readonly username: string } | { readonly credentials: string; readonly endpoint?: string | null; readonly type: "gmail" } | { readonly authority?: string | null; readonly clientId: string; readonly clientSecret: string; readonly endpoint?: string | null; readonly mailbox: string; readonly tenant: string; readonly type: "microsoft_graph" } | { readonly listen?: string | null; readonly path: string; readonly type: "webhook" } | { readonly headers?: { readonly [key: string]: string }; readonly type: "endpoint"; readonly url: string } | { readonly accountSid: string; readonly authToken: string; readonly endpoint?: string | null; readonly to: string; readonly type: "twilio" }; readonly pattern?: string | null; readonly window?: number } };
   readonly connection?: {
     /**
      * The most events the Client holds for one listener that has not taken them yet, a whole number from 1: 1024 by default. Past it the listener loses the events that follow; once it has taken those it held, it is removed and ends with `listener_events_lost` naming how many it lost, and the other listeners go on. The TypeScript Client applies it to its own transport. Set in `connect()`'s own `settings` only.
@@ -273,6 +285,12 @@ export interface FoxhoundSettings {
      * `consent.domains`.
      */
     readonly domains?: readonly string[];
+    /**
+     * Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.
+     *
+     * `consent.gpc`.
+     */
+    readonly gpc?: "auto" | "on" | "off";
     /**
      * What a browser Session does with Consent prompts: `answer` (the default, in every Access mode) refuses each prompt in every frame and hides one with no refusal that leaves the content readable; `detect` only looks: nothing is clicked or hidden, the wall test still runs, and a consent wall is still `consent_required`; `off` registers and starts no Consent prompt runner and lets no cosmetic rule act on the live page or in extracted content, so no consent wall is reported and the page's text is returned as served, while the Filter lists still block requests; the Run report lists `off` in `weakened`. A Recipe, and a Client acting for a model, never set `off` unless the layers below already give it: `setting_locked`; set it in the program's own code, in configuration or in an Operator policy.
      *
@@ -1496,6 +1514,12 @@ export interface FoxhoundSettings {
   };
   readonly session?: {
     /**
+     * HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
+     *
+     * `session.http_credentials`.
+     */
+    readonly httpCredentials?: readonly ({ readonly domains: readonly string[]; readonly password: string; readonly username: string })[];
+    /**
      * The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
      *
      * `session.page_check`.
@@ -1545,12 +1569,32 @@ export interface FoxhoundSettings {
        */
       readonly sessionConcurrency?: number | null;
     };
+    readonly recovery?: {
+      /**
+       * Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+       *
+       * `session.recovery.agent`.
+       */
+      readonly agent?: boolean;
+      /**
+       * Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
+       *
+       * `session.recovery.human_pause`.
+       */
+      readonly humanPause?: boolean;
+      /**
+       * An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+       *
+       * `session.recovery.refresh`.
+       */
+      readonly refresh?: { readonly method: "GET" | "POST"; readonly url: string } | null;
+    };
     /**
      * Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users.
      *
      * `session.source`.
      */
-    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "installed_browser" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser" } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
   };
   readonly sink?: {
     readonly files?: {
@@ -1726,11 +1770,11 @@ export interface FoxhoundSettings {
      */
     readonly hook?: number;
     /**
-     * How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
+     * How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
      *
      * `timeout.human_pause`.
      */
-    readonly humanPause?: number;
+    readonly humanPause?: number | null;
     /**
      * How long a browser the engine launches, or a Borrowed one it connects to, may leave each command of its bring-up unanswered, its identity read's page load included, before the call that needs it fails with `deadline_exceeded`: 30 s, Playwright's default.
      *
@@ -1801,6 +1845,12 @@ export interface FoxhoundSettings {
      * `wall.domains`.
      */
     readonly domains?: readonly string[];
+    /**
+     * What a Wall on a domain outside `wall.domains` does: `report` (the default) leaves the page as served; `ask` raises a Human pause for a person's answer (never on a domain in `wall.denied_domains`, where it acts as `report`).
+     *
+     * `wall.on_wall`.
+     */
+    readonly onWall?: "report" | "ask";
     /**
      * The domains on which reading past a Wall may fetch a page again. A Recipe or a run only narrows it; it is widened only in configuration, never by an answer.
      *
@@ -1882,6 +1932,12 @@ export interface CrawlSettings {
      */
     readonly headlessShell?: boolean;
     /**
+     * The Browser host a Run's Sessions drive their browsers through (ADRs 0022 and 0096): `{ address, token_file }` or `{ address, token }`, where `token` is a Secret reference such as `env:BROWSER_HOST_TOKEN`. Left unset (`null`), Sessions launch browsers locally; changing this setting alone moves the same program between a local browser and a Browser host. A non-loopback address without TLS (`wss://`) is refused. Only the program's own code, configuration and Operator policy set it.
+     *
+     * `browser.host`.
+     */
+    readonly host?: { readonly address: string; readonly mode?: "hosted" | "personal" | null; readonly token?: string | null; readonly tokenFile?: string | null } | null;
+    /**
      * Whether the Session's pages emulate a mobile viewport (`meta viewport` tag and mobile layout): `false` by default (Playwright's `isMobile`). Chromium only: `true` outside Chromium raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.
      *
      * `browser.is_mobile`.
@@ -2048,6 +2104,12 @@ export interface CrawlSettings {
      */
     readonly version?: string | null;
   };
+  /**
+   * Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.
+   *
+   * `code_sources`.
+   */
+  readonly codeSources?: { readonly [key: string]: { readonly from?: string | null; readonly kind: { readonly host: string; readonly mailbox?: string; readonly password: string; readonly port?: number; readonly tls?: boolean | null; readonly type: "imap"; readonly username: string } | { readonly credentials: string; readonly endpoint?: string | null; readonly type: "gmail" } | { readonly authority?: string | null; readonly clientId: string; readonly clientSecret: string; readonly endpoint?: string | null; readonly mailbox: string; readonly tenant: string; readonly type: "microsoft_graph" } | { readonly listen?: string | null; readonly path: string; readonly type: "webhook" } | { readonly headers?: { readonly [key: string]: string }; readonly type: "endpoint"; readonly url: string } | { readonly accountSid: string; readonly authToken: string; readonly endpoint?: string | null; readonly to: string; readonly type: "twilio" }; readonly pattern?: string | null; readonly window?: number } };
   readonly consent?: {
     /**
      * The registrable domains on which a run accepts a consent wall, a Consent prompt with no refusal that covers the content or offers payment instead, rather than raising `blocked` with `consent_required`; `*` only when written. A prompt that offers a refusal is still refused there. A Recipe or a run only narrows it; it is widened only in an Operator policy, user or project configuration, or by a person's answer.
@@ -2055,6 +2117,12 @@ export interface CrawlSettings {
      * `consent.domains`.
      */
     readonly domains?: readonly string[];
+    /**
+     * Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.
+     *
+     * `consent.gpc`.
+     */
+    readonly gpc?: "auto" | "on" | "off";
     /**
      * What a browser Session does with Consent prompts: `answer` (the default, in every Access mode) refuses each prompt in every frame and hides one with no refusal that leaves the content readable; `detect` only looks: nothing is clicked or hidden, the wall test still runs, and a consent wall is still `consent_required`; `off` registers and starts no Consent prompt runner and lets no cosmetic rule act on the live page or in extracted content, so no consent wall is reported and the page's text is returned as served, while the Filter lists still block requests; the Run report lists `off` in `weakened`. A Recipe, and a Client acting for a model, never set `off` unless the layers below already give it: `setting_locked`; set it in the program's own code, in configuration or in an Operator policy.
      *
@@ -3278,6 +3346,12 @@ export interface CrawlSettings {
   };
   readonly session?: {
     /**
+     * HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
+     *
+     * `session.http_credentials`.
+     */
+    readonly httpCredentials?: readonly ({ readonly domains: readonly string[]; readonly password: string; readonly username: string })[];
+    /**
      * The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
      *
      * `session.page_check`.
@@ -3327,12 +3401,32 @@ export interface CrawlSettings {
        */
       readonly sessionConcurrency?: number | null;
     };
+    readonly recovery?: {
+      /**
+       * Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+       *
+       * `session.recovery.agent`.
+       */
+      readonly agent?: boolean;
+      /**
+       * Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
+       *
+       * `session.recovery.human_pause`.
+       */
+      readonly humanPause?: boolean;
+      /**
+       * An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+       *
+       * `session.recovery.refresh`.
+       */
+      readonly refresh?: { readonly method: "GET" | "POST"; readonly url: string } | null;
+    };
     /**
      * Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users.
      *
      * `session.source`.
      */
-    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "installed_browser" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser" } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
   };
   readonly sink?: {
     readonly files?: {
@@ -3508,11 +3602,11 @@ export interface CrawlSettings {
      */
     readonly hook?: number;
     /**
-     * How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
+     * How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
      *
      * `timeout.human_pause`.
      */
-    readonly humanPause?: number;
+    readonly humanPause?: number | null;
     /**
      * How long a browser the engine launches, or a Borrowed one it connects to, may leave each command of its bring-up unanswered, its identity read's page load included, before the call that needs it fails with `deadline_exceeded`: 30 s, Playwright's default.
      *
@@ -3577,6 +3671,12 @@ export interface CrawlSettings {
      * `wall.domains`.
      */
     readonly domains?: readonly string[];
+    /**
+     * What a Wall on a domain outside `wall.domains` does: `report` (the default) leaves the page as served; `ask` raises a Human pause for a person's answer (never on a domain in `wall.denied_domains`, where it acts as `report`).
+     *
+     * `wall.on_wall`.
+     */
+    readonly onWall?: "report" | "ask";
     /**
      * The domains on which reading past a Wall may fetch a page again. A Recipe or a run only narrows it; it is widened only in configuration, never by an answer.
      *
@@ -3750,7 +3850,7 @@ export interface LabelSettings {
      *
      * `session.source`.
      */
-    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "installed_browser" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser" } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
   };
   readonly timeout?: {
     /**
@@ -3789,6 +3889,7 @@ const SPELLING: Spelling = {
     hasTouch: "has_touch",
     headless: "headless",
     headlessShell: "headless_shell",
+    host: { setting: "host", value: { fields: { "token_file": "tokenFile" } } },
     isMobile: "is_mobile",
     javaScriptEnabled: "java_script_enabled",
     locale: "locale",
@@ -3837,6 +3938,7 @@ const SPELLING: Spelling = {
     update: "update",
     version: "version",
   }],
+  codeSources: { setting: "code_sources", value: { values: { fields: { "kind": ["kind", { fields: { "account_sid": "accountSid", "auth_token": "authToken", "client_id": "clientId", "client_secret": "clientSecret" } }] } } } },
   connection: ["connection", {
     maxListenerQueue: "max_listener_queue",
     maxPendingCalls: "max_pending_calls",
@@ -3844,6 +3946,7 @@ const SPELLING: Spelling = {
   }],
   consent: ["consent", {
     domains: "domains",
+    gpc: "gpc",
     handling: "handling",
     onWall: "on_wall",
   }],
@@ -4215,6 +4318,9 @@ const SPELLING: Spelling = {
   sample: ["sample", {
     echoRepeats: "echo_repeats",
   }],
+  savedIdentity: ["saved_identity", {
+    maxUnusedAge: "max_unused_age",
+  }],
   schedule: ["schedule", {
     autoPause: ["auto_pause", {
       failures: "failures",
@@ -4272,6 +4378,7 @@ const SPELLING: Spelling = {
     secureDelete: "secure_delete",
   }],
   session: ["session", {
+    httpCredentials: "http_credentials",
     pageCheck: { setting: "page_check", value: { fields: { "expected_page": "expectedPage", "login_page": "loginPage" } } },
     pool: ["pool", {
       affinity: "affinity",
@@ -4281,6 +4388,11 @@ const SPELLING: Spelling = {
       maxSize: "max_size",
       maxUses: "max_uses",
       sessionConcurrency: "session_concurrency",
+    }],
+    recovery: ["recovery", {
+      agent: "agent",
+      humanPause: "human_pause",
+      refresh: "refresh",
     }],
     source: { setting: "source", value: { fields: { "chromium_profile": "chromiumProfile" } } },
   }],
@@ -4354,6 +4466,7 @@ const SPELLING: Spelling = {
   wall: ["wall", {
     deniedDomains: "denied_domains",
     domains: "domains",
+    onWall: "on_wall",
     refetchDomains: "refetch_domains",
   }],
   webhook: ["webhook", {

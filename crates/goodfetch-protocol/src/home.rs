@@ -57,6 +57,14 @@ pub const GROUP_STORE: &str = "group-store.sqlite";
 /// policy (ADR 0149).
 pub const ACCOUNTS_STORE: &str = "accounts-store.sqlite";
 
+/// The Saved identity store's file in the per-major folder, shared by both
+/// Products (ADRs 0035 and 0098).
+pub const SAVED_IDENTITIES: &str = "saved-identities.sqlite";
+
+/// The install-wide writer lock file beside the Saved identity store in the
+/// per-major folder (ADR 0035).
+pub const SAVED_IDENTITIES_LOCK: &str = "saved-identities.lock";
+
 /// The Operator policy's file in the per-major folder, which both
 /// Products read (ADRs 0028 and 0098).
 pub const OPERATOR_POLICY_FILE: &str = "operator-policy.toml";
@@ -135,6 +143,10 @@ pub const RUN_TRACE_SETTINGS: &str = "trace/settings.jsonl";
 /// The run trace's calls into Plugin kinds' implementations (ADR 0033), in
 /// the run folder.
 pub const RUN_TRACE_PLUGIN_CALLS: &str = "trace/plugin-calls.jsonl";
+
+/// The run trace's Human pauses and how each ended (ADRs 0102 and 0113), in
+/// the run folder.
+pub const RUN_TRACE_PAUSES: &str = "trace/pauses.jsonl";
 
 /// The stop mark written when a Run's trace stops at the `critical` storage
 /// level or on a failed write (ADRs 0031 and 0122), in the run folder.

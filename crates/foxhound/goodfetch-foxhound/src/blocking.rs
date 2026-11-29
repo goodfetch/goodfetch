@@ -22,8 +22,8 @@ pub use crawl::{
 pub use export::{Export, ExportDataset};
 pub use goodfetch_collie_client::blocking::{
     Call, Checkpoint, Connection, CreatedSchedule, EventIter, Exchange, HandlerlessStart,
-    KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall, Response, Run, RunTrace,
-    RunView, SaveFile, Schedule, Schedules, Session, Start, events,
+    Identities, KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall, Response, Run,
+    RunTrace, RunView, SaveFile, Schedule, Schedules, Session, Start, events,
 };
 pub use outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 pub use seeds::{AddSeed, AddSeeds};
@@ -185,6 +185,13 @@ impl Foxhound {
         self.connection.schedules()
     }
 
+    /// The connection's Saved identities, as [`crate::Foxhound::identities`]'s,
+    /// reached without I/O.
+    #[must_use]
+    pub fn identities(&self) -> Identities {
+        self.connection.identities()
+    }
+
     /// Shows each setting's effective value, the layer that set it and the
     /// layer that locked it, from the built-in defaults, the Operator
     /// policy, user configuration, the project configuration given and the
@@ -232,6 +239,10 @@ impl Connection for Foxhound {
 
     fn schedules(&self) -> Schedules {
         Foxhound::schedules(self)
+    }
+
+    fn identities(&self) -> Identities {
+        Foxhound::identities(self)
     }
 
     fn call(&self, operation: &str) -> RawCall {

@@ -2,7 +2,7 @@
 
 import type { CallOptions, Caller } from "../caller.ts";
 import { type EntryMarkers, warnDeprecated, warnExperimental } from "../markers.ts";
-import type { Acted, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonState, DaemonStopping, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, LimitUsage, LocatorEvaluateAllParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageExchange, PageFormats, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SessionClosed, SessionOnEnded, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
+import type { Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonState, DaemonStopping, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorEvaluateAllParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 export type { CallOptions, Caller, OperationTypes } from "../caller.ts";
@@ -15,6 +15,10 @@ export interface CollieOperationTypes {
   "cache.stats": { params: CacheStatsParams; result: CacheStats };
   "cache.verify": { params: CacheVerifyParams; result: CacheVerified };
   "catalog_run.start": { params: CatalogRunStartParams; result: RunStarted };
+  "cdp_endpoint.close": { params: CdpEndpointCloseParams; result: CdpEndpointClosed };
+  "cdp_session.close": { params: CdpSessionCloseParams; result: CdpSessionClosed };
+  "cdp_session.on": { params: CdpSessionOnParams; result: CdpSessionOnEnded };
+  "cdp_session.send": { params: CdpSessionSendParams; result: CdpSessionAnswer };
   "certs.list": { params: CertsListParams; result: CertsListed };
   "checkpoint.save_as": { params: CheckpointSaveAsParams; result: CheckpointSaved };
   "checkpoint.stream": { params: CheckpointStreamParams; result: CheckpointStreamed };
@@ -36,6 +40,10 @@ export interface CollieOperationTypes {
   "group.leave": { params: GroupLeaveParams; result: GroupLeft };
   "group.revoke": { params: GroupRevokeParams; result: GroupMemberRevoked };
   "group.token": { params: GroupTokenParams; result: JoinTokenMinted };
+  "identity.delete": { params: IdentityDeleteParams; result: IdentityDeleted };
+  "identity.export": { params: IdentityExportParams; result: IdentityExported };
+  "identity.import": { params: IdentityImportParams; result: SavedIdentityInfo };
+  "identity.list": { params: IdentityListParams; result: IdentityList };
   "key_value_store.delete": { params: KeyValueStoreKeyParams; result: KeyValueStoreDeleted };
   "key_value_store.get": { params: KeyValueStoreKeyParams; result: KeyValueStoreValue };
   "key_value_store.get_bytes": { params: KeyValueStoreKeyParams; result: KeyValueStoreBytesValue };
@@ -62,12 +70,29 @@ export interface CollieOperationTypes {
   "page.go_back": { params: PageParams; result: Navigated };
   "page.go_forward": { params: PageParams; result: Navigated };
   "page.goto": { params: GotoParams; result: Navigated };
+  "page.keyboard.down": { params: KeyboardKeyParams; result: Acted };
+  "page.keyboard.insert_text": { params: KeyboardInsertTextParams; result: Acted };
+  "page.keyboard.press": { params: KeyboardPressParams; result: Acted };
+  "page.keyboard.type": { params: KeyboardTypeParams; result: Acted };
+  "page.keyboard.up": { params: KeyboardKeyParams; result: Acted };
+  "page.lend": { params: PageLendParams; result: CdpEndpointOpened };
+  "page.local_storage": { params: PageStorageParams; result: PageStorageResult };
+  "page.mouse.click": { params: MouseClickParams; result: Acted };
+  "page.mouse.dblclick": { params: MouseDblclickParams; result: Acted };
+  "page.mouse.down": { params: MouseButtonParams; result: Acted };
+  "page.mouse.move": { params: MouseMoveParams; result: Acted };
+  "page.mouse.up": { params: MouseButtonParams; result: Acted };
+  "page.mouse.wheel": { params: MouseWheelParams; result: Acted };
+  "page.new_cdp_session": { params: PageNewCdpSessionParams; result: CdpSessionOpened };
   "page.on": { params: PageOnParams; result: PageOnEnded };
   "page.on_dialog": { params: PageOnDialogParams; result: DialogsEnded };
+  "page.pause": { params: PagePauseParams; result: HumanPauseResult };
   "page.read": { params: PageReadParams; result: PageRead };
   "page.reload": { params: PageParams; result: Navigated };
   "page.request": { params: PageRequestParams; result: PageResponse };
   "page.route": { params: PageRouteParams; result: RouteEnded };
+  "page.session_storage": { params: PageStorageParams; result: PageStorageResult };
+  "page.touchscreen.tap": { params: TouchscreenTapParams; result: Acted };
   "page.wait_for_function": { params: WaitForFunctionParams; result: Evaluated };
   "page.wait_for_load_state": { params: WaitForLoadStateParams; result: Reached };
   "page.wait_for_request": { params: WaitForExchangeParams; result: PageRequest };
@@ -85,6 +110,7 @@ export interface CollieOperationTypes {
   "route.fetch": { params: RouteOverridesParams; result: RouteFetched };
   "route.fulfill": { params: RouteFulfillParams; result: RouteAnswered };
   "run.abort": { params: RunAbortParams; result: RunReport };
+  "run.borrow": { params: RunBorrowParams; result: BorrowEnded };
   "run.checkpoint": { params: RunCheckpointParams; result: Checkpoint };
   "run.discard": { params: RunParams; result: RunDiscarded };
   "run.finish": { params: RunFinishParams; result: RunReport };
@@ -109,11 +135,16 @@ export interface CollieOperationTypes {
   "schedule.info": { params: ScheduleParams; result: ScheduleInfo };
   "schedule.list": { params: ScheduleListParams; result: ScheduleList };
   "schedule.preview": { params: SchedulePreviewParams; result: SchedulePreview };
+  "session.add_cookies": { params: AddCookiesParams; result: SessionCookiesChanged };
+  "session.clear_cookies": { params: ClearCookiesParams; result: SessionCookiesChanged };
   "session.close": { params: SessionParams; result: SessionClosed };
+  "session.cookies": { params: SessionCookiesParams; result: SessionCookiesResult };
   "session.new_page": { params: NewSessionPageParams; result: PageOpened };
   "session.on": { params: SessionOnParams; result: SessionOnEnded };
+  "session.on_login": { params: SessionOnLoginParams; result: SessionLoginEnded };
   "session.pages": { params: SessionParams; result: SessionPages };
   "session.route": { params: SessionRouteParams; result: RouteEnded };
+  "session.save_identity": { params: SaveIdentityParams; result: IdentitySaved };
   "signing_key.create": { params: SigningKeyCreateParams; result: SigningKeyCreated };
   "signing_key.directory": { params: SigningKeyDirectoryParams; result: SigningKeyDirectory };
   "trace.save_as": { params: TraceSaveAsParams; result: TraceSaved };
@@ -130,6 +161,10 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "cache.stats": { experimental: true, deprecated: undefined },
   "cache.verify": { experimental: true, deprecated: undefined },
   "catalog_run.start": { experimental: true, deprecated: undefined },
+  "cdp_endpoint.close": { experimental: true, deprecated: undefined },
+  "cdp_session.close": { experimental: true, deprecated: undefined },
+  "cdp_session.on": { experimental: true, deprecated: undefined },
+  "cdp_session.send": { experimental: true, deprecated: undefined },
   "certs.list": { experimental: true, deprecated: undefined },
   "checkpoint.save_as": { experimental: true, deprecated: undefined },
   "checkpoint.stream": { experimental: true, deprecated: undefined },
@@ -151,6 +186,10 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "group.leave": { experimental: true, deprecated: undefined },
   "group.revoke": { experimental: true, deprecated: undefined },
   "group.token": { experimental: true, deprecated: undefined },
+  "identity.delete": { experimental: true, deprecated: undefined },
+  "identity.export": { experimental: true, deprecated: undefined },
+  "identity.import": { experimental: true, deprecated: undefined },
+  "identity.list": { experimental: true, deprecated: undefined },
   "key_value_store.delete": { experimental: true, deprecated: undefined },
   "key_value_store.get": { experimental: true, deprecated: undefined },
   "key_value_store.get_bytes": { experimental: true, deprecated: undefined },
@@ -177,12 +216,29 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "page.go_back": { experimental: true, deprecated: undefined },
   "page.go_forward": { experimental: true, deprecated: undefined },
   "page.goto": { experimental: true, deprecated: undefined },
+  "page.keyboard.down": { experimental: true, deprecated: undefined },
+  "page.keyboard.insert_text": { experimental: true, deprecated: undefined },
+  "page.keyboard.press": { experimental: true, deprecated: undefined },
+  "page.keyboard.type": { experimental: true, deprecated: undefined },
+  "page.keyboard.up": { experimental: true, deprecated: undefined },
+  "page.lend": { experimental: true, deprecated: undefined },
+  "page.local_storage": { experimental: true, deprecated: undefined },
+  "page.mouse.click": { experimental: true, deprecated: undefined },
+  "page.mouse.dblclick": { experimental: true, deprecated: undefined },
+  "page.mouse.down": { experimental: true, deprecated: undefined },
+  "page.mouse.move": { experimental: true, deprecated: undefined },
+  "page.mouse.up": { experimental: true, deprecated: undefined },
+  "page.mouse.wheel": { experimental: true, deprecated: undefined },
+  "page.new_cdp_session": { experimental: true, deprecated: undefined },
   "page.on": { experimental: true, deprecated: undefined },
   "page.on_dialog": { experimental: true, deprecated: undefined },
+  "page.pause": { experimental: true, deprecated: undefined },
   "page.read": { experimental: true, deprecated: undefined },
   "page.reload": { experimental: true, deprecated: undefined },
   "page.request": { experimental: true, deprecated: undefined },
   "page.route": { experimental: true, deprecated: undefined },
+  "page.session_storage": { experimental: true, deprecated: undefined },
+  "page.touchscreen.tap": { experimental: true, deprecated: undefined },
   "page.wait_for_function": { experimental: true, deprecated: undefined },
   "page.wait_for_load_state": { experimental: true, deprecated: undefined },
   "page.wait_for_request": { experimental: true, deprecated: undefined },
@@ -200,6 +256,7 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "route.fetch": { experimental: true, deprecated: undefined },
   "route.fulfill": { experimental: true, deprecated: undefined },
   "run.abort": { experimental: true, deprecated: undefined },
+  "run.borrow": { experimental: true, deprecated: undefined },
   "run.checkpoint": { experimental: true, deprecated: undefined },
   "run.discard": { experimental: true, deprecated: undefined },
   "run.finish": { experimental: true, deprecated: undefined },
@@ -224,11 +281,16 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "schedule.info": { experimental: true, deprecated: undefined },
   "schedule.list": { experimental: true, deprecated: undefined },
   "schedule.preview": { experimental: true, deprecated: undefined },
+  "session.add_cookies": { experimental: true, deprecated: undefined },
+  "session.clear_cookies": { experimental: true, deprecated: undefined },
   "session.close": { experimental: true, deprecated: undefined },
+  "session.cookies": { experimental: true, deprecated: undefined },
   "session.new_page": { experimental: true, deprecated: undefined },
   "session.on": { experimental: true, deprecated: undefined },
+  "session.on_login": { experimental: true, deprecated: undefined },
   "session.pages": { experimental: true, deprecated: undefined },
   "session.route": { experimental: true, deprecated: undefined },
+  "session.save_identity": { experimental: true, deprecated: undefined },
   "signing_key.create": { experimental: true, deprecated: undefined },
   "signing_key.directory": { experimental: true, deprecated: undefined },
   "trace.save_as": { experimental: true, deprecated: undefined },
@@ -245,6 +307,10 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "cache.stats": "cache.stats",
   "cache.verify": "cache.verify",
   "catalog_run.start": "catalogRun.start",
+  "cdp_endpoint.close": "cdpEndpoint.close",
+  "cdp_session.close": "cdpSession.close",
+  "cdp_session.on": "cdpSession.on",
+  "cdp_session.send": "cdpSession.send",
   "certs.list": "certs.list",
   "checkpoint.save_as": "checkpoint.saveAs",
   "checkpoint.stream": "checkpoint.stream",
@@ -266,6 +332,10 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "group.leave": "group.leave",
   "group.revoke": "group.revoke",
   "group.token": "group.token",
+  "identity.delete": "identity.delete",
+  "identity.export": "identity.export",
+  "identity.import": "identity.import",
+  "identity.list": "identity.list",
   "key_value_store.delete": "keyValueStore.delete",
   "key_value_store.get": "keyValueStore.get",
   "key_value_store.get_bytes": "keyValueStore.getBytes",
@@ -292,12 +362,29 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "page.go_back": "page.goBack",
   "page.go_forward": "page.goForward",
   "page.goto": "page.goto",
+  "page.keyboard.down": "page.keyboard.down",
+  "page.keyboard.insert_text": "page.keyboard.insertText",
+  "page.keyboard.press": "page.keyboard.press",
+  "page.keyboard.type": "page.keyboard.type",
+  "page.keyboard.up": "page.keyboard.up",
+  "page.lend": "page.lend",
+  "page.local_storage": "page.localStorage",
+  "page.mouse.click": "page.mouse.click",
+  "page.mouse.dblclick": "page.mouse.dblclick",
+  "page.mouse.down": "page.mouse.down",
+  "page.mouse.move": "page.mouse.move",
+  "page.mouse.up": "page.mouse.up",
+  "page.mouse.wheel": "page.mouse.wheel",
+  "page.new_cdp_session": "page.newCDPSession",
   "page.on": "page.on",
   "page.on_dialog": "page.onDialog",
+  "page.pause": "page.pause",
   "page.read": "page.read",
   "page.reload": "page.reload",
   "page.request": "page.request",
   "page.route": "page.route",
+  "page.session_storage": "page.sessionStorage",
+  "page.touchscreen.tap": "page.touchscreen.tap",
   "page.wait_for_function": "page.waitForFunction",
   "page.wait_for_load_state": "page.waitForLoadState",
   "page.wait_for_request": "page.waitForRequest",
@@ -315,6 +402,7 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "route.fetch": "route.fetch",
   "route.fulfill": "route.fulfill",
   "run.abort": "run.abort",
+  "run.borrow": "run.borrow",
   "run.checkpoint": "run.checkpoint",
   "run.discard": "run.discard",
   "run.finish": "run.finish",
@@ -339,11 +427,16 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "schedule.info": "schedule.info",
   "schedule.list": "schedule.list",
   "schedule.preview": "schedule.preview",
+  "session.add_cookies": "session.addCookies",
+  "session.clear_cookies": "session.clearCookies",
   "session.close": "session.close",
+  "session.cookies": "session.cookies",
   "session.new_page": "session.newPage",
   "session.on": "session.on",
+  "session.on_login": "session.onLogin",
   "session.pages": "session.pages",
   "session.route": "session.route",
+  "session.save_identity": "session.saveIdentity",
   "signing_key.create": "signingKey.create",
   "signing_key.directory": "signingKey.directory",
   "trace.save_as": "trace.saveAs",
@@ -360,6 +453,10 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "cache.stats": "read",
   "cache.verify": "read",
   "catalog_run.start": "idempotent_write",
+  "cdp_endpoint.close": "idempotent_write",
+  "cdp_session.close": "idempotent_write",
+  "cdp_session.on": "read",
+  "cdp_session.send": "effect",
   "certs.list": "read",
   "checkpoint.save_as": "idempotent_write",
   "checkpoint.stream": "read",
@@ -381,6 +478,10 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "group.leave": "effect",
   "group.revoke": "effect",
   "group.token": "effect",
+  "identity.delete": "effect",
+  "identity.export": "effect",
+  "identity.import": "effect",
+  "identity.list": "read",
   "key_value_store.delete": "idempotent_write",
   "key_value_store.get": "read",
   "key_value_store.get_bytes": "read",
@@ -407,12 +508,29 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "page.go_back": "effect",
   "page.go_forward": "effect",
   "page.goto": "effect",
+  "page.keyboard.down": "effect",
+  "page.keyboard.insert_text": "effect",
+  "page.keyboard.press": "effect",
+  "page.keyboard.type": "effect",
+  "page.keyboard.up": "effect",
+  "page.lend": "effect",
+  "page.local_storage": "effect",
+  "page.mouse.click": "effect",
+  "page.mouse.dblclick": "effect",
+  "page.mouse.down": "effect",
+  "page.mouse.move": "effect",
+  "page.mouse.up": "effect",
+  "page.mouse.wheel": "effect",
+  "page.new_cdp_session": "effect",
   "page.on": "read",
   "page.on_dialog": "idempotent_write",
+  "page.pause": "effect",
   "page.read": "read",
   "page.reload": "effect",
   "page.request": "effect",
   "page.route": "idempotent_write",
+  "page.session_storage": "effect",
+  "page.touchscreen.tap": "effect",
   "page.wait_for_function": "effect",
   "page.wait_for_load_state": "read",
   "page.wait_for_request": "read",
@@ -430,6 +548,7 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "route.fetch": "effect",
   "route.fulfill": "effect",
   "run.abort": "idempotent_write",
+  "run.borrow": "effect",
   "run.checkpoint": "effect",
   "run.discard": "idempotent_write",
   "run.finish": "idempotent_write",
@@ -454,11 +573,16 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "schedule.info": "read",
   "schedule.list": "read",
   "schedule.preview": "read",
+  "session.add_cookies": "effect",
+  "session.clear_cookies": "idempotent_write",
   "session.close": "idempotent_write",
+  "session.cookies": "read",
   "session.new_page": "effect",
   "session.on": "read",
+  "session.on_login": "effect",
   "session.pages": "read",
   "session.route": "idempotent_write",
+  "session.save_identity": "effect",
   "signing_key.create": "idempotent_write",
   "signing_key.directory": "read",
   "trace.save_as": "idempotent_write",
@@ -534,6 +658,46 @@ export class CollieOperations {
     warnExperimental("catalog_run.start");
     warnDeprecatedSettings(params.settings);
     return this.#caller.call("catalog_run.start", params, {});
+  }
+
+  /**
+   * Ends a Lent page's attach, revokes its token, closes pages the library created, re-applies the Session's state, and returns the Session to `Open`; closing an already-closed endpoint succeeds (ADR 0089).
+   *
+   * @experimental
+   */
+  cdpEndpointClose(params: CdpEndpointCloseParams, options: CallOptions = {}): Promise<CdpEndpointClosed> {
+    warnExperimental("cdp_endpoint.close");
+    return this.#caller.call("cdp_endpoint.close", params, options);
+  }
+
+  /**
+   * Closes the raw CDP session, releasing its page hold and external-reader mark; closing an already-closed CDP session succeeds.
+   *
+   * @experimental
+   */
+  cdpSessionClose(params: CdpSessionCloseParams, options: CallOptions = {}): Promise<CdpSessionClosed> {
+    warnExperimental("cdp_session.close");
+    return this.#caller.call("cdp_session.close", params, options);
+  }
+
+  /**
+   * Subscribes to a raw CDP event on the CDP session's page target until cancelled or the session, page or lease ends.
+   *
+   * @experimental
+   */
+  cdpSessionOn(params: CdpSessionOnParams, options: CallOptions = {}): Promise<CdpSessionOnEnded> {
+    warnExperimental("cdp_session.on");
+    return this.#caller.call("cdp_session.on", params, options);
+  }
+
+  /**
+   * Sends a raw CDP command on the CDP session's page target without queuing behind a Collie call (ADR 0085). Refuses commands that attach or close other targets, close the target, or close a Borrowed browser with `cdp_command_refused`.
+   *
+   * @experimental
+   */
+  cdpSessionSend(params: CdpSessionSendParams, options: CallOptions = {}): Promise<CdpSessionAnswer> {
+    warnExperimental("cdp_session.send");
+    return this.#caller.call("cdp_session.send", params, options);
   }
 
   /**
@@ -730,6 +894,46 @@ export class CollieOperations {
   groupToken(params: GroupTokenParams): Promise<JoinTokenMinted> {
     warnExperimental("group.token");
     return this.#caller.call("group.token", params, {});
+  }
+
+  /**
+   * Deletes the named Saved identity from this Product major's encrypted store, wiping its secret fields and recording the deletion in the Audit log (ADR 0035).
+   *
+   * @experimental
+   */
+  identityDelete(params: IdentityDeleteParams): Promise<IdentityDeleted> {
+    warnExperimental("identity.delete");
+    return this.#caller.call("identity.delete", params, {});
+  }
+
+  /**
+   * Exports the named Saved identity as an `age`-encrypted `session-export` bundle to an `age` public key or a passphrase Secret reference, preserving its Access mode, Identity profile seed, proxy binding and machine binding, and recording the export in the Audit log (ADRs 0015, 0035 and 0056).
+   *
+   * @experimental
+   */
+  identityExport(params: IdentityExportParams): Promise<IdentityExported> {
+    warnExperimental("identity.export");
+    return this.#caller.call("identity.export", params, {});
+  }
+
+  /**
+   * Imports cookies and storage from a Session source (`state_file`, `cookie_header`, etc.) into the encrypted per-major Saved identity store under `name`, replacing any existing identity of that name under the install-wide lock and recording the import in the Audit log (ADRs 0035 and 0056).
+   *
+   * @experimental
+   */
+  identityImport(params: IdentityImportParams): Promise<SavedIdentityInfo> {
+    warnExperimental("identity.import");
+    return this.#caller.call("identity.import", params, {});
+  }
+
+  /**
+   * Lists every non-expired Saved identity in this Product major's store, with its metadata and domains, never secret values (ADR 0035).
+   *
+   * @experimental
+   */
+  identityList(params: IdentityListParams, options: CallOptions = {}): Promise<IdentityList> {
+    warnExperimental("identity.list");
+    return this.#caller.call("identity.list", params, options);
   }
 
   /**
@@ -957,7 +1161,7 @@ export class CollieOperations {
   }
 
   /**
-   * Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121).
+   * Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
    *
    * @experimental
    */
@@ -967,7 +1171,7 @@ export class CollieOperations {
   }
 
   /**
-   * Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121).
+   * Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
    *
    * @experimental
    */
@@ -984,6 +1188,146 @@ export class CollieOperations {
   pageGoto(params: GotoParams, options: CallOptions = {}): Promise<Navigated> {
     warnExperimental("page.goto");
     return this.#caller.call("page.goto", params, options);
+  }
+
+  /**
+   * Presses a key down, as a keyboard does, on whatever has focus, and holds it until `page.keyboard.up` releases it: a modifier held so is held for every later input. A key already down repeats. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  pageKeyboardDown(params: KeyboardKeyParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("page.keyboard.down");
+    return this.#caller.call("page.keyboard.down", params, options);
+  }
+
+  /**
+   * Inserts a text where the focused element's selection is, as an input method commits it: an `input` event, and no key event. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  pageKeyboardInsertText(params: KeyboardInsertTextParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("page.keyboard.insert_text");
+    return this.#caller.call("page.keyboard.insert_text", params, options);
+  }
+
+  /**
+   * Presses a key or a combination, as a keyboard does, on whatever has focus: each key goes down in order, then comes up in the reverse order, with the keys `page.keyboard.down` holds. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  pageKeyboardPress(params: KeyboardPressParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("page.keyboard.press");
+    return this.#caller.call("page.keyboard.press", params, options);
+  }
+
+  /**
+   * Types a text into whatever has focus, one character at a time: a character a US keyboard has is pressed as a key, a line break as `Enter`, and any other is inserted as an input method commits it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  pageKeyboardType(params: KeyboardTypeParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("page.keyboard.type");
+    return this.#caller.call("page.keyboard.type", params, options);
+  }
+
+  /**
+   * Releases a key, as a keyboard does, on whatever has focus. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  pageKeyboardUp(params: KeyboardKeyParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("page.keyboard.up");
+    return this.#caller.call("page.keyboard.up", params, options);
+  }
+
+  /**
+   * Opens a scoped WebSocket CDP endpoint for a third-party automation library (Playwright, Puppeteer, Browser Use) showing only the lent page's Session (ADR 0089). Checks `Host`, `Origin` and a per-attach header token, marks the Session `Lent` (refusing a second lend on the Session with `session_reserved`), marks program results unguarded, stops Secret typing while attached, and re-applies Session state when the attach ends. Raises `capability_unavailable` on Firefox, WebKit, or a `stealth` Session without `stealth.allow_runtime`.
+   *
+   * @experimental
+   */
+  pageLend(params: PageLendParams, options: CallOptions = {}): Promise<CdpEndpointOpened> {
+    warnExperimental("page.lend");
+    return this.#caller.call("page.lend", params, options);
+  }
+
+  /**
+   * Reads or mutates `window.localStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
+  pageLocalStorage(params: PageStorageParams): Promise<PageStorageResult> {
+    warnExperimental("page.local_storage");
+    return this.#caller.call("page.local_storage", params, {});
+  }
+
+  /**
+   * Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  pageMouseClick(params: MouseClickParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("page.mouse.click");
+    return this.#caller.call("page.mouse.click", params, options);
+  }
+
+  /**
+   * Moves the mouse to a point of the page's viewport and double-clicks there: two clicks, the second a `dblclick`. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  pageMouseDblclick(params: MouseDblclickParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("page.mouse.dblclick");
+    return this.#caller.call("page.mouse.dblclick", params, options);
+  }
+
+  /**
+   * Presses a mouse button where the mouse is, and holds it until `page.mouse.up` releases it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  pageMouseDown(params: MouseButtonParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("page.mouse.down");
+    return this.#caller.call("page.mouse.down", params, options);
+  }
+
+  /**
+   * Moves the mouse to a point of the page's viewport, through `steps` moves, with the buttons and keys held down. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  pageMouseMove(params: MouseMoveParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("page.mouse.move");
+    return this.#caller.call("page.mouse.move", params, options);
+  }
+
+  /**
+   * Releases a mouse button where the mouse is. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  pageMouseUp(params: MouseButtonParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("page.mouse.up");
+    return this.#caller.call("page.mouse.up", params, options);
+  }
+
+  /**
+   * Turns the mouse wheel where the mouse is: a `wheel` event, which scrolls what is under the mouse unless the page cancels it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  pageMouseWheel(params: MouseWheelParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("page.mouse.wheel");
+    return this.#caller.call("page.mouse.wheel", params, options);
+  }
+
+  /**
+   * Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
+   *
+   * @experimental
+   */
+  pageNewCDPSession(params: PageNewCdpSessionParams, options: CallOptions = {}): Promise<CdpSessionOpened> {
+    warnExperimental("page.new_cdp_session");
+    return this.#caller.call("page.new_cdp_session", params, options);
   }
 
   /**
@@ -1007,6 +1351,16 @@ export class CollieOperations {
   }
 
   /**
+   * Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
+   *
+   * @experimental
+   */
+  pagePause(params: PagePauseParams, options: CallOptions = {}): Promise<HumanPauseResult> {
+    warnExperimental("page.pause");
+    return this.#caller.call("page.pause", params, options);
+  }
+
+  /**
    * Reads the named fields from the page's current document in one call and answers each one's value: a value field's from the first element its CSS or XPath locator finds, its text or one attribute, optionally a `match` group, then its Value transform; a list's from every element its locator finds; rows' from each element a base locator finds, each row one object of its fields read under that element. A value the page does not give is null, and `unread` names it with why: a row lacking a field keeps its other fields. It never waits: an absent element is an answer. It needs neither layout nor pixels, so every tier serves it, and in the browser it is one read of the page whatever the number of fields.
    *
    * @experimental
@@ -1017,7 +1371,7 @@ export class CollieOperations {
   }
 
   /**
-   * Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, and one another navigation supersedes before it committed `navigation_interrupted`.
+   * Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`.
    *
    * @experimental
    */
@@ -1044,6 +1398,26 @@ export class CollieOperations {
   pageRoute(params: PageRouteParams, options: CallOptions = {}): Promise<RouteEnded> {
     warnExperimental("page.route");
     return this.#caller.call("page.route", params, options);
+  }
+
+  /**
+   * Reads or mutates `window.sessionStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin (per-page tab storage). Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
+  pageSessionStorage(params: PageStorageParams): Promise<PageStorageResult> {
+    warnExperimental("page.session_storage");
+    return this.#caller.call("page.session_storage", params, {});
+  }
+
+  /**
+   * Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  pageTouchscreenTap(params: TouchscreenTapParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("page.touchscreen.tap");
+    return this.#caller.call("page.touchscreen.tap", params, options);
   }
 
   /**
@@ -1215,6 +1589,16 @@ export class CollieOperations {
   runAbort(params: RunAbortParams): Promise<RunReport> {
     warnExperimental("run.abort");
     return this.#caller.call("run.abort", params, {});
+  }
+
+  /**
+   * Relays the program's own Chromium-family browser (Playwright or Puppeteer) over the SDK's JSON-RPC connection with no port, under credits (ADRs 0056, 0078 and 0089). Each borrowed browser context maps to one Session of the Run, never closed by Collie; results are unguarded, Secrets raise `secret_input_refused`, `session.save_identity` raises `session_not_savable`, and Playwright's Firefox or WebKit raises `borrow_requires_cdp`. `$/cancel` or retiring the browser ends the borrow.
+   *
+   * @experimental
+   */
+  runBorrow(params: RunBorrowParams, options: CallOptions = {}): Promise<BorrowEnded> {
+    warnExperimental("run.borrow");
+    return this.#caller.call("run.borrow", params, options);
   }
 
   /**
@@ -1454,6 +1838,26 @@ export class CollieOperations {
   }
 
   /**
+   * Adds cookies to a Session's browser context, affecting subsequent navigations and `page.request` calls. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
+  sessionAddCookies(params: AddCookiesParams): Promise<SessionCookiesChanged> {
+    warnExperimental("session.add_cookies");
+    return this.#caller.call("session.add_cookies", params, {});
+  }
+
+  /**
+   * Clears cookies from a Session's browser context, optionally filtered by `name`, `domain`, or `path`. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
+  sessionClearCookies(params: ClearCookiesParams): Promise<SessionCookiesChanged> {
+    warnExperimental("session.clear_cookies");
+    return this.#caller.call("session.clear_cookies", params, {});
+  }
+
+  /**
    * Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing.
    *
    * @experimental
@@ -1461,6 +1865,16 @@ export class CollieOperations {
   sessionClose(params: SessionParams): Promise<SessionClosed> {
     warnExperimental("session.close");
     return this.#caller.call("session.close", params, {});
+  }
+
+  /**
+   * Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
+  sessionCookies(params: SessionCookiesParams): Promise<SessionCookiesResult> {
+    warnExperimental("session.cookies");
+    return this.#caller.call("session.cookies", params, {});
   }
 
   /**
@@ -1485,6 +1899,16 @@ export class CollieOperations {
   }
 
   /**
+   * Registers the program's scripted `login` function on a Session for the lost-login recovery ladder (ADRs 0006, 0081 and 0092). Stays open until cancelled or the Session closes; when a page meets a login page, the engine sends `session.login` to this Client while yielding the page's turn.
+   *
+   * @experimental
+   */
+  sessionOnLogin(params: SessionOnLoginParams, options: CallOptions = {}): Promise<SessionLoginEnded> {
+    warnExperimental("session.on_login");
+    return this.#caller.call("session.on_login", params, options);
+  }
+
+  /**
    * Lists the Session's open pages, in the order they opened: those the program opened and the popups its pages opened. Once the Session is closed, it raises `closed`.
    *
    * @experimental
@@ -1502,6 +1926,16 @@ export class CollieOperations {
   sessionRoute(params: SessionRouteParams, options: CallOptions = {}): Promise<RouteEnded> {
     warnExperimental("session.route");
     return this.#caller.call("session.route", params, options);
+  }
+
+  /**
+   * Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.
+   *
+   * @experimental
+   */
+  sessionSaveIdentity(params: SaveIdentityParams): Promise<IdentitySaved> {
+    warnExperimental("session.save_identity");
+    return this.#caller.call("session.save_identity", params, {});
   }
 
   /**

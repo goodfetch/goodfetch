@@ -1382,6 +1382,22 @@ number = 5
 kind = "operation"
 prefix = "locator."
 
+# Input with no target, each call marked unguarded (#3280).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.keyboard."
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.mouse."
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.touchscreen."
+
 [[area]]
 number = 5
 kind = "error"
@@ -1407,6 +1423,162 @@ prefix = "page_check_failed"
 number = 5
 kind = "error"
 prefix = "logged_out"
+
+# The Human pause (#732, ADRs 0092 and 0113).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.pause"
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "human_pause_declined"
+
+# HTTP authentication credentials bound to domains (#733, ADR 0092).
+[[area]]
+number = 5
+kind = "setting"
+prefix = "session.http_credentials"
+
+# Two-factor code sources and Human pause recovery toggle (#734, ADRs 0006, 0092).
+[[area]]
+number = 5
+kind = "setting"
+prefix = "code_sources"
+
+[[area]]
+number = 5
+kind = "setting"
+prefix = "session.recovery."
+
+# Profile directory used in place and session.save_identity (#737, ADRs 0056, 0092).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "session.save_identity"
+
+# SDK-only cookies and Web Storage (#746, ADR 0092).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "session.cookies"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "session.add_cookies"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "session.clear_cookies"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.local_storage"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.session_storage"
+
+# Saved identities: encrypted install store and identity.* operations (#736, ADRs 0015, 0035, 0056, 0098).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "identity."
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "saved_identity_"
+
+[[area]]
+number = 5
+kind = "setting"
+prefix = "saved_identity."
+
+[[area]]
+number = 5
+kind = "command"
+prefix = "identity."
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "profile_directory_"
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "session_not_savable"
+
+# Consented remote debugging of the person's running browser (#742, ADR 0056).
+[[area]]
+number = 5
+kind = "error"
+prefix = "remote_debugging_disabled_by_policy"
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "running_browser_unsupported"
+
+# Source domain bounds (#745, ADR 0056); `needs_you.answer_approval` is covered by `needs_you.`.
+[[area]]
+number = 5
+kind = "error"
+prefix = "domain_not_allowed"
+
+# Raw CDP sessions (page.newCDPSession(), #751, ADR 0085).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.new_cdp_session"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "cdp_session."
+
+[[area]]
+number = 5
+kind = "event"
+prefix = "cdp_session."
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "cdp_command_refused"
+
+# Lending a page to a third-party CDP library (page.lend(), #749, ADR 0089).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.lend"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "cdp_endpoint."
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "session_reserved"
+
+# Borrowing the program's own browser over the SDK connection (run.borrow(), #744, ADR 0056/0089).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "run.borrow"
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "borrow_requires_cdp"
 
 # A Block cause on a Session a program or an Agent opened (#711, ADRs 0088
 # and 0092).
@@ -1810,6 +1982,12 @@ prefix = "browser_host_outdated"
 number = 5
 kind = "error"
 prefix = "browser_host_unreachable"
+
+# The `browser-host` command (ADRs 0022, 0096; #753).
+[[area]]
+number = 5
+kind = "command"
+prefix = "browser-host"
 
 # Area 10, Scheduling (specs #588 and #589): the Schedule operations, the
 # CLI's `schedule` commands and their Error codes (#854).

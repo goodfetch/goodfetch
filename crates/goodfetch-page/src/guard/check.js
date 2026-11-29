@@ -155,11 +155,13 @@ async function check({ selector, handle, action, events, slice, min, max, human_
       return waiting("editable", `${describe(element)} is not editable`);
     if (action !== "pointer") {
       element.focus();
+      const frame_url = location.href;
       if (action === "fill" && element.localName === "input" && PICKED.includes(element.type)) {
         world[Symbol.for("goodfetch.guard.fill")] = element;
-        return { state: "focused", set_value: true };
+        return { state: "focused", set_value: true, frame_url };
       }
       if (action === "fill") {
+        const password = element.localName === "input" && element.type === "password";
         if (element.isContentEditable) {
           const range = document.createRange();
           range.selectNodeContents(element);
@@ -169,8 +171,9 @@ async function check({ selector, handle, action, events, slice, min, max, human_
         } else {
           element.select();
         }
+        return { state: "focused", password, frame_url };
       }
-      return { state: "focused" };
+      return { state: "focused", frame_url };
     }
     const centre = () => ({ x: box.left + box.width / 2, y: box.top + box.height / 2 });
     let { x, y } = centre();

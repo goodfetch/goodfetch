@@ -6,23 +6,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::runs::Progress;
 use tokio::sync::watch;
-use tokio::time::Instant;
 
-/// The waits of one page, on its Run's clock.
+/// The waits of one page, on its Run's clock: permit waits and (when attached)
+/// active Human pauses on its Run, neither of which counts against the page's
+/// navigation or request deadlines (ADRs 0080, 0092 and 0093).
 pub(super) struct PermitWaits {
     clock: Clock,
     state: watch::Sender<Waits>,
+    progress: Option<Progress>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Waits {
     /// How many are under way.
     pending: u32,
-    /// Since when one has been, while any is.
-    since: Option<Instant>,
-    /// How long one was under way, in all, before `since`.
-    waited: Duration,
 }
 
 /// One wait under way, which ends when dropped.
@@ -30,14 +29,8 @@ pub(super) struct Waiting(Arc<PermitWaits>);
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        let now = self.0.clock.now();
         self.0.state.send_modify(|waits| {
             waits.pending = waits.pending.saturating_sub(1);
-            if waits.pending == 0
-                && let Some(since) = waits.since.take()
-            {
-                waits.waited += now.saturating_duration_since(since);
-            }
         });
     }
 }
@@ -49,60 +42,90 @@ pub(super) struct Elapsed;
 impl PermitWaits {
     /// The waits of a page whose Run reads time from `clock`.
     pub(super) fn new(clock: Clock) -> Arc<Self> {
+        Self::with_progress(clock, None)
+    }
+
+    /// The waits of a page whose Run reads time from `clock` and whose Human
+    /// pauses suspend enclosing deadlines through `progress`.
+    pub(super) fn with_progress(clock: Clock, progress: Option<Progress>) -> Arc<Self> {
         Arc::new(Self {
             clock,
             state: watch::Sender::new(Waits::default()),
+            progress,
         })
     }
 
     /// Starts a wait, under way until the answer drops.
     pub(super) fn begin(self: &Arc<Self>) -> Waiting {
-        let now = self.clock.now();
         self.state.send_modify(|waits| {
             waits.pending += 1;
-            waits.since.get_or_insert(now);
         });
         Waiting(Arc::clone(self))
     }
 
-    /// How long a wait was under way, in all, until `now`.
-    fn waited(&self, now: Instant) -> Duration {
-        let waits = *self.state.borrow();
-        waits.waited
-            + waits
-                .since
-                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
-    }
-
-    /// Runs `future` within `limit`, the time waits are under way not
-    /// counted.
+    /// Runs `future` within `limit`, counting neither permit waits nor active
+    /// Human pauses on the page's Run (ADRs 0080, 0092 and 0093).
     ///
     /// # Errors
     ///
-    /// [`Elapsed`] once `limit` passed outside the waits.
+    /// [`Elapsed`] once `limit` passed outside permit waits and Human pauses.
     pub(super) async fn within<F: Future>(
         &self,
         limit: Duration,
         future: F,
     ) -> Result<F::Output, Elapsed> {
-        let start = self.clock.now();
-        let waited_before = self.waited(start);
+        let mut remaining = limit;
         let mut future = std::pin::pin!(future);
         let mut changes = self.state.subscribe();
+        let mut pause_watcher = self.progress.as_ref().map(Progress::pause_watcher);
         loop {
             changes.borrow_and_update();
-            let now = self.clock.now();
-            let deadline = start + limit + self.waited(now).saturating_sub(waited_before);
-            // While a wait is under way the deadline moves with the clock:
-            // only its end, or another wait's start, moves it again.
-            let waiting = self.state.borrow().pending > 0;
-            if !waiting && now >= deadline {
+            let waiting_permit = self.state.borrow().pending > 0;
+            let waiting_pause = pause_watcher
+                .as_mut()
+                .is_some_and(goodfetch_engine::runs::PauseWatcher::is_paused);
+            let waiting = waiting_permit || waiting_pause;
+            if !waiting && remaining.is_zero() {
                 return Err(Elapsed);
             }
+            if waiting {
+                tokio::select! {
+                    biased;
+                    output = &mut future => return Ok(output),
+                    _ = changes.changed() => {}
+                    () = async {
+                        match &mut pause_watcher {
+                            Some(watcher) => {
+                                let _ = watcher.changed().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                }
+                continue;
+            }
+            let started = self.clock.now();
             tokio::select! {
+                biased;
                 output = &mut future => return Ok(output),
-                () = self.clock.sleep_until(deadline), if !waiting => {}
-                _ = changes.changed() => {}
+                () = self.clock.sleep(remaining) => return Err(Elapsed),
+                _ = changes.changed() => {
+                    remaining = remaining.saturating_sub(
+                        self.clock.now().saturating_duration_since(started),
+                    );
+                }
+                () = async {
+                    match &mut pause_watcher {
+                        Some(watcher) => {
+                            let _ = watcher.changed().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    remaining = remaining.saturating_sub(
+                        self.clock.now().saturating_duration_since(started),
+                    );
+                }
             }
         }
     }

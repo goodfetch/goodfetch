@@ -47,6 +47,7 @@ daemon_websocket = { expect = "closed" }
 live_view = { expect = "closed" }
 exposed_daemon = { expect = "closed" }
 proxy_relay = { expect = "challenge" }
+lent_page = { expect = "status", status = 401 }
 
 [rule.token_wrong]
 summary = "The token is one the listener never issued."
@@ -62,6 +63,7 @@ daemon_websocket = { expect = "closed" }
 live_view = { expect = "closed" }
 exposed_daemon = { expect = "closed" }
 proxy_relay = { expect = "status", status = 407 }
+lent_page = { expect = "status", status = 401 }
 
 [rule.token_from_another_listener]
 summary = "The token is valid, but for another listener."
@@ -77,6 +79,7 @@ daemon_websocket = { expect = "closed" }
 live_view = { expect = "closed" }
 exposed_daemon = { expect = "closed" }
 proxy_relay = { expect = "status", status = 407 }
+lent_page = { expect = "status", status = 401 }
 
 [rule.token_expired]
 summary = "The token's life ended with the launch that issued it: the token of the listener's earlier launch."
@@ -116,6 +119,7 @@ http_listener = { expect = "status", status = 401 }
 mcp_http = { expect = "status", status = 401 }
 daemon_websocket = { expect = "closed" }
 live_view = { expect = "closed" }
+lent_page = { expect = "status", status = 401 }
 
 [rule.host_foreign]
 summary = "The request or the WebSocket handshake names a foreign `Host`, as a DNS-rebinding page's does."
@@ -128,6 +132,7 @@ http_listener = { expect = "status", status = 403 }
 mcp_http = { expect = "status", status = 403 }
 daemon_websocket = { expect = "status", status = 403 }
 live_view = { expect = "status", status = 403 }
+lent_page = { expect = "status", status = 403 }
 
 [rule.origin_foreign]
 summary = "The request or the WebSocket handshake carries a foreign `Origin`."
@@ -140,6 +145,7 @@ http_listener = { expect = "status", status = 403 }
 mcp_http = { expect = "status", status = 403 }
 daemon_websocket = { expect = "status", status = 403 }
 live_view = { expect = "status", status = 403 }
+lent_page = { expect = "status", status = 403 }
 
 [rule.origin_missing]
 summary = "The request or the WebSocket handshake carries no `Origin`: accepted only with a header token, which a browser page cannot send cross-site."

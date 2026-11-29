@@ -255,14 +255,6 @@ pub struct PoolNotices {
     pub rotated: Vec<Rotated>,
 }
 
-impl PoolNotices {
-    /// Whether no lifecycle notice is pending.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.closable.is_empty() && self.rotated.is_empty()
-    }
-}
-
 /// A crawl's Session pools: each pool's open Sessions, each domain's proxy
 /// tier and whether it moved to the browser tier, the attempts each
 /// Session serves, and what changed since run state last took it.
@@ -889,22 +881,6 @@ impl SessionPool {
             closable: std::mem::take(&mut self.closable),
             rotated: std::mem::take(&mut self.rotated),
         }
-    }
-
-    /// Persists every pool change recorded since the last write or drain
-    /// into `connection`, clearing the pending delta only if the write
-    /// succeeds.
-    ///
-    /// # Errors
-    ///
-    /// When the run file cannot be written; pending changes stay buffered.
-    pub fn write_changes(&mut self, connection: &Connection) -> rusqlite::Result<()> {
-        if self.changes.is_empty() {
-            return Ok(());
-        }
-        self.changes.write(connection)?;
-        self.changes = Changes::default();
-        Ok(())
     }
 
     /// What changed since the last call, for the run-state writer.

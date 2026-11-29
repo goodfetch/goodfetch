@@ -708,7 +708,7 @@ fn a_pool_read_again_from_run_state_keeps_its_sessions_and_revalidates_each_on_i
         &settings,
         start(),
     );
-    pool.write_changes(&file).unwrap();
+    pool.changes().write(&file).unwrap();
 
     let mut resumed = SessionPool::open(&file, Entropy::seeded(2))
         .unwrap()
@@ -931,7 +931,7 @@ fn the_pools_read_again_from_run_state_keep_each_labels_sessions_and_the_browser
         &ONE,
         start(),
     );
-    pool.write_changes(&file).unwrap();
+    pool.changes().write(&file).unwrap();
 
     let mut resumed = SessionPool::open(&file, Entropy::seeded(2)).unwrap();
     let served = [
@@ -1134,7 +1134,7 @@ fn a_pool_read_again_from_run_state_keeps_its_addresses_and_blocked_blocks() {
         start(),
     );
     let before = address_of(&pool, &open);
-    pool.write_changes(&file).unwrap();
+    pool.changes().write(&file).unwrap();
 
     let mut resumed = SessionPool::open(&file, Entropy::seeded(2))
         .unwrap()
@@ -1291,7 +1291,7 @@ fn the_pools_size_bounds_both_clients_together_and_a_full_pool_makes_room_for_th
             start(),
         ),
     ];
-    pool.write_changes(&file).unwrap();
+    pool.changes().write(&file).unwrap();
 
     let named = |name: &str| name.to_owned();
     assert_eq!(
@@ -1352,7 +1352,7 @@ fn a_sessions_client_reads_back_from_the_run_file_after_a_resume() {
         &settings,
         start(),
     );
-    pool.write_changes(&file).unwrap();
+    pool.changes().write(&file).unwrap();
 
     let mut resumed = SessionPool::open(&file, Entropy::seeded(2)).unwrap();
     let served = [

@@ -2559,17 +2559,17 @@ async fn settled(
     ended: Vec<Attempt>,
 ) -> Settlement {
     let (attempts, settlings, scores) = scored(run, read, &mut *state, servers, ended);
-    let notices = state.pool().drain_notices();
-    for rotated in notices.rotated {
-        warn_rotated(run, rotated).await;
-    }
-    if let Some(first) = attempts.first() {
+    if let Some(context) = attempts
+        .first()
+        .map(|first| &servers[first.server].context)
+        .or_else(|| servers.first().map(|server| &server.context))
+    {
+        let notices = state.pool().drain_notices();
+        for rotated in notices.rotated {
+            warn_rotated(run, rotated).await;
+        }
         fetching
-            .close_sessions(
-                &run.identity,
-                notices.closable,
-                &servers[first.server].context,
-            )
+            .close_sessions(&run.identity, notices.closable, context)
             .await;
     }
     let now_ms = wall_ms(&run.identity);

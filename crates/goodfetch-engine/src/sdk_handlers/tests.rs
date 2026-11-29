@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_protocol::catalog::{PluginKind, Product, ProtocolVersion, Stability};
+use goodfetch_protocol::foxhound::fetch::FETCH_BACKEND_KIND;
+use goodfetch_protocol::foxhound::sink::SINK_PLUGIN_KIND;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::CONTENT_EXTRACTOR;
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
@@ -11,7 +13,9 @@ use goodfetch_protocol::plugin::extractor::EXTRACTOR;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingsLayer};
 use serde_json::{Map, Value, json};
 
-use super::{check_ambiguous, check_clashes, check_extractor_known, registered};
+use super::{
+    check_ambiguous, check_clashes, check_extractor_known, chosen_sdk_handler_key, registered,
+};
 use crate::plugin_store::PluginStore;
 use crate::settings::{Layers, Values, resolve};
 
@@ -158,4 +162,58 @@ fn unknown_extractor_fails_and_registered_sdk_handler_passes() {
 
     check_extractor_known(&resolved, &handlers(&[("extract", &["my_custom"])]), &store).unwrap();
     let _ = CONTENT_EXTRACTOR;
+}
+
+/// A lone registered `fetch` SDK handler becomes `fetch.backend` in the
+/// `registered` origin, whereas a lone registered `sink` handler never
+/// overwrites the map-valued `sinks` setting (ADR 0104, issue 1140).
+///
+/// Covers: story:7-209, story:7-216
+#[test]
+fn lone_fetch_handler_sets_fetch_backend_and_lone_sink_does_not_overwrite_sinks() {
+    let foxhound_kinds: &[&PluginKind] = &[&FETCH_BACKEND_KIND, &SINK_PLUGIN_KIND];
+    let given = registered(
+        &handlers(&[("fetch", &["own-http"]), ("sink", &["own-sink"])]),
+        foxhound_kinds,
+    )
+    .unwrap();
+
+    assert_eq!(Value::Object(given), json!({ "fetch.backend": "own-http" }));
+}
+
+/// Detached Runs refuse any chosen `fetch` or `sink` SDK handler, naming the
+/// choosing setting key (ADR 0104, issue 1140).
+///
+/// Covers: story:7-209, story:7-216
+#[test]
+fn chosen_sdk_handler_key_detects_fetch_and_sink_handlers() {
+    let fetch_only = handlers(&[("fetch", &["own-http"])]);
+    let mut reg = Map::new();
+    reg.insert("fetch.backend".to_owned(), json!("own-http"));
+    assert_eq!(
+        chosen_sdk_handler_key(&fetch_only, &reg, &Map::new(), &Map::new()).as_deref(),
+        Some("fetch.backend")
+    );
+
+    let sink_only = handlers(&[("sink", &["own-sink"])]);
+    let mut run_settings = Map::new();
+    run_settings.insert(
+        "sinks".to_owned(),
+        json!({ "own-sink": { "datasets": ["items"] } }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(&sink_only, &Map::new(), &run_settings, &Map::new()).as_deref(),
+        Some("sinks.own-sink")
+    );
+
+    // A Sink entry naming a catalog `type` is not the SDK handler.
+    let mut typed_run = Map::new();
+    typed_run.insert(
+        "sinks".to_owned(),
+        json!({ "own-sink": { "type": "sqlite", "datasets": ["items"] } }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(&sink_only, &Map::new(), &typed_run, &Map::new()),
+        None
+    );
 }

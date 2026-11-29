@@ -54,7 +54,7 @@ import {
 } from "./generated/index.ts";
 import { settingsOnWire, type CrawlSettings, type FoxhoundSettings } from "./generated/settings.ts";
 import { foxhoundWire, type FoxhoundWireType } from "./generated/wire.ts";
-import type { FetchBackendHandler, SinkHandler } from "./handlers.ts";
+import { foxhoundExtraHandlers, type FetchBackendHandler, type SinkHandler } from "./handlers.ts";
 import { foxhound } from "./product.ts";
 import { prepareWorkers, spawnWorkers, type CrawlWorkers } from "./workers.ts";
 
@@ -219,7 +219,7 @@ export class Foxhound implements Connection {
    * fails it with the signal's reason, leaving no engine behind.
    */
   static async connect(options: FoxhoundConnectOptions = {}): Promise<Foxhound> {
-    return open(await openEngine(foxhound, options));
+    return open(await openEngine(foxhound, options, foxhoundExtraHandlers(options)));
   }
 
   /** The engine reached: its kind, Product, Product version and protocol version. Read without a round trip. */
@@ -522,5 +522,5 @@ export async function connectOver(
   transport: Transport,
   options: FoxhoundConnectOverOptions = {},
 ): Promise<Foxhound> {
-  return open(await openOver(foxhound, transport, options));
+  return open(await openOver(foxhound, transport, options, foxhoundExtraHandlers(options)));
 }

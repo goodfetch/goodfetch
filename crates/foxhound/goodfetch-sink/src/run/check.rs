@@ -174,6 +174,41 @@ pub(super) fn webhook(
     ))
 }
 
+/// Refuses a `sinks.<name>` entry that sets `type` beside a registered SDK
+/// Sink handler of the same name with `setting_invalid` (ADRs 0103 and 0104;
+/// issue 1140).
+pub(super) fn registered_sink_without_type(
+    name: &str,
+    sink: &SinkSettings,
+    layer: SettingsLayer,
+    registered_sinks: &BTreeSet<String>,
+) -> Result<(), CallError> {
+    if !registered_sinks.contains(name) || sink.sink_type.is_none() {
+        return Ok(());
+    }
+    let key = format!("{}.{name}.type", SINKS.name);
+    let reason = format!(
+        "`{name}` is registered as a program Sink handler on this Connection and cannot also set `type`"
+    );
+    let fix = format!(
+        "remove `{key}` so the registered Sink handler `{name}` serves it, or rename the Sink entry"
+    );
+    Err(CallError::new(
+        &SETTING_INVALID,
+        format!(
+            "`{}` is invalid: {reason}; {fix}.",
+            named::setting_in(&key, layer)
+        ),
+        &SettingInvalidDetails {
+            key,
+            layer: Some(layer),
+            reason,
+            limit: None,
+            fix: Some(fix),
+        },
+    ))
+}
+
 /// Refuses a Bridge Sink (`airbyte` or `singer`) whose `image` is absent or
 /// not pinned by digest (`<image>@sha256:<64 hex>`) with `setting_invalid`
 /// (ADRs 0026 and 0033; issue 1134).
@@ -215,4 +250,44 @@ fn edit_distance(left: &str, right: &str) -> usize {
         previous = current;
     }
     previous[right.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use goodfetch_protocol::foxhound::sink::SinkSettings;
+    use goodfetch_protocol::settings::{SETTING_INVALID, SettingsLayer};
+    use serde_json::json;
+
+    use super::registered_sink_without_type;
+
+    /// Setting `sinks.<name>.type` beside a registered SDK Sink of the same
+    /// name fails with `setting_invalid` naming `sinks.<name>.type`
+    /// (ADRs 0026 and 0104; issue 1140).
+    ///
+    /// Covers: story:7-216
+    #[test]
+    fn registered_sink_with_type_fails_with_setting_invalid() {
+        let registered = BTreeSet::from(["own-sink".to_owned()]);
+
+        let untyped: SinkSettings =
+            serde_json::from_value(json!({ "datasets": ["items"] })).unwrap();
+        registered_sink_without_type("own-sink", &untyped, SettingsLayer::Run, &registered)
+            .expect("omitting type beside registered SDK Sink passes");
+
+        let typed: SinkSettings =
+            serde_json::from_value(json!({ "type": "sqlite", "datasets": ["items"] })).unwrap();
+        let err = registered_sink_without_type("own-sink", &typed, SettingsLayer::Run, &registered)
+            .expect_err("setting type beside registered SDK Sink must fail");
+        assert_eq!(err.code(), SETTING_INVALID.name);
+        assert_eq!(
+            err.details().and_then(|d| d["key"].as_str()),
+            Some("sinks.own-sink.type")
+        );
+
+        // An unrelated Sink name may still set `type`.
+        registered_sink_without_type("other-sink", &typed, SettingsLayer::Run, &registered)
+            .expect("setting type on non-registered Sink passes");
+    }
 }

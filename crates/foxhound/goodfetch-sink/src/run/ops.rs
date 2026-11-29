@@ -1,7 +1,7 @@
 //! On-demand Sink inspection operations (`sink.probe` and `sink.list`, ADRs
 //! 0026 and 0099) and shared settings-opening helpers used by `run/deliver.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
@@ -22,7 +22,7 @@ use crate::contract::RunCopy;
 use crate::report;
 use crate::throughput::DEFAULT_WRITE_TIMEOUT;
 
-use super::{Destination, OpenError, deliverable, entries, layer, probe_failed};
+use super::{Destination, OpenError, check, deliverable, entries, layer, probe_failed};
 
 /// Resolves `settings` and `project` over the connection's settings as a
 /// Foxhound crawl Run would.
@@ -142,6 +142,12 @@ pub(super) async fn probe(
             outcome: SinkProbeOutcome::Failed { cause },
         });
     };
+    let registered_sinks: BTreeSet<String> = context
+        .sdk_handlers()
+        .get("sink")
+        .cloned()
+        .unwrap_or_default();
+    check::registered_sink_without_type(&sink, &entry, layer, &registered_sinks)?;
     deliverable(&sink, &entry, layer)?;
     let outcome = probe_configured(&sink, &entry, layer, &settings, &context).await?;
     Ok(SinkProbe { sink, outcome })
@@ -174,10 +180,17 @@ pub(super) async fn list(
     let settings = open_settings(&params.settings, params.project.take(), &context).await?;
     let layer = layer(&settings);
     let totals = aggregate_sink_counts(context.runs()).await;
+    let registered_sinks: BTreeSet<String> = context
+        .sdk_handlers()
+        .get("sink")
+        .cloned()
+        .unwrap_or_default();
     let mut sinks = Vec::new();
     for (name, entry) in entries(&settings) {
         let (dead_letters, outside_dedup_window) = totals.get(&name).copied().unwrap_or((0, 0));
-        let (guarantee_class, probe_cause) = match deliverable(&name, &entry, layer) {
+        let checked = check::registered_sink_without_type(&name, &entry, layer, &registered_sinks)
+            .and_then(|()| deliverable(&name, &entry, layer));
+        let (guarantee_class, probe_cause) = match checked {
             Ok(()) => match probe_configured(&name, &entry, layer, &settings, &context).await {
                 Ok(SinkProbeOutcome::Proved { class }) => (Some(class), None),
                 Ok(SinkProbeOutcome::Failed { cause }) => (None, Some(cause)),

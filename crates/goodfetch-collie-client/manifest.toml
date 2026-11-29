@@ -297,6 +297,15 @@ form = "runtime"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "ClientConnection"
+member = "named_handler_requests"
+entry = "none"
+reason = "Opens the EventStream of engine-to-Client calls for a declared SDK handler of a Product-specific Plugin kind by method and handler name (ADRs 0081 and 0104)."
+words = ["named", "handler", "requests"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ClientConnection"
 member = "start_with"
 entry = "none"
 reason = "The start of a Run with `opener`, a Product's own call that opens one and answers `RunStarted`, such as Foxhound's `crawl.start` (ADR 0102), sending `params`; the Run is held as a start's is."

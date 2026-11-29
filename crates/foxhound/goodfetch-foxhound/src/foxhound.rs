@@ -14,8 +14,8 @@ use std::time::Duration;
 use goodfetch_collie::EngineInfo;
 use goodfetch_collie::linked::{Composed, ProductConnection};
 use goodfetch_collie_client::{
-    ClientConnection, Connection, Error, HandlerlessStart, Query, RawCall, RunView, Schedules,
-    Start, UsageKind,
+    ClientConnection, Connection, Error, EventStream, HandlerCall, HandlerlessStart, Query,
+    RawCall, RunView, Schedules, Start, UsageKind,
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::run::{CatalogTarget, RunId};
@@ -170,9 +170,22 @@ impl ConnectOptions {
         self
     }
 
-    /// Collie's options, which open the linked connection.
+    /// Collie's options, which open the linked connection, carrying the
+    /// program's registered Fetch backends (`fetch`) and Sinks (`sink`) in
+    /// `hello.handlers` (ADR 0104).
     pub(crate) fn into_collie(self) -> goodfetch_collie::ConnectOptions {
-        self.collie
+        let mut collie = self.collie;
+        for name in self.fetch_backends {
+            collie = collie.with_handler(
+                goodfetch_protocol::foxhound::fetch::FETCH_KIND.as_str(),
+                name,
+            );
+        }
+        for name in self.sinks {
+            collie =
+                collie.with_handler(goodfetch_protocol::foxhound::sink::SINK_KIND.as_str(), name);
+        }
+        collie
     }
 }
 
@@ -299,6 +312,37 @@ impl Foxhound {
     /// Daemon's token.
     pub fn engine(&self) -> &EngineInfo {
         self.linked.engine()
+    }
+
+    /// Opens the one [`EventStream`] of `fetch.request` calls for the program's
+    /// Fetch backend `name` declared via [`ConnectOptions::fetch_backend`]
+    /// (ADRs 0081 and 0104). Dropping a call or the stream unanswered answers
+    /// `fetch_backend_unavailable`.
+    ///
+    /// # Errors
+    ///
+    /// `setting_invalid` when `name` was not declared or another stream is
+    /// already open for `name`, and `closed` once the Connection has ended.
+    pub fn fetch_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
+        self.linked.connection().named_handler_requests(
+            goodfetch_protocol::foxhound::fetch::FETCH_KIND.as_str(),
+            name,
+        )
+    }
+
+    /// Opens the one [`EventStream`] of `sink.probe`, `sink.deliver` and
+    /// `sink.finish` calls for the program's Sink `name` declared via
+    /// [`ConnectOptions::sink`] (ADRs 0081 and 0104). Dropping a call or the
+    /// stream unanswered answers `sink_unavailable`.
+    ///
+    /// # Errors
+    ///
+    /// `setting_invalid` when `name` was not declared or another stream is
+    /// already open for `name`, and `closed` once the Connection has ended.
+    pub fn sink_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
+        self.linked
+            .connection()
+            .named_handler_requests(goodfetch_protocol::foxhound::sink::SINK_KIND.as_str(), name)
     }
 
     /// The raw call of `operation` (ADR 0099, G8), the way down to an

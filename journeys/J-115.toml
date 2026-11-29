@@ -1,0 +1,42 @@
+#:schema ./journey.schema.json
+id = "J-115"
+title = "Crawl through my program's own Fetch backend and deliver to my program's own Sink, each Record delivered once under a retried delivery"
+goal = """
+A developer connects to Foxhound registering their own Fetch backend \
+(`fetchBackends`) and Sink (`sinks`) by name, confirms `explainSettings()` \
+shows `fetch.backend` taking the lone registered backend with origin \
+`registered`, confirms setting `sinks.<name>.type` beside the registered Sink \
+fails the Run's start with `setting_invalid`, and runs a crawl whose requests \
+flow through the program's Fetch backend and deliver Records to the program's \
+Sink. When the Sink fails its first delivery attempt with `sink_handler_failed` \
+(or drops it with `sink_unavailable`), the engine MUST retry on ADR 0008's \
+schedule with the same delivery ID and run epoch so deduplicating by delivery \
+ID lands each Record exactly once (ADRs 0008, 0026, 0103 and 0104; spec #597, \
+issue 1140)."""
+area = 7
+product = "foxhound"
+status = "active"
+covers = ["story:7-209", "story:7-216"]
+
+[surfaces]
+sdk-rust = "M4"
+sdk-typescript = "M4"
+sdk-python = "M4"
+
+[[steps]]
+text = "Connect to Foxhound registering one Fetch backend and one Sink by name, and call `explainSettings()`"
+
+[[steps]]
+text = "Attempt to start a crawl with `sinks.<name>.type` set beside the registered Sink"
+
+[[steps]]
+text = "Run a crawl through the program's own Fetch backend delivering Records to its own Sink, failing the first delivery attempt so the engine retries with the same delivery ID and run epoch"
+
+[[expect]]
+text = "`explainSettings()` reports `fetch.backend` set to the lone registered Fetch backend with origin `registered`"
+
+[[expect]]
+text = "Setting `sinks.<name>.type` beside the registered Sink fails the Run's start with `setting_invalid`"
+
+[[expect]]
+text = "The retried delivery carries the identical delivery ID and run epoch, and deduplicating by delivery ID lands each Record exactly once"

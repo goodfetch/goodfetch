@@ -107,6 +107,7 @@ impl Sinks {
         settings: &Resolved,
         declarations: &[DatasetDeclaration],
         own_sinks: &BTreeSet<String>,
+        registered_sinks: &BTreeSet<String>,
     ) -> Result<(), CallError> {
         let layer = layer(settings);
         let declared_names: BTreeSet<&str> = declarations.iter().map(|d| d.name.as_str()).collect();
@@ -122,6 +123,7 @@ impl Sinks {
                 // inactive and delivers nothing (ADR 0103).
                 return Ok(());
             }
+            check::registered_sink_without_type(&name, &sink, layer, registered_sinks)?;
             deliverable(&name, &sink, layer)?;
             check::webhook(&name, &sink, layer)?;
             check::bridge_image(&name, &sink, layer)?;

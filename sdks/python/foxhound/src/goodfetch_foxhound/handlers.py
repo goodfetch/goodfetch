@@ -5,8 +5,7 @@ backend a setting such as `fetch.backend` chooses, under `fetch_backends`,
 and a Sink that serves the `sinks.<name>` entry of its name, under `sinks`.
 `AsyncFoxhound` takes coroutine functions and the sync `Foxhound` plain
 functions (ADR 0081). Each runs with the program's full rights, never
-confined. The engine's calls to them are each kind's own work.
-TypeScript's `handlers.ts` is its twin.
+confined. TypeScript's `handlers.ts` is its twin.
 """
 
 from __future__ import annotations
@@ -16,7 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
 
 if TYPE_CHECKING:
-    from goodfetch_foxhound.generated.models import DatasetRecord
+    from goodfetch_foxhound.generated.models import SinkPluginRecord
 
 __all__ = [
     "AsyncFetchBackendHandler",
@@ -74,7 +73,7 @@ class SinkDelivery:
     """The Run's epoch it was made in."""
     dataset: str
     """The Dataset's name."""
-    records: Sequence[DatasetRecord]
+    records: Sequence[SinkPluginRecord]
     """The Records it delivers, in commit order."""
 
 

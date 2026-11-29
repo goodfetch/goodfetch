@@ -279,6 +279,15 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie"
 receiver = "ConnectOptions"
+member = "with_handler"
+entry = "none"
+reason = "Declares an SDK handler of a Product-specific Plugin kind by kind and name in `hello` so Runs started by this connection route calls for it back to this Client (ADR 0104)."
+words = ["with", "handler"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "ConnectOptions"
 member = "resolve_secret"
 entry = "none"
 reason = "Declares that this program answers `caller:<name>` Secret references through `secret_requests()` (ADRs 0092 and 0104)."

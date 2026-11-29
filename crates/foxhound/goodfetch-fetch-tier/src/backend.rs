@@ -748,6 +748,14 @@ impl FetchBackendTransport {
 impl Transport for FetchBackendTransport {
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
         Box::pin(async move {
+            // A Fetch backend (process Plugin or program's own SDK handler) is
+            // never handed a logged-in or Secret/credential-bearing request:
+            // route any such hop through the engine's own HTTP client
+            // (ADRs 0033, 0092 and 0104; issue 1140).
+            if hop_carries_credentials(hop) {
+                return self.fallback.send(hop, reuse).await;
+            }
+
             // Check target URL under the page class, domain policy and
             // resolved-address check BEFORE starting or calling the backend.
             self.addresses
@@ -853,6 +861,20 @@ impl Transport for FetchBackendTransport {
     fn proxy(&self) -> Option<url::Url> {
         self.fallback.proxy()
     }
+}
+
+/// Whether `hop` carries session cookies, authorization headers, or URL
+/// credentials that must never be handed to an outside or program Fetch
+/// backend (ADRs 0033, 0092 and 0104).
+fn hop_carries_credentials(hop: &Hop) -> bool {
+    if !hop.url.username().is_empty() || hop.url.password().is_some() {
+        return true;
+    }
+    hop.headers.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case("cookie")
+            || name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+    })
 }
 
 /// A whole body returned by a Fetch backend, handed to the fetch driver in one
@@ -1732,5 +1754,33 @@ mod tests {
         );
 
         peer.finish().await;
+    }
+
+    /// Credential-bearing hops (`Cookie`, `Authorization`, `Proxy-Authorization`,
+    /// or URL userinfo) are identified so `FetchBackendTransport` bypasses the
+    /// Fetch backend and routes them through the engine's own HTTP client
+    /// (ADRs 0033, 0092 and 0104; issue 1140).
+    ///
+    /// Covers: story:7-209
+    #[rstest]
+    #[case::clean("https://catalog.test/item/1", &[], false)]
+    #[case::accept_header("https://catalog.test/item/1", &[("Accept", "text/html")], false)]
+    #[case::cookie_header("https://catalog.test/item/1", &[("Cookie", "sid=abc")], true)]
+    #[case::cookie_lowercase("https://catalog.test/item/1", &[("cookie", "sid=abc")], true)]
+    #[case::authorization("https://catalog.test/item/1", &[("Authorization", "Bearer tok")], true)]
+    #[case::proxy_auth("https://catalog.test/item/1", &[("Proxy-Authorization", "Basic x")], true)]
+    #[case::url_username("https://user@catalog.test/item/1", &[], true)]
+    #[case::url_password("https://user:pass@catalog.test/item/1", &[], true)]
+    fn hop_carries_credentials_detects_auth_headers_and_userinfo(
+        #[case] url: &str,
+        #[case] headers: &[(&str, &str)],
+        #[case] expected: bool,
+    ) {
+        let mut hop = crate::driver::Hop::get(url::Url::parse(url).unwrap());
+        hop.headers = headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        assert_eq!(super::hop_carries_credentials(&hop), expected);
     }
 }

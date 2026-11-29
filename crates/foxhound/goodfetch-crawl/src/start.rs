@@ -785,6 +785,55 @@ fn record_output_path(recording: Option<&goodfetch_protocol::run::Recording>) ->
         .map(|r| r.path.clone())
 }
 
+/// Validates settings, Labels, Datasets, Fetch tiers and Sinks before opening
+/// a crawl Run, returning the resolved Label fragments, trap-link policy,
+/// declared Labels and Dataset declarations.
+async fn validate_crawl_config(
+    params: &CrawlStartParams,
+    settings: &RunSettings,
+    pages: Option<Datasets>,
+    sinks: Sinks,
+    own_sinks: &BTreeSet<String>,
+    context: &CallContext,
+) -> Result<
+    (
+        labels::Fragments,
+        labels::TrapLinksAvoidance,
+        labels::Declared,
+        Datasets,
+    ),
+    CallError,
+> {
+    check_websub_listener(settings.resolved())?;
+    let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
+    check_label_session_settings(settings, &label_settings, context)?;
+    servable::check(settings.resolved(), &label_settings)?;
+    let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
+    let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
+    let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
+    labels.sends_from_login_pools(settings.resolved())?;
+    let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
+    check_fetch_tiers(settings.resolved(), &labels.settings, context).await?;
+    let registered_sinks: BTreeSet<String> = context
+        .runs()
+        .sdk_handlers()
+        .await
+        .and_then(|handlers| {
+            handlers
+                .declared()
+                .get(goodfetch_protocol::foxhound::sink::SINK_KIND.as_str())
+                .cloned()
+        })
+        .unwrap_or_default();
+    sinks.check(
+        settings.resolved(),
+        datasets.declarations(),
+        own_sinks,
+        &registered_sinks,
+    )?;
+    Ok((fragments, avoid_trap_links, labels, datasets))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper uniting crawl.start and Partitioned crawl member starts without duplicating validation"
@@ -807,17 +856,8 @@ async fn start_with_options(
     let pages = code_free::declare(&mut params, &pages, &work, &context).await?;
     let own_sinks = run_own_sinks(&params.settings);
     let settings = opened_settings(&mut params, &context).await?;
-    check_websub_listener(settings.resolved())?;
-    let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
-    check_label_session_settings(&settings, &label_settings, &context)?;
-    servable::check(settings.resolved(), &label_settings)?;
-    let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
-    let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
-    let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
-    labels.sends_from_login_pools(settings.resolved())?;
-    let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
-    check_fetch_tiers(settings.resolved(), &labels.settings, &context).await?;
-    sinks.check(settings.resolved(), datasets.declarations(), &own_sinks)?;
+    let (fragments, avoid_trap_links, labels, datasets) =
+        validate_crawl_config(&params, &settings, pages, sinks, &own_sinks, &context).await?;
     let unpacked = UnpackedPartitionOptions::from_option(partition_options);
     let invariants = Invariants::of_settings(
         settings.resolved(),

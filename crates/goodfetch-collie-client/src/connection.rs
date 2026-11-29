@@ -561,6 +561,24 @@ impl ClientConnection {
         Ok(EventStream::from_items(stream))
     }
 
+    /// Opens the one [`EventStream`] of Plugin-kind calls for a handler `name`
+    /// of kind `kind` declared in `hello.handlers` (ADR 0104; used by Foxhound
+    /// for `fetch_requests` and `sink_requests`).
+    ///
+    /// # Errors
+    ///
+    /// `setting_invalid` when `name` was not declared for `kind` or another
+    /// stream is already open for `name`, and `closed` once the Connection has
+    /// ended.
+    pub fn named_handler_requests(
+        &self,
+        kind: &'static str,
+        name: &str,
+    ) -> Result<EventStream<HandlerCall>, Error> {
+        let stream = self.0.0.streams.open_named(kind, name)?;
+        Ok(EventStream::from_items(stream))
+    }
+
     /// Opens the one [`EventStream`] of `secret.resolve` calls for the Secret
     /// provider SDK handler `name` declared in `ConnectOptions` (ADRs 0081
     /// and 0104). Spawns no task; dropping a call unanswered fails it with

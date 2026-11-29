@@ -263,6 +263,26 @@ form = "read"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "Foxhound"
+member = "fetch_requests"
+entry = "none"
+reason = "Opens the EventStream of `fetch.request` calls for a declared Fetch backend SDK handler by name (ADRs 0081 and 0104)."
+only = "TypeScript and Python pass `fetchBackends` / `fetch_backends` callbacks on connect(); Rust's async API spawns no tasks and reads declared handler calls from an EventStream (ADRs 0081 and 0104)."
+words = ["fetch", "requests"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Foxhound"
+member = "sink_requests"
+entry = "none"
+reason = "Opens the EventStream of `sink.probe`, `sink.deliver`, and `sink.finish` calls for a declared Sink SDK handler by name (ADRs 0081 and 0104)."
+only = "TypeScript and Python pass `sinks` callbacks on connect(); Rust's async API spawns no tasks and reads declared handler calls from an EventStream (ADRs 0081 and 0104)."
+words = ["sink", "requests"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Foxhound"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]

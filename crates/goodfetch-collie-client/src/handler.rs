@@ -18,6 +18,13 @@ use std::task::{Context, Poll};
 use goodfetch_protocol::catalog::ErrorCodeDefinition;
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::error_code::ErrorCode;
+use goodfetch_protocol::foxhound::fetch::{
+    FETCH_BACKEND_UNAVAILABLE, FETCH_KIND, FETCH_REQUEST, FetchBackendUnavailableDetails,
+};
+use goodfetch_protocol::foxhound::sink::{
+    SINK_KIND, SINK_PLUGIN_DELIVER, SINK_PLUGIN_FINISH, SINK_PLUGIN_PROBE, SINK_UNAVAILABLE,
+    SinkUnavailableDetails,
+};
 use goodfetch_protocol::jsonrpc::{
     ErrorData, ErrorObject, ErrorResponse, ProtocolFailure, Request, RequestId, Response, Version,
 };
@@ -414,6 +421,8 @@ fn plugin_kind_for_method(method: &str) -> Option<&'static str> {
         EXTRACT_CONTENT => Some(EXTRACTOR.name),
         NOTIFICATION_SEND => Some(NOTIFICATION_CHANNEL.name),
         SECRET_RESOLVE => Some(SECRET_PROVIDER.name),
+        FETCH_REQUEST => Some(FETCH_KIND.as_str()),
+        SINK_PLUGIN_PROBE | SINK_PLUGIN_DELIVER | SINK_PLUGIN_FINISH => Some(SINK_KIND.as_str()),
         _ => None,
     }
 }
@@ -465,6 +474,30 @@ fn kind_unavailable_error(
             (
                 &SECRET_UNAVAILABLE,
                 format!("SDK secret provider handler `{handler}` left its call unanswered"),
+                details,
+            )
+        }
+        "fetch" => {
+            let details = serde_json::to_value(FetchBackendUnavailableDetails {
+                backend: handler.to_owned(),
+            })
+            .and_then(serde_json::from_value)
+            .expect("invariant: fetch_backend_unavailable details serialize as an object");
+            (
+                &FETCH_BACKEND_UNAVAILABLE,
+                format!("SDK Fetch backend handler `{handler}` left its call unanswered"),
+                details,
+            )
+        }
+        "sink" => {
+            let details = serde_json::to_value(SinkUnavailableDetails {
+                sink: handler.to_owned(),
+            })
+            .and_then(serde_json::from_value)
+            .expect("invariant: sink_unavailable details serialize as an object");
+            (
+                &SINK_UNAVAILABLE,
+                format!("SDK Sink handler `{handler}` left its call unanswered"),
                 details,
             )
         }

@@ -5,7 +5,7 @@
 // expect and on a step left unused.
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { playScript, protocolCounts, test } from "@goodfetch/test-support";
+import { goodfetchFailure, playScript, protocolCounts, test } from "@goodfetch/test-support";
 import { describe, expect, vi } from "vitest";
 import { z } from "zod";
 import { crawl, listing, products } from "../tests/programs/two-page-types.ts";
@@ -15,11 +15,13 @@ import {
   LabelDuplicateError,
   LabelUnknownError,
   RecordInvalidError,
+  SettingNotApplicableError,
   seed,
   sitemap,
   type CrawlRun,
   type DatasetRecord,
   type EnqueuedLinks,
+  type LabelSettings,
 } from "./index.ts";
 import { crawlDeclaration } from "./crawl.ts";
 import { connectOver } from "./testing.ts";
@@ -962,6 +964,109 @@ describe("a Crawl's wiring mistakes", () => {
           "served": [],
         }
       `);
+    },
+  );
+
+  test.for([
+    { key: "proxy.provider", proxy: { provider: "list" } },
+    { key: "proxy.kind", proxy: { kind: "isp" } },
+    { key: "proxy.country", proxy: { country: "US" } },
+  ] as const)(
+    "refuses a Label setting $key with setting_not_applicable",
+    { tags: ["story:8-88", "error:setting_not_applicable"] },
+    async ({ key, proxy }) => {
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+      const readable = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          controller = ctrl;
+        },
+      });
+      const emit = (msg: Record<string, unknown>) => {
+        controller?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
+      };
+      let seenLabelProxy: unknown;
+      let buffered = "";
+      const writable = new WritableStream<Uint8Array>({
+        write(chunk) {
+          buffered += decoder.decode(chunk, { stream: true });
+          for (
+            let newline = buffered.indexOf("\n");
+            newline !== -1;
+            newline = buffered.indexOf("\n")
+          ) {
+            const line = buffered.slice(0, newline);
+            buffered = buffered.slice(newline + 1);
+            if (!line) continue;
+            const parsed: unknown = JSON.parse(line);
+            if (!isObjectRecord(parsed)) continue;
+            const id = parsed["id"];
+            if (parsed["method"] === "hello") {
+              emit({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  protocol_version: "0.1",
+                  product: "foxhound",
+                  product_version: "0.1.0",
+                  engine_instance: "0123456789abcdef",
+                },
+              });
+            } else if (parsed["method"] === "crawl.start") {
+              const params = parsed["params"];
+              const labels = isObjectRecord(params) ? params["labels"] : undefined;
+              const pageLabel = isObjectRecord(labels) ? labels["page"] : undefined;
+              const labelSettings = isObjectRecord(pageLabel) ? pageLabel["settings"] : undefined;
+              seenLabelProxy = isObjectRecord(labelSettings) ? labelSettings["proxy"] : undefined;
+              emit({
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32000,
+                  message: `Label setting ${key} is not applicable on a Label`,
+                  data: {
+                    code: "setting_not_applicable",
+                    retryable: false,
+                    fix: `Move ${key} from the Label to the Run's settings.`,
+                    key,
+                  },
+                },
+              });
+            } else if (parsed["method"] === "shutdown" || parsed["method"] === "close") {
+              emit({ jsonrpc: "2.0", id, result: {} });
+            }
+          }
+        },
+        close() {
+          try {
+            controller?.close();
+          } catch {
+            // Already closed.
+          }
+        },
+      });
+
+      const foxhound = await connectOver({ readable, writable });
+      const c = new Crawl();
+      // Runtime callers (e.g. JavaScript) can pass a proxy.* key on a Label even
+      // though `LabelSettings` excludes it statically.
+      const uncheckedSettings: unknown = { proxy };
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- exercising runtime refusal of a proxy.* key on a Label (story:8-88).
+      const page = c.label("page", { settings: uncheckedSettings as LabelSettings });
+      c.handle(page, async () => undefined);
+
+      const err = await goodfetchFailure(
+        foxhound.startCrawl(c, { seeds: [seed("https://shop.test/0", page)] }),
+      );
+      await foxhound.close();
+
+      expect(seenLabelProxy).toEqual(proxy);
+      expect(err).toBeInstanceOf(SettingNotApplicableError);
+      expect(err).toMatchObject({
+        code: "setting_not_applicable",
+        details: { key },
+      });
     },
   );
 });

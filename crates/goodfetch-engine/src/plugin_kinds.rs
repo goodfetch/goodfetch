@@ -43,10 +43,13 @@ use goodfetch_protocol::settings::{TIMEOUT_HOOK, TIMEOUT_MODEL, TIMEOUT_PLUGIN};
 use serde::Serialize;
 
 use crate::call_error::CallError;
-use crate::client::Client;
+use crate::client::{Client, ClientRawError};
+use crate::clock::Clock;
 use crate::deadline::Deadline;
 use crate::plugin_host::instance::CallFailure;
 use crate::settings::Resolved;
+use crate::wire::Received;
+use goodfetch_protocol::connection::WaitedFor;
 
 /// The SDK handlers declared by one Connection's `hello` together with the
 /// [`Client`] handle used to route calls back to that Connection (ADR 0104).
@@ -102,6 +105,61 @@ pub mod hook;
 pub mod notification;
 pub mod run_plugins;
 pub mod secret;
+
+/// Calls an SDK handler over `client` with `method` and `params`, enforcing an
+/// optional `deadline` (sending `$/cancel` if it elapses), mapping a dropped
+/// Connection to `unavailable()`, and backfilling `extra_details` onto any
+/// answered `handler_failed_code` error (ADR 0104).
+///
+/// # Errors
+///
+/// [`CallFailure`] on deadline exceeded, dropped Connection, or answered error.
+///
+/// # Cancel safety
+///
+/// Dropping the future leaves the in-flight client request unanswered on the
+/// Connection.
+pub async fn call_sdk_handler<P: Serialize + Sync>(
+    client: &Client,
+    clock: &Clock,
+    method: &'static str,
+    params: &P,
+    deadline: Option<(&Deadline, WaitedFor)>,
+    unavailable: impl Fn() -> CallError,
+    (handler_failed_code, extra_details): (&str, &[(&str, &str)]),
+) -> Result<Received, CallFailure> {
+    let mut sent = client
+        .send_raw(method, params)
+        .await
+        .map_err(|_| CallFailure::Unavailable(unavailable()))?;
+    let outcome = if let Some((deadline, waited_for)) = deadline {
+        match deadline.within(clock, waited_for, sent.answer()).await {
+            Ok(outcome) => outcome,
+            Err(exceeded) => {
+                sent.cancel().await;
+                return Err(CallFailure::DeadlineExceeded(exceeded));
+            }
+        }
+    } else {
+        sent.answer().await
+    };
+    match outcome {
+        Ok(received) => Ok(received),
+        Err(ClientRawError::Answered(mut error)) => {
+            if error.data.code == handler_failed_code {
+                for (key, value) in extra_details {
+                    error
+                        .data
+                        .details
+                        .entry((*key).to_owned())
+                        .or_insert_with(|| serde_json::Value::String((*value).to_owned()));
+                }
+            }
+            Err(CallFailure::Answered(error))
+        }
+        Err(_) => Err(CallFailure::Unavailable(unavailable())),
+    }
+}
 
 /// The timeout setting governing a call to a Plugin of `kind` (ADRs 0033
 /// and 0080): `timeout.hook` for a Hook, `timeout.model` for a Model

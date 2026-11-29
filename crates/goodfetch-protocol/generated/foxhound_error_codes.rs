@@ -40,6 +40,16 @@ pub const DATASET_UNKNOWN: ErrorCode = ErrorCode::from_static("dataset_unknown")
 /// The call would stage an output with its attempt (an enqueue, a seed added through `ctx.run`, a Record or a Key-value store write through `ctx.run`) while a declared Effect's body runs in that attempt. A re-run that finds the Effect in the Effect journal does not run the body again, so the output would be lost for good; nothing was staged. The details' `fix` says to stage it after the declaration, from the output the body returned.
 pub const EFFECT_STAGING_REFUSED: ErrorCode = ErrorCode::from_static("effect_staging_refused");
 
+/// `fetch_backend_unavailable`, in the `unavailable` group, retryable.
+///
+/// No one answers for the Fetch backend `fetch.backend` names: no installed Plugin of the `fetch` kind has its name, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the backend. Install the Plugin or unset `fetch.backend`, or retry once the program reads its Fetch backend's calls again.
+pub const FETCH_BACKEND_UNAVAILABLE: ErrorCode = ErrorCode::from_static("fetch_backend_unavailable");
+
+/// `fetch_handler_failed`, in the `program` group, not retryable.
+///
+/// The Fetch backend `fetch.backend` names raised an exception or answered `fetch.request` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ status, headers, body }`, an invalid status or header, or an Error code the catalog does not know. For a process Plugin, its text is logged, never returned. Retried only when `crawl.retry.handler_failed` is on for the request's Label. Fix the Fetch backend, or unset `fetch.backend` to use the engine's own client.
+pub const FETCH_HANDLER_FAILED: ErrorCode = ErrorCode::from_static("fetch_handler_failed");
+
 /// `handler_failed`, in the `program` group, retryable.
 ///
 /// The program's handler failed with its own error, such as an exception; the attempt committed nothing. It is retried only when `crawl.retry.handler_failed` is on, since a bug fails the same way every time.
@@ -166,4 +176,4 @@ pub const STAGING_FULL: ErrorCode = ErrorCode::from_static("staging_full");
 pub const WEBSUB_LISTENER_REQUIRED: ErrorCode = ErrorCode::from_static("websub_listener_required");
 
 /// Every Error code only Foxhound's catalog carries, in the catalog's order.
-pub const ALL: &[ErrorCode] = &[ATTEMPT_ENDED, BROWSER_REQUIRED, CLIENT_GONE, CRAWL_NOT_IMPORTABLE, DATASET_DUPLICATE, DATASET_KEY_INVALID, DATASET_UNKNOWN, EFFECT_STAGING_REFUSED, HANDLER_FAILED, HANDLER_LOST, HOOK_INEFFECTIVE, HOOK_UNDECLARED, HOOK_UNKNOWN, LABEL_DUPLICATE, LABEL_UNHANDLED, LABEL_UNKNOWN, LEASE_LOST, PAYLOAD_INVALID, PAYLOAD_SCHEMA_CHANGED, QUERY_FAILED, QUERY_INVALID, QUERY_MEMORY_EXCEEDED, RECORD_INVALID, RESPONSE_NOT_DOCUMENT, RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE, RETRY_REQUESTED, RUN_NOT_CONTINUOUS, SAMPLE_CRAWL_REFUSED, SHEET_CAPACITY_EXCEEDED, SINK_GUARANTEE_UNMET, STAGING_FULL, WEBSUB_LISTENER_REQUIRED];
+pub const ALL: &[ErrorCode] = &[ATTEMPT_ENDED, BROWSER_REQUIRED, CLIENT_GONE, CRAWL_NOT_IMPORTABLE, DATASET_DUPLICATE, DATASET_KEY_INVALID, DATASET_UNKNOWN, EFFECT_STAGING_REFUSED, FETCH_BACKEND_UNAVAILABLE, FETCH_HANDLER_FAILED, HANDLER_FAILED, HANDLER_LOST, HOOK_INEFFECTIVE, HOOK_UNDECLARED, HOOK_UNKNOWN, LABEL_DUPLICATE, LABEL_UNHANDLED, LABEL_UNKNOWN, LEASE_LOST, PAYLOAD_INVALID, PAYLOAD_SCHEMA_CHANGED, QUERY_FAILED, QUERY_INVALID, QUERY_MEMORY_EXCEEDED, RECORD_INVALID, RESPONSE_NOT_DOCUMENT, RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE, RETRY_REQUESTED, RUN_NOT_CONTINUOUS, SAMPLE_CRAWL_REFUSED, SHEET_CAPACITY_EXCEEDED, SINK_GUARANTEE_UNMET, STAGING_FULL, WEBSUB_LISTENER_REQUIRED];

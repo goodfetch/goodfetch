@@ -151,10 +151,7 @@ fn play() -> Result<(), String> {
                 sent.extend(handled);
             } else if let Some(call_back) = answer.get("call_back") {
                 let call_back_id = format!("call-back-{}", calls.len());
-                let mut params = call_back["params"].clone();
-                if params.get("call_id").is_none() {
-                    params["call_id"] = id.clone();
-                }
+                let params = call_back_params(call_back, &message["params"], id);
                 sent.push(json!({
                     "jsonrpc": "2.0",
                     "id": call_back_id,
@@ -198,6 +195,28 @@ fn play() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Builds the `params` of a `call_back`, copying `url`, `method`, `headers`,
+/// and `body` from `request_params` when `from_request` is true and filling
+/// `call_id` with `id` when unset.
+fn call_back_params(call_back: &Value, request_params: &Value, id: &Value) -> Value {
+    let mut params = call_back["params"].clone();
+    if call_back["from_request"] == json!(true)
+        && let (Some(dst), Some(src)) = (params.as_object_mut(), request_params.as_object())
+    {
+        for key in ["url", "method", "headers", "body"] {
+            if !dst.contains_key(key)
+                && let Some(value) = src.get(key)
+            {
+                dst.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    if params.get("call_id").is_none() {
+        params["call_id"] = id.clone();
+    }
+    params
 }
 
 /// The answer to `method` with `params`, with no id yet.
@@ -249,6 +268,23 @@ fn replied(call_back: &Value, reply: &Value) -> Value {
         && let Err(refusal) = fs::write(path, reply.to_string())
     {
         return error(INTERNAL_ERROR, &format!("cannot write {path}: {refusal}"));
+    }
+    if call_back["forward_reply"] == json!(true) {
+        if let Some(result) = reply.get("result") {
+            let mut result = result.clone();
+            if let Some(header) = call_back.get("add_header")
+                && let Some(headers) = result
+                    .as_object_mut()
+                    .and_then(|object| object.get_mut("headers"))
+                    .and_then(Value::as_array_mut)
+            {
+                headers.push(header.clone());
+            }
+            return json!({ "result": result });
+        }
+        if let Some(err) = reply.get("error") {
+            return json!({ "error": err });
+        }
     }
     match call_back.get("then") {
         Some(then) => then.clone(),

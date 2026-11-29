@@ -17,6 +17,7 @@ use goodfetch_frontier::backoff_classes::{Class, Met, class};
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, ENGINE_PANICKED};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{HANDLER_FAILED, RESPONSE_UNAVAILABLE};
+use goodfetch_protocol::foxhound::fetch::FETCH_HANDLER_FAILED;
 use goodfetch_protocol::hook::HOOK_FAILED;
 use goodfetch_protocol::page::proxy::{PROXY_AUTH_FAILED, PROXY_UNAVAILABLE};
 use goodfetch_protocol::page::{BLOCKED, NAVIGATION_FAILED, PAGE_CHECK_FAILED};
@@ -257,7 +258,7 @@ fn read(code: &str, details: &Map<String, Value>) -> Why {
     if code == PROXY_AUTH_FAILED.name || code == PROXY_UNAVAILABLE.name {
         return Why::Proxy;
     }
-    if code == HANDLER_FAILED.name {
+    if code == HANDLER_FAILED.name || code == FETCH_HANDLER_FAILED.name {
         return Why::Handler;
     }
     // A call on a Page a panic of its owner's tasks closed (ADR 0148): the

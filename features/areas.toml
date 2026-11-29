@@ -306,6 +306,28 @@ number = 7
 kind = "error"
 prefix = "notification_channel_unavailable"
 
+# Foxhound's Fetch backend Plugin kind, its `fetch.backend` setting, and its
+# Error codes (spec #597, issue 1103; ADRs 0033, 0104 and 0127).
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "fetch"
+
+[[area]]
+number = 7
+kind = "setting"
+prefix = "fetch.backend"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "fetch_handler_failed"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "fetch_backend_unavailable"
+
 [[area]]
 number = 3
 kind = "operation"

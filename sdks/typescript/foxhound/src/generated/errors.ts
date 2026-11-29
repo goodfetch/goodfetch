@@ -3,7 +3,7 @@
 import { PageError, ProgramError, RefusedError, UnavailableError, detailsOf, isCollieError, isGoodfetchError, retryAfterOf } from "@goodfetch/collie-client/generated";
 import type { CollieError, ErrorClass, ErrorFields } from "@goodfetch/collie-client/generated";
 import type { RunDetails } from "@goodfetch/collie-client/generated/types";
-import type { BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
+import type { BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
 import { foxhoundWire } from "./wire.ts";
 
 /**
@@ -110,6 +110,38 @@ export class DatasetUnknownError extends ProgramError<"dataset_unknown"> {
 export class EffectStagingRefusedError extends ProgramError<"effect_staging_refused"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "EffectStagingRefusedError", code: "effect_staging_refused", group: "program", retryable: false });
+  }
+}
+
+/**
+ * No one answers for the Fetch backend `fetch.backend` names: no installed Plugin of the `fetch` kind has its name, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the backend. Install the Plugin or unset `fetch.backend`, or retry once the program reads its Fetch backend's calls again.
+ */
+export class FetchBackendUnavailableError extends UnavailableError<"fetch_backend_unavailable"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<FetchBackendUnavailableDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "FetchBackendUnavailableError", code: "fetch_backend_unavailable", group: "unavailable", retryable: true });
+    this.typedDetails = detailsOf<FetchBackendUnavailableDetails>(fields.details, ["backend"]);
+  }
+}
+
+/**
+ * The Fetch backend `fetch.backend` names raised an exception or answered `fetch.request` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ status, headers, body }`, an invalid status or header, or an Error code the catalog does not know. For a process Plugin, its text is logged, never returned. Retried only when `crawl.retry.handler_failed` is on for the request's Label. Fix the Fetch backend, or unset `fetch.backend` to use the engine's own client.
+ */
+export class FetchHandlerFailedError extends ProgramError<"fetch_handler_failed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<FetchHandlerFailedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "FetchHandlerFailedError", code: "fetch_handler_failed", group: "program", retryable: false });
+    this.typedDetails = detailsOf<FetchHandlerFailedDetails>(fields.details, ["backend"], { path: { type: "FetchHandlerFailedDetails" }, types: foxhoundWire.types });
   }
 }
 
@@ -468,6 +500,8 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   dataset_key_invalid: DatasetKeyInvalidError,
   dataset_unknown: DatasetUnknownError,
   effect_staging_refused: EffectStagingRefusedError,
+  fetch_backend_unavailable: FetchBackendUnavailableError,
+  fetch_handler_failed: FetchHandlerFailedError,
   handler_failed: HandlerFailedError,
   handler_lost: HandlerLostError,
   hook_ineffective: HookIneffectiveError,
@@ -505,6 +539,8 @@ export type FoxhoundErrorCode =
   | "dataset_key_invalid"
   | "dataset_unknown"
   | "effect_staging_refused"
+  | "fetch_backend_unavailable"
+  | "fetch_handler_failed"
   | "handler_failed"
   | "handler_lost"
   | "hook_ineffective"
@@ -531,7 +567,7 @@ export type FoxhoundErrorCode =
   | "staging_full"
   | "websub_listener_required";
 
-const foxhoundErrorCodes: ReadonlySet<string> = new Set<FoxhoundErrorCode>(["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "handler_failed", "handler_lost", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "retry_requested", "run_not_continuous", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "staging_full", "websub_listener_required"]);
+const foxhoundErrorCodes: ReadonlySet<string> = new Set<FoxhoundErrorCode>(["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "fetch_backend_unavailable", "fetch_handler_failed", "handler_failed", "handler_lost", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "retry_requested", "run_not_continuous", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "staging_full", "websub_listener_required"]);
 
 /** An error with one of the Error codes Foxhound raises, which its `code` narrows to the code's class. */
 export type FoxhoundError =
@@ -544,6 +580,8 @@ export type FoxhoundError =
   | DatasetKeyInvalidError
   | DatasetUnknownError
   | EffectStagingRefusedError
+  | FetchBackendUnavailableError
+  | FetchHandlerFailedError
   | HandlerFailedError
   | HandlerLostError
   | HookIneffectiveError

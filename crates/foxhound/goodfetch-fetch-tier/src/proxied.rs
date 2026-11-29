@@ -215,6 +215,29 @@ impl Proxied {
         Ok(Some(Opened { proxy, transport }))
     }
 
+    /// The Session's proxy server URL with no credentials for a hop to `url`,
+    /// or `None` when the Session has no proxy or `proxy.bypass` bypasses it
+    /// (ADRs 0033 and 0104; spec #597).
+    pub(crate) async fn proxy_server_for(
+        &self,
+        url: &Url,
+    ) -> Result<Option<String>, TransportFailure> {
+        let opened = self.opened.get_or_try_init(|| self.open()).await?;
+        let Some(opened) = opened
+            .as_ref()
+            .filter(|opened| !opened.proxy.bypasses(url.as_str()))
+        else {
+            return Ok(None);
+        };
+        let route = opened.proxy.route();
+        let Ok(mut parsed) = Url::parse(&route.url) else {
+            return Ok(None);
+        };
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        Ok(Some(parsed.to_string()))
+    }
+
     /// Warns the Run, once, when the Session outlived its provider's sticky
     /// lifetime, so its exit may have changed.
     ///

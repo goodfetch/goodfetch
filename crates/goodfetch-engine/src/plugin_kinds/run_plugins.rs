@@ -48,6 +48,7 @@ use super::secret::ProcessSecretProvider;
 use crate::audit::{AuditLog, Origin as AuditOrigin};
 use crate::browser_cache::{BrowserCache, CacheLocation, HeldArtifact};
 use crate::call_error::CallError;
+use crate::client::Client;
 use crate::clock::Clock;
 use crate::governor::Governor;
 use crate::home::Home;
@@ -83,6 +84,31 @@ pub trait PluginRunRecorder: Send + Sync {
     /// Records `plugin` in the Run's state.
     fn record(&self, plugin: PluginRun) -> BoxFuture<'_, ()>;
 }
+
+/// What a Run resolved for a Plugin kind owned by another crate (such as
+/// Foxhound's `fetch` or `sink`, ADR 0087): either an SDK handler on the
+/// Run's owning Connection or a lazily started process Plugin instance.
+#[derive(Clone, Debug)]
+pub enum RunKindPlugin {
+    /// A process Plugin instance started from the Plugin store.
+    Process {
+        /// Its running instance.
+        instance: PluginInstance,
+        /// How it was confined (`full` or `reduced`).
+        confinement: PluginConfinement,
+    },
+    /// An SDK handler registered on the Run's owning Connection (ADR 0104).
+    Sdk {
+        /// The owning Connection's Client handle.
+        client: Client,
+        /// The Run's clock.
+        clock: Clock,
+    },
+}
+
+/// One lazily started process Plugin of a kind owned by another crate, together
+/// with its confinement level.
+type StartedKindCell = Arc<tokio::sync::OnceCell<(PluginInstance, PluginConfinement)>>;
 
 /// One Run's process Plugins, started as its calls name them.
 pub struct RunPlugins {
@@ -133,6 +159,9 @@ pub struct RunPlugins {
     notification_channels: tokio::sync::Mutex<
         BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessNotificationChannel>>>,
     >,
+    /// Process Plugins of kinds owned by other crates (ADR 0087), keyed by
+    /// `(kind, plugin_name)`, each set once its instance started.
+    other_kinds: tokio::sync::Mutex<BTreeMap<(PluginKindName, String), StartedKindCell>>,
     /// The SDK handlers declared by the Connection that owns this Run (ADR
     /// 0104): only this Run's Connection's handlers are visible here.
     sdk_handlers: Option<SdkHandlers>,
@@ -190,6 +219,7 @@ impl RunPlugins {
             secret_providers: tokio::sync::Mutex::new(BTreeMap::new()),
             hooks: tokio::sync::Mutex::new(BTreeMap::new()),
             notification_channels: tokio::sync::Mutex::new(BTreeMap::new()),
+            other_kinds: tokio::sync::Mutex::new(BTreeMap::new()),
             sdk_handlers: None,
             recorded_sdk_handlers: tokio::sync::Mutex::new(BTreeSet::new()),
             sandbox_probe: None,
@@ -243,6 +273,155 @@ impl RunPlugins {
             .expect("invariant: RunPlugins created for a live Run carries its SandboxProbe");
         self.hook(plugin_name, hook_name, stage, settings, secrets, probe)
             .await
+    }
+
+    /// Starts or reuses a Plugin or SDK handler of `kind` named `name` using
+    /// the Run's attached [`SandboxProbe`] (ADRs 0033, 0087 and 0104).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::plugin_of_kind`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe. Calls naming one `(kind, name)` wait on one start;
+    /// dropping the call that starts it leaves the Plugin unstarted, and the
+    /// next call starts it.
+    pub async fn plugin_of_kind_for_run(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+        secrets: &RunSecrets,
+        unavailable_error: impl Fn(&str) -> CallError,
+    ) -> Result<RunKindPlugin, StartError> {
+        let probe = self
+            .sandbox_probe
+            .as_ref()
+            .expect("invariant: RunPlugins created for a live Run carries its SandboxProbe");
+        self.plugin_of_kind(name, kind, settings, secrets, probe, unavailable_error)
+            .await
+    }
+
+    /// Starts or reuses a Plugin or SDK handler of `kind` named `name`,
+    /// resolving SDK handlers on the owning Connection first and otherwise
+    /// launching the installed process Plugin under confinement.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::Secret`] for an unresolved secret field; otherwise
+    /// [`StartError::Refused`] for `not_in_product`, policy, confinement,
+    /// settings, or `unavailable_error(name)` when no Plugin of `kind` is
+    /// installed under `name` or cannot start.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe. Calls naming one `(kind, name)` wait on one start;
+    /// dropping the call that starts it leaves the Plugin unstarted.
+    pub async fn plugin_of_kind(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+        secrets: &RunSecrets,
+        probe: &SandboxProbe,
+        unavailable_error: impl Fn(&str) -> CallError,
+    ) -> Result<RunKindPlugin, StartError> {
+        if let Some(handlers) = &self.sdk_handlers
+            && handlers.has(kind.as_str(), name)
+        {
+            if self
+                .recorded_sdk_handlers
+                .lock()
+                .await
+                .insert((kind.as_str().to_owned(), name.to_owned()))
+            {
+                self.record_sdk_handler(kind.as_str(), name).await;
+            }
+            return Ok(RunKindPlugin::Sdk {
+                client: handlers.client().clone(),
+                clock: self.clock,
+            });
+        }
+        let started = Arc::clone(
+            self.other_kinds
+                .lock()
+                .await
+                .entry((*kind, name.to_owned()))
+                .or_default(),
+        );
+        let (instance, confinement) = started
+            .get_or_try_init(|| {
+                self.start_other_kind(name, kind, settings, secrets, probe, &unavailable_error)
+            })
+            .await
+            .cloned()?;
+        Ok(RunKindPlugin::Process {
+            instance,
+            confinement,
+        })
+    }
+
+    async fn start_other_kind(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+        secrets: &RunSecrets,
+        probe: &SandboxProbe,
+        unavailable_error: &impl Fn(&str) -> CallError,
+    ) -> Result<(PluginInstance, PluginConfinement), StartError> {
+        let store = self.store.clone();
+        let named = name.to_owned();
+        let expected_kind = *kind;
+        let product = self.product;
+        let installed = match self
+            .owner
+            .blocking(move || match store.resolve(&named, &expected_kind) {
+                Ok(installed) => Ok(installed),
+                Err(StoreError::Kind { .. }) => match store.installed(&named) {
+                    Ok(other)
+                        if !other
+                            .manifest
+                            .kinds
+                            .iter()
+                            .any(|declared| declared.in_product(product)) =>
+                    {
+                        let kinds: Vec<PluginKindName> = other.manifest.kinds.into_iter().collect();
+                        Err(Err(kinds))
+                    }
+                    _ => Err(Ok(StoreError::Kind {
+                        name: named,
+                        kind: expected_kind,
+                    })),
+                },
+                Err(error) => Err(Ok(error)),
+            })
+            .await
+        {
+            Ok(installed) => installed,
+            Err(Ok(error)) => {
+                tracing::warn!(
+                    plugin = name,
+                    kind = kind.as_str(),
+                    %error,
+                    "a Plugin cannot start"
+                );
+                return Err(StartError::Refused(unavailable_error(name)));
+            }
+            Err(Err(kinds)) => {
+                return Err(StartError::Refused(plugin_not_in_product(
+                    self.product,
+                    &self.product_version,
+                    name,
+                    &kinds,
+                )));
+            }
+        };
+        let (instance, _, confinement) = self
+            .start_instance(installed, settings, secrets, probe, unavailable_error)
+            .await?;
+        Ok((instance, confinement))
     }
 
     /// Attaches the owning Connection's declared [`SdkHandlers`] so this Run
@@ -472,6 +651,10 @@ impl RunPlugins {
             self.extractors.lock().await.remove(&name);
             self.hooks.lock().await.remove(&name);
             self.notification_channels.lock().await.remove(&name);
+            self.other_kinds
+                .lock()
+                .await
+                .retain(|(_, plugin_name), _| plugin_name != &name);
             self.secret_providers.lock().await.retain(|_, cell| {
                 cell.get()
                     .is_none_or(|provider| provider.name() != name.as_str())

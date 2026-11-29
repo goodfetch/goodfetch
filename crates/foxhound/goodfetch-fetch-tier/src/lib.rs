@@ -16,6 +16,7 @@
 //! and Collie's `cargo-deny` ban list keeps its HTTP transports out of
 //! Collie's executable (STYLE.md, reason 2).
 
+mod backend;
 mod cached;
 mod canonical;
 mod chain;
@@ -53,6 +54,11 @@ mod untouched;
 mod use_signals;
 mod xpath;
 
+pub use backend::{
+    BackendFuture, FetchBackendDriver, FetchBackendPrimitives, ProcessFetchBackend,
+    RunFetchBackend, SdkFetchBackend, handler_failed as fetch_handler_failed,
+    unavailable as fetch_backend_unavailable,
+};
 pub use cached::over as cached_transport;
 pub use chain::{Following, Gating, HopGate, Redirected, Skip, Stop, Unfollowed, follow};
 #[doc(hidden)]

@@ -13,7 +13,7 @@ from goodfetch_collie_client.generated.errors import PageError, ProgramError, Re
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError, ErrorClass, ErrorFields, retry_after_of
 from goodfetch_collie_client.caller import details_of
 from goodfetch_collie_client.generated.models import RunDetails
-from .models import BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
+from .models import BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
 
 
 class AttemptEndedError(BaseGoodfetchError):
@@ -101,6 +101,30 @@ class EffectStagingRefusedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="effect_staging_refused", group="program", retryable=False, **fields)
+
+
+class FetchBackendUnavailableError(UnavailableError):
+    """No one answers for the Fetch backend `fetch.backend` names: no installed Plugin of the `fetch` kind has its name, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the backend. Install the Plugin or unset `fetch.backend`, or retry once the program reads its Fetch backend's calls again."""
+
+    typed_details: FetchBackendUnavailableDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="fetch_backend_unavailable", group="unavailable", retryable=True, **fields)
+        self.typed_details = details_of(FetchBackendUnavailableDetails, self.details)
+
+
+class FetchHandlerFailedError(ProgramError):
+    """The Fetch backend `fetch.backend` names raised an exception or answered `fetch.request` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ status, headers, body }`, an invalid status or header, or an Error code the catalog does not know. For a process Plugin, its text is logged, never returned. Retried only when `crawl.retry.handler_failed` is on for the request's Label. Fix the Fetch backend, or unset `fetch.backend` to use the engine's own client."""
+
+    typed_details: FetchHandlerFailedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="fetch_handler_failed", group="program", retryable=False, **fields)
+        self.typed_details = details_of(FetchHandlerFailedDetails, self.details)
 
 
 class HandlerFailedError(ProgramError):
@@ -380,6 +404,8 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "dataset_key_invalid": DatasetKeyInvalidError,
     "dataset_unknown": DatasetUnknownError,
     "effect_staging_refused": EffectStagingRefusedError,
+    "fetch_backend_unavailable": FetchBackendUnavailableError,
+    "fetch_handler_failed": FetchHandlerFailedError,
     "handler_failed": HandlerFailedError,
     "handler_lost": HandlerLostError,
     "hook_ineffective": HookIneffectiveError,

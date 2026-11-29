@@ -227,7 +227,7 @@ fn navigated_to(shared: &Shared, state: &mut State, frame: FrameNavigated) {
 
 /// Answers each URL waiter whose pattern matches the page's URL now; while a
 /// Human pause holds the page, model waiters stay armed (ADR 0092).
-fn answer_url_waiters(state: &mut State, reached: UrlReached) {
+pub(super) fn answer_url_waiters(state: &mut State, reached: UrlReached) {
     let url = state.url.clone();
     let paused = state.human_pause_depth > 0;
     let waiters = std::mem::take(&mut state.url_waiters);
@@ -385,14 +385,18 @@ impl PageEvents {
     /// Waits until the page's document reached `state`: at once when it
     /// already did when the call arrived, else until its document, or the
     /// one a navigation commits meanwhile, reaches it, unless `deadline`
-    /// passes first.
-    pub(crate) fn wait_for_load_state(
+    /// passes first. When `for_model` is true (ADR 0092), the wait stays
+    /// withheld while a Human pause holds the page, even if armed before the
+    /// pause started, and re-evaluates once the pause ends.
+    pub(crate) fn wait_for_load_state_for(
         &self,
         state: LoadState,
         deadline: WaitDeadline,
+        for_model: bool,
     ) -> impl Future<Output = Result<Reached, CallError>> + use<> {
         let mut document = self.shared.document.subscribe();
-        let already = document.borrow().reached(state);
+        let mut paused = self.shared.human_paused.subscribe();
+        let already = !(for_model && *paused.borrow()) && document.borrow().reached(state);
         let mut gone_now = self.shared.gone.subscribe();
         let shared = Arc::clone(&self.shared);
         async move {
@@ -400,7 +404,28 @@ impl PageEvents {
                 return Ok(Reached {});
             }
             let reached = until_gone(&mut gone_now, async {
-                document.wait_for(|now| now.reached(state)).await.is_ok()
+                if !for_model {
+                    return document.wait_for(|now| now.reached(state)).await.is_ok();
+                }
+                loop {
+                    let is_paused = *paused.borrow_and_update();
+                    let is_reached = document.borrow_and_update().reached(state);
+                    if !is_paused && is_reached {
+                        return true;
+                    }
+                    tokio::select! {
+                        changed = document.changed() => {
+                            if changed.is_err() {
+                                return false;
+                            }
+                        }
+                        changed = paused.changed() => {
+                            if changed.is_err() {
+                                return false;
+                            }
+                        }
+                    }
+                }
             });
             if deadline.within(waited_for(state), reached).await? {
                 Ok(Reached {})

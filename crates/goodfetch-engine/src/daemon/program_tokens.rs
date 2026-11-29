@@ -17,7 +17,7 @@ use crate::endpoint::same_token;
 use crate::engine_context::EngineContext;
 use crate::mask::{Mask, Reach};
 use crate::secrets::Purpose;
-use crate::sync::Mutex;
+use crate::sync::{AsyncMutex, Mutex};
 use crate::tasks::TaskOwner;
 
 /// Metadata fingerprint of one settings file so unchanged files avoid
@@ -60,6 +60,7 @@ struct Inner {
     engine: EngineContext,
     blocking: TaskOwner,
     mask: Mask,
+    reloading: AsyncMutex<()>,
     state: Mutex<State>,
 }
 
@@ -86,12 +87,21 @@ impl ProgramTokens {
                 engine,
                 blocking,
                 mask,
+                reloading: AsyncMutex::new(()),
                 state: Mutex::new(State {
                     stamps: None,
                     tokens: Vec::new(),
                 }),
             }),
         }
+    }
+
+    async fn current_stamps(&self) -> [Option<FileStamp>; 2] {
+        let files = self.inner.files.clone();
+        self.inner
+            .blocking
+            .blocking(move || [stamp_of(&files[0]), stamp_of(&files[1])])
+            .await
     }
 
     /// Checks whether `candidate` matches any currently configured
@@ -103,22 +113,25 @@ impl ProgramTokens {
     /// Dropping the future aborts any in-flight reload without corrupting the
     /// previously cached tokens.
     pub(crate) async fn authenticates(&self, candidate: &str) -> bool {
-        let files = self.inner.files.clone();
-        let current_stamps = self
-            .inner
-            .blocking
-            .blocking(move || [stamp_of(&files[0]), stamp_of(&files[1])])
-            .await;
+        let current_stamps = self.current_stamps().await;
 
         let needs_reload = {
             let guard = self.inner.state.lock();
             guard.stamps != Some(current_stamps)
         };
         if needs_reload {
-            let reloaded = self.reload().await;
-            let mut guard = self.inner.state.lock();
-            guard.tokens = reloaded;
-            guard.stamps = Some(current_stamps);
+            let _reloading = self.inner.reloading.lock().await;
+            let fresh_stamps = self.current_stamps().await;
+            let still_needs_reload = {
+                let guard = self.inner.state.lock();
+                guard.stamps != Some(fresh_stamps)
+            };
+            if still_needs_reload {
+                let reloaded = self.reload().await;
+                let mut guard = self.inner.state.lock();
+                guard.tokens = reloaded;
+                guard.stamps = Some(fresh_stamps);
+            }
         }
         let guard = self.inner.state.lock();
         guard

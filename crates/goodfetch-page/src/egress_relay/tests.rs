@@ -292,7 +292,7 @@ impl Observe for Told {
         self.met.lock().unwrap().push(met);
     }
 
-    fn unauthenticated(&self, given: bool) {
+    async fn unauthenticated(&self, given: bool) {
         self.unauthenticated.lock().unwrap().push(given);
     }
 
@@ -2175,7 +2175,6 @@ async fn run_egress_relay_endpoint_table(
     context: goodfetch_engine::CallContext,
 ) -> Result<serde_json::Value, goodfetch_engine::CallError> {
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
 
     use goodfetch_engine::audit::AuditLog;
     use goodfetch_engine::endpoint::new_token;
@@ -2244,16 +2243,10 @@ async fn run_egress_relay_endpoint_table(
         .blocking(move || {
             let mut seen = 0;
             EndpointRunner::new(move |_, _: Rule| {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                loop {
-                    let now = refused_tokens(&log);
-                    if now > seen || Instant::now() >= deadline {
-                        let audited = now > seen;
-                        seen = now;
-                        return Ok(audited);
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                let now = refused_tokens(&log);
+                let audited = now > seen;
+                seen = now;
+                Ok(audited)
             })
             .run(&described)
         })

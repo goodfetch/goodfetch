@@ -229,7 +229,7 @@ where
                 chain.as_deref(),
                 error.as_ref(),
                 terminating,
-                client_identity.is_some(),
+                has_client_cert,
             )
             .await;
             stopped(&stop);
@@ -489,20 +489,21 @@ async fn prepare_client_identity(
     })
 }
 
-/// Classifies an unfinished upstream handshake: when a client-certificate
-/// verification gate aborted an exception-covered host before presenting the
-/// client certificate, runs [`decide`] so a pin mismatch reports
-/// `certificate_changed` and an admitted exception reports
+/// Classifies an unfinished upstream handshake: when a client certificate is
+/// configured for an exception-covered host (whether aborted by the
+/// verification gate before presenting it or aborted by a mutual-TLS server
+/// after the relay withheld it for a stored pin), runs [`decide`] so a pin
+/// mismatch reports `certificate_changed` and an admitted exception reports
 /// `secret_input_refused` (ADR 0042).
 async fn stop_for_unfinished(
     host: &str,
     chain: Option<&[Vec<u8>]>,
     error: Option<&ssl::Error>,
     terminating: &Terminating,
-    presented_client_cert: bool,
+    has_client_cert: bool,
 ) -> Stop {
     let examiner = &terminating.examiner;
-    if presented_client_cert
+    if has_client_cert
         && terminating.exceptions.covers(host)
         && let Some(chain) = chain
     {

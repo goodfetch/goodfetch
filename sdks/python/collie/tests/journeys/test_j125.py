@@ -237,6 +237,8 @@ def _tls_without_token_is_refused(host: str, port: int, cert_file: Path) -> bool
         tls_sock.sendall((hello + "\n").encode("utf-8"))
         try:
             data = tls_sock.recv(4096)
+        except TimeoutError:
+            return False
         except OSError:
             return True
         return data == b""
@@ -249,6 +251,8 @@ def _plain_http_is_refused(host: str, port: int) -> bool:
         )
         try:
             data = sock.recv(4096)
+        except TimeoutError:
+            return False
         except OSError:
             return True
         return data == b""

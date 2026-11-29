@@ -24,7 +24,7 @@ use crate::audit::{AuditLog, Origin};
 use crate::call_error::CallError;
 use crate::clock::{Clock, rfc3339};
 use crate::durable;
-use crate::endpoint::{new_token, same_token};
+use crate::endpoint::same_token;
 use crate::mask::{Mask, Reach};
 use crate::sync::{AtomicBool, Mutex, Ordering};
 use crate::tasks::TaskOwner;
@@ -43,18 +43,12 @@ struct SetupMarker {
 /// How an Exposed Daemon's one-time setup is configured at startup.
 #[derive(Clone)]
 pub enum SetupConfig {
-    /// Setup has not completed yet; `code` is the expected one-time setup code
-    /// (from `daemon.setup_token` when `from_setting` is true, or generated at
-    /// startup otherwise).
+    /// Setup has not completed yet; `code` is the expected one-time setup code.
     Pending {
         /// The one-time setup code.
         code: SecretString,
         /// Where completed setup is persisted, if on a home.
         marker: Option<PathBuf>,
-        /// Whether the engine should print `code` once to its startup log
-        /// before masking it (true when generated, false when configured via
-        /// `daemon.setup_token`).
-        print_once: bool,
     },
     /// Setup was already completed on an earlier run of this home.
     AlreadyCompleted {
@@ -66,13 +60,10 @@ pub enum SetupConfig {
 impl std::fmt::Debug for SetupConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Pending {
-                marker, print_once, ..
-            } => formatter
+            Self::Pending { marker, .. } => formatter
                 .debug_struct("SetupConfig::Pending")
                 .field("code", &"[REDACTED]")
                 .field("marker", marker)
-                .field("print_once", print_once)
                 .finish(),
             Self::AlreadyCompleted { completed_at } => formatter
                 .debug_struct("SetupConfig::AlreadyCompleted")
@@ -83,30 +74,10 @@ impl std::fmt::Debug for SetupConfig {
 }
 
 impl SetupConfig {
-    /// Generates a fresh 256-bit one-time setup code from the OS generator
-    /// (never `Entropy`), to be printed once to the startup log and masked
-    /// thereafter.
-    ///
-    /// # Errors
-    ///
-    /// When the OS generator gives nothing.
-    pub fn generated(marker: Option<PathBuf>) -> Result<Self, getrandom::Error> {
-        let code = new_token()?;
-        Ok(Self::Pending {
-            code: SecretString::from(code),
-            marker,
-            print_once: true,
-        })
-    }
-
-    /// Uses a pre-configured setup code resolved from `daemon.setup_token`;
-    /// never printed to the logs.
+    /// Uses a setup code (either resolved from `daemon.setup_token` or
+    /// generated and logged once by the executable before startup).
     pub fn configured(code: SecretString, marker: Option<PathBuf>) -> Self {
-        Self::Pending {
-            code,
-            marker,
-            print_once: false,
-        }
+        Self::Pending { code, marker }
     }
 }
 
@@ -142,9 +113,8 @@ enum SetupState {
 }
 
 impl DaemonSetup {
-    /// Opens the setup gate from `config`. When `print_once` is set on a
-    /// pending generated code, logs it once before joining it into `mask` so
-    /// no subsequent log, Audit log entry, or error ever contains it.
+    /// Opens the setup gate from `config`, joining any pending setup code into
+    /// `mask` so no subsequent log, Audit log entry, or error ever contains it.
     pub(crate) fn open(
         config: SetupConfig,
         clock: Clock,
@@ -153,17 +123,7 @@ impl DaemonSetup {
         mask: Mask,
     ) -> Self {
         match config {
-            SetupConfig::Pending {
-                code,
-                marker,
-                print_once,
-            } => {
-                if print_once {
-                    tracing::info!(
-                        setup_code = code.expose_secret(),
-                        "the Exposed Daemon requires setup: submit this one-time setup code with `daemon.setup` (expires in 24 hours)"
-                    );
-                }
+            SetupConfig::Pending { code, marker } => {
                 mask.join("daemon.setup_token", &code, Reach::Value);
                 let expires_at = clock.now() + SETUP_EXPIRY;
                 Self {

@@ -261,7 +261,7 @@ impl PauseGap {
     }
 
     fn withheld(&self) -> u64 {
-        *self.withheld.lock()
+        self.withheld.lock_on_drop().map_or(0, |guard| *guard)
     }
 }
 

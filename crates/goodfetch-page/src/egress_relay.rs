@@ -769,7 +769,7 @@ impl Observe for Record {
         }
     }
 
-    fn unauthenticated(&self, given: bool) {
+    async fn unauthenticated(&self, given: bool) {
         // Every client's first request, the browser's included, carries no
         // credentials until the relay asks for them: only wrong ones are a
         // refusal, recorded in the Audit log.
@@ -781,12 +781,10 @@ impl Observe for Record {
             );
             return;
         }
-        let refusals = self.run.refusals.clone();
-        self.spawn(async move {
-            refusals
-                .refused(Listener::EgressRelay, RefusalReason::TokenWrong)
-                .await;
-        });
+        self.run
+            .refusals
+            .refused(Listener::EgressRelay, RefusalReason::TokenWrong)
+            .await;
     }
 }
 

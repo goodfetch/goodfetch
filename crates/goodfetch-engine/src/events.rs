@@ -96,7 +96,9 @@ impl HeldScopes {
     }
 
     fn release(&self, scope: &str) -> u64 {
-        let mut scopes = self.scopes.lock();
+        let Some(mut scopes) = self.scopes.lock_on_drop() else {
+            return 0;
+        };
         let Some((depth, withheld)) = scopes.get_mut(scope) else {
             return 0;
         };

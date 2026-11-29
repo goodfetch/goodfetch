@@ -525,6 +525,7 @@ impl Serving {
             &self.daemon.events,
             after,
             run,
+            Surface::HttpListener.acts_for_model(),
             self.daemon.dispatch.masks.clone(),
             &self.owner,
         )
@@ -574,7 +575,15 @@ impl Serving {
                     system_info: false,
                     run_id: Some(run_id.clone()),
                 };
-                match router.forward_events(owner, peer_address, params).await {
+                match router
+                    .forward_events(
+                        owner,
+                        peer_address,
+                        params,
+                        Surface::HttpListener.acts_for_model(),
+                    )
+                    .await
+                {
                     Ok(rx) => {
                         let stream = crate::rpc::open_forwarded_sse_stream(
                             rx,

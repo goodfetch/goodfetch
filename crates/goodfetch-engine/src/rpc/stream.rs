@@ -66,7 +66,14 @@ async fn subscribe(
                 owner,
                 peer_address,
             } => {
-                let mut rx = router.forward_events(owner, peer_address, params).await?;
+                let mut rx = router
+                    .forward_events(
+                        owner,
+                        peer_address,
+                        params,
+                        context.surface().acts_for_model(),
+                    )
+                    .await?;
                 let mut pending = std::collections::VecDeque::new();
                 loop {
                     let credits = stream.credits.spend(MAX_BATCH).await;
@@ -196,10 +203,13 @@ pub(crate) async fn open_sse_stream(
     events: &Events,
     after: Option<LastRead>,
     run: Option<RunId>,
+    for_model: bool,
     masks: Masks,
     owner: &TaskOwner,
 ) -> Option<SseStream> {
-    let mut subscription = events.subscribe_for_run(after, run, false, false).await?;
+    let mut subscription = events
+        .subscribe_for_run(after, run, false, for_model)
+        .await?;
     let credits = Credits::new();
     credits.grant(SSE_CREDITS);
     let (sender, frames) = mpsc::channel(SSE_CREDITS as usize);

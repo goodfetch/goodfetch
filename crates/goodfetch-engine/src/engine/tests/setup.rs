@@ -138,12 +138,12 @@ fn exposed_daemon_refuses_requests_with_setup_required_until_one_time_code_is_us
     assert_setup_refused(&sb, Some("pending"));
     assert_setup_refused(&rb, None);
     assert_setup_refused(&wc, Some("code_wrong"));
-    assert_setup_refused(&scs, None);
+    assert_setup_refused(&scs, Some("pending"));
     assert!(
         completed["result"]["completed_at"].is_string(),
         "{completed}"
     );
-    assert_setup_refused(&sca, None);
+    assert_setup_refused(&sca, Some("already_completed"));
     assert_setup_refused(&su, Some("already_completed"));
     assert_eq!(sa["result"]["product"], json!("collie"));
     assert_eq!(consumed_hello, None);

@@ -609,6 +609,20 @@ async fn assert_events_redirect_and_forward(
     let mut forwarded_rx = member_a
         .peering
         .forward_events_stream(
+            ev_owner.clone(),
+            ev_addr.clone(),
+            EventsSubscribeParams {
+                after: None,
+                system_info: false,
+                run_id: Some(run_fwd.clone()),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let mut model_rx = member_a
+        .peering
+        .forward_events_stream(
             ev_owner,
             ev_addr,
             EventsSubscribeParams {
@@ -616,9 +630,14 @@ async fn assert_events_redirect_and_forward(
                 system_info: false,
                 run_id: Some(run_fwd.clone()),
             },
+            true,
         )
         .await
         .unwrap();
+    // Hold the Run's scope for a Human pause on the owning peer: the non-model
+    // forwarded stream still receives the event while the model stream withholds
+    // it (ADR 0092).
+    let hold = events_c.hold_scope_from_models(run_fwd.as_str());
     events_c
         .publish_axes(RunAxes {
             run_id: run_fwd.clone(),
@@ -633,6 +652,32 @@ async fn assert_events_redirect_and_forward(
         .expect("forwarded event batch arrives");
     assert_eq!(batch.len(), 1);
     assert_eq!(batch[0].event, "run.axes_changed");
+    assert_eq!(hold.finish(), 1);
+    // After the Human pause ends, the model forwarded stream receives new events
+    // (and did not receive the held one).
+    events_c
+        .publish_axes(RunAxes {
+            run_id: run_fwd.clone(),
+            lifecycle: Lifecycle::Finished,
+            verdict: None,
+            completeness: None,
+        })
+        .await;
+    let after_program = forwarded_rx
+        .recv()
+        .await
+        .expect("post-pause event arrives for non-model stream");
+    assert_eq!(after_program.len(), 1);
+    let after_model = model_rx
+        .recv()
+        .await
+        .expect("post-pause event arrives for model stream");
+    assert_eq!(after_model.len(), 1);
+    assert!(
+        after_model[0].data.get().contains("finished"),
+        "model forwarded stream should only receive the post-pause event, got {}",
+        after_model[0].data.get()
+    );
 }
 
 /// Group members report headroom & `advertise_url` to Lead; event streams and

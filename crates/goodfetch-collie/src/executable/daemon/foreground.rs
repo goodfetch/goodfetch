@@ -40,7 +40,6 @@ use goodfetch_engine::daemon::files::DaemonFiles;
 use goodfetch_engine::daemon::setup::{self, SetupConfig};
 use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, LiveViewAt, Succession};
 use goodfetch_engine::endpoint::{Authorities, Exposure, Termination, new_token};
-use goodfetch_engine::mask::{Reach as MaskReach, Redaction};
 use goodfetch_engine::ops::{ConfiguredBrowsers, Ops, OpsOptions};
 use goodfetch_engine::run::local_settings_error;
 use goodfetch_engine::secrets::secret_error;
@@ -169,6 +168,20 @@ pub(in crate::executable) fn run(
         Ok(tokens) => tokens,
         Err(exit) => return exit,
     };
+    let is_exposed = !matches!(termination, Termination::Plain)
+        || !configured.address.ip().is_loopback()
+        || configured.setup_token.is_some();
+    let setup_completed_at = if is_exposed {
+        match setup::read_marker(&files.setup_file()) {
+            Ok(completed_at) => completed_at,
+            Err(error) => {
+                tracing::error!(%error, "the Exposed Daemon's setup marker cannot be read");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let export = match export(&configured, engine, dependencies.clock) {
         Ok(export) => export,
         Err(exit) => return exit,
@@ -205,8 +218,15 @@ pub(in crate::executable) fn run(
         .map_err(|failure| failure.report())?;
         let asked = CancellationToken::new();
         let live_view = live_view_at(&endpoint, configured.settings.get::<bool>(&LIVE_VIEW_ENABLED));
-        let (engine, _setup_mask) =
-            prepare_setup(engine, &configured, &mut dependencies, &files, &termination).await?;
+        let engine = prepare_setup(
+            engine,
+            &configured,
+            &mut dependencies,
+            &files,
+            is_exposed,
+            setup_completed_at,
+        )
+        .await?;
         let options = DaemonOptions {
             token,
             endpoint: endpoint.clone(),
@@ -474,25 +494,16 @@ async fn prepare_setup(
     configured: &Configured,
     dependencies: &mut Dependencies,
     files: &DaemonFiles,
-    termination: &Termination,
-) -> Result<(Engine, Option<goodfetch_engine::mask::Mask>), ExitCode> {
-    let is_exposed = !matches!(termination, Termination::Plain)
-        || !configured.address.ip().is_loopback()
-        || configured.setup_token.is_some();
+    is_exposed: bool,
+    setup_completed_at: Option<std::time::SystemTime>,
+) -> Result<Engine, ExitCode> {
     if !is_exposed {
-        return Ok((engine, None));
+        return Ok(engine);
+    }
+    if let Some(completed_at) = setup_completed_at {
+        return Ok(engine.with_exposed_setup(SetupConfig::AlreadyCompleted { completed_at }));
     }
     let marker = files.setup_file();
-    if let Some(completed_at) = setup::read_marker(&marker).map_err(|error| {
-        tracing::error!(%error, "the Exposed Daemon's setup marker cannot be read");
-        ExitCode::FAILURE
-    })? {
-        return Ok((
-            engine.with_exposed_setup(SetupConfig::AlreadyCompleted { completed_at }),
-            None,
-        ));
-    }
-    let mask = engine.masks().for_run(Redaction::On);
     let config = if let Some((reference, layer)) = &configured.setup_token {
         let resolved = engine
             .resolve_machine_secret(
@@ -508,7 +519,6 @@ async fn prepare_setup(
                 tracing::error!(code = call.code(), "{error}");
                 ExitCode::FAILURE
             })?;
-        mask.join(SETUP_TOKEN.name, &resolved, MaskReach::Value);
         SetupConfig::configured(resolved, Some(marker))
     } else {
         let code = new_token().map_err(|error| {
@@ -519,15 +529,9 @@ async fn prepare_setup(
             setup_code = %code,
             "the Exposed Daemon requires setup: submit this one-time setup code with `daemon.setup` (expires in 24 hours)"
         );
-        let secret = secrecy::SecretString::from(code);
-        mask.join(SETUP_TOKEN.name, &secret, MaskReach::Value);
-        SetupConfig::Pending {
-            code: secret,
-            marker: Some(marker),
-            print_once: false,
-        }
+        SetupConfig::configured(secrecy::SecretString::from(code), Some(marker))
     };
-    Ok((engine.with_exposed_setup(config), Some(mask)))
+    Ok(engine.with_exposed_setup(config))
 }
 
 /// Where the foreground Daemon of the machine's settings is reached, and

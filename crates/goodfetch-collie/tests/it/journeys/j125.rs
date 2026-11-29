@@ -15,7 +15,7 @@
     reason = "the test probes the Exposed Daemon directly over TCP/TLS outside the engine (ADR 0060)"
 )]
 
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -69,16 +69,8 @@ impl Drop for ExposedFixture {
 }
 
 fn start_exposed_daemon(env: &TestEnv) -> ExposedFixture {
-    let cert_file = env.folder().join("daemon.crt");
-    let key_file = env.folder().join("daemon.key");
-    let key_pair = rcgen::KeyPair::generate().unwrap();
-    let generated =
-        rcgen::CertificateParams::new(vec![SERVER_NAME.to_owned(), "127.0.0.1".to_owned()])
-            .unwrap()
-            .self_signed(&key_pair)
-            .unwrap();
-    std::fs::write(&cert_file, generated.pem()).unwrap();
-    std::fs::write(&key_file, key_pair.serialize_pem()).unwrap();
+    let cert = crate::tls::Certificate::generated_for(&[SERVER_NAME, "127.0.0.1"]);
+    let [cert_file, key_file] = cert.write_to(env.folder());
     env.user_configuration(&format!(
         "daemon.address = \"{ANY_PORT}\"\n\
          daemon.tls.cert_file = \"{}\"\n\
@@ -103,7 +95,24 @@ fn start_exposed_daemon(env: &TestEnv) -> ExposedFixture {
         daemon,
         address,
         cert_file,
-        trusted: generated.der().clone(),
+        trusted: cert.trusted,
+    }
+}
+
+fn peer_refused_without_reply(stream: &mut impl std::io::Read) -> bool {
+    let mut answer = Vec::new();
+    match stream.read_to_end(&mut answer) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error) => {
+            answer.is_empty()
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                )
+        }
     }
 }
 
@@ -126,11 +135,7 @@ fn tls_without_token_is_refused(address: SocketAddr, trusted: &CertificateDer<'s
         return true;
     }
     let _ = stream.flush();
-    let mut answer = Vec::new();
-    stream
-        .read_to_end(&mut answer)
-        .is_ok_and(|_| answer.is_empty())
-        || answer.is_empty()
+    peer_refused_without_reply(&mut stream)
 }
 
 fn plain_http_is_refused(address: SocketAddr) -> bool {
@@ -145,11 +150,7 @@ fn plain_http_is_refused(address: SocketAddr) -> bool {
     if stream.write_all(request.as_bytes()).is_err() {
         return true;
     }
-    let mut answer = Vec::new();
-    stream
-        .read_to_end(&mut answer)
-        .is_ok_and(|_| answer.is_empty())
-        || answer.is_empty()
+    peer_refused_without_reply(&mut stream)
 }
 
 fn verify_document(path: &Path) {

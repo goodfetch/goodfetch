@@ -559,6 +559,13 @@ async fn watch(
     else {
         return;
     };
+    if daemon.requires_setup() {
+        engine
+            .refusals()
+            .refused(Listener::LiveView, RefusalReason::SetupRequired)
+            .await;
+        return;
+    }
     let channel = live_view::Channel {
         live_view: daemon.live_view(),
         token: Arc::from(token),
@@ -1730,23 +1737,35 @@ impl Session<'_> {
     /// Refuses requests other than `daemon.setup` while an Exposed Daemon
     /// requires one-time setup or on a setup-only Connection (ADR 0049).
     async fn check_setup_gate(&self, method: &str) -> Option<CallError> {
-        let gated = self.setup_only
-            || self
-                .connection
-                .daemon
-                .as_ref()
-                .is_some_and(|daemon| daemon.requires_setup());
-        if !gated || method == SETUP.name {
+        if method == SETUP.name {
             return None;
         }
-        self.refused(RefusalReason::SetupRequired).await;
-        Some(CallError::new(
-            &SETUP_REQUIRED,
-            "this Exposed Daemon has not completed its one-time setup yet; submit the setup code through `daemon.setup` first",
-            &SetupRequiredDetails {
-                reason: SetupRefusal::Pending,
-            },
-        ))
+        let pending = self
+            .connection
+            .daemon
+            .as_ref()
+            .is_some_and(|daemon| daemon.requires_setup());
+        if pending {
+            self.refused(RefusalReason::SetupRequired).await;
+            return Some(CallError::new(
+                &SETUP_REQUIRED,
+                "this Exposed Daemon has not completed its one-time setup yet; submit the setup code through `daemon.setup` first",
+                &SetupRequiredDetails {
+                    reason: SetupRefusal::Pending,
+                },
+            ));
+        }
+        if self.setup_only {
+            self.refused(RefusalReason::SetupRequired).await;
+            return Some(CallError::new(
+                &SETUP_REQUIRED,
+                "this Connection was opened with a one-time setup code and cannot run other operations; reconnect with a program token or Daemon token",
+                &SetupRequiredDetails {
+                    reason: SetupRefusal::AlreadyCompleted,
+                },
+            ));
+        }
+        None
     }
 
     /// Its `hello` was refused: it closes.

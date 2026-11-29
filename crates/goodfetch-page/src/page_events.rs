@@ -265,6 +265,9 @@ struct Shared {
     lost: watch::Sender<bool>,
     /// The main frame's document and the load states it reached.
     document: watch::Sender<Document>,
+    /// Whether a Human pause currently holds the page (ADR 0092): model waits
+    /// on document load states wait for this to clear before resolving.
+    human_paused: watch::Sender<bool>,
     /// The response observer its Session registered, and what it keeps,
     /// read once when the page opened.
     observing: Option<(Observer, Kept)>,
@@ -453,6 +456,11 @@ fn release_human_pause_hold(shared: &Shared) -> u64 {
     let withheld = state.withheld_from_models;
     if state.human_pause_depth == 0 {
         state.withheld_from_models = 0;
+        shared.human_paused.send_replace(false);
+        document::answer_url_waiters(
+            &mut state,
+            document::UrlReached::Committed(shared.document.borrow().generation()),
+        );
     }
     withheld
 }
@@ -622,6 +630,7 @@ impl PageEvents {
             runtime_refused: std::sync::OnceLock::new(),
             lost: watch::Sender::new(false),
             document: watch::Sender::new(Document::blank()),
+            human_paused: watch::Sender::new(false),
             observing: observer.map(|observer| {
                 let kept = observer.kept();
                 (observer, kept)
@@ -790,6 +799,7 @@ impl PageEvents {
         let mut state = lock(&self.shared.state);
         if state.human_pause_depth == 0 {
             state.withheld_from_models = 0;
+            self.shared.human_paused.send_replace(true);
         }
         state.human_pause_depth += 1;
         drop(state);

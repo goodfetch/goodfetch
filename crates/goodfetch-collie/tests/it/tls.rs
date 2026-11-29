@@ -48,8 +48,13 @@ pub(crate) struct Certificate {
 
 impl Certificate {
     pub(crate) fn generated() -> Self {
+        Self::generated_for(&[SERVER_NAME])
+    }
+
+    pub(crate) fn generated_for(names: &[&str]) -> Self {
         let key = rcgen::KeyPair::generate().unwrap();
-        let certificate = rcgen::CertificateParams::new(vec![SERVER_NAME.to_owned()])
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let certificate = rcgen::CertificateParams::new(names)
             .unwrap()
             .self_signed(&key)
             .unwrap();
@@ -58,6 +63,14 @@ impl Certificate {
             key_file: key.serialize_pem(),
             trusted: certificate.der().clone(),
         }
+    }
+
+    /// Writes `daemon.crt` and `daemon.key` into `folder` and returns their paths.
+    pub(crate) fn write_to(&self, folder: &Path) -> [PathBuf; 2] {
+        let files = ["daemon.crt", "daemon.key"].map(|name| folder.join(name));
+        replace(&files[0], &self.file);
+        replace(&files[1], &self.key_file);
+        files
     }
 }
 
@@ -82,9 +95,7 @@ pub(crate) fn serving_tls(
     env: &TestEnv,
     served: &Certificate,
 ) -> (Foreground, SocketAddr, [PathBuf; 2]) {
-    let files = ["daemon.crt", "daemon.key"].map(|name| env.folder().join(name));
-    replace(&files[0], &served.file);
-    replace(&files[1], &served.key_file);
+    let files = served.write_to(env.folder());
     env.user_configuration(&format!(
         "daemon.address = \"{ANY_PORT}\"\ndaemon.tls.cert_file = \"{}\"\ndaemon.tls.key_file = \"{}\"\n",
         files[0].display(),

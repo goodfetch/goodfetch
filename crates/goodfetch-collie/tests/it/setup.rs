@@ -135,16 +135,7 @@ fn fresh_exposed_daemon_prints_setup_code_once_and_persists_setup_across_restart
 fn exposed_daemon_uses_daemon_setup_token_reference_without_logging_it() {
     let env = TestEnv::new();
     let cert = Certificate::generated();
-    let cert_file = env.folder().join("daemon.crt");
-    let key_file = env.folder().join("daemon.key");
-    let key_pair = rcgen::KeyPair::generate().unwrap();
-    let generated = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
-        .unwrap()
-        .self_signed(&key_pair)
-        .unwrap();
-    std::fs::write(&cert_file, generated.pem()).unwrap();
-    std::fs::write(&key_file, key_pair.serialize_pem()).unwrap();
-    let _ = cert;
+    let [cert_file, key_file] = cert.write_to(env.folder());
 
     let mut canaries = Canaries::new(env.seed());
     let setup_canary = canaries.plant(SecretKind::EndpointToken);
@@ -168,15 +159,14 @@ fn exposed_daemon_uses_daemon_setup_token_reference_without_logging_it() {
 
     let before = call_over_lines(
         address,
-        generated.der(),
+        &cert.trusted,
         &daemon_token,
         "daemon.status",
         &json!({}),
     );
     assert_eq!(before["error"]["data"]["code"], json!("setup_required"));
 
-    let completed =
-        complete_setup_over_lines(address, generated.der(), &daemon_token, &setup_value);
+    let completed = complete_setup_over_lines(address, &cert.trusted, &daemon_token, &setup_value);
     assert!(
         completed["result"]["completed_at"].is_string(),
         "{completed}"
@@ -184,7 +174,7 @@ fn exposed_daemon_uses_daemon_setup_token_reference_without_logging_it() {
 
     let after = call_over_lines(
         address,
-        generated.der(),
+        &cert.trusted,
         &daemon_token,
         "daemon.status",
         &json!({}),
@@ -403,17 +393,8 @@ fn program_tokens_declared_in_configuration_authenticate_reload_and_never_leak()
     assert_raw_program_token_refused();
 
     let env = TestEnv::new();
-    let (cert_file, key_file) = (
-        env.folder().join("daemon.crt"),
-        env.folder().join("daemon.key"),
-    );
-    let key_pair = rcgen::KeyPair::generate().unwrap();
-    let generated = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
-        .unwrap()
-        .self_signed(&key_pair)
-        .unwrap();
-    std::fs::write(&cert_file, generated.pem()).unwrap();
-    std::fs::write(&key_file, key_pair.serialize_pem()).unwrap();
+    let cert = Certificate::generated();
+    let [cert_file, key_file] = cert.write_to(env.folder());
 
     let mut canaries = Canaries::new(env.seed());
     let program_token = canaries.plant(SecretKind::EndpointToken).value().to_owned();
@@ -452,7 +433,7 @@ fn program_tokens_declared_in_configuration_authenticate_reload_and_never_leak()
 
     let before = call_over_lines(
         address,
-        generated.der(),
+        &cert.trusted,
         &program_token,
         "daemon.status",
         &json!({}),
@@ -460,7 +441,7 @@ fn program_tokens_declared_in_configuration_authenticate_reload_and_never_leak()
     assert_eq!(before["error"]["data"]["code"], json!("setup_required"));
     assert_eq!(before["error"]["data"]["reason"], json!("pending"));
 
-    let completed = complete_setup_over_lines(address, generated.der(), &setup_code, &setup_code);
+    let completed = complete_setup_over_lines(address, &cert.trusted, &setup_code, &setup_code);
     assert!(
         completed["result"]["completed_at"].is_string(),
         "{completed}"
@@ -468,7 +449,7 @@ fn program_tokens_declared_in_configuration_authenticate_reload_and_never_leak()
 
     let after = call_over_lines(
         address,
-        generated.der(),
+        &cert.trusted,
         &program_token,
         "daemon.status",
         &json!({}),
@@ -480,7 +461,7 @@ fn program_tokens_declared_in_configuration_authenticate_reload_and_never_leak()
         ops_addr,
         http_addr,
         address,
-        generated.der(),
+        &cert.trusted,
         &program_token,
     );
 

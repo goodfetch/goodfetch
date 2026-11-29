@@ -118,9 +118,14 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_LOAD_STATE,
             move |params: WaitForLoadStateParams, context: CallContext| {
                 let pages = loading.clone();
+                let for_model = context.surface().acts_for_model();
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_load_state(params.state.unwrap_or_default(), deadline))
+                    Ok(events.wait_for_load_state_for(
+                        params.state.unwrap_or_default(),
+                        deadline,
+                        for_model,
+                    ))
                 });
                 in_call(
                     (PAGE_WAIT_FOR_LOAD_STATE.name, context.form()),

@@ -131,9 +131,20 @@ async fn list_operation(
             let signer = locked
                 .and_then(|entry| entry.signer.clone())
                 .or_else(|| index_entry.map(|entry| entry.signer.to_string()));
-            let conformance = index_entry
+            let mut conformance: Vec<_> = index_entry
                 .map(|entry| entry.conformance.clone())
                 .unwrap_or_default();
+            for local in item.conformance {
+                if let Some(existing) = conformance
+                    .iter_mut()
+                    .find(|entry| entry.suite == local.suite)
+                {
+                    *existing = local;
+                } else {
+                    conformance.push(local);
+                }
+            }
+            conformance.sort_by(|left, right| left.suite.cmp(&right.suite));
             let unsupported_kinds: Vec<PluginKindName> = item
                 .manifest
                 .kinds

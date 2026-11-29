@@ -76,12 +76,16 @@ impl PluginKindName {
     ];
 
     /// Whether `product` carries this Plugin kind (ADRs 0084, 0095 and 0098):
-    /// Collie carries [`Self::COLLIE`]; Foxhound contains Collie and also
-    /// carries crawl kinds such as `sink` and `fetch_backend`.
+    /// Collie carries [`Self::COLLIE`] (and its sample kind `sample_store`);
+    /// Foxhound contains Collie and also carries crawl kinds such as `sink`
+    /// and `fetch_backend`.
     #[must_use]
     pub fn in_product(&self, product: Product) -> bool {
         match product {
-            Product::Collie => Self::COLLIE.iter().any(|(known, _)| known == self),
+            Product::Collie => {
+                Self::COLLIE.iter().any(|(known, _)| known == self)
+                    || self.as_str() == "sample_store"
+            }
             Product::Foxhound => true,
         }
     }

@@ -13,7 +13,9 @@
 
 use clap::Command;
 use goodfetch_collie::executable::catalog_commands::{self, OwnCommand, OwnCommands};
-use goodfetch_collie::executable::{DeployFile, DeployTemplates, SkillFile, Skills, Starters};
+use goodfetch_collie::executable::{
+    DeployFile, DeployTemplates, EmbeddedPluginSuite, PluginSuites, SkillFile, Skills, Starters,
+};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::deploy::DeployTarget;
 
@@ -43,6 +45,11 @@ pub const STARTERS: Starters = Starters::COLLIE;
 /// The deployment templates Foxhound's executable carries, which its `main`
 /// passes to Collie's executable entry for `init --deploy`.
 pub const DEPLOY_TEMPLATES: DeployTemplates = include!("../generated/deploy.rs");
+
+/// The zstd-compressed Plugin conformance suites Foxhound's executable carries,
+/// which its `main` passes to Collie's executable entry for `plugin test`
+/// (ADRs 0033, 0057, 0087 and 0094; issue 212).
+pub const PLUGIN_SUITES: PluginSuites = include!("../generated/plugin_suites.rs");
 
 /// The commands Foxhound's executable writes by hand.
 const OWN: &[OwnCommand] = &[

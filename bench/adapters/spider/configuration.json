@@ -1,0 +1,18 @@
+{
+  "tool": "Spider",
+  "version": "2.53.9",
+  "language": "rust",
+  "crate": "spider",
+  "compare_side": "xtask/compare-spider",
+  "build_recipe": "just bench-build-spider",
+  "configuration": {
+    "http_crawl": "spider Website HTTP crawl with adaptive_concurrency and dns_cache from xtask/compare-spider",
+    "rendered_crawl": "spider with chrome feature (xtask/compare-spider --scenario browser)",
+    "smart_crawl": "spider with smart feature (xtask/compare-spider --scenario auto)"
+  },
+  "defaults": {
+    "filter_list_blocking": false,
+    "consent_prompt_handling": false
+  },
+  "notes": "Wraps xtask/compare-spider's pinned spider=2.53.9 Cargo.toml and Cargo.lock so Spider is pinned once (#2252 Q1)."
+}

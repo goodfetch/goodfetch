@@ -57,6 +57,7 @@ fn fixture_index(version: u64, signed_at: Timestamp, expires_at: Timestamp) -> P
                     suite: "extract".to_owned(),
                     passed: true,
                     engine_version: "0.1.0".to_owned(),
+                    capabilities: std::collections::BTreeMap::new(),
                 }],
             },
             IndexEntry {
@@ -75,6 +76,7 @@ fn fixture_index(version: u64, signed_at: Timestamp, expires_at: Timestamp) -> P
                     suite: "secret".to_owned(),
                     passed: true,
                     engine_version: "0.1.0".to_owned(),
+                    capabilities: std::collections::BTreeMap::new(),
                 }],
             },
         ],

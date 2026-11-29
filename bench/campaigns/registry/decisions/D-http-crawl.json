@@ -1,0 +1,36 @@
+{
+  "id": "D-http-crawl",
+  "title": "HTTP crawl family: Foxhound vs crawl competitors (ADR 0025, ADR 0094)",
+  "question": "How does Foxhound compare to HTTP crawl competitors on Proving ground crawl families?",
+  "status": "evidence-pending",
+  "declared_at": "2026-11-28T00:00:00.000Z",
+  "options": [
+    {
+      "id": "foxhound-default",
+      "description": "Foxhound default row",
+      "adapter": "foxhound-default"
+    },
+    {
+      "id": "foxhound-matched",
+      "description": "Foxhound matched row",
+      "adapter": "foxhound-matched"
+    },
+    { "id": "crawlee-js", "description": "Crawlee JS", "adapter": "crawlee-js" },
+    { "id": "crawlee-py", "description": "Crawlee Python", "adapter": "crawlee-py" },
+    { "id": "scrapy", "description": "Scrapy", "adapter": "scrapy" },
+    { "id": "scrapling", "description": "Scrapling", "adapter": "scrapling" },
+    { "id": "firecrawl", "description": "Firecrawl self-hosted", "adapter": "firecrawl" },
+    { "id": "spider", "description": "Spider", "adapter": "spider" },
+    { "id": "colly", "description": "Colly", "adapter": "colly" }
+  ],
+  "baseline": "foxhound-default",
+  "primary_metric": "verified_tasks_per_second",
+  "secondary_metrics": ["task_p50_ms_verified", "pss_peak_bytes"],
+  "contract_gates": ["oracle_exact", "false_success_count"],
+  "delta": 0.1,
+  "rule": { "kind": "non-inferiority", "alpha": 0.05, "power": 0.8, "noisy_blocks": "exclude" },
+  "host_class": { "decision": "local-controlled", "publication": "local-controlled" },
+  "evidence": [],
+  "depends_on": [],
+  "notes": "Runs on Foxhound, the smallest Product carrying Crawl (ADR 0094, issue 185)."
+}

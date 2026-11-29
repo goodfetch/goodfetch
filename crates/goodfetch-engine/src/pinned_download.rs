@@ -18,7 +18,9 @@ use std::io::Write as _;
 use std::path::Path;
 use std::str::FromStr;
 
-use goodfetch_protocol::browser_cache::{BROWSER_MIRROR, CHROME_FOR_TESTING_STORAGE};
+use goodfetch_protocol::browser_cache::{
+    BROWSER_MIRROR, CHROME_FOR_TESTING_STORAGE, PROVING_GROUND_STORAGE,
+};
 use goodfetch_protocol::egress::EGRESS_OFFLINE;
 use goodfetch_protocol::settings::SettingsLayer;
 use http_body_util::Empty;
@@ -278,11 +280,13 @@ impl Fetching {
     }
 
     /// Where `pinned`, a Pinned artifact's URL, is fetched from: below the
-    /// mirror when it is a Chrome for Testing build's and a mirror is set,
-    /// otherwise `pinned` itself; `None` when that is no pinned URL.
+    /// mirror when it is a Chrome for Testing build's or Proving ground
+    /// artifact's and a mirror is set, otherwise `pinned` itself; `None` when
+    /// that is no pinned URL.
     pub(crate) fn located(&self, pinned: &str) -> Option<PinnedUrl> {
         let below = pinned
             .strip_prefix(CHROME_FOR_TESTING_STORAGE)
+            .or_else(|| pinned.strip_prefix(PROVING_GROUND_STORAGE))
             .filter(|path| path.starts_with('/'));
         match (&self.mirror, below) {
             (Some(mirror), Some(path)) => PinnedUrl::parse(&format!("{mirror}{path}"), true),

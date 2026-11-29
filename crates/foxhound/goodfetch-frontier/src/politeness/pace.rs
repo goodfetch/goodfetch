@@ -31,7 +31,7 @@ pub struct Pace {
     /// `politeness.domain.adaptive_delay` is on; `None` while it is off.
     adaptive_max: Option<Duration>,
     /// `politeness.domain.rate` and `politeness.domain.burst`.
-    pub(super) rate: Option<Rate>,
+    rate: Option<Rate>,
 }
 
 impl Pace {
@@ -108,18 +108,53 @@ impl Pace {
             .and_then(|rate| rate.waits_until(pacing.theoretical_send, now));
         delayed.max(rated)
     }
+
+    /// The moment a start at `now` waits for under this pace's rate token
+    /// bucket whose theoretical start is `theoretical_start`; `None` when
+    /// no rate is set or a token is available.
+    pub(super) fn rate_waits_until(&self, theoretical_start: Option<i64>, now: i64) -> Option<i64> {
+        self.rate
+            .and_then(|rate| rate.waits_until(theoretical_start, now))
+    }
+
+    /// The next theoretical send after a send at `now` takes a rate token;
+    /// `None` when no rate is set.
+    pub(super) fn take_send(&self, theoretical_send: Option<i64>, now: i64) -> Option<i64> {
+        self.rate.map(|rate| rate.taken(theoretical_send, now))
+    }
+
+    /// The next theoretical start and token interval after a start at `now`
+    /// takes a rate token; `None` when no rate is set.
+    pub(super) fn take_start(
+        &self,
+        theoretical_start: Option<i64>,
+        now: i64,
+    ) -> Option<(i64, i64)> {
+        self.rate
+            .map(|rate| (rate.taken(theoretical_start, now), rate.interval))
+    }
+
+    /// The token interval and burst allowance for a store-backed permit
+    /// bucket; `None` when no rate is set.
+    pub(super) fn store_pace(&self) -> Option<(Duration, u32)> {
+        self.rate.map(|rate| {
+            let interval = Duration::from_millis(u64::try_from(rate.interval).unwrap_or(1).max(1));
+            let burst = u32::try_from(rate.burst.saturating_sub(1)).unwrap_or(u32::MAX);
+            (interval, burst)
+        })
+    }
 }
 
 /// A run's per-domain rate: a token bucket of `burst` tokens, one coming
 /// back every `interval`, as GCRA keeps it, one theoretical start per key
 /// for the admissions and one for the sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Rate {
+struct Rate {
     /// A minute divided by `politeness.domain.rate`, rounded up to the
     /// millisecond so the rate is never exceeded.
-    pub(super) interval: i64,
+    interval: i64,
     /// `politeness.domain.burst`, at least 1.
-    pub(super) burst: u64,
+    burst: u64,
 }
 
 impl Rate {
@@ -144,7 +179,7 @@ impl Rate {
     /// The moment a start at `now` must wait for, when the bucket whose
     /// theoretical start is `theoretical` holds no token; `None` when one
     /// is there.
-    pub(super) fn waits_until(&self, theoretical: Option<i64>, now: i64) -> Option<i64> {
+    fn waits_until(&self, theoretical: Option<i64>, now: i64) -> Option<i64> {
         let tolerance = self
             .interval
             .saturating_mul(i64::try_from(self.burst - 1).unwrap_or(i64::MAX));
@@ -154,7 +189,7 @@ impl Rate {
     }
 
     /// The theoretical start after a start at `now` took a token.
-    pub(super) fn taken(&self, theoretical: Option<i64>, now: i64) -> i64 {
+    fn taken(&self, theoretical: Option<i64>, now: i64) -> i64 {
         theoretical
             .map_or(now, |theoretical| theoretical.max(now))
             .saturating_add(self.interval)

@@ -236,7 +236,7 @@ impl<'a> Identities<'a> {
     }
 
     /// The identity its fixed rules make.
-    pub(crate) fn plain(&self) -> &str {
+    fn plain(&self) -> &str {
         &self.plain
     }
 

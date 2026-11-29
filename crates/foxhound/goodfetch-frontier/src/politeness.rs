@@ -293,10 +293,7 @@ impl Limits {
             .zip(self.last_start)
             .map(|(delay, last_start)| last_start.saturating_add(duration_milliseconds(delay)))
             .filter(|next| *next > now);
-        let rated = rule
-            .pace
-            .rate
-            .and_then(|rate| rate.waits_until(pacing.theoretical_start, now));
+        let rated = rule.pace.rate_waits_until(pacing.theoretical_start, now);
         if let Some(next) = delayed.max(rated) {
             return Verdict::Until(moment(next), Hold::Delay);
         }
@@ -946,9 +943,13 @@ impl DomainState {
 }
 
 impl DomainState {
-    /// Replaces the domain's stored limits.
-    fn set_limits(&mut self, limits: Limits) {
-        self.limits = limits;
+    /// Saves `limits` for `key` into the in-memory `Domains` table.
+    fn save_limits_to(tables: &mut MemoryTables, key: &str, limits: Limits) {
+        Self {
+            limits,
+            ..Self::default()
+        }
+        .save_to(tables, key, &Wrote::LIMITS);
     }
 
     /// The Crawl-delays the robots.txt of its hosts ask for.
@@ -987,8 +988,8 @@ impl DomainState {
             {
                 return (Some(moment(until)), wrote);
             }
-            if let Some(rate) = pace.rate {
-                self.pacing.theoretical_send = Some(rate.taken(self.pacing.theoretical_send, now));
+            if let Some(next_send) = pace.take_send(self.pacing.theoretical_send, now) {
+                self.pacing.theoretical_send = Some(next_send);
                 wrote = Wrote::PACING;
             }
         }
@@ -1227,12 +1228,7 @@ impl KeyState for DocumentStart {
 
     fn save_to(&self, tables: &mut MemoryTables, (key, _): &(String, String), took: &bool) {
         if *took {
-            tables
-                .get_mut::<Domains>()
-                .0
-                .entry(key.clone())
-                .or_default()
-                .set_limits(self.limits);
+            DomainState::save_limits_to(tables, key, self.limits);
         }
     }
 
@@ -1280,11 +1276,7 @@ impl PermitRule for DomainRule {
     }
 
     fn store_pace(&self) -> Option<(Duration, u32)> {
-        self.pace.rate.map(|rate| {
-            let interval = Duration::from_millis(u64::try_from(rate.interval).unwrap_or(1).max(1));
-            let burst = u32::try_from(rate.burst.saturating_sub(1)).unwrap_or(u32::MAX);
-            (interval, burst)
-        })
+        self.pace.store_pace()
     }
 
     fn store_delay(&self, state: &DomainState) -> Option<Duration> {
@@ -1332,11 +1324,13 @@ impl PermitRule for DomainRule {
     fn started(&self, state: &mut DomainState, now: SystemTime) -> Wrote {
         let now = milliseconds(now);
         state.limits.last_start = Some(now);
-        let Some(rate) = self.pace.rate else {
+        let Some((next_start, interval)) =
+            self.pace.take_start(state.pacing.theoretical_start, now)
+        else {
             return Wrote::LIMITS;
         };
-        state.pacing.theoretical_start = Some(rate.taken(state.pacing.theoretical_start, now));
-        state.pacing.interval = Some(rate.interval);
+        state.pacing.theoretical_start = Some(next_start);
+        state.pacing.interval = Some(interval);
         Wrote::LIMITS.and(Wrote::PACING)
     }
 

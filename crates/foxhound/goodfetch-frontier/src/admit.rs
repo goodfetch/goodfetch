@@ -510,7 +510,7 @@ fn admit_measured(
                 connection,
                 &rules,
                 url.as_str(),
-                Some(identities.plain()),
+                Some(fixed.plain()),
                 invariants.merged_kept(),
                 (admitting, answered, Some(&crawl_request)),
             );
@@ -551,11 +551,11 @@ fn admit_measured(
         && admitting.writes()
     {
         holding.counted(budget.map(|budget| budget.pattern.as_str()));
-        holding.written(identities.plain(), identities.learned(), &id);
+        holding.written(fixed.plain(), identities.learned(), &id);
     }
     admitting.admitted(
         &id,
-        identities.plain(),
+        fixed.plain(),
         identities.learned(),
         budget.map(|budget| budget.pattern.as_str()),
     );

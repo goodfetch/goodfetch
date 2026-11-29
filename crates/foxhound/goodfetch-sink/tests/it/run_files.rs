@@ -143,6 +143,10 @@ pub(crate) fn rows(destination: &Path) -> Vec<Row> {
                 _goodfetch_dataset, _goodfetch_record_number, _goodfetch_committed_at{extra}
          FROM \"{TARGET}\" ORDER BY rowid"
     );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+    )]
     let mut select = connection.prepare(&sql).unwrap();
     select
         .query_map((), |row| {

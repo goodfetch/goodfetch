@@ -234,12 +234,12 @@ fn a_path_of_the_adr_with_no_row_fails() {
     workspace.edit(
         ADR,
         "\n### What every path keeps",
-        "| **E7** Working copy | one update | the owner | 1 transaction | B3 |\n\n### What every path keeps",
+        "| **E9** Example path | one unit | the owner | 1 transaction | B3 |\n\n### What every path keeps",
     );
 
     let outcome = check(&workspace, TODAY);
 
-    assert_eq!(outcome.findings(), vec![finding("path-without-row", "E7")]);
+    assert_eq!(outcome.findings(), vec![finding("path-without-row", "E9")]);
     assert_eq!(outcome.code, 1);
 }
 

@@ -1195,6 +1195,10 @@ fn rung_kinds(proving_ground: &ProvingGround) -> BTreeMap<String, String> {
 
 /// The proxy tier each domain's pool of `run_id` stands at, as its run
 /// file keeps it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn proxy_tiers(env: &TestEnv, run_id: &str) -> BTreeMap<String, String> {
     let connection = Connection::open(HomeLayout::of(env.home()).run_file(run_id)).unwrap();
     let mut statement = connection
@@ -1324,6 +1328,10 @@ fn rung_requests(proving_ground: &ProvingGround) -> Vec<RungRequest> {
 }
 
 /// The pool Sessions `run_id`'s run file holds, by where each sends from.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn sessions_by_client(env: &TestEnv, run_id: &str) -> BTreeMap<String, i64> {
     let connection = Connection::open(HomeLayout::of(env.home()).run_file(run_id)).unwrap();
     let mut statement = connection

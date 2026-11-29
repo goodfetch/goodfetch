@@ -1,0 +1,40 @@
+#:schema ./journey.schema.json
+id = "J-131"
+title = "Save, list, export, import and delete a Saved identity without leaking a Secret canary"
+goal = """
+A developer logs in on a Proving ground site in a Collie Session using a \
+Secret canary cookie and saves the identity via `session.saveIdentity`, lists \
+it through `collie.identities.list()`, exports it as an `age`-encrypted bundle \
+with a passphrase Secret reference via `collie.identities.export()`, deletes \
+it via `collie.identities.delete()`, and re-imports the encrypted bundle via \
+`collie.identities.import()`. No SDK member writes clear-text `storageState`, \
+the exported bundle is `age`-encrypted, re-importing restores the login cookie \
+on a new Session, and no Secret canary appears in the saved identity store, \
+the exported bundle, a `repr`, an error or a log (ADRs 0056 and 0092; P40)."""
+area = 11
+product = "collie"
+status = "active"
+covers = ["story:11-93"]
+
+[proving_ground]
+seed = 131
+
+[surfaces]
+sdk-rust = "M3"
+sdk-typescript = "M3"
+sdk-python = "M3"
+
+[[steps]]
+text = "Log in on the Proving ground with a Secret canary cookie, save the Saved identity, and list it via `identities`"
+
+[[steps]]
+text = "Export the Saved identity to an `age`-encrypted bundle with a passphrase Secret reference, delete it, and confirm `identities.list()` is empty"
+
+[[steps]]
+text = "Import the `age`-encrypted bundle back into `identities`, open a Session from it on the Proving ground, and check that no Secret canary leaked"
+
+[[expect]]
+text = "The Saved identity is listed with its metadata, exported as an `age`-encrypted bundle (never clear-text `storageState`), deleted cleanly, and re-imported with its login cookie intact"
+
+[[expect]]
+text = "No Secret canary appears in the saved identity store, exported bundle, representations, errors or logs"

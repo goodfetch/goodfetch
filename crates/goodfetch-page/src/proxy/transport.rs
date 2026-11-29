@@ -9,6 +9,8 @@
 //! Session's navigation does, never the site's answer (the proxy-or-site
 //! rule).
 
+use std::sync::Arc;
+
 use goodfetch_engine::CallError;
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::run::state_unavailable;
@@ -119,6 +121,7 @@ impl TransportProxy {
             politeness: run.politeness.clone(),
             charging: run.charging.clone(),
             refusals: run.engine.refusals(),
+            plugins: Arc::clone(&run.plugins),
         };
         let Some(proxy) = SessionProxy::open(settings, &powers, &opening).await? else {
             return Ok(None);

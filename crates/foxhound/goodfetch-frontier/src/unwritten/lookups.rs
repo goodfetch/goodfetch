@@ -195,7 +195,7 @@ impl UnwrittenVisits {
         let mut answers = Vec::with_capacity(lookup.reads.len());
         for identity in &lookup.reads {
             self.spilled_lookups.add(1);
-            self.reads_state(true);
+            self.reads_state();
             answers.push(visitor(identity)?);
         }
         let mut held = self.held.lock();

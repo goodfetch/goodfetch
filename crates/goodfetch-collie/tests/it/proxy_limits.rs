@@ -28,6 +28,10 @@ const DOMAIN_LIMITS: &str =
      INSERT INTO domain_limits VALUES ('scope.test', NULL, NULL, 4, 1767603600000, 1767603600000);";
 
 /// Every row of `table` in the Politeness file at `file`, each as text.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn rows(file: &std::path::Path, table: &str) -> Vec<String> {
     let connection = Connection::open(file).unwrap();
     let mut statement = connection
@@ -50,6 +54,10 @@ fn rows(file: &std::path::Path, table: &str) -> Vec<String> {
 }
 
 /// The ceiling the Politeness file holds for each proxy key, by key.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 pub(crate) fn ceilings(file: &std::path::Path) -> BTreeSet<(String, Option<i64>)> {
     let connection = Connection::open(file).unwrap();
     let mut statement = connection

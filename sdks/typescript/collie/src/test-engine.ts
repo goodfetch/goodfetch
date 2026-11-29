@@ -3,6 +3,7 @@
 // home, which closing it removes. Rust's `goodfetch_collie::testing` and
 // Python's `goodfetch_collie.testing` are its twins.
 import type {
+  ReconciliationAnswer,
   TestEngine as ProductTestEngine,
   TestEngineOptions,
 } from "@goodfetch/collie-client/testing";
@@ -10,6 +11,7 @@ import {
   COLLIE_ENGINE_PATH_VARIABLE,
   makeHome,
   partsOf,
+  reconcileRunEffect,
   removeHome,
 } from "@goodfetch/collie-client/runtime";
 import { Collie, connectTestEngine } from "./collie.ts";
@@ -53,6 +55,15 @@ export class TestEngine implements ProductTestEngine<Collie> {
   /** The connection to the engine, on which the code under test runs unchanged. */
   get connection(): Collie {
     return this.#connection;
+  }
+
+  /**
+   * Stands for a person's answer (`"happened"` or `"did_not_happen"`) about an
+   * uncertain Effect keyed by `key` in `runId` (ADRs 0029 and 0106). Exists in
+   * the testing kit only.
+   */
+  async reconcile(runId: string, key: string, answer: ReconciliationAnswer): Promise<void> {
+    await reconcileRunEffect(this.#home, this.#connection.engine().version, runId, key, answer);
   }
 
   /**

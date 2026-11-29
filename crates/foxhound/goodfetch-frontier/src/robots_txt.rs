@@ -305,10 +305,15 @@ impl Held {
         }
     }
 
-    fn reading(&self) -> &Reading {
-        self.reading
+    async fn get_or_init<F>(&self, init: impl FnOnce() -> F) -> Arc<Fetched>
+    where
+        F: Future<Output = Arc<Fetched>>,
+    {
+        let reading = self
+            .reading
             .as_ref()
-            .expect("invariant: a hold keeps its reading until it drops")
+            .expect("invariant: a hold keeps its reading until it drops");
+        Arc::clone(reading.get_or_init(init).await)
     }
 }
 
@@ -374,11 +379,7 @@ impl SharedRobotsTxt {
             return applies;
         }
         let held = Held::on(&self.in_flight, location.as_str().to_owned());
-        let applied = held
-            .reading()
-            .get_or_init(|| self.fetched(location, fetch))
-            .await;
-        Arc::clone(applied)
+        held.get_or_init(|| self.fetched(location, fetch)).await
     }
 
     /// What applies at `location`, the parse the Run keeps, else from the

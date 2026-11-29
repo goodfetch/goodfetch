@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use dom_query::NodeRef;
 use goodfetch_counted_work::ParsedHtml;
-use goodfetch_protocol::page::{Contacts, Email, Phone, SocialProfile};
+use goodfetch_protocol::page::{Contacts, Email, Phone, SocialNetwork, SocialProfile};
 use phonenumber::country::Id;
 use phonenumber::{Mode, PhoneNumber};
 use url::Url;
@@ -55,6 +55,20 @@ impl Found {
                 e164,
             });
         }
+    }
+
+    fn social(&mut self, value: String, text: String, network: SocialNetwork) {
+        if self.social.insert(value.clone()) {
+            self.contacts.social.push(SocialProfile {
+                value,
+                text,
+                network,
+            });
+        }
+    }
+
+    fn into_contacts(self) -> Contacts {
+        self.contacts
     }
 }
 
@@ -105,7 +119,7 @@ pub(crate) fn contacts(tree: &ParsedHtml, base_url: &str) -> Contacts {
         }
         next.extend(node.children_it(true));
     }
-    found.contacts
+    found.into_contacts()
 }
 
 /// Reads the link `link` to `href`; whether it was a `mailto:` or `tel:`
@@ -144,14 +158,7 @@ fn read_link(
                 .any(|token| token.eq_ignore_ascii_case("me"))
         });
         if let Some(network) = social::profile(&url, rel_me) {
-            let value = String::from(url);
-            if found.social.insert(value.clone()) {
-                found.contacts.social.push(SocialProfile {
-                    value,
-                    text: text(),
-                    network,
-                });
-            }
+            found.social(String::from(url), text(), network);
         }
     }
     false

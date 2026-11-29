@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import {
   ArtifactUnavailableOfflineError,
   Collie,
+  EffectUncertainError,
   ResponseNotRecordedError,
 } from "@goodfetch/collie";
 import { TestEngine } from "@goodfetch/collie/testing";
@@ -316,6 +317,72 @@ describe("a test engine", () => {
 
           expect([status, refused]).toEqual([200, expect.any(ResponseNotRecordedError)]);
           expect(await tree(cache)).toEqual(before);
+        },
+      );
+
+      test(
+        "reconcile answers an uncertain Effect so the next start of the same Run ID returns reconciled or redoes",
+        { tags: ["attached", "story:11-170"] },
+        async ({ env, provingGround }) => {
+          const resolve = Object.fromEntries(
+            Object.entries(provingGround.resolve).map(([host, address]) => [host, [address]]),
+          );
+          const targetUrl = await taskStartUrl(provingGround, "statuses/1");
+          await using engine = await TestEngine.start({
+            env,
+            settings: { network: { resolve } },
+          });
+
+          const runId = "ts-reconcile-run";
+          const first = await engine.connection.start({ runId });
+          const page = await first.newPage();
+          for (const key of ["charge-1", "charge-2"]) {
+            const err = await failure(
+              first.effect(key, async () => {
+                await page.goto(targetUrl);
+                throw new Error("connection dropped after submit");
+              }),
+            );
+            expect(err).toBeInstanceOf(EffectUncertainError);
+          }
+          await page.close();
+          await first.stop();
+
+          await engine.reconcile(runId, "charge-1", "happened");
+          await engine.reconcile(runId, "charge-2", "did_not_happen");
+
+          const second = await engine.connection.start({ runId });
+          let charge1Runs = 0;
+          const res1 = await second.effect("charge-1", async () => {
+            charge1Runs += 1;
+            return "should-not-run";
+          });
+          expect(res1.source).toBe("reconciled");
+          expect(charge1Runs).toBe(0);
+
+          let charge2Runs = 0;
+          const res2 = await second.effect("charge-2", async () => {
+            charge2Runs += 1;
+            return "redone-output";
+          });
+          expect(res2.source).toBe("performed");
+          if (res2.source !== "performed") {
+            throw new Error("expected performed EffectResult");
+          }
+          expect(res2.output).toBe("redone-output");
+          expect(charge2Runs).toBe(1);
+          await second.stop();
+
+          const third = await engine.connection.start({ runId });
+          const res2Journal = await third.effect("charge-2", async () => {
+            throw new Error("body must not run on journal hit");
+          });
+          expect(res2Journal.source).toBe("journal");
+          if (res2Journal.source !== "journal") {
+            throw new Error("expected journal EffectResult");
+          }
+          expect(res2Journal.output).toBe("redone-output");
+          await third.finish();
         },
       );
     });

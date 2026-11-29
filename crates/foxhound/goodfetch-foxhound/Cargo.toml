@@ -22,7 +22,7 @@ opentelemetry = ["goodfetch-collie/opentelemetry"]
 # The values a program's own tests build (ADR 0105),
 # `goodfetch_foxhound::testing`, whose `Error::fake` is the client crate's:
 # test values alone, never a capability (ADR 0087).
-test-util = []
+test-util = ["goodfetch-collie-client/test-util"]
 
 [dependencies]
 # Its own commands' flags (`crawl start`, `run export`).

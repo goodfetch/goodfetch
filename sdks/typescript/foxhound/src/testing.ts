@@ -8,4 +8,5 @@
 // player, so a program's tests run its code with no engine process.
 // Importing it reads, patches and logs nothing (ADR 0078).
 export type { ConnectOverOptions } from "@goodfetch/collie-client";
+export { fakeError, type FakeErrorOptions } from "@goodfetch/collie-client/testing";
 export { connectOver, type FoxhoundConnectOverOptions } from "./foxhound.ts";

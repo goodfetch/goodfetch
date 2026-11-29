@@ -70,6 +70,17 @@ pub mod browser {
         ],
     );
 
+    /// The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+    ///
+    /// `browser.backend`. `None` clears it.
+    pub const BACKEND: crate::settings::Setting<Option<String>> = crate::settings::Setting::new(
+        "browser.backend",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
     /// The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
     ///
     /// `browser.block_resources`.
@@ -479,6 +490,21 @@ pub mod cache {
             }
         }
     }
+}
+
+/// The `challenge.*` settings.
+pub mod challenge {
+
+    /// The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+    ///
+    /// `challenge.solver`. `None` clears it.
+    pub const SOLVER: crate::settings::Setting<Option<String>> = crate::settings::Setting::new(
+        "challenge.solver",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
 }
 
 /// The `checkpoint.*` settings.
@@ -1889,6 +1915,21 @@ pub mod schedule {
             ],
         );
     }
+}
+
+/// The `search.*` settings.
+pub mod search {
+
+    /// The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+    ///
+    /// `search.provider`. `None` clears it.
+    pub const PROVIDER: crate::settings::Setting<Option<String>> = crate::settings::Setting::new(
+        "search.provider",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
 }
 
 /// The `secrets.*` settings.

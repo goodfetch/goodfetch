@@ -18,9 +18,12 @@ import anyio
 import anyio.to_thread
 from goodfetch_collie_client.generated.connection import COLLIE_ENGINE_PATH_VARIABLE
 from goodfetch_collie_client.testing import (
+    ReconciliationAnswer,
     TestEngineOptions,
+    fake_error,
     make_home,
     parts_of,
+    reconcile_run_effect,
     remove_home,
 )
 
@@ -37,11 +40,13 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AsyncTestEngine",
+    "ReconciliationAnswer",
     "StartingTestEngine",
     "TestEngine",
     "TestEngineOptions",
     "async_connect_over",
     "connect_over",
+    "fake_error",
 ]
 
 
@@ -80,6 +85,22 @@ class AsyncTestEngine:
     def connection(self) -> AsyncCollie:
         """The connection to the engine, on which the code under test runs unchanged."""
         return self._connection
+
+    async def reconcile(
+        self, run_id: str, key: str, answer: ReconciliationAnswer
+    ) -> None:
+        """Answers (`happened` or `did_not_happen`) an uncertain Effect.
+
+        Exists in the testing kit only (ADRs 0029 and 0106).
+        """
+        await anyio.to_thread.run_sync(
+            reconcile_run_effect,
+            self._home,
+            self._connection.engine.version,
+            run_id,
+            key,
+            answer,
+        )
 
     async def close(self) -> None:
         """Closes the connection, then removes the temporary Goodfetch home.
@@ -177,6 +198,19 @@ class TestEngine:
     def connection(self) -> Collie:
         """The connection to the engine, on which the code under test runs unchanged."""
         return self._connection
+
+    def reconcile(self, run_id: str, key: str, answer: ReconciliationAnswer) -> None:
+        """Answers (`happened` or `did_not_happen`) an uncertain Effect.
+
+        Exists in the testing kit only (ADRs 0029 and 0106).
+        """
+        reconcile_run_effect(
+            self._home,
+            self._connection.engine.version,
+            run_id,
+            key,
+            answer,
+        )
 
     def close(self) -> None:
         """Closes the connection, then removes the temporary Goodfetch home.

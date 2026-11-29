@@ -979,6 +979,20 @@
       ],
       "type": "object"
     },
+    "BrowserBackendUnavailableDetails": {
+      "description": "What `browser_backend_unavailable` details.",
+      "properties": {
+        "backend": {
+          "arrived_in": "0.1",
+          "description": "The Browser backend's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "backend"
+      ],
+      "type": "object"
+    },
     "BrowserExit": {
       "description": "How a browser process ended (ADR 0113).",
       "properties": {
@@ -1026,6 +1040,47 @@
       },
       "required": [
         "executable"
+      ],
+      "type": "object"
+    },
+    "BrowserLaunchParams": {
+      "description": "What `browser.launch` sends a Browser backend Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "arrived_in": "0.1",
+          "description": "The Session ID requesting a browser.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "BrowserLaunchResult": {
+      "additionalProperties": false,
+      "description": "What a Browser backend Plugin or SDK handler answers to `browser.launch`.",
+      "properties": {
+        "cdp_url": {
+          "arrived_in": "0.1",
+          "description": "The CDP WebSocket URL of the supplied browser.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cdp_url"
       ],
       "type": "object"
     },
@@ -2379,6 +2434,75 @@
       ],
       "type": "object"
     },
+    "ChallengeSolveParams": {
+      "description": "What `challenge.solve` sends a Challenge solver Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "arrived_in": "0.1",
+          "description": "The challenge kind identifier.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL where the challenge appeared.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ChallengeSolveResult": {
+      "additionalProperties": false,
+      "description": "What a Challenge solver Plugin or SDK handler answers to `challenge.solve`.",
+      "properties": {
+        "solved": {
+          "arrived_in": "0.1",
+          "description": "Whether the challenge was solved.",
+          "type": "boolean"
+        },
+        "token": {
+          "arrived_in": "0.1",
+          "description": "Optional token produced by solving the challenge.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "solved"
+      ],
+      "type": "object"
+    },
+    "ChallengeSolverUnavailableDetails": {
+      "description": "What `challenge_solver_unavailable` details.",
+      "properties": {
+        "solver": {
+          "arrived_in": "0.1",
+          "description": "The Challenge solver's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "solver"
+      ],
+      "type": "object"
+    },
     "Checkpoint": {
       "description": "A Checkpoint as the engine reports it (ADRs 0002, 0102 and 0116): a\nconsistent, self-contained copy of a Run's state, complete at its\nlocation before it is reported, from which the Run resumes on this\nmachine or another one.",
       "properties": {
@@ -2784,6 +2908,77 @@
         }
       ],
       "open": true
+    },
+    "CodeReadParams": {
+      "description": "What `code.read` sends a Code source Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "Optional domain requesting the one-time code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "Optional extra filter metadata.",
+          "type": "object"
+        },
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The code source name from `secrets.placeholders.<name>.code_source`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    },
+    "CodeReadResult": {
+      "additionalProperties": false,
+      "description": "What a Code source Plugin or SDK handler answers to `code.read`.\nIts `Debug` redacts `code`.",
+      "properties": {
+        "code": {
+          "arrived_in": "0.1",
+          "description": "The one-time code value; held as a zeroizing secret by the engine.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
+    "CodeSourceUnavailableDetails": {
+      "description": "What `code_source_unavailable` details.",
+      "properties": {
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The Code source's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
     },
     "Completeness": {
       "description": "Whether a Run's results cover everything in its scope (ADRs 0005 and\n0029).",
@@ -3596,6 +3791,78 @@
       ],
       "type": "object"
     },
+    "DecisionDecideParams": {
+      "description": "What `decision.decide` sends a Decision provider Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "arrived_in": "0.1",
+          "description": "The candidate options to choose from.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "prompt": {
+          "arrived_in": "0.1",
+          "description": "The decision prompt.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "prompt",
+        "options"
+      ],
+      "type": "object"
+    },
+    "DecisionDecideResult": {
+      "additionalProperties": false,
+      "description": "What a Decision provider Plugin or SDK handler answers to `decision.decide`.",
+      "properties": {
+        "choice": {
+          "arrived_in": "0.1",
+          "description": "The chosen option.",
+          "type": "string"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Optional explanation of the choice.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "choice"
+      ],
+      "type": "object"
+    },
+    "DecisionProviderUnavailableDetails": {
+      "description": "What `decision_provider_unavailable` details.",
+      "properties": {
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The Decision provider's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
     "Declared": {
       "description": "The rows a list declares: a count, or `unknown` for `-1`.",
       "oneOf": [
@@ -3810,6 +4077,49 @@
       "required": [
         "domain",
         "earliest_expiry"
+      ],
+      "type": "object"
+    },
+    "DomainNotAllowedDetails": {
+      "description": "What `domain_not_allowed` details (ADRs 0056 and 0092; tickets #745 and #746).",
+      "properties": {
+        "allowed": {
+          "arrived_in": "0.1",
+          "description": "The registrable domains allowed by the Session's source.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The registrable domain that was outside the Session source's allowed `domains`.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Suggested fix.",
+          "type": "string"
+        },
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The `session.source` kind that bound the Session (`running_browser`,\n`cdp_url`, `profile_directory`, etc.).",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The target URL when a navigation was refused; absent for cookie operations.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "domain",
+        "allowed",
+        "source",
+        "fix"
       ],
       "type": "object"
     },
@@ -6153,6 +6463,28 @@
         "raised_by",
         "since"
       ],
+      "type": "object"
+    },
+    "HumanPauseDeclinedDetails": {
+      "description": "What `human_pause_declined` details.",
+      "properties": {
+        "note": {
+          "arrived_in": "0.1",
+          "description": "The note the person gave when declining.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "person": {
+          "arrived_in": "0.1",
+          "description": "Who declined the pause, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "HumanPauseResult": {
@@ -8661,6 +8993,73 @@
       ],
       "type": "object"
     },
+    "ModelCompleteParams": {
+      "description": "What `model.complete` sends a Model provider Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "arrived_in": "0.1",
+          "description": "The model name within this provider (the `<model>` part of `<provider>/<model>`).",
+          "type": "string"
+        },
+        "prompt": {
+          "arrived_in": "0.1",
+          "description": "The prompt text for the model call.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "prompt"
+      ],
+      "type": "object"
+    },
+    "ModelCompleteResult": {
+      "additionalProperties": false,
+      "description": "What a Model provider Plugin or SDK handler answers to `model.complete`.",
+      "properties": {
+        "input_tokens": {
+          "arrived_in": "0.1",
+          "description": "Input token count, when reported.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "arrived_in": "0.1",
+          "description": "Output token count, when reported.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "The generated response text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
     "ModelCounts": {
       "description": "What model calls used, and its price (ADR 0101).",
       "properties": {
@@ -10149,6 +10548,38 @@
           "arrived_in": "0.1",
           "description": "The event ID of the Notification that was being sent.",
           "type": "string"
+        },
+        "exception_message": {
+          "arrived_in": "0.1",
+          "description": "The exception's message when an SDK handler raised.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_stack": {
+          "arrived_in": "0.1",
+          "description": "The stack trace frames in the program's code; empty from Rust.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_type": {
+          "arrived_in": "0.1",
+          "description": "The exception's type name when an SDK handler raised; `BoxError` or\n`panic` from Rust (ADR 0109).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The SDK handler's name when an SDK handler failed; absent for a\nprocess Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -10205,6 +10636,14 @@
           "arrived_in": "0.1",
           "description": "The event ID, the channel's idempotency key.",
           "type": "string"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK\nhandler; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "link": {
           "arrived_in": "0.1",
@@ -12960,6 +13399,44 @@
         }
       ]
     },
+    "PluginHandlerFailedDetails": {
+      "description": "Shared detail payload for a Plugin kind's `<kind>_handler_failed` Error\ncode when an SDK handler raises a non-`GoodfetchError` (ADR 0104).",
+      "properties": {
+        "exception_message": {
+          "arrived_in": "0.1",
+          "description": "The exception's message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_stack": {
+          "arrived_in": "0.1",
+          "description": "The stack trace frames in the program's code; empty from Rust.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_type": {
+          "arrived_in": "0.1",
+          "description": "The exception's type name (`BoxError` or `panic` from Rust, ADR 0109).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "handler"
+      ],
+      "type": "object"
+    },
     "PluginIndex": {
       "additionalProperties": false,
       "description": "The Plugin index document (`plugin-index/index.json`, ADRs 0033, 0052\nand 0066): no `major.minor` format version, carrying only its monotonic\nfreshness `version`, signing and expiry timestamps, listed Plugins and\nrevocation list.",
@@ -14469,6 +14946,79 @@
         "engine_protocol_version",
         "client_protocol_version",
         "fix"
+      ],
+      "type": "object"
+    },
+    "ProxyAcquireParams": {
+      "description": "What `proxy.acquire` sends a Proxy provider Plugin or SDK handler\n(ADRs 0021, 0104 and 0129; issue 1354): `{ session_id, domain, replacing }`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The target domain, when known before opening the Session.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "replacing": {
+          "arrived_in": "0.1",
+          "description": "The proxy server URL being replaced on escalation, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "arrived_in": "0.1",
+          "description": "The Session ID receiving the proxy.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "ProxyAcquireResult": {
+      "additionalProperties": false,
+      "description": "What a Proxy provider Plugin or SDK handler answers to `proxy.acquire`:\n`{ server, username?, password? }`. Its `Debug` redacts `password`.",
+      "properties": {
+        "password": {
+          "arrived_in": "0.1",
+          "description": "Optional proxy password; held as a zeroizing secret by the engine and\nnever logged.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "server": {
+          "arrived_in": "0.1",
+          "description": "The proxy server URL (`http://`, `socks5://`, or `socks5h://`).",
+          "type": "string"
+        },
+        "username": {
+          "arrived_in": "0.1",
+          "description": "Optional proxy username.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "server"
       ],
       "type": "object"
     },
@@ -19054,6 +19604,105 @@
       ],
       "type": "object"
     },
+    "SearchHit": {
+      "additionalProperties": false,
+      "description": "One search hit returned by a Search provider.",
+      "properties": {
+        "snippet": {
+          "arrived_in": "0.1",
+          "description": "Optional snippet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "arrived_in": "0.1",
+          "description": "Optional title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The hit's URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "SearchProviderUnavailableDetails": {
+      "description": "What `search_provider_unavailable` details.",
+      "properties": {
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The Search provider's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
+    "SearchQueryParams": {
+      "description": "What `search.query` sends a Search provider Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Optional maximum number of hits requested.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "query": {
+          "arrived_in": "0.1",
+          "description": "The search query text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "SearchQueryResult": {
+      "additionalProperties": false,
+      "description": "What a Search provider Plugin or SDK handler answers to `search.query`.",
+      "properties": {
+        "results": {
+          "arrived_in": "0.1",
+          "description": "The ordered search hits.",
+          "items": {
+            "$ref": "#/$defs/SearchHit"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "results"
+      ],
+      "type": "object"
+    },
     "SecretDomainNotAllowedDetails": {
       "description": "What `secret_domain_not_allowed` details.",
       "properties": {
@@ -19273,6 +19922,14 @@
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK\nhandler; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "reference": {
           "arrived_in": "0.1",
@@ -19619,6 +20276,26 @@
     },
     "SessionLoginHandled": {
       "description": "What the Client replies to `session.login` once its `login` function ends;\nan error reply chains the exception onto `logged_out` if later steps do\nnot recover, or records it in the Run trace and Provenance if they do.",
+      "type": "object"
+    },
+    "SessionNotSavableDetails": {
+      "description": "What `session_not_savable` details (ADR 0092; ticket #737).",
+      "properties": {
+        "alternative": {
+          "arrived_in": "0.1",
+          "description": "The import kind that works instead (e.g. `state_file` or `installed_browser`).",
+          "type": "string"
+        },
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The Session source kind that cannot be saved directly.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "alternative"
+      ],
       "type": "object"
     },
     "SessionOnEnded": {
@@ -23184,11 +23861,37 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "No one answers for the Browser backend `browser.backend` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/BrowserBackendUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "browser_backend_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Borrowed browser serves one Run at a time and cannot be shared across a second Run or across multiple Partitions of a Partitioned crawl.",
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
       "name": "browser_borrowed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Browser backend SDK handler `browser.backend` names raised an exception or answered `browser.launch` with an invalid shape. Fix the handler, or choose another Browser backend.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "browser_handler_failed",
       "product": "collie",
       "retryable": false
     },
@@ -23396,6 +24099,32 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Challenge solver SDK handler `challenge.solver` names raised an exception or answered `challenge.solve` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "challenge_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the Challenge solver `challenge.solver` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/ChallengeSolverUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "challenge_solver_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The page met a Challenge that every step of the ladder ended without passing: a timed wait for an invisible challenge, the Challenge solver when `challenge.solve` is on, and a Human pause when a person can answer and `session.recovery.human_pause` is on. Only the Page check declares a Challenge passed. The Session stays open with its cookies; an Agent's page gets it as its action's outcome. The details name the Block cause, `challenge` or `captcha`, the URL, the status and `steps`, each step tried with why it ended.",
       "exit_code": null,
       "group": "page",
@@ -23426,6 +24155,32 @@
       "name": "closed",
       "product": "collie",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Code source SDK handler raised an exception or answered `code.read` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "code_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the named Code source: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/CodeSourceUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "code_source_unavailable",
+      "product": "collie",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -23514,6 +24269,32 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Decision provider SDK handler raised an exception or answered `decision.decide` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "decision_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the named Decision provider: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/DecisionProviderUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "decision_provider_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A `detached` start of a Run that would die with its Connection, so no Run started: an Attached or linked engine ends with its Connection, and a Run whose handler is in the program waits on it. The details name what keeps the Run from detaching, `engine` or the key that gives it a handler in the program, and the fix.",
       "details": {
         "$ref": "#/$defs/DetachUnsupportedDetails"
@@ -23541,6 +24322,9 @@
     {
       "arrived_in": "0.1",
       "description": "A top-level navigation, new tab, or cookie operation targeted a registrable domain outside the Session source's bound `domains` (ADRs 0056 and 0092).",
+      "details": {
+        "$ref": "#/$defs/DomainNotAllowedDetails"
+      },
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
@@ -23843,6 +24627,9 @@
     {
       "arrived_in": "0.1",
       "description": "A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.",
+      "details": {
+        "$ref": "#/$defs/HumanPauseDeclinedDetails"
+      },
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
@@ -24014,6 +24801,19 @@
       "group": "page",
       "json_rpc_class": -32003,
       "name": "logged_out",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Model provider SDK handler raised an exception or answered `model.complete` with an invalid shape. Fix the handler, or choose another model.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "model_handler_failed",
       "product": "collie",
       "retryable": false
     },
@@ -24624,6 +25424,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Proxy provider SDK handler `proxy.provider` names raised an exception or answered `proxy.acquire` with an invalid shape. Fix the handler, or choose another Proxy provider.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "proxy_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Session's Proxy provider answered through its proxy with a failure of its own: its traffic quota or balance is spent (`quota_exhausted`), the Session's sticky exit is gone (`sticky_session_expired`), or a failure Goodfetch does not recognize (`unrecognized`, whose text is logged, never returned). The details name the provider, the proxy and the failure, never the credentials. A provider's refusal of the credentials is `proxy_auth_failed` instead. Retry later, or open a new Session for a new exit.",
       "details": {
         "$ref": "#/$defs/ProxyProviderUnavailableDetails"
@@ -25074,6 +25887,32 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Search provider SDK handler `search.provider` names raised an exception or answered `search.query` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "search_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the Search provider `search.provider` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/SearchProviderUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "search_provider_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Secret placeholder's value would go to a domain outside its binding's `domains`: the field's frame or the request's URL. The details name the placeholder, the reference and the domain, never a value.",
       "details": {
         "$ref": "#/$defs/SecretDomainNotAllowedDetails"
@@ -25082,6 +25921,19 @@
       "group": "refused",
       "json_rpc_class": -32002,
       "name": "secret_domain_not_allowed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A named Secret provider SDK handler raised an exception or answered `secret.resolve` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "secret_handler_failed",
       "product": "collie",
       "retryable": false
     },
@@ -25166,6 +26018,9 @@
     {
       "arrived_in": "0.1",
       "description": "This Session's source cannot be saved as a Saved identity directly (for example, a Profile directory used in place or a Borrowed browser); import via the named alternative instead (ADRs 0056 and 0092).",
+      "details": {
+        "$ref": "#/$defs/SessionNotSavableDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -26118,8 +26973,7 @@
             "run_state",
             "run_trace",
             "sink_delivery",
-            "usage_charge",
-            "working_copy_update"
+            "usage_charge"
           ]
         },
         {
@@ -26151,8 +27005,6 @@
             "delegation_transactions",
             "delegations",
             "detection_reads",
-            "document_encodes",
-            "document_loads",
             "document_worlds",
             "due_window_reads",
             "effect_syncs",
@@ -26178,7 +27030,6 @@
             "log_transactions",
             "matches",
             "meminfo_opens",
-            "merge_round_trips",
             "messages_no_hook",
             "opening_commands",
             "opens",
@@ -26193,7 +27044,6 @@
             "plugin_serializations",
             "politeness_read_round_trips",
             "pool_walks",
-            "prepares",
             "press_commands",
             "process_reads",
             "provenance_entries",
@@ -29639,7 +30489,103 @@
   "plugin_kinds": [
     {
       "arrived_in": "0.1",
+      "chosen_by": "browser.backend",
+      "description": "Supplies a Session's browser in place of the built-in browser launcher.",
+      "handler_failed": "browser_handler_failed",
+      "methods": [
+        {
+          "description": "Launches or allocates a browser for a Session and returns its CDP URL.",
+          "name": "launch",
+          "params": {
+            "$ref": "#/$defs/BrowserLaunchParams"
+          },
+          "result": {
+            "$ref": "#/$defs/BrowserLaunchResult"
+          }
+        }
+      ],
+      "name": "browser",
+      "product": "collie",
+      "sdk_builder": "browser_backend",
+      "sdk_option": "browser_backends",
+      "stability": "experimental",
+      "unavailable": "browser_backend_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "challenge.solver",
+      "description": "Solves a page Challenge when `challenge.solver` chooses it.",
+      "handler_failed": "challenge_handler_failed",
+      "methods": [
+        {
+          "description": "Attempts to solve one page Challenge and returns its outcome.",
+          "name": "solve",
+          "params": {
+            "$ref": "#/$defs/ChallengeSolveParams"
+          },
+          "result": {
+            "$ref": "#/$defs/ChallengeSolveResult"
+          }
+        }
+      ],
+      "name": "challenge",
+      "product": "collie",
+      "sdk_builder": "challenge_solver",
+      "sdk_option": "challenge_solvers",
+      "stability": "experimental",
+      "unavailable": "challenge_solver_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.",
+      "handler_failed": "code_handler_failed",
+      "methods": [
+        {
+          "description": "Reads one pending one-time login code.",
+          "name": "read",
+          "params": {
+            "$ref": "#/$defs/CodeReadParams"
+          },
+          "result": {
+            "$ref": "#/$defs/CodeReadResult"
+          }
+        }
+      ],
+      "name": "code",
+      "product": "collie",
+      "sdk_builder": "code_source",
+      "sdk_option": "code_sources",
+      "stability": "experimental",
+      "unavailable": "code_source_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Picks one of several options for a decision step.",
+      "handler_failed": "decision_handler_failed",
+      "methods": [
+        {
+          "description": "Chooses one option from the candidate list.",
+          "name": "decide",
+          "params": {
+            "$ref": "#/$defs/DecisionDecideParams"
+          },
+          "result": {
+            "$ref": "#/$defs/DecisionDecideResult"
+          }
+        }
+      ],
+      "name": "decision",
+      "product": "collie",
+      "sdk_builder": "decision_provider",
+      "sdk_option": "decision_providers",
+      "stability": "experimental",
+      "unavailable": "decision_provider_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "content.extractor",
       "description": "Reads a page's main content in place of the main-content step, on the page Collie is on.",
+      "handler_failed": "extract_handler_failed",
       "methods": [
         {
           "description": "Reads the main content of a page's document.",
@@ -29654,11 +30600,39 @@
       ],
       "name": "extract",
       "product": "collie",
-      "stability": "experimental"
+      "sdk_builder": "extractor",
+      "sdk_option": "extractors",
+      "stability": "experimental",
+      "unavailable": "extractor_unavailable"
     },
     {
       "arrived_in": "0.1",
+      "description": "Answers model calls for Model references naming this provider.",
+      "handler_failed": "model_handler_failed",
+      "methods": [
+        {
+          "description": "Runs one model completion request and returns its text and optional token counts.",
+          "name": "complete",
+          "params": {
+            "$ref": "#/$defs/ModelCompleteParams"
+          },
+          "result": {
+            "$ref": "#/$defs/ModelCompleteResult"
+          }
+        }
+      ],
+      "name": "model",
+      "product": "collie",
+      "sdk_builder": "model_provider",
+      "sdk_option": "model_providers",
+      "stability": "experimental",
+      "unavailable": "model_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "notifications.channels",
       "description": "Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.",
+      "handler_failed": "notification_handler_failed",
       "methods": [
         {
           "description": "Delivers one Notification event and answers whether it was delivered.",
@@ -29673,7 +30647,34 @@
       ],
       "name": "notification",
       "product": "collie",
-      "stability": "experimental"
+      "sdk_builder": "notification_channel",
+      "sdk_option": "notification_channels",
+      "stability": "experimental",
+      "unavailable": "notification_channel_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "proxy.provider",
+      "description": "Supplies one proxy per Session when `proxy.provider` chooses it.",
+      "handler_failed": "proxy_handler_failed",
+      "methods": [
+        {
+          "description": "Acquires one proxy server and optional credentials for a Session.",
+          "name": "acquire",
+          "params": {
+            "$ref": "#/$defs/ProxyAcquireParams"
+          },
+          "result": {
+            "$ref": "#/$defs/ProxyAcquireResult"
+          }
+        }
+      ],
+      "name": "proxy",
+      "product": "collie",
+      "sdk_builder": "proxy_provider",
+      "sdk_option": "proxy_providers",
+      "stability": "experimental",
+      "unavailable": "proxy_provider_unavailable"
     },
     {
       "arrived_in": "0.1",
@@ -29696,7 +30697,32 @@
     },
     {
       "arrived_in": "0.1",
+      "chosen_by": "search.provider",
+      "description": "Answers search queries when `search.provider` chooses it.",
+      "handler_failed": "search_handler_failed",
+      "methods": [
+        {
+          "description": "Runs one search query and returns its ranked hits.",
+          "name": "query",
+          "params": {
+            "$ref": "#/$defs/SearchQueryParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SearchQueryResult"
+          }
+        }
+      ],
+      "name": "search",
+      "product": "collie",
+      "sdk_builder": "search_provider",
+      "sdk_option": "search_providers",
+      "stability": "experimental",
+      "unavailable": "search_provider_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.",
+      "handler_failed": "secret_handler_failed",
       "methods": [
         {
           "description": "Resolves one Secret reference and returns its value.",
@@ -29711,7 +30737,11 @@
       ],
       "name": "secret",
       "product": "collie",
-      "stability": "experimental"
+      "sdk_builder": "secret_provider",
+      "sdk_option": "secret_providers",
+      "sdk_stream": "secret_provider_requests",
+      "stability": "experimental",
+      "unavailable": "secret_unavailable"
     }
   ],
   "protocol_failures": [
@@ -29897,6 +30927,30 @@
           "identified",
           "stealth"
         ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).",
+      "fixed_for_run": false,
+      "name": "browser.backend",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
       },
       "weakening": null,
       "weakens": false
@@ -30611,6 +31665,30 @@
           "revalidate",
           "replay"
         ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.",
+      "fixed_for_run": false,
+      "name": "challenge.solver",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
       },
       "weakening": null,
       "weakens": false
@@ -35685,6 +36763,30 @@
         "description": "A duration in milliseconds.",
         "minimum": 0,
         "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.",
+      "fixed_for_run": false,
+      "name": "search.provider",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
       },
       "weakening": null,
       "weakens": false

@@ -161,6 +161,31 @@ impl Bounds {
         Ok(())
     }
 
+    /// Compiles each path budget's glob pattern in order, paired with its
+    /// budget.
+    ///
+    /// # Errors
+    ///
+    /// The first pattern the matcher cannot read.
+    pub(crate) fn compile_path_budgets(
+        &self,
+    ) -> Result<Vec<(UrlPattern, PathBudget)>, UnsupportedPattern> {
+        self.path_budgets
+            .iter()
+            .map(|budget| Ok((UrlPattern::glob(&budget.pattern)?, budget.clone())))
+            .collect()
+    }
+
+    /// Whether any bound caps the total requests or a path's requests.
+    pub(crate) fn counts_requests(&self) -> bool {
+        self.max_requests.is_some() || !self.path_budgets.is_empty()
+    }
+
+    /// Whether a nested sitemap at `level` exceeds `crawl.max_sitemap_nesting`.
+    pub(crate) fn refuses_sitemap_nesting(&self, level: u64) -> bool {
+        self.max_sitemap_nesting.is_some_and(|max| level > max)
+    }
+
     /// Records the bounds in the run file `connection` holds, as the Run
     /// begins or resumes, in place of any it held.
     ///
@@ -447,7 +472,7 @@ pub(crate) fn keep_counts(
     bounds: &Bounds,
     holding: &mut Holding<'_>,
 ) -> rusqlite::Result<()> {
-    if bounds.max_requests.is_some() || !bounds.path_budgets.is_empty() {
+    if bounds.counts_requests() {
         holding.counts(true, || counts(connection))?;
     }
     Ok(())

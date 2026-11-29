@@ -90,7 +90,6 @@ use output::{ColourChoice, ColourFlag, Human};
 use settings_flags::SettingsFlags;
 
 pub use crate::deploy_templates::{DeployFile, DeployTemplateError, DeployTemplates};
-pub use crate::pins::{ProvingGroundPins, proving_ground_pins};
 pub use crate::plugin_suites::{EmbeddedPluginSuite, PluginSuiteLoadError, PluginSuites};
 pub use command_line::printed_command_line;
 pub use init::{StarterFile, Starters};
@@ -127,7 +126,7 @@ mod other_product;
 mod otlp;
 pub mod output;
 mod plugin;
-pub mod plugin_test;
+mod plugin_test;
 pub mod prompts;
 mod recipe;
 mod runs;

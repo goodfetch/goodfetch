@@ -802,7 +802,7 @@ pub fn lay_out_browser_entry(root: &Path, build: &str, used_at: &str) -> PathBuf
 ///
 /// # Panics
 ///
-/// When the test tool manifest lacks `proving_ground` or files cannot be written.
+/// When `pg_binary` cannot be read or cache files cannot be written.
 pub fn lay_out_proving_ground_entry(root: &Path, pg_binary: &Path, version: &str, seed: u64) {
     use sha2::{Digest as _, Sha256};
 

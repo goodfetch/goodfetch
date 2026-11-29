@@ -30,11 +30,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
-use goodfetch_collie::executable::plugin_test::{
-    prepare_proving_ground, run_suite_with_proving_ground,
-};
-use goodfetch_collie::executable::{PluginSuites, ProvingGroundPins};
-use goodfetch_conformance::PluginTarget;
+use goodfetch_collie::executable::PluginSuites;
 use goodfetch_engine::browser_cache::{
     BrowserCache, CacheError, CacheLocation, PROVING_GROUND, PROVING_GROUND_SEED, PinnedArtifact,
     Pins, content_digest,
@@ -50,7 +46,6 @@ use goodfetch_protocol::browser_cache::{
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
-use goodfetch_protocol::plugin::PluginManifest;
 use goodfetch_protocol::result_document::{LoadedDocument, Outcome, read as read_result_document};
 use goodfetch_test_support::{
     BROWSERS_PATH_VARIABLE, TestEnv, Tool, cli, lay_out_proving_ground_entry, real_time_runtime,
@@ -237,12 +232,17 @@ fn plugin_test_uses_proving_ground_from_goodfetch_browsers_path_without_download
     ));
 }
 
+struct MirrorPins {
+    binary: PinnedArtifact,
+    seed: PinnedArtifact,
+}
+
 fn mirror_pins(
     host: &str,
     stand_in: &StandIn,
     binary_bytes: &[u8],
     seed_bytes: &[u8],
-) -> (ProvingGroundPins, Fetching) {
+) -> (MirrorPins, Fetching) {
     let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
     let platform = host_platform();
     let bin_name = if cfg!(windows) {
@@ -263,7 +263,7 @@ fn mirror_pins(
     fs::write(seed_tmp.path().join("seed.txt"), seed_bytes).unwrap();
     let seed_tree = content_digest(seed_tmp.path()).unwrap();
 
-    let pins = ProvingGroundPins {
+    let pins = MirrorPins {
         binary: PinnedArtifact {
             id: ArtifactId {
                 kind: ArtifactKind::ProvingGround,
@@ -311,7 +311,7 @@ fn mirror_pins(
     (pins, fetching)
 }
 
-fn build_mirror_plugin_target(env: &TestEnv) -> PluginTarget {
+fn write_mirror_plugin_bundle(env: &TestEnv) -> std::path::PathBuf {
     let bundle = env.folder().join("mirror-plugin");
     fs::create_dir_all(&bundle).unwrap();
     let scripted = tools()
@@ -320,17 +320,7 @@ fn build_mirror_plugin_target(env: &TestEnv) -> PluginTarget {
         .unwrap()
         .to_owned();
     fs::copy(&scripted, bundle.join("store")).unwrap();
-    let manifest_text = json!({
-        "manifest_version": "0.1",
-        "name": "mirror-store",
-        "version": "1.0.0",
-        "kinds": ["sample_store"],
-        "protocol": { "min": "0.1", "max": "0.1" },
-        "entrypoint": "store",
-        "network_level": "none",
-    })
-    .to_string();
-    let manifest = PluginManifest::read(manifest_text.as_bytes()).unwrap();
+    write_local_manifest(&bundle, "mirror-store", "sample_store", "store");
     let script = json!({
         "hello": {
             "protocol_version": "0.1",
@@ -344,19 +334,12 @@ fn build_mirror_plugin_target(env: &TestEnv) -> PluginTarget {
         }
     });
     fs::write(bundle.join("script.json"), script.to_string()).unwrap();
-
-    PluginTarget {
-        manifest,
-        executable: bundle.join("store"),
-        arguments: Vec::new(),
-        environment: BTreeMap::new(),
-        folder: bundle,
-    }
+    bundle
 }
 
 fn assert_digest_mismatch(
     owner: &TaskOwner,
-    pins: &ProvingGroundPins,
+    artifact: &PinnedArtifact,
     pinned_by: &PinnedBy,
     fetching: &Fetching,
     expected_artifact: &str,
@@ -367,12 +350,12 @@ fn assert_digest_mismatch(
         owner.blocking_threads(),
     );
     let err = real_time_runtime()
-        .block_on(prepare_proving_ground(
-            &cache,
-            pins,
+        .block_on(cache.prepare(
+            artifact,
             pinned_by,
             fetching,
             Clock::system().timestamp(),
+            &mut |_| {},
         ))
         .err()
         .expect("wrong digest must fail");
@@ -389,9 +372,10 @@ fn assert_digest_mismatch(
 
 /// With an empty cache and a local pinned mirror, first use downloads both the
 /// Proving ground binary and seed, verifies both digests, runs the embedded
-/// suite locally, and a second use (or one after `browser install`) makes zero
-/// downloads; a wrong digest on either binary or seed is refused with
-/// `artifact_download_failed` (`digest_mismatch`) (ADRs 0033, 0043 and 0115).
+/// suite locally via `plugin test`, and a second use (or one after `browser
+/// install`) makes zero downloads; a wrong digest on either binary or seed is
+/// refused with `artifact_download_failed` (`digest_mismatch`) (ADRs 0033,
+/// 0043 and 0115).
 ///
 /// Covers: story:2-77, error:artifact_download_failed
 #[test]
@@ -409,25 +393,38 @@ fn first_use_downloads_proving_ground_binary_and_seed_and_refuses_wrong_digest()
         product_version: version,
     };
     let owner = TaskOwner::root(BlockingPolicy::Threads);
+    let cache_root = env.folder().join("mirror-cache");
     let cache = BrowserCache::new(
-        &CacheLocation::new(env.home(), None),
+        &CacheLocation::new(env.home(), Some(cache_root.clone())),
         owner.blocking_threads(),
     );
     let now = Clock::system().timestamp();
 
-    // 1. First use with empty cache downloads both binary and seed and runs locally.
-    let prepared = real_time_runtime()
-        .block_on(prepare_proving_ground(
-            &cache, &pins, &pinned_by, &fetching, now,
-        ))
+    // 1. First use with empty cache downloads both binary and seed, verifies digests,
+    //    and `plugin test` runs offline against that downloaded cache.
+    let bin_prepared = real_time_runtime()
+        .block_on(cache.prepare(&pins.binary, &pinned_by, &fetching, now, &mut |_| {}))
         .unwrap();
-    assert!(prepared.downloaded);
-    assert_eq!(prepared.seed, 212);
+    let seed_prepared = real_time_runtime()
+        .block_on(cache.prepare(&pins.seed, &pinned_by, &fetching, now, &mut |_| {}))
+        .unwrap();
+    assert!(bin_prepared.downloaded);
+    assert!(seed_prepared.downloaded);
+    drop((bin_prepared, seed_prepared));
 
-    let target = build_mirror_plugin_target(&env);
-    let document =
-        run_suite_with_proving_ground(PluginSuites::COLLIE, "sample_store", &target, &prepared)
-            .unwrap();
+    env.user_configuration("egress.offline = true\n");
+    let bundle = write_mirror_plugin_bundle(&env);
+    let output = cli(&env, COLLIE)
+        .args(["plugin", "test", bundle.to_str().unwrap(), "--json"])
+        .env(BROWSERS_PATH_VARIABLE, &cache_root)
+        .run()
+        .unwrap();
+    assert_eq!(output.exit, Some(0), "{output}");
+    let LoadedDocument::Conformance(document) =
+        read_result_document(output.stdout.as_bytes()).unwrap()
+    else {
+        panic!("expected conformance document: {}", output.stdout);
+    };
     assert_eq!(document.header().proving_ground.seed, 212);
     assert_eq!(
         document
@@ -438,19 +435,20 @@ fn first_use_downloads_proving_ground_binary_and_seed_and_refuses_wrong_digest()
             .outcome(),
         Outcome::Proved
     );
-    drop(prepared);
 
-    // 2. Second use (or after `browser install`) uses the cached copy without downloading.
-    let second = real_time_runtime()
-        .block_on(prepare_proving_ground(
-            &cache, &pins, &pinned_by, &fetching, now,
-        ))
+    // 2. Second use uses the cached copy without downloading.
+    let second_bin = real_time_runtime()
+        .block_on(cache.prepare(&pins.binary, &pinned_by, &fetching, now, &mut |_| {}))
         .unwrap();
-    assert!(!second.downloaded);
-    drop(second);
+    let second_seed = real_time_runtime()
+        .block_on(cache.prepare(&pins.seed, &pinned_by, &fetching, now, &mut |_| {}))
+        .unwrap();
+    assert!(!second_bin.downloaded);
+    assert!(!second_seed.downloaded);
+    drop((second_bin, second_seed));
 
     // 3. Pre-fetching via `BrowserCache::install` (what `browser install proving-ground` runs)
-    //    downloads both artifacts into a fresh cache so `prepare_proving_ground` makes no download.
+    //    downloads both artifacts into a fresh cache so subsequent prepare makes no download.
     let install_env = TestEnv::new();
     let install_cache = BrowserCache::new(
         &CacheLocation::new(install_env.home(), None),
@@ -469,34 +467,26 @@ fn first_use_downloads_proving_ground_binary_and_seed_and_refuses_wrong_digest()
             .iter()
             .all(|(_, o)| *o == InstallOutcome::Installed)
     );
-    let from_installed = real_time_runtime()
-        .block_on(prepare_proving_ground(
-            &install_cache,
-            &pins,
-            &pinned_by,
-            &fetching,
-            now,
-        ))
+    let from_installed_bin = real_time_runtime()
+        .block_on(install_cache.prepare(&pins.binary, &pinned_by, &fetching, now, &mut |_| {}))
         .unwrap();
-    assert!(!from_installed.downloaded);
-    drop(from_installed);
+    let from_installed_seed = real_time_runtime()
+        .block_on(install_cache.prepare(&pins.seed, &pinned_by, &fetching, now, &mut |_| {}))
+        .unwrap();
+    assert!(!from_installed_bin.downloaded);
+    assert!(!from_installed_seed.downloaded);
+    drop((from_installed_bin, from_installed_seed));
 
     // 4 & 5. Wrong digest on binary or seed is refused with `artifact_download_failed`.
-    let mut wrong_bin_pins = pins.clone();
-    wrong_bin_pins.binary.archive_digest = Some(Digest::of(b"tampered-binary"));
-    assert_digest_mismatch(
-        &owner,
-        &wrong_bin_pins,
-        &pinned_by,
-        &fetching,
-        PROVING_GROUND,
-    );
+    let mut wrong_bin = pins.binary.clone();
+    wrong_bin.archive_digest = Some(Digest::of(b"tampered-binary"));
+    assert_digest_mismatch(&owner, &wrong_bin, &pinned_by, &fetching, PROVING_GROUND);
 
-    let mut wrong_seed_pins = pins;
-    wrong_seed_pins.seed.archive_digest = Some(Digest::of(b"tampered-seed"));
+    let mut wrong_seed = pins.seed;
+    wrong_seed.archive_digest = Some(Digest::of(b"tampered-seed"));
     assert_digest_mismatch(
         &owner,
-        &wrong_seed_pins,
+        &wrong_seed,
         &pinned_by,
         &fetching,
         PROVING_GROUND_SEED,

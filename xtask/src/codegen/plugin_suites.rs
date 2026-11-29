@@ -148,3 +148,46 @@ fn emit_product(
     rs.push_str("])\n");
     out.insert(list_path.to_owned(), rs.into_bytes());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collie_excludes_foxhound_only_suites_while_foxhound_embeds_both() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let collie_dir = dir.path().join("conformance/collie-kind");
+        let foxhound_dir = dir.path().join("conformance/foxhound-kind");
+        std::fs::create_dir_all(&collie_dir).expect("mkdir collie");
+        std::fs::create_dir_all(&foxhound_dir).expect("mkdir foxhound");
+
+        std::fs::write(
+            collie_dir.join("cases.toml"),
+            "product = \"collie\"\nkind = \"sample_store\"\n",
+        )
+        .expect("write collie suite");
+        std::fs::write(
+            foxhound_dir.join("cases.toml"),
+            "product = \"foxhound\"\nkind = \"sink\"\n",
+        )
+        .expect("write foxhound suite");
+
+        let generated = files(dir.path()).expect("generate plugin suites");
+
+        assert!(generated.contains_key(&format!("{COLLIE_FOLDER}/collie-kind.toml.zst")));
+        assert!(!generated.contains_key(&format!("{COLLIE_FOLDER}/foxhound-kind.toml.zst")));
+        assert!(generated.contains_key(&format!("{FOXHOUND_FOLDER}/collie-kind.toml.zst")));
+        assert!(generated.contains_key(&format!("{FOXHOUND_FOLDER}/foxhound-kind.toml.zst")));
+
+        let collie_rs = std::str::from_utf8(generated.get(COLLIE_LIST).expect("collie rs"))
+            .expect("utf8 collie rs");
+        let foxhound_rs = std::str::from_utf8(generated.get(FOXHOUND_LIST).expect("foxhound rs"))
+            .expect("utf8 foxhound rs");
+
+        assert!(collie_rs.contains("kind: \"sample_store\""));
+        assert!(!collie_rs.contains("kind: \"sink\""));
+        assert!(!collie_rs.contains("foxhound-kind.toml.zst"));
+        assert!(foxhound_rs.contains("kind: \"sample_store\""));
+        assert!(foxhound_rs.contains("kind: \"sink\""));
+    }
+}

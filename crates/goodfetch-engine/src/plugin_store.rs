@@ -527,7 +527,17 @@ impl PluginStore {
         let _ = self;
         let path = conformance_file(bundle);
         let mut results: Vec<ConformanceResult> = match fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "overwriting unreadable Plugin conformance record",
+                    );
+                    Vec::new()
+                }
+            },
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };

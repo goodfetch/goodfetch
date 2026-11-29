@@ -160,7 +160,7 @@ how = "masked: the CLI prints what the engine's replies hold, masked by the RPC 
 [[writer]]
 path = "crates/goodfetch-collie/src/executable/plugin_test.rs"
 count = 1
-how = "holds no value: `plugin test --out` writes the conformance result document produced against the local Proving ground, no Run's value"
+how = "holds no value: unit-test shell fixture for Proving ground startup timeout/stderr (`plugin test --out` writes via `durable::replace`), no Run's value"
 
 [[writer]]
 path = "crates/goodfetch-collie/src/executable/service.rs"

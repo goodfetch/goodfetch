@@ -244,6 +244,14 @@ enum Present {
     Refused,
 }
 
+/// Shared outcome of locking an entry, hashing its `files/` tree against an
+/// expected digest, and updating `used_at`.
+enum VerifyOutcome {
+    Held(HeldArtifact),
+    Busy,
+    Mismatch(Option<BrowserCacheEntry>),
+}
+
 /// How an engine uses the Browser cache, which `browser_cache.read_only`
 /// chooses for a Run's launches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -487,26 +495,54 @@ impl BrowserCache {
         now: jiff::Timestamp,
     ) -> Result<Present, CacheError> {
         let folder = store::entry_folder(&self.root, &artifact.id);
-        let failed = CacheError::cache(&folder);
         let entry = match store::read_entry(&folder, &artifact.id) {
             Read::Absent => return Ok(Present::Missing),
             Read::Entry(entry) => Some(entry),
             Read::Unreadable => None,
         };
-        let lock = match store::lock_shared(&folder).map_err(failed)? {
+        match self.verify_and_hold(&folder, entry, artifact.digest, now)? {
+            VerifyOutcome::Held(held) => Ok(Present::Held(held)),
+            VerifyOutcome::Busy => Ok(Present::Missing),
+            VerifyOutcome::Mismatch(entry) => {
+                if entry.is_none() || !self.writes() {
+                    tracing::warn!(
+                        folder = %folder.display(),
+                        "a build in the Browser cache does not have its pinned digest, and cannot be removed",
+                    );
+                    return Ok(Present::Refused);
+                }
+                tracing::warn!(
+                    folder = %folder.display(),
+                    "a build in the Browser cache does not have its pinned digest: removing it",
+                );
+                store::delete(&self.root, &folder, None).map_err(CacheError::cache(&folder))?;
+                Ok(Present::Missing)
+            }
+        }
+    }
+
+    fn verify_and_hold(
+        &self,
+        folder: &Path,
+        entry: Option<BrowserCacheEntry>,
+        expected: Digest,
+        now: jiff::Timestamp,
+    ) -> Result<VerifyOutcome, CacheError> {
+        let failed = CacheError::cache(folder);
+        let lock = match store::lock_shared(folder).map_err(failed)? {
             Locking::Taken(lock) => Some(lock),
             // A deletion holds it: the build is on its way out.
-            Locking::Held => return Ok(Present::Missing),
+            Locking::Held => return Ok(VerifyOutcome::Busy),
             Locking::Missing => None,
         };
-        let files = store::files(&folder);
+        let files = store::files(folder);
         // A tree it cannot read now is no tampered one: it stays.
         let digest = if files.is_dir() {
             Some(content_digest(&files).map_err(CacheError::cache(&files))?)
         } else {
             None
         };
-        if digest == Some(artifact.digest) {
+        if digest == Some(expected) {
             if let Some(mut entry) = entry
                 && self.writes()
             {
@@ -514,7 +550,7 @@ impl BrowserCache {
                 // A launch still runs when its use cannot be recorded; the
                 // clean-up then counts the build unused since its last
                 // recorded use.
-                if let Err(error) = store::write_entry(&folder, &entry) {
+                if let Err(error) = store::write_entry(folder, &entry) {
                     tracing::warn!(
                         folder = %folder.display(),
                         %error,
@@ -522,25 +558,13 @@ impl BrowserCache {
                     );
                 }
             }
-            return Ok(Present::Held(HeldArtifact {
-                folder,
+            return Ok(VerifyOutcome::Held(HeldArtifact {
+                folder: folder.to_path_buf(),
                 _lock: lock,
             }));
         }
         drop(lock);
-        if entry.is_none() || !self.writes() {
-            tracing::warn!(
-                folder = %folder.display(),
-                "a build in the Browser cache does not have its pinned digest, and cannot be removed",
-            );
-            return Ok(Present::Refused);
-        }
-        tracing::warn!(
-            folder = %folder.display(),
-            "a build in the Browser cache does not have its pinned digest: removing it",
-        );
-        store::delete(&self.root, &folder, None).map_err(CacheError::cache(&folder))?;
-        Ok(Present::Missing)
+        Ok(VerifyOutcome::Mismatch(entry))
     }
 
     /// The artifact `id` when the cache holds a self-consistent entry for it
@@ -565,40 +589,16 @@ impl BrowserCache {
         self.blocking
             .run(move || {
                 let folder = store::entry_folder(&cache.root, &id);
-                let failed = CacheError::cache(&folder);
-                let Read::Entry(mut entry) = store::read_entry(&folder, &id) else {
+                let Read::Entry(entry) = store::read_entry(&folder, &id) else {
                     return Ok(None);
                 };
                 let Ok(expected) = entry.digest.parse::<Digest>() else {
                     return Ok(None);
                 };
-                let lock = match store::lock_shared(&folder).map_err(failed)? {
-                    Locking::Taken(lock) => Some(lock),
-                    Locking::Held => return Ok(None),
-                    Locking::Missing => None,
-                };
-                let files = store::files(&folder);
-                if !files.is_dir() {
-                    return Ok(None);
+                match cache.verify_and_hold(&folder, Some(entry), expected, now)? {
+                    VerifyOutcome::Held(held) => Ok(Some(held)),
+                    VerifyOutcome::Busy | VerifyOutcome::Mismatch(_) => Ok(None),
                 }
-                let actual = content_digest(&files).map_err(CacheError::cache(&files))?;
-                if actual != expected {
-                    return Ok(None);
-                }
-                if cache.writes() {
-                    entry.used_at = SystemTime::from(now);
-                    if let Err(error) = store::write_entry(&folder, &entry) {
-                        tracing::warn!(
-                            folder = %folder.display(),
-                            %error,
-                            "the use of a prepared build in the Browser cache could not be recorded",
-                        );
-                    }
-                }
-                Ok(Some(HeldArtifact {
-                    folder,
-                    _lock: lock,
-                }))
             })
             .await
     }

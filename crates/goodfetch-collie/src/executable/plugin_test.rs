@@ -13,15 +13,12 @@
 //! When the target is an installed Plugin from the Plugin store, its latest
 //! suite result (with each declared capability's `proved`, `unproved` or
 //! `failed` outcome) is recorded beside the bundle so `plugin list` shows it.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "plugin test runs on its own CLI command thread, outside any engine async worker, starting the local Proving ground child process and reading manifest files"
-)]
 
 use std::collections::BTreeMap;
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::time::Duration;
 
 use goodfetch_conformance::{
     PluginSuite, PluginSuiteError, PluginTarget, ProvingGround, run_plugin_suite,
@@ -30,7 +27,7 @@ use goodfetch_engine::browser_cache::{BrowserCache, CacheError, HeldArtifact};
 use goodfetch_engine::pinned_download::Fetching;
 use goodfetch_engine::plugin_store::{PluginStore, StoreError};
 use goodfetch_engine::settings::Resolved;
-use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_engine::tasks::{BlockingPolicy, BlockingThreads, TaskOwner};
 use goodfetch_engine::{Identity, Requested};
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::catalog::Product;
@@ -67,76 +64,55 @@ pub(super) struct Options {
 
 /// The Proving ground binary and seed ready to run locally, holding shared
 /// Browser cache locks until dropped so clean-up cannot remove them mid-run.
-pub struct PreparedProvingGround {
+struct PreparedProvingGround {
     /// Path to the verified `goodfetch-proving-ground[.exe]` executable.
-    pub executable: PathBuf,
+    executable: PathBuf,
     /// The pinned decimal seed read from the verified seed artifact.
-    pub seed: u64,
-    /// Whether either the binary or seed was downloaded into the cache now.
-    pub downloaded: bool,
+    seed: u64,
     _held: Vec<HeldArtifact>,
 }
 
 /// Prepares the Proving ground executable and seed artifacts in `cache`
 /// according to `pins` (ADRs 0025, 0033, 0043 and 0115; issue 212).
-///
-/// - When already present in `cache` (e.g. via `GOODFETCH_BROWSERS_PATH` or
-///   `browser install proving-ground`), uses the verified cached copy without
-///   any download (`downloaded == false`).
-/// - When absent and `fetching.offline` is set, returns `CacheError::Offline`
-///   (`artifact_unavailable_offline`, `retryable: false`).
-/// - When absent and online with digest-pinned `archive_digest`s, downloads
-///   both the binary and seed from their pinned URLs (or below
-///   `browser.mirror`), verifies both digests, and commits them to `cache`.
-/// - When a pin has no published `archive_digest` yet (pre-release dev build),
-///   accepts a self-consistent prepared entry in `cache` (whose `entry.json`
-///   digest matches `content_digest(files/)`) without downloading, and never
-///   downloads unverified bytes.
-///
-/// # Errors
-///
-/// Returns [`CacheError`] when offline, when a download or digest check fails,
-/// when the cache is read-only/unpinned, or when the seed file is unreadable.
-///
-/// # Cancel safety
-///
-/// Dropping the future leaves no partial entry in `cache`.
-pub async fn prepare_proving_ground(
+async fn prepare_proving_ground(
     cache: &BrowserCache,
+    blocking: &BlockingThreads,
     pins: &ProvingGroundPins,
     pinned_by: &PinnedBy,
     fetching: &Fetching,
     now: jiff::Timestamp,
 ) -> Result<PreparedProvingGround, CacheError> {
-    let (binary_held, binary_downloaded) =
-        prepare_one(cache, &pins.binary, pinned_by, fetching, now).await?;
-    let (seed_held, seed_downloaded) =
-        prepare_one(cache, &pins.seed, pinned_by, fetching, now).await?;
+    let binary_held = prepare_one(cache, &pins.binary, pinned_by, fetching, now).await?;
+    let seed_held = prepare_one(cache, &pins.seed, pinned_by, fetching, now).await?;
 
     let binary_name = url_file_name(&pins.binary.url, default_binary_name());
     let executable = binary_held.files().join(&binary_name);
     let seed_name = url_file_name(&pins.seed.url, "seed.txt");
     let seed_path = seed_held.files().join(&seed_name);
-    let seed_text = std::fs::read_to_string(&seed_path).map_err(|source| CacheError::Cache {
-        path: seed_path.clone(),
-        source,
-    })?;
-    let seed: u64 = seed_text
-        .trim()
-        .parse()
-        .map_err(|error| CacheError::Cache {
-            path: seed_path,
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("the Proving ground seed file is not an unsigned integer: {error}"),
-            ),
-        })?;
+    let seed = blocking.run(move || read_seed_file(&seed_path)).await?;
 
     Ok(PreparedProvingGround {
         executable,
         seed,
-        downloaded: binary_downloaded || seed_downloaded,
         _held: vec![binary_held, seed_held],
+    })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on BlockingThreads, off any async worker"
+)]
+fn read_seed_file(seed_path: &Path) -> Result<u64, CacheError> {
+    let seed_text = std::fs::read_to_string(seed_path).map_err(|source| CacheError::Cache {
+        path: seed_path.to_path_buf(),
+        source,
+    })?;
+    seed_text.trim().parse().map_err(|error| CacheError::Cache {
+        path: seed_path.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the Proving ground seed file is not an unsigned integer: {error}"),
+        ),
     })
 }
 
@@ -146,11 +122,11 @@ async fn prepare_one(
     pinned_by: &PinnedBy,
     fetching: &Fetching,
     now: jiff::Timestamp,
-) -> Result<(HeldArtifact, bool), CacheError> {
+) -> Result<HeldArtifact, CacheError> {
     if pin.archive_digest.is_none()
         && let Some(held) = cache.find_prepared(&pin.id, now).await?
     {
-        return Ok((held, false));
+        return Ok(held);
     }
     let prepared = cache
         .prepare(pin, pinned_by, fetching, now, &mut |progress| {
@@ -162,7 +138,7 @@ async fn prepare_one(
             );
         })
         .await?;
-    Ok((prepared.artifact, prepared.downloaded))
+    Ok(prepared.artifact)
 }
 
 fn default_binary_name() -> &'static str {
@@ -179,49 +155,6 @@ fn url_file_name(url: &str, fallback: &str) -> String {
         .filter(|segment| !segment.is_empty())
         .unwrap_or(fallback)
         .to_owned()
-}
-
-/// Runs a Plugin conformance suite from the embedded `suites` using a
-/// prepared `proving_ground` and returns the resulting [`ConformanceDocument`].
-///
-/// # Errors
-///
-/// Returns an error string when starting the local Proving ground fails or
-/// [`PluginSuiteError`] when running the suite fails.
-pub fn run_suite_with_proving_ground(
-    suites: PluginSuites,
-    kind: &str,
-    target: &PluginTarget,
-    proving_ground: &PreparedProvingGround,
-) -> Result<ConformanceDocument, SuiteRunError> {
-    let suite = suites
-        .load(kind)
-        .map_err(|error| SuiteRunError::Load(error.to_string()))?
-        .ok_or_else(|| SuiteRunError::NoSuite(kind.to_owned()))?;
-    let running = RunningProvingGround::start(&proving_ground.executable, proving_ground.seed)
-        .map_err(SuiteRunError::StartProvingGround)?;
-    let endpoint = ProvingGround::local(&running.address);
-    let document = run_plugin_suite(&suite, target, &endpoint).map_err(SuiteRunError::Suite)?;
-    drop(running);
-    Ok(document)
-}
-
-/// Why running an embedded Plugin conformance suite failed.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum SuiteRunError {
-    /// Decompressing or parsing the embedded suite failed.
-    #[error("{0}")]
-    Load(String),
-    /// This Product carries no embedded conformance suite for the Plugin kind.
-    #[error("no conformance suite is embedded for Plugin kind `{0}`")]
-    NoSuite(String),
-    /// Starting the local Proving ground failed.
-    #[error("the local Proving ground failed to start: {0}")]
-    StartProvingGround(String),
-    /// The conformance harness refused or failed to run the suite.
-    #[error(transparent)]
-    Suite(#[from] PluginSuiteError),
 }
 
 /// Runs `plugin test` from the CLI.
@@ -334,7 +267,8 @@ fn prepare_for_cli(
     };
     let pins = proving_ground_pins(&identity.product_version);
     let owner = TaskOwner::root(BlockingPolicy::Threads);
-    let cache = BrowserCache::new(&machine.cache_location(), owner.blocking_threads());
+    let blocking = owner.blocking_threads();
+    let cache = BrowserCache::new(&machine.cache_location(), blocking.clone());
     let now = machine.clock.timestamp();
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()
@@ -350,7 +284,7 @@ fn prepare_for_cli(
     runtime
         .block_on(async {
             let fetching = Fetching::of(settings, machine.clock, &owner).await;
-            prepare_proving_ground(&cache, &pins, &pinned_by, &fetching, now).await
+            prepare_proving_ground(&cache, &blocking, &pins, &pinned_by, &fetching, now).await
         })
         .map_err(|error| output::fail(error.to_call_error().to_error_object(), None, json, human))
 }
@@ -359,7 +293,7 @@ fn write_result_file(path: &Path, written: &ResultDocument) -> Result<(), String
     let mut bytes = serde_json::to_vec_pretty(written)
         .map_err(|error| format!("could not serialize conformance document: {error}"))?;
     bytes.push(b'\n');
-    std::fs::write(path, bytes)
+    goodfetch_engine::durable::replace(path, &bytes)
         .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
@@ -386,7 +320,7 @@ fn summary_outcome(document: &ConformanceDocument) -> Outcome {
 /// Converts a [`ConformanceDocument`] into the [`ConformanceResult`] persisted
 /// in the Plugin store and reported by `plugin list` (ADR 0033, issue 212).
 #[must_use]
-pub fn conformance_result_of(
+fn conformance_result_of(
     document: &ConformanceDocument,
     engine_version: &str,
 ) -> ConformanceResult {
@@ -484,6 +418,10 @@ fn resolve_target(
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CLI manifest reading runs synchronously on the command thread, outside any async worker"
+)]
 fn read_local_manifest(path: &Path) -> Result<PluginManifest, (ProtocolFailure, String)> {
     let json = std::fs::read(path).map_err(|error| {
         (
@@ -690,6 +628,13 @@ struct ServeLine {
     address: String,
 }
 
+/// Maximum wait for `goodfetch-proving-ground serve` to print its listening
+/// address JSON line on stdout.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum stderr bytes captured into startup diagnostics.
+const MAX_STDERR_BYTES: u64 = 4096;
+
 /// A local `goodfetch-proving-ground serve` child process, always terminated
 /// and reaped on drop so no orphaned Proving ground survives `plugin test`.
 struct RunningProvingGround {
@@ -699,6 +644,20 @@ struct RunningProvingGround {
 
 impl RunningProvingGround {
     fn start(executable: &Path, seed: u64) -> Result<Self, String> {
+        Self::start_with_timeout(executable, seed, STARTUP_TIMEOUT)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawns the local Proving ground child process synchronously on the CLI command thread, outside any async worker"
+    )]
+    fn start_with_timeout(executable: &Path, seed: u64, timeout: Duration) -> Result<Self, String> {
+        let mut stderr_file = tempfile::tempfile()
+            .map_err(|error| format!("cannot allocate stderr capture file: {error}"))?;
+        let stderr_stdio = stderr_file
+            .try_clone()
+            .map_err(|error| format!("cannot clone stderr capture file: {error}"))?;
+
         let mut child = Command::new(executable)
             .args([
                 "serve",
@@ -713,7 +672,7 @@ impl RunningProvingGround {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(stderr_stdio))
             .spawn()
             .map_err(|error| format!("cannot start {}: {error}", executable.display()))?;
         let Some(stdout) = child.stdout.take() else {
@@ -721,19 +680,61 @@ impl RunningProvingGround {
             let _ = child.wait();
             return Err("the Proving ground had no stdout".to_owned());
         };
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        if let Err(error) = reader.read_line(&mut line) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "could not read the Proving ground startup line: {error}"
-            ));
-        }
+        let runtime = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                let _ = child.kill();
+                let _ = child.wait();
+                format!("the Tokio runtime could not start: {error}")
+            })?;
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let blocking = owner.blocking_threads();
+        let line_result = runtime.block_on(async {
+            let read_future = blocking.run(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader.read_line(&mut line).map(|_| line)
+            });
+            let result = tokio::time::timeout(timeout, read_future).await;
+            if result.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            owner.stop().await;
+            result
+        });
+
+        let line = match line_result {
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stderr = read_captured_stderr(&mut stderr_file);
+                return Err(format_startup_error(
+                    &format!("could not read the Proving ground startup line: {error}"),
+                    &stderr,
+                ));
+            }
+            Err(_) => {
+                let stderr = read_captured_stderr(&mut stderr_file);
+                return Err(format_startup_error(
+                    &format!(
+                        "the Proving ground did not report its address within {}s",
+                        timeout.as_secs_f64()
+                    ),
+                    &stderr,
+                ));
+            }
+        };
         let parsed: ServeLine = serde_json::from_str(line.trim()).map_err(|error| {
             let _ = child.kill();
             let _ = child.wait();
-            format!("the Proving ground printed an invalid startup line ({error}): {line:?}")
+            let stderr = read_captured_stderr(&mut stderr_file);
+            format_startup_error(
+                &format!("the Proving ground printed an invalid startup line ({error}): {line:?}"),
+                &stderr,
+            )
         })?;
         Ok(Self {
             address: parsed.address,
@@ -742,9 +743,74 @@ impl RunningProvingGround {
     }
 }
 
+fn read_captured_stderr(file: &mut std::fs::File) -> String {
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    let _ = file.take(MAX_STDERR_BYTES).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
+fn format_startup_error(message: &str, stderr: &str) -> String {
+    if stderr.is_empty() {
+        message.to_owned()
+    } else {
+        format!("{message}; stderr: {stderr}")
+    }
+}
+
 impl Drop for RunningProvingGround {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test writes temporary shell fixtures synchronously outside any async worker"
+    )]
+    fn running_proving_ground_captures_stderr_and_enforces_startup_timeout() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let write_exec = |path: &Path, script: &str| {
+            std::fs::write(path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Early exit with stderr diagnostic is surfaced in the error message.
+        let failing = dir.path().join("fail-pg");
+        write_exec(&failing, "#!/bin/sh\necho 'boom on stderr' >&2\nexit 1\n");
+        let err = RunningProvingGround::start_with_timeout(&failing, 1, Duration::from_secs(2))
+            .err()
+            .expect("failing child must error");
+        assert!(
+            err.contains("boom on stderr"),
+            "expected stderr diagnostic in error, got: {err}"
+        );
+
+        // 2. Stalled child that never prints a startup line times out and is killed.
+        let stalled = dir.path().join("stall-pg");
+        write_exec(&stalled, "#!/bin/sh\necho 'still booting' >&2\nsleep 30\n");
+        let err = RunningProvingGround::start_with_timeout(&stalled, 1, Duration::from_millis(150))
+            .err()
+            .expect("stalled child must time out");
+        assert!(
+            err.contains("did not report its address"),
+            "expected timeout message, got: {err}"
+        );
+        assert!(
+            err.contains("still booting"),
+            "expected captured stderr on timeout, got: {err}"
+        );
     }
 }

@@ -31,12 +31,12 @@ use serde_json::Value;
 /// The Proving ground binary and seed artifacts pinned by this Product version
 /// (ADRs 0025, 0033 and 0043; issue 212).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProvingGroundPins {
+pub(crate) struct ProvingGroundPins {
     /// The Proving ground executable (`goodfetch-proving-ground[.exe]`).
-    pub binary: PinnedArtifact,
+    pub(crate) binary: PinnedArtifact,
     /// The Proving ground seed file (`seed.txt`) whose decimal integer seeds
     /// `goodfetch-proving-ground serve --seed <seed>`.
-    pub seed: PinnedArtifact,
+    pub(crate) seed: PinnedArtifact,
 }
 
 /// The default Proving ground binary and seed pins for `version` on the current
@@ -46,7 +46,7 @@ pub struct ProvingGroundPins {
 /// `egress.offline` still refuses a missing copy with
 /// `artifact_unavailable_offline`.
 #[must_use]
-pub fn proving_ground_pins(version: &ProductVersion) -> ProvingGroundPins {
+pub(crate) fn proving_ground_pins(version: &ProductVersion) -> ProvingGroundPins {
     let platform = host_platform();
     let suffix = if cfg!(windows) { ".exe" } else { "" };
     let binary_name = format!("goodfetch-proving-ground{suffix}");

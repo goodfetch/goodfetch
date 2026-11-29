@@ -26118,8 +26118,7 @@
             "run_state",
             "run_trace",
             "sink_delivery",
-            "usage_charge",
-            "working_copy_update"
+            "usage_charge"
           ]
         },
         {
@@ -26151,8 +26150,6 @@
             "delegation_transactions",
             "delegations",
             "detection_reads",
-            "document_encodes",
-            "document_loads",
             "document_worlds",
             "due_window_reads",
             "effect_syncs",
@@ -26178,7 +26175,6 @@
             "log_transactions",
             "matches",
             "meminfo_opens",
-            "merge_round_trips",
             "messages_no_hook",
             "opening_commands",
             "opens",
@@ -26193,7 +26189,6 @@
             "plugin_serializations",
             "politeness_read_round_trips",
             "pool_walks",
-            "prepares",
             "press_commands",
             "process_reads",
             "provenance_entries",

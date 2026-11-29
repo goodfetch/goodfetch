@@ -102,6 +102,9 @@ pub struct TestEnv {
     /// Whether its teardown also stops each process running from its home
     /// and fails the test for it: [`TestEnv::fail_on_processes_from_home`].
     checks_home: Cell<bool>,
+    /// Whether a failed test removes its folder on teardown instead of keeping
+    /// it (`GOODFETCH_TEST_DROP_KEPT_FOLDER`, set by `ci/mutants.sh`).
+    drop_kept_folder: bool,
     record: Option<ExerciseRecord>,
 }
 
@@ -265,6 +268,7 @@ impl TestEnv {
             names: Cell::new(0),
             processes: ProcessTracker::default(),
             checks_home: Cell::new(false),
+            drop_kept_folder: variables.drop_kept_folder(),
             record,
         })
     }
@@ -613,7 +617,9 @@ impl Drop for TestEnv {
         if let Err(error) = recorded
             && !panicking
         {
-            self.folder.disable_cleanup(true);
+            if !self.drop_kept_folder {
+                self.folder.disable_cleanup(true);
+            }
             panic!(
                 "the test's exercise record cannot take the logs of {}: {error}",
                 self.home.display()
@@ -623,7 +629,9 @@ impl Drop for TestEnv {
             Ok(dumps) => dumps,
             Err(_) if panicking => Vec::new(),
             Err(error) => {
-                self.folder.disable_cleanup(true);
+                if !self.drop_kept_folder {
+                    self.folder.disable_cleanup(true);
+                }
                 panic!(
                     "the test's crash-dump folder {} cannot be listed: {error}",
                     self.crash_dumps.display()
@@ -633,7 +641,7 @@ impl Drop for TestEnv {
         if !panicking && alive.is_empty() && dumps.is_empty() {
             return;
         }
-        let kept = self.kept_folder();
+        let kept = (!self.drop_kept_folder).then(|| self.kept_folder());
         let alive = ProcessesAlive { programs: alive };
         let dumps = CrashDumps { dumps };
         #[expect(
@@ -641,7 +649,9 @@ impl Drop for TestEnv {
             reason = "a failed test lists its kept folder and the failure's reasons, since a typed panic payload prints none (ADRs 0062 and 0069)"
         )]
         {
-            eprintln!("goodfetch-test-folder-kept={}", kept.display());
+            if let Some(kept) = kept {
+                eprintln!("goodfetch-test-folder-kept={}", kept.display());
+            }
             if !alive.programs.is_empty() {
                 eprintln!("{alive}");
             }

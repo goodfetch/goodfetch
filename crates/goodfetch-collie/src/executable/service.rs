@@ -59,7 +59,7 @@ pub(super) fn install(machine: &Machine<'_>, json: bool, human: &Human) -> ExitC
                         stopped.live_runs
                     ));
                 }
-                output::line(&describe(&service));
+                output::line(&super::daemon::describe_service(&service));
             }
             ExitCode::SUCCESS
         }
@@ -131,26 +131,6 @@ pub(super) fn http_listener_token(machine: &Machine<'_>, json: bool, human: &Hum
         output::line(&token);
     }
     ExitCode::SUCCESS
-}
-
-/// What `daemon status` says of `service`.
-pub(super) fn describe(service: &InstalledService) -> String {
-    match (&service.socket, service.manager) {
-        (Some(socket), ServiceManager::Launchd) => format!(
-            "Installed as the launch agent {}: the first connection to {} starts the Daemon",
-            service.name,
-            socket.display()
-        ),
-        (Some(socket), _) => format!(
-            "Installed as the systemd user units {}: the first connection to {} starts the Daemon",
-            service.name,
-            socket.display()
-        ),
-        (None, _) => format!(
-            "Installed as the logon task {}, which starts the Daemon at each logon",
-            service.name
-        ),
-    }
 }
 
 fn installed(machine: &Machine<'_>) -> Result<(InstalledService, Option<DaemonStopping>), Failure> {

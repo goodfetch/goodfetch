@@ -8,12 +8,7 @@
 //! Each Session holds a local address, so its lookups take the engine's
 //! own resolver on every OS (ADR 0044), and each name declares a TTL, so
 //! an answer kept is not asked again.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a loopback listener bound and closed on the test's thread, as an address nothing answers on, never an async worker (ADR 0060)"
-)]
-
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use goodfetch_engine::dns::{HostMapping, ResolverConfiguration};
 use goodfetch_engine::egress::Policy;
@@ -25,6 +20,7 @@ use goodfetch_page::ProxyRoute;
 use goodfetch_test_support::{ProvingGround, TestEnv};
 use rstest::rstest;
 use serde_json::Value;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use url::Url;
 
 use crate::{Stack, running_clock_runtime};
@@ -159,15 +155,21 @@ fn refused_twice(
 }
 
 /// A name answering only an address nothing listens on, kept for a
-/// minute, and the URL of that address's port under it.
-fn refusing(proving_ground: &ProvingGround) -> (String, String) {
-    let refusing = {
-        let listener = TcpListener::bind((proving_ground.address().ip(), 0)).unwrap();
-        listener.local_addr().unwrap()
-    };
+/// minute, the URL of that address's port under it, and the bound
+/// non-listening socket holding the port so no other test can bind it.
+fn refusing(proving_ground: &ProvingGround) -> (String, String, Socket) {
+    let address = SocketAddr::new(proving_ground.address().ip(), 0);
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )
+    .unwrap();
+    socket.bind(&SockAddr::from(address)).unwrap();
+    let refusing = socket.local_addr().unwrap().as_socket().unwrap();
     let name = kept_name(refusing.ip());
     let url = format!("http://{name}:{}/", refusing.port());
-    (name, url)
+    (name, url, socket)
 }
 
 /// A host whose every address refused the first connection is looked up
@@ -178,7 +180,7 @@ fn a_host_whose_every_address_refused_is_looked_up_again_on_the_next_connection(
 ) {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let (name, url) = refusing(&proving_ground);
+    let (name, url, _refusing) = refusing(&proving_ground);
 
     let (sends, asked) = refused_twice(stack, &proving_ground, None, &url, &name);
 
@@ -195,7 +197,7 @@ fn a_proxy_whose_every_address_refused_is_looked_up_again_on_the_next_connection
 ) {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let (name, proxy) = refusing(&proving_ground);
+    let (name, proxy, _refusing) = refusing(&proving_ground);
     let route = ProxyRoute {
         url: proxy,
         credentials: None,

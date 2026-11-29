@@ -105,6 +105,12 @@ impl Error {
         self.text("fix")
     }
 
+    /// A string detail field by its wire key, when present.
+    #[must_use]
+    pub(crate) fn detail_text(&self, key: &str) -> Option<&str> {
+        self.text(key)
+    }
+
     /// The same failure whose `fix` is `fix`, as an SDK that knows more
     /// of the remedy than the engine words it, such as the refusal of a
     /// Daemon that cannot hand over (ADR 0098).

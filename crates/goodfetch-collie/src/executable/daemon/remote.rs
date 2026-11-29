@@ -8,13 +8,14 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
+use goodfetch_collie_client::transport::ExposedDaemon;
 use goodfetch_engine::run::local_settings_error;
 use goodfetch_engine::settings::{SettingsError, deployment_variable};
 use goodfetch_protocol::daemon::{DaemonEndpoint, DaemonToken};
 use goodfetch_protocol::jsonrpc::ErrorObject;
 use goodfetch_protocol::settings::{TOKEN_VARIABLE, URL_VARIABLE};
 
-use crate::engine_choice::{ca_file_of, parse_remote_url};
+use crate::engine_choice::ca_file_of;
 use crate::executable::link::DaemonTarget;
 
 use super::{Machine, Reach};
@@ -63,12 +64,12 @@ impl Machine<'_> {
 }
 
 /// Parses `url`, a `GOODFETCH_URL`, using the shared remote-URL parser
-/// (`crate::engine_choice::parse_remote_url`): `wss://<host>[:<port>]` (default
+/// (`ExposedDaemon::parse_remote_url`): `wss://<host>[:<port>]` (default
 /// port 443) or loopback `ws://<address>:<port>`. The CLI reaches the Daemon
 /// with newline-delimited JSON-RPC, which an Exposed Daemon serves beside
 /// WebSocket on the same plain or TLS listener (ADR 0049).
 fn remote_target(url: &str, ca_file: Option<PathBuf>) -> Result<DaemonTarget, String> {
-    let exposed = parse_remote_url(url, ca_file).map_err(|error| {
+    let exposed = ExposedDaemon::parse_remote_url(url, ca_file).map_err(|error| {
         if error.shown {
             format!("`{url}` {}", error.why)
         } else {

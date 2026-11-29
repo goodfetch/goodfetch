@@ -34,9 +34,11 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures_util::StreamExt as _;
+use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::events::{EVENTS, EventBatch, EventEnvelope, Position};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -44,7 +46,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::error::Error;
 use crate::logging;
 use crate::published::{CREDITS, Interest, Membership, Published, REGRANT, Received, Taken};
-use crate::rpc::{Heard, Outgoing, Sender};
+use crate::rpc::{Heard, Outgoing, OutgoingParams, RedirectedStream, Sender};
 use crate::trace_context;
 pub(crate) use opened::Opens;
 use opened::{Opened, Opening};
@@ -107,6 +109,15 @@ struct Flow {
     refused: Option<Error>,
     sender: Sender,
     source: Source,
+    /// Saved `(method, params)` for a single `run_moved` redirect before any
+    /// item is received (ADR 0055); `None` on non-daemon connections, after
+    /// the first notification, or once a redirect has been attempted.
+    redirect: Option<(Arc<str>, Arc<Value>)>,
+    /// In-flight single-hop redirect opening a temporary WebSocket stream.
+    redirecting: Option<oneshot::Receiver<Result<RedirectedStream, Error>>>,
+    /// Whether `sender` is a temporary redirected sender that this stream owns
+    /// and must close when it ends or drops.
+    owns_sender: bool,
 }
 
 /// The batches a stream's own call streams.
@@ -340,18 +351,28 @@ impl Flow {
         source: Source,
     ) -> Self {
         let (reply, replied) = oneshot::channel();
+        let streams_itself = matches!(source, Source::Own(_));
+        let mut redirect = None;
         let refused = match params {
             Ok(mut params) => {
                 trace_context::carry(&mut params, sender.trace_context());
+                let method_arc: Arc<str> = Arc::from(method);
+                let call_params = if streams_itself && sender.redirector().is_some() {
+                    let shared = Arc::new(params);
+                    redirect = Some((Arc::clone(&method_arc), Arc::clone(&shared)));
+                    OutgoingParams::Shared(shared)
+                } else {
+                    OutgoingParams::Owned(params)
+                };
                 sender.call(Outgoing {
-                    method: method.to_owned(),
-                    params,
+                    method: method_arc,
+                    params: call_params,
                     timeout: None,
                     reply,
                     notified: Some(notified),
                     // A published stream's events come on the Connection's
                     // event stream, its call only arming them.
-                    streams_itself: matches!(source, Source::Own(_)),
+                    streams_itself,
                 });
                 None
             }
@@ -366,6 +387,9 @@ impl Flow {
             refused,
             sender,
             source,
+            redirect,
+            redirecting: None,
+            owns_sender: false,
         }
     }
 
@@ -451,11 +475,37 @@ impl Flow {
         &mut self,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<EventEnvelope, Error>>> {
-        let Source::Own(batches) = &mut self.source else {
+        if !matches!(self.source, Source::Own(_)) {
             return Poll::Ready(None);
-        };
+        }
         loop {
-            if let Some(envelope) = batches.waiting.pop_front() {
+            if let Some(rx) = self.redirecting.as_mut() {
+                match Pin::new(rx).poll(context) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(Ok(redirected))) => {
+                        self.redirecting = None;
+                        self.sender = redirected.sender;
+                        self.heard = redirected.heard;
+                        self.reply = Some(redirected.reply);
+                        self.id = None;
+                        self.owns_sender = true;
+                        continue;
+                    }
+                    Poll::Ready(Ok(Err(error))) => {
+                        self.redirecting = None;
+                        self.ended = true;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.redirecting = None;
+                        self.ended = true;
+                        return Poll::Ready(Some(Err(Error::closed())));
+                    }
+                }
+            }
+            if let Source::Own(batches) = &mut self.source
+                && let Some(envelope) = batches.waiting.pop_front()
+            {
                 return Poll::Ready(Some(Ok(envelope)));
             }
             match self.heard.poll_recv(context) {
@@ -466,31 +516,43 @@ impl Flow {
                     credit(&self.sender, self.id, CREDITS);
                 }
                 Poll::Ready(Some(Heard::Notified { method, params })) if method == EVENTS => {
-                    match serde_json::from_value::<EventBatch>(params) {
-                        Ok(batch) => batches.waiting.extend(batch.events),
-                        Err(error) => tracing::debug!(
-                            target: logging::CLIENT,
-                            %error,
-                            "a batch of events that is no batch"
-                        ),
+                    self.redirect = None;
+                    if let Source::Own(batches) = &mut self.source {
+                        match serde_json::from_value::<EventBatch>(params) {
+                            Ok(batch) => batches.waiting.extend(batch.events),
+                            Err(error) => tracing::debug!(
+                                target: logging::CLIENT,
+                                %error,
+                                "a batch of events that is no batch"
+                            ),
+                        }
                     }
                 }
                 // A sequence's item, one in each notification of its own
                 // name, as `run.records`'s `$/record`.
                 Poll::Ready(Some(Heard::Notified { method, params })) if method == self.event => {
-                    batches.waiting.push_back(EventEnvelope {
-                        position: Position::default(),
-                        event: method,
-                        data: params,
-                        dropped: 0,
-                    });
+                    self.redirect = None;
+                    if let Source::Own(batches) = &mut self.source {
+                        batches.waiting.push_back(EventEnvelope {
+                            position: Position::default(),
+                            event: method,
+                            data: params,
+                            dropped: 0,
+                        });
+                    }
                 }
-                Poll::Ready(Some(Heard::Notified { .. })) => {}
-                // Its reply came, or the Connection ended: nothing more is
-                // heard.
-                Poll::Ready(None) => {
-                    return self.poll_end(context).map(|failure| failure.map(Err));
+                Poll::Ready(Some(Heard::Notified { .. })) => {
+                    self.redirect = None;
                 }
+                // Its reply came, or the Connection ended: follow a single
+                // `run_moved` redirect if no item was received yet, else end.
+                Poll::Ready(None) => match self.poll_end_or_redirect(context) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(EndOrRedirect::Redirected) => {}
+                    Poll::Ready(EndOrRedirect::Ended(failure)) => {
+                        return Poll::Ready(failure.map(Err));
+                    }
+                },
                 Poll::Pending => return Poll::Pending,
             }
         }
@@ -561,23 +623,50 @@ impl Flow {
         }
     }
 
-    /// Ends the stream with its call's reply: `None` once it answered, its
-    /// error once when it failed.
-    fn poll_end(&mut self, context: &mut Context<'_>) -> Poll<Option<Error>> {
+    /// Ends the stream with its call's reply, or starts a single-hop
+    /// `run_moved` redirect when the call failed before yielding any item.
+    fn poll_end_or_redirect(&mut self, context: &mut Context<'_>) -> Poll<EndOrRedirect> {
         let Some(reply) = self.reply.as_mut() else {
             self.ended = true;
-            return Poll::Ready(None);
+            if self.owns_sender {
+                self.sender.close();
+            }
+            return Poll::Ready(EndOrRedirect::Ended(None));
         };
         let replied = match Pin::new(reply).poll(context) {
             Poll::Ready(replied) => replied,
             Poll::Pending => return Poll::Pending,
         };
         self.reply = None;
+        if let Ok(Err(error)) = replied {
+            if error.code() == ErrorCode::RUN_MOVED
+                && let Some(advertise_url) = error.detail_text("advertise_url").map(str::to_owned)
+                && let Some(redirector) = self.sender.redirector()
+                && let Some((method, params)) = self.redirect.take()
+            {
+                self.redirecting = Some(redirector.spawn_stream_redirect(
+                    advertise_url,
+                    method,
+                    params,
+                    CREDITS as usize + 1,
+                    error,
+                ));
+                return Poll::Ready(EndOrRedirect::Redirected);
+            }
+            self.ended = true;
+            if self.owns_sender {
+                self.sender.close();
+            }
+            return Poll::Ready(EndOrRedirect::Ended(Some(error)));
+        }
         self.ended = true;
+        if self.owns_sender {
+            self.sender.close();
+        }
         match replied {
-            Ok(Ok(_)) => Poll::Ready(None),
-            Ok(Err(error)) => Poll::Ready(Some(error)),
-            Err(_) => Poll::Ready(Some(Error::closed())),
+            Ok(Ok(_)) => Poll::Ready(EndOrRedirect::Ended(None)),
+            Ok(Err(_)) => unreachable!("handled above"),
+            Err(_) => Poll::Ready(EndOrRedirect::Ended(Some(Error::closed()))),
         }
     }
 
@@ -617,6 +706,12 @@ impl Flow {
     }
 }
 
+/// Outcome of polling a finished stream call's reply.
+enum EndOrRedirect {
+    Redirected,
+    Ended(Option<Error>),
+}
+
 /// Grants the call `id`, once it was sent, `credits` more events.
 fn credit(sender: &Sender, id: Option<i64>, credits: u32) {
     if let Some(id) = id {
@@ -635,10 +730,13 @@ impl<T> futures_core::Stream for EventStream<T> {
 impl Drop for Flow {
     /// Cancels the call unless it ended, without blocking and without a
     /// warning, then leaves the Subscription, which its last reader
-    /// cancels.
+    /// cancels, and closes any temporary redirected sender this stream owns.
     fn drop(&mut self) {
         self.cancel();
         self.leave();
+        if self.owns_sender {
+            self.sender.close();
+        }
     }
 }
 

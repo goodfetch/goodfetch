@@ -49,6 +49,7 @@ pub struct HandlerlessStart {
     recording: Option<Recording>,
     timeout: RunTimeout,
     detached: bool,
+    group_member: Option<String>,
 }
 
 impl HandlerlessStart {
@@ -73,6 +74,7 @@ impl HandlerlessStart {
             recording: None,
             timeout: RunTimeout::Setting,
             detached: false,
+            group_member: None,
         }
     }
 
@@ -132,6 +134,12 @@ impl HandlerlessStart {
         self.detached = true;
         self
     }
+
+    /// Pins the Run to the named Group member in a Daemon group (ADR 0055).
+    pub fn group_member(mut self, member: impl Into<String>) -> Self {
+        self.group_member = Some(member.into());
+        self
+    }
 }
 
 impl IntoFuture for HandlerlessStart {
@@ -169,7 +177,7 @@ impl IntoFuture for HandlerlessStart {
                         recording_bytes,
                         timeout,
                         detached,
-                        group_member: None,
+                        group_member: self.group_member,
                     },
                     detached,
                     record_path,
@@ -191,7 +199,7 @@ impl IntoFuture for HandlerlessStart {
                         recording_bytes,
                         timeout,
                         detached,
-                        group_member: None,
+                        group_member: self.group_member,
                     },
                     detached,
                     record_path,

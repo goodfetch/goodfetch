@@ -140,6 +140,19 @@ impl Start {
         self
     }
 
+    /// Pins the Run to the named Group member in a Daemon group (ADR 0055).
+    ///
+    /// ```no_run
+    /// # async fn start(connection: goodfetch_collie_client::ClientConnection) -> Result<(), goodfetch_collie_client::Error> {
+    /// let run = connection.start().group_member("member-b").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn group_member(mut self, member: impl Into<String>) -> Self {
+        self.params.group_member = Some(member.into());
+        self
+    }
+
     /// Names the Run for good: a start with an existing Run ID resumes the
     /// Run if it was interrupted, or returns it as it ended (ADR 0102),
     /// which [`Run::started_as`] says; the engine names it when none is

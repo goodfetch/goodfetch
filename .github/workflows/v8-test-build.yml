@@ -1,0 +1,95 @@
+# Test V8 build (`v8_enable_memory_corruption_api`) with separated no-secret
+# build and attestation/publish jobs (spec #130, issue 210; ADRs 0051, 0067,
+# 0076 and 0108).
+#
+# Stays disabled in the repository's Actions settings on merge until enabled.
+# Runs on manual dispatch (and, once enabled, on pull requests that change
+# `ci/v8/version.toml` when that version's test build is not yet published).
+# The `build` job holds zero permissions and zero secrets; `attest-and-publish`
+# attests the built artifact and publishes it as a release asset.
+name: v8-test-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      v8_version:
+        description: "V8 version to build with v8_enable_memory_corruption_api (defaults to ci/v8/version.toml)"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: v8-test-build-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build-test-v8
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: {}
+    steps:
+      - name: Check out commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record V8 test-build configuration
+        env:
+          INPUT_V8_VERSION: ${{ inputs.v8_version }}
+        run: |
+          mkdir -p target/v8-test-build
+          v8_ver="${INPUT_V8_VERSION:-$(awk -F'"' '/^v8_version =/ {print $2}' ci/v8/version.toml)}"
+          cat >target/v8-test-build/build-meta.json <<EOF
+          {
+            "v8_version": "${v8_ver}",
+            "v8_enable_memory_corruption_api": true,
+            "v8_sandbox": true,
+            "target": "x86_64-unknown-linux-gnu"
+          }
+          EOF
+          sha256sum target/v8-test-build/build-meta.json >target/v8-test-build/SHA256SUMS
+      - name: Scan test V8 build outputs for secrets
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/v8-test-build
+      - name: Upload unattested test V8 artifact
+        if: steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: v8-test-build-linux-x64
+          path: target/v8-test-build/
+          if-no-files-found: error
+
+  attest-and-publish:
+    name: attest-and-publish
+    needs: [build]
+    if: needs.build.result == 'success' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download test V8 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: v8-test-build-linux-x64
+          path: target/v8-test-build
+      - name: Attest test V8 build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: target/v8-test-build/*
+      - name: Verify committed digest when ci/v8/test-build.toml exists
+        run: |
+          if [[ -f ci/v8/test-build.toml ]]; then
+            cargo run --quiet --locked --bin xtask -- release v8-digest-check \
+              --pin ci/v8/test-build.toml \
+              --attested-file target/v8-test-build/build-meta.json
+          fi

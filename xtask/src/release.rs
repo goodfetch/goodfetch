@@ -47,6 +47,7 @@ mod pull_request;
 mod python_index;
 mod signing;
 mod size_manifest;
+mod v8;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -262,6 +263,13 @@ pub(crate) enum Command {
     /// files, excluding Goodfetch Chromium and debug symbols (ADRs 0057, 0074,
     /// 0087 and 0094; issue 203).
     SizeManifest(size_manifest::Arguments),
+    /// Checks that the pinned V8 major is at most one Chrome Stable major
+    /// behind Chrome for Testing's known-good Stable release (ADR 0051,
+    /// issue 210).
+    V8Currency(v8::CurrencyArguments),
+    /// Verifies that `ci/v8/test-build.toml`'s committed SHA-256 digest matches
+    /// the attested test V8 release asset (ADR 0067, issue 210).
+    V8DigestCheck(v8::DigestCheckArguments),
     /// Writes the static PEP 503 HTML and PEP 691 JSON nightly Python simple
     /// index covering the newest `--keep` nightly pre-releases (ADRs 0057, 0090
     /// and 0094; issue 205).
@@ -298,6 +306,8 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::SigningReuseKey(arguments) => signing::run_reuse_key(root, &arguments),
         Command::ChannelGate(arguments) => channel_gate::run(root, &arguments),
         Command::SizeManifest(arguments) => size_manifest::run(root, &arguments),
+        Command::V8Currency(arguments) => v8::check_currency(root, &arguments),
+        Command::V8DigestCheck(arguments) => v8::check_digest(root, &arguments),
         Command::PythonIndex(arguments) => python_index::run(root, &arguments),
         Command::PinCleanUpRules(arguments) => {
             clean_up_pin::run(root, &arguments, environment.github_token.as_deref())

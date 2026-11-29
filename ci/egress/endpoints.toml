@@ -558,3 +558,12 @@ endpoints = [
 # ADRs 0025, 0043, 0064, 0071 and 0076): runs local families under the deny.
 [[deny]]
 job = "benchmark-release-candidate.yml#benchmark"
+
+# Test V8 build (`v8_enable_memory_corruption_api`, issue 210; ADR 0067).
+[[outside]]
+job = "v8-test-build.yml#build"
+reason = "It builds the unattested test V8 artifact with zero permissions and zero secrets, running none of the product's tests."
+
+[[outside]]
+job = "v8-test-build.yml#attest-and-publish"
+reason = "It attests the test V8 artifact and verifies its committed digest without running the product."

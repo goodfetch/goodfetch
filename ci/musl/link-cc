@@ -170,4 +170,10 @@ if [[ -n "$order" ]]; then
   done
   extra+=("--symbol-ordering-file=$order" --no-warn-symbol-ordering "-Map=$output.map" --no-demangle)
 fi
+# On aarch64 musl with V8 built from source (issue 210, Foxhound-refactor
+# amendment of 2026-11-07), route `-lgcc` through the LLD wrapper instead of
+# Zig's `cc` link line so static-PIE linking succeeds with V8's sandbox on.
+if [[ "$target" == "aarch64-unknown-linux-musl" && "${V8_FROM_SOURCE:-0}" == "1" ]]; then
+  extra+=(-lgcc)
+fi
 "$zig" ld.lld "${arguments[@]}" ${extra[@]+"${extra[@]}"} -z pack-relative-relocs

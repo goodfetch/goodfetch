@@ -374,6 +374,7 @@ jobs:
           cargo run --quiet --locked --bin xtask -- api-check
           cargo run --quiet --locked --bin xtask -- sdk-api
           cargo run --quiet --locked --bin xtask -- compat check
+          cargo run --quiet --locked --bin xtask -- release v8-currency
           # Guard ADR 0090: no bare `goodfetch` package is ever packaged or published.
           if [[ -d target/release-attested/npm/goodfetch ]]; then
             echo "error: bare 'goodfetch' npm package must never be published (ADR 0090)" >&2

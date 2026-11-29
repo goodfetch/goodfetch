@@ -352,11 +352,26 @@ jobs:
         with:
           name: proving-ground-digests
           path: target/proving-ground-digests
+      - name: Restore built V8 library cache per version and target (issue 210)
+        id: v8-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/v8-cache
+          key: v8-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('ci/v8/version.toml') }}
       - name: Build both Products' executables and shared helpers once
         env:
           TARGET: ${{ matrix.target }}
           GOODFETCH_PROVING_GROUND_DIGESTS: target/proving-ground-digests/proving-ground-digests.json
+          V8_FROM_SOURCE: "1"
+          V8_SANDBOX: "1"
+          V8_CACHE_DIR: target/v8-cache
         run: ci/release/build-target.sh "$TARGET" target/built-binaries
+      - name: Save built V8 library cache on main only (never pull requests)
+        if: github.ref == 'refs/heads/main' && steps.v8-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/v8-cache
+          key: v8-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('ci/v8/version.toml') }}
       - name: Scan built target artifacts for secrets
         id: leaks
         if: always()

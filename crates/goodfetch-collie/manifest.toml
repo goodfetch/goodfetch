@@ -1702,7 +1702,7 @@ member = "StandaloneCommand"
 entry = "none"
 reason = "A top-level hand-written CLI command owned by one Product (such as Foxhound's `auth <provider>`) that is not backed by a catalog operation."
 words = ["standalone", "command"]
-form = "runtime"
+form = "type"
 
 [[member]]
 crate = "goodfetch-collie"
@@ -1711,7 +1711,7 @@ member = "StandaloneCall"
 entry = "none"
 reason = "The runnable call produced by parsing a `StandaloneCommand`'s arguments."
 words = ["standalone", "call"]
-form = "runtime"
+form = "type"
 
 [[member]]
 crate = "goodfetch-collie"

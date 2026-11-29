@@ -3927,6 +3927,17 @@
       ]
     },
     {
+      "id": "error:setup_required",
+      "kind": "error",
+      "area": null,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:sheet_capacity_exceeded",
       "kind": "error",
       "area": 6,
@@ -5448,6 +5459,17 @@
     },
     {
       "id": "operation:daemon.health",
+      "kind": "operation",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:daemon.setup",
       "kind": "operation",
       "area": 3,
       "milestone": null,
@@ -12199,6 +12221,17 @@
     },
     {
       "id": "setting:daemon.idle_timeout",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:daemon.setup_token",
       "kind": "setting",
       "area": 3,
       "milestone": null,

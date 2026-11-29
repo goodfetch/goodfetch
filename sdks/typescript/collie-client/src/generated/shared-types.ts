@@ -16,7 +16,7 @@
  * - `effect_reconciled`: A person answered about an uncertain Effect (ADRs 0029 and 0106): "it happened", "it did not happen" or "leave uncertain"; `details` give the Run, the Effect journal `entry`, the `key`, the `crawl_request` and the `answer`.
  * - `endpoint_authentication_failed`: A listening endpoint refused a request for a missing, wrong, expired or revoked token, a foreign `Host` or a foreign `Origin`, a Connection whose opening sent no `hello` first, in time or within its size limit, or one opened without TLS where the listener serves TLS. `audit.refusals_per_minute` bounds how many one listener records in a minute.
  * - `endpoint_refusals_folded`: A listener refused more attempts in a minute than `audit.refusals_per_minute` records: the count of those not recorded one by one, each still logged.
- * - `exposed_daemon_set_up`: An Exposed Daemon's setup completed through its setup link (ADR 0049).
+ * - `exposed_daemon_set_up`: An Exposed Daemon's setup completed through its one-time setup code (ADR 0049).
  * - `filter_list_extra_scriptlets`: Extra Filter-list scriptlets from `filter_lists.extra` ran on a page, recorded under the configuration layer that set the list rather than as the engine's own acceptance (ADR 0047).
  * - `fingerprint_method_chosen`: A `stealth` Session opened with a Fingerprint method: the Session, the method, whether it fell back to `basic` because no Goodfetch Chromium exists for the machine (ADR 0035), and whether `stealth.allow_runtime` let its pages turn on the browser's `Runtime` domain.
  * - `human_pause_ended`: A Human pause ended by a person's answer (Done, Hand back or Decline) or by its page or browser closing outside every Client (ADR 0113).

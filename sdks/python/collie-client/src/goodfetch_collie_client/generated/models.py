@@ -1055,6 +1055,30 @@ class DaemonParams(BaseModel):
     )
 
 
+class DaemonSetupParams(BaseModel):
+    """What `daemon.setup` takes: the Exposed Daemon's one-time setup code."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    code: str
+    """
+    The one-time setup code from `daemon.setup_token` or the Daemon's
+    startup log.
+    """
+
+
+class DaemonSetupResult(BaseModel):
+    """What `daemon.setup` answers once one-time setup completes."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    completed_at: PointInTime
+    """When setup completed, in RFC 3339, UTC."""
+
+
 class DaemonStopping(BaseModel):
     """What `daemon.stop` answers, before the Daemon stops."""
 
@@ -6764,6 +6788,29 @@ class SettingsLayer(StrEnum):
     The run: a program's settings, a call's argument, a CLI flag or an
     Integration's form.
     """
+
+
+class SetupRefusal(StrEnum):
+    """Why a call failed with `setup_required`."""
+
+    pending = "pending"
+    """Setup has not completed yet; only `daemon.setup` is accepted."""
+    code_wrong = "code_wrong"
+    """The setup code sent to `daemon.setup` does not match."""
+    code_expired = "code_expired"
+    """The setup code expired after 24 hours."""
+    already_completed = "already_completed"
+    """Setup was already completed; a setup code is one-time only."""
+
+
+class SetupRequiredDetails(BaseModel):
+    """What `setup_required` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: SetupRefusal
+    """Why the request was refused."""
 
 
 class SignatureBundle(BaseModel):

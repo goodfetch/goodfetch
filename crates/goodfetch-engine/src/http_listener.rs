@@ -22,6 +22,7 @@ use std::time::Duration;
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::connection::{EngineInstance, Form, HelloParams, ProductVersion, Surface};
+use goodfetch_protocol::daemon::{SETUP_REQUIRED, SetupRefusal, SetupRequiredDetails};
 use goodfetch_protocol::events::{LastRead, Position};
 use goodfetch_protocol::http_listener::{
     EVENTS_PATH, HEADER_FORM, HEADER_PRODUCT, HEADER_PROTOCOL, RPC_PATH, WEBSUB_PATH, parse_form,
@@ -478,6 +479,9 @@ impl Serving {
         if let Some(unauthorized) = self.check_token(request.uri().query(), headers).await {
             return unauthorized;
         }
+        if let Some(unready) = self.check_setup().await {
+            return unready;
+        }
         if headers.contains_key(HEADER_PROTOCOL) || headers.contains_key(HEADER_PRODUCT) {
             let hello = match parse_hello_headers(
                 headers,
@@ -602,6 +606,9 @@ impl Serving {
         let headers = request.headers();
         if let Some(unauthorized) = self.check_token(request.uri().query(), headers).await {
             return unauthorized;
+        }
+        if let Some(unready) = self.check_setup().await {
+            return unready;
         }
         let hello = match parse_optional_hello_headers(
             headers,
@@ -736,6 +743,28 @@ impl Serving {
             }
             Some(_) => None,
         }
+    }
+
+    async fn check_setup(&self) -> Option<Response<HttpBody>> {
+        if !self.daemon.daemon.requires_setup() {
+            return None;
+        }
+        self.daemon
+            .engine
+            .refusals()
+            .refused(Listener::HttpListener, RefusalReason::SetupRequired)
+            .await;
+        Some(self.json_error(
+            StatusCode::FORBIDDEN,
+            &CallError::new(
+                &SETUP_REQUIRED,
+                "this Exposed Daemon has not completed its one-time setup yet; submit the setup code through `daemon.setup` first",
+                &SetupRequiredDetails {
+                    reason: SetupRefusal::Pending,
+                },
+            ),
+            Form::Catalog,
+        ))
     }
 
     /// Hands one validated `POST /v1/rpc` request to `rpc` as a single-request

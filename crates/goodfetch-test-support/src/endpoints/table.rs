@@ -202,6 +202,9 @@ pub enum Rule {
     CertificateExpired,
     /// The ops listener's probes answer with a status and no body.
     ProbesAnswerStatusOnly,
+    /// A request after `hello` reaches an Exposed Daemon before its one-time
+    /// setup code is used (ADR 0049).
+    SetupRequired,
 }
 
 impl Rule {
@@ -237,6 +240,9 @@ impl Rule {
             Self::CertificateUnknownAuthority
             | Self::CertificateRevoked
             | Self::CertificateExpired => peer_mtls,
+            Self::SetupRequired => {
+                matches!(transport, Transport::JsonRpcStream | Transport::WebSocket)
+            }
         }
     }
 
@@ -278,13 +284,16 @@ pub enum Expected {
     /// included, before the client learns them. No refusal, so no Audit log
     /// entry; no byte is relayed.
     Challenge,
+    /// An Exposed Daemon refuses a request after `hello` with the JSON-RPC
+    /// error `setup_required` until its one-time setup code is used (ADR 0049).
+    SetupRequired,
 }
 
 impl Expected {
     /// Whether the listener refuses, which its Audit log records.
     pub(super) fn is_refusal(self) -> bool {
         match self {
-            Self::Closed | Self::Status { .. } => true,
+            Self::Closed | Self::Status { .. } | Self::SetupRequired => true,
             Self::StatusOnly | Self::Accepted | Self::Challenge => false,
         }
     }
@@ -334,6 +343,10 @@ impl Expected {
                     ) && rule == Rule::OriginMissing
                 }
                 Self::Challenge => transport == Transport::HttpProxy && rule == Rule::TokenMissing,
+                Self::SetupRequired => {
+                    matches!(transport, Transport::JsonRpcStream | Transport::WebSocket)
+                        && rule == Rule::SetupRequired
+                }
             }
     }
 }

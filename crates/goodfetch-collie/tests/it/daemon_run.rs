@@ -154,6 +154,15 @@ impl Foreground {
         DaemonEndpoint::Tcp(serves["endpoint"].as_str().unwrap().parse().unwrap())
     }
 
+    /// The one-time setup code logged once at startup by a fresh Exposed
+    /// Daemon, if any.
+    pub(crate) fn setup_code(&self) -> Option<String> {
+        self.logged.iter().find_map(|line| {
+            let record: Value = serde_json::from_str(line).ok()?;
+            record["fields"]["setup_code"].as_str().map(str::to_owned)
+        })
+    }
+
     /// Sends it `SIGTERM`, and waits for it to exit, reading the rest of its
     /// log; whether it exited with 0.
     pub(crate) fn terminate(&mut self) -> bool {

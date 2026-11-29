@@ -114,6 +114,7 @@ pub struct Engine {
     plugin_index_trust_root: TrustRoot,
     plugin_attestation_trust_root: AttestationTrustRoot,
     plugin_shim: PluginShim,
+    exposed_setup: Option<crate::daemon::setup::SetupConfig>,
 }
 
 /// What an engine runs on, which `main` builds once (the system versions)
@@ -191,6 +192,7 @@ impl Engine {
             plugin_index_trust_root: TrustRoot::bundled(),
             plugin_attestation_trust_root: AttestationTrustRoot::bundled(),
             plugin_shim: PluginShim::CurrentExecutable,
+            exposed_setup: None,
         })
     }
 
@@ -346,6 +348,86 @@ impl Engine {
     pub fn with_daemon_reach(mut self, reach: Arc<dyn DaemonReach>) -> Self {
         self.daemon_reach = Some(reach);
         self
+    }
+
+    /// Configures one-time setup for a fresh Exposed Daemon (ADR 0049;
+    /// ticket #668): every request other than `daemon.setup` is refused with
+    /// `setup_required` until the one-time setup code is submitted.
+    #[must_use]
+    pub fn with_exposed_setup(mut self, setup: crate::daemon::setup::SetupConfig) -> Self {
+        self.exposed_setup = Some(setup);
+        self
+    }
+
+    /// The engine's shared [`Masks`], which redacts secrets in every log,
+    /// response, and kept output.
+    pub fn masks(&self) -> &Masks {
+        &self.dispatch.masks
+    }
+
+    /// Resolves a machine-configured [`SecretReference`] (such as
+    /// `daemon.setup_token`) using the engine's configured Secret providers
+    /// before the Daemon opens its listener (ADR 0049).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::secrets::SecretError`] when the reference cannot be
+    /// resolved.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels any in-flight provider resolution.
+    pub async fn resolve_machine_secret(
+        &self,
+        settings: &crate::settings::Resolved,
+        dependencies: &mut Dependencies,
+        placeholder: &str,
+        layer: Option<goodfetch_protocol::settings::SettingsLayer>,
+        reference: &goodfetch_protocol::secret_reference::SecretReference,
+    ) -> Result<secrecy::SecretString, crate::secrets::SecretError> {
+        let owner = TaskOwner::root(dependencies.blocking);
+        let audit = Arc::new(AuditLog::of(
+            &dependencies.home,
+            dependencies.run_state.vfs.clone(),
+            part_stopped_with(&owner, "Audit log"),
+        ));
+        let secrets = Secrets::new(
+            Carried {
+                environment: dependencies.environment.clone(),
+                keychain: dependencies.keychain.clone(),
+                home: dependencies.home.clone(),
+                entropy: dependencies.entropy.fork(),
+            },
+            audit,
+            Arc::new(owner.part("machine secrets")),
+            dependencies.clock,
+        )
+        .masked_by(self.dispatch.masks.clone());
+        let secrets = self
+            .secret_providers
+            .iter()
+            .fold(secrets, |secrets, (provider, factory)| {
+                secrets.with_configured(*provider, Arc::clone(factory))
+            });
+        let run_secrets = secrets.for_run_under(
+            settings,
+            settings.get::<Duration>(&goodfetch_protocol::secrets::TIMEOUT_SECRET),
+            crate::mask::Redaction::On,
+        );
+        let result = run_secrets
+            .resolve(
+                reference,
+                &crate::secrets::Purpose {
+                    placeholder,
+                    domain: None,
+                    domains: &[],
+                    layer,
+                    run_id: None,
+                },
+            )
+            .await;
+        owner.stop().await;
+        result
     }
 
     /// What it runs as.
@@ -588,6 +670,7 @@ impl Engine {
                 events,
                 engine: context.clone(),
                 metrics: self.metrics.clone(),
+                setup: self.exposed_setup.clone(),
             },
             listener,
             options,

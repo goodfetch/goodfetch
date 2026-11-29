@@ -109,6 +109,12 @@ def _start_tls_daemon(test_env: TestEnv) -> tuple[subprocess.Popen[bytes], str, 
     token_file = major_dir / "daemon.token"
     token_file.write_text(TEST_TOKEN, encoding="utf-8")
     token_file.chmod(0o600)
+    setup_file = major_dir / "daemon-setup.json"
+    setup_file.write_text(
+        json.dumps({"completed_at": "2026-01-01T00:00:00.000Z"}),
+        encoding="utf-8",
+    )
+    setup_file.chmod(0o600)
 
     collie_exe = test_env.tools.path(Tool.COLLIE)
     process = test_env.start(

@@ -180,6 +180,11 @@ describe("wss:// to a TLS Exposed Daemon (ADR 0049)", () => {
       { mode: 0o600 },
     );
     writeFileSync(join(majorDir, "daemon.token"), TEST_TOKEN, { mode: 0o600 });
+    writeFileSync(
+      join(majorDir, "daemon-setup.json"),
+      JSON.stringify({ completed_at: "2026-01-01T00:00:00.000Z" }),
+      { mode: 0o600 },
+    );
 
     const collieExe = toolPath(testEnv.tools, "collie");
     const daemon = processes.spawn(collieExe, ["daemon", "run"], {

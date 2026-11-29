@@ -37,21 +37,25 @@ use goodfetch_engine::browser_cache::{
 };
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::daemon::files::DaemonFiles;
+use goodfetch_engine::daemon::setup::{self, SetupConfig};
 use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, LiveViewAt, Succession};
-use goodfetch_engine::endpoint::{Authorities, Exposure, Termination};
+use goodfetch_engine::endpoint::{Authorities, Exposure, Termination, new_token};
+use goodfetch_engine::mask::{Reach as MaskReach, Redaction};
 use goodfetch_engine::ops::{ConfiguredBrowsers, Ops, OpsOptions};
 use goodfetch_engine::run::local_settings_error;
+use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{Resolved, SettingsError};
 use goodfetch_engine::transport::{Network, listen_ops};
 use goodfetch_engine::{Dependencies, Engine, Identity};
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::daemon::{
-    ADDRESS, DRAIN_GRACE, DaemonEndpoint, DaemonStatus, DaemonToken, IDLE_TIMEOUT, TLS_CERT_FILE,
-    TLS_KEY_FILE, TLS_UPSTREAM,
+    ADDRESS, DRAIN_GRACE, DaemonEndpoint, DaemonStatus, DaemonToken, IDLE_TIMEOUT, SETUP_TOKEN,
+    TLS_CERT_FILE, TLS_KEY_FILE, TLS_UPSTREAM,
 };
 use goodfetch_protocol::live_view::ENABLED as LIVE_VIEW_ENABLED;
 use goodfetch_protocol::ops::{ADDRESS as OPS_ADDRESS, OTLP_METRICS_ENDPOINT};
+use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{
     DAEMON_ADDRESS_VARIABLE as ADDRESS_VARIABLE,
     DAEMON_DRAIN_GRACE_VARIABLE as DRAIN_GRACE_VARIABLE, OPS_ADDRESS_VARIABLE, SETTING_INVALID,
@@ -81,6 +85,8 @@ struct Configured {
     settings: Resolved,
     /// Where its TLS is terminated.
     termination: Terminating,
+    /// Configured `daemon.setup_token` Secret reference, if any (ADR 0049).
+    setup_token: Option<(SecretReference, Option<SettingsLayer>)>,
 }
 
 /// Why the foreground Daemon did not start: a setting, or a deployment
@@ -141,7 +147,7 @@ fn live_view_at(endpoint: &DaemonEndpoint, live_view: bool) -> Option<LiveViewAt
 /// Runs the foreground Daemon until it drains or `daemon.stop` stops it.
 pub(in crate::executable) fn run(
     engine: &Engine,
-    dependencies: Dependencies,
+    mut dependencies: Dependencies,
     machine: &Machine<'_>,
     json: bool,
 ) -> ExitCode {
@@ -199,6 +205,8 @@ pub(in crate::executable) fn run(
         .map_err(|failure| failure.report())?;
         let asked = CancellationToken::new();
         let live_view = live_view_at(&endpoint, configured.settings.get::<bool>(&LIVE_VIEW_ENABLED));
+        let (engine, _setup_mask) =
+            prepare_setup(engine, &configured, &mut dependencies, &files, &termination).await?;
         let options = DaemonOptions {
             token,
             endpoint: endpoint.clone(),
@@ -435,6 +443,18 @@ fn configured(machine: &Machine<'_>) -> Result<Configured, Refused> {
     let otlp_metrics = settings
         .get::<Option<&str>>(&OTLP_METRICS_ENDPOINT)
         .map(str::to_owned);
+    let setup_token = settings
+        .get::<Option<&str>>(&SETUP_TOKEN)
+        .map(|text| {
+            let reference = SecretReference::parse(text).map_err(|error| {
+                Source::setting(&settings, &SETUP_TOKEN).invalid(error.to_string())
+            })?;
+            let layer = settings
+                .effective(&SETUP_TOKEN)
+                .map(|effective| effective.layer);
+            Ok::<_, Refused>((reference, layer))
+        })
+        .transpose()?;
     Ok(Configured {
         address,
         drain_grace,
@@ -443,7 +463,75 @@ fn configured(machine: &Machine<'_>) -> Result<Configured, Refused> {
         otlp_metrics,
         settings,
         termination,
+        setup_token,
     })
+}
+
+/// Initializes one-time setup for a fresh Exposed Daemon (ADR 0049; #668):
+/// loopback plain Daemons without `daemon.setup_token` need no setup; any
+/// Exposed Daemon (TLS, upstream TLS, non-loopback address, or configured
+/// `daemon.setup_token`) requires setup until completed once and recorded in
+/// `daemon-setup.json`. When no `daemon.setup_token` is configured, prints the
+/// generated one-time code once before masking it for all subsequent output.
+async fn prepare_setup(
+    engine: Engine,
+    configured: &Configured,
+    dependencies: &mut Dependencies,
+    files: &DaemonFiles,
+    termination: &Termination,
+) -> Result<(Engine, Option<goodfetch_engine::mask::Mask>), ExitCode> {
+    let is_exposed = !matches!(termination, Termination::Plain)
+        || !configured.address.ip().is_loopback()
+        || configured.setup_token.is_some();
+    if !is_exposed {
+        return Ok((engine, None));
+    }
+    let marker = files.setup_file();
+    if let Some(completed_at) = setup::read_marker(&marker).map_err(|error| {
+        tracing::error!(%error, "the Exposed Daemon's setup marker cannot be read");
+        ExitCode::FAILURE
+    })? {
+        return Ok((
+            engine.with_exposed_setup(SetupConfig::AlreadyCompleted { completed_at }),
+            None,
+        ));
+    }
+    let mask = engine.masks().for_run(Redaction::On);
+    let config = if let Some((reference, layer)) = &configured.setup_token {
+        let resolved = engine
+            .resolve_machine_secret(
+                &configured.settings,
+                dependencies,
+                SETUP_TOKEN.name,
+                *layer,
+                reference,
+            )
+            .await
+            .map_err(|error| {
+                let call = secret_error(&error);
+                tracing::error!(code = call.code(), "{error}");
+                ExitCode::FAILURE
+            })?;
+        mask.join(SETUP_TOKEN.name, &resolved, MaskReach::Value);
+        SetupConfig::configured(resolved, Some(marker))
+    } else {
+        let code = new_token().map_err(|error| {
+            tracing::error!(%error, "the Exposed Daemon's setup code cannot be generated");
+            ExitCode::FAILURE
+        })?;
+        tracing::info!(
+            setup_code = %code,
+            "the Exposed Daemon requires setup: submit this one-time setup code with `daemon.setup` (expires in 24 hours)"
+        );
+        let secret = secrecy::SecretString::from(code);
+        mask.join(SETUP_TOKEN.name, &secret, MaskReach::Value);
+        SetupConfig::Pending {
+            code: secret,
+            marker: Some(marker),
+            print_once: false,
+        }
+    };
+    Ok((engine.with_exposed_setup(config), Some(mask)))
 }
 
 /// Where the foreground Daemon of the machine's settings is reached, and

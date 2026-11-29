@@ -80,6 +80,20 @@
             "expect"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An Exposed Daemon refuses a request after `hello` with the JSON-RPC\nerror `setup_required` until its one-time setup code is used (ADR 0049).",
+          "properties": {
+            "expect": {
+              "const": "setup_required",
+              "type": "string"
+            }
+          },
+          "required": [
+            "expect"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -272,6 +286,11 @@
         {
           "const": "probes_answer_status_only",
           "description": "The ops listener's probes answer with a status and no body.",
+          "type": "string"
+        },
+        {
+          "const": "setup_required",
+          "description": "A request after `hello` reaches an Exposed Daemon before its one-time\nsetup code is used (ADR 0049).",
           "type": "string"
         }
       ]

@@ -133,6 +133,18 @@ openWorld: false,
 cancellable: false,
 inputSchema: {"$defs":{"DaemonParams":{"additionalProperties":false,"description":"What `daemon.status` and `daemon.stop` take: nothing.","type":"object"}},"additionalProperties":false,"description":"What `daemon.status` and `daemon.stop` take: nothing.","properties":{},"type":"object"},
 },
+  "daemon_setup": {
+name: "daemon_setup",
+operation: "daemon.setup",
+description: "Completes a fresh Exposed Daemon's one-time setup with its setup code (from `daemon.setup_token` or printed once at startup), lifting `setup_required` and recording `exposed_daemon_set_up` in the Audit log (ADR 0049).",
+class: "effect",
+readOnly: false,
+destructive: true,
+idempotent: false,
+openWorld: false,
+cancellable: false,
+inputSchema: {"$defs":{"DaemonSetupParams":{"additionalProperties":false,"description":"What `daemon.setup` takes: the Exposed Daemon's one-time setup code.","properties":{"code":{"arrived_in":"0.1","description":"The one-time setup code from `daemon.setup_token` or the Daemon's\nstartup log.","type":"string"}},"required":["code"],"type":"object"}},"additionalProperties":false,"description":"What `daemon.setup` takes: the Exposed Daemon's one-time setup code.","properties":{"code":{"arrived_in":"0.1","description":"The one-time setup code from `daemon.setup_token` or the Daemon's\nstartup log.","type":"string"}},"required":["code"],"type":"object"},
+},
   "daemon_status": {
 name: "daemon_status",
 operation: "daemon.status",
@@ -1053,7 +1065,7 @@ export const COLLIE_MCP_PROFILES: Readonly<Record<McpProfile, readonly string[]>
   agent: ["identity_list","locator_click","locator_fill","locator_press","page_close","page_formats","page_go_back","page_go_forward","page_goto","page_keyboard_down","page_keyboard_insert_text","page_keyboard_press","page_keyboard_type","page_keyboard_up","page_mouse_click","page_mouse_dblclick","page_mouse_down","page_mouse_move","page_mouse_up","page_mouse_wheel","page_pause","page_read","page_reload","page_touchscreen_tap","run_finish","run_new_session","run_progress","run_report","run_start","run_stop","session_close","session_new_page","session_pages"],
   run: ["catalog_run_start","recipe_start","run_abort","run_checkpoint","run_finish","run_list","run_migrate","run_pause","run_progress","run_report","run_resume","run_start","run_stop","run_usage","schedule_create","schedule_delete","schedule_get","schedule_info","schedule_list","schedule_preview","usage_list","usage_set"],
   code: [],
-  full: ["audit_export","audit_verify","cache_clear","cache_stats","cache_verify","catalog_run_start","certs_list","config_explain","daemon_health","daemon_status","daemon_stop","engine_info","group_init","group_join","group_lead","group_leave","group_revoke","group_token","identity_delete","identity_export","identity_import","identity_list","key_value_store_delete","key_value_store_get","key_value_store_get_bytes","key_value_store_set","key_value_store_set_bytes","locator_click","locator_fill","locator_press","needs_you_dismiss","needs_you_list","page_close","page_formats","page_go_back","page_go_forward","page_goto","page_keyboard_down","page_keyboard_insert_text","page_keyboard_press","page_keyboard_type","page_keyboard_up","page_mouse_click","page_mouse_dblclick","page_mouse_down","page_mouse_move","page_mouse_up","page_mouse_wheel","page_pause","page_read","page_reload","page_touchscreen_tap","plugin_list","plugin_search","recipe_start","response_body","run_abort","run_checkpoint","run_finish","run_list","run_migrate","run_new_page","run_new_session","run_pause","run_progress","run_report","run_resume","run_start","run_stop","run_usage","sample_echo","schedule_create","schedule_delete","schedule_get","schedule_info","schedule_list","schedule_preview","session_close","session_new_page","session_pages","session_save_identity","signing_key_create","signing_key_directory","usage_list","usage_set"],
+  full: ["audit_export","audit_verify","cache_clear","cache_stats","cache_verify","catalog_run_start","certs_list","config_explain","daemon_health","daemon_setup","daemon_status","daemon_stop","engine_info","group_init","group_join","group_lead","group_leave","group_revoke","group_token","identity_delete","identity_export","identity_import","identity_list","key_value_store_delete","key_value_store_get","key_value_store_get_bytes","key_value_store_set","key_value_store_set_bytes","locator_click","locator_fill","locator_press","needs_you_dismiss","needs_you_list","page_close","page_formats","page_go_back","page_go_forward","page_goto","page_keyboard_down","page_keyboard_insert_text","page_keyboard_press","page_keyboard_type","page_keyboard_up","page_mouse_click","page_mouse_dblclick","page_mouse_down","page_mouse_move","page_mouse_up","page_mouse_wheel","page_pause","page_read","page_reload","page_touchscreen_tap","plugin_list","plugin_search","recipe_start","response_body","run_abort","run_checkpoint","run_finish","run_list","run_migrate","run_new_page","run_new_session","run_pause","run_progress","run_report","run_resume","run_start","run_stop","run_usage","sample_echo","schedule_create","schedule_delete","schedule_get","schedule_info","schedule_list","schedule_preview","session_close","session_new_page","session_pages","session_save_identity","signing_key_create","signing_key_directory","usage_list","usage_set"],
 };
 
 /** Returns the projected Collie tools for `profile` (default `browser`). */

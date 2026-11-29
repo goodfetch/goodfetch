@@ -5357,6 +5357,40 @@
       },
       "type": "object"
     },
+    "DaemonSetupParams": {
+      "additionalProperties": false,
+      "description": "What `daemon.setup` takes: the Exposed Daemon's one-time setup code.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "code": {
+          "arrived_in": "0.1",
+          "description": "The one-time setup code from `daemon.setup_token` or the Daemon's\nstartup log.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
+    "DaemonSetupResult": {
+      "description": "What `daemon.setup` answers once one-time setup completes.",
+      "properties": {
+        "completed_at": {
+          "arrived_in": "0.1",
+          "description": "When setup completed, in RFC 3339, UTC.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "completed_at"
+      ],
+      "type": "object"
+    },
     "DaemonState": {
       "description": "What `daemon.status` answers: the running Daemon's state.",
       "properties": {
@@ -26945,6 +26979,45 @@
         }
       ]
     },
+    "SetupRefusal": {
+      "description": "Why a call failed with `setup_required`.",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Setup has not completed yet; only `daemon.setup` is accepted.",
+          "type": "string"
+        },
+        {
+          "const": "code_wrong",
+          "description": "The setup code sent to `daemon.setup` does not match.",
+          "type": "string"
+        },
+        {
+          "const": "code_expired",
+          "description": "The setup code expired after 24 hours.",
+          "type": "string"
+        },
+        {
+          "const": "already_completed",
+          "description": "Setup was already completed; a setup code is one-time only.",
+          "type": "string"
+        }
+      ]
+    },
+    "SetupRequiredDetails": {
+      "description": "What `setup_required` details.",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/SetupRefusal",
+          "arrived_in": "0.1",
+          "description": "Why the request was refused."
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
     "SheetCapacity": {
       "description": "What a sheet holds at most, as Excel's specifications and limits give\nit, which an XLSX Export's one sheet may not pass (issue 1678).",
       "oneOf": [
@@ -33370,6 +33443,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "This Exposed Daemon requires its one-time setup code before taking any other request, or refused the setup code submitted to `daemon.setup` (wrong, expired after 24 hours, or already completed) (ADR 0049).",
+      "details": {
+        "$ref": "#/$defs/SetupRequiredDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "setup_required",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "An XLSX Export's one sheet would hold more than Excel opens: more than 1,048,576 rows, the header row included, more than 16,384 columns, or a cell, a column's name included, longer than 32,767 characters, counted in UTF-16 code units as Excel counts them. Nothing was written, and no file is left in the Run's folder. The details name the Dataset, the capacity passed (`rows`, `columns` or `cell_length`), the Dataset's figure and the most a sheet holds. Export the Dataset as `csv`, `jsonl` or `parquet`, which hold any number of rows, columns and characters.",
       "details": {
         "$ref": "#/$defs/SheetCapacityExceededDetails"
@@ -35328,6 +35414,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/DaemonHealth"
+      },
+      "stability": "stable"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Completes a fresh Exposed Daemon's one-time setup with its setup code (from `daemon.setup_token` or printed once at startup), lifting `setup_required` and recording `exposed_daemon_set_up` in the Audit log (ADR 0049).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "daemon.setup",
+      "params": {
+        "$ref": "#/$defs/DaemonSetupParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/DaemonSetupResult"
       },
       "stability": "stable"
     },
@@ -42152,6 +42257,29 @@
         "description": "A duration in milliseconds.",
         "minimum": 0,
         "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "daemon.setup_token",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A Secret reference, such as `env:NAME`.",
+        "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+        "type": "string"
       },
       "weakening": null,
       "weakens": false
@@ -51938,7 +52066,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "An Exposed Daemon's setup completed through its setup link (ADR 0049).",
+      "description": "An Exposed Daemon's setup completed through its one-time setup code (ADR 0049).",
       "name": "exposed_daemon_set_up",
       "product": "collie",
       "type": "audit_kind"

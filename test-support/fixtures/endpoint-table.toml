@@ -218,3 +218,11 @@ adrs = [50]
 [rule.probes_answer_status_only.listeners]
 ops_listener = { expect = "status_only" }
 
+[rule.setup_required]
+summary = "A request after `hello` reaches an Exposed Daemon before its one-time setup code is used."
+adrs = [49, 67]
+
+[rule.setup_required.listeners]
+daemon_websocket = { expect = "setup_required" }
+exposed_daemon = { expect = "setup_required" }
+

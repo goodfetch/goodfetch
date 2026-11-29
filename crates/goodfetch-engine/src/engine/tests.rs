@@ -65,6 +65,7 @@ mod run_key;
 mod run_limits;
 mod settings;
 mod settings_edits;
+mod setup;
 mod starts;
 mod storage;
 mod takeover;

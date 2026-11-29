@@ -4026,6 +4026,7 @@ const SPELLING: Spelling = {
     advertiseURL: "advertise_url",
     drainGrace: "drain_grace",
     idleTimeout: "idle_timeout",
+    setupToken: "setup_token",
     tls: ["tls", {
       certFile: "cert_file",
       keyFile: "key_file",

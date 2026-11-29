@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 
 use goodfetch_protocol::catalog::{Operation, Setting, SharedTypeValue};
 use goodfetch_protocol::connection::{Form, Surface};
-use goodfetch_protocol::daemon::{DaemonHealth, DaemonState, DaemonStopping};
+use goodfetch_protocol::daemon::{DaemonHealth, DaemonSetupResult, DaemonState, DaemonStopping};
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, RequestId};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -170,6 +170,20 @@ pub(crate) enum Holding {
 /// A boxed future of a [`DaemonSide`]'s answer.
 pub(crate) type Answering<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// How a Daemon's listener accepted or rejected a token in `hello`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TokenAcceptance {
+    /// The token matches neither the Daemon's token, any configured program
+    /// token, nor an active setup code.
+    Rejected,
+    /// The token authenticates a normal Client (persistent token or program
+    /// token).
+    Program,
+    /// The token is the active, unexpired one-time setup code of a fresh
+    /// Exposed Daemon: the Connection may call `daemon.setup` alone.
+    SetupOnly,
+}
+
 /// What a Daemon gives each of its Connections (ADRs 0024 and 0098): the
 /// token every `hello` carries, the count of its Clients, whether it hands
 /// over on a refusal, its answers to `daemon.*`, and how it closes the
@@ -177,6 +191,19 @@ pub(crate) type Answering<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub(crate) trait DaemonSide: Send + Sync {
     /// The per-launch token.
     fn token(&self) -> &str;
+    /// Checks `token` at `hello` on this Connection (persistent token,
+    /// configured program tokens when `exposed`, or the active one-time setup
+    /// code while setup is pending).
+    fn authenticates(&self, token: &str, exposed: bool) -> Answering<'_, TokenAcceptance>;
+    /// Whether this Daemon is an Exposed Daemon that still requires one-time
+    /// setup before serving requests other than `daemon.setup` (ADR 0049).
+    fn requires_setup(&self) -> bool;
+    /// Completes one-time setup with `code` from `surface` (ADR 0049).
+    fn complete_setup(
+        &self,
+        code: String,
+        surface: Surface,
+    ) -> Answering<'_, Result<DaemonSetupResult, CallError>>;
     /// How the Daemon closes this Connection.
     fn closing(&self) -> &Closing;
     /// A Client of `surface` opened; it counts until the value drops,

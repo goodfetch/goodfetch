@@ -56,7 +56,7 @@ use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::{
     DaemonEndpoint, DaemonRuntimeFile, InstalledService, ServiceManager,
 };
-use goodfetch_protocol::home::DaemonFile;
+use goodfetch_protocol::home::{DAEMON_SETUP, DaemonFile};
 
 use sha2::{Digest as _, Sha256};
 
@@ -109,6 +109,11 @@ impl DaemonFiles {
     /// Where the socket goes when its path is short enough for the OS.
     pub fn socket(&self) -> PathBuf {
         self.folder.join(SOCKET)
+    }
+
+    /// The Exposed Daemon's completed-setup marker file (`daemon-setup.json`).
+    pub fn setup_file(&self) -> PathBuf {
+        self.folder.join(DAEMON_SETUP)
     }
 
     /// The runtime file, or `None` when there is none.

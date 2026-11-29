@@ -58,6 +58,7 @@ fn reason(rule: Rule) -> Option<&'static str> {
         Rule::OriginMissing => "origin_missing",
         Rule::HelloNotFirst => "hello_not_first",
         Rule::PlainWhereTlsConfigured => "tls_required",
+        Rule::SetupRequired => "setup_required",
         Rule::ProbesAnswerStatusOnly
         | Rule::TokenExpired
         | Rule::TokenRevoked

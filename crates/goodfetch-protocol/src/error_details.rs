@@ -135,6 +135,7 @@ details! {
     crate::daemon::DaemonDrainingDetails => ErrorCode::DAEMON_DRAINING,
     crate::daemon::DaemonUnreachableDetails => ErrorCode::DAEMON_UNREACHABLE,
     crate::daemon::NotADaemonDetails => ErrorCode::NOT_A_DAEMON,
+    crate::daemon::SetupRequiredDetails => ErrorCode::SETUP_REQUIRED,
     crate::dns::AddressFamilyUnavailableDetails => ErrorCode::ADDRESS_FAMILY_UNAVAILABLE,
     crate::dns::NameLookupFailedDetails => ErrorCode::NAME_LOOKUP_FAILED,
     crate::dns::NameNotResolvedDetails => ErrorCode::NAME_NOT_RESOLVED,

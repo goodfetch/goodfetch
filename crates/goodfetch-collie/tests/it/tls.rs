@@ -151,6 +151,67 @@ pub(crate) fn hello_over_lines(
     (presented, reply)
 }
 
+/// Sends `hello` with `token`, then calls `method` with `params` over TLS
+/// newline-delimited JSON-RPC, returning the call's JSON-RPC reply.
+pub(crate) fn call_over_lines(
+    address: SocketAddr,
+    trusted: &CertificateDer<'static>,
+    token: &str,
+    method: &str,
+    params: &Value,
+) -> Value {
+    let mut stream = connected(address, trusted);
+    let mut hello = daemon_hello(token).message().to_string();
+    hello.push('\n');
+    stream.write_all(hello.as_bytes()).unwrap();
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut answer = String::new();
+        reader.read_line(&mut answer).unwrap();
+        let message: Value = serde_json::from_str(&answer).unwrap();
+        if message.get("id").is_some() {
+            assert!(
+                message.get("result").is_some(),
+                "hello failed before `{method}`: {message}"
+            );
+            break;
+        }
+    }
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let mut line = request.to_string();
+    line.push('\n');
+    reader.get_mut().write_all(line.as_bytes()).unwrap();
+    loop {
+        let mut answer = String::new();
+        reader.read_line(&mut answer).unwrap();
+        let message: Value = serde_json::from_str(&answer).unwrap();
+        if message.get("id") == Some(&json!(1)) {
+            return message;
+        }
+    }
+}
+
+/// Completes one-time setup on an Exposed Daemon over TLS lines using `code`.
+pub(crate) fn complete_setup_over_lines(
+    address: SocketAddr,
+    trusted: &CertificateDer<'static>,
+    token: &str,
+    code: &str,
+) -> Value {
+    call_over_lines(
+        address,
+        trusted,
+        token,
+        "daemon.setup",
+        &json!({ "code": code }),
+    )
+}
+
 /// Whether the Daemon at `address` closes, unanswered, a Connection that
 /// opens in plain with `sent`, and the listener and reason of the refusal
 /// it logs.
@@ -271,6 +332,11 @@ fn rust_sdk_reaches_a_tls_exposed_daemon_over_wss() {
     let cert = Certificate::generated();
     let (mut daemon, address, [cert_file, _key_file]) = serving_tls(&env, &cert);
     let token = token(&env);
+    let setup_code = daemon
+        .setup_code()
+        .expect("fresh Exposed Daemon logs setup code");
+    let setup_reply = complete_setup_over_lines(address, &cert.trusted, &token, &setup_code);
+    assert!(setup_reply.get("result").is_some(), "{setup_reply}");
     let url = format!("wss://{SERVER_NAME}:{}", address.port());
 
     let mut remote_env = env.env_os();
@@ -315,6 +381,11 @@ fn cli_reaches_a_tls_exposed_daemon_via_goodfetch_url_and_daemon_health() {
     let cert = Certificate::generated();
     let (mut daemon, address, [cert_file, _key_file]) = serving_tls(&env, &cert);
     let token = token(&env);
+    let setup_code = daemon
+        .setup_code()
+        .expect("fresh Exposed Daemon logs setup code");
+    let setup_reply = complete_setup_over_lines(address, &cert.trusted, &token, &setup_code);
+    assert!(setup_reply.get("result").is_some(), "{setup_reply}");
     let url = format!("wss://{SERVER_NAME}:{}", address.port());
 
     let explain = cli(&env, COLLIE)

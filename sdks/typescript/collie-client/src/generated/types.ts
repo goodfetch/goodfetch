@@ -2452,6 +2452,13 @@ export type SessionEventName = "page";
  */
 export type SessionExportFailure = "wrong_key" | "not_an_identity" | "not_a_bundle" | "excessive_work" | "too_large";
 /**
+ * Why a call failed with `setup_required`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SetupRefusal".
+ */
+export type SetupRefusal = "pending" | "code_wrong" | "code_expired" | "already_completed";
+/**
  * Which of a site's preferences refused a navigation (ADR 0086, as ADR
  * 0093 amends it).
  *
@@ -4628,6 +4635,31 @@ export interface DaemonHealth {
  * via the `definition` "DaemonParams".
  */
 export interface DaemonParams {}
+/**
+ * What `daemon.setup` takes: the Exposed Daemon's one-time setup code.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DaemonSetupParams".
+ */
+export interface DaemonSetupParams {
+  /**
+   * The one-time setup code from `daemon.setup_token` or the Daemon's
+   * startup log.
+   */
+  code: string;
+}
+/**
+ * What `daemon.setup` answers once one-time setup completes.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DaemonSetupResult".
+ */
+export interface DaemonSetupResult {
+  /**
+   * When setup completed, in RFC 3339, UTC.
+   */
+  completedAt: Date;
+}
 /**
  * What `daemon.status` answers: the running Daemon's state.
  *
@@ -14274,6 +14306,18 @@ export interface SettingsFile {
    * Its path.
    */
   path: string;
+}
+/**
+ * What `setup_required` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SetupRequiredDetails".
+ */
+export interface SetupRequiredDetails {
+  /**
+   * Why the request was refused.
+   */
+  reason: SetupRefusal;
 }
 /**
  * What `signing_key.create` takes: where the key is kept.

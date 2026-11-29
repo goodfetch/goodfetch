@@ -14,7 +14,8 @@ use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    check_browser_supported, check_remote_debugging_policy, parse_active_port, watch_active_port,
+    check_browser_supported, check_remote_debugging_policy, parse_active_port,
+    wait_for_active_port_os, watch_active_port,
 };
 
 #[test]
@@ -110,5 +111,24 @@ fn os_file_watcher_notices_devtools_active_port_appearing_without_polling() {
         writer.await.unwrap();
 
         assert_eq!(url, "ws://127.0.0.1:9333/devtools/browser/watched-1");
+    });
+}
+
+#[test]
+fn wait_for_active_port_os_future_is_send() {
+    fn assert_send_future<F: std::future::Future + Send>(_: impl FnOnce() -> F) {}
+
+    assert_send_future(|| async {
+        let owner = goodfetch_engine::tasks::TaskOwner::root(
+            goodfetch_engine::tasks::BlockingPolicy::Inline,
+        );
+        let _ = wait_for_active_port_os(
+            std::path::Path::new("."),
+            std::path::Path::new("DevToolsActivePort"),
+            Duration::from_secs(1),
+            CancellationToken::new(),
+            &owner,
+        )
+        .await;
     });
 }

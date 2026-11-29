@@ -154,12 +154,14 @@ async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept
         .unwrap()
         .presenting(presents.clone());
     let addresses = reqwest.address_check();
+    let bridge_upstream = reqwest.bridge_upstream();
     let base: Arc<dyn Transport> = Arc::new(reqwest);
     let run_tier = HttpTier {
         transport: Arc::clone(&base),
         uncached: base,
         egress: cfg.egress.clone(),
         addresses,
+        bridge_upstream,
         bounds: bounds.clone(),
         redundant: Arc::new(Redundant::of(&resolved)),
         following: Following::of(&resolved),

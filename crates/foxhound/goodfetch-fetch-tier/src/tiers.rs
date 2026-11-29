@@ -130,7 +130,8 @@ use crate::light_browser::LightBrowser;
 use crate::proxied::SessionProxies;
 use crate::redundant::{OfRun, Redundant, Requester};
 use crate::transports::{
-    AddressCheck, BrowserFetch, LocalSource, Reqwest, TransportConfig, TransportIdentity,
+    AddressCheck, BridgeUpstream, BrowserFetch, LocalSource, Reqwest, TransportConfig,
+    TransportIdentity,
 };
 use crate::untouched::{self, Passed, UntouchedReaders};
 use crate::use_signals::UseSignals;
@@ -1161,6 +1162,7 @@ impl FetchTiers {
             .map_err(|error| BuiltError::Unavailable(error.to_string()))?
             .presenting(presents.clone());
         let addresses = reqwest.address_check();
+        let bridge_upstream = reqwest.bridge_upstream();
         let (transport, proxies): (Arc<dyn Transport>, _) = match &self.served.transport {
             Some(transport) => (Arc::clone(transport), None),
             None if proxied(settings).is_some() => {
@@ -1192,6 +1194,7 @@ impl FetchTiers {
         });
         Ok(HttpTier {
             addresses,
+            bridge_upstream,
             transport: answering(caching.as_ref(), &transport),
             uncached: transport,
             caching,
@@ -1590,7 +1593,7 @@ impl FetchTiers {
             &run.identity,
             &prepared.executable,
             &request.url,
-            (tier.address_check(), &tier.bounds.limits),
+            (tier.bridge_upstream.clone(), &tier.bounds.limits),
         )
         .await
         .map_err(Stop::failed)?;
@@ -1631,10 +1634,7 @@ impl FetchTiers {
             headers,
             body: rendered.html.into_bytes().into(),
             unaccepted: None,
-            // Lightpanda makes its own TLS connections through the bridge,
-            // which relays them unread: no `tls.accept_invalid_certs`
-            // exception is taken on this tier.
-            certificate_exception: None,
+            certificate_exception: rendered.certificate_exception,
             origin: None,
             forwarded: false,
             text: None,
@@ -2773,6 +2773,9 @@ pub struct HttpTier {
     /// The address check of the tier's reqwest connections, run ahead of a
     /// request whatever transport then sends it.
     addresses: AddressCheck,
+    /// The upstream connection policy the light-browser bridge uses for this
+    /// tier's Session (local address + per-host TLS settings, issue 1657).
+    bridge_upstream: BridgeUpstream,
     /// The timeouts its fetches wait under and the limits they read under.
     bounds: FetchBounds,
     /// Its Run's hedges and requests in flight, which no other Run shares.
@@ -3066,12 +3069,17 @@ impl HttpTier {
         locale: Option<&str>,
     ) -> Result<HttpTier, String> {
         let own = local.filter(|local| self.sessions.config.local.as_ref() != Some(*local));
-        let (direct, addresses) = match own {
+        let (direct, addresses, bridge_upstream) = match own {
             Some(local) => {
                 let (transport, addresses) = self.sessions.of(session, local)?;
-                (Some(transport as Arc<dyn Transport>), addresses)
+                let bridge_upstream = transport.bridge_upstream();
+                (
+                    Some(transport as Arc<dyn Transport>),
+                    addresses,
+                    bridge_upstream,
+                )
             }
-            None => (None, self.addresses.clone()),
+            None => (None, self.addresses.clone(), self.bridge_upstream.clone()),
         };
         let (mut uncached, session_proxy, rebuilt) = match (&self.proxies, direct) {
             (Some(proxies), direct) => {
@@ -3102,6 +3110,7 @@ impl HttpTier {
             // The Run's own transport, already answering from its source.
             return Ok(HttpTier {
                 addresses,
+                bridge_upstream,
                 ..self.clone()
             });
         }
@@ -3117,6 +3126,7 @@ impl HttpTier {
             transport,
             uncached,
             addresses,
+            bridge_upstream,
             session_proxy,
             ..self.clone()
         })

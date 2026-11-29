@@ -19,7 +19,10 @@
 
 use std::fmt::Write as _;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use data_encoding::BASE64;
@@ -28,12 +31,15 @@ use goodfetch_engine::endpoint::same_token;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_page::relay_accepting;
 use goodfetch_page::relay_deadlines::{HEAD_DEADLINE, within, within_or_none};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
+use rustls::ServerConfig;
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::transports::AddressCheck;
+use crate::transports::{BridgeTlsFailure, BridgeUpstream};
 
 /// The longest request head the bridge reads.
 const MAX_HEAD: usize = 64 * 1024;
@@ -52,6 +58,7 @@ pub(crate) struct Bridge {
     address: SocketAddr,
     token: String,
     stop: CancellationToken,
+    tls_failure: Arc<Mutex<Option<BridgeTlsFailure>>>,
 }
 
 impl Drop for Bridge {
@@ -62,27 +69,35 @@ impl Drop for Bridge {
 
 impl Bridge {
     /// A bridge for one run of `run`'s on the light-browser tier, whose
-    /// connections go where `check` lets the HTTP tier's go.
+    /// connections go where `upstream` lets the HTTP tier's go, from its
+    /// Session's local address and under its per-host TLS settings
+    /// (issue 1657).
     ///
     /// # Errors
     ///
-    /// When no loopback port can be bound or no token drawn.
-    pub(crate) async fn open(run: &RunIdentity, check: AddressCheck) -> io::Result<Self> {
+    /// When no loopback port can be bound, no token drawn, or no ephemeral
+    /// loopback TLS server configuration built.
+    pub(crate) async fn open(run: &RunIdentity, upstream: BridgeUpstream) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let token = goodfetch_engine::endpoint::new_token().map_err(io::Error::other)?;
+        let acceptor = loopback_acceptor()?;
         let stop = CancellationToken::new();
+        let tls_failure = Arc::new(Mutex::new(None));
         let accepting = Accepting {
             run: run.clone(),
-            check,
+            upstream,
+            acceptor,
             expected: authorization(&token),
             stop: stop.clone(),
+            tls_failure: Arc::clone(&tls_failure),
         };
         run.spawn(accepting.accept(listener));
         Ok(Self {
             address,
             token,
             stop,
+            tls_failure,
         })
     }
 
@@ -90,6 +105,37 @@ impl Bridge {
     pub(crate) fn proxy_url(&self) -> String {
         format!("http://{USER}:{}@{}", self.token, self.address)
     }
+
+    /// The first upstream TLS failure the bridge hit during this run, if any.
+    pub(crate) fn tls_failure(&self) -> Option<BridgeTlsFailure> {
+        self.tls_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// Builds the ephemeral self-signed loopback TLS server configuration used to
+/// accept Lightpanda's `CONNECT` tunnels before forwarding over the bridge's
+/// own `SharedTrust`-verified upstream TLS connection.
+pub(crate) fn loopback_acceptor() -> io::Result<Arc<ServerConfig>> {
+    let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .map_err(io::Error::other)?
+        .self_signed(&key)
+        .map_err(io::Error::other)?;
+    let mut config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .map_err(io::Error::other)?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
 }
 
 /// The `Proxy-Authorization` value of a proxy URL whose password is `token`
@@ -104,10 +150,12 @@ fn authorization(token: &str) -> String {
 /// The bridge's accept loop and what each connection needs.
 struct Accepting {
     run: RunIdentity,
-    check: AddressCheck,
+    upstream: BridgeUpstream,
+    acceptor: Arc<ServerConfig>,
     /// The `Proxy-Authorization` value each request must carry.
     expected: String,
     stop: CancellationToken,
+    tls_failure: Arc<Mutex<Option<BridgeTlsFailure>>>,
 }
 
 impl Accepting {
@@ -123,16 +171,18 @@ impl Accepting {
             &self.stop,
             &ending,
             |(client, _)| {
-                let (check, expected, stop, clock) = (
-                    self.check.clone(),
+                let (upstream, acceptor, expected, stop, clock, tls_failure) = (
+                    self.upstream.clone(),
+                    Arc::clone(&self.acceptor),
                     self.expected.clone(),
                     self.stop.clone(),
                     self.run.clock(),
+                    Arc::clone(&self.tls_failure),
                 );
                 self.run.spawn(async move {
                     tokio::select! {
                         () = stop.cancelled() => {}
-                        relayed = relay(client, &check, &expected, &clock) => {
+                        relayed = relay(client, &upstream, &acceptor, &expected, &clock, &tls_failure) => {
                             if let Err(error) = relayed {
                                 tracing::debug!(%error, "a light-browser bridge connection ended early");
                             }
@@ -225,9 +275,11 @@ impl Head {
 /// and relays it.
 async fn relay(
     mut client: impl AsyncRead + AsyncWrite + Unpin,
-    check: &AddressCheck,
+    upstream: &BridgeUpstream,
+    acceptor: &Arc<ServerConfig>,
     expected: &str,
     clock: &Clock,
+    tls_failure: &Mutex<Option<BridgeTlsFailure>>,
 ) -> io::Result<()> {
     let (head, rest) = within(clock, HEAD_DEADLINE, read_head(&mut client)).await?;
     let Some(head) = Head::parse(&head) else {
@@ -244,7 +296,7 @@ async fn relay(
     let Some(url) = head.destination() else {
         return answer(&mut client, "400 Bad Request").await;
     };
-    let addresses = match check.connectable(&url).await {
+    let addresses = match upstream.addresses.connectable(&url).await {
         Ok(addresses) => addresses,
         Err(Some(refused)) => {
             tracing::debug!(%refused, "the light-browser bridge refused a connection");
@@ -253,31 +305,101 @@ async fn relay(
         Err(None) => return answer(&mut client, "502 Bad Gateway").await,
     };
     let port = url.port_or_known_default().unwrap_or(80);
-    let Some(mut upstream) = connect(&addresses, port, clock).await else {
-        return answer(&mut client, "502 Bad Gateway").await;
-    };
     if head.method == "CONNECT" {
+        let Some(host) = url
+            .host_str()
+            .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+        else {
+            return answer(&mut client, "400 Bad Request").await;
+        };
+        let mut upstream_tls = match upstream
+            .connect_tls(&addresses, host, port, clock, CONNECT_DEADLINE)
+            .await
+        {
+            Ok(stream) => stream,
+            Err(failure) => {
+                if failure.is_tls() {
+                    let mut slot = tls_failure.lock().unwrap_or_else(PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = Some(failure);
+                    }
+                }
+                return answer(&mut client, "502 Bad Gateway").await;
+            }
+        };
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
-    } else {
-        upstream.write_all(&head.forwarded(&url)).await?;
+        let prefixed = Prefixed {
+            prefix: rest,
+            offset: 0,
+            inner: client,
+        };
+        let Some(Ok(mut client_tls)) = within_or_none(
+            clock,
+            CONNECT_DEADLINE,
+            TlsAcceptor::from(Arc::clone(acceptor)).accept(prefixed),
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        tokio::io::copy_bidirectional(&mut client_tls, &mut upstream_tls).await?;
+        return Ok(());
     }
-    upstream.write_all(&rest).await?;
-    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    let Some(mut upstream_tcp) = upstream
+        .connect_tcp(&addresses, port, clock, CONNECT_DEADLINE)
+        .await
+    else {
+        return answer(&mut client, "502 Bad Gateway").await;
+    };
+    upstream_tcp.write_all(&head.forwarded(&url)).await?;
+    upstream_tcp.write_all(&rest).await?;
+    tokio::io::copy_bidirectional(&mut client, &mut upstream_tcp).await?;
     Ok(())
 }
 
-/// The first of `addresses` that accepts a connection on `port` within
-/// [`CONNECT_DEADLINE`] on `clock`.
-async fn connect(addresses: &[IpAddr], port: u16, clock: &Clock) -> Option<TcpStream> {
-    for address in addresses {
-        let connecting = TcpStream::connect(SocketAddr::new(*address, port));
-        if let Some(Ok(stream)) = within_or_none(clock, CONNECT_DEADLINE, connecting).await {
-            return Some(stream);
+/// An [`AsyncRead`] + [`AsyncWrite`] stream that yields buffered `prefix`
+/// bytes before reading from `inner`.
+struct Prefixed<S> {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.offset < self.prefix.len() {
+            let remaining = &self.prefix[self.offset..];
+            let take = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..take]);
+            self.offset += take;
+            return Poll::Ready(Ok(()));
         }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
-    None
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// Answers `status` with no body and closes.

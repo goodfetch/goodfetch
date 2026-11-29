@@ -111,6 +111,7 @@ fn a_report_reads_as_the_document_its_scripts_left() {
             status: 200,
             headers: vec![("content-type".to_owned(), "text/html".to_owned())],
             html: "<html><body><li class=\"item\">a</li></body></html>".to_owned(),
+            certificate_exception: None,
         })
     );
 }
@@ -137,7 +138,7 @@ fn a_report_that_does_not_read_is_no_document() {
 fn lightpanda_runs_fetch_through_the_bridge() {
     assert_eq!(
         arguments("http://a.test/", "http://goodfetch:t@127.0.0.1:1").join(" "),
-        "fetch --json --dump html --log-level fatal --wait-until networkidle --wait-ms 10000 --terminate-ms 30000 --http-version 1.1 --http-proxy http://goodfetch:t@127.0.0.1:1 http://a.test/"
+        "fetch --json --dump html --log-level fatal --wait-until networkidle --wait-ms 10000 --terminate-ms 30000 --http-version 1.1 --insecure-disable-tls-host-verification --http-proxy http://goodfetch:t@127.0.0.1:1 http://a.test/"
     );
 }
 

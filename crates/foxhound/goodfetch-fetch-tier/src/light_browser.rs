@@ -279,6 +279,8 @@ pub(crate) struct Rendered {
     pub(crate) headers: Vec<(String, String)>,
     /// The document as its scripts left it, serialized.
     pub(crate) html: String,
+    /// The certificate exception the bridge took for its host, if any.
+    pub(crate) certificate_exception: Option<goodfetch_engine::tls::ExceptionUsed>,
 }
 
 #[derive(Deserialize)]
@@ -317,11 +319,14 @@ pub(crate) fn rendered(output: &[u8]) -> Result<Rendered, String> {
             .map(|header| (header.name.to_ascii_lowercase(), header.value))
             .collect(),
         html: report.content.ok_or("it dumped no document")?,
+        certificate_exception: None,
     })
 }
 
 /// The arguments of a run of `fetch` on `url` through the bridge at
-/// `proxy`.
+/// `proxy`. Lightpanda disables its own TLS host verification because every
+/// connection goes through the loopback bridge, which terminates TLS and
+/// applies the Run's per-host `tls::SharedTrust` upstream (issue 1657).
 pub(crate) fn arguments(url: &str, proxy: &str) -> Vec<String> {
     [
         "fetch",
@@ -338,6 +343,7 @@ pub(crate) fn arguments(url: &str, proxy: &str) -> Vec<String> {
         &TERMINATE_MS.to_string(),
         "--http-version",
         "1.1",
+        "--insecure-disable-tls-host-verification",
         "--http-proxy",
         proxy,
         url,
@@ -347,7 +353,7 @@ pub(crate) fn arguments(url: &str, proxy: &str) -> Vec<String> {
 }
 
 /// Loads `url` in Lightpanda's `executable` for `run`, its requests
-/// through a bridge where `check` lets them go, its report read up to
+/// through a bridge under `upstream`, its report read up to
 /// `limits`' `network.max_body_size` (ADR 0067).
 ///
 /// # Errors
@@ -355,8 +361,10 @@ pub(crate) fn arguments(url: &str, proxy: &str) -> Vec<String> {
 /// `executable_blocked_by_smart_app_control` where Windows' Smart App
 /// Control or another App Control policy refuses Lightpanda (ADR 0039);
 /// `navigation_failed` when Lightpanda cannot start otherwise, fails, or
-/// reaches no document; `response_limit_exceeded` when its report passes
-/// `network.max_body_size`.
+/// reaches no document; `certificate_invalid`, `certificate_changed`, or a
+/// client-certificate error when upstream TLS verification refuses the
+/// connection (issue 1657); `response_limit_exceeded` when its report
+/// passes `network.max_body_size`.
 ///
 /// # Cancel safety
 ///
@@ -365,7 +373,7 @@ pub(crate) async fn render(
     run: &RunIdentity,
     executable: &std::path::Path,
     url: &str,
-    (check, limits): (crate::transports::AddressCheck, &Limits),
+    (upstream, limits): (crate::transports::BridgeUpstream, &Limits),
 ) -> Result<Rendered, CallError> {
     let failed = |reason: String| {
         CallError::new(
@@ -377,7 +385,7 @@ pub(crate) async fn render(
             },
         )
     };
-    let bridge = bridge::Bridge::open(run, check)
+    let bridge = bridge::Bridge::open(run, upstream.clone())
         .await
         .map_err(|error| failed(error.to_string()))?;
     let mut command = tokio::process::Command::new(executable);
@@ -410,9 +418,20 @@ pub(crate) async fn render(
         .wait()
         .await
         .map_err(|error| failed(error.to_string()))?;
+    let tls_failure = bridge.tls_failure();
     drop(bridge);
     match rendered(&output) {
-        Ok(rendered) => Ok(rendered),
+        Ok(mut rendered) => {
+            if rendered.url.scheme() == "https"
+                && let Some(host) = rendered.url.host_str()
+            {
+                rendered.certificate_exception = upstream.exception(host);
+            }
+            Ok(rendered)
+        }
+        Err(_) if tls_failure.is_some() => Err(tls_failure
+            .expect("invariant: checked is_some above")
+            .error(url)),
         Err(reason) if status.success() => Err(failed(reason)),
         Err(reason) => Err(failed(format!("{reason} ({status})"))),
     }

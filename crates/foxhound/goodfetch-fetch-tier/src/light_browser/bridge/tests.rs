@@ -18,8 +18,8 @@
 )]
 
 use std::fmt::Write as _;
-
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
@@ -29,8 +29,8 @@ use goodfetch_engine::tls::{CertificateExceptions, Trust};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{authorization, relay};
-use crate::transports::{AddressCheck, Reqwest, TransportConfig};
+use super::{authorization, loopback_acceptor, relay};
+use crate::transports::{BridgeUpstream, Reqwest, TransportConfig};
 
 /// The bridge's token in these tests.
 const TOKEN: &str = "a-token-of-the-test";
@@ -46,10 +46,10 @@ const ALLOWED: &str = "allowed.test";
 /// a private address it does not list.
 const REFUSED: &str = "refused.test";
 
-/// The address check of the HTTP tier of a Run whose policy allows every
+/// The upstream policy of the HTTP tier of a Run whose policy allows every
 /// domain, mapping both hosts to loopback and listing only [`ALLOWED`] in
 /// its private ranges.
-fn check() -> AddressCheck {
+fn upstream() -> BridgeUpstream {
     let loopback = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
     Reqwest::new(TransportConfig {
         trust: Trust::default_roots(),
@@ -67,7 +67,7 @@ fn check() -> AddressCheck {
         delays: goodfetch_engine::happy_eyeballs::Delays::default(),
     })
     .unwrap()
-    .address_check()
+    .bridge_upstream()
 }
 
 /// What the bridge answers `request`, sent as Lightpanda sends it, and
@@ -79,13 +79,25 @@ async fn relayed(site: &TcpListener, request: String) -> (String, bool) {
         .unwrap();
     let (accepted, _) = bridge.accept().await.unwrap();
     lightpanda.write_all(request.as_bytes()).await.unwrap();
-    let check = check();
+    let upstream = upstream();
+    let acceptor = loopback_acceptor().unwrap();
+    let tls_failure = Mutex::new(None);
     let clock = Clock::system();
-    let (relayed, answer) = tokio::join!(relay(accepted, &check, AUTHORIZATION, &clock), async {
-        let mut answer = Vec::new();
-        lightpanda.read_to_end(&mut answer).await.unwrap();
-        answer
-    });
+    let (relayed, answer) = tokio::join!(
+        relay(
+            accepted,
+            &upstream,
+            &acceptor,
+            AUTHORIZATION,
+            &clock,
+            &tls_failure
+        ),
+        async {
+            let mut answer = Vec::new();
+            lightpanda.read_to_end(&mut answer).await.unwrap();
+            answer
+        }
+    );
     relayed.unwrap();
     let reached = tokio::time::timeout(Duration::from_millis(200), site.accept())
         .await
@@ -178,11 +190,20 @@ async fn a_request_with_the_token_to_an_allowed_host_reaches_the_site() {
     );
     lightpanda.write_all(sent.as_bytes()).await.unwrap();
     lightpanda.shutdown().await.unwrap();
-    let check = check();
+    let upstream = upstream();
+    let acceptor = loopback_acceptor().unwrap();
+    let tls_failure = Mutex::new(None);
 
     let clock = Clock::system();
     let (relayed, received, answer) = tokio::join!(
-        relay(accepted, &check, AUTHORIZATION, &clock),
+        relay(
+            accepted,
+            &upstream,
+            &acceptor,
+            AUTHORIZATION,
+            &clock,
+            &tls_failure
+        ),
         async {
             let (mut connection, _) = site.accept().await.unwrap();
             let mut received = vec![0; 4096];
@@ -222,12 +243,21 @@ async fn a_request_with_the_token_to_an_allowed_host_reaches_the_site() {
 #[tokio::test(start_paused = true)]
 async fn a_client_that_sends_no_request_head_is_given_up_at_the_head_deadline() {
     let (_lightpanda, accepted) = tokio::io::duplex(64);
-    let (check, clock) = (check(), Clock::system());
+    let (upstream, clock) = (upstream(), Clock::system());
+    let acceptor = loopback_acceptor().unwrap();
+    let tls_failure = Mutex::new(None);
     let started = clock.now();
 
     let ended = tokio::time::timeout(
         Duration::from_secs(60),
-        relay(accepted, &check, AUTHORIZATION, &clock),
+        relay(
+            accepted,
+            &upstream,
+            &acceptor,
+            AUTHORIZATION,
+            &clock,
+            &tls_failure,
+        ),
     )
     .await;
 

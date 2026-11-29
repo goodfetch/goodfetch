@@ -824,3 +824,153 @@ fn a_run_allowing_the_light_browser_beside_a_proxy_fails_its_start() {
         "the requests Lightpanda sent reached the site past the proxy when the start was not refused"
     );
 }
+
+/// Runs a single forced `light_browser` HTTPS request to `host` on `pg` and
+/// returns `(outcome.kind, first error code)`.
+fn run_light_https(
+    engine: &mut Attached,
+    pg: &ProvingGround,
+    run_id: &str,
+    host: &str,
+    accept_invalid: bool,
+) -> (Value, Option<Value>) {
+    let mut settings = json!({
+        "fetch": { "tier": "light_browser", "light_browser": true },
+        "site_preferences": { "respect_robots_txt": false },
+        "egress": { "private_ranges": [host] },
+        "network": { "resolve": { host: [pg.address().ip().to_string()] } },
+    });
+    if accept_invalid {
+        settings["tls"] = json!({ "accept_invalid_certs": { host: null } });
+    }
+    let seeds = [json!({
+        "url": format!("https://{host}:{}/", pg.address().port()),
+        "label": "page",
+    })];
+    let _ = crawl_declaring(
+        engine,
+        run_id,
+        &seeds,
+        &json!({ "page": {} }),
+        &settings,
+        &mut |_, _| json!({ "result": { "records": [] } }),
+    );
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    let outcome = &outcomes["result"]["outcomes"][0];
+    (
+        outcome["kind"].clone(),
+        outcome["errors"]
+            .as_array()
+            .and_then(|errors| errors.first())
+            .and_then(|error| error.get("code"))
+            .cloned(),
+    )
+}
+
+/// The light-browser bridge applies the same per-host TLS decisions as the
+/// reqwest tier (`tls::SharedTrust`): an exception host (`expired.certificates.test`),
+/// a pinned key (`trust_on_first_use` + key change -> `certificate_changed`),
+/// and a client certificate (`client-certificate.certificates.test`) (issue 1657).
+///
+/// Covers: story:5-120, story:4-34, setting:tls.accept_invalid_certs, setting:tls.client_certificates
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "sync test setup removes Chrome from the test's cache so forced light_browser runs directly"
+)]
+fn the_light_browser_bridge_applies_per_host_tls_exceptions_pins_and_client_certificates() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let other_ground = ProvingGround::start(&env, SEED + 1).unwrap();
+    let (expired, mutual) = (
+        "expired.certificates.test",
+        "client-certificate.certificates.test",
+    );
+    let client_cert = proving_ground.client_certificate().unwrap();
+    let cache = browser_cache_with_lightpanda(&env)
+        .expect("Playwright's Chrome for Testing and the tests' Lightpanda are installed");
+    for entry in std::fs::read_dir(cache.join("browser")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().and_then(|name| name.to_str()) != Some("lightpanda") {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+    let ca = proving_ground.description().ca.display();
+    let start_engine = |config_toml: String| {
+        env.user_configuration(&config_toml);
+        crate::attached_with(&env, None, |command| {
+            command
+                .env(goodfetch_test_support::BROWSERS_PATH_VARIABLE, &cache)
+                .env("LIGHT_CLIENT_KEY", &client_cert.key);
+        })
+    };
+
+    let mut plain = start_engine(format!("tls.trusted_cas.\"{mutual}\" = ['{ca}']\n"));
+    let without_exception = run_light_https(
+        &mut plain,
+        &proving_ground,
+        "tls-expired-no",
+        expired,
+        false,
+    );
+    let _ = run_light_https(&mut plain, &proving_ground, "tls-mtls-no", mutual, false);
+    let client_certs_without = proving_ground.observations().unwrap()["client_certificates"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert!(plain.finished());
+
+    let cert_path = client_cert.certificate.display();
+    let mut configured = start_engine(format!(
+        "tls.trusted_cas.\"{mutual}\" = ['{ca}']\n\
+         tls.client_certificates.\"{mutual}\" = {{ certificate = '{cert_path}', key = 'env:LIGHT_CLIENT_KEY' }}\n"
+    ));
+    let with_tofu = run_light_https(
+        &mut configured,
+        &proving_ground,
+        "tls-expired-tofu",
+        expired,
+        true,
+    );
+    let key_changed = run_light_https(
+        &mut configured,
+        &other_ground,
+        "tls-expired-changed",
+        expired,
+        true,
+    );
+    let with_client_cert = run_light_https(
+        &mut configured,
+        &proving_ground,
+        "tls-mtls-ok",
+        mutual,
+        false,
+    );
+    let client_certs_with = proving_ground.observations().unwrap()["client_certificates"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert!(configured.finished());
+
+    assert_eq!(
+        (
+            without_exception,
+            with_tofu,
+            key_changed,
+            with_client_cert,
+            client_certs_without,
+            client_certs_with >= 1,
+        ),
+        (
+            (json!("failed"), Some(json!("certificate_invalid"))),
+            (json!("succeeded"), None),
+            (json!("failed"), Some(json!("certificate_changed"))),
+            (json!("succeeded"), None),
+            0,
+            true,
+        )
+    );
+}

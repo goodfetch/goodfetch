@@ -459,6 +459,20 @@ impl Reqwest {
         AddressCheck(Arc::clone(&self.resolver))
     }
 
+    /// The upstream connection policy the light-browser bridge uses for this
+    /// transport: its address check, its Session's local address and device,
+    /// its per-host TLS trust and exceptions, and its client certificates
+    /// (issue 1657).
+    pub(crate) fn bridge_upstream(&self) -> BridgeUpstream {
+        BridgeUpstream {
+            addresses: self.address_check(),
+            local: self.connect.local().cloned(),
+            device: self.connect.device().clone(),
+            trust: self.trust.clone(),
+            client_certificates: self.client_certificates.clone(),
+        }
+    }
+
     /// The client `hop` goes out on among `clients`, as `reuse` allows.
     fn client<'c>(
         &self,
@@ -1104,6 +1118,187 @@ impl AddressCheck {
             }),
             None => Err(None),
         }
+    }
+}
+
+/// An upstream TLS failure from [`BridgeUpstream::connect_tls`], opaque to
+/// `light_browser` so it does not import `driver` (`modules.toml`).
+#[derive(Debug)]
+pub(crate) struct BridgeTlsFailure(TransportFailure);
+
+impl BridgeTlsFailure {
+    /// Whether this failure is a TLS verification/handshake refusal rather
+    /// than a plain connect/timeout error.
+    pub(crate) fn is_tls(&self) -> bool {
+        matches!(
+            self.0,
+            TransportFailure::CertificateInvalid(_)
+                | TransportFailure::CertificateChanged(_)
+                | TransportFailure::ClientCertificate(_)
+                | TransportFailure::Tls
+        )
+    }
+
+    /// The engine [`CallError`] for a fetch of `url` that hit this failure.
+    pub(crate) fn error(&self, url: &str) -> goodfetch_engine::CallError {
+        self.0.error(url)
+    }
+}
+
+/// Everything the light-browser bridge needs to open an upstream connection
+/// with the same egress, local-address (`egress.local_addresses`) and
+/// per-host TLS (`tls::SharedTrust`, client certificates) rules as the
+/// reqwest tier (issue 1657).
+#[derive(Clone, Debug)]
+pub(crate) struct BridgeUpstream {
+    pub(crate) addresses: AddressCheck,
+    local: Option<LocalSource>,
+    device: goodfetch_engine::local_addresses::Device,
+    trust: SharedTrust,
+    client_certificates: Option<ClientCertificates>,
+}
+
+impl BridgeUpstream {
+    /// Connects TCP to the first of `addresses` on `port` within `deadline` on
+    /// `clock`, binding the Session's local address and interface device when
+    /// configured. Skips addresses whose IP family the Session holds no local
+    /// address for.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the light-browser bridge opens its upstream TCP sockets through this helper (ADR 0060)"
+    )]
+    pub(crate) async fn connect_tcp(
+        &self,
+        addresses: &[IpAddr],
+        port: u16,
+        clock: &Clock,
+        deadline: std::time::Duration,
+    ) -> Option<tokio::net::TcpStream> {
+        for address in addresses {
+            let family = family_of(*address);
+            if let Some(local) = &self.local
+                && local.address(family).is_none()
+            {
+                continue;
+            }
+            let bind = self.local.as_ref().and_then(|local| local.address(family));
+            let connecting = connect::attempt(SocketAddr::new(*address, port), bind, &self.device);
+            if let Some(Ok(stream)) =
+                goodfetch_page::relay_deadlines::within_or_none(clock, deadline, connecting).await
+            {
+                return Some(stream);
+            }
+        }
+        None
+    }
+
+    /// Opens a TLS stream to `host` over `addresses`:`port`, applying the same
+    /// per-host [`SharedTrust`] and [`ClientCertificates`] decisions as the
+    /// reqwest tier (`Reqwest::send_to`).
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the light-browser bridge opens its upstream TLS sockets through this helper (ADR 0060)"
+    )]
+    pub(crate) async fn connect_tls(
+        &self,
+        addresses: &[IpAddr],
+        host: &str,
+        port: u16,
+        clock: &Clock,
+        deadline: std::time::Duration,
+    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, BridgeTlsFailure> {
+        self.connect_tls_inner(addresses, host, port, clock, deadline)
+            .await
+            .map_err(BridgeTlsFailure)
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the light-browser bridge opens its upstream TLS sockets through this helper (ADR 0060)"
+    )]
+    async fn connect_tls_inner(
+        &self,
+        addresses: &[IpAddr],
+        host: &str,
+        port: u16,
+        clock: &Clock,
+        deadline: std::time::Duration,
+    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, TransportFailure> {
+        self.trust
+            .before(host)
+            .await
+            .map_err(TransportFailure::CertificateChanged)?;
+        let client = match &self.client_certificates {
+            Some(certificates) if certificates.scope_of(host).is_some() => certificates
+                .for_host(host)
+                .await
+                .map_err(|failure| client_certificate_failure(&failure))?,
+            _ => None,
+        };
+        let presents = client.is_some();
+        let mut config = self.trust.client_config(client);
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|_| TransportFailure::Tls)?;
+        for _ in 0..DECISIONS {
+            let tcp = self
+                .connect_tcp(addresses, port, clock, deadline)
+                .await
+                .ok_or(TransportFailure::Other)?;
+            let handshake = goodfetch_page::relay_deadlines::within_or_none(
+                clock,
+                deadline,
+                connector.connect(server_name.clone(), tcp),
+            )
+            .await;
+            match handshake {
+                Some(Ok(stream)) => return Ok(stream),
+                None => return Err(TransportFailure::Other),
+                Some(Err(io_error)) => {
+                    let tls = io_error
+                        .get_ref()
+                        .and_then(|error| error.downcast_ref::<rustls::Error>());
+                    let failure = tls.map_or(TransportFailure::Tls, |tls| {
+                        if matches!(tls, rustls::Error::InvalidCertificate(_)) {
+                            certificate_failure(tls)
+                                .map_or(TransportFailure::Tls, TransportFailure::CertificateInvalid)
+                        } else {
+                            TransportFailure::Tls
+                        }
+                    });
+                    let Some(tls) = tls else {
+                        return Err(failure);
+                    };
+                    let Some(decision) = self.trust.decide(host, tls, presents).await else {
+                        return Err(failure);
+                    };
+                    match decision {
+                        Decision::Again => {}
+                        Decision::Changed(changed) => {
+                            return Err(TransportFailure::CertificateChanged(changed));
+                        }
+                        Decision::Excepted => {
+                            return Err(self
+                                .client_certificates
+                                .as_ref()
+                                .and_then(|certificates| certificates.refused(host))
+                                .map_or(TransportFailure::Tls, |refused| {
+                                    TransportFailure::ClientCertificate(CallFailure(secret_error(
+                                        &refused,
+                                    )))
+                                }));
+                        }
+                    }
+                }
+            }
+        }
+        Err(TransportFailure::Tls)
+    }
+
+    /// The certificate exception taken for `host`, if any.
+    pub(crate) fn exception(&self, host: &str) -> Option<goodfetch_engine::tls::ExceptionUsed> {
+        self.trust.exception(host)
     }
 }
 

@@ -73,8 +73,13 @@ disallowed-methods = [
   # A page is parsed once, in the Page analysis (ADR 0138): each call of the
   # counted parse names, in its `#[expect]`, the reader it parses for.
   { path = "goodfetch_counted_work::CountedWork::parse_html", reason = "a page is parsed once, in the Page analysis: a parse elsewhere is a second one (ADR 0138)", allow-invalid = true },
-  # Each of these builds a tree too: `fragment` through `ParsedHtml`, which
-  # `disallowed-types` does not see, and html5ever's own tree builders.
+  # `ParsedHtml` is a newtype with no `From`, so `ParsedHtml::from` and
+  # `.into()` fail to compile outside `goodfetch-counted-work` (#2128).
+  # `from_document` only re-wraps a tree returned by a library that took one
+  # through `into_inner`, so callers cannot wrap an uncounted parse unseen.
+  { path = "goodfetch_counted_work::ParsedHtml::from_document", reason = "only re-wraps a tree returned by a library that took one through into_inner (ADR 0138)", allow-invalid = true },
+  # Each of these builds a tree too: `dom_query::Document::fragment` and
+  # html5ever's own tree builders.
   { path = "dom_query::Document::fragment", reason = "an HTML parse goes through its one counted function (ADR 0140)", allow-invalid = true },
   { path = "html5ever::parse_document", reason = "an HTML parse goes through its one counted function (ADR 0140)", allow-invalid = true },
   { path = "html5ever::parse_fragment", reason = "an HTML parse goes through its one counted function (ADR 0140)", allow-invalid = true },
@@ -167,7 +172,9 @@ disallowed-types = [
   # An HTML parse goes through `CountedWork::parse_html` (ADR 0140). This type,
   # and not `dom_query::Document::from`: that call resolves to the trait's
   # `From::from`, which Clippy cannot single out, and naming the type catches
-  # it. A signature names it `goodfetch_counted_work::ParsedHtml`.
+  # it. A signature names the newtype `goodfetch_counted_work::ParsedHtml`,
+  # which implements no `From` (#2128), so `ParsedHtml::from` and `.into()`
+  # fail to compile outside `goodfetch-counted-work`.
   { path = "dom_query::Document", reason = "parse through CountedWork::parse_html and name the tree ParsedHtml (ADR 0140)", allow-invalid = true },
   # A `tokio::fs` file or folder reads and writes on the runtime's own
   # blocking threads, outside the owner's blocking policy (issue 2106).

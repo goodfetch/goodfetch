@@ -99,7 +99,7 @@ impl Found {
         let text = tree.root().text().to_string();
         Self {
             article: Article {
-                tree,
+                tree: ParsedHtml::from_document(tree),
                 root,
                 whole: false,
                 html: Some(html),
@@ -263,15 +263,19 @@ impl DomSmoothie {
     /// leaves relative URLs as they are. The URL is checked on an empty
     /// tree, so the page's own goes to the one step that reads it.
     fn readability(document: ParsedHtml, url: &str) -> Readability {
-        let url = Readability::with_document(ParsedHtml::default(), Some(url), None)
+        let url = Readability::with_document(ParsedHtml::default().into_inner(), Some(url), None)
             .is_ok()
             .then_some(url);
-        Readability::with_document(document, url, None)
+        Readability::with_document(document.into_inner(), url, None)
             .expect("invariant: the URL is none or one an empty tree was read with")
     }
 }
 
 impl Extractor for DomSmoothie {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0138: re-wraps the tree dom-smoothie took through into_inner"
+    )]
     fn main_content(&self, document: ParsedHtml, url: &str) -> Option<Found> {
         let mut readability = Self::readability(document, url);
         let article = match self.0 {
@@ -280,12 +284,16 @@ impl Extractor for DomSmoothie {
             Attempts::SingleAttempt => readability.parse_with_policy(ParsePolicy::Strict),
         }
         .ok()?;
-        found_in(readability.doc, &article)
+        found_in(ParsedHtml::from_document(readability.doc), &article)
     }
 
     /// Its retries read a copy of the tree each and keep the tree itself,
     /// which answers the fallback with no copy; its single attempt reads
     /// the tree itself, so the fallback reads a copy taken before it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0138: re-wraps the trees dom-smoothie took through into_inner"
+    )]
     fn main_content_or_document(
         &self,
         document: ParsedHtml,
@@ -297,9 +305,9 @@ impl Extractor for DomSmoothie {
                 let Kept { untouched, parsed } = Self::readability(document, url).parse_keeping();
                 parsed
                     .ok()
-                    .and_then(|(article, tree)| found_in(tree, &article))
+                    .and_then(|(article, tree)| found_in(ParsedHtml::from_document(tree), &article))
                     .filter(Found::has_text)
-                    .ok_or(untouched)
+                    .ok_or_else(|| ParsedHtml::from_document(untouched))
             }
             Attempts::SingleAttempt => found_or_copy(self, document, url, work),
         }
@@ -355,7 +363,7 @@ impl Trafilatura {
 
 impl Extractor for Trafilatura {
     fn main_content(&self, document: ParsedHtml, url: &str) -> Option<Found> {
-        rs_trafilatura::extract_document_with_options(document, &Self::options(url))
+        rs_trafilatura::extract_document_with_options(document.into_inner(), &Self::options(url))
             .ok()?
             .content_html
             .map(Found::of_html)
@@ -363,19 +371,25 @@ impl Extractor for Trafilatura {
 
     /// It keeps the tree as it was handed, its backup from before its
     /// cleaning, which answers the fallback with no copy.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0138: re-wraps the untouched tree rs-trafilatura took through into_inner"
+    )]
     fn main_content_or_document(
         &self,
         document: ParsedHtml,
         url: &str,
         _work: &CountedWork,
     ) -> Result<Found, ParsedHtml> {
-        let (untouched, extracted) =
-            rs_trafilatura::extract_document_keeping_with_options(document, &Self::options(url));
+        let (untouched, extracted) = rs_trafilatura::extract_document_keeping_with_options(
+            document.into_inner(),
+            &Self::options(url),
+        );
         extracted
             .ok()
             .and_then(|extracted| extracted.content_html)
             .map(Found::of_html)
             .filter(Found::has_text)
-            .ok_or(untouched)
+            .ok_or_else(|| ParsedHtml::from_document(untouched))
     }
 }

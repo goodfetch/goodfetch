@@ -39,6 +39,11 @@ pub const RUN_STOPPED_BY_STORAGE: &str = "run_stopped_by_storage";
 /// the Daemon, and leaves an SDK script's Run waiting for its script.
 pub const RUN_STOPPED_BY_LIMIT: &str = "run_stopped_by_limit";
 
+/// The kind of a Limit of the Usage ledger that reached 100 % in its
+/// current period, kept in the Usage ledger until a person raises it, its
+/// period starts again, or it is dismissed (ADR 0041).
+pub const LIMIT_REACHED: &str = "limit_reached";
+
 /// The kind of a domain whose consent wall a Run met and left, which a
 /// person may add to `consent.domains` for the next runs (ADRs 0048 and
 /// 0052).
@@ -388,6 +393,14 @@ pub const WALL_DOMAIN_DENIED: SharedTypeValue = SharedTypeValue {
     arrived_in: ARRIVED_IN,
 };
 
+/// A Run used the Wall allowance on a domain in `wall.domains`.
+pub const WALL_ALLOWANCE_USED: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::AuditKind,
+    name: "wall_allowance_used",
+    description: "A Run used the Wall allowance on a domain in `wall.domains`, recorded once per Run and domain (ADR 0052); `details` give the `domain`, the Wall `kind`, and the `actions` taken.",
+    arrived_in: ARRIVED_IN,
+};
+
 /// A person added a domain, or `*`, to `consent.domains`.
 pub const CONSENT_DOMAIN_ALLOWED: SharedTypeValue = SharedTypeValue {
     shared_type: SharedType::AuditKind,
@@ -434,6 +447,12 @@ pub const ENTRIES: Entries = Entries {
         },
         SharedTypeValue {
             shared_type: SharedType::NeedsYouKind,
+            name: LIMIT_REACHED,
+            description: "A Limit of the Usage ledger reached 100 % in its current period, recorded in the Usage ledger in the same transaction as the Slice that reached it (ADR 0041). `details` give the `limit` as `limit_reached` names it and the `amount` it allows now. Its actions offer `usage.raise`, a person's answer, and `needs_you.dismiss`. It leaves the list once a person raises the Limit with room left, once its period starts again, or when a person dismisses it.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::NeedsYouKind,
             name: CONSENT_WALL,
             description: "A domain whose consent wall a Run met and left at `consent_required` (ADR 0048), offered for `consent.domains` with `needs_you.allow_consent_domain`, a domain in `wall.denied_domains` too (ADR 0052); `details` give the `domain`, and `run` the last Run that met it. It leaves the list once `consent.domains` in the Operator policy or user configuration covers the domain, or when a person dismisses it.",
             arrived_in: ARRIVED_IN,
@@ -453,5 +472,6 @@ pub const ENTRIES: Entries = Entries {
         CONSENT_DOMAIN_ALLOWED,
         REFETCH_DOMAIN_REMOVED,
         WALL_DOMAIN_DENIED,
+        WALL_ALLOWANCE_USED,
     ],
 };

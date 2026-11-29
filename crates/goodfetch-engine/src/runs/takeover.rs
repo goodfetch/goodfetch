@@ -11,6 +11,7 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use goodfetch_counted_work::CountedWork;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::run::{Lifecycle, Presence, RunAxes, RunId, RunIndexRow, RunReport};
 
@@ -24,7 +25,9 @@ use crate::entropy::Entropy;
 use crate::events::Events;
 use crate::run_index::RunIndex;
 use crate::run_state::{self, RunState, RunStateOptions, RunStateTables};
+use crate::run_trace::RunTrace;
 use crate::tasks::{OwnerKind, TaskOwner};
+use crate::trace;
 
 /// An abort that takes the writer role of a Run, and what it needs.
 pub(super) struct TakeOver {
@@ -44,6 +47,8 @@ pub(super) struct TakeOver {
     pub(super) owner: Arc<TaskOwner>,
     /// What the composition's areas add to the Run's report.
     pub(super) parts: Vec<Arc<dyn ReportPart>>,
+    /// Where the Run trace counts its work when recording a taken-over raw abort.
+    pub(super) work: CountedWork,
 }
 
 /// What an abort does to the Run its state holds.
@@ -251,6 +256,7 @@ impl TakeOver {
         });
         let facts = EndFacts {
             run_id: self.run_id.clone(),
+            kind: recorded.kind,
             lifecycle,
             stop_reason: Some(self.by.reason()),
             started_at: recorded.started_at,
@@ -262,6 +268,7 @@ impl TakeOver {
             limits: Vec::new(),
             error: None,
             finished: Vec::new(),
+            no_trace_folder: None,
             cache_mode,
         };
         let parts = self.parts.clone();
@@ -272,6 +279,28 @@ impl TakeOver {
                 Ok(report)
             })
             .await;
+        if let Some(meta) = trace::raw_mark().and_then(|mark| mark.meta()) {
+            let outcome = ended
+                .as_ref()
+                .map(|_| ())
+                .map_err(|_| "run_state_unavailable");
+            if let Err(error) = RunTrace::write_raw_call_once(
+                Arc::new(writer.child_for(OwnerKind::Run)),
+                &self.folder,
+                self.work.clone(),
+                meta.operation,
+                meta.arrived_at,
+                outcome,
+            )
+            .await
+            {
+                tracing::warn!(
+                    %error,
+                    operation = meta.operation,
+                    "a taken-over raw call is not in the Run trace"
+                );
+            }
+        }
         drop(state);
         writer.wait().await;
         ended.map_err(|error| self.unavailable(&error))

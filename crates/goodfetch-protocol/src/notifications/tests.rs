@@ -270,3 +270,25 @@ fn a_channel_that_names_its_events_receives_those_alone() {
 
     assert_eq!(received, [true, false, true]);
 }
+
+/// Collie's `NotificationEvent::ATTENTION` stays Collie-only (13 events, ADR
+/// 0095).
+#[test]
+fn collie_attention_set_is_collie_only() {
+    assert_eq!(NotificationEvent::ATTENTION.len(), 13);
+    for foxhound_name in [
+        "records_changed",
+        "sink_behind",
+        "sink_failed",
+        "sink_paused",
+        "sink_recovered",
+        "dataset_schema_changed",
+        "sink_auth_expired",
+    ] {
+        let event = NotificationEvent::new(foxhound_name).unwrap();
+        assert!(
+            !NotificationEvent::ATTENTION.contains(&event),
+            "Foxhound event `{foxhound_name}` must not be in Collie's ATTENTION set"
+        );
+    }
+}

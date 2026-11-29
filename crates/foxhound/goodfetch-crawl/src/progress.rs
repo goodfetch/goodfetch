@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::admission::{Held, QueuedGroup, RateHeld};
@@ -38,7 +38,7 @@ use goodfetch_protocol::foxhound::progress::{
     HELD_DOMAINS, HeldDomain, InFlightPhase, InFlightRequest, POLITENESS_FILE, RATE_CAP,
     RequestProgress, SESSION, WaitGroup,
 };
-use goodfetch_protocol::foxhound::report::{CountOf, SitemapReport};
+use goodfetch_protocol::foxhound::report::{CountOf, SitemapReport, SourceReport};
 use goodfetch_protocol::foxhound::settings::{
     POLITENESS_BACKOFF_MAX, POLITENESS_DOMAIN_CONCURRENCY, POLITENESS_DOMAIN_DELAY,
     POLITENESS_RETRY_AFTER_MAX,
@@ -57,9 +57,11 @@ use crate::work_items;
 const WAITING: &str = "waiting";
 const IN_FLIGHT: &str = "in_flight";
 const IDLE: &str = "idle";
+const NEXT_DUE_AT: &str = "next_due_at";
 const CONCURRENCY: &str = "concurrency";
 const REQUESTS: &str = "requests";
 const SITEMAPS: &str = "sitemaps";
+const SOURCES: &str = "sources";
 
 /// The part `$part` encoded as its JSON value.
 macro_rules! encoded {
@@ -127,7 +129,7 @@ pub(crate) async fn show(
     )
     .await;
     show_concurrency(run, resolved, handlers, handler_concurrency);
-    show_idle(run, false);
+    show_idle(run, false, None);
 }
 
 /// Sets the crawl's `waiting` from the groups its admission queues at
@@ -261,10 +263,19 @@ fn backoff_setting(
     }
 }
 
-/// Sets the crawl's `idle`: whether `crawl.keep_alive` holds it with no
-/// work.
-pub(crate) fn show_idle(run: &CrawlRun, idle: bool) {
+/// Sets the crawl's `idle`: whether `crawl.keep_alive` or `crawl.continuous`
+/// holds it with no work, and when a Continuous crawl's next revisit is due
+/// while idle (`next_due_at`, ADR 0139).
+pub(crate) fn show_idle(run: &CrawlRun, idle: bool, next_due_at: Option<SystemTime>) {
     run.progress.set_part(IDLE, Value::Bool(idle));
+    match (idle, next_due_at) {
+        (true, Some(due)) => {
+            if let Ok(formatted) = goodfetch_protocol::point_in_time::to_rfc3339(due) {
+                run.progress.set_part(NEXT_DUE_AT, Value::String(formatted));
+            }
+        }
+        _ => run.progress.clear_part(NEXT_DUE_AT),
+    }
 }
 
 /// Sets the crawl's `concurrency`: `handlers` running against
@@ -321,7 +332,7 @@ pub(crate) struct InFlight {
 
 /// The crawl's requests in flight, shared by its delivery and its
 /// attempts; an async lock, never held across another await.
-pub(crate) type SharedInFlight = Arc<tokio::sync::Mutex<InFlight>>;
+pub(crate) type SharedInFlight = Arc<crate::sync::AsyncMutex<InFlight>>;
 
 impl InFlight {
     /// `request` began.
@@ -522,6 +533,7 @@ fn put(
     (in_flight, listed): (&[&InFlightRequest], Value),
     mut counted: RequestProgress,
     sitemaps: &[SitemapReport],
+    sources: &[SourceReport],
 ) {
     let fetching = in_flight
         .iter()
@@ -541,6 +553,11 @@ fn put(
         progress
             .kind_parts
             .insert(SITEMAPS.to_owned(), encoded!(sitemaps));
+    }
+    if !sources.is_empty() {
+        progress
+            .kind_parts
+            .insert(SOURCES.to_owned(), encoded!(sources));
     }
 }
 
@@ -570,6 +587,8 @@ impl CrawlProgress {
         let (failed, by_error_code) = ended_as(counted, &OutcomeKind::Failed);
         let (skipped, by_skip_reason) = ended_as(counted, &OutcomeKind::Skipped);
         let (blocked, by_block_cause) = ended_as(counted, &OutcomeKind::Blocked);
+        let (unchanged, _) = ended_as(counted, &OutcomeKind::Unchanged);
+        let (gone, _) = ended_as(counted, &OutcomeKind::Gone);
         let requests = RequestProgress {
             pending: counted.pending(in_flight.len()),
             fetching: 0,
@@ -579,11 +598,19 @@ impl CrawlProgress {
             failed,
             skipped,
             blocked,
+            unchanged,
+            gone,
             by_skip_reason,
             by_error_code,
             by_block_cause,
         };
-        put(progress, (&in_flight, listed), requests, counted.sitemaps());
+        put(
+            progress,
+            (&in_flight, listed),
+            requests,
+            counted.sitemaps(),
+            &counted.sources_snapshot(),
+        );
         true
     }
 }
@@ -627,12 +654,21 @@ impl ProgressPart for CrawlProgress {
             failed: ended.failed,
             skipped: ended.skipped,
             blocked: ended.blocked,
+            unchanged: ended.unchanged,
+            gone: ended.gone,
             by_skip_reason: ended.by_skip_reason,
             by_error_code: ended.by_error_code,
             by_block_cause: ended.by_block_cause,
         };
         let sitemaps = goodfetch_frontier::sitemap::reports(connection)?;
-        put(progress, (&in_flight, listed), requests, &sitemaps);
+        let sources = goodfetch_frontier::syndication::reports(connection)?;
+        put(
+            progress,
+            (&in_flight, listed),
+            requests,
+            &sitemaps,
+            &sources,
+        );
         Ok(())
     }
 }

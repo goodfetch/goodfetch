@@ -53,13 +53,19 @@ impl PauseReason {
     }
 }
 
-/// Which Sink Notification event was queued (ADRs 0026 and 0027).
+/// Which Sink Notification event was queued (ADRs 0026 and 0027; issue 1527).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SinkNotificationEvent {
-    /// A Sink was paused after three days of total failure.
+    /// A Sink fell behind its Run on a transient or quota failure.
+    Behind,
+    /// A Sink failed permanently.
+    Failed,
+    /// A Sink was paused (HTTP 410 Gone or three days of total failure).
     Paused,
-    /// A paused Sink recovered and delivered again.
+    /// A behind or paused Sink recovered and delivered again.
     Recovered,
+    /// A Sink's destination credential expired or was refused (HTTP 401/403).
+    AuthExpired,
 }
 
 impl SinkNotificationEvent {
@@ -67,8 +73,24 @@ impl SinkNotificationEvent {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Behind => "sink_behind",
+            Self::Failed => "sink_failed",
             Self::Paused => "sink_paused",
             Self::Recovered => "sink_recovered",
+            Self::AuthExpired => "sink_auth_expired",
+        }
+    }
+
+    /// Its [`goodfetch_protocol::notifications::NotificationEvent`] constant.
+    #[must_use]
+    pub const fn notification_event(self) -> goodfetch_protocol::notifications::NotificationEvent {
+        use goodfetch_protocol::foxhound::notifications as foxhound_events;
+        match self {
+            Self::Behind => foxhound_events::SINK_BEHIND,
+            Self::Failed => foxhound_events::SINK_FAILED,
+            Self::Paused => foxhound_events::SINK_PAUSED,
+            Self::Recovered => foxhound_events::SINK_RECOVERED,
+            Self::AuthExpired => foxhound_events::SINK_AUTH_EXPIRED,
         }
     }
 
@@ -76,8 +98,11 @@ impl SinkNotificationEvent {
     #[must_use]
     pub fn from_str_name(name: &str) -> Option<Self> {
         match name {
+            "sink_behind" => Some(Self::Behind),
+            "sink_failed" => Some(Self::Failed),
             "sink_paused" => Some(Self::Paused),
             "sink_recovered" => Some(Self::Recovered),
+            "sink_auth_expired" => Some(Self::AuthExpired),
             _ => None,
         }
     }

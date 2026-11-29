@@ -382,6 +382,7 @@ impl StateMachineTest for Subject {
                     goodfetch_frontier::payload::TABLES,
                     crate::invariants::fixture::PAGE_DECLARED,
                     goodfetch_frontier::sitemap::TABLES,
+                    goodfetch_frontier::syndication::TABLES,
                     goodfetch_frontier::trap_links::TABLES,
                 ],
                 1,
@@ -690,6 +691,11 @@ fn commit(
             let outcome = Outcome {
                 scored: goodfetch_session_pool::Changes::default(),
                 chosen: None,
+                revisit: None,
+                touch_visited: false,
+                claim_judgement: None,
+                discovered_feeds: None,
+                warc_files: Vec::new(),
                 ending: Ending::Commit {
                     commit,
                     refused: Box::new(|refused| panic!("a Record was refused: {refused:?}")),

@@ -62,8 +62,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+
+use crate::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use data_encoding::BASE64;
@@ -442,15 +444,16 @@ impl EgressRelay {
         };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
+        let state_owner = run.identity.owner().state_owner();
         let record = Arc::new(Record {
             address,
-            terminated: Mutex::new(BTreeMap::new()),
+            terminated: Mutex::owned(BTreeMap::new(), state_owner.clone()),
             log: Arc::new(RequestLog::new(&run.trace)),
             run,
             met,
-            refusals: Mutex::new(VecDeque::new()),
-            unreached: Mutex::new(BTreeMap::new()),
-            client_hellos: Mutex::new(VecDeque::new()),
+            refusals: Mutex::owned(VecDeque::new(), state_owner.clone()),
+            unreached: Mutex::owned(BTreeMap::new(), state_owner.clone()),
+            client_hellos: Mutex::owned(VecDeque::new(), state_owner),
             sequence: AtomicU64::new(0),
         });
         let stop = CancellationToken::new();
@@ -655,10 +658,8 @@ pub(crate) fn authority_of(url: &str) -> Option<String> {
     Some(head::authority(&host, url.port_or_known_default()?))
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock()
 }
 
 /// What a relay records of its connections.

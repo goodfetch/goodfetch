@@ -95,7 +95,7 @@ use goodfetch_engine::egress::{Gate, Policy, Refused, RequestKind};
 use goodfetch_engine::happy_eyeballs::Delays;
 use goodfetch_engine::local_addresses::SessionAddresses;
 use goodfetch_engine::request_signing::{RequestSigner, SignedHeaders};
-use goodfetch_engine::run::secret_error;
+use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::tls::{
     CertificateExceptions, ClientCertificateFailure, ClientCertificates, Decision, SharedTrust,
     Trust, certificate_failure,
@@ -303,17 +303,11 @@ enum Scope {
 
 /// The clients of each client-certificate scope.
 #[derive(Clone, Debug, Default)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "the map is read or written in one step, never across an `.await` or another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-struct Scopes(Arc<std::sync::Mutex<BTreeMap<Scope, Arc<ScopeClients>>>>);
+struct Scopes(Arc<crate::sync::Mutex<BTreeMap<Scope, Arc<ScopeClients>>>>);
 
 impl Scopes {
-    fn scopes(&self) -> std::sync::MutexGuard<'_, BTreeMap<Scope, Arc<ScopeClients>>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn scopes(&self) -> crate::sync::MutexGuard<'_, BTreeMap<Scope, Arc<ScopeClients>>> {
+        self.0.lock()
     }
 }
 
@@ -793,11 +787,7 @@ const HTTP1_ORIGINS: usize = 256;
 /// The origins that answered `HTTP_1_1_REQUIRED`, which keep HTTP/1.1 for
 /// the transport's life (ADR 0118). Clones share them.
 #[derive(Clone, Debug, Default)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "the set is read or written in one step, never across an `.await` or another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-struct Http1Origins(Arc<std::sync::Mutex<Remembered>>);
+struct Http1Origins(Arc<crate::sync::Mutex<Remembered>>);
 
 /// The origins [`Http1Origins`] remembers, and the order they came in.
 #[derive(Debug, Default)]
@@ -807,10 +797,8 @@ struct Remembered {
 }
 
 impl Http1Origins {
-    fn remembered(&self) -> std::sync::MutexGuard<'_, Remembered> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn remembered(&self) -> crate::sync::MutexGuard<'_, Remembered> {
+        self.0.lock()
     }
 
     fn contains(&self, url: &Url) -> bool {

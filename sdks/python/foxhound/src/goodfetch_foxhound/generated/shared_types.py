@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal, TypeAlias
 
-from goodfetch_collie_client.generated.shared_types import AuditKind as CollieAuditKind, BlockCause as CollieBlockCause, CompletenessReasonCode as CollieCompletenessReasonCode, LimitScope as CollieLimitScope, NotificationEvent as CollieNotificationEvent, RunWarningCode as CollieRunWarningCode, UsageKind as CollieUsageKind
+from goodfetch_collie_client.generated.shared_types import AuditKind as CollieAuditKind, BlockCause as CollieBlockCause, CompletenessReasonCode as CollieCompletenessReasonCode, LimitScope as CollieLimitScope, MCPProfile as CollieMCPProfile, NotificationEvent as CollieNotificationEvent, RunWarningCode as CollieRunWarningCode, UsageKind as CollieUsageKind
 
 AuditKind: TypeAlias = CollieAuditKind | Literal["feature_switched_off", "learning_switched_off", "run_data_erased"]
 """A `audit_kind`, a type both Products share (ADR 0095).
@@ -62,7 +62,17 @@ kept as received (ADR 0079).
 - `partitioned_crawl`: Every Partition of a Partitioned crawl (ADR 0054).
 """
 
-NotificationEvent: TypeAlias = CollieNotificationEvent | Literal["dataset_schema_changed", "records_changed", "sink_behind", "sink_failed", "sink_paused", "sink_recovered"]
+MCPProfile: TypeAlias = CollieMCPProfile | Literal["crawl", "data"]
+"""A `mcp_profile`, a type both Products share (ADR 0095).
+
+Collie's values and Foxhound's own below; a value this package does not know is
+kept as received (ADR 0079).
+
+- `crawl`: Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.
+- `data`: Read-only Foxhound MCP profile: `run_records`, `run_rejected_records`, `run_export`, `dataset_query`, and the Run index and Dataset reads that find a Run.
+"""
+
+NotificationEvent: TypeAlias = CollieNotificationEvent | Literal["dataset_schema_changed", "records_changed", "sink_auth_expired", "sink_behind", "sink_failed", "sink_paused", "sink_recovered"]
 """A `notification_event`, a type both Products share (ADR 0095).
 
 Collie's values and Foxhound's own below; a value this package does not know is
@@ -70,13 +80,14 @@ kept as received (ADR 0079).
 
 - `dataset_schema_changed`: A Dataset's schema changed.
 - `records_changed`: A Run's Records changed against its Baseline.
+- `sink_auth_expired`: A Sink's destination credential expired or was refused.
 - `sink_behind`: A Sink fell behind its Run.
 - `sink_failed`: A Sink failed.
 - `sink_paused`: A Sink was paused.
 - `sink_recovered`: A Sink recovered.
 """
 
-RunWarningCode: TypeAlias = CollieRunWarningCode | Literal["block_classification_off", "browser_version_unread", "learning_off", "local_address_rotated_within_block", "provenance_off", "records_off", "trap_links_off"]
+RunWarningCode: TypeAlias = CollieRunWarningCode | Literal["block_classification_off", "browser_version_unread", "continuous_no_sink", "lastmod_generated", "learning_off", "local_address_rotated_within_block", "provenance_off", "records_off", "revisit_browser_signature", "revisit_domain_behind", "trap_links_off", "websub_bad_signature", "websub_lease_lapsed", "websub_listener_unavailable", "websub_private_hub"]
 """A `run_warning_code`, a type both Products share (ADR 0095).
 
 Collie's values and Foxhound's own below; a value this package does not know is
@@ -84,11 +95,19 @@ kept as received (ADR 0079).
 
 - `block_classification_off`: The crawl ran with `fetch.block_classification` off: no document was read for a Challenge or a captcha, so a page a site blocked may be among its successes.
 - `browser_version_unread`: The installed browser's version could not be read, so a `standard` Session's own HTTP transport presented no browser identity.
+- `continuous_no_sink`: A Continuous crawl has no Sink configured, so committed Records remain in its run file and the file will keep growing.
+- `lastmod_generated`: A sitemap file of at least 10 entries carried the same `<lastmod>` on at least 90 % of its entries, so its dates were ignored as generated at build time.
 - `learning_off`: The crawl ran with `frontier.learning` off: its Frontier learned no URL rule, so `learned_rules` is empty by the setting, not for want of evidence.
 - `local_address_rotated_within_block`: A Session replacing one a block retired found every block of `egress.local_addresses` blocked on its domain, so it took an address within a blocked block; `sessions` names it.
 - `provenance_off`: The crawl ran with `provenance.log` off: its Run trace holds no Provenance log, while each Record still carries its own Provenance.
 - `records_off`: The crawl ran with `dataset.records` off: it kept no Record, so its Datasets are empty by the setting, not for want of pages.
+- `revisit_browser_signature`: A Continuous crawl revisited a URL last served by a browser tier using `signature` instead of the configured `revisit.change_check`.
+- `revisit_domain_behind`: A domain in a Continuous crawl fell behind its revisit schedule because Politeness limits hold its requests.
 - `trap_links_off`: The crawl ran with its trap-link detection off.
+- `websub_bad_signature`: A WebSub push delivery arrived with an invalid `X-Hub-Signature` and was ignored.
+- `websub_lease_lapsed`: A verified WebSub lease expired before renewal was verified, restoring normal syndication polling.
+- `websub_listener_unavailable`: `crawl.syndication.websub.mode: auto` started without `http_listener.public_url`, so WebSub subscriptions are disabled and syndication feeds poll normally.
+- `websub_private_hub`: A syndication feed advertised a WebSub hub on a private address, which was refused.
 """
 
 UsageKind: TypeAlias = CollieUsageKind | Literal["paid_fetch", "sample_crawled_pages"]

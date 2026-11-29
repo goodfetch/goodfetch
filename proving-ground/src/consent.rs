@@ -449,6 +449,56 @@ fn pay_or_accept() -> String {
     )
 }
 
+/// A framed cookie notice from an unknown vendor that the Consent prompt
+/// runner leaves alone (ADR 0048: a framed prompt with no refusal is left),
+/// carrying an EasyList Cookie cosmetic selector (`.gdpr-cookie-notice`) and
+/// loading a script matching an EasyList Cookie network rule
+/// (`-cookie-banner-$script`): the script must load and the notice must stay
+/// visible on the live page, while extraction-side removal removes the notice
+/// from `page.formats` (ADR 0047, issue 2379).
+fn cookie_leftover() -> String {
+    page(
+        "cookie-leftover",
+        "A cookie notice left by the runner",
+        "<script src=\"/js/site-cookie-banner-notice.js\"></script>",
+        "<div class=\"gdpr-cookie-notice\" style=\"padding:12px;border:1px solid #333;margin-top:16px\">\
+<p>Unknown vendor cookie notice left by the runner.</p>\
+<iframe src=\"/cookie-leftover/frame\" title=\"Cookie notice\" style=\"border:0;width:100%;height:110px\"></iframe>\
+</div>",
+    )
+}
+
+/// The framed unknown-vendor notice loaded inside `/cookie-leftover`'s
+/// `<iframe>`, with an acknowledgement button and no refusal so the Consent
+/// prompt runner leaves it (ADR 0048, issue 2379).
+fn cookie_leftover_frame() -> String {
+    "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Cookie notice</title>\n\
+<script src=\"/consent/common.js\" data-vendor=\"cookie-leftover-frame\"></script>\n</head>\n<body>\
+<div class=\"gdpr-cookie-notice\" style=\"padding:8px\">\
+<p>This website uses cookies to ensure you get the best experience. By continuing to browse you agree to our use of cookies.</p>\
+<button>Got it</button>\
+</div></body>\n</html>\n"
+        .to_owned()
+}
+
+/// A page that reports `navigator.globalPrivacyControl` and whether the
+/// property exists on `navigator` to `/consent/gpc`, so the Proving ground's
+/// server-side observations confirm the `Sec-GPC` header and the JavaScript
+/// property agree (ADR 0048, issue 758).
+fn gpc() -> String {
+    page(
+        "gpc",
+        "Global Privacy Control observation",
+        "",
+        "<script>(function(){const params=new URLSearchParams(location.search);\
+const label=params.get('case')||'default';\
+const has='globalPrivacyControl' in navigator;\
+const val=String(navigator.globalPrivacyControl);\
+fetch('/consent/gpc?case='+encodeURIComponent(label)+'&has='+has+'&val='+encodeURIComponent(val))\
+.then(()=>{document.documentElement.dataset.gpcDone='true';});})();</script>",
+    )
+}
+
 /// Answers a request to the pages' hosts; `None` for any other host.
 pub(crate) fn respond(name: &str, request: &Request<'_>) -> Option<Reply> {
     if name != HOST && name != FRAME_HOST {
@@ -465,6 +515,16 @@ pub(crate) fn respond(name: &str, request: &Request<'_>) -> Option<Reply> {
                 content_type: "application/javascript",
                 headers: Vec::new(),
                 body: COMMON.as_bytes().into(),
+            });
+        }
+        (false, "/js/site-cookie-banner-notice.js") => {
+            return Some(Reply {
+                status: StatusCode::OK,
+                content_type: "application/javascript",
+                headers: Vec::new(),
+                body: b"window.__cookieBannerScriptLoaded = true;\n"
+                    .as_slice()
+                    .into(),
             });
         }
         // The beacons: their record is the answer.
@@ -490,6 +550,9 @@ pub(crate) fn respond(name: &str, request: &Request<'_>) -> Option<Reply> {
         (false, "/wall") => Some(wall()),
         (false, "/hidden-wall") => Some(hidden_wall()),
         (false, "/pay-or-accept") => Some(pay_or_accept()),
+        (false, "/cookie-leftover") => Some(cookie_leftover()),
+        (false, "/cookie-leftover/frame") => Some(cookie_leftover_frame()),
+        (false, "/gpc") => Some(gpc()),
         _ => None,
     };
     Some(html.map_or_else(Reply::not_found, Reply::html))

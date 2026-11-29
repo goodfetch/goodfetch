@@ -523,7 +523,7 @@ fn check_served_gate(
         return Some(ready(Err(tiers.unserved(page_id, call, false))));
     }
     let forced = page.choice.forced.is_some();
-    match verdict(operation, page.choice.tier, forced) {
+    match verdict(operation, &page.choice.tier, forced) {
         Some(Verdict::Serve(_)) => None,
         Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
             Some(ready(Err(tiers.unserved(page_id, operation, false))))
@@ -578,7 +578,7 @@ fn answer_light(
         return LightAnswer::Served(ready(Err(tiers.unserved_light(page_id, call))));
     }
     let forced = choice.forced.is_some();
-    match verdict(operation, choice.tier, forced) {
+    match verdict(operation, &choice.tier, forced) {
         Some(Verdict::Serve(_)) => {}
         Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
             return LightAnswer::Served(ready(Err(tiers.unserved_light(page_id, operation))));
@@ -721,8 +721,15 @@ async fn sent_with(
         run.send_window
             .sending(Some(hand_over.lease.as_ref()), PAGE_REQUEST.name)
             .await?;
+        // An Effect a handler sends through `page.request` inside a
+        // declaration never goes through a Fetch backend (ADR 0106).
+        let transport = if run.send_window.in_effect() {
+            http.engine_transport()
+        } else {
+            Arc::clone(&http.transport)
+        };
         let fetched = fetch(
-            http.transport.as_ref(),
+            transport.as_ref(),
             &hop,
             &http.bounds,
             &run.identity.clock(),

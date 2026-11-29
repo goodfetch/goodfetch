@@ -19,12 +19,10 @@
 //! Proxy and Identity profile give them. The Run's `Caching` is the
 //! engine's, which the browser's interception asks alike, so an entry one
 //! tier stored is served to the other.
-#![expect(
-    clippy::disallowed_types,
-    reason = "DeferredStores locks its state only to push, mark or drain in one step, never across an `.await` or under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use bytes::{Bytes, BytesMut};
 use goodfetch_engine::response_cache::{CacheRequest, Caching, KeptOut, ResponseHead, Source};
@@ -61,7 +59,7 @@ pub(crate) struct DeferredStores(Arc<Mutex<DeferredState>>);
 
 impl DeferredStores {
     fn push(&self, pending: PendingStore) {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.0.lock();
         if !state.kept_out {
             state.pending.push(pending);
         }
@@ -70,7 +68,7 @@ impl DeferredStores {
     /// Marks the document kept out (Block cause or failed Page check) and
     /// drops any held responses so they never enter the Response cache.
     pub(crate) fn keep_out(&self) {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.0.lock();
         state.kept_out = true;
         state.pending.clear();
     }
@@ -79,7 +77,7 @@ impl DeferredStores {
     /// out by Block classification or Page check.
     pub(crate) async fn commit(&self) {
         let pending = {
-            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.0.lock();
             if state.kept_out {
                 state.pending.clear();
                 return;

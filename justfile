@@ -176,6 +176,8 @@ lint:
     step oxlint 'pnpm exec oxlint'
     step n8n-lint 'pnpm --dir integrations/collie/n8n run lint'
     step activepieces-lint 'pnpm --dir integrations/collie/activepieces run lint'
+    step n8n-lint-foxhound 'pnpm --dir integrations/foxhound/n8n run lint'
+    step activepieces-lint-foxhound 'pnpm --dir integrations/foxhound/activepieces run lint'
     step ruff 'uv run ruff check .'
     step copies 'ci/copies.sh'
     step zizmor 'ci/tool.sh zizmor zizmor --config zizmor.yml --persona=regular .github/workflows .github/actions'
@@ -249,6 +251,7 @@ lint:
     step --after xtask xtask-received-requests 'cargo run --quiet --bin xtask -- received-requests'
     step --after xtask xtask-recordings 'cargo run --quiet --bin xtask -- recordings check'
     step --after xtask xtask-mask-writers 'cargo run --quiet --bin xtask -- mask-writers'
+    step --after xtask xtask-interrupted-locks 'cargo run --quiet --bin xtask -- interrupted-locks'
     step --after xtask xtask-quarantine 'GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" cargo run --quiet --bin xtask -- quarantine check --cargo-profile {{ test_profile }}'
     # The Goodfetch Chromium's patches each have a tested row of the surface
     # table, and the driver's CDP use is in the build's protocol JSON
@@ -480,6 +483,53 @@ older-engine product *arguments:
     if [[ -n "$junit" && -f "$report" ]]; then mv "$report" "$junit/nextest.xml"; fi
     exit "$status"
 
+# Runs a Browser host skew check (`older_engine` or `older_host`, ADR 0096;
+# ticket #755) through `just test pre-merge goodfetch-conformance`: drives the
+# Browser host conformance round-trip with either the engine or the Browser
+# host substituted by `--older <path>` (or the current build when omitted).
+[positional-arguments]
+browser-host-skew direction *arguments:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "$1" in
+      older_engine | older_host) direction=$1 ;;
+      *) echo "error: direction is older_engine or older_host, not $1" >&2; exit 2 ;;
+    esac
+    shift
+    older="" junit=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --junit) junit="${2:?--junit takes a folder}"; shift 2 ;;
+        --junit=*) junit="${1#--junit=}"; shift ;;
+        --older) older="${2:?--older takes a path}"; shift 2 ;;
+        --older=*) older="${1#--older=}"; shift ;;
+        *) echo "error: unknown argument $1" >&2; exit 2 ;;
+      esac
+    done
+    scratch=$(mktemp -d)
+    trap 'rm -rf "$scratch"' EXIT
+    printf 'nextest\t-E\nnextest\ttest(/^browser_host::the_same_program_runs_locally_and_through_browser_host/)\n' \
+      > "$scratch/selection"
+    export GOODFETCH_TEST_SELECTION="$scratch/selection"
+    if [[ -n "$older" ]]; then
+      resolved=$(cd "$(dirname "$older")" && pwd)/$(basename "$older")
+      [[ -x "$resolved" ]] || { echo "error: $older is not an executable" >&2; exit 2; }
+      if [[ "$direction" == older_engine ]]; then
+        export GOODFETCH_TEST_OLDER_ENGINE="$resolved"
+      else
+        export GOODFETCH_TEST_OLDER_BROWSER_HOST="$resolved"
+      fi
+    fi
+    report=target/nextest/ci/junit.xml
+    if [[ -n "$junit" ]]; then
+      mkdir -p "$junit"
+      rm -f "$report"
+    fi
+    status=0
+    {{ just_executable() }} test pre-merge goodfetch-conformance || status=$?
+    if [[ -n "$junit" && -f "$report" ]]; then mv "$report" "$junit/nextest.xml"; fi
+    exit "$status"
+
 # What the changed packages declare and miss (ADR 0072): the Features each
 # crate, npm package and Python package `xtask affected` selects declares,
 # one `<feature> <level> <source> <test>` line each, then the Feature check's
@@ -638,6 +688,7 @@ fetch:
     ci/integrations/fetch.sh
     ci/source-build/fetch.sh
     ci/valkey/fetch.sh
+    ci/object-storage/fetch.sh
     ci/rustfs/fetch.sh
     ci/fake-gcs/fetch.sh
     ci/azurite/fetch.sh
@@ -913,7 +964,77 @@ test suite *packages:
             done
           fi
           if [[ ${#doc_packages[@]} -gt 0 ]]; then
-            cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} || runner_failed doctests $?
+            # Start a local Proving ground and Browser cache via `goodfetch-test-env`
+            # so Rust doctests from `docs/` compile with `GOODFETCH_DOCS_ORIGIN` and
+            # run with isolated `GOODFETCH_HOME`/`GOODFETCH_BROWSERS_PATH` while
+            # `ci/doctest-run.sh` strips non-allowlisted `GOODFETCH_*` vars at runtime
+            # (ADRs 0034, 0059, 0068).
+            doc_env_pid=""
+            doc_env_fifo=""
+            doc_env_out=""
+            doc_test_log=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-log.XXXXXX")
+            cleanup_doc_env() {
+              if [[ -n "$doc_env_pid" ]]; then
+                exec 9>&- 2>/dev/null || true
+                wait "$doc_env_pid" 2>/dev/null || true
+                doc_env_pid=""
+              fi
+              rm -f "$doc_env_fifo" "$doc_env_out" "$doc_test_log"
+              doc_env_fifo=""
+              doc_env_out=""
+            }
+            trap cleanup_doc_env EXIT
+            doc_cmd_env=()
+            if [[ -f "target/docs-samples/manifest.json" ]]; then
+              doc_cmd_env+=("GOODFETCH_DOCS_SAMPLES_DIR=${PWD}/target/docs-samples")
+            fi
+            if [[ -z "${GOODFETCH_DOCS_ORIGIN:-}" && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
+              test_env_bin=$(jq -r '.test_env // empty' "$GOODFETCH_TEST_TOOLS")
+              if [[ -n "$test_env_bin" && -x "$test_env_bin" ]]; then
+                doc_env_fifo=$(mktemp -u "${TMPDIR:-/tmp}/goodfetch-doctest-env.XXXXXX")
+                mkfifo "$doc_env_fifo"
+                doc_env_out=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-out.XXXXXX")
+                "$test_env_bin" --browser --proving-ground 0 < "$doc_env_fifo" > "$doc_env_out" &
+                doc_env_pid=$!
+                exec 9>"$doc_env_fifo"
+                for _ in $(seq 1 300); do
+                  if [[ $(wc -l < "$doc_env_out") -ge 1 ]]; then break; fi
+                  sleep 0.1
+                done
+                pg_addr=$(jq -r '.proving_ground.address // empty' "$doc_env_out" 2>/dev/null || true)
+                if [[ -n "$pg_addr" ]]; then
+                  pg_port="${pg_addr##*:}"
+                  doc_cmd_env+=("GOODFETCH_DOCS_ORIGIN=http://search.test:${pg_port}")
+                fi
+                while IFS= read -r kv; do
+                  [[ -n "$kv" ]] && doc_cmd_env+=("$kv")
+                done < <(jq -r '.env // {} | to_entries[] | select(.key | startswith("GOODFETCH_")) | "\(.key)=\(.value)"' "$doc_env_out" 2>/dev/null || true)
+              fi
+            fi
+            host_triple=$(rustc -vV | awk '/^host:/ { print $2 }')
+            runner_var="CARGO_TARGET_${host_triple^^}_RUNNER"
+            runner_var="${runner_var//-/_}"
+            doc_cmd_env+=("${runner_var}=${PWD}/ci/doctest-run.sh")
+            doc_status=0
+            set +e
+            env "${doc_cmd_env[@]}" cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} 2>&1 | tee "$doc_test_log"
+            doc_status=${PIPESTATUS[0]}
+            set -e
+            if [[ $doc_status -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
+              mkdir -p target/docs-samples/counts
+              for prod in collie foxhound; do
+                if grep -qF "Doc-tests goodfetch_${prod}" "$doc_test_log"; then
+                  cnt=$(grep -cE "^test .* - docs_samples::sample_[0-9]+_rust_${prod}_.* \.\.\. ok" "$doc_test_log" || true)
+                  printf '{\n  "runner": "rustdoc",\n  "product": "%s",\n  "count": %s\n}\n' "$prod" "$cnt" \
+                    > "target/docs-samples/counts/rustdoc-${prod}.json"
+                fi
+              done
+            fi
+            cleanup_doc_env
+            trap - EXIT
+            if [[ $doc_status -ne 0 ]]; then
+              runner_failed doctests "$doc_status"
+            fi
           else
             echo "Doctests: no selected package has a library target"
           fi
@@ -1808,6 +1929,9 @@ tlc-self-test:
     cargo run --quiet --bin xtask -- tlc run run-fencing --config zombie --expect invariant-violated
     cargo run --quiet --bin xtask -- tlc validate slices --trace test-support/models/slices/slice-past-the-limit.ndjson --expect unmatched
     cargo run --quiet --bin xtask -- tlc validate run-fencing --trace test-support/models/run-fencing/commit-after-expiry.ndjson --expect unmatched
+    cargo run --quiet --bin xtask -- tlc validate lead-epoch --trace test-support/models/lead-epoch/ack-without-raise.ndjson --expect unmatched
+    cargo run --quiet --bin xtask -- tlc validate partition-handoff --trace test-support/models/partition-handoff/admit-before-ack.ndjson --expect unmatched
+    cargo run --quiet --bin xtask -- tlc validate degraded-shares --trace test-support/models/degraded-shares/admit-after-degraded-max.ndjson --expect unmatched
 
 # Keeps each archive of test-support/lazyfs/sources.toml in
 # target/lazyfs/sources/, downloading only a file that lacks its pinned
@@ -2635,6 +2759,14 @@ mcp-inspector artifact="all":
 # 75 on inconclusive (e.g. host-gate refusal).
 bench-release-gate-patch input:
     node bench/src/cli.ts release-gate "{{ input }}" --mode patch-correctness-only
+
+# Builds the pinned Spider competitor adapter from xtask/compare-spider (issue 181).
+bench-build-spider:
+    cargo build --manifest-path xtask/compare-spider/Cargo.toml --locked --release --target-dir "{{ compare_spider_builds }}"
+
+# Builds the pinned Colly (Go, async mode) competitor adapter (issue 181).
+bench-build-colly:
+    cd bench/adapters/colly && go build -o ../../../target/bench-colly .
 
 _skips-report:
     #!/usr/bin/env bash

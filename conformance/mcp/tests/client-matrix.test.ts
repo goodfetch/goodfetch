@@ -71,6 +71,42 @@ describe("MCP TypeScript client matrix (#416)", () => {
     });
   }
 
+  // Covers: story:11-1134, mcp-profile:crawl
+  const foxhoundCells: readonly MatrixCell[] = [
+    { client: "typescript-v1", transport: "stdio", revision: "2025-11-25" },
+    { client: "typescript-v1", transport: "http", revision: "2025-11-25" },
+    { client: "typescript-v2", transport: "stdio", revision: "2025-11-25" },
+    { client: "typescript-v2", transport: "http", revision: "2025-11-25" },
+    { client: "typescript-v2", transport: "stdio", revision: "2026-07-28" },
+    { client: "typescript-v2", transport: "http", revision: "2026-07-28" },
+  ];
+  for (const cell of foxhoundCells) {
+    test(`goodfetch-foxhound / ${cell.client} / ${cell.transport} / ${cell.revision}`, async ({
+      provingGround,
+      testEnv,
+    }) => {
+      const url = await taskStartUrl(provingGround, "catalog/2");
+      const resolve = Object.fromEntries(
+        Object.entries(provingGround.resolve).map(([host, addr]) => [host, [addr]]),
+      );
+      const result = await runTsMatrixCell(cell, {
+        binary: toolPath(testEnv.tools, "foxhound"),
+        provingGround: {
+          url,
+          resolve,
+          privateRanges: Object.keys(provingGround.resolve),
+          countObservations: async () =>
+            (await provingGroundObservations(provingGround)).requests.length,
+        },
+      });
+
+      expect(result.negotiatedVersion).toBe(cell.revision);
+      expect(result.toolCount).toBeGreaterThan(0);
+      expect(result.cancelledCleanly).toBe(true);
+      expect(result.docsPreview).toContain("Goodfetch Foxhound");
+    });
+  }
+
   test("negotiation edge cases: unsupported older, unknown newer, and 2026-07-28 missing/stale _meta", async ({
     testEnv,
   }) => {

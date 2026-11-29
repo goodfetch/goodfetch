@@ -16,14 +16,24 @@ import { Collie, GoodfetchError } from "@goodfetch/collie";
 import { Foxhound, seed } from "@goodfetch/foxhound";
 import type { Row } from "../../../src/campaign.ts";
 import { parserOf } from "../../../src/schema.ts";
-import { catalog, listing, productOf, products } from "./catalog.ts";
+import {
+  catalog,
+  hugeProductsOf,
+  listing,
+  productOf,
+  products,
+  rendered,
+  renderedFeed,
+  renderedItems,
+} from "./catalog.ts";
 import { nested, reachSettings, rowSettings, type FlatSettings } from "./rows.ts";
 
 /** What a Product does with one task's start URL under its settings: the records it found. */
 interface Driver {
   readonly product: "collie" | "foxhound";
   readonly kind: "extract" | "crawl";
-  records(startUrl: string, settings: FlatSettings): Promise<readonly unknown[]>;
+  supports(taskId: string): boolean;
+  records(taskId: string, startUrl: string, settings: FlatSettings): Promise<readonly unknown[]>;
   close(): Promise<void>;
 }
 
@@ -32,11 +42,15 @@ async function collieDriver(): Promise<Driver> {
   return {
     product: "collie",
     kind: "extract",
-    async records(startUrl, settings) {
+    supports: (taskId) => taskId.startsWith("catalog/") || taskId === "extraction/5",
+    async records(taskId, startUrl, settings) {
       const started = await collie.start({ settings: nested(settings) });
       try {
         const page = await started.newPage();
         await page.goto(startUrl);
+        if (taskId === "extraction/5") {
+          return await hugeProductsOf(page);
+        }
         return [await productOf(page)];
       } finally {
         await started.finish();
@@ -51,7 +65,18 @@ async function foxhoundDriver(): Promise<Driver> {
   return {
     product: "foxhound",
     kind: "crawl",
-    async records(startUrl, settings) {
+    supports: (taskId) => taskId.startsWith("catalog/") || taskId.startsWith("rendered/"),
+    async records(taskId, startUrl, settings) {
+      if (taskId.startsWith("rendered/")) {
+        const crawl = await foxhound.startCrawl(rendered, {
+          seeds: [seed(startUrl, renderedFeed)],
+          settings: nested(settings),
+        });
+        await crawl.finish();
+        const values: unknown[] = [];
+        for await (const record of crawl.records(renderedItems)) values.push(record.value);
+        return values;
+      }
       const crawl = await foxhound.startCrawl(catalog, {
         seeds: [seed(startUrl, listing)],
         settings: nested(settings),
@@ -202,14 +227,14 @@ async function run(params: unknown): Promise<unknown> {
   if (driver === undefined) {
     throw new Error("run before prepare");
   }
-  if (task.kind !== driver.kind || !task.id.startsWith("catalog/")) {
+  if (task.kind !== driver.kind || !driver.supports(task.id)) {
     return {
       status: "unsupported",
       reason: `the Goodfetch adapter has no ${driver.product} program for ${task.id} (${task.kind})`,
     };
   }
   try {
-    const records = await driver.records(task.start_url, {
+    const records = await driver.records(task.id, task.start_url, {
       ...applied,
       ...reachSettings(task.start_url, address),
     });

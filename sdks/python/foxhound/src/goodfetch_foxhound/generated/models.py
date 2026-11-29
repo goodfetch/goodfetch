@@ -8,10 +8,12 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
+from goodfetch_collie_client.duration import Duration
 from goodfetch_collie_client.generated.models import (
     AllowanceSource,
     AxisReason,
     Checkpoint,
+    CleanUpRulesReport,
     Completeness,
     EndingError,
     ExplainedSetting,
@@ -31,6 +33,7 @@ from goodfetch_collie_client.generated.models import (
     ProjectSettings,
     Recording,
     RecordingReport,
+    RedoneReport,
     RunId,
     RunLimit,
     RunProgress,
@@ -57,11 +60,13 @@ from goodfetch_collie_client.unknown_member import UnknownMember
 from goodfetch_foxhound.generated.open_values import (
     BlockCause,
     CrawlHookStage,
+    FetchTier,
     NotAddedReason,
     OutcomeKind,
     SkipReason,
 )
 from pydantic import BaseModel, ConfigDict, Field, RootModel
+from typing_extensions import TypeAliasType
 
 
 class FoxhoundTypes(BaseModel):
@@ -114,6 +119,40 @@ class AttemptError(BaseModel):
     """
     message: str
     """What it said."""
+
+
+class AutoPartitions(StrEnum):
+    """
+    The `"auto"` value of `partitions` (ADR 0054): one Partition per eligible
+    Group member.
+    """
+
+    auto = "auto"
+    """One Partition per eligible Group member."""
+
+
+class BrowserRequiredDetails(BaseModel):
+    """What `browser_required` details (ADR 0093)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    call: str
+    """
+    The call the tier cannot serve exactly, by its operation's name, or
+    the setting that judges the request's own document in its place:
+    `session.page_check` for a page its markup cannot judge, and
+    `fetch.encoding` for one only a guess could decode; or the part of
+    the crawl request the tier cannot send: `crawl_request.method` for
+    a method other than `GET`, and `crawl_request.body` for a body.
+    """
+    key: str
+    """The setting that forced the tier: `fetch.tier`."""
+    label: str | None = None
+    """The Label whose requests it forced, when it was set on one."""
+    tier: FetchTier
+    """The tier it forced."""
 
 
 class CertificateExceptionKind(StrEnum):
@@ -607,6 +646,31 @@ class DiscoveryClickRefusal(BaseModel):
     """Why the guard refused the click."""
 
 
+class DomainFreshness(BaseModel):
+    """Freshness metrics for one domain in a Continuous crawl (ADR 0139)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    changed: Annotated[int, Field(ge=0)]
+    """How many revisits on this domain observed a change (excluding first visits)."""
+    domain: str
+    """The domain key."""
+    gone: Annotated[int, Field(ge=0)]
+    """How many URLs on this domain ended `gone`."""
+    largest_lag: Duration | None = None
+    """Largest lag across overdue revisits on this domain; absent when none are overdue."""
+    median_lag: Duration | None = None
+    """Median lag across overdue revisits on this domain; absent when none are overdue."""
+    overdue: Annotated[int, Field(ge=0)]
+    """How many scheduled revisits on this domain are currently overdue."""
+    trusted_lastmod_hosts: list[str] | None = None
+    """Hosts in this domain whose sitemap `<lastmod>` claims are currently trusted, sorted."""
+    unchanged: Annotated[int, Field(ge=0)]
+    """How many revisits on this domain ended `unchanged`."""
+
+
 class EncodingSource(StrEnum):
     """
     Where a document's encoding came from, in the order the tiers look
@@ -951,25 +1015,41 @@ class ExtractionFollow(StrEnum):
     """The seeds alone."""
 
 
-class FetchTier(StrEnum):
-    """
-    A tier that fetches a crawl request's document (ADR 0020), from the
-    cheapest up.
-    """
+class FetchBackendUnavailableDetails(BaseModel):
+    """What `fetch_backend_unavailable` details (ADR 0104; spec #597)."""
 
-    http = "http"
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    backend: str
+    """The Fetch backend, as `fetch.backend` names it."""
+
+
+class FetchHandlerFailedDetails(BaseModel):
+    """What `fetch_handler_failed` details (ADRs 0104 and 0127)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    backend: str
+    """The Fetch backend, as `fetch.backend` names it."""
+    exception_message: str | None = None
+    """The exception's message when an SDK handler raised."""
+    exception_stack: str | None = None
     """
-    An HTTP request, over reqwest in `standard` and `identified`
-    Sessions.
+    The frames of the program's code when an SDK handler raised; empty from
+    Rust.
     """
-    discovered_api = "discovered_api"
-    """The site's own API, found from its pages."""
-    browser_fetch = "browser_fetch"
-    """A request sent from a browser page's context."""
-    light_browser = "light_browser"
-    """A browser that runs scripts without layout."""
-    browser = "browser"
-    """Collie's browser page."""
+    exception_type: str | None = None
+    """
+    The exception's type name when an SDK handler raised; `BoxError` or
+    `panic` from Rust (ADR 0109).
+    """
+    handler: str | None = None
+    """
+    The SDK handler's name when an SDK handler failed; absent for a process
+    Plugin.
+    """
 
 
 class FieldFilter1(BaseModel):
@@ -1054,6 +1134,11 @@ class FoundRecord(BaseModel):
     """The Record, as JSON."""
 
 
+NewsFalseClaimsAdditionalProperty = TypeAliasType(
+    "NewsFalseClaimsAdditionalProperty", Annotated[int, Field(ge=0)]
+)
+
+
 class GuaranteeClass(StrEnum):
     """
     What a Sink's probe proves of its destination (ADR 0026), from the
@@ -1120,18 +1205,6 @@ class HeldDomain(BaseModel):
     """
     next_admitted_at: PointInTime | None = None
     """When it is next admitted; none until a request in flight ends."""
-
-
-class HookDuplicateDetails(BaseModel):
-    """What `hook_duplicate` details."""
-
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    hook: str
-    """The name both Hooks carry."""
-    stage: str
-    """The stage of the second Hook, the one refused."""
 
 
 class HookIneffectiveDetails(BaseModel):
@@ -1256,6 +1329,32 @@ class LabelUnknownDetails(BaseModel):
     """The Label's name."""
 
 
+class LastmodTrustHost(BaseModel):
+    """
+    Per-host `<lastmod>` trust counts in a Continuous crawl's Freshness report
+    (ADR 0139, spec #1836).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    claims_judged: Annotated[int, Field(ge=0)]
+    """Total `<lastmod>` claims judged for this host."""
+    confirmed: Annotated[int, Field(ge=0)]
+    """Claims confirmed by a content change on the next revisit."""
+    false_claims: Annotated[int, Field(ge=0)]
+    """Claims disproved by an unchanged revisit."""
+    host: str
+    """Host name whose `<lastmod>` claims were judged."""
+    misses: Annotated[int, Field(ge=0)]
+    """
+    Content changes observed on revisits with no open `<lastmod>` claim
+    (counted and reported, never counted against trust).
+    """
+    trusted: bool
+    """Whether this host's `<lastmod>` claims are currently trusted."""
+
+
 class LearnedRuleKind(StrEnum):
     """What a learned URL rule learned (ADRs 0005 and 0120)."""
 
@@ -1304,6 +1403,26 @@ class MatchedLink(BaseModel):
     Its `href` resolved against the document's base URL, its query
     percent-encoded in the document's encoding: the URL it is fetched
     at; none when it has no `href` or the `href` does not parse.
+    """
+
+
+class NetFetchBody(RootModel[str]):
+    root: Annotated[str, Field(json_schema_extra={"contentEncoding": "base64"})]
+    """The bytes of a `net.fetch` body, in Base64 (RFC 4648, with padding)."""
+
+
+class NetFetchHeader(BaseModel):
+    """One header of a `net.fetch` request or response."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    name: str
+    """Its name."""
+    value: str
+    """
+    Its value; in a response, a value that is no UTF-8 is read with each
+    invalid sequence replaced.
     """
 
 
@@ -1379,6 +1498,19 @@ class OutcomesAfter1(RootModel[int]):
 class OutcomesAfter(RootModel[OutcomesAfter1 | Now]):
     root: OutcomesAfter1 | Now
     """Where `run.outcomes` starts: after a position, or from the next commit."""
+
+
+class Partitions1(RootModel[int]):
+    root: Annotated[int, Field(ge=1)]
+    """A fixed count of Partitions (at least 1)."""
+
+
+class Partitions(RootModel[Partitions1 | AutoPartitions]):
+    root: Partitions1 | AutoPartitions
+    """
+    How many Partitions a Partitioned crawl runs as (ADR 0054): a positive
+    integer count or `"auto"` for one per eligible Group member.
+    """
 
 
 class PayloadIssue(BaseModel):
@@ -1623,12 +1755,16 @@ class RequestCounts(BaseModel):
     """The skipped ones, by skip reason."""
     failed: Annotated[int, Field(ge=0)]
     """How many failed."""
+    gone: Annotated[int | None, Field(ge=0)] = None
+    """How many Continuous crawl URLs ended gone (ADR 0139)."""
     pending: Annotated[int, Field(ge=0)]
     """How many were left pending."""
     skipped: Annotated[int, Field(ge=0)]
     """How many were skipped."""
     succeeded: Annotated[int, Field(ge=0)]
     """How many succeeded."""
+    unchanged: Annotated[int | None, Field(ge=0)] = None
+    """How many Continuous crawl revisits ended unchanged (ADR 0139)."""
 
 
 class RequestProgress(BaseModel):
@@ -1649,6 +1785,8 @@ class RequestProgress(BaseModel):
     """How many failed."""
     fetching: Annotated[int, Field(ge=0)]
     """How many are being fetched."""
+    gone: Annotated[int | None, Field(ge=0)] = None
+    """How many Continuous crawl URLs ended gone (ADR 0139)."""
     handling: Annotated[int, Field(ge=0)]
     """How many a handler handles."""
     in_human_pause: Annotated[int, Field(ge=0)]
@@ -1659,6 +1797,8 @@ class RequestProgress(BaseModel):
     """How many were skipped."""
     succeeded: Annotated[int, Field(ge=0)]
     """How many succeeded."""
+    unchanged: Annotated[int | None, Field(ge=0)] = None
+    """How many Continuous crawl revisits ended unchanged (ADR 0139)."""
 
 
 class RequestSeed(BaseModel):
@@ -2418,6 +2558,56 @@ class SortDirection(StrEnum):
     """Largest first."""
 
 
+class SourceFailure(BaseModel):
+    """Why a syndication source could not be read (ADRs 0102 and 0139)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    code: str
+    """
+    Why, as a name: its fetch's Error code (`response_unavailable`,
+    `response_not_ok` for a status or an unreadable feed,
+    `response_limit_exceeded`), its skip reason (`robots_txt`), or its
+    Block cause.
+    """
+    message: str
+    """Why, in words."""
+    status: Annotated[int | None, Field(ge=0, le=65535)] = None
+    """The HTTP status the site answered, when one answered."""
+    url: str
+    """Its URL."""
+
+
+class SourceReport(BaseModel):
+    """
+    A syndication source's reads, failures and entry counts (ADRs 0102 and
+    0139): entries are counted rather than listed, since a feed can hold up to
+    50,000.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    added: Annotated[int, Field(ge=0)]
+    """How many of its entries were added."""
+    failed: Annotated[int, Field(ge=0)]
+    """How many times reading the feed failed."""
+    failure: SourceFailure | None = None
+    """The latest failure when the feed could not be read, if any."""
+    not_added: Annotated[int, Field(ge=0)]
+    """How many of its entries were not added."""
+    not_added_by_reason: list[CountOf]
+    """
+    Those not added, by the reason the Frontier gave, `no_rule` for an
+    entry no rule matched, sorted by name.
+    """
+    read: Annotated[int, Field(ge=0)]
+    """How many times the feed was read."""
+    url: str
+    """The URL of the syndication feed."""
+
+
 class StagingFullDetails(BaseModel):
     """
     What `staging_full` names: the setting that bounds an attempt's staged
@@ -2431,6 +2621,48 @@ class StagingFullDetails(BaseModel):
     """The setting's name, `crawl.max_staged_enqueues`."""
     max: Annotated[int, Field(ge=0)]
     """How many admissions it lets one attempt stage."""
+
+
+class StartedPartition(BaseModel):
+    """
+    One Partition of a started Partitioned crawl (ADR 0054): its index, its
+    own Run ID, and the Group member it was placed on.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    member: str
+    """The Group member this Partition was placed on."""
+    partition: Annotated[int, Field(ge=0)]
+    """Zero-based Partition index."""
+    run_id: RunId
+    """The Partition's Run ID."""
+
+
+class SyndicationSeed(BaseModel):
+    """
+    A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
+    RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
+    running, through the domain policy, Politeness and robots.txt, running no
+    handler; each entry's link is checked as an enqueue is, at depth 0, with
+    the Label of the first rule whose pattern matches its URL and no Payload,
+    and one no rule matches is not added, with `no_rule`, while one outside the
+    scope is not added, with `out_of_scope`. The seed widens the crawl's scope
+    by the host of the URL it names. In a batch crawl it is read once.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    rules: list[SitemapRule]
+    """
+    The rules that give each entry its Label, in order: the first whose
+    pattern matches the entry's URL wins.
+    """
+    syndication: str
+    """The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed."""
 
 
 class TierChosen(StrEnum):
@@ -2453,6 +2685,7 @@ class TierProvenance(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
     call: str | None = None
     """
@@ -2550,8 +2783,8 @@ class WallKind(StrEnum):
 
 class WallMarker(BaseModel):
     """
-    The `wall` marker of a Record whose page was read past a Wall (ADR
-    0052), which Dataset queries and every Export format filter on.
+    The `wall` marker of a page read past a Wall (ADR 0052), which Dataset
+    queries and every Export format filter on.
     """
 
     model_config = ConfigDict(
@@ -2561,29 +2794,6 @@ class WallMarker(BaseModel):
     """The Wall's kind."""
     vendor: str | None = None
     """The vendor detected, when one was."""
-
-
-class BrowserRequiredDetails(BaseModel):
-    """What `browser_required` details (ADR 0093)."""
-
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    call: str
-    """
-    The call the tier cannot serve exactly, by its operation's name, or
-    the setting that judges the request's own document in its place:
-    `session.page_check` for a page its markup cannot judge, and
-    `fetch.encoding` for one only a guess could decode; or the part of
-    the crawl request the tier cannot send: `crawl_request.method` for
-    a method other than `GET`, and `crawl_request.body` for a body.
-    """
-    key: str
-    """The setting that forced the tier: `fetch.tier`."""
-    label: str | None = None
-    """The Label whose requests it forced, when it was set on one."""
-    tier: FetchTier
-    """The tier it forced."""
 
 
 class CrawlExtraction(BaseModel):
@@ -2891,7 +3101,59 @@ class CrawlRequestOutcome4(BaseModel):
     kind: Literal["blocked"]
 
 
-class CrawlRequestOutcome5(UnknownMember):
+class CrawlRequestOutcome5(BaseModel):
+    """
+    A Continuous crawl revisit found the page unchanged and ran no handler
+    (ADR 0139).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    attempts: Annotated[int, Field(ge=0)]
+    """How many attempts it took: retries are a count, not an outcome."""
+    ended_at: PointInTime
+    """When it ended."""
+    errors: list[AttemptError]
+    """The error of each failed attempt, in order."""
+    position: Annotated[int, Field(ge=0)]
+    """
+    Its place in the Run's commit order, from 1, which `run.outcomes`'s
+    `after` takes.
+    """
+    request: OutcomeRequest
+    """The request it ends."""
+    kind: Literal["unchanged"]
+
+
+class CrawlRequestOutcome6(BaseModel):
+    """
+    A Continuous crawl URL answered 404 or 410 on `revisit.gone_after`
+    revisits in a row and will not be revisited (ADR 0139).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    attempts: Annotated[int, Field(ge=0)]
+    """How many attempts it took: retries are a count, not an outcome."""
+    ended_at: PointInTime
+    """When it ended."""
+    errors: list[AttemptError]
+    """The error of each failed attempt, in order."""
+    position: Annotated[int, Field(ge=0)]
+    """
+    Its place in the Run's commit order, from 1, which `run.outcomes`'s
+    `after` takes.
+    """
+    request: OutcomeRequest
+    """The request it ends."""
+    kind: Literal["gone"]
+
+
+class CrawlRequestOutcome7(UnknownMember):
     """A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079)."""
 
     model_config = ConfigDict(
@@ -2923,6 +3185,8 @@ class CrawlRequestOutcome(
         | CrawlRequestOutcome3
         | CrawlRequestOutcome4
         | CrawlRequestOutcome5
+        | CrawlRequestOutcome6
+        | CrawlRequestOutcome7
     ]
 ):
     root: (
@@ -2931,6 +3195,8 @@ class CrawlRequestOutcome(
         | CrawlRequestOutcome3
         | CrawlRequestOutcome4
         | CrawlRequestOutcome5
+        | CrawlRequestOutcome6
+        | CrawlRequestOutcome7
     )
     """
     How one crawl request ended (ADRs 0079 and 0102). A request that
@@ -2976,8 +3242,9 @@ class CrawlRunProgress(RunProgress):
     """Its run epoch (ADR 0003), which a resume or a migration advances."""
     idle: bool | None = None
     """
-    Whether `crawl.keep_alive` holds it `running` with an empty Frontier
-    and nothing in flight, until `run.add_seed` gives it work.
+    Whether `crawl.keep_alive` or `crawl.continuous.enabled` holds it `running`
+    with an empty Frontier and nothing in flight, until new work or a due
+    revisit arrives.
     """
     in_flight: list[InFlightRequest] | None = None
     """Each request being fetched or handled."""
@@ -2991,6 +3258,8 @@ class CrawlRunProgress(RunProgress):
     """Where the Run is."""
     message: ProgressMessage | None = None
     """The program's own status line, once it set one."""
+    next_due_at: PointInTime | None = None
+    """When a Continuous crawl's next revisit is due while idle (ADR 0139)."""
     pauses: list[HumanPause]
     """Each Human pause waiting (ADR 0092)."""
     position: Annotated[int, Field(ge=0)]
@@ -3004,6 +3273,8 @@ class CrawlRunProgress(RunProgress):
     """The Run's ID."""
     sitemaps: list[SitemapReport] | None = None
     """Each sitemap seed's sitemaps."""
+    sources: list[SourceReport] | None = None
+    """Each syndication source's reads, failures and entry counts (ADR 0139)."""
     stop_reason: StopReason | None = None
     """Why it stopped, once it did."""
     storage: RunStorage | None = None
@@ -3035,8 +3306,13 @@ class CrawlStarted(BaseModel):
     The Product it needs (ADR 0098): Collie until it uses an entry the
     catalog marks Foxhound's, Foxhound from then on.
     """
+    partitions: list[StartedPartition] | None = None
+    """
+    For a Partitioned crawl (ADR 0054), each Partition's Run ID and Group
+    member placement beside the Partitioned crawl ID; empty otherwise.
+    """
     run_id: RunId
-    """The Run's ID."""
+    """The Run's ID (or the Partitioned crawl ID for a Partitioned crawl)."""
     seeds: list[Enqueued] | None = None
     """Each seed's original answer in order, as `run.seeds` answers."""
     started_as: StartedAs
@@ -3165,6 +3441,103 @@ class FailedRequests(BaseModel):
     """The latest outcome of each such request, in commit order."""
 
 
+class FetchRequestParams(BaseModel):
+    """
+    What `fetch.request` hands a Fetch backend Plugin or SDK handler: one HTTP
+    hop to send after the engine's page-class and domain-policy checks (ADRs
+    0033, 0104 and 0129). Fields a newer engine adds are ignored by the
+    receiver (ADRs 0077 and 0082).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    body: NetFetchBody | None = None
+    """
+    The request's body, in Base64 (RFC 4648, with padding), when it has
+    one.
+    """
+    handler: str | None = None
+    """
+    The registered SDK handler's name when the engine routes
+    `fetch.request` to a Client's SDK handler; absent for a process Plugin.
+    """
+    headers: list[NetFetchHeader] | None = None
+    """The request's headers, in order."""
+    method: str
+    """The HTTP method, such as `GET` or `POST`."""
+    proxy: str | None = None
+    """
+    The Session's proxy server URL with no credentials (such as
+    `http://proxy.test:8080`), when the Session leaves through a proxy
+    without a password.
+    """
+    url: str
+    """
+    The absolute target URL, `http` or `https`, already checked under the
+    page class and the Run's domain policy.
+    """
+
+
+class FetchRequestResult(BaseModel):
+    """
+    What a Fetch backend Plugin or SDK handler answers to `fetch.request`: one
+    HTTP response, a 3xx returned as an answer so the engine checks and asks
+    for its redirect target as a new request (ADRs 0033 and 0129). Any unknown
+    field is refused and becomes `fetch_handler_failed`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    body: NetFetchBody
+    """The response's body, in Base64 (RFC 4648, with padding)."""
+    headers: list[NetFetchHeader]
+    """The response's headers, in order."""
+    status: Annotated[int, Field(ge=0, le=65535)]
+    """The HTTP status code, 100 to 599."""
+
+
+class FreshnessReport(BaseModel):
+    """
+    Freshness metrics of a Continuous crawl (ADR 0139): revisits overdue,
+    median and largest lag across overdue revisits, counts of `unchanged`,
+    `gone` and changed revisits, and trusted `<lastmod>` hosts, overall
+    and per domain.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    changed: Annotated[int, Field(ge=0)]
+    """How many revisits observed a change (excluding first visits)."""
+    domains: list[DomainFreshness] | None = None
+    """The same Freshness metrics broken down per domain, sorted by domain."""
+    gone: Annotated[int, Field(ge=0)]
+    """How many URLs ended `gone`."""
+    largest_lag: Duration | None = None
+    """Largest lag across overdue revisits; absent when none are overdue."""
+    lastmod_trust: list[LastmodTrustHost] | None = None
+    """
+    Per-host `<lastmod>` trust ledger entries (confirmed, false claims,
+    misses, and current trust status), sorted by host (ADR 0139, spec #1836).
+    """
+    median_lag: Duration | None = None
+    """Median lag across overdue revisits; absent when none are overdue."""
+    news_false_claims: dict[str, NewsFalseClaimsAdditionalProperty] | None = None
+    """
+    False claims per host from unlearned freshness hints
+    (`news:publication_date` and feed update dates, ADR 0139, spec #1836).
+    """
+    overdue: Annotated[int, Field(ge=0)]
+    """How many scheduled revisits are currently overdue."""
+    trusted_lastmod_hosts: list[str] | None = None
+    """Hosts whose sitemap `<lastmod>` claims are currently trusted, sorted."""
+    unchanged: Annotated[int, Field(ge=0)]
+    """How many revisits ended `unchanged`."""
+
+
 class InvalidRecord(BaseModel):
     """
     One Record that does not hold for its Dataset, as `record_invalid`
@@ -3211,7 +3584,13 @@ class LearnedRule(BaseModel):
     """
     Each URL it merged with another or refused, in the order the crawl
     met them, a pending request it ended `skipped` with `duplicate`
-    included.
+    included. In a Continuous crawl, bounded to the last
+    `crawl.continuous.merged_kept` URLs.
+    """
+    merged_total: Annotated[int | None, Field(ge=0)] = None
+    """
+    Total URLs this rule merged, present on a Continuous crawl where
+    `crawl.continuous.merged_kept` bounds `merged` (ADR 0139).
     """
     parameter: str | None = None
     """
@@ -3323,11 +3702,11 @@ class RunAddSeedsParams(BaseModel):
     """The crawl's Run."""
 
 
-class Seed(RootModel[RequestSeed | SitemapSeed]):
-    root: RequestSeed | SitemapSeed
+class Seed(RootModel[RequestSeed | SitemapSeed | SyndicationSeed]):
+    root: RequestSeed | SitemapSeed | SyndicationSeed
     """
-    What a crawl starts from (ADR 0093): a request, or a sitemap seed, which
-    seeds the entries of a site's sitemaps.
+    What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
+    syndication seed, which seeds the entries of an RSS or Atom feed.
     """
 
 
@@ -3537,6 +3916,12 @@ class CrawlRunReport(RunReport):
     """
     checkpoint: Checkpoint | None = None
     """The last Checkpoint written of it in this engine, when one was."""
+    clean_up_rules: CleanUpRulesReport | None = None
+    """
+    The Clean-up rules version and publication date the Run held to, and
+    any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
+    0139).
+    """
     completeness: Completeness
     """Whether its results cover its scope."""
     completeness_reasons: list[AxisReason] | None = None
@@ -3548,6 +3933,12 @@ class CrawlRunReport(RunReport):
     The error the call that ends it raises: the one that failed a
     `failed` Run, or a write at its end that failed, such as its Plan
     file's (ADR 0116).
+    """
+    freshness: FreshnessReport | None = None
+    """
+    Freshness metrics of a Continuous crawl: revisits overdue, lag,
+    revisit outcome counts and trusted `<lastmod>` hosts, overall and
+    per domain (ADR 0139). Absent on a batch crawl.
     """
     learned_rules: list[LearnedRule] | None = None
     """Its Frontier's learned URL rules (ADR 0005)."""
@@ -3568,8 +3959,19 @@ class CrawlRunReport(RunReport):
     """What it did with the Response recording its start named (ADR 0105)."""
     records: list[DatasetRecords] | None = None
     """Its Records, per Dataset (ADR 0103)."""
+    redone: RedoneReport | None = None
+    """
+    How much work a resumed Run redid after its prior epoch stopped with
+    uncommitted Run-state batch writes or in-flight attempts (ADRs 0122
+    and 0142). Absent when nothing was redone.
+    """
     requests: RequestCounts | None = None
     """How its requests ended."""
+    revisits_at_min: list[str] | None = None
+    """
+    URLs in a Continuous crawl changing faster than their Revisit policy's
+    `min` interval allows, each clamped to `min` (ADR 0139).
+    """
     run_id: RunId
     """The Run's ID."""
     settings: list[ExplainedSetting] | None = None
@@ -3581,6 +3983,8 @@ class CrawlRunReport(RunReport):
     """Each Sink that applies to it (ADRs 0026 and 0103)."""
     sitemaps: list[SitemapReport] | None = None
     """Each sitemap seed's sitemaps, as its progress gives them."""
+    sources: list[SourceReport] | None = None
+    """Each syndication source's reads, failures and entry counts (ADR 0139)."""
     started_at: PointInTime
     """When it started."""
     stop_reason: StopReason | None = None
@@ -3612,6 +4016,14 @@ class CrawlStartParams(BaseModel):
         extra="forbid",
         arbitrary_types_allowed=True,
     )
+    checkpoint: str | None = None
+    """
+    A Checkpoint to resume from, a path on the engine's machine, which
+    becomes the Run's state in this engine's run folder (ADRs 0002 and
+    0104): lets a program whose crawl declares Hooks in code resume the
+    Run from a Checkpoint on another engine while declaring its Hooks
+    again. Requires `run_id`.
+    """
     datasets: list[DatasetDeclaration] | None = None
     """
     The crawl's Datasets, each with its JSON Schema and its key (ADR
@@ -3645,6 +4057,8 @@ class CrawlStartParams(BaseModel):
     `invalid_params`. None for a crawl whose program handles its
     requests.
     """
+    group_member: str | None = None
+    """Optional Group member pin in a Daemon group (ADR 0055)."""
     hooks: list[CrawlHookDeclaration] | None = None
     """
     The crawl's Hooks in code, in the order declared (ADR 0104). Never
@@ -3667,6 +4081,11 @@ class CrawlStartParams(BaseModel):
     The Run's own Limits, as `run.start` takes them (ADRs 0041 and
     0080): at most one per Usage kind and currency. A start that names
     the Run again lowers them and never raises them (ADR 0102).
+    """
+    partitions: Partitions | None = None
+    """
+    Partition count for a Partitioned crawl (ADR 0054): a positive integer
+    or `"auto"` for one Partition per eligible Group member.
     """
     project: ProjectSettings | None = None
     """The project configuration the Client found, layer 3 (ADR 0083)."""
@@ -3797,6 +4216,79 @@ class RunAddSeedParams(BaseModel):
     """The crawl's Run."""
     seed: Seed
     """The seed."""
+
+
+class RunReportSoFar(BaseModel):
+    """
+    What `run.report_so_far` answers for a Continuous crawl while it runs
+    (ADR 0139): built from the same parts as the Run report, with no Verdict
+    and no Completeness.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    checkpoint: Checkpoint | None = None
+    """The last Checkpoint written of it in this engine, when one was."""
+    clean_up_rules: CleanUpRulesReport | None = None
+    """
+    The Clean-up rules version and publication date the Run holds to, and
+    any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
+    0139).
+    """
+    error: EndingError | None = None
+    """The error that ended it, if it already ended failed."""
+    freshness: FreshnessReport | None = None
+    """Freshness metrics overall and per domain (ADR 0139)."""
+    learned_rules: list[LearnedRule] | None = None
+    """Its Frontier's learned URL rules so far (ADR 0005)."""
+    lifecycle: Lifecycle
+    """Where it stands in its lifecycle (`running` while live)."""
+    nothing_done: NothingDone | None = None
+    """Why the Run did nothing, if applicable."""
+    plan: PlanReport | None = None
+    """What it did with its Plan file (ADR 0091)."""
+    plugins: list[PluginRun] | None = None
+    """Each Plugin that ran (ADRs 0016 and 0033)."""
+    policy_version: str | None = None
+    """
+    The version of the Operator policy it ran under, when one applied
+    (ADR 0031).
+    """
+    recording: RecordingReport | None = None
+    """What it did with the Response recording its start named (ADR 0105)."""
+    records: list[DatasetRecords] | None = None
+    """Its Records so far, per Dataset (ADR 0103)."""
+    requests: RequestCounts | None = None
+    """How its requests ended so far."""
+    revisits_at_min: list[str] | None = None
+    """URLs changing faster than their Revisit policy's `min` interval allows (ADR 0139)."""
+    run_id: RunId
+    """The Run's ID."""
+    settings: list[ExplainedSetting] | None = None
+    """Each effective value it runs with, when recorded (ADR 0028)."""
+    sinks: list[SinkReport] | None = None
+    """Each Sink that applies to it (ADRs 0026 and 0103)."""
+    sitemaps: list[SitemapReport] | None = None
+    """Each sitemap seed's sitemaps so far."""
+    sources: list[SourceReport] | None = None
+    """Each syndication source's reads, failures and entry counts so far (ADR 0139)."""
+    started_at: PointInTime
+    """When it started."""
+    stop_reason: StopReason | None = None
+    """Why it stopped, if it already ended stopped."""
+    uncertain_effects: list[UncertainEffect] | None = None
+    """Each Effect left uncertain so far (ADR 0106)."""
+    usage: RunUsage
+    """
+    What it has used so far, as the Usage ledger charged it, with the
+    Limits that apply to it (ADR 0101).
+    """
+    warnings: list[RunWarning] | None = None
+    """What the areas warn of so far, each with a code and a message."""
+    weakened: list[WeakenedSetting] | None = None
+    """Every setting that weakened a safeguard for it (ADR 0028)."""
 
 
 class SinkList(BaseModel):

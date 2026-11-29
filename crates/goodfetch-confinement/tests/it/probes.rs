@@ -16,6 +16,7 @@ use std::fs;
 use std::process::{Command, Stdio};
 
 use goodfetch_confinement::deny_list::Host;
+use goodfetch_confinement::host::SIGNAL_SCOPE_ABI;
 use goodfetch_confinement::linux::probe::{Fault, Probe, Report, Request};
 use goodfetch_confinement::linux::{Mechanism, MechanismKind};
 use goodfetch_confinement::policy::{Instance, Policy};
@@ -25,10 +26,6 @@ use serde_json::json;
 use tempfile::TempDir;
 
 const PROBE: &str = env!("CARGO_BIN_EXE_goodfetch-confinement-probe");
-
-/// The Landlock ABI from which Landlock scopes signals: below it, a PID
-/// namespace does.
-const SIGNAL_SCOPE_ABI: u8 = 6;
 
 /// The mechanism a runner declares it must confine with by default, so that
 /// a host that refuses it fails rather than passing on the refusal (ADR
@@ -50,6 +47,7 @@ fn run(probe: Probe, confined: Option<Confined<'_>>) -> Result<Report, String> {
         probe,
         policy: confined.map(|confined| confined.policy.clone()),
         mechanism: confined.and_then(|confined| confined.kind),
+        sandbox_baseline: false,
     };
     let status = Command::new(PROBE)
         .arg(serde_json::to_string(&request).unwrap())
@@ -92,7 +90,7 @@ impl Plugin {
             "manifest_version": "0.1",
             "name": "probe",
             "version": "1.0.0",
-            "kinds": ["proxy"],
+            "kinds": ["notification"],
             "protocol": { "min": "0.1", "max": "0.1" },
             "runtime": { "kind": "node", "version": "22.11.0" },
             "entrypoint": "index.js",
@@ -117,7 +115,7 @@ impl Plugin {
 /// Covers: story:7-54
 #[test]
 fn every_probe_at_the_none_level_gives_its_outcome_unconfined_then_exactly_its_refusal_confined() {
-    assert_every_probe_at_none(None);
+    assert_every_probe_at(NetworkLevel::None, None);
 }
 
 /// The PID-namespace mechanism, which a kernel before Landlock ABI 6 gets,
@@ -126,7 +124,7 @@ fn every_probe_at_the_none_level_gives_its_outcome_unconfined_then_exactly_its_r
 /// Covers: story:7-54
 #[test]
 fn every_probe_at_the_none_level_gives_its_refusal_under_the_pid_namespace_mechanism_too() {
-    assert_every_probe_at_none(Some(MechanismKind::PidNamespace));
+    assert_every_probe_at(NetworkLevel::None, Some(MechanismKind::PidNamespace));
 }
 
 /// The mount-namespace mechanism, which a kernel without Landlock gets,
@@ -135,18 +133,174 @@ fn every_probe_at_the_none_level_gives_its_refusal_under_the_pid_namespace_mecha
 /// Covers: story:7-54
 #[test]
 fn every_probe_at_the_none_level_gives_its_refusal_under_the_mount_namespace_mechanism_too() {
-    assert_every_probe_at_none(Some(MechanismKind::MountNamespace));
+    assert_every_probe_at(NetworkLevel::None, Some(MechanismKind::MountNamespace));
 }
 
-/// Makes every case of the `none` table unconfined, then confined with
+/// Every probe at the `proxy_tcp` network level (ADR 0033, issue 833): IP
+/// sockets and `connect` are allowed inside the isolated network namespace,
+/// while Unix-domain and netlink sockets, `bind`, `listen`, `accept`, signals
+/// outside, and deny-list paths are refused.
+///
+/// Covers: story:7-55
+#[test]
+fn every_probe_at_the_proxy_tcp_level_gives_its_outcome_unconfined_then_exactly_its_refusal_confined()
+ {
+    assert_every_probe_at(NetworkLevel::ProxyTcp, None);
+}
+
+/// Every probe at the `direct` network level (ADR 0033, issue 855): outgoing IP
+/// sockets and `connect` are allowed on the host network, while `bind`
+/// (including UDP bind), `listen`, `accept`, Unix-domain and netlink sockets,
+/// signals outside, and deny-list paths are refused.
+///
+/// Covers: story:7-56
+#[test]
+fn every_probe_at_the_direct_level_gives_its_outcome_unconfined_then_exactly_its_refusal_confined()
+{
+    assert_every_probe_at(NetworkLevel::Direct, None);
+}
+
+/// Every rule of `goodfetch-sandbox`'s unconditional baseline seccomp filter
+/// gives its positive control unconfined and its exact refusal (`EPERM` or
+/// `ENOSYS`) once `apply_sandbox_baseline()` runs (ADRs 0033 and 0067, issue
+/// 884).
+///
+/// Covers: story:7-23
+#[test]
+fn every_probe_of_sandbox_baseline_gives_positive_control_unconfined_then_refusal_confined() {
+    let table = ProbeTable::read(probes::committed_sandbox_baseline(Host::Linux).unwrap()).unwrap();
+    let mut failures = Vec::new();
+    for case in &table.call {
+        let probe = || Probe::Call {
+            call: case.call,
+            args: case.args.clone(),
+        };
+        let run_baseline = || {
+            let request = Request {
+                probe: probe(),
+                policy: None,
+                mechanism: None,
+                sandbox_baseline: true,
+            };
+            let status = Command::new(PROBE)
+                .arg(serde_json::to_string(&request).unwrap())
+                .stdin(Stdio::null())
+                .status()
+                .unwrap();
+            let code = status
+                .code()
+                .ok_or_else(|| format!("it ended without a report: {status}"))?;
+            u8::try_from(code)
+                .ok()
+                .and_then(Report::of_status)
+                .ok_or_else(|| format!("its status {code} is no report"))
+        };
+        if let Err(failure) = run_probe_case(
+            &case.rule,
+            Report::Outcome(case.unconfined),
+            Report::Outcome(case.confined),
+            || run(probe(), None),
+            run_baseline,
+        ) {
+            failures.push(failure);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The capability-drop and `no_new_privs` probe passes under
+/// `goodfetch-sandbox`'s baseline (`Outcome::Ok`) and fails its positive
+/// controls unconfined (`Exit(2)` for `no_new_privs = 0`, and `Exit(1)` for
+/// non-zero capabilities inside a fresh user namespace without dropping them)
+/// (ADRs 0033 and 0067, issue 884).
+///
+/// Covers: story:7-23
+#[test]
+fn capability_drop_and_no_new_privs_probe_passes_under_sandbox_baseline() {
+    let unconfined = run(Probe::Capabilities, None).unwrap();
+    assert_ne!(
+        unconfined,
+        Report::Outcome(Outcome::Ok),
+        "positive control: unconfined process must not already satisfy dropped caps + no_new_privs"
+    );
+
+    let test_unshare = std::path::Path::new("/usr/local/libexec/goodfetch-test-tools/unshare");
+    if test_unshare.is_file() {
+        let req = serde_json::to_string(&Request {
+            probe: Probe::Capabilities,
+            policy: None,
+            mechanism: None,
+            sandbox_baseline: false,
+        })
+        .unwrap();
+        let status = Command::new(test_unshare)
+            .args(["--user", "--map-root-user", PROBE, &req])
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        let code = u8::try_from(status.code().unwrap()).unwrap();
+        assert_eq!(
+            Report::of_status(code),
+            Some(Report::Outcome(Outcome::Exit(1))),
+            "positive control: fresh user namespace without cap drop must report non-zero capabilities"
+        );
+    }
+
+    let request = Request {
+        probe: Probe::Capabilities,
+        policy: None,
+        mechanism: None,
+        sandbox_baseline: true,
+    };
+    let status = Command::new(PROBE)
+        .arg(serde_json::to_string(&request).unwrap())
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    let code = u8::try_from(status.code().unwrap()).unwrap();
+    assert_eq!(
+        Report::of_status(code),
+        Some(Report::Outcome(Outcome::Ok)),
+        "sandbox baseline must drop every capability and set no_new_privs"
+    );
+}
+
+/// The engine's startup probe reads this host as the launcher finds it: it
+/// says a Plugin can be confined exactly where the kernel's mechanism
+/// confines one, and refuses it where the launcher would answer
+/// `Unavailable` (ADR 0049).
+/// Covers: story:7-27
+#[test]
+fn the_startup_probe_says_a_plugin_is_confined_exactly_where_the_launcher_confines_one() {
+    let table =
+        ProbeTable::read(probes::committed(Host::Linux, NetworkLevel::None).unwrap()).unwrap();
+    let plugin = Plugin::new(&table, NetworkLevel::None);
+    let host = goodfetch_confinement::linux::host::read();
+
+    let mechanism = run(
+        Probe::Mechanism,
+        Some(Confined {
+            policy: &plugin.policy,
+            kind: None,
+        }),
+    )
+    .unwrap();
+
+    assert_eq!(
+        host.confines(),
+        matches!(mechanism, Report::Mechanism(_)),
+        "the probe read {host:?}, and the launcher answered {mechanism:?}"
+    );
+}
+
+/// Makes every case of `level`'s table unconfined, then confined with
 /// `kind` (the kernel's when none), after asserting the mechanism against
 /// the kernel's own answers to the raw calls: Landlock where it scopes
 /// signals, a namespace where user namespaces are allowed, a refusal to
 /// confine elsewhere.
-fn assert_every_probe_at_none(kind: Option<MechanismKind>) {
-    let table =
-        ProbeTable::read(probes::committed(Host::Linux, NetworkLevel::None).unwrap()).unwrap();
-    let plugin = Plugin::new(&table, NetworkLevel::None);
+fn assert_every_probe_at(level: NetworkLevel, kind: Option<MechanismKind>) {
+    let table = ProbeTable::read(probes::committed(Host::Linux, level).unwrap()).unwrap();
+    let plugin = Plugin::new(&table, level);
     let confined = Confined {
         policy: &plugin.policy,
         kind,
@@ -288,8 +442,11 @@ fn assert_mechanism(confined: Confined<'_>) -> (MechanismKind, bool) {
         abi if abi < SIGNAL_SCOPE_ABI => MechanismKind::PidNamespace,
         _ => MechanismKind::Landlock,
     });
+    let needs_network_namespace = confined.policy.network_level == NetworkLevel::ProxyTcp;
     let enforced = match used {
-        MechanismKind::Landlock => kernel >= SIGNAL_SCOPE_ABI,
+        MechanismKind::Landlock => {
+            kernel >= SIGNAL_SCOPE_ABI && (!needs_network_namespace || namespaces)
+        }
         MechanismKind::PidNamespace => kernel > 0 && namespaces,
         MechanismKind::MountNamespace => namespaces,
     };

@@ -36,6 +36,10 @@
 //! temporary Goodfetch home (ADR 0105).
 #![warn(missing_docs)]
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
+
 #[cfg_attr(
     not(test),
     expect(
@@ -54,6 +58,8 @@ mod engine_choice;
 pub mod executable;
 pub mod linked;
 mod pins;
+#[cfg(feature = "executable")]
+mod plugin_suites;
 mod runtime;
 mod sample;
 #[cfg(feature = "test-util")]
@@ -65,12 +71,12 @@ pub use composition::{composition, composition_with};
 pub use engine_choice::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
 pub use goodfetch_collie_client::{
     AiWorkResult, Answer, BoxError, Call, Checkpoint, CheckpointSaved, Connection, CreatedSchedule,
-    Ended, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues, HandlerlessStart,
-    KeyValueStore, KeyValueStoreView, Limits, Locator, Money, MoneyError, Page, PartialOutput,
-    Query, RawCall, RecordingSaved, Response, Run, RunTrace, RunView, SaveFile, Schedule,
-    Schedules, Schema, SchemaError, SecretRequest, Session, Start, StoredBytes, TraceSaved,
-    UsageKind, VerifyWebhookOptions, events, schemars, settings, verify_webhook,
-    verify_webhook_with,
+    Ended, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues, HandlerCall,
+    HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Limits, Locator, Money,
+    MoneyError, Page, PartialOutput, Query, RawCall, RecordingSaved, Response, Run, RunTrace,
+    RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, SecretRequest, Session, Start,
+    StoredBytes, TraceSaved, UsageKind, VerifyWebhookOptions, events, logging, schemars, settings,
+    verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::notifications::{
     FullNotification, NotificationData, NotificationEvent, NotificationPayload, ThinNotification,
@@ -98,3 +104,8 @@ pub use goodfetch_protocol::settings::{
 };
 pub use linked::ConnectOptions;
 pub use pins::pinned_artifacts;
+
+#[cfg(doctest)]
+mod docs_samples {
+    include!(concat!(env!("OUT_DIR"), "/docs_samples.rs"));
+}

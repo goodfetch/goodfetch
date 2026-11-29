@@ -97,7 +97,10 @@ const FOXHOUND_SCOPES: [ScopeType; 3] = [
 /// The names of the settings types Foxhound's package generates, which its
 /// generated index exports.
 pub(super) fn foxhound_types() -> Vec<&'static str> {
-    FOXHOUND_SCOPES.iter().map(|scope| scope.name).collect()
+    let mut names: Vec<&'static str> = FOXHOUND_SCOPES.iter().map(|scope| scope.name).collect();
+    names.push("SinkSettings");
+    names.push("DatasetSettings");
+    names
 }
 
 /// The JSON Schema keywords a setting's value schema may carry that type
@@ -146,7 +149,18 @@ pub(super) fn settings_module(settings: &[Setting]) -> Result<String> {
 /// crawl's and a Label's types, and `settingsOnWire`, which sends any of
 /// them by its wire spelling.
 pub(super) fn foxhound_settings_module(settings: &[Setting]) -> Result<String> {
-    module(settings, &FOXHOUND_SCOPES, FOXHOUND_WALKER)
+    let mut text = module(settings, &FOXHOUND_SCOPES, FOXHOUND_WALKER)?;
+    if settings.iter().any(|setting| setting.name == "sinks") {
+        text.push_str(
+            "\n/** One Sink's entry in `sinks.<name>.*` (ADRs 0026 and 0103). */\nexport type SinkSettings = NonNullable<FoxhoundSettings[\"sinks\"]>[string];\n",
+        );
+    }
+    if settings.iter().any(|setting| setting.name == "datasets") {
+        text.push_str(
+            "\n/** One Dataset's entry in `datasets.<name>.*` (ADR 0016). */\nexport type DatasetSettings = NonNullable<FoxhoundSettings[\"datasets\"]>[string];\n",
+        );
+    }
+    Ok(text)
 }
 
 /// A settings module: each of `scopes`' types, and `settingsOnWire`, which

@@ -1,0 +1,166 @@
+---
+source: crates/goodfetch-mcp/src/tests.rs
+expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
+---
+{
+  "product": "foxhound",
+  "profile": "data",
+  "tools": [
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "run_id"
+      ],
+      "name": "dataset_list",
+      "operation": "dataset.list"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "after",
+        "columns",
+        "dataset",
+        "filter",
+        "limit",
+        "run_id",
+        "sort",
+        "through"
+      ],
+      "name": "dataset_page",
+      "operation": "dataset.page"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "limit",
+        "runs",
+        "sql"
+      ],
+      "name": "dataset_query",
+      "operation": "dataset.query"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "after",
+        "dataset",
+        "limit",
+        "run_id",
+        "text"
+      ],
+      "name": "dataset_search",
+      "operation": "dataset.search"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "datasets",
+        "limit",
+        "runs",
+        "text"
+      ],
+      "name": "record_search",
+      "operation": "record.search"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "compression",
+        "dataset",
+        "format",
+        "project",
+        "run_id",
+        "settings",
+        "wall"
+      ],
+      "name": "run_export",
+      "operation": "run.export"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "completeness",
+        "ended",
+        "lifecycle",
+        "occurrence",
+        "order",
+        "product",
+        "recipe",
+        "schedule",
+        "sort",
+        "started",
+        "tags",
+        "text",
+        "trigger",
+        "verdict",
+        "watch_runs"
+      ],
+      "name": "run_list",
+      "operation": "run.list"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "after",
+        "dataset",
+        "run_id",
+        "through",
+        "wall"
+      ],
+      "name": "run_records",
+      "operation": "run.records"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "after",
+        "dataset",
+        "run_id",
+        "through"
+      ],
+      "name": "run_rejected_records",
+      "operation": "run.rejected_records"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "run_id"
+      ],
+      "name": "run_report",
+      "operation": "run.report"
+    }
+  ],
+  "tools_list_bytes": 40706
+}

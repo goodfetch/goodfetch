@@ -12,20 +12,27 @@
 //! type for them (ADR 0087).
 
 use clap::Command;
-use goodfetch_collie::executable::catalog_commands::{self, OwnCommand, OwnCommands};
-use goodfetch_collie::executable::{DeployFile, DeployTemplates, SkillFile, Skills, Starters};
+use goodfetch_collie::executable::catalog_commands::{
+    self, OwnCommand, OwnCommands, StandaloneCommand,
+};
+use goodfetch_collie::executable::{
+    DeployFile, DeployTemplates, EmbeddedPluginSuite, PluginSuites, SkillFile, Skills, Starters,
+};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::deploy::DeployTarget;
 
+mod auth;
 mod crawl_start;
 mod dataset_erase;
 mod run_erase;
 mod run_export;
+mod sink_deliver;
 
 /// Foxhound's executable's own commands, which its `main` passes to
 /// Collie's executable entry.
 pub const COMMANDS: OwnCommands = OwnCommands {
     commands: OWN,
+    standalone: STANDALONE,
     members,
     answers: &[],
 };
@@ -44,13 +51,22 @@ pub const STARTERS: Starters = Starters::COLLIE;
 /// passes to Collie's executable entry for `init --deploy`.
 pub const DEPLOY_TEMPLATES: DeployTemplates = include!("../generated/deploy.rs");
 
+/// The zstd-compressed Plugin conformance suites Foxhound's executable carries,
+/// which its `main` passes to Collie's executable entry for `plugin test`
+/// (ADRs 0033, 0057, 0087 and 0094; issue 212).
+pub const PLUGIN_SUITES: PluginSuites = include!("../generated/plugin_suites.rs");
+
 /// The commands Foxhound's executable writes by hand.
 const OWN: &[OwnCommand] = &[
     crawl_start::COMMAND,
     run_export::COMMAND,
     dataset_erase::COMMAND,
     run_erase::COMMAND,
+    sink_deliver::COMMAND,
 ];
+
+/// Top-level hand-written commands that only Foxhound carries.
+const STANDALONE: &[StandaloneCommand] = &[auth::COMMAND];
 
 /// The commands of the generated group `group` of Foxhound's executable.
 fn members(group: Command) -> Command {

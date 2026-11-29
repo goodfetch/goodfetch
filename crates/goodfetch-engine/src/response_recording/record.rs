@@ -7,7 +7,7 @@
 //! the Run, the mode, the time span and the writer version.
 
 use std::path::Path;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -342,7 +342,7 @@ impl Recorder {
     }
 
     fn lock(&self) -> crate::sync::MutexGuard<'_, RecorderState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     fn next_uuid(&self) -> String {
@@ -352,7 +352,7 @@ impl Recorder {
     }
 }
 
-fn format_uuid(id_seed: u64, counter: u64) -> String {
+pub(crate) fn format_uuid(id_seed: u64, counter: u64) -> String {
     let hi = super::determinism::mix64(id_seed ^ counter);
     let lo = super::determinism::mix64(
         id_seed.wrapping_add(counter.wrapping_mul(super::determinism::SPLITMIX_INCREMENT)),
@@ -491,6 +491,34 @@ impl std::io::Write for SavingWriter {
     }
 }
 
+pub(crate) fn write_exchange<W: std::io::Write>(
+    writer: &mut Writer<W>,
+    exchange: &SanitizedExchange,
+    mut next_id: impl FnMut() -> String,
+) -> std::io::Result<()> {
+    let request_id = next_id();
+    let response_id = next_id();
+    writer.write_request(&RequestRecord {
+        record_id: &request_id,
+        concurrent_to: Some(&response_id),
+        target_uri: &exchange.url,
+        date: exchange.recorded_at,
+        method: &exchange.method,
+        headers: &exchange.request_headers,
+        body: &exchange.request_body,
+    })?;
+    writer.write_response(&ResponseRecord {
+        record_id: &response_id,
+        concurrent_to: Some(&request_id),
+        target_uri: &exchange.url,
+        date: exchange.recorded_at,
+        status: exchange.status,
+        headers: &exchange.response_headers,
+        body: &exchange.response_body,
+        truncated: exchange.truncated.then_some(TRUNCATED_DISCONNECT),
+    })
+}
+
 fn write_all_records<W: std::io::Write>(
     writer: &mut Writer<W>,
     info: &WarcInfo,
@@ -499,27 +527,7 @@ fn write_all_records<W: std::io::Write>(
 ) -> std::io::Result<()> {
     writer.write_warcinfo(info)?;
     for row in rows {
-        let request_id = next_id();
-        let response_id = next_id();
-        writer.write_request(&RequestRecord {
-            record_id: &request_id,
-            concurrent_to: Some(&response_id),
-            target_uri: &row.url,
-            date: row.recorded_at,
-            method: &row.method,
-            headers: &row.request_headers,
-            body: &row.request_body,
-        })?;
-        writer.write_response(&ResponseRecord {
-            record_id: &response_id,
-            concurrent_to: Some(&request_id),
-            target_uri: &row.url,
-            date: row.recorded_at,
-            status: row.status,
-            headers: &row.response_headers,
-            body: &row.response_body,
-            truncated: row.truncated.then_some(TRUNCATED_DISCONNECT),
-        })?;
+        write_exchange(writer, row, &mut next_id)?;
     }
     Ok(())
 }

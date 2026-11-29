@@ -2,7 +2,8 @@
 //! after a Run finishes, and `sink.deliver` (`redeliver`, `recover`, `replay`
 //! and `backfill`) against past Runs and Sinks configured later.
 
-use std::sync::{Arc, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
@@ -38,6 +39,7 @@ pub(super) struct PassOutput {
     pub(super) rejected: Vec<DeadLetter>,
     pub(super) notifications: Vec<SinkNotification>,
     pub(super) state_row: SinkStateRow,
+    pub(super) acknowledged: BTreeMap<String, u64>,
 }
 
 /// Runs one delivery pass on `driver` against `run_file` and drains the
@@ -47,11 +49,12 @@ pub(super) fn deliver_pass(
     sink_name: &str,
     run_file: &Connection,
 ) -> rusqlite::Result<PassOutput> {
-    let mut guard = driver.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = driver.lock();
     let status = guard.deliver(run_file)?;
     let side_effects = guard.drain_side_effects();
     let rejected = side_effects.dead_letters;
     let notifications = side_effects.notifications;
+    let acknowledged = guard.acknowledged();
     let state_row = SinkStateRow {
         sink: sink_name.to_owned(),
         guarantee_class: guard.class().unwrap_or(GuaranteeClass::AtLeastOnce),
@@ -65,6 +68,7 @@ pub(super) fn deliver_pass(
         rejected,
         notifications,
         state_row,
+        acknowledged,
     })
 }
 
@@ -154,6 +158,7 @@ async fn deliver_backlog(
             rejected,
             notifications,
             mut state_row,
+            acknowledged,
         }) = delivered
         else {
             return;
@@ -161,18 +166,14 @@ async fn deliver_backlog(
         if finished && matches!(status, Status::Complete | Status::CompleteWithRejections) {
             let driver_for_finish = Arc::clone(&driver);
             let finish_status = engine_owner
-                .blocking(move || {
-                    driver_for_finish
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .finish()
-                })
+                .blocking(move || driver_for_finish.lock().finish())
                 .await;
             if let Some(updated) = apply_finish_status(&sink.name, finish_status, &mut state_row) {
                 status = updated;
             }
         }
         let sink_name = sink.name.clone();
+        let sink_name_for_write = sink_name.clone();
         let masks_for_write = masks.clone();
         if let Err(error) = sink
             .runs
@@ -181,7 +182,16 @@ async fn deliver_backlog(
                     dead_letters::record(connection, entry, &masks_for_write)?;
                 }
                 for notification in &notifications {
-                    report::record_notification(connection, notification, &masks_for_write)?;
+                    let _ =
+                        report::record_notification(connection, notification, &masks_for_write)?;
+                }
+                for (dataset, number) in &acknowledged {
+                    goodfetch_dataset::acknowledge_sink(
+                        connection,
+                        dataset,
+                        &sink_name_for_write,
+                        *number,
+                    )?;
                 }
                 report::record_state(connection, &state_row)?;
                 report::refresh_stored_report(connection)
@@ -287,6 +297,8 @@ async fn open_deliver_driver(
         write_timeout: sink_write_timeout(resolved),
         run_id: Some(run_id),
         endpoint: &endpoint,
+        http_listener_origin: context.engine().http_listener_origin(),
+        files_rotation: None,
     };
     let run_copy = RunCopy {
         run_id: run_id.as_str().to_owned(),
@@ -382,12 +394,7 @@ pub(super) async fn deliver_op(
         let finish_status = context
             .engine()
             .owner()
-            .blocking(move || {
-                driver_for_finish
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .finish()
-            })
+            .blocking(move || driver_for_finish.lock().finish())
             .await;
         let _ = apply_finish_status(&sink_name, finish_status, &mut output.state_row);
     }
@@ -426,7 +433,7 @@ async fn persist_action_output(
                 dead_letters::record(connection, entry, &masks)?;
             }
             for notification in &output.notifications {
-                report::record_notification(connection, notification, &masks)?;
+                let _ = report::record_notification(connection, notification, &masks)?;
             }
             let remaining = u64::try_from(dead_letters::list(connection, &sink_for_write)?.len())
                 .unwrap_or(u64::MAX);
@@ -460,7 +467,7 @@ fn run_action(
     driver: &Mutex<Driver<BuiltInSink>>,
     action: SinkDeliverAction,
 ) -> rusqlite::Result<ActionOutput> {
-    let mut guard = driver.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = driver.lock();
     let (delivered, removed_dead_letters, mut recorded_dead_letters, status) = match action {
         SinkDeliverAction::Redeliver { delivery_id } => {
             let outcome = guard.redeliver(run_file, &delivery_id)?;

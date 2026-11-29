@@ -48,7 +48,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use goodfetch_engine::run::secret_error;
+use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::tls::{
     ClientCertificateFailure, ClientCertificates, Decision, Examiner, IdentityFiles, Presented,
     SharedTrust, Verdict,
@@ -115,11 +115,7 @@ struct ScopeClients {
 /// The clients presenting a client certificate, by trust scope and listed
 /// domain. Clones share them.
 #[derive(Clone, Default)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "the map is read or written in one step, never across an `.await` or another lock: a client is built outside it and the first one built is kept, so there is no lock order to test under loom (ADR 0060)"
-)]
-struct Presenting(Arc<std::sync::Mutex<PresentingClients>>);
+struct Presenting(Arc<crate::sync::Mutex<PresentingClients>>);
 
 /// The clients presenting a client certificate, by what they serve.
 type PresentingClients = BTreeMap<Presents, Arc<ScopeClients>>;
@@ -134,10 +130,8 @@ struct Presents {
 }
 
 impl Presenting {
-    fn clients(&self) -> std::sync::MutexGuard<'_, PresentingClients> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn clients(&self) -> crate::sync::MutexGuard<'_, PresentingClients> {
+        self.0.lock()
     }
 }
 
@@ -590,17 +584,11 @@ fn tls_host(host: &str) -> String {
 /// each refused certificate's, read once its handshake failed. Clones
 /// share them.
 #[derive(Clone, Debug, Default)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "BoringSSL's verification callback is synchronous and cannot await: the map is read or written in one step, never across an `.await` or another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-struct Verdicts(Arc<std::sync::Mutex<BTreeMap<String, Verdict>>>);
+struct Verdicts(Arc<crate::sync::Mutex<BTreeMap<String, Verdict>>>);
 
 impl Verdicts {
-    fn verdicts(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Verdict>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn verdicts(&self) -> crate::sync::MutexGuard<'_, BTreeMap<String, Verdict>> {
+        self.0.lock()
     }
 
     fn leave(&self, host: &str, verdict: Verdict) {

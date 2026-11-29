@@ -725,6 +725,144 @@ form = "type"
 
 [[member]]
 package = "goodfetch_collie"
+receiver = "AsyncConnection"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, whose methods serve the `identity` operations on the store, reached without a round trip (ADRs 0035 and 0056)."
+words = ["identities"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Connection"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `AsyncConnection.identities`'s member under the same name."
+words = ["identities"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncCollie"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `AsyncConnection.identities`'s member under the same name."
+words = ["identities"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Collie"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `Connection.identities`'s member under the same name."
+words = ["identities"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncFoxhound"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `AsyncConnection.identities`'s member under the same name."
+words = ["identities"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "Foxhound"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `Connection.identities`'s member under the same name."
+words = ["identities"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "AsyncIdentities"
+entry = "none"
+reason = "A Connection's Saved identities in the async API: `connection.identities`, whose methods serve the `identity` operations on this Product major's encrypted store (ADRs 0035 and 0056)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["async", "identities"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.identities"
+receiver = "AsyncIdentities"
+member = "list"
+entry = "identity.list"
+words = ["list"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.identities"
+receiver = "AsyncIdentities"
+member = "import_"
+entry = "identity.import"
+words = ["import"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.identities"
+receiver = "AsyncIdentities"
+member = "delete"
+entry = "identity.delete"
+words = ["delete"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.identities"
+receiver = "AsyncIdentities"
+member = "export"
+entry = "identity.export"
+words = ["export"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "Identities"
+entry = "none"
+reason = "A Connection's Saved identities in the sync API, as `AsyncIdentities` are (ADRs 0035 and 0056)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["identities"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.identities"
+receiver = "Identities"
+member = "list"
+entry = "identity.list"
+words = ["list"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.identities"
+receiver = "Identities"
+member = "import_"
+entry = "identity.import"
+words = ["import"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.identities"
+receiver = "Identities"
+member = "delete"
+entry = "identity.delete"
+words = ["delete"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.identities"
+receiver = "Identities"
+member = "export"
+entry = "identity.export"
+words = ["export"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie"
 receiver = "AsyncRun"
 member = "id"
 entry = "none"
@@ -2246,6 +2384,16 @@ form = "read"
 [[member]]
 package = "goodfetch_foxhound"
 receiver = "(module)"
+member = "syndication"
+entry = "none"
+reason = "Builds a syndication seed (RSS 2.0, RSS 1.0 or Atom 1.0), one of the seeds `crawl.start` carries, whose rules give each entry the Label of the first that matches it (ADRs 0093 and 0139), with no round trip."
+only = "Rust builds a syndication seed with `Seed::syndication` (ADR 0099)."
+words = ["syndication"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
 member = "AsyncCrawlRun"
 entry = "none"
 reason = "A crawl's Run, which `AsyncFoxhound.start_crawl` opens (ADR 0102)."
@@ -2430,6 +2578,14 @@ receiver = "AsyncCrawlRun"
 member = "report"
 entry = "run.report"
 words = ["report"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlRun"
+member = "report_so_far"
+entry = "run.report_so_far"
+words = ["report", "so", "far"]
 form = "round_trip"
 
 [[member]]
@@ -2635,6 +2791,14 @@ receiver = "CrawlRun"
 member = "report"
 entry = "run.report"
 words = ["report"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlRun"
+member = "report_so_far"
+entry = "run.report_so_far"
+words = ["report", "so", "far"]
 form = "round_trip"
 
 [[member]]
@@ -3672,6 +3836,12 @@ entries = [
   "daemon.stop",
   "engine.info",
   "events.subscribe",
+  "group.init",
+  "group.join",
+  "group.lead",
+  "group.leave",
+  "group.revoke",
+  "group.token",
   "needs_you.dismiss",
   "needs_you.list",
   "run.list",
@@ -3763,6 +3933,22 @@ entry = "run.seeds"
 words = ["seeds"]
 form = "read"
 
+[[unreached]]
+entries = ["cdp_session.on"]
+reason = "Issue 1304 adds `CDPSession.on` event streaming to the Python SDK."
+
+[[unreached]]
+entries = ["cdp_endpoint.close"]
+reason = "Area 11 adds the `CdpEndpoint` handle wrapper (`close()`) to the Python SDK (ADR 0089)."
+
+[[unreached]]
+entries = ["run.borrow"]
+reason = "Area 11 adds the `run.borrow()` SDK relay helper to the Python SDK (ADR 0056, ADR 0089)."
+
+[[unreached]]
+entries = ["session.on_login"]
+reason = "Area 11 wires `run.new_session(login=...)` onto `session.on_login` and `session.login` in the Python SDK (ADR 0092)."
+
 [[member]]
 package = "goodfetch_foxhound"
 receiver = "CrawlRun"
@@ -3837,6 +4023,10 @@ entry = "none"
 reason = "The Run ID the Checkpoint belongs to (ADR 0102)."
 words = ["run", "id"]
 form = "read"
+
+[[unreached]]
+entries = ["plugin.search", "plugin.list"]
+reason = "Reached through the CLI (`plugin search`, `plugin list`) and raw `connection.call(...)` (issues 919, 928); typed SDK plugin-management helpers are not added yet."
 
 [[member]]
 package = "goodfetch_collie_client.run_copies"
@@ -4292,6 +4482,155 @@ receiver = "RunView"
 member = "trace"
 entry = "run.trace"
 words = ["trace"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncFoxhound"
+member = "open_crawl_run"
+entry = "none"
+reason = "Opens a read-only `AsyncCrawlRunView` of a crawl Run another program started, by its Run ID, with no round trip and no writer lock (ADRs 0102 and 0103)."
+words = ["open", "crawl", "run"]
+form = "opener"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "Foxhound"
+member = "open_crawl_run"
+entry = "none"
+reason = "Opens a read-only `CrawlRunView` of a crawl Run another program started, by its Run ID, with no round trip and no writer lock (ADRs 0102 and 0103)."
+words = ["open", "crawl", "run"]
+form = "opener"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "AsyncCrawlRunView"
+entry = "none"
+reason = "Read-only view of a crawl Run opened by `AsyncFoxhound.open_crawl_run()` (ADRs 0102 and 0103)."
+only = "TypeScript and Rust have a single async `CrawlRunView`."
+words = ["async", "crawl", "run", "view"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "CrawlRunView"
+entry = "none"
+reason = "Sync read-only view of a crawl Run opened by `Foxhound.open_crawl_run()` (ADRs 0102 and 0103)."
+words = ["crawl", "run", "view"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlRunView"
+member = "progress"
+entry = "run.progress"
+words = ["progress"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlRunView"
+member = "report"
+entry = "run.report"
+words = ["report"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlRunView"
+member = "records"
+entry = "run.records"
+words = ["records"]
+form = "opener"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlRunView"
+member = "rejected_records"
+entry = "run.rejected_records"
+words = ["rejected", "records"]
+form = "opener"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlRunView"
+member = "export"
+entry = "run.export"
+words = ["export"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlRunView"
+member = "outcomes"
+entry = "run.outcomes"
+words = ["outcomes"]
+form = "opener"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncCrawlRunView"
+member = "failed_requests"
+entry = "run.failed_requests"
+words = ["failed", "requests"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlRunView"
+member = "progress"
+entry = "run.progress"
+words = ["progress"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlRunView"
+member = "report"
+entry = "run.report"
+words = ["report"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlRunView"
+member = "records"
+entry = "run.records"
+words = ["records"]
+form = "opener"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlRunView"
+member = "rejected_records"
+entry = "run.rejected_records"
+words = ["rejected", "records"]
+form = "opener"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlRunView"
+member = "export"
+entry = "run.export"
+words = ["export"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlRunView"
+member = "outcomes"
+entry = "run.outcomes"
+words = ["outcomes"]
+form = "opener"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "CrawlRunView"
+member = "failed_requests"
+entry = "run.failed_requests"
+words = ["failed", "requests"]
 form = "round_trip"
 [[logger]]
 package = "goodfetch-collie-client"

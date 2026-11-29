@@ -14,11 +14,14 @@
 //! names a Foxhound type.
 
 mod access_mode;
+mod approvals;
 pub mod blocks;
 mod browser_fetch;
+mod browser_host;
 mod browser_run;
 mod cdp;
 mod clean_up_versions;
+mod code_sources;
 mod consent;
 mod consent_walls;
 mod dialogs;
@@ -34,8 +37,10 @@ mod guard;
 mod hiding;
 mod human_input;
 mod init_scripts;
+mod input;
 mod interception;
 pub mod kept_tree;
+mod lending;
 #[cfg(test)]
 mod live_run;
 pub mod noindex;
@@ -51,15 +56,22 @@ mod pages;
 mod paused_body;
 mod placeholders;
 mod pool;
+mod profile_directory;
 mod proxy;
 mod proxy_provider;
 mod proxy_status;
 mod recovery;
 pub mod robots_txt;
+mod saved_identity;
 mod sessions;
+mod state_import;
+mod sync;
 mod trace;
+pub mod turns;
 pub mod url_pattern;
 mod version_check;
+mod wall_state;
+mod walls;
 
 pub use access_mode::{SigningPlan, run_signing_plan};
 pub use browser_run::BrowserRun;
@@ -67,7 +79,7 @@ pub use cdp::launch::{Launcher, Scripted, ScriptedBrowsers};
 pub use clean_up_versions::manifest_file;
 pub use fingerprint_method::{WPT_IDENTITY_SEED, WptLaunchArgs, wpt_launch_args};
 pub use human_input::{CURSORY_NAME, cursory_pin};
-pub use pages::{contribution, contribution_with};
+pub use pages::{browser_host_contribution, contribution, contribution_with};
 pub use placeholders::HeaderPlaceholders;
 /// The proxy-or-site rule (spec #577): who answered a request sent through
 /// a proxy, which Foxhound's fetch tiers apply to their own answers too
@@ -91,8 +103,10 @@ pub use proxy::accepting as relay_accepting;
 /// (ADR 0042), for `pin-chrome-for-testing alps`.
 pub use egress_relay::capture::capture_application_settings;
 
-/// The egress relay's fuzz targets (ADR 0067), whose seeds and past
-/// crashers `fuzz_replay!` replays on every OS.
+/// The egress relay's and state-file parsers' fuzz targets (ADR 0067), whose
+/// seeds and past crashers `fuzz_replay!` replays on every OS.
 pub use egress_relay::{
     fuzz_client_hello as fuzz_relay_client_hello, fuzz_request_head as fuzz_relay_request_head,
 };
+pub use lending::fuzz_lent_cdp_frame;
+pub use state_import::{fuzz_cookies_txt, fuzz_storage_state};

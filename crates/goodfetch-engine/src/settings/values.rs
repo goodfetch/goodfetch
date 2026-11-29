@@ -13,9 +13,15 @@ use std::collections::BTreeMap;
 
 use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::entries::others_part;
+use goodfetch_protocol::plugin::hook::HOOKS;
+use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
+use goodfetch_protocol::secrets::code_sources::CODE_SOURCES;
 use goodfetch_protocol::secrets::placeholders::SECRETS_PLACEHOLDERS;
+use goodfetch_protocol::settings::http_credentials::HttpCredential;
 use goodfetch_protocol::settings::session_source::SessionSource;
-use goodfetch_protocol::settings::{RunOrigin, SESSION_SOURCE, SettingsLayer};
+use goodfetch_protocol::settings::{
+    RunOrigin, SESSION_HTTP_CREDENTIALS, SESSION_SOURCE, SettingsLayer,
+};
 use serde_json::{Map, Value};
 
 use super::error::SettingsError;
@@ -162,6 +168,26 @@ impl Values {
         self.applied.into_iter()
     }
 
+    /// Merges `other`'s entries over this layer's, combining each key's
+    /// values under [`over`] so maps merge and scalars override.
+    pub fn merge_from(&mut self, other: &Self) {
+        for (name, value) in &other.applied {
+            match self.applied.get(*name) {
+                Some(existing) => {
+                    let merged = keys::find(name)
+                        .map_or_else(|| value.clone(), |key| over(key.setting, existing, value));
+                    self.applied.insert(name, merged);
+                }
+                None => {
+                    self.applied.insert(name, value.clone());
+                }
+            }
+        }
+        for (name, aside) in &other.others {
+            self.others.insert(name, aside.clone());
+        }
+    }
+
     /// Combines `nearer` over `self`, key by key, merging `secrets.placeholders`
     /// placeholder by placeholder (ADR 0092) so a nearer scope (such as a
     /// Session over a Label) overrides only the placeholders it binds while
@@ -258,6 +284,11 @@ fn leaf(
     {
         check_session_source(&source, Some(layer))?;
     }
+    if name == SESSION_HTTP_CREDENTIALS.name
+        && let Ok(entries) = serde_json::from_value::<Vec<HttpCredential>>(value.clone())
+    {
+        check_http_credentials(&entries, Some(layer))?;
+    }
     let Some(part) = others_part(key.setting, value, engine) else {
         values.applied.insert(name, value.clone());
         return Ok(());
@@ -308,19 +339,123 @@ pub fn check_session_source(
     })
 }
 
+/// Checks that each entry of `session.http_credentials` lists only registrable
+/// domains (or `*`, an address, or a host the Public Suffix List gives none,
+/// ADR 0092).
+///
+/// # Errors
+///
+/// [`SettingsError::NotRegistrable`] for the first domain that lies below its
+/// registrable domain, naming that registrable domain.
+pub(super) fn check_http_credentials(
+    entries: &[HttpCredential],
+    layer: Option<SettingsLayer>,
+) -> Result<(), SettingsError> {
+    entries
+        .iter()
+        .flat_map(|entry| entry.domains.iter())
+        .try_for_each(|domain| {
+            if domain == "*" {
+                return Ok(());
+            }
+            let Some(key) = host_name::key(domain) else {
+                return Ok(());
+            };
+            match host_name::registrable(&key) {
+                Some(registrable) if registrable != key => Err(SettingsError::NotRegistrable {
+                    key: SESSION_HTTP_CREDENTIALS.name.to_owned(),
+                    layer,
+                    domain: domain.clone(),
+                    registrable: registrable.to_owned(),
+                }),
+                _ => Ok(()),
+            }
+        })
+}
+
+/// Refuses `plugins`' entries, given in `layer`, which is no Operator
+/// policy, that set what only an Operator policy decides: whether a Plugin
+/// loads, the digest it is pinned to, or the permissions approved for it
+/// (ADR 0033, issue 900). Resolve checks it, not the reader: a file of
+/// such a layer reads, and the layer refuses the field once resolved, as
+/// it refuses any other key it has no authority over.
+///
+/// # Errors
+///
+/// [`SettingsError::NotApplicable`] naming the first such field.
+pub(super) fn check_plugin_entries(
+    value: &Value,
+    layer: SettingsLayer,
+) -> Result<(), SettingsError> {
+    let Some(entries) = value.as_object() else {
+        return Ok(());
+    };
+    for (plugin, entry) in entries {
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        if let Some(field) = PluginEntry::POLICY_FIELDS
+            .into_iter()
+            .find(|field| entry.contains_key(*field))
+        {
+            let key = format!("{}.{plugin}.{field}", PLUGINS.name);
+            return Err(SettingsError::NotApplicable {
+                fix: format!(
+                    "set `{key}` in an Operator policy, or run `goodfetch plugin add` as a person to approve the Plugin"
+                ),
+                key,
+                layer,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// `value`, given for `setting` by a nearer layer or scope, over `below`,
 /// the value beneath it: `value` whole, but for `secrets.placeholders`,
 /// which binds each placeholder on its own, nearest winning (ADR 0092),
-/// so a placeholder `value` leaves out keeps `below`'s binding.
+/// so a placeholder `value` leaves out keeps `below`'s binding, and for
+/// `plugins`, whose entry for each Plugin wins on its own the same way and
+/// keeps the Operator policy's decision on it: the `allow`, `digest` and
+/// `approved` of `below`'s entry that the nearer one leaves out.
 pub(crate) fn over(setting: &Setting, below: &Value, value: &Value) -> Value {
     match (below, value) {
-        (Value::Object(below), Value::Object(nearer))
-            if setting.name == SECRETS_PLACEHOLDERS.name =>
-        {
+        (Value::Array(below), Value::Array(nearer)) if setting.name == HOOKS.name => {
+            let mut combined = below.clone();
+            combined.extend(nearer.iter().cloned());
+            Value::Array(combined)
+        }
+        (Value::Object(below), Value::Object(nearer)) if by_entry(setting) => {
             let mut bound = below.clone();
-            bound.extend(nearer.clone());
+            for (name, entry) in nearer {
+                let mut entry = entry.clone();
+                if setting.name == PLUGINS.name
+                    && let (Some(kept), Some(fields)) = (
+                        below.get(name).and_then(Value::as_object),
+                        entry.as_object_mut(),
+                    )
+                {
+                    for field in PluginEntry::POLICY_FIELDS {
+                        if let (false, Some(decided)) =
+                            (fields.contains_key(field), kept.get(field))
+                        {
+                            fields.insert(field.to_owned(), decided.clone());
+                        }
+                    }
+                }
+                bound.insert(name.clone(), entry);
+            }
             Value::Object(bound)
         }
         _ => value.clone(),
     }
+}
+
+/// Whether a nearer layer's object for `setting` sets each of its entries
+/// on its own, over the entries beneath it: `secrets.placeholders`,
+/// `code_sources`, and `plugins` ([`over`]).
+pub(crate) fn by_entry(setting: &Setting) -> bool {
+    setting.name == SECRETS_PLACEHOLDERS.name
+        || setting.name == CODE_SOURCES.name
+        || setting.name == PLUGINS.name
 }

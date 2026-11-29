@@ -11,24 +11,36 @@
 //! goes out in (issue 3259), and the tasks a recycled browser leaves
 //! (issue 3264).
 
+mod borrow;
 mod browser_recycle;
+mod cdp_session;
+mod code_sources;
 mod effect_window;
 mod gesture_input;
 mod gesture_navigation;
 mod guard_listener;
 mod handler_page;
+mod human_pause;
+mod input_no_target;
 mod installed_browser;
+mod lending;
 mod listener_arming;
 mod locator_fill;
 mod navigation_gate;
 mod page_events_lost;
 mod page_navigation;
 mod page_request;
+mod profile_directory;
 mod proxy_challenge;
 mod robots_txt;
 mod root_events_lost;
+mod run_only_imports;
+mod saved_identities;
+mod secrets_and_auth;
 mod served_calls;
 mod session_counts;
 mod session_end;
+mod turns;
 mod url_pattern;
 mod version_check;
+mod wall_allowance;

@@ -109,6 +109,15 @@ fn a_reference_for_a_secret_reference_setting_is_accepted() {
     );
 }
 
+#[test]
+fn only_the_os_keychain_and_encrypted_local_file_are_local_only_providers() {
+    let local_only: Vec<Provider> = Provider::ALL
+        .into_iter()
+        .filter(|provider| provider.is_local_only())
+        .collect();
+    assert_eq!(local_only, vec![Provider::Keychain, Provider::SecretFile]);
+}
+
 proptest! {
     /// A reference reads back as the text it was parsed from, and that text
     /// parses to the same reference.

@@ -270,6 +270,33 @@ form = "runtime"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "ClientConnection"
+member = "extract_requests"
+entry = "none"
+reason = "Opens the EventStream of `extract.content` calls for a declared Extractor SDK handler by name (ADRs 0081 and 0104)."
+words = ["extract", "requests"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ClientConnection"
+member = "notification_requests"
+entry = "none"
+reason = "Opens the EventStream of `notification.send` calls for a declared Notification channel SDK handler by name (ADRs 0081 and 0104)."
+words = ["notification", "requests"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ClientConnection"
+member = "secret_provider_requests"
+entry = "none"
+reason = "Opens the EventStream of `secret.resolve` calls for a declared Secret provider SDK handler by name (ADRs 0081 and 0104)."
+words = ["secret", "provider", "requests"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ClientConnection"
 member = "start_with"
 entry = "none"
 reason = "The start of a Run with `opener`, a Product's own call that opens one and answers `RunStarted`, such as Foxhound's `crawl.start` (ADR 0102), sending `params`; the Run is held as a start's is."
@@ -353,6 +380,15 @@ member = "schedules"
 entry = "none"
 reason = "The Schedules of the engine's major, whose methods serve the `schedule` operations on no Schedule, reached without a round trip (spec 589)."
 words = ["schedules"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ClientConnection"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, whose methods serve the `identity` operations on the store, reached without a round trip (ADRs 0035 and 0056)."
+words = ["identities"]
 form = "read"
 
 [[member]]
@@ -467,6 +503,15 @@ member = "schedules"
 entry = "none"
 reason = "The Schedules of the engine's major, reached without a round trip (spec 589); `ClientConnection::schedules`'s member under the same name."
 words = ["schedules"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Connection"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `ClientConnection::identities`'s member under the same name."
+words = ["identities"]
 form = "read"
 
 [[member]]
@@ -859,6 +904,42 @@ member = "fail"
 entry = "none"
 reason = "Answers the request with the program's own error `error`, as ADR 0109 reads it: a Goodfetch `Error` keeps its code, and any other error fails with `own`, the code of the place that called the program, such as a handler's `handler_failed` (see `Error::of_program`)."
 words = ["fail"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "HandlerCall"
+member = "is_cancelled"
+entry = "none"
+reason = "Whether the engine cancelled this call with `$/cancel` or the Connection ended (ADR 0104)."
+words = ["is", "cancelled"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "HandlerCall"
+member = "cancelled"
+entry = "none"
+reason = "Resolves once the engine cancels this call with `$/cancel` or the Connection ends (ADR 0104)."
+words = ["cancelled"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "HandlerCall"
+member = "trace_context"
+entry = "none"
+reason = "The incoming W3C Trace context the engine's request carried in `_meta`, if any (ADR 0132)."
+words = ["trace", "context"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "HandlerCall"
+member = "span"
+entry = "none"
+reason = "A `tracing::Span` parented to the engine's incoming Trace context when OpenTelemetry is enabled (ADR 0132)."
+words = ["span"]
 form = "runtime"
 
 [[member]]
@@ -1658,6 +1739,47 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "(crate)"
+member = "Identities"
+entry = "none"
+reason = "A Connection's Saved identities: `connection.identities()`, whose methods serve the `identity` operations on this Product major's encrypted store (ADRs 0035 and 0056)."
+words = ["identities"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Identities"
+member = "list"
+entry = "identity.list"
+words = ["list"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Identities"
+member = "import"
+entry = "identity.import"
+words = ["import"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Identities"
+member = "delete"
+entry = "identity.delete"
+words = ["delete"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Identities"
+member = "export"
+entry = "identity.export"
+words = ["export"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
 member = "CreatedSchedule"
 entry = "none"
 reason = "What `schedules.create` answers: the `Schedule` and its warnings, `schedule.create`'s result with the handle in place of the ID."
@@ -1709,6 +1831,15 @@ member = "current"
 entry = "none"
 reason = "The calling process."
 words = ["current"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "TraceContextSource"
+member = "handler_span"
+entry = "none"
+reason = "Opens a `tracing::Span` parented to an incoming request's W3C Trace context so SDK handler spans nest under the engine's (ADR 0132)."
+words = ["handler", "span"]
 form = "runtime"
 
 [[member]]
@@ -1928,6 +2059,15 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "blocking::ClientConnection"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056)."
+words = ["identities"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::ClientConnection"
 member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
@@ -2010,6 +2150,15 @@ member = "schedules"
 entry = "none"
 reason = "The Schedules of the engine's major, reached without a round trip (spec 589)."
 words = ["schedules"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Connection"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056)."
+words = ["identities"]
 form = "read"
 
 [[member]]
@@ -2633,6 +2782,47 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "blocking"
+member = "Identities"
+entry = "none"
+reason = "A Connection's Saved identities, whose calls block, as `crate::Identities` are (ADRs 0035 and 0056)."
+words = ["identities"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Identities"
+member = "list"
+entry = "identity.list"
+words = ["list"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Identities"
+member = "import"
+entry = "identity.import"
+words = ["import"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Identities"
+member = "delete"
+entry = "identity.delete"
+words = ["delete"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Identities"
+member = "export"
+entry = "identity.export"
+words = ["export"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking"
 member = "CreatedSchedule"
 entry = "none"
 reason = "What `schedules.create` answers, whose `Schedule`'s calls block."
@@ -3185,6 +3375,12 @@ entries = [
   "daemon.stop",
   "engine.info",
   "events.subscribe",
+  "group.init",
+  "group.join",
+  "group.lead",
+  "group.leave",
+  "group.revoke",
+  "group.token",
   "needs_you.dismiss",
   "needs_you.list",
   "run.list",
@@ -3231,6 +3427,26 @@ reason = "Issue 1287 adds `run.effect`, which declares an Effect through them."
 [[unreached]]
 entries = ["page.body"]
 reason = "A Client that cannot read a page body's file streams it through `page.body`; no member streams it yet (issue 1404)."
+
+[[unreached]]
+entries = ["cdp_session.on"]
+reason = "Issue 1304 adds `CdpSession::on` event streaming to the Rust SDK."
+
+[[unreached]]
+entries = ["cdp_endpoint.close"]
+reason = "Area 11 adds the `CdpEndpoint` handle wrapper (`close()`) to the Rust SDK (ADR 0089)."
+
+[[unreached]]
+entries = ["run.borrow"]
+reason = "Area 11 adds the `run.borrow()` SDK relay helper (ADR 0056, ADR 0089)."
+
+[[unreached]]
+entries = ["session.on_login"]
+reason = "Area 11 wires `run.new_session().login(...)` onto `session.on_login` and `session.login` in the Rust SDK (ADR 0092)."
+
+[[unreached]]
+entries = ["plugin.search", "plugin.list"]
+reason = "Reached through the CLI (`plugin search`, `plugin list`) and raw `connection.call(...)` (issues 919, 928); typed SDK plugin-management helpers are not added yet."
 
 [[unreached]]
 entries = ["notification.subscribe", "notification.unsubscribe"]

@@ -27,6 +27,9 @@ use goodfetch_engine::egress::{
 use goodfetch_engine::http_client;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::{Resolved, RunSettings};
+use goodfetch_protocol::page::cdp_url::{
+    CDP_URL_UNREACHABLE, CdpUrlConnectFailure, CdpUrlUnreachableDetails,
+};
 use goodfetch_protocol::page::{BROWSER_LAUNCH_FAILED, BrowserLaunchFailedDetails};
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SESSION_SOURCE, SETTING_INVALID,
@@ -93,10 +96,13 @@ pub(crate) fn resolve_of(settings: Option<&Resolved>) -> HostMapping {
 /// `ws://` one; `setting_invalid` for a Run whose domain lists hold no
 /// host; and `browser_launch_failed` naming the address when nothing
 /// answers there as a browser (#743 gives each case its own code).
-pub(crate) async fn connect(
-    (run, on): (&BrowserRun, &RunIdentity),
+/// Validates `cdp_url` against ADR 0056's address rules before connecting or
+/// waiting on a Human pause approval: parses its host/port, resolves its
+/// addresses through `network.resolve`, and judges them with `judge_cdp_url`.
+pub(crate) async fn validate_cdp_url(
+    run: &BrowserRun,
     cdp_url: &CdpUrl,
-) -> Result<Connection, CallError> {
+) -> Result<Vec<std::net::SocketAddr>, CallError> {
     let address = cdp_url.address();
     let (host, port) = cdp_url
         .host_and_port()
@@ -104,21 +110,51 @@ pub(crate) async fn connect(
     let settings = run.identity.settings().map(RunSettings::resolved);
     let addresses = http_client::lookup(&host, port, &resolve_of(settings))
         .await
-        .map_err(|_| unreachable(&address, "its host has no address"))?;
+        .map_err(|_| {
+            unreachable(
+                &address,
+                cdp_url.origin.layer,
+                CdpUrlConnectFailure::NameNotResolved,
+                "its host has no address",
+            )
+        })?;
     let policy = session_policy(settings)?;
     let endpoints = settings.map(EndpointPolicy::of).unwrap_or_default();
     judge_cdp_url(&cdp_url.url, &addresses, cdp_url.origin, &policy, endpoints)
         .map_err(|refused| refused.error())?;
+    Ok(addresses)
+}
+
+pub(crate) async fn connect(
+    (run, on): (&BrowserRun, &RunIdentity),
+    cdp_url: &CdpUrl,
+) -> Result<Connection, CallError> {
+    let address = cdp_url.address();
+    let addresses = validate_cdp_url(run, cdp_url).await?;
     let stream = TcpStream::connect(addresses.as_slice())
         .await
-        .map_err(|error| unreachable(&address, &error.to_string()))?;
+        .map_err(|error| {
+            let failure = if error.kind() == std::io::ErrorKind::ConnectionReset {
+                CdpUrlConnectFailure::ConnectionReset
+            } else {
+                CdpUrlConnectFailure::ConnectionRefused
+            };
+            unreachable(&address, cdp_url.origin.layer, failure, &error.to_string())
+        })?;
     let (socket, _) = tokio_tungstenite::client_async_with_config(
         cdp_url.url.as_str(),
         stream,
         Some(websocket_config()),
     )
     .await
-    .map_err(|error| unreachable(&address, &error.to_string()))?;
+    .map_err(|error| {
+        unreachable(
+            &address,
+            cdp_url.origin.layer,
+            CdpUrlConnectFailure::ConnectionReset,
+            &error.to_string(),
+        )
+    })?;
     connect_ws((run, on), &address, socket).await
 }
 
@@ -138,21 +174,32 @@ pub(crate) async fn connect_local(
     let parsed = Url::parse(ws_url)
         .ok()
         .filter(|parsed| parsed.scheme() == WEBSOCKET)
-        .ok_or_else(|| unreachable(ws_url, "not a local ws:// address"))?;
+        .ok_or_else(|| local_unreachable(ws_url, "not a local ws:// address"))?;
     let ip: std::net::IpAddr = match parsed.host() {
         Some(Host::Ipv4(ip)) if ip.is_loopback() => std::net::IpAddr::V4(ip),
         Some(Host::Ipv6(ip)) if ip.is_loopback() => std::net::IpAddr::V6(ip),
-        _ => return Err(unreachable(ws_url, "not a loopback address")),
+        _ => return Err(local_unreachable(ws_url, "not a loopback address")),
     };
     let port = parsed.port_or_known_default().unwrap_or(80);
     let stream = TcpStream::connect((ip, port))
         .await
-        .map_err(|error| unreachable(ws_url, &error.to_string()))?;
+        .map_err(|error| local_unreachable(ws_url, &error.to_string()))?;
     let (socket, _) =
         tokio_tungstenite::client_async_with_config(ws_url, stream, Some(websocket_config()))
             .await
-            .map_err(|error| unreachable(ws_url, &error.to_string()))?;
+            .map_err(|error| local_unreachable(ws_url, &error.to_string()))?;
     connect_ws((run, on), ws_url, socket).await
+}
+
+fn local_unreachable(address: &str, why: &str) -> CallError {
+    CallError::new(
+        &BROWSER_LAUNCH_FAILED,
+        format!("the local browser at {address} cannot be reached: {why}"),
+        &BrowserLaunchFailedDetails {
+            executable: address.to_owned(),
+            exit: None,
+        },
+    )
 }
 
 /// Bridges an already-upgraded CDP WebSocket `socket` onto a
@@ -176,11 +223,14 @@ async fn connect_ws(
         })?;
     let (engine, bridge_end) = tokio::io::duplex(BUFFER);
     let (reader, writer) = tokio::io::split(engine);
-    let (connection, driver) = Connection::new(
+    let owner = on.owner().state_owner();
+    let hook: goodfetch_cdp::OwnerHook = std::sync::Arc::new(move || owner.interrupted());
+    let (connection, driver) = Connection::new_owned(
         reader,
         writer,
         run.identity.metrics().counted_work().clone(),
         log,
+        hook,
     );
     on.spawn(async move {
         let ended = driver.run().await;
@@ -242,14 +292,22 @@ fn unsupported(cdp_url: &CdpUrl) -> CallError {
     )
 }
 
-/// The failure of reaching the browser at `address`.
-fn unreachable(address: &str, why: &str) -> CallError {
+/// The failure of reaching the browser at `address` while opening a Borrowed
+/// Session (`cdp_url_unreachable`, ADR 0115; tickets #742 and #743).
+pub(crate) fn unreachable(
+    address: &str,
+    layer: goodfetch_protocol::settings::SettingsLayer,
+    failure: CdpUrlConnectFailure,
+    why: &str,
+) -> CallError {
     CallError::new(
-        &BROWSER_LAUNCH_FAILED,
-        format!("the browser at the `cdp_url` {address} cannot be reached: {why}"),
-        &BrowserLaunchFailedDetails {
-            executable: address.to_owned(),
-            exit: None,
+        &CDP_URL_UNREACHABLE,
+        format!("the browser at {address} cannot be reached: {why}"),
+        &CdpUrlUnreachableDetails {
+            url: address.to_owned(),
+            layer,
+            failure,
+            fix: "start the browser with remote debugging enabled or check the address".to_owned(),
         },
     )
 }
@@ -365,6 +423,92 @@ async fn send_frames<S: Sink<Message> + Unpin>(to_browser: &mut S, framer: &mut 
             Err(_) => return false,
         }
     }
+}
+
+/// The engine -> client half of a `run.borrow()` CDP relay: reads NUL-delimited
+/// CDP commands emitted by `goodfetch-cdp::Connection` as raw UTF-8 strings
+/// without parsing them into a `Value`.
+pub(crate) struct RelayedOutgoing {
+    from_engine: tokio::io::ReadHalf<DuplexStream>,
+    framer: Framer,
+    buffer: Vec<u8>,
+}
+
+impl RelayedOutgoing {
+    /// Reads the next complete CDP command frame as raw UTF-8 JSON text;
+    /// returns `None` once the engine's connection closes or a frame is
+    /// invalid.
+    pub(crate) async fn next_frame(&mut self) -> Option<String> {
+        loop {
+            match self.framer.next_frame() {
+                Ok(Some(frame)) => return String::from_utf8(frame.to_vec()).ok(),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            let read = self.from_engine.read(&mut self.buffer).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            self.framer.push(&self.buffer[..read]);
+        }
+    }
+}
+
+/// The client -> engine half of a `run.borrow()` CDP relay: writes raw CDP
+/// JSON frames from the client's borrowed browser into `goodfetch-cdp`'s
+/// NUL-delimited pipe without parsing them into a `Value`.
+pub(crate) struct RelayedIncoming {
+    to_engine: tokio::io::WriteHalf<DuplexStream>,
+}
+
+impl RelayedIncoming {
+    /// Writes one raw CDP JSON frame into the engine's `Connection` pipe.
+    pub(crate) async fn write_frame(&mut self, frame: &str) -> std::io::Result<()> {
+        self.to_engine.write_all(frame.as_bytes()).await?;
+        self.to_engine.write_all(&[0]).await?;
+        self.to_engine.flush().await
+    }
+}
+
+/// Creates a `goodfetch-cdp::Connection` backed by an in-process duplex pipe
+/// for a `run.borrow()` relay (ADRs 0056, 0089, 0140): commands cross
+/// `Connection::send_raw` once and each frame crosses as raw UTF-8 text.
+pub(crate) async fn connect_relayed(
+    (run, on): (&BrowserRun, &RunIdentity),
+    label: &str,
+) -> Result<(Connection, RelayedOutgoing, RelayedIncoming), CallError> {
+    let log = super::command_log::command_log(run)
+        .await
+        .map_err(|error| {
+            CallError::new(
+                &BROWSER_LAUNCH_FAILED,
+                format!("the Run trace's CDP log cannot start: {error}"),
+                &BrowserLaunchFailedDetails {
+                    executable: label.to_owned(),
+                    exit: None,
+                },
+            )
+        })?;
+    let (engine, relay_end) = tokio::io::duplex(BUFFER);
+    let (reader, writer) = tokio::io::split(engine);
+    let (connection, driver) = Connection::new(
+        reader,
+        writer,
+        run.identity.metrics().counted_work().clone(),
+        log,
+    );
+    on.spawn(async move {
+        let ended = driver.run().await;
+        tracing::debug!(?ended, "a run.borrow() relayed browser connection ended");
+    });
+    let (from_engine, to_engine) = tokio::io::split(relay_end);
+    let outgoing = RelayedOutgoing {
+        from_engine,
+        framer: Framer::with_limit(MAX_FRAME),
+        buffer: vec![0; 64 * 1024],
+    };
+    let incoming = RelayedIncoming { to_engine };
+    Ok((connection, outgoing, incoming))
 }
 
 #[cfg(test)]

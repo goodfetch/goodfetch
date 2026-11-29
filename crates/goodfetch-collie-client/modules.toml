@@ -48,7 +48,8 @@
 # whose uses reach its engine (ADR 0078), which `rpc` and `handler` check.
 # `trace_context` is the seam the program's Trace context is read through
 # and how a request's params carry it in `_meta` (ADR 0132), which `rpc`
-# holds and `call`, `connection` and `event_stream` write.
+# holds, `call`, `connection` and `event_stream` write, and `handler` reads
+# for incoming handler requests.
 # `ai_work` is the result of AI work that can claim success, how it ended,
 # its Verdict and its model's claim apart, and `require_verified()`, which
 # fails with `error`'s `not_verified` (ADRs 0079 and 0117).
@@ -80,22 +81,23 @@
 [modules]
 ai_work = ["error"]
 answer = []
-blocking = ["answer", "call", "connection", "error", "event_stream", "field_values", "generated", "handlerless", "key_value_store", "limits", "raw_call", "response", "run", "run_copies", "run_view", "schedules", "schema", "secrets", "settings"]
+blocking = ["answer", "call", "connection", "error", "event_stream", "field_values", "generated", "handlerless", "identities", "key_value_store", "limits", "raw_call", "response", "run", "run_copies", "run_view", "schedules", "schema", "secrets", "settings"]
 call = ["error", "rpc", "trace_context"]
 call_bounds = ["error"]
 connect_timeout = ["call", "error"]
 connection = ["call", "call_bounds", "connect_timeout", "error", "event_stream", "feed", "file_saving", "handler", "listener_queue", "logging", "published", "raw_call", "relink", "rpc", "sync", "trace_context", "transport"]
-connection_type = ["call", "error", "handlerless", "raw_call", "run", "run_view", "schedules"]
+connection_type = ["call", "error", "handlerless", "identities", "raw_call", "run", "run_view", "schedules"]
 error = []
 event_stream = ["error", "logging", "published", "rpc", "sync", "trace_context"]
 feed = ["error", "rpc"]
 field_values = ["answer", "call", "error"]
 file_saving = ["error"]
-generated = ["answer", "call", "event_stream", "host", "markers", "response", "run_copies", "settings"]
-handler = ["error", "line", "logging", "opening_process", "sync", "write_queue"]
+generated = ["answer", "call", "error", "event_stream", "host", "markers", "raw_call", "response", "run_copies", "settings"]
+handler = ["error", "line", "logging", "opening_process", "sync", "trace_context", "write_queue"]
 handlerless = ["call", "connection", "error", "generated", "limits", "markers", "run", "settings"]
 key_value_store = ["call", "connection", "error", "event_stream", "generated", "host", "markers", "run_view", "schema"]
 host = ["call", "connection", "error", "event_stream", "logging", "published", "raw_call", "run_copies", "sync"]
+identities = ["call", "connection", "host", "markers"]
 limits = []
 line = []
 listener_queue = ["error"]
@@ -104,6 +106,7 @@ markers = ["logging", "sync"]
 opening_process = ["error"]
 published = ["error", "listener_queue", "logging", "rpc", "sync"]
 raw_call = ["call", "error", "rpc"]
+readme_doctests = []
 relink = ["logging", "sync", "transport"]
 response = ["call", "connection", "error", "host"]
 rpc = ["call_bounds", "error", "handler", "line", "logging", "opening_process", "relink", "trace_context", "transport", "write_queue"]

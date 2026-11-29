@@ -341,6 +341,9 @@ pub enum TransportFailure {
     /// A replaying Run's Response recording lacked the request: refused as
     /// `response_not_recorded`, never retried and never sent (ADR 0105).
     Recorded(CallFailure),
+    /// A Fetch backend Plugin or SDK handler failed or was unavailable
+    /// (ADRs 0033 and 0104; spec #597): carries the backend's own error.
+    Backend(CallFailure),
     /// Any other failure: the generic case (ADR 0118; `net::ERR_FAILED`).
     Other,
 }
@@ -450,7 +453,7 @@ impl TransportFailure {
             Self::ProxyAuthenticationRequired => "net::ERR_PROXY_AUTH_REQUESTED",
             Self::ProxyUnreachable | Self::Proxy(_) => "net::ERR_PROXY_CONNECTION_FAILED",
             Self::ContentDecodingFailed => "net::ERR_CONTENT_DECODING_FAILED",
-            Self::Browser(_) | Self::Other => "net::ERR_FAILED",
+            Self::Browser(_) | Self::Backend(_) | Self::Other => "net::ERR_FAILED",
         }
     }
 
@@ -465,7 +468,10 @@ impl TransportFailure {
         match self {
             Self::Egress(refused) => return refused.error(),
             Self::Browser(failure) => return failure.0.clone(),
-            Self::ClientCertificate(failure) | Self::Proxy(failure) | Self::Recorded(failure) => {
+            Self::ClientCertificate(failure)
+            | Self::Proxy(failure)
+            | Self::Recorded(failure)
+            | Self::Backend(failure) => {
                 return failure.0.clone();
             }
             Self::CertificateChanged(changed) => return changed.error(),

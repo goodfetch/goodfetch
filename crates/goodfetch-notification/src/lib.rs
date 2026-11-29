@@ -16,15 +16,26 @@
 
 pub mod api;
 pub mod chat;
+pub mod dispatch;
+pub mod dispatcher;
 pub mod driver;
 pub mod email;
 pub mod failure;
 pub mod ledger;
 pub mod message;
 pub mod plugin_channel;
+pub mod plugin_quarantine;
 pub mod rate_limit;
 pub mod sns;
 pub mod subscriptions;
+mod sync;
 pub mod webhook;
 
-pub use subscriptions::contribution;
+/// What `goodfetch-notification` contributes to an engine composition: its
+/// [`NotificationDispatcher`](goodfetch_engine::notification::NotificationDispatcher)
+/// and Integration Notification subscriptions (`notification.subscribe` /
+/// `notification.unsubscribe`, ADRs 0017, 0027 and 0087).
+#[must_use]
+pub fn contribution() -> goodfetch_engine::Contribution {
+    subscriptions::contribution().with_notification_dispatcher(dispatcher::new_dispatcher())
+}

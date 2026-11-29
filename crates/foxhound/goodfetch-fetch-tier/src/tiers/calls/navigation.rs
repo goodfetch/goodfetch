@@ -97,7 +97,7 @@ pub(super) async fn navigate(
     let mut permit = Some(gate.admit(&first).await.map_err(stopped)?);
     let identity = &run.identity;
     let clock = identity.clock();
-    let http = &page.http;
+    let http = &page.http.with_lease(Arc::clone(&page.hand_over.lease));
     // A document tier runs no refresh: a handler's own navigation is given
     // the stub (ADR 0118).
     let following = Following {
@@ -323,6 +323,14 @@ fn stopped(stop: Stop) -> CallError {
                 },
             )
         }
+        Stop::NotModified { .. } => CallError::new(
+            &NAVIGATION_FAILED,
+            "unexpected 304 Not Modified on a handler navigation",
+            &NavigationFailedDetails {
+                url: None,
+                error: None,
+            },
+        ),
     }
 }
 

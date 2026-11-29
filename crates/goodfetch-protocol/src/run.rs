@@ -62,8 +62,9 @@ pub use self::progress::{
 
 pub use self::report::{
     AppliedLimit, AxisReason, CrawlRequestRef, EndingError, KindUsage, LimitSetter, ModelAllowance,
-    ModelCounts, ModelUsage, NothingDone, PlanReport, PlanStatus, PluginRun, PluginUsage,
-    ProxyKindBytes, RecordingReport, RunReport, RunUsage, RunWarning, SeedsKept, UncertainEffect,
+    ModelCounts, ModelUsage, NothingDone, Origin, PlanReport, PlanStatus, PluginConfinement,
+    PluginForm, PluginRun, PluginStreamUsage, PluginUnitUsage, PluginUsage, ProxyKindBytes,
+    RecordingReport, RedoneReport, RunReport, RunUsage, RunWarning, SeedsKept, UncertainEffect,
     UsageAmount,
 };
 pub use self::starts::{
@@ -458,6 +459,11 @@ pub enum StopReason {
     /// point, resumable by an engine that can (ADR 0041): the stop of the
     /// Error code `limit_not_understood`.
     LimitNotUnderstood(Box<NotUnderstoodLimit>),
+    /// It needed a new Usage ledger Slice from its Daemon group's Lead Daemon
+    /// (or local Group member), which could not be reached, and stopped at its
+    /// next safe point, resumable once reachable (ADR 0055): the stop of the
+    /// Error code `lead_unreachable`.
+    LeadUnreachable,
     /// Its engine was lost while it ran, and another engine stopped it.
     EngineLost,
     /// Its Attached engine stopped on a panic in a part every Run shares,
@@ -484,7 +490,7 @@ pub enum StopReason {
 
 impl StopReason {
     /// The tags of the reasons this reader knows, in declaration order.
-    const KNOWN_TAGS: [&str; 10] = [
+    const KNOWN_TAGS: [&str; 11] = [
         "abort",
         "pause",
         "migrate",
@@ -492,6 +498,7 @@ impl StopReason {
         "drain",
         "limit",
         "limit_not_understood",
+        "lead_unreachable",
         "engine_lost",
         "engine_panicked",
         "resources",
@@ -723,6 +730,11 @@ pub struct RunStartParams {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub accept_plugin_change: Vec<String>,
+    /// Optional Group member pin in a Daemon group (ADR 0055): the Lead Daemon
+    /// places the Run on this named Group member when eligible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub group_member: Option<String>,
 }
 
 /// What a start did with its Run: began it, resumed it, or found it ended
@@ -744,7 +756,7 @@ pub enum StartedAs {
 /// What a start answers once its Run is started, never at its end.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunStarted {
-    /// The Run's ID.
+    /// The Run's ID (or the Partitioned crawl ID for a Partitioned crawl).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub run_id: RunId,
     /// Whether the start began it.
@@ -993,7 +1005,7 @@ pub const RUN_FINISH: Operation = Operation {
 /// `run.stop`.
 pub const RUN_STOP: Operation = Operation {
     name: "run.stop",
-    description: "Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. The wait is bounded by `timeout.close`, or the call's `timeout`: past it, the call fails with `deadline_exceeded` and the Run still stops at its next safe point. A Run that ended `failed` fails the call as `run.finish` does.",
+    description: "Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does.",
     class: OperationClass::IdempotentWrite,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -1427,6 +1439,8 @@ pub enum RunOwner {
     Daemon(DaemonEndpoint),
     /// An Attached engine, at its private endpoint.
     Attached(PrivateEndpoint),
+    /// A Group member of a Daemon group, named by its Group member name (ADR 0055).
+    GroupMember(String),
 }
 
 impl fmt::Display for RunOwner {
@@ -1436,6 +1450,7 @@ impl fmt::Display for RunOwner {
             Self::Attached(private) => {
                 write!(formatter, "the Attached engine at {}", private.address)
             }
+            Self::GroupMember(name) => write!(formatter, "the Group member `{name}`"),
         }
     }
 }
@@ -1456,6 +1471,33 @@ pub struct RunsReindexOutput {
     /// Rows of Runs discarded on purpose, kept erased.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub erased: u64,
+}
+
+/// One Run brought into another Group member by `runs adopt` (ADR 0055).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdoptedRun {
+    /// The adopted Run's ID.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// The Group member that resumed the Run and now owns it.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub owner: String,
+    /// The new run epoch taken when the receiving Group member resumed it.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_epoch: u64,
+}
+
+/// What `runs adopt --json` prints once it finishes bringing checkpointed Runs
+/// from a removed Group member's volume into the Daemon group (ADR 0055).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunsAdoptOutput {
+    /// Runs whose Checkpoints were handed off, resumed, and reassigned.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub adopted: Vec<AdoptedRun>,
+    /// Run IDs skipped because they had already ended or been adopted by
+    /// another Group member.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub skipped: Vec<String>,
 }
 
 /// Every entry this module defines.

@@ -567,10 +567,10 @@ def start_journey_run(
     *,
     test_name: str,
     environ: Mapping[str, str],
+    browser: bool = False,
     browser_download: BrowserDownload | None = None,
     daemon: bool | None = None,
     http_listener: bool | None = None,
-    browser: bool = False,
 ) -> JourneyRun:
     """Starts the variant on `surface` of the Journey `file` holds.
 
@@ -581,6 +581,8 @@ def start_journey_run(
         test_name: The test's full name, from which its seed and folder come.
         environ: The runner's environment, which names the tool manifest and
             may name `GOODFETCH_TEST_RESULT_DOCUMENTS`.
+        browser: Whether the home lays out a Browser cache and reaches the
+            Proving ground, as `TestEnv.open`'s `browser`.
         browser_download: How the engine's first use of an empty Browser
             cache goes, as `TestEnv.open`'s, from the Journey's Proving
             ground (#665): `SERVED` for a variant whose engine downloads its
@@ -589,7 +591,6 @@ def start_journey_run(
             (defaults to `True` for `integration-*` surfaces).
         http_listener: Whether the started Daemon enables its HTTP JSON-RPC
             listener (defaults to `True` for `integration-*` surfaces).
-        browser: Whether to lay out a Browser cache in the Journey's home.
 
     Raises:
         JourneyUnreadable: The file cannot be read.
@@ -667,10 +668,10 @@ def journey(
                 surface,
                 test_name=item.nodeid,
                 environ=os.environ,
+                browser=browser,
                 browser_download=browser_download,
                 daemon=daemon,
                 http_listener=http_listener,
-                browser=browser,
             ) as run:
                 if run.id != journey_id:
                     message = (

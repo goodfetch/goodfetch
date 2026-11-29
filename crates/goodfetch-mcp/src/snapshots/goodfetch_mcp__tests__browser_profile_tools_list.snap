@@ -5,6 +5,15 @@ expression: "serde_json::to_string_pretty(&summary).unwrap()"
 [
   {
     "annotations": {
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "input_schema_type": "object",
+    "name": "identity_list",
+    "operation": "identity.list"
+  },
+  {
+    "annotations": {
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": true,
@@ -91,6 +100,138 @@ expression: "serde_json::to_string_pretty(&summary).unwrap()"
   },
   {
     "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_keyboard_down",
+    "operation": "page.keyboard.down"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_keyboard_insert_text",
+    "operation": "page.keyboard.insert_text"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_keyboard_press",
+    "operation": "page.keyboard.press"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_keyboard_type",
+    "operation": "page.keyboard.type"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_keyboard_up",
+    "operation": "page.keyboard.up"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_mouse_click",
+    "operation": "page.mouse.click"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_mouse_dblclick",
+    "operation": "page.mouse.dblclick"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_mouse_down",
+    "operation": "page.mouse.down"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_mouse_move",
+    "operation": "page.mouse.move"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_mouse_up",
+    "operation": "page.mouse.up"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_mouse_wheel",
+    "operation": "page.mouse.wheel"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_pause",
+    "operation": "page.pause"
+  },
+  {
+    "annotations": {
       "openWorldHint": false,
       "readOnlyHint": true
     },
@@ -108,6 +249,17 @@ expression: "serde_json::to_string_pretty(&summary).unwrap()"
     "input_schema_type": "object",
     "name": "page_reload",
     "operation": "page.reload"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "page_touchscreen_tap",
+    "operation": "page.touchscreen.tap"
   },
   {
     "annotations": {

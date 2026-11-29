@@ -140,7 +140,7 @@ impl On<'_> {
                 request_id: &leased.crawl_request.id,
                 label: &leased.crawl_request.label,
                 after: raced.delay,
-                first_sent_on: sent_on,
+                first_sent_on: sent_on.clone(),
                 first: ended.first(),
                 navigation: ended.navigation(sent.try_recv().is_ok()),
             },
@@ -196,10 +196,13 @@ impl On<'_> {
                 ) {
                     let _ = run.charging.reclassify_request_as_cache_hit().await;
                 }
-                let lesson = self
-                    .lessons
-                    .read(tiers, page_id, &leased.crawl_request)
-                    .await;
+                let lesson = if leased.is_revisit {
+                    None
+                } else {
+                    self.lessons
+                        .read(tiers, page_id, &leased.crawl_request)
+                        .await
+                };
                 record_tier(
                     &run.trace,
                     leased,

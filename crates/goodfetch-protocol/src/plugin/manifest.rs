@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::PluginProtocolRange;
 use super::names::{HookStageName, PluginKindName};
 use crate::catalog::ProtocolVersion;
+use crate::secret_reference::{is_built_in_scheme, is_plugin_scheme};
 
 /// The manifest's file name at the root of a Plugin's bundle.
 pub const FILE_NAME: &str = "goodfetch-plugin.json";
@@ -232,6 +233,8 @@ pub enum Grant {
     PageScript,
     /// A logged-in Session's credentials.
     SessionCredentials,
+    /// Connecting directly to a Fetch backend call's target itself (ADR 0033).
+    TargetConnections,
 }
 
 /// A process Plugin's resource limits per instance, ADR 0033's defaults
@@ -405,6 +408,16 @@ pub enum ManifestError {
     /// It declares a loader variable in its environment.
     #[error("the Plugin manifest declares `{0}` in its environment, a variable that loads code")]
     LoaderVariable(String),
+    /// It declares a Secret provider scheme that is not a valid scheme name.
+    #[error(
+        "the Plugin manifest declares the Secret provider scheme `{0}`, which must start with a lowercase ASCII letter and hold only lowercase ASCII letters, digits and hyphens"
+    )]
+    InvalidScheme(String),
+    /// It declares a Secret provider scheme reserved by a built-in provider.
+    #[error(
+        "the Plugin manifest declares the Secret provider scheme `{0}`, which is reserved by a built-in provider"
+    )]
+    SchemeReserved(String),
 }
 
 /// The part of a manifest read before the rest: its version.
@@ -441,6 +454,12 @@ impl PluginManifest {
     /// Whether its kinds allow its network level and its environment holds
     /// no loader variable.
     fn check(&self) -> Result<(), ManifestError> {
+        self.check_network_level()?;
+        self.check_env()?;
+        self.check_scheme()
+    }
+
+    fn check_network_level(&self) -> Result<(), ManifestError> {
         let allowed = NetworkLevel::allowed_for(&self.kinds);
         if !allowed.contains(&self.network_level) {
             return Err(ManifestError::NetworkLevel {
@@ -448,12 +467,28 @@ impl PluginManifest {
                 allowed,
             });
         }
+        Ok(())
+    }
+
+    fn check_env(&self) -> Result<(), ManifestError> {
         if let Some(variable) = self
             .env
             .keys()
             .find(|variable| is_loader_variable(variable))
         {
             return Err(ManifestError::LoaderVariable(variable.clone()));
+        }
+        Ok(())
+    }
+
+    fn check_scheme(&self) -> Result<(), ManifestError> {
+        if let Some(scheme) = &self.scheme {
+            if !is_plugin_scheme(scheme) {
+                return Err(ManifestError::InvalidScheme(scheme.clone()));
+            }
+            if is_built_in_scheme(scheme) {
+                return Err(ManifestError::SchemeReserved(scheme.clone()));
+            }
         }
         Ok(())
     }

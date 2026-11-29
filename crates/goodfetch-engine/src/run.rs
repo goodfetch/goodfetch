@@ -29,6 +29,7 @@ use goodfetch_protocol::checkpoint::{
 use goodfetch_protocol::connection::{StoppedBy, WaitedFor};
 use goodfetch_protocol::entries::operations_of;
 use goodfetch_protocol::formats::{Compatibility, Format};
+use goodfetch_protocol::group::{ErasureTarget, LEAD_UNREACHABLE};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{
     Checkpoint, Lifecycle, RESOURCES_EXHAUSTED, Resource, ResourcesExhaustedDetails,
@@ -37,10 +38,10 @@ use goodfetch_protocol::run::{RESERVED_TAG_PREFIX, Tags};
 use goodfetch_protocol::run::{
     RUN_ABORT, RUN_BUSY, RUN_CONFLICT, RUN_DISCARD, RUN_FINISH, RUN_ID_INVALID, RUN_ID_PATTERN,
     RUN_IN_USE, RUN_LIVE, RUN_NOT_FOUND, RUN_NOT_OWNED, RUN_SET_PROGRESS_MESSAGE, RUN_START,
-    RUN_STATE_UNAVAILABLE, RUN_STOP, RUN_USAGE, ReachedLimit, RunAbortParams, RunConflictDetails,
-    RunDetails, RunDiscarded, RunFinishParams, RunId, RunIdInvalidDetails, RunKind, RunLimit,
-    RunParams, RunProgress, RunReport, RunSetProgressMessageParams, RunStartParams, RunStarted,
-    RunStopParams, RunUsage, StartInput, StartedAs, StopReason,
+    RUN_STATE_UNAVAILABLE, RUN_STOP, RUN_USAGE, RunAbortParams, RunConflictDetails, RunDetails,
+    RunDiscarded, RunFinishParams, RunId, RunIdInvalidDetails, RunKind, RunLimit, RunParams,
+    RunProgress, RunReport, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStopParams,
+    RunUsage, StartInput, StartedAs, StopReason,
 };
 use goodfetch_protocol::run::{
     RUN_INTERRUPTED, RUN_LIST, RUN_PROGRESS_READ, RUN_REPORT, RunInterruptedDetails, RunList,
@@ -51,19 +52,15 @@ use goodfetch_protocol::run::{
 };
 use goodfetch_protocol::run::{Recording, RecordingMode};
 use goodfetch_protocol::secret_reference::SecretReference;
-use goodfetch_protocol::usage::{
-    LIMIT_NOT_UNDERSTOOD, LIMIT_REACHED, Limit, LimitNotUnderstoodDetails,
-};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use goodfetch_protocol::connection::NOT_IN_PRODUCT;
+use goodfetch_protocol::connection::{NOT_IN_PRODUCT, PERSON_REQUIRED, PersonRequiredDetails};
 use goodfetch_protocol::daemon::{DAEMON_DRAINING, DaemonDrainingDetails};
+use goodfetch_protocol::plugin::{PLUGIN_CHANGED, PluginChangedDetails};
 use goodfetch_protocol::secrets::{
-    RUN_KEY_MISMATCH, RUN_STATE_KEY_REFERENCE, RunKeyMismatchDetails, SECRET_DOMAIN_NOT_ALLOWED,
-    SECRET_INPUT_REFUSED, SECRET_UNAVAILABLE, SECRET_UNBOUND, SecretDomainNotAllowedDetails,
-    SecretInputRefusedDetails, SecretUnavailableDetails, SecretUnboundDetails,
+    RUN_KEY_MISMATCH, RUN_STATE_KEY_REFERENCE, RunKeyMismatchDetails,
 };
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, RunOrigin, SETTING_INVALID,
@@ -82,9 +79,10 @@ use crate::runs::{
     Aborter, Behind, EndedBy, FixedSettingChanged, Forwarded, FromCheckpoint, ListError, Resume,
     Resumed, RollbackBy, RunError, Start, StartError, Started, StorageExhausted, UnsupportedFolder,
 };
-use crate::secrets::SecretError;
+use crate::secrets::secret_error;
 use crate::settings::{
-    self, Opening, Resolved, RunSettings, SettingsError, beneath_connection, check_scope,
+    self, Opening, Resolved, RunSettings, SettingsError, beneath_connection,
+    beneath_connection_for_run, check_scope,
 };
 
 pub mod accounts;
@@ -92,6 +90,17 @@ mod detached;
 mod starts;
 
 pub use detached::{InProgram, client_start};
+
+/// The minimal `run.*` handlers a Browser host serves beside Collie's page
+/// handlers (ADRs 0022 and 0096): only starting, finishing and aborting its
+/// ephemeral Session Run, with no Run index, Schedule or Daemon operations.
+pub(crate) fn browser_host_handlers() -> [Handler; 3] {
+    [
+        Handler::new(&RUN_START, start),
+        Handler::new(&RUN_FINISH, finish),
+        Handler::new(&RUN_ABORT, abort),
+    ]
+}
 
 /// The `run.*` handlers, and the starts of Runs with no handler in the
 /// program.
@@ -299,6 +308,9 @@ pub fn start_error(error: StartError) -> CallError {
         ),
         StartError::LimitReached(reached) => limit_reached(&reached),
         StartError::LimitNotUnderstood(limit) => limit_not_understood(*limit),
+        StartError::LeadUnreachable(message) => {
+            CallError::new(&LEAD_UNREACHABLE, message, &serde_json::json!({}))
+        }
         StartError::Internal { message, .. } => internal(message),
         StartError::Format {
             format,
@@ -326,101 +338,7 @@ pub fn start_error(error: StartError) -> CallError {
     }
 }
 
-/// The failure a call answers with for a Secret reference that gave no
-/// value: each names the placeholder and the reference, never a value
-/// (ADR 0092).
-pub fn secret_error(error: &SecretError) -> CallError {
-    let message = error.to_string();
-    match error {
-        SecretError::Unbound { placeholder, bound } => CallError::new(
-            &SECRET_UNBOUND,
-            message,
-            &SecretUnboundDetails {
-                placeholder: placeholder.clone(),
-                bound: bound.clone(),
-            },
-        ),
-        SecretError::Unavailable {
-            placeholder,
-            reference,
-            failure,
-            fix,
-        } => CallError::new(
-            &SECRET_UNAVAILABLE,
-            message,
-            &SecretUnavailableDetails {
-                placeholder: placeholder.clone(),
-                reference: reference.to_string(),
-                provider: reference.provider().as_str().to_owned(),
-                failure: *failure,
-                fix: fix.clone(),
-            },
-        ),
-        SecretError::DomainNotAllowed {
-            placeholder,
-            reference,
-            domain,
-            domains,
-        } => CallError::new(
-            &SECRET_DOMAIN_NOT_ALLOWED,
-            message,
-            &SecretDomainNotAllowedDetails {
-                placeholder: placeholder.clone(),
-                reference: reference.to_string(),
-                domain: domain.clone(),
-                domains: domains.clone(),
-            },
-        ),
-        SecretError::InputRefused {
-            placeholder,
-            reference,
-            domain,
-            reason,
-        } => CallError::new(
-            &SECRET_INPUT_REFUSED,
-            message,
-            &SecretInputRefusedDetails {
-                placeholder: placeholder.clone(),
-                reference: reference.to_string(),
-                domain: domain.clone(),
-                reason: *reason,
-            },
-        ),
-        SecretError::Unrecorded { .. } => {
-            tracing::error!("{error}");
-            internal(message)
-        }
-    }
-}
-
-/// `limit_reached`, naming the Limit's scope, Usage kind and period.
-pub fn limit_reached(reached: &ReachedLimit) -> CallError {
-    let period = reached
-        .period
-        .as_ref()
-        .map(|period| format!(" this {} ({})", period.every.as_str(), period.time_zone))
-        .unwrap_or_default();
-    CallError::new(
-        &LIMIT_REACHED,
-        format!(
-            "The {} Limit on {} has nothing left{period}; wait for its next period, or ask a person to raise it.",
-            reached.scope.kind, reached.usage_kind
-        ),
-        reached,
-    )
-}
-
-/// `limit_not_understood`, naming the Limit.
-pub fn limit_not_understood(limit: Limit) -> CallError {
-    CallError::new(
-        &LIMIT_NOT_UNDERSTOOD,
-        format!(
-            "A newer engine set a {} Limit on {} that this engine cannot evaluate; upgrade it.",
-            limit.scope.kind, limit.usage_kind
-        ),
-        &LimitNotUnderstoodDetails { limit },
-    )
-}
+pub use crate::runs::{limit_not_understood, limit_reached};
 
 /// A run a draining Daemon refuses to start or resume (ADR 0049).
 fn draining(run_id: Option<RunId>) -> CallError {
@@ -534,6 +452,7 @@ fn keys_marked(error: &SettingsError) -> String {
             (Some(*layer), [Some(key.as_str()), None])
         }
         SettingsError::NotInProduct { .. }
+        | SettingsError::HookDuplicate { .. }
         | SettingsError::Format { .. }
         | SettingsError::OlderMajorPolicy { .. } => (None, [None, None]),
     };
@@ -627,22 +546,21 @@ pub(crate) fn translated(
                 identity.not_in_product(Requested::Name(key), *needs, behind_gateway);
             CallError::new(&NOT_IN_PRODUCT, message, &details)
         }
+        SettingsError::HookDuplicate { hook, stage } => CallError::new(
+            &goodfetch_protocol::hook::HOOK_DUPLICATE,
+            message,
+            &goodfetch_protocol::hook::HookDuplicateDetails {
+                hook: hook.clone(),
+                stage: stage.clone(),
+            },
+        ),
         SettingsError::Format {
             format,
             found,
             supported,
             install,
             ..
-        } => CallError::new(
-            &FORMAT_VERSION_UNSUPPORTED,
-            message,
-            &FormatVersionUnsupportedDetails {
-                format: (*format).to_owned(),
-                found: found.clone(),
-                supported: supported.clone(),
-                fix: format_fix(error, install.as_deref(), format, found),
-            },
-        ),
+        } => format_unsupported(error, message, format, found, supported, install.as_deref()),
         SettingsError::OlderMajorPolicy { major, current, .. } => CallError::new(
             &FORMAT_VERSION_UNSUPPORTED,
             message,
@@ -654,6 +572,26 @@ pub(crate) fn translated(
             },
         ),
     }
+}
+
+fn format_unsupported(
+    error: &SettingsError,
+    message: String,
+    format: &'static str,
+    found: &str,
+    supported: &str,
+    install: Option<&str>,
+) -> CallError {
+    CallError::new(
+        &FORMAT_VERSION_UNSUPPORTED,
+        message,
+        &FormatVersionUnsupportedDetails {
+            format: format.to_owned(),
+            found: found.to_owned(),
+            supported: supported.to_owned(),
+            fix: format_fix(error, install, format, found),
+        },
+    )
 }
 
 /// `setting_not_applicable` for a start or a resume that changes a key
@@ -772,7 +710,47 @@ fn checkpoint_behind(behind: Behind) -> CallError {
     )
 }
 
+/// `plugin_changed` for a third-party Plugin whose digest changed before a
+/// resume without `--accept-plugin-change` (ADR 0033).
+fn plugin_changed(changed: crate::runs::PluginChanged) -> CallError {
+    CallError::new(
+        &PLUGIN_CHANGED,
+        format!(
+            "The third-party Plugin `{}` recorded in Run `{}` changed digest since the Run used it, so the resume was refused rather than switching third-party code silently.",
+            changed.plugin, changed.run_id
+        ),
+        &PluginChangedDetails {
+            fix: format!(
+                "Pass `--accept-plugin-change {}` on `run start` to accept the changed Plugin on resume, or restore `{}`.",
+                changed.plugin, changed.recorded_digest
+            ),
+            run_id: changed.run_id,
+            plugin: changed.plugin,
+            recorded_digest: changed.recorded_digest,
+            current_digest: changed.current_digest,
+        },
+    )
+}
+
 /// The Error code a Run's failure answers `context`'s call with.
+fn missing_sdk_handler(run_id: &RunId, handler: &str) -> CallError {
+    CallError::new(
+        &goodfetch_protocol::settings::SETTING_INVALID,
+        format!(
+            "Run `{run_id}` used SDK handler `{handler}`, which is not registered on this Connection."
+        ),
+        &goodfetch_protocol::settings::SettingInvalidDetails {
+            key: "handlers".to_owned(),
+            layer: Some(goodfetch_protocol::settings::SettingsLayer::Run),
+            reason: format!("missing SDK handler `{handler}` on resume"),
+            limit: None,
+            fix: Some(format!(
+                "Register SDK handler `{handler}` on `connect()`, or install a Plugin named `{handler}`, before resuming Run `{run_id}`."
+            )),
+        },
+    )
+}
+
 pub fn run_error(error: RunError, context: &CallContext) -> CallError {
     match error {
         RunError::NotFound(run_id) => CallError::new(
@@ -810,37 +788,39 @@ pub fn run_error(error: RunError, context: &CallContext) -> CallError {
             compatibility,
             install,
             ..
-        } => {
-            let format = goodfetch_protocol::formats::FORMATS
-                .iter()
-                .find(|known| known.name == format)
-                .copied()
-                .unwrap_or(&goodfetch_protocol::formats::RUN_STATE);
-            match install {
-                Some(install) => store_refusal(format, &found, &install),
-                None => format_refusal(format, &found, compatibility),
-            }
-        }
+        } => run_format_error(format, &found, compatibility, install.as_deref()),
         RunError::ReopenRefused(refused) => *refused,
         RunError::BoundToMachine(run_id) => bound_to_machine(run_id),
         RunError::Behind(behind) => checkpoint_behind(behind),
+        RunError::PluginChanged(changed) => plugin_changed(changed),
+        RunError::MissingSdkHandler { run_id, handler } => missing_sdk_handler(&run_id, &handler),
         RunError::WriteFailed {
             run_id,
             folder,
             reason,
             os_code,
             message,
-        } => CallError::new(
-            &FILE_WRITE_FAILED,
+        } => file_write_failed(
             format!(
                 "A Checkpoint of the Run `{run_id}` could not be written ({message}); free space where the engine keeps its Runs, or ask the Daemon's operator, then checkpoint again."
             ),
-            &FileWriteFailedDetails {
-                reason: reason.to_owned(),
-                os_code: os_code.map(str::to_owned),
-                path: Some(folder.display().to_string()),
-                side: WriteSide::Engine,
-            },
+            &folder,
+            reason,
+            os_code,
+        ),
+        RunError::TraceWriteFailed {
+            run_id,
+            folder,
+            reason,
+            os_code,
+            message,
+        } => file_write_failed(
+            format!(
+                "A Run trace copy of the Run `{run_id}` could not be written ({message}); free space where the engine keeps its Runs, or ask the Daemon's operator, then copy the trace again."
+            ),
+            &folder,
+            reason,
+            os_code,
         ),
         RunError::FilesystemUnsupported(run_id, refused) => {
             filesystem_unsupported(run_id, &refused)
@@ -866,6 +846,43 @@ pub fn run_error(error: RunError, context: &CallContext) -> CallError {
         RunError::FixedSetting(changed) => changed.into(),
         RunError::Stopped => stopped(),
     }
+}
+
+/// Refusal for a run-file or install-store format mismatch.
+fn run_format_error(
+    format: &str,
+    found: &str,
+    compatibility: Compatibility,
+    install: Option<&str>,
+) -> CallError {
+    let format = goodfetch_protocol::formats::FORMATS
+        .iter()
+        .find(|known| known.name == format)
+        .copied()
+        .unwrap_or(&goodfetch_protocol::formats::RUN_STATE);
+    match install {
+        Some(install) => store_refusal(format, found, install),
+        None => format_refusal(format, found, compatibility),
+    }
+}
+
+/// `file_write_failed` on the engine side for `folder`.
+fn file_write_failed(
+    message: String,
+    folder: &std::path::Path,
+    reason: &str,
+    os_code: Option<&str>,
+) -> CallError {
+    CallError::new(
+        &FILE_WRITE_FAILED,
+        message,
+        &FileWriteFailedDetails {
+            reason: reason.to_owned(),
+            os_code: os_code.map(str::to_owned),
+            path: Some(folder.display().to_string()),
+            side: WriteSide::Engine,
+        },
+    )
 }
 
 /// `run_state_unavailable`: the state of `run_id` in `folder` failed with
@@ -1106,6 +1123,77 @@ fn key_mismatch(run_id: RunId, reference: &SecretReference, wrapped_by: String) 
     )
 }
 
+/// Refuses a Collie Run whose run-layer `plugins` setting names an installed
+/// Plugin whose kinds are all outside Collie (such as a Foxhound Sink or
+/// Fetch backend Plugin) with `not_in_product`, leaving the shared Plugin
+/// store untouched (ADRs 0094 and 0098; issue 928).
+async fn check_run_plugins_in_product(
+    settings: &Map<String, Value>,
+    context: &CallContext,
+) -> Result<(), CallError> {
+    let product = context.identity().product;
+    if product == Product::Foxhound {
+        return Ok(());
+    }
+    let Some(Value::Object(plugins)) =
+        settings.get(goodfetch_protocol::plugin::settings::PLUGINS.name)
+    else {
+        return Ok(());
+    };
+    let names: Vec<String> = plugins.keys().cloned().collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let folder = context.engine().home().plugins();
+    let blocking = context.engine().owner().blocking_threads();
+    let refused = blocking
+        .run(move || {
+            for name in names {
+                if let Some(kinds) = crate::plugin_kinds::run_plugins::unsupported_only_kinds(
+                    folder.clone(),
+                    &name,
+                    product,
+                ) {
+                    return Some((name, kinds));
+                }
+            }
+            None
+        })
+        .await;
+    if let Some((name, kinds)) = refused {
+        let listed = kinds
+            .iter()
+            .map(goodfetch_protocol::plugin::PluginKindName::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let requested = format!("plugin {name} (kind: {listed})");
+        let (message, details) = context.identity().not_in_product(
+            Requested::Name(&requested),
+            Product::Foxhound,
+            context.behind_gateway(),
+        );
+        return Err(CallError::new(&NOT_IN_PRODUCT, message, &details));
+    }
+    Ok(())
+}
+
+/// Checks that `content.extractor`, when resolved to a non-built-in name on
+/// `run.start`, names either an installed Extractor Plugin or an SDK handler
+/// registered on this Connection (ADR 0104).
+async fn check_run_extractor_known(
+    resolved: &crate::settings::Resolved,
+    context: &CallContext,
+) -> Result<(), CallError> {
+    let resolved = resolved.clone();
+    let handlers = context.sdk_handlers().clone();
+    let store = crate::plugin_store::PluginStore::new(context.engine().home().plugins());
+    context
+        .engine()
+        .owner()
+        .blocking(move || crate::sdk_handlers::check_extractor_known(&resolved, &handlers, &store))
+        .await
+}
+
 /// Where run-layer values from `surface` come from (ADR 0083; issue 1403):
 /// an Integration reaching the HTTP listener supplies values from its form;
 /// every other surface supplies values from its `settings` option.
@@ -1124,7 +1212,63 @@ pub(crate) fn run_origin(surface: goodfetch_protocol::connection::Surface) -> Ru
     }
 }
 
+fn check_accept_plugin_change_surface(
+    accept_plugin_change: &[String],
+    context: &CallContext,
+) -> Result<(), CallError> {
+    if !accept_plugin_change.is_empty() && context.surface().acts_for_model() {
+        let executable = context.identity().product.executable_name();
+        return Err(CallError::new(
+            &PERSON_REQUIRED,
+            "`accept_plugin_change` is kept off agent surfaces: accept a third-party Plugin change as a person or from your program.",
+            &PersonRequiredDetails {
+                fix: format!(
+                    "Run `{executable} run start --run-id <id> --accept-plugin-change <name>` as a person."
+                ),
+            },
+        ));
+    }
+    Ok(())
+}
+
+async fn open_collie_run_settings(
+    project: Option<goodfetch_protocol::settings::ProjectSettings>,
+    raw_settings: &serde_json::Map<String, serde_json::Value>,
+    context: &CallContext,
+) -> Result<crate::settings::RunSettings, CallError> {
+    let engine = context.identity().product;
+    let refused = |error: SettingsError| settings_error(&error, context);
+    check_scope(raw_settings, SettingScope::Run, engine).map_err(refused)?;
+    let (collie_settings, inherited_unapplied) = beneath_connection_for_run(
+        context.connection_settings(),
+        raw_settings,
+        engine,
+        Product::Collie,
+    )
+    .map_err(refused)?;
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            project,
+            recipe: None,
+            settings: collie_settings,
+            origin: Some(run_origin(context.surface())),
+            registered: context.registered_settings().clone(),
+            acting_for_model: context.surface().acts_for_model(),
+            exposed: context.exposed(),
+        })
+        .await
+        .map_err(|error| settings_error(&error, context))?;
+    let settings = settings.with_unapplied(inherited_unapplied);
+    check_run_plugins_in_product(raw_settings, context).await?;
+    check_run_extractor_known(settings.resolved(), context).await?;
+    Ok(settings)
+}
+
 async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarted, CallError> {
+    check_accept_plugin_change_surface(&params.accept_plugin_change, &context)?;
     let run_id = run_id(params.run_id.as_deref())?;
     client_tags(&params.tags)?;
     // A `timeout` of 0 is refused before any Run starts; one given is the
@@ -1141,21 +1285,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
     let recording_bytes = params.recording_bytes;
     let inputs = start_inputs(params.plan, params.recording);
     let limits = StartLimits::checked(params.limits, run_id.as_ref(), &context).await?;
-    let (settings, _) = context
-        .engine()
-        .settings()
-        .open(Opening {
-            run: Some(Product::Collie),
-            project: params.project,
-            recipe: None,
-            settings: run_layer(&params.settings, &context)?,
-            origin: Some(run_origin(context.surface())),
-            registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
-            exposed: context.exposed(),
-        })
-        .await
-        .map_err(|error| settings_error(&error, &context))?;
+    let settings = open_collie_run_settings(params.project, &params.settings, &context).await?;
     let prepared = prepare_recording(
         recording_mode,
         recording_bytes,
@@ -1197,7 +1327,16 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         }
         // The resumed Run counts its timeout on a fresh clock (ADR 0102).
         Started::Interrupted(run_id) => {
-            let started = resume_run(&context, run_id, None, settings, timeout, true).await?;
+            let started = resume_run(
+                &context,
+                run_id,
+                None,
+                settings,
+                timeout,
+                ResumeSource::Start { redeclared: true },
+                params.accept_plugin_change,
+            )
+            .await?;
             let state = context
                 .runs()
                 .live(started.run_id.clone())
@@ -1370,9 +1509,13 @@ async fn finish(params: RunFinishParams, context: CallContext) -> Result<RunRepo
 }
 
 /// `run.stop`: the Run stops at its next safe point as an abort by its
-/// program; the wait is bounded by `timeout.close`, or the call's own
-/// `timeout`, none when it is `null`, and only the wait ends past it
-/// (ADRs 0080 and 0102).
+/// program; by default waiting for the safe point is bounded by
+/// `timeout.close`, the safe point then waits up to `timeout.close` for
+/// live Effect bodies to settle without `run.stop` answering
+/// `deadline_exceeded` during settlement, and the final close is bounded
+/// by `timeout.close` (#3537). An explicit call `timeout` bounds the whole
+/// wait, or none when `null`, and only the wait ends past it (ADRs 0080
+/// and 0102).
 async fn stop(params: RunStopParams, context: CallContext) -> Result<RunReport, CallError> {
     // A `timeout` of 0 is refused before the stop is asked.
     let given = match params.timeout {
@@ -1385,12 +1528,8 @@ async fn stop(params: RunStopParams, context: CallContext) -> Result<RunReport, 
     let stopping = context
         .runs()
         .stop_at_safe_point(params.run_id.clone(), StoppedBy::Program);
-    let deadline = match given {
-        Some(given) => given,
-        None => Some(close_deadline(&context, &params.run_id).await),
-    };
-    let report = match deadline {
-        Some(deadline) => {
+    let report = match given {
+        Some(Some(deadline)) => {
             deadline
                 .within(
                     &context.engine().clock(),
@@ -1399,21 +1538,112 @@ async fn stop(params: RunStopParams, context: CallContext) -> Result<RunReport, 
                 )
                 .await?
         }
-        None => stopping.await,
+        Some(None) => stopping.await,
+        None => {
+            let (deadline, phase) = close_wait(&context, &params.run_id).await;
+            wait_stop_phases(&deadline, &context, phase, stopping).await?
+        }
     };
     ending(report.map_err(|error| run_error(error, &context))?)
 }
 
-/// The `timeout.close` the live Run `run_id` resolved, or its default.
-async fn close_deadline(context: &CallContext, run_id: &RunId) -> Deadline {
-    let resolved = match context.runs().live(run_id.clone()).await {
-        Ok(run) => run
-            .identity
-            .settings()
-            .map(|settings| settings.resolved().clone()),
-        Err(_) => None,
+/// Waits for `stopping` under default `timeout.close` bounds across the stop's
+/// phases (#3537): at most `deadline` to reach the safe point, through Effect
+/// settlement (which `settle_run` itself bounds to `timeout.close`), and at
+/// most `deadline` for the final close after Effects settle.
+async fn wait_stop_phases<T>(
+    deadline: &Deadline,
+    context: &CallContext,
+    phase: Option<tokio::sync::watch::Receiver<crate::runs::StopPhase>>,
+    stopping: impl std::future::Future<Output = T>,
+) -> Result<T, CallError> {
+    use crate::runs::StopPhase;
+    let Some(mut phase) = phase else {
+        return deadline
+            .within(
+                &context.engine().clock(),
+                WaitedFor::RUN_SAFE_POINT,
+                stopping,
+            )
+            .await;
     };
-    Deadline::of_resolved(resolved.as_ref(), &TIMEOUT_CLOSE)
+    tokio::pin!(stopping);
+    // Phase 1: wait for the Run to reach its safe point (or end directly).
+    if *phase.borrow() == StopPhase::Running {
+        enum Phase1<T> {
+            Ended(T),
+            Reached(bool),
+        }
+        let step = deadline
+            .within(
+                &context.engine().clock(),
+                WaitedFor::RUN_SAFE_POINT,
+                async {
+                    tokio::select! {
+                        biased;
+                        answer = &mut stopping => Phase1::Ended(answer),
+                        changed = phase.wait_for(|state| *state != StopPhase::Running) => {
+                            Phase1::Reached(changed.is_ok())
+                        }
+                    }
+                },
+            )
+            .await?;
+        match step {
+            Phase1::Ended(answer) => return Ok(answer),
+            Phase1::Reached(false) => {
+                return deadline
+                    .within(
+                        &context.engine().clock(),
+                        WaitedFor::RUN_SAFE_POINT,
+                        stopping,
+                    )
+                    .await;
+            }
+            Phase1::Reached(true) => {}
+        }
+    }
+    // Phase 2: while the safe point settles running Effect bodies, wait without
+    // racing `settle_run`'s own `timeout.close` bound.
+    if *phase.borrow() == StopPhase::SettlingEffects {
+        tokio::select! {
+            biased;
+            answer = &mut stopping => return Ok(answer),
+            _ = phase.wait_for(|state| *state == StopPhase::Closing) => {}
+        }
+    }
+    // Phase 3: Effects are settled; wait for the Run's final end commit.
+    deadline
+        .within(
+            &context.engine().clock(),
+            WaitedFor::RUN_SAFE_POINT,
+            stopping,
+        )
+        .await
+}
+
+/// The `timeout.close` the live Run `run_id` resolved (or its default), along
+/// with its stop-phase watch if the Run is live in this engine.
+async fn close_wait(
+    context: &CallContext,
+    run_id: &RunId,
+) -> (
+    Deadline,
+    Option<tokio::sync::watch::Receiver<crate::runs::StopPhase>>,
+) {
+    match context.runs().live(run_id.clone()).await {
+        Ok(run) => {
+            let resolved = run
+                .identity
+                .settings()
+                .map(|settings| settings.resolved().clone());
+            (
+                Deadline::of_resolved(resolved.as_ref(), &TIMEOUT_CLOSE),
+                Some(run.end.stop_phase()),
+            )
+        }
+        Err(_) => (Deadline::of_resolved(None, &TIMEOUT_CLOSE), None),
+    }
 }
 
 /// What a call that ends a Run answers once it ended: its report, or the
@@ -1447,6 +1677,15 @@ async fn discard(params: RunParams, context: CallContext) -> Result<RunDiscarded
     context.engine().response_cache().forget_run(&run_id).await.map_err(|error| {
         internal(format!("the Run `{run_id}` was discarded, but the Response cache keeps what it fetched: {error}; `cache clear --run-id {run_id}` deletes it"))
     })?;
+    if let Err(error) = context
+        .engine()
+        .broadcast_erasure(ErasureTarget::Run {
+            run_id: run_id.clone(),
+        })
+        .await
+    {
+        tracing::warn!(%run_id, %error, "the discarded Run's group erasure broadcast did not finish immediately");
+    }
     Ok(RunDiscarded { run_id })
 }
 
@@ -1526,20 +1765,38 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
         checkpoint,
         settings,
         timeout,
-        false,
+        ResumeSource::Resume,
+        Vec::new(),
     )
     .await
+}
+
+/// How [`resume_run`] was reached: directly from `run.resume` (which runs
+/// [`Driving::reopen_check`](crate::runs::Driving::reopen_check) and restores
+/// any persisted Response recording), or from a `*.start` operation (which
+/// owns its own Response recording and skips `reopen_check` only when
+/// `redeclared` is `true`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeSource {
+    /// `run.resume`: runs `reopen_check` and restores any persisted recording.
+    Resume,
+    /// `run.start` or `crawl.start`: owns its own recording; skips
+    /// `reopen_check` only when `redeclared` is `true`.
+    Start {
+        /// Whether this start redeclared what `reopen_check` guards.
+        redeclared: bool,
+    },
 }
 
 /// Resumes the Run `run_id` from its run file, or the Checkpoint at
 /// `checkpoint`, under `settings`, bounded by `timeout` on a fresh clock,
 /// and starts its kind's driver, as `run.resume` does and a start under
-/// the ID of an interrupted Run does (ADR 0102), `redeclared` for a
-/// start's, which declared again what its program holds: a Run this
-/// engine runs already raises `run_in_use`, a finished one is answered as
-/// it ended, and one its kind's
+/// the ID of an interrupted Run does (ADR 0102), `source` naming whether
+/// a start redeclared what its program holds: a Run this engine runs
+/// already raises `run_in_use`, a finished one is answered as it ended,
+/// and one its kind's
 /// [`Driving::reopen_check`](crate::runs::Driving::reopen_check) refuses
-/// when no start `redeclared` stays as it is.
+/// when no start redeclared stays as it is.
 ///
 /// # Errors
 ///
@@ -1550,8 +1807,22 @@ pub async fn resume_run(
     checkpoint: Option<FromCheckpoint>,
     settings: RunSettings,
     timeout: Option<std::time::Duration>,
-    redeclared: bool,
+    source: ResumeSource,
+    accept_plugin_change: Vec<String>,
 ) -> Result<RunStarted, CallError> {
+    let redeclared = matches!(source, ResumeSource::Start { redeclared: true });
+    let accepted_by = (!accept_plugin_change.is_empty()).then(|| RollbackBy {
+        actor: if context.answers_as_a_person() {
+            Actor::Person {
+                name: context.person(),
+            }
+        } else {
+            Actor::ClientSurface {
+                surface: context.surface(),
+            }
+        },
+        surface: context.surface(),
+    });
     let resumed = context
         .runs()
         .resume(Resume {
@@ -1562,6 +1833,8 @@ pub async fn resume_run(
             settings: Some(settings.clone()),
             retry_failed: false,
             redeclared,
+            accept_plugin_change,
+            accepted_by,
         })
         .await
         .map_err(|error| run_error(error, context))?;
@@ -1569,7 +1842,7 @@ pub async fn resume_run(
         Resumed::New {
             run, kind, needs, ..
         } => {
-            if !redeclared {
+            if matches!(source, ResumeSource::Resume) {
                 restore_recording(&run, settings.resolved(), context).await?;
             }
             let identity = &run.identity;

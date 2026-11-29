@@ -1,0 +1,14 @@
+{
+  "name": "@goodfetch/foxhound-langchain-lowest-version",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Lowest-version peer cell for @goodfetch/foxhound-langchain (ADR 0070; #1522).",
+  "type": "module",
+  "devDependencies": {
+    "@goodfetch/foxhound-langchain": "workspace:*",
+    "@langchain/core": "1.1.8"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

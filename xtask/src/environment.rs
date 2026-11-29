@@ -6,7 +6,24 @@
 //! environment takes in a child's arguments area.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::path::{Path, PathBuf};
+
+/// A secret token read from the process environment whose `Debug` output never
+/// prints its value (STYLE.md).
+pub(crate) struct SecretToken(String);
+
+impl SecretToken {
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[redacted]")
+    }
+}
 
 /// The variable a benchmark reads its cap on the Callgrind processes it runs
 /// at once from: test support's `callgrind::bounded` reads it (#2520).
@@ -26,12 +43,19 @@ pub(crate) struct Environment {
     pub(crate) cargo: OsString,
     /// `GITHUB_TOKEN`, for GitHub's API; never taken on the command line.
     pub(crate) github_token: Option<String>,
+    /// `GOODFETCH_PRIVATE_GATES_TOKEN`, the private gates App's read-only
+    /// installation token (ADR 0067); never taken on the command line.
+    pub(crate) private_gates_token: Option<SecretToken>,
     /// Whether `GOODFETCH_LAZYFS` names a LazyFS build, as `just
     /// lazyfs-test` sets it on Linux.
     pub(crate) lazyfs: bool,
     /// `GOODFETCH_COUNTS_CALLGRIND_AT_ONCE`, as given: the cap on the
     /// Callgrind processes a counts benchmark runs at once (#2520).
     pub(crate) callgrind_at_once: Option<OsString>,
+    /// `GOODFETCH_RELEASE_SIZE_REPORT`, when set and non-empty: the measured
+    /// release size report `docs-site render` reads for `{/* release-sizes */}`
+    /// (ADR 0097).
+    pub(crate) release_size_report: Option<PathBuf>,
     /// Whether `CI` is set: CI runs every part, so a missing tool fails
     /// there rather than listing its part as skipped (ADR 0061).
     pub(crate) ci: bool,
@@ -54,8 +78,15 @@ impl Environment {
             github_token: variable("GITHUB_TOKEN")
                 .and_then(|token| token.into_string().ok())
                 .filter(|token| !token.is_empty()),
+            private_gates_token: variable("GOODFETCH_PRIVATE_GATES_TOKEN")
+                .and_then(|token| token.into_string().ok())
+                .filter(|token| !token.is_empty())
+                .map(SecretToken),
             lazyfs: variable("GOODFETCH_LAZYFS").is_some(),
             callgrind_at_once: variable(CALLGRIND_AT_ONCE_VARIABLE),
+            release_size_report: variable("GOODFETCH_RELEASE_SIZE_REPORT")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
             ci: variable("CI").is_some_and(|value| !value.is_empty()),
             programs: variable("PATH")
                 .map(|path| std::env::split_paths(&path).collect())
@@ -80,6 +111,10 @@ impl Environment {
 
     pub(crate) fn token(&self) -> Option<&str> {
         self.github_token.as_deref()
+    }
+
+    pub(crate) fn private_gates_token(&self) -> Option<&str> {
+        self.private_gates_token.as_ref().map(SecretToken::expose)
     }
 
     /// Whether the program `name` is in a folder of `PATH`.

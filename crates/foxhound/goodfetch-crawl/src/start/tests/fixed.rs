@@ -9,7 +9,7 @@ use goodfetch_protocol::entries::MODULES;
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 
-use super::{Reply, answer_all, crawl, dependencies, seeds};
+use super::{Reply, answer_all, crawl, default_dependencies, dependencies, seeds};
 
 /// The cases below are the settings schema's list, so a key marked fixed
 /// for a Run's life has a case once it is marked.
@@ -28,10 +28,15 @@ fn the_cases_are_every_key_the_settings_schema_fixes_for_a_runs_life() {
     assert_eq!(
         fixed,
         [
+            "crawl.continuous.enabled",
             "crawl.keep_url_fragment",
             "crawl.scope.exclude",
             "crawl.scope.include",
             "crawl.scope.strategy",
+            "plugins",
+            "warc.compression",
+            "warc.enabled",
+            "warc.folder",
         ]
     );
 }
@@ -56,8 +61,9 @@ fn outcome(answer: &Value) -> Value {
 /// default and the start sets it, or began with another value and the
 /// start leaves it out.
 ///
-/// Covers: story:3-172, error:setting_not_applicable, operation:crawl.start, setting:crawl.scope.strategy, setting:crawl.scope.include, setting:crawl.scope.exclude, setting:crawl.keep_url_fragment
+/// Covers: story:3-172, error:setting_not_applicable, operation:crawl.start, setting:crawl.continuous.enabled, setting:crawl.scope.strategy, setting:crawl.scope.include, setting:crawl.scope.exclude, setting:crawl.keep_url_fragment, setting:plugins, setting:warc.enabled, setting:warc.compression
 #[rstest::rstest]
+#[case::continuous("crawl.continuous.enabled", json!({ "crawl": { "continuous": { "enabled": true } } }))]
 #[case::strategy("crawl.scope.strategy", json!({ "crawl": { "scope": { "strategy": "same_domain" } } }))]
 #[case::include("crawl.scope.include", json!({ "crawl": { "scope": { "include": ["https://shop.test/page/**"] } } }))]
 #[case::exclude("crawl.scope.exclude", json!({ "crawl": { "scope": { "exclude": ["https://shop.test/private/**"] } } }))]
@@ -66,6 +72,9 @@ fn outcome(answer: &Value) -> Value {
     // Fragments are kept only on a tier that serves them (ADR 0120).
     json!({ "crawl": { "keep_url_fragment": true }, "fetch": { "tier": "auto" } })
 )]
+#[case::plugins("plugins", json!({ "plugins": { "kettle": { "settings": { "depth": 1 } } } }))]
+#[case::warc_enabled("warc.enabled", json!({ "warc": { "enabled": true } }))]
+#[case::warc_compression("warc.compression", json!({ "warc": { "compression": "none" } }))]
 fn a_start_under_a_runs_id_that_changes_a_key_fixed_for_its_life_is_refused(
     #[case] key: &str,
     #[case] changed: Value,
@@ -106,8 +115,9 @@ fn a_start_under_a_runs_id_that_changes_a_key_fixed_for_its_life_is_refused(
 /// refused, and one that gives none of them resumes it: a key a resume
 /// leaves out is no change.
 ///
-/// Covers: story:3-172, error:setting_not_applicable, operation:run.resume, setting:crawl.scope.strategy, setting:crawl.scope.include, setting:crawl.scope.exclude, setting:crawl.keep_url_fragment
+/// Covers: story:3-172, error:setting_not_applicable, operation:run.resume, setting:crawl.continuous.enabled, setting:crawl.scope.strategy, setting:crawl.scope.include, setting:crawl.scope.exclude, setting:crawl.keep_url_fragment, setting:plugins, setting:warc.enabled, setting:warc.compression
 #[rstest::rstest]
+#[case::continuous("crawl.continuous.enabled", json!({ "crawl": { "continuous": { "enabled": true } } }))]
 #[case::strategy("crawl.scope.strategy", json!({ "crawl": { "scope": { "strategy": "same_domain" } } }))]
 #[case::include("crawl.scope.include", json!({ "crawl": { "scope": { "include": ["https://shop.test/page/**"] } } }))]
 #[case::exclude("crawl.scope.exclude", json!({ "crawl": { "scope": { "exclude": ["https://shop.test/admin/**"] } } }))]
@@ -115,6 +125,9 @@ fn a_start_under_a_runs_id_that_changes_a_key_fixed_for_its_life_is_refused(
     "crawl.keep_url_fragment",
     json!({ "crawl": { "keep_url_fragment": true }, "fetch": { "tier": "auto" } })
 )]
+#[case::plugins("plugins", json!({ "plugins": { "kettle": { "settings": { "depth": 1 } } } }))]
+#[case::warc_enabled("warc.enabled", json!({ "warc": { "enabled": true } }))]
+#[case::warc_compression("warc.compression", json!({ "warc": { "compression": "none" } }))]
 fn a_resume_that_changes_a_key_fixed_for_the_runs_life_is_refused(
     #[case] key: &str,
     #[case] changed: Value,
@@ -157,5 +170,78 @@ fn a_resume_that_changes_a_key_fixed_for_the_runs_life_is_refused(
             json!(["setting_not_applicable", key, "a new Run"]),
             json!("resumed"),
         ]
+    );
+}
+
+/// Changing `warc.folder` (configuration authority) between start and resume is
+/// refused with `setting_not_applicable` because the folder is fixed for the
+/// Run's life.
+///
+/// Covers: story:3-172, error:setting_not_applicable, operation:run.resume, setting:warc.folder
+#[test]
+fn a_resume_that_changes_warc_folder_in_configuration_is_refused() {
+    let env = TestEnv::new();
+    let config_dir = env.home().join("1");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let folder_a = env.folder().join("warc-a");
+    let folder_b = env.folder().join("warc-b");
+    std::fs::write(
+        config_dir.join("configuration.toml"),
+        format!(
+            "version = \"0.1\"\n\n[settings]\nwarc.folder = \"{}\"\n",
+            folder_a.display()
+        ),
+    )
+    .unwrap();
+
+    crawl(
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "warc-folder-fixed",
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                        "settings": {},
+                    }),
+                    &mut answer_all,
+                )
+                .await;
+            client
+                .call(
+                    "run.pause",
+                    json!({ "run_id": "warc-folder-fixed" }),
+                    &mut answer_all,
+                )
+                .await;
+        },
+    );
+
+    std::fs::write(
+        config_dir.join("configuration.toml"),
+        format!(
+            "version = \"0.1\"\n\n[settings]\nwarc.folder = \"{}\"\n",
+            folder_b.display()
+        ),
+    )
+    .unwrap();
+    let refused = crawl(
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let answer = client
+                .call(
+                    "run.resume",
+                    json!({ "run_id": "warc-folder-fixed", "settings": {} }),
+                    &mut answer_all,
+                )
+                .await;
+            outcome(&answer)
+        },
+    );
+    assert_eq!(
+        refused,
+        json!(["setting_not_applicable", "warc.folder", "a new Run"])
     );
 }

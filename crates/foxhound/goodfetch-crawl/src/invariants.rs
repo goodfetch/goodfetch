@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::run_identity::RunIdentity;
@@ -14,10 +15,15 @@ use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_frontier::payload::PayloadRules;
 use goodfetch_frontier::{Bounds, Scope};
+use goodfetch_protocol::foxhound::continuous::{
+    CONTINUOUS_DEFAULT_MERGED_KEPT, CRAWL_CONTINUOUS, CRAWL_CONTINUOUS_FORGET_AFTER,
+    CRAWL_CONTINUOUS_MERGED_KEPT,
+};
 use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
 use rusqlite::Connection;
 
 use crate::labels::{Fragments, TrapLinksAvoidance};
+use crate::partition::PartitionRouter;
 
 #[cfg(test)]
 pub(crate) mod fixture;
@@ -28,6 +34,7 @@ pub(crate) struct Invariants {
     frontier: Arc<goodfetch_frontier::Invariants>,
     payloads: Arc<PayloadRules>,
     fragments: Arc<Fragments>,
+    partition_router: Option<Arc<dyn PartitionRouter>>,
     avoid_trap_links: Arc<TrapLinksAvoidance>,
 }
 
@@ -43,8 +50,25 @@ impl Invariants {
             frontier: Arc::new(frontier),
             payloads: Arc::new(payloads),
             fragments: Arc::new(fragments),
+            partition_router: None,
             avoid_trap_links: Arc::new(TrapLinksAvoidance::default()),
         }
+    }
+
+    /// Attaches a Partition router built once per `partition_map_epoch`
+    /// (ADRs 0054 and 0140).
+    #[must_use]
+    pub(crate) fn with_partition_router(
+        mut self,
+        router: Option<Arc<dyn PartitionRouter>>,
+    ) -> Self {
+        self.partition_router = router;
+        self
+    }
+
+    /// The Partition router for this Partitioned crawl, if any.
+    pub(crate) fn partition_router(&self) -> Option<&Arc<dyn PartitionRouter>> {
+        self.partition_router.as_ref()
     }
 
     /// Replaces the crawl's trap-link avoidance settings.
@@ -52,7 +76,6 @@ impl Invariants {
         self.avoid_trap_links = Arc::new(avoid);
         self
     }
-
     /// The invariants of a crawl started under `settings` with its
     /// declared `labels`, their `fragments` and `avoid_trap_links`.
     ///
@@ -71,10 +94,30 @@ impl Invariants {
             Scope::of_settings(settings)?,
             Bounds::of_settings(settings),
         )?;
-        Ok(
-            Self::new(frontier, PayloadRules::of(settings, labels)?, fragments)
-                .with_avoid_trap_links(avoid_trap_links),
-        )
+        let invariants = Self::new(frontier, PayloadRules::of(settings, labels)?, fragments)
+            .with_avoid_trap_links(avoid_trap_links);
+        invariants.configure_continuous(settings);
+        Ok(invariants)
+    }
+
+    /// Applies Continuous-crawl growth settings (`crawl.continuous.merged_kept`
+    /// and `crawl.continuous.forget_after`, ADR 0139) to the Frontier's
+    /// invariants when `crawl.continuous.enabled` is on.
+    pub(crate) fn configure_continuous(&self, settings: &Resolved) {
+        if !settings.get::<bool>(&CRAWL_CONTINUOUS) {
+            return;
+        }
+        let merged_kept = settings
+            .value(&CRAWL_CONTINUOUS_MERGED_KEPT)
+            .as_u64()
+            .unwrap_or(CONTINUOUS_DEFAULT_MERGED_KEPT);
+        self.frontier
+            .cap_merged(usize::try_from(merged_kept).unwrap_or(usize::MAX));
+        if let Some(forget_after) = settings.get::<Option<Duration>>(&CRAWL_CONTINUOUS_FORGET_AFTER)
+        {
+            let ms = u64::try_from(forget_after.as_millis()).unwrap_or(u64::MAX);
+            self.frontier.set_forget_after_ms(ms);
+        }
     }
 
     /// The invariants the run file `connection` holds, as the Run resumes
@@ -103,6 +146,7 @@ impl Invariants {
         (run, state): (&RunIdentity, &RunState),
         beside: &[&'static str],
     ) {
+        self.frontier.bind_owner(run.owner().state_owner());
         let mut statements = goodfetch_frontier::admission_statements(&self.frontier);
         statements.extend_from_slice(beside);
         if let Err(error) = state.prepare(statements).await {

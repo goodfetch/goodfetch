@@ -10,21 +10,20 @@
 //! one over another, so a key's authority, caps and bounds read side by
 //! side.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::{Authority, Product, Setting, ValueKind};
-use goodfetch_protocol::entries::YIELDING;
+use goodfetch_protocol::entries::{PRESET_SOURCES, PresetSource, YIELDING};
 use goodfetch_protocol::governor::{THREAD_COUNT_SHAPE, ThreadCount};
 use goodfetch_protocol::page::EXTRACTOR_NAME_SHAPE;
+use goodfetch_protocol::plugin::hook::HOOKS;
+use goodfetch_protocol::plugin::settings::PLUGINS;
 use goodfetch_protocol::recipe::RecipeManifest;
-use goodfetch_protocol::run::durability::{
-    BATCH_THRESHOLD_SHAPE, BatchThreshold, durability_preset,
-};
+use goodfetch_protocol::run::durability::{BATCH_THRESHOLD_SHAPE, BatchThreshold};
 use goodfetch_protocol::run::{
-    RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES, RUN_STATE_DURABILITY,
-    RUN_STATE_MEMORY_BUDGET,
+    RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES, RUN_STATE_MEMORY_BUDGET,
 };
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{
@@ -36,9 +35,10 @@ use serde_json::Value;
 use super::error::SettingsError;
 use super::hosts;
 use super::keys::{self, Key};
-use super::values::{Given, Values, over};
+use super::values::{Given, Values, by_entry, check_plugin_entries, over};
 
-/// An Operator policy: what it sets, locks and caps.
+/// An Operator policy: what it sets, locks and caps, and its per-Group-member
+/// machine-specific settings (ADRs 0028 and 0055).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Policy {
     /// The values it sets.
@@ -47,6 +47,8 @@ pub struct Policy {
     pub lock: Values,
     /// Its caps on counts and durations.
     pub cap: Values,
+    /// Machine-specific settings scoped to named Group members (`[group_member.<name>]`).
+    pub group_members: BTreeMap<String, Values>,
     /// Its version, which the run report names.
     pub version: Option<String>,
     /// Its `[managed]` table, which marks it managed and names the install
@@ -177,6 +179,8 @@ pub struct Layers {
     pub operator_policy: Policy,
     /// User configuration.
     pub user_configuration: Values,
+    /// This Group member's own machine-specific settings (ADRs 0028 and 0055).
+    pub group_member: Values,
     /// Project configuration.
     pub project_configuration: Values,
     /// The Recipe, when the Run is one's.
@@ -198,6 +202,12 @@ pub struct Effective {
     pub value: Value,
     /// The layer that set it.
     pub layer: SettingsLayer,
+    /// For a setting whose layers set each entry on its own, as `plugins`
+    /// does, the layer that set each entry of its value.
+    pub entries: BTreeMap<String, SettingsLayer>,
+    /// Of those entries, the ones a Client acting for a model gave (ADR
+    /// 0092).
+    pub entries_for_model: BTreeSet<String>,
     /// For the run layer, where it came from.
     pub origin: Option<RunOrigin>,
     /// When a level's preset gave it, at `layer`, that level (ADR 0142).
@@ -246,6 +256,33 @@ impl Resolved {
     /// Run's Product honours it.
     pub fn effective(&self, setting: &Setting) -> Option<&Effective> {
         self.settings.get(setting.name)
+    }
+
+    /// The effective value of the setting named `name`, when the Product
+    /// honours it.
+    pub(crate) fn effective_named(&self, name: &str) -> Option<&Effective> {
+        self.settings.get(name)
+    }
+
+    /// Records a setting inherited from a higher scope (such as a Connection's
+    /// `sinks` on a Collie Run) that does not apply to this Run, so
+    /// `config.explain` lists it as unapplied / inactive (ADR 0103).
+    pub(crate) fn add_unapplied(&mut self, key: &'static str, unapplied: Unapplied) {
+        self.unapplied.insert(key, unapplied);
+    }
+
+    /// The layer that set the entry `entry` of `setting`, one whose layers
+    /// set each entry on its own, as `plugins` does; none for an entry no
+    /// layer set.
+    pub fn entry_layer(&self, setting: &Setting, entry: &str) -> Option<SettingsLayer> {
+        self.effective(setting)?.entries.get(entry).copied()
+    }
+
+    /// Whether a Client acting for a model gave the entry `entry` of
+    /// `setting`, as [`Self::entry_layer`] reads it (ADR 0092).
+    pub fn entry_for_model(&self, setting: &Setting, entry: &str) -> bool {
+        self.effective(setting)
+            .is_some_and(|effective| effective.entries_for_model.contains(entry))
     }
 
     /// Each `timeout.*` Duration setting the Product honours that resolves a
@@ -477,6 +514,7 @@ impl Resolved {
                 user_settable: effective.locked_by.is_none() && user_settable(key),
                 fixed_for_run: keys::fixed_for_run(key),
                 yields_to: self.yields_to(key, effective),
+                inactive: Vec::new(),
             })
             .chain(
                 self.unapplied
@@ -495,6 +533,7 @@ impl Resolved {
                         user_settable: false,
                         fixed_for_run: keys::fixed_for_run(key),
                         yields_to: None,
+                        inactive: Vec::new(),
                     }),
             )
             .filter(|setting| wanted(&setting.key))
@@ -504,6 +543,7 @@ impl Resolved {
             policy_version: self.policy_version.clone(),
             files,
             settings,
+            plugins: Vec::new(),
         }
     }
 
@@ -754,29 +794,32 @@ pub fn resolve(layers: &Layers, engine: Product, run: Product) -> Result<Resolve
         }
     }
     let honoured = |key: &Key| engine.contains(key.product) && run.contains(key.product);
-    let level = keys::find(RUN_STATE_DURABILITY.name)
-        .filter(honoured)
-        .map(|key| resolve_key(layers, key, None))
-        .transpose()?;
+    let mut preset_selectors: Vec<(PresetSource, Effective)> = Vec::new();
+    for source in PRESET_SOURCES {
+        if let Some(key) = keys::find(source.setting.name).filter(honoured) {
+            let effective = resolve_key(layers, key, None)?;
+            preset_selectors.push((source, effective));
+        }
+    }
     let mut settings = BTreeMap::new();
     for key in keys::all().filter(honoured) {
-        let effective = match &level {
-            Some(level) if key.setting.name == RUN_STATE_DURABILITY.name => level.clone(),
-            _ => resolve_key(
-                layers,
-                key,
-                level
-                    .as_ref()
-                    .and_then(|level| unfolded(level, key))
-                    .as_ref(),
-            )?,
+        let effective = if let Some((_, effective)) = preset_selectors
+            .iter()
+            .find(|(source, _)| source.setting.name == key.setting.name)
+        {
+            effective.clone()
+        } else {
+            let unfolded = preset_selectors
+                .iter()
+                .find_map(|(source, effective)| unfolded(*source, effective, key));
+            resolve_key(layers, key, unfolded.as_ref())?
         };
         settings.insert(key.setting.name, effective);
     }
     refuse_unbounded_memory(&settings)?;
     Ok(Resolved {
         settings,
-        unapplied: unapplied(layers),
+        unapplied: unapplied(layers, run),
         policy_version: layers.operator_policy.version.clone(),
         recipe_run: layers.recipe.is_some(),
         exposed: false,
@@ -832,13 +875,14 @@ fn explicit_layers(layers: &Layers) -> Vec<(SettingsLayer, &Values)> {
     explicit
 }
 
-fn unapplied(layers: &Layers) -> BTreeMap<&'static str, Unapplied> {
+fn unapplied(layers: &Layers, run: Product) -> BTreeMap<&'static str, Unapplied> {
     let policy = &layers.operator_policy;
     let mut unapplied = BTreeMap::new();
     for (layer, values) in [
         (SettingsLayer::OperatorPolicy, &policy.settings),
         (SettingsLayer::OperatorPolicy, &policy.lock),
         (SettingsLayer::UserConfiguration, &layers.user_configuration),
+        (SettingsLayer::GroupMember, &layers.group_member),
         (
             SettingsLayer::ProjectConfiguration,
             &layers.project_configuration,
@@ -853,6 +897,20 @@ fn unapplied(layers: &Layers) -> BTreeMap<&'static str, Unapplied> {
                     product: aside.product,
                 },
             );
+        }
+        for (name, value) in values.applied() {
+            if let Some(key) = keys::find(name)
+                && !run.contains(key.product)
+            {
+                unapplied.insert(
+                    name,
+                    Unapplied {
+                        value: value.clone(),
+                        layer,
+                        product: key.product,
+                    },
+                );
+            }
         }
     }
     unapplied
@@ -870,26 +928,26 @@ struct Unfolded {
     locked_by: Option<SettingsLayer>,
 }
 
-/// What `level`, the effective Durability level, gives `key`, when its
-/// preset sets that key.
-fn unfolded(level: &Effective, key: Key) -> Option<Unfolded> {
-    let name = level.value.as_str()?;
-    let preset = durability_preset(name)
+/// What `source`'s effective value `selector` gives `key`, when its preset
+/// sets that key.
+fn unfolded(source: PresetSource, selector: &Effective, key: Key) -> Option<Unfolded> {
+    let name = selector.value.as_str()?;
+    let preset = (source.values)(name)
         .iter()
         .find(|preset| preset.setting.name == key.setting.name)?;
     Some(Unfolded {
         preset: SettingPreset {
-            key: RUN_STATE_DURABILITY.name.to_owned(),
-            value: level.value.clone(),
+            key: source.setting.name.to_owned(),
+            value: selector.value.clone(),
         },
         value: (preset.value)(),
-        layer: level.layer,
+        layer: selector.layer,
         given: Given {
-            origin: level.origin,
-            for_model: level.for_model,
+            origin: selector.origin,
+            for_model: selector.for_model,
             run_authority: false,
         },
-        locked_by: level.locked_by,
+        locked_by: selector.locked_by,
     })
 }
 
@@ -944,6 +1002,19 @@ fn resolve_key(
             value,
             None,
         )?;
+    }
+    unfold(&mut state, key, unfolded, SettingsLayer::GroupMember)?;
+    if let Some(value) = layers.group_member.get(name) {
+        if !goodfetch_protocol::setting_scopes::group_member_sets(name) {
+            return Err(SettingsError::NotApplicable {
+                key: name.to_owned(),
+                layer: SettingsLayer::GroupMember,
+                fix: format!(
+                    "`{name}` is shared across the group: only machine-specific settings (local addresses, TLS files and browser paths) may be set at the group-member scope"
+                ),
+            });
+        }
+        take(&mut state, key, SettingsLayer::GroupMember, value, None)?;
     }
     unfold(
         &mut state,
@@ -1013,6 +1084,8 @@ impl State {
             effective: Effective {
                 value: default.clone(),
                 layer: SettingsLayer::Default,
+                entries: BTreeMap::new(),
+                entries_for_model: BTreeSet::new(),
                 origin: None,
                 preset,
                 for_model: false,
@@ -1181,11 +1254,58 @@ fn take(
             format!("give `{name}` a value within the Recipe's bounds"),
         ));
     }
-    state.effective.value = over(key.setting, &state.effective.value, value);
+    let effective = &mut state.effective;
+    if !(by_entry(key.setting) && effective.value.is_object()) {
+        effective.entries.clear();
+        effective.entries_for_model.clear();
+    }
+    if by_entry(key.setting)
+        && let Value::Object(nearer) = value
+    {
+        for entry in nearer.keys() {
+            effective.entries.insert(entry.clone(), layer);
+            if given.for_model {
+                effective.entries_for_model.insert(entry.clone());
+            } else {
+                effective.entries_for_model.remove(entry);
+            }
+        }
+    }
+    let next = over(key.setting, &state.effective.value, value);
+    if name == HOOKS.name {
+        check_duplicate_hooks(&next)?;
+    }
+    state.effective.value = next;
     state.effective.layer = layer;
     state.effective.origin = given.origin;
     state.effective.preset = None;
     state.effective.for_model = given.for_model;
+    Ok(())
+}
+
+/// Refuses a `hooks` list containing two entries with the same `name`
+/// (ADRs 0088 and 0104; issue 954).
+fn check_duplicate_hooks(value: &Value) -> Result<(), SettingsError> {
+    let Some(entries) = value.as_array() else {
+        return Ok(());
+    };
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        let Some(hook) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !seen.insert(hook) {
+            let stage = entry
+                .get("stage")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            return Err(SettingsError::HookDuplicate {
+                hook: hook.to_owned(),
+                stage,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1210,6 +1330,7 @@ fn only_in(setting: &Setting, layer: SettingsLayer) -> Result<(), SettingsError>
             &[
                 SettingsLayer::OperatorPolicy,
                 SettingsLayer::UserConfiguration,
+                SettingsLayer::GroupMember,
             ],
             "user configuration or an Operator policy",
         ),
@@ -1269,6 +1390,9 @@ fn authority(
     refused: &dyn Fn(SettingLimit, String) -> SettingsError,
 ) -> Result<(), SettingsError> {
     let name = key.setting.name;
+    if name == PLUGINS.name && layer != SettingsLayer::OperatorPolicy {
+        check_plugin_entries(value, layer)?;
+    }
     let for_model = given.for_model;
     let above_configuration =
         given.run_authority || matches!(layer, SettingsLayer::Recipe | SettingsLayer::Run);

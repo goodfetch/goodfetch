@@ -9,8 +9,11 @@ Usage: goodfetch-foxhound [OPTIONS] <COMMAND>
 
 Commands:
   browser          Manages the browser builds this version pins in the Browser cache
+  browser-host     Runs a Browser host beside its browser to serve a Session for an engine
   audit            Exports and verifies the user's Audit log
   certs            Lists, accepts and forgets the certificate pins of the user's known-certificates store
+  identity         Lists, imports, deletes and exports Saved identities in this Product major's encrypted store
+  plugin           Installs Plugins into the Plugin store and pins them in the Plugin lockfile
   config           Shows the settings and where each value comes from
   doctor           Checks the installation: Goodfetch home, the installed executables, the Daemon, the version it runs and the browser build a Run launches, with a fix for each finding not in order, and writes a bug-report file to attach to an issue, which it sends nowhere. Exits 0 whatever it finds
   init             Writes a starter project this executable carries, which runs and tests itself, in TypeScript, Python or Rust, or deployment files for a Supported target with `--deploy`, never replacing a file already there
@@ -22,6 +25,7 @@ Commands:
   skill            Installs the agent skills this executable carries for a coding agent
   usage            Shows, sets and raises the Limits of the user's Usage ledger, which hold every engine of the user
   upgrade-files    Gives this executable's major its own copy of an older major's settings, Operator policy, Run index and runs in Goodfetch home, never changing the older major's files
+  auth             Obtains OAuth tokens for a Sink destination through a loopback browser flow, stores them as a Secret reference, and prints the reference
   cache            Calls the catalog's `cache` operations
   engine           Calls the catalog's `engine` operations
   events           Calls the catalog's `events` operations
@@ -36,6 +40,7 @@ Commands:
   key-value-store  Calls the catalog's `key_value_store` operations
   sample           Calls the catalog's `sample` operations
   schedule         Calls the catalog's `schedule` operations
+  group            Calls the catalog's `group` operations
   crawl            Calls the catalog's `crawl` operations
   dataset          Calls the catalog's `dataset` operations
   sink             Calls the catalog's `sink` operations
@@ -82,7 +87,7 @@ Downloads the builds this version pins into the Browser cache (`GOODFETCH_BROWSE
 Usage: goodfetch-foxhound browser install [OPTIONS] [NAMES]...
 
 Arguments:
-  [NAMES]...  The builds to download, by the name they are pinned under [possible values: chrome-for-testing, chrome-headless-shell]
+  [NAMES]...  The builds to download, by the name they are pinned under [possible values: chrome-for-testing, chrome-headless-shell, proving-ground]
 
 Options:
       --json          Prints the result as JSON
@@ -99,6 +104,19 @@ Options:
       --json          Prints the result as JSON
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help          Print help
+
+$ goodfetch-foxhound browser-host --help
+Runs a Browser host beside its browser to serve a Session for an engine
+
+Usage: goodfetch-foxhound browser-host [OPTIONS] --token-file <PATH>
+
+Options:
+      --listen <ADDRESS>      Address to listen on (`host:port`, `ws://...`, or `wss://...`). Serves one Session, wipes its profile, and exits
+      --connect <ENGINE_URL>  Engine URL to connect out to (`ws://...` or `wss://...`)
+      --token-file <PATH>     Path to the file containing the shared authentication token
+      --allow-raw-cdp         Enable the scoped raw CDP lending endpoint (`page.lend()`) on hosted pages
+      --color <WHEN>          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                  Print help
 
 $ goodfetch-foxhound audit --help
 Exports and verifies the user's Audit log
@@ -191,6 +209,305 @@ Options:
       --json          Refused: a person answers at a terminal, never under `--json`
       --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
       --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound identity --help
+Lists, imports, deletes and exports Saved identities in this Product major's encrypted store
+
+Usage: goodfetch-foxhound identity [OPTIONS] <COMMAND>
+
+Commands:
+  list    Lists every non-expired Saved identity in this Product major's store, with its metadata and domains (never secret values)
+  import  Imports cookies and storage from a file, Cookie header, or JSON source into this Product major's encrypted Saved identity store
+  delete  Deletes the named Saved identity from this Product major's store, wiping its encrypted secret fields and recording the deletion in the Audit log
+  export  Exports the named Saved identity as an `age`-encrypted `session-export` bundle (default), or as clear-text Playwright `storageState` when `--format storage-state` is confirmed by a person at a terminal
+
+Options:
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound identity list --help
+Lists every non-expired Saved identity in this Product major's store, with its metadata and domains (never secret values)
+
+Usage: goodfetch-foxhound identity list [OPTIONS]
+
+Options:
+      --json          Prints the list as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound identity import --help
+Imports cookies and storage from a file, Cookie header, or JSON source into this Product major's encrypted Saved identity store
+
+Usage: goodfetch-foxhound identity import [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The name under which to keep the Saved identity
+
+Options:
+      --file <PATH>
+          Path to a Playwright `storageState`, Netscape `cookies.txt`, CDP cookie JSON array, or `age`-encrypted `session-export` bundle
+      --format <FORMAT>
+          Overrides automatic format detection for `--file` [possible values: storage_state, cookies_txt, cdp_cookies, session_export]
+      --key <KEY>
+          Secret reference of the `age` identity or passphrase opening a `session_export` bundle
+      --cookie-header <COOKIE_HEADER>
+          Raw `Cookie:` header value to import for `--domain`
+      --browser <BROWSER>
+          Installed browser family to import from (`chrome`, `edge`, `brave`, `chromium`, `firefox`, `safari`) [possible values: chrome, edge, brave, chromium, firefox, safari]
+      --profile-dir <DIR>
+          Non-default user data directory for `--browser`
+      --chromium-profile <CHROMIUM_PROFILE>
+          Chromium-family profile folder inside the user data directory (for example `Default` or `Profile 1`)
+      --color <WHEN>
+          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --executable <PATH>
+          Explicit path to the installed browser executable for `--browser`
+      --domain <DOMAINS>
+          Domain filter (or target domain for `--cookie-header`). Repeat to include several domains
+      --source <SOURCE>
+          Raw `session.source` JSON object, in place of `--file` / `--cookie-header` / `--browser`
+      --access-mode <ACCESS_MODE>
+          Access mode to bind (`standard` by default, or `stealth`) [possible values: standard, stealth]
+      --locale <LOCALE>
+          BCP 47 locale (language) of the imported identity
+      --timezone-id <TIMEZONE_ID>
+          IANA time zone ID of the imported identity
+      --proxy-server <PROXY_SERVER>
+          Proxy server (`scheme://host:port`, without credentials) to bind
+      --proxy-country <PROXY_COUNTRY>
+          ISO 3166-1 alpha-2 country code of the proxy binding
+      --proxy-kind <PROXY_KIND>
+          Proxy kind of the proxy binding (`datacenter`, `isp`, `residential`, `mobile`) [possible values: datacenter, isp, residential, mobile]
+      --json
+          Prints the saved metadata as JSON
+      --attached
+          Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon
+          Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help
+          Print help
+
+$ goodfetch-foxhound identity delete --help
+Deletes the named Saved identity from this Product major's store, wiping its encrypted secret fields and recording the deletion in the Audit log
+
+Usage: goodfetch-foxhound identity delete [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The Saved identity's name to delete
+
+Options:
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound identity export --help
+Exports the named Saved identity as an `age`-encrypted `session-export` bundle (default), or as clear-text Playwright `storageState` when `--format storage-state` is confirmed by a person at a terminal
+
+Usage: goodfetch-foxhound identity export [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+          The Saved identity's name to export
+
+Options:
+      --format <FORMAT>
+          Export format: `bundle` (`age`-encrypted, default) or `storage-state` (clear text, person-only at a terminal)
+
+          Possible values:
+          - bundle:        Encrypted `age` `session-export` bundle (default, safe for scripts and CI)
+          - storage-state: Clear-text Playwright 1.64 `storageState` JSON (person-only at a terminal)
+          
+          [default: bundle]
+
+      --to-public-key <AGE_PUBLIC_KEY>
+          `age` public key (`age1…`) to encrypt a `bundle` export to
+
+      --passphrase <SECRET_REF>
+          Secret reference whose value is the passphrase for a `bundle` export
+
+      --out <PATH>
+          Destination file path (mode `0600` on Unix); prints to stdout when omitted
+
+      --json
+          Prints the result as JSON (refused for `--format storage-state`)
+
+      --attached
+          Runs the call on an Attached engine in this process, even when a Daemon runs
+
+      --color <WHEN>
+          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty
+          
+          [default: auto]
+          [possible values: auto, always, never]
+
+      --daemon
+          Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+$ goodfetch-foxhound plugin --help
+Installs Plugins into the Plugin store and pins them in the Plugin lockfile
+
+Usage: goodfetch-foxhound plugin [OPTIONS] <COMMAND>
+
+Commands:
+  search  Searches the local signed Plugin index, returning each matching Plugin's name, OCI reference, pinned digest, kinds, signer identity, origin and conformance results so users choose a Plugin by what it has proved. Available on every surface
+  list    Lists every Plugin installed in the shared Plugin store with its kinds, digest, signer, network level, approvals, conformance results and `settings_schema`, marking Plugins of a kind the running Product lacks (`available_in_product: false`, `unsupported_kinds`) without deleting them. Available on every surface
+  add     Installs a Plugin from its OCI reference, `<registry>/<repository>@sha256:<hex>`, and pins its digest in the Plugin lockfile beside the project's configuration: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+  index   Manages the local signed Plugin index (for air-gapped hosts)
+  remove  Removes an installed Plugin from the Plugin store, its lockfile entry and its approvals in the Operator policy: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+  update  Updates an installed Plugin to a new digest-pinned release after printing the new digest, signer and permission diff once: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+  setup   Installs the host's attested confinement helper (`goodfetch-sandbox` and its AppArmor profile on Ubuntu 23.10+, or `goodfetch-filter-broker` and its Windows service on Windows) after verifying its Sigstore provenance attestation: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+  test    Runs a Plugin kind's embedded conformance suite against a process Plugin and prints the conformance result document (ADRs 0033, 0043 and 0094)
+
+Options:
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound plugin search --help
+Searches the local signed Plugin index, returning each matching Plugin's name, OCI reference, pinned digest, kinds, signer identity, origin and conformance results so users choose a Plugin by what it has proved. Available on every surface
+
+Usage: goodfetch-foxhound plugin search [OPTIONS]
+
+Options:
+      --kind <KIND>    Optional filter restricting results to Plugins implementing this kind
+      --query <QUERY>  Optional case-insensitive text query matching a Plugin's name, kinds or signer identity; omitted lists every Plugin in the index
+      --json           Prints the result as JSON
+      --attached       Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon         Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>   When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help           Print help
+
+$ goodfetch-foxhound plugin list --help
+Lists every Plugin installed in the shared Plugin store with its kinds, digest, signer, network level, approvals, conformance results and `settings_schema`, marking Plugins of a kind the running Product lacks (`available_in_product: false`, `unsupported_kinds`) without deleting them. Available on every surface
+
+Usage: goodfetch-foxhound plugin list [OPTIONS]
+
+Options:
+      --project <PROJECT>  The project configuration the Client found, layer 3 (ADR 0083): used to read the project's lockfile and settings when present
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help               Print help
+
+$ goodfetch-foxhound plugin add --help
+Installs a Plugin from its OCI reference, `<registry>/<repository>@sha256:<hex>`, and pins its digest in the Plugin lockfile beside the project's configuration: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Usage: goodfetch-foxhound plugin add [OPTIONS] <REFERENCE>
+
+Arguments:
+  <REFERENCE>  The Plugin's OCI reference, pinned by its image index's digest
+
+Options:
+      --json          Refused: a person answers at a terminal, never under `--json`
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound plugin index --help
+Manages the local signed Plugin index (for air-gapped hosts)
+
+Usage: goodfetch-foxhound plugin index [OPTIONS] <COMMAND>
+
+Commands:
+  import  Imports a fresh signed Plugin index verified offline against the bundled trust root: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Options:
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound plugin index import --help
+Imports a fresh signed Plugin index verified offline against the bundled trust root: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Usage: goodfetch-foxhound plugin index import [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  Path to the signed Plugin index JSON file
+
+Options:
+      --json          Refused: a person answers at a terminal, never under `--json`
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound plugin remove --help
+Removes an installed Plugin from the Plugin store, its lockfile entry and its approvals in the Operator policy: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Usage: goodfetch-foxhound plugin remove [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The name of the Plugin to remove
+
+Options:
+      --json          Refused: a person answers at a terminal, never under `--json`
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound plugin update --help
+Updates an installed Plugin to a new digest-pinned release after printing the new digest, signer and permission diff once: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Usage: goodfetch-foxhound plugin update [OPTIONS] <REFERENCE>
+
+Arguments:
+  <REFERENCE>  The target OCI reference (`<registry>/<repository>@sha256:<hex>`) or Plugin name listed in the Plugin index
+
+Options:
+      --json          Refused: a person answers at a terminal, never under `--json`
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound plugin setup --help
+Installs the host's attested confinement helper (`goodfetch-sandbox` and its AppArmor profile on Ubuntu 23.10+, or `goodfetch-filter-broker` and its Windows service on Windows) after verifying its Sigstore provenance attestation: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Usage: goodfetch-foxhound plugin setup [OPTIONS] --helper <HELPER> --attestation <ATTESTATION>
+
+Options:
+      --helper <HELPER>
+          Path to the confinement helper executable (`goodfetch-sandbox` on Linux or `goodfetch-filter-broker.exe` on Windows) to verify and install
+      --attestation <ATTESTATION>
+          Path to the Sigstore provenance attestation JSON for `--helper`
+      --profile <PROFILE>
+          Optional path to a Linux AppArmor profile to verify and install alongside `goodfetch-sandbox`
+      --profile-attestation <PROFILE_ATTESTATION>
+          Path to the Sigstore provenance attestation JSON for `--profile`
+      --json
+          Refused: a person answers at a terminal, never under `--json`
+      --attached
+          Runs the call on an Attached engine in this process, even when a Daemon runs
+      --color <WHEN>
+          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon
+          Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help
+          Print help
+
+$ goodfetch-foxhound plugin test --help
+Runs a Plugin kind's embedded conformance suite against a process Plugin and prints the conformance result document (ADRs 0033, 0043 and 0094)
+
+Usage: goodfetch-foxhound plugin test [OPTIONS] <TARGET> [-- <ARGUMENTS>...]
+
+Arguments:
+  <TARGET>        Installed Plugin name in the Plugin store, or path to a local Plugin bundle folder or `goodfetch-plugin.json` manifest file
+  [ARGUMENTS]...  Optional extra arguments passed to the Plugin executable
+
+Options:
+      --kind <KIND>   Plugin kind whose suite to run (inferred when the manifest declares a single kind)
+      --out <OUT>     Optional path where the conformance result document JSON is written
+      --json          Prints the conformance result document as JSON
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help          Print help
 
@@ -394,7 +711,8 @@ Arguments for the `mcp` command
 Usage: goodfetch-foxhound mcp [OPTIONS]
 
 Options:
-      --profile <NAME>    Tool profile to serve (`browser`, `agent`, `run`, `code` or `full`). Overrides `mcp.profile` (`browser` by default) [possible values: browser, agent, run, code, full]
+      --profile <NAME>    Tool profile to serve (overrides `mcp.profile`)
+      --code-mode         Enable Code mode (`code_mode_run`) alongside the active profile, with `goodfetch://code-mode/declarations` trimmed strictly to that profile
       --http [<ADDRESS>]  Serve MCP over Streamable HTTP instead of stdio, binding `ADDRESS` (`127.0.0.1:0` by default). Prints one `{ address, token }` JSON record on stdout before serving
       --attached          Runs the call on an Attached engine in this process, even when a Daemon runs
       --daemon            Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
@@ -478,6 +796,8 @@ Usage: goodfetch-foxhound recipe start [OPTIONS] --recipe <RECIPE>
 Options:
       --detached
           Whether the Run outlives the program (ADR 0102): closing its value then frees only the value, `run.finish` waits for its end and `run.stop` stops it
+      --group-member <GROUP_MEMBER>
+          Optional Group member pin in a Daemon group (ADR 0055)
       --limit <KIND=AMOUNT>
           Holds the Run to AMOUNT of the Usage kind KIND: a count, such as `requests=500`, or a price with its currency, such as `paid_fetch=0.50USD`; repeatable, and a start that names the Run again only lowers a Limit
       --project <PROJECT>
@@ -486,10 +806,10 @@ Options:
           The Recipe: an installed Recipe's name, or the path to its manifest
       --recording <RECORDING>
           The Response recording the Run replays or records (ADR 0105)
-      --recording-bytes <RECORDING_BYTES>
-          The Response recording's bytes in Base64, when the SDK read the file on the program's machine for `mode: "replay"` (ADR 0105); empty string for a test engine's empty replay recording
       --color <WHEN>
           When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --recording-bytes <RECORDING_BYTES>
+          The Response recording's bytes in Base64, when the SDK read the file on the program's machine for `mode: "replay"` (ADR 0105); empty string for a test engine's empty replay recording
       --run-id <RUN_ID>
           The Run's ID, as `run.start`'s
       --set <KEY=VALUE>
@@ -529,6 +849,7 @@ Usage: goodfetch-foxhound runs [OPTIONS] <COMMAND>
 
 Commands:
   reindex  Rebuilds the Run index from the run folders: the configured locations and the given paths. A run it does not find stays listed as missing; a run discarded on purpose stays erased
+  adopt    Brings checkpointed Runs from a removed Group member's kept volume into another Group member of the Daemon group (ADR 0055)
 
 Options:
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
@@ -546,6 +867,20 @@ Options:
       --json          Prints the result as JSON
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help          Print help
+
+$ goodfetch-foxhound runs adopt --help
+Brings checkpointed Runs from a removed Group member's kept volume into another Group member of the Daemon group (ADR 0055)
+
+Usage: goodfetch-foxhound runs adopt [OPTIONS] [PATHS]...
+
+Arguments:
+  [PATHS]...  Kept Run folders, or folders of Run folders, to adopt
+
+Options:
+      --from-member <FROM_MEMBER>  Group member name the kept volume belonged to, when known
+      --json                       Prints the result as JSON
+      --color <WHEN>               When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                       Print help
 
 $ goodfetch-foxhound skill --help
 Installs the agent skills this executable carries for a coding agent
@@ -645,6 +980,56 @@ Options:
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help          Print help
 
+$ goodfetch-foxhound auth --help
+Obtains OAuth tokens for a Sink destination through a loopback browser flow, stores them as a Secret reference, and prints the reference
+
+Usage: goodfetch-foxhound auth [OPTIONS] <PROVIDER>
+
+Arguments:
+  <PROVIDER>
+          OAuth provider / Sink destination name (e.g. `google`, `dropbox`, `onedrive`, `box`, `airtable`, `notion`, or a custom name)
+
+Options:
+      --client-id <ID>
+          OAuth client ID (bring-your-own OAuth client)
+
+      --client-secret <SECRET_REF>
+          Optional Secret reference holding the OAuth client secret (`env:NAME`, `secretfile:...`)
+
+      --authorize-url <URL>
+          Authorization endpoint URL (overrides the provider's default)
+
+      --token-url <URL>
+          Token endpoint URL (overrides the provider's default)
+
+      --scope <SCOPE>
+          Space-separated OAuth scopes (overrides the provider's default)
+
+      --secret-provider <STORE>
+          Writable Secret provider to store the token in (`auto`, `keychain`, `secretfile`)
+
+          Possible values:
+          - auto:       OS keychain when available, falling back to `secretfile:` in Goodfetch home
+          - keychain:   OS keychain (`keychain:goodfetch/<name>`)
+          - secretfile: Encrypted local file (`secretfile:<name>`)
+          
+          [default: auto]
+
+      --color <WHEN>
+          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty
+          
+          [default: auto]
+          [possible values: auto, always, never]
+
+      --secret-name <NAME>
+          Secret name suffix (defaults to `oauth-<provider>`)
+
+      --json
+          Refused with `person_required`: `auth` runs only interactively on a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
+
 $ goodfetch-foxhound cache --help
 Calls the catalog's `cache` operations
 
@@ -743,14 +1128,15 @@ Subscribes to the engine's events. The call stays in flight, sending its events 
 Usage: goodfetch-foxhound events subscribe [OPTIONS] --follow
 
 Options:
-      --follow         Prints what the call sends as it arrives, until it ends
-      --after <AFTER>  The last event the Client read, `{engine_instance, position}`: the subscription resumes after it, or starts with `events.resync` when the engine no longer holds it or another engine instance gave it, as after a Daemon restart. Absent, it starts with the next event
-      --system-info    Whether it also takes `engine.system_info`, the Resource governor's periodic readings; false by default, so a subscription that reads only what changes sees no periodic event
-      --json           Prints what the call sends as one JSON object per line
-      --attached       Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon         Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-      --color <WHEN>   When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-  -h, --help           Print help
+      --follow           Prints what the call sends as it arrives, until it ends
+      --after <AFTER>    The last event the Client read, `{engine_instance, position}`: the subscription resumes after it, or starts with `events.resync` when the engine no longer holds it or another engine instance gave it, as after a Daemon restart. Absent, it starts with the next event
+      --run-id <RUN_ID>  The Run whose events are subscribed to in a Daemon group (ADR 0055): when another Group member owns it, the stream redirects to its `daemon.advertise_url` when set or forwards over the peer link
+      --system-info      Whether it also takes `engine.system_info`, the Resource governor's periodic readings; false by default, so a subscription that reads only what changes sees no periodic event
+      --json             Prints what the call sends as one JSON object per line
+      --attached         Runs the call on an Attached engine in this process, even when a Daemon runs
+      --color <WHEN>     When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon           Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help             Print help
 
 $ goodfetch-foxhound notification --help
 Calls the catalog's `notification` operations
@@ -803,7 +1189,7 @@ Commands:
   new-session       Opens a Session of the Run's own: its own browser context, with its own cookies, storage, identity and proxy, sharing the Run's browser process, so two Sessions of a Run never share a login. It opens from `source`, or else from the Run's `session.source`, or fresh; `session.source` in its own `settings` is refused with `setting_not_applicable`. The Run's first Session launches its browser, so a missing browser build raises its code from this call
   start             Starts a Run its program drives, and answers once it is started. A Run ID names the Run for good, and a start under one acts on what the Run index holds (ADR 0102): no such Run begins it, `new`; an interrupted Run, stopped, failed, or running with no live writer, resumes from its committed state at the next run epoch, `resumed`, as `run.resume` does; a finished Run is answered as it ended with no handler called, `ended`. A Run live with a writer, in this engine or another, fails with `run_in_use`; a Run started with other inputs or by another caller with `run_conflict` listing each difference; a Run the Run index lists whose state is missing or unreadable with `run_state_unavailable`, never starting afresh
   finish            Lets a Run finish and answers its Run report: a Run its program drives ends at once, `finished` and `complete`; a crawl ends once its work items are done, and a keep-alive crawl (`crawl.keep_alive`), which waits for new work while nothing is left, ends once this call lets it and its work items are done. A Run something stopped first answers its report saying `stopped`. A Run that ended `failed` fails the call with the error that failed it, and a write at its end that failed, such as its Plan file's, with that write's error. Cancelling the call, or its `timeout` passing, which fails it with `deadline_exceeded`, ends only the wait
-  stop              Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. The wait is bounded by `timeout.close`, or the call's `timeout`: past it, the call fails with `deadline_exceeded` and the Run still stops at its next safe point. A Run that ended `failed` fails the call as `run.finish` does
+  stop              Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does
   abort             Stops a Run at its next safe point, `stopped` and `incomplete`: no attempt in flight commits, and its work items return to pending. Answers its Run report; an ended Run's report is answered as it is. A Run whose engine died is stopped by this engine, which takes its writer role at the next run epoch; a Run another engine writes is stopped by that engine, the owner the Run index names
   usage             Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage
   progress          Reads a Run's progress: what it does and why it waits. Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, so values in between are coalesced. The value whose `last` is true ends the sequence: the Run ended, and its `lifecycle` and `stop_reason` say how, or no engine works it (`writer: none`) until a start with its Run ID resumes it. A Run another engine works is read through that engine, the owner the Run index names, and one no engine works from its committed state; a read never takes the Run's writer lock. A Run ID the Run index does not list fails with `run_not_found`
@@ -822,6 +1208,7 @@ Commands:
   failed-requests   Reads from a crawl's committed state the requests whose latest outcome is `failed`, and with `blocked` also `blocked`, each with that outcome: exactly those `run.retry_failed` re-admits with the same option. A skip is a decision and is never listed
   retry-failed      Re-admits, in the same Run and its Datasets, every request of a crawl whose latest outcome is `failed`, and with `blocked` also `blocked`: exactly those `run.failed_requests` lists with the same option. Each keeps its ID, Label, Payload and depth; its attempts count on, with a fresh `crawl.retry.max`. A skip is a decision and is never re-admitted. It answers how many it re-admitted, 0 when there was nothing to retry. On a crawl this engine runs, the requests join its work at once, unless the crawl is already ending its Run: the call then waits for that end and re-admits them as on an ended Run. On an ended Run with requests to retry, the Run returns to `running` under `settings`, as a resume does, its Verdict and Completeness given anew when it ends, and the calling Connection serves its handlers. A Run with no writer that has not ended fails with `run_interrupted`: resume it first. A request to retry whose Label the crawl no longer declares, which a resume may drop, fails the call with `label_unknown`, naming that Label and those declared, and nothing is re-admitted: on an ended Run, against the Labels its latest start declared, before the Run returns to `running`. It is not sent again after a lost Connection, which fails it with `connection_lost`: `run.failed_requests` then lists the requests still to retry
   rejected-records  Reads one Dataset's rejection table from a crawl's committed state: each Record rejected rather than committed, numbered from 1 in commit order, with the Record as JSON, the reason, each issue's path, the Hook when one rejected it, and the request's ID and URL. It starts at the first entry, or after `after`, the number a reader last handled. While the Run is live and nothing follows, it waits for the next commit; a page says `ended` once the Run has ended, or has no live writer, and no entry follows. With `through`, such as the `rejected` count `dataset.list` answers, it reads no entry numbered past it and never waits, a live Run's included: a page says `ended` once it reaches that number or has read every committed entry. A reader never slows the Run. A Dataset the crawl does not declare fails with `dataset_unknown`
+  report-so-far     Reads a Continuous crawl's report while it runs: its Lifecycle, Usage, Learned rules, Sinks, warnings and Freshness, built from the same parts as the Run report, with no Verdict and no Completeness. A Run another engine works is read through that engine, and one no engine works from its committed state, never taking its writer lock. On a Run that is not a Continuous crawl, fails with `run_not_continuous`; on a Run ID the Run index does not list, fails with `run_not_found`
   erase             Erases matching Records, Baseline rows, Checkpoint fields and Response cache entries of a run no engine runs, once you answer yes
 
 Options:
@@ -871,6 +1258,8 @@ Usage: goodfetch-foxhound run start [OPTIONS]
 Options:
       --accept-plugin-change <ACCEPT_PLUGIN_CHANGE>
           The third-party Plugins, by name, whose changed digest a start that resumes the Run accepts (ADR 0033), where it would otherwise refuse the resume
+      --group-member <GROUP_MEMBER>
+          Optional Group member pin in a Daemon group (ADR 0055): the Lead Daemon places the Run on this named Group member when eligible
       --limit <KIND=AMOUNT>
           Holds the Run to AMOUNT of the Usage kind KIND: a count, such as `requests=500`, or a price with its currency, such as `paid_fetch=0.50USD`; repeatable, and a start that names the Run again only lowers a Limit
       --plan <PLAN>
@@ -879,10 +1268,10 @@ Options:
           The project configuration the Client found, layer 3 (ADR 0083)
       --recording <RECORDING>
           The Response recording the Run replays or records (ADR 0105): an input of the Run, as `plan` is
-      --recording-bytes <RECORDING_BYTES>
-          The Response recording's bytes in Base64, when the SDK read the file on the program's machine for `mode: "replay"` (ADR 0105); empty string for a test engine's empty replay recording
       --color <WHEN>
           When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --recording-bytes <RECORDING_BYTES>
+          The Response recording's bytes in Base64, when the SDK read the file on the program's machine for `mode: "replay"` (ADR 0105); empty string for a test engine's empty replay recording
       --run-id <RUN_ID>
           The Run's ID; the engine generates a lowercase ULID when it is absent. An existing ID reaches that Run when the caller and the inputs match, as `run.start` says, and fails with `run_conflict` otherwise
       --set <KEY=VALUE>
@@ -920,7 +1309,7 @@ Options:
   -h, --help                Print help
 
 $ goodfetch-foxhound run stop --help
-Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. The wait is bounded by `timeout.close`, or the call's `timeout`: past it, the call fails with `deadline_exceeded` and the Run still stops at its next safe point. A Run that ended `failed` fails the call as `run.finish` does
+Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does
 
 Usage: goodfetch-foxhound run stop [OPTIONS] <RUN_ID>
 
@@ -1036,7 +1425,7 @@ Arguments:
   <RUN_ID>  The Run's ID
 
 Options:
-      --location <LOCATION>  Where to write the Checkpoint, a path on the engine's machine; by default where the engine keeps the Run's Checkpoints, its own folder. The catalog's caller alone gives it, such as Goodfetch Cloud: an SDK's `checkpoint()` takes no path, which would break on a Daemon or Goodfetch Cloud (ADR 0102)
+      --location <LOCATION>  Where to write the Checkpoint, a path on the engine's machine or an object-storage URL (`s3://`, `gs://`, `az://`); by default where the engine keeps the Run's Checkpoints, its own folder. The catalog's caller alone gives it, such as Goodfetch Cloud: an SDK's `checkpoint()` takes no path, which would break on a Daemon or Goodfetch Cloud (ADR 0102)
       --json                 Prints the result as JSON
       --attached             Runs the call on an Attached engine in this process, even when a Daemon runs
       --daemon               Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
@@ -1068,7 +1457,7 @@ Arguments:
   <RUN_ID>  The Run's ID
 
 Options:
-      --location <LOCATION>  Where to write the Checkpoint the Run is resumed from, a path on the engine's machine; by default where the engine keeps the Run's Checkpoints, its own folder
+      --location <LOCATION>  Where to write the Checkpoint the Run is resumed from, a path on the engine's machine or an object-storage URL (`s3://`, `gs://`, `az://`); by default where the engine keeps the Run's Checkpoints, its own folder
       --json                 Prints the result as JSON
       --attached             Runs the call on an Attached engine in this process, even when a Daemon runs
       --daemon               Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
@@ -1085,16 +1474,17 @@ Arguments:
   <RUN_ID>  The Run's ID
 
 Options:
-      --checkpoint <CHECKPOINT>  A Checkpoint to resume from, a path on the engine's machine, which becomes the Run's state in this engine's run folder; by default the Run resumes from its run file on this machine
-      --project <PROJECT>        The project configuration the Client found, layer 3 (ADR 0083)
-      --rollback                 Whether a `checkpoint` behind the Run's run file on this machine, or given where that file cannot be read, replaces it all the same, rolling the Run back to the Checkpoint, as the Audit log records; by default such a Checkpoint is refused, with `checkpoint_behind` or the error the file's read gave. Without `checkpoint` it changes nothing
-      --set <KEY=VALUE>          Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
-      --settings <FILE|->        Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
-      --json                     Prints the result as JSON
-      --attached                 Runs the call on an Attached engine in this process, even when a Daemon runs
-      --color <WHEN>             When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-      --daemon                   Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-  -h, --help                     Print help
+      --checkpoint <CHECKPOINT>      A Checkpoint to resume from, a path on the engine's machine or an object-storage URL (`s3://`, `gs://`, `az://`), which becomes the Run's state in this engine's run folder; by default the Run resumes from its run file on this machine
+      --group-member <GROUP_MEMBER>  Optional Group member pin in a Daemon group (ADR 0055)
+      --project <PROJECT>            The project configuration the Client found, layer 3 (ADR 0083)
+      --rollback                     Whether a `checkpoint` behind the Run's run file on this machine, or given where that file cannot be read, replaces it all the same, rolling the Run back to the Checkpoint, as the Audit log records; by default such a Checkpoint is refused, with `checkpoint_behind` or the error the file's read gave. Without `checkpoint` it changes nothing
+      --set <KEY=VALUE>              Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
+      --settings <FILE|->            Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
+      --color <WHEN>                 When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --json                         Prints the result as JSON
+      --attached                     Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon                       Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help                         Print help
 
 $ goodfetch-foxhound run seeds --help
 Lists each seed's answer, in the order the crawl's start gave them, as the Frontier answered it when the Run began: added, with its crawl request's ID and its URL as parsed, or not added, with its reason (`duplicate`, `domain_policy`, `unsupported_scheme`, `invalid_url` or a cap's name). A relative seed is `invalid_url`, since nothing gives it a base. So a crawl that does nothing says why. Read from the Run's committed state, so it works on a Run no program holds
@@ -1261,6 +1651,21 @@ Options:
       --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
   -h, --help               Print help
 
+$ goodfetch-foxhound run report-so-far --help
+Reads a Continuous crawl's report while it runs: its Lifecycle, Usage, Learned rules, Sinks, warnings and Freshness, built from the same parts as the Run report, with no Verdict and no Completeness. A Run another engine works is read through that engine, and one no engine works from its committed state, never taking its writer lock. On a Run that is not a Continuous crawl, fails with `run_not_continuous`; on a Run ID the Run index does not list, fails with `run_not_found`
+
+Usage: goodfetch-foxhound run report-so-far [OPTIONS] <RUN_ID>
+
+Arguments:
+  <RUN_ID>  The Run's ID
+
+Options:
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
 $ goodfetch-foxhound run erase --help
 Erases matching Records, Baseline rows, Checkpoint fields and Response cache entries of a run no engine runs, once you answer yes
 
@@ -1284,9 +1689,10 @@ Calls the catalog's `session` operations
 Usage: goodfetch-foxhound session [OPTIONS] <COMMAND>
 
 Commands:
-  new-page  Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`
-  close     Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing
-  pages     Lists the Session's open pages, in the order they opened: those the program opened and the popups its pages opened. Once the Session is closed, it raises `closed`
+  new-page       Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`
+  close          Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing
+  pages          Lists the Session's open pages, in the order they opened: those the program opened and the popups its pages opened. Once the Session is closed, it raises `closed`
+  save-identity  Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work
 
 Options:
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
@@ -1339,20 +1745,49 @@ Options:
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help          Print help
 
+$ goodfetch-foxhound session save-identity --help
+Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work
+
+Usage: goodfetch-foxhound session save-identity [OPTIONS] --name <NAME> <SESSION_ID>
+
+Arguments:
+  <SESSION_ID>  The Session whose login is saved
+
+Options:
+      --name <NAME>   The Saved identity's name
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
 $ goodfetch-foxhound page --help
 Calls the catalog's `page` operations
 
 Usage: goodfetch-foxhound page [OPTIONS] <COMMAND>
 
 Commands:
-  goto        Navigates the page to a URL and waits for its document's `load` event, or the state `wait_until` names, answering the document's response: a 404 or a 500 is a response, a value. A file the browser downloads, such as a PDF, answers no response and emits `page.download`. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, a redirect loop `too_many_redirects`, a document whose body broke off `response_truncated`, unless the navigation answered at `commit`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`
-  reload      Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, and one another navigation supersedes before it committed `navigation_interrupted`
-  go-back     Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121)
-  go-forward  Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121)
-  formats     Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: "none"`, a value. It needs neither layout nor pixels, so every tier serves it
-  read        Reads the named fields from the page's current document in one call and answers each one's value: a value field's from the first element its CSS or XPath locator finds, its text or one attribute, optionally a `match` group, then its Value transform; a list's from every element its locator finds; rows' from each element a base locator finds, each row one object of its fields read under that element. A value the page does not give is null, and `unread` names it with why: a row lacking a field keeps its other fields. It never waits: an absent element is an answer. It needs neither layout nor pixels, so every tier serves it, and in the browser it is one read of the page whatever the number of fields
-  body        Reads a page body by its handle, for a Client that cannot read the handle's file: sends the body in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, then answers its size
-  close       Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that
+  goto                  Navigates the page to a URL and waits for its document's `load` event, or the state `wait_until` names, answering the document's response: a 404 or a 500 is a response, a value. A file the browser downloads, such as a PDF, answers no response and emits `page.download`. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, a redirect loop `too_many_redirects`, a document whose body broke off `response_truncated`, unless the navigation answered at `commit`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`
+  reload                Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`
+  go-back               Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`
+  go-forward            Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`
+  formats               Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: "none"`, a value. It needs neither layout nor pixels, so every tier serves it
+  read                  Reads the named fields from the page's current document in one call and answers each one's value: a value field's from the first element its CSS or XPath locator finds, its text or one attribute, optionally a `match` group, then its Value transform; a list's from every element its locator finds; rows' from each element a base locator finds, each row one object of its fields read under that element. A value the page does not give is null, and `unread` names it with why: a row lacking a field keeps its other fields. It never waits: an absent element is an answer. It needs neither layout nor pixels, so every tier serves it, and in the browser it is one read of the page whatever the number of fields
+  body                  Reads a page body by its handle, for a Client that cannot read the handle's file: sends the body in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, then answers its size
+  keyboard.down         Presses a key down, as a keyboard does, on whatever has focus, and holds it until `page.keyboard.up` releases it: a modifier held so is held for every later input. A key already down repeats. Marked unguarded in Provenance: no element is checked (ADR 0085)
+  keyboard.up           Releases a key, as a keyboard does, on whatever has focus. Marked unguarded in Provenance: no element is checked (ADR 0085)
+  keyboard.press        Presses a key or a combination, as a keyboard does, on whatever has focus: each key goes down in order, then comes up in the reverse order, with the keys `page.keyboard.down` holds. Marked unguarded in Provenance: no element is checked (ADR 0085)
+  keyboard.type         Types a text into whatever has focus, one character at a time: a character a US keyboard has is pressed as a key, a line break as `Enter`, and any other is inserted as an input method commits it. Marked unguarded in Provenance: no element is checked (ADR 0085)
+  keyboard.insert-text  Inserts a text where the focused element's selection is, as an input method commits it: an `input` event, and no key event. Marked unguarded in Provenance: no element is checked (ADR 0085)
+  mouse.move            Moves the mouse to a point of the page's viewport, through `steps` moves, with the buttons and keys held down. Marked unguarded in Provenance: no element is checked (ADR 0085)
+  mouse.down            Presses a mouse button where the mouse is, and holds it until `page.mouse.up` releases it. Marked unguarded in Provenance: no element is checked (ADR 0085)
+  mouse.up              Releases a mouse button where the mouse is. Marked unguarded in Provenance: no element is checked (ADR 0085)
+  mouse.click           Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085)
+  mouse.dblclick        Moves the mouse to a point of the page's viewport and double-clicks there: two clicks, the second a `dblclick`. Marked unguarded in Provenance: no element is checked (ADR 0085)
+  mouse.wheel           Turns the mouse wheel where the mouse is: a `wheel` event, which scrolls what is under the mouse unless the page cancels it. Marked unguarded in Provenance: no element is checked (ADR 0085)
+  touchscreen.tap       Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085)
+  close                 Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that
+  pause                 Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`
 
 Options:
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
@@ -1377,7 +1812,7 @@ Options:
   -h, --help                     Print help
 
 $ goodfetch-foxhound page reload --help
-Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, and one another navigation supersedes before it committed `navigation_interrupted`
+Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`
 
 Usage: goodfetch-foxhound page reload [OPTIONS] <PAGE_ID>
 
@@ -1385,14 +1820,15 @@ Arguments:
   <PAGE_ID>  The page
 
 Options:
-      --json          Prints the result as JSON
-      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-  -h, --help          Print help
+      --timeout <DURATION>  How long the navigation may take, in milliseconds, at least 1: absent for `timeout.navigation`, `null` for none, though an enclosing timeout still applies (ADR 0080). Its waits for permits count against it no more than against the setting
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
 
 $ goodfetch-foxhound page go-back --help
-Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121)
+Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`
 
 Usage: goodfetch-foxhound page go-back [OPTIONS] <PAGE_ID>
 
@@ -1400,14 +1836,15 @@ Arguments:
   <PAGE_ID>  The page
 
 Options:
-      --json          Prints the result as JSON
-      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-  -h, --help          Print help
+      --timeout <DURATION>  How long the navigation may take, in milliseconds, at least 1: absent for `timeout.navigation`, `null` for none, though an enclosing timeout still applies (ADR 0080). Its waits for permits count against it no more than against the setting
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
 
 $ goodfetch-foxhound page go-forward --help
-Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121)
+Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`
 
 Usage: goodfetch-foxhound page go-forward [OPTIONS] <PAGE_ID>
 
@@ -1415,11 +1852,12 @@ Arguments:
   <PAGE_ID>  The page
 
 Options:
-      --json          Prints the result as JSON
-      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-  -h, --help          Print help
+      --timeout <DURATION>  How long the navigation may take, in milliseconds, at least 1: absent for `timeout.navigation`, `null` for none, though an enclosing timeout still applies (ADR 0080). Its waits for permits count against it no more than against the setting
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
 
 $ goodfetch-foxhound page formats --help
 Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: "none"`, a value. It needs neither layout nor pixels, so every tier serves it
@@ -1468,6 +1906,213 @@ Options:
       --color <WHEN>     When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help             Print help
 
+$ goodfetch-foxhound page keyboard.down --help
+Presses a key down, as a keyboard does, on whatever has focus, and holds it until `page.keyboard.up` releases it: a modifier held so is held for every later input. A key already down repeats. Marked unguarded in Provenance: no element is checked (ADR 0085)
+
+Usage: goodfetch-foxhound page keyboard.down [OPTIONS] --key <KEY> <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --key <KEY>     One key, by Playwright's key names, such as `Shift`, `ArrowLeft` or `a`
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound page keyboard.up --help
+Releases a key, as a keyboard does, on whatever has focus. Marked unguarded in Provenance: no element is checked (ADR 0085)
+
+Usage: goodfetch-foxhound page keyboard.up [OPTIONS] --key <KEY> <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --key <KEY>     One key, by Playwright's key names, such as `Shift`, `ArrowLeft` or `a`
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound page keyboard.press --help
+Presses a key or a combination, as a keyboard does, on whatever has focus: each key goes down in order, then comes up in the reverse order, with the keys `page.keyboard.down` holds. Marked unguarded in Provenance: no element is checked (ADR 0085)
+
+Usage: goodfetch-foxhound page keyboard.press [OPTIONS] --key <KEY> <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --delay <DELAY>  The milliseconds between its keys going down and coming up; none for no wait
+      --key <KEY>      A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by Playwright's key names
+      --json           Prints the result as JSON
+      --attached       Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon         Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>   When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help           Print help
+
+$ goodfetch-foxhound page keyboard.type --help
+Types a text into whatever has focus, one character at a time: a character a US keyboard has is pressed as a key, a line break as `Enter`, and any other is inserted as an input method commits it. Marked unguarded in Provenance: no element is checked (ADR 0085)
+
+Usage: goodfetch-foxhound page keyboard.type [OPTIONS] --text <TEXT> <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --delay <DELAY>  The milliseconds each key stays down, or a character with no key waits before it is inserted; none for no wait
+      --text <TEXT>    The text, typed one character at a time
+      --json           Prints the result as JSON
+      --attached       Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon         Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>   When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help           Print help
+
+$ goodfetch-foxhound page keyboard.insert-text --help
+Inserts a text where the focused element's selection is, as an input method commits it: an `input` event, and no key event. Marked unguarded in Provenance: no element is checked (ADR 0085)
+
+Usage: goodfetch-foxhound page keyboard.insert-text [OPTIONS] --text <TEXT> <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --text <TEXT>   The text, inserted whole
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound page mouse.move --help
+Moves the mouse to a point of the page's viewport, through `steps` moves, with the buttons and keys held down. Marked unguarded in Provenance: no element is checked (ADR 0085)
+
+Usage: goodfetch-foxhound page mouse.move [OPTIONS] --x <X> --y <Y> <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --steps <STEPS>  The moves, evenly spaced from where the mouse is to the point, the last on the point; none for one, as `0` is. At most 1000
+      --x <X>          The point's distance from the viewport's left edge
+      --y <Y>          The point's distance from the viewport's top edge
+      --json           Prints the result as JSON
+      --attached       Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon         Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>   When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help           Print help
+
+$ goodfetch-foxhound page mouse.down --help
+Presses a mouse button where the mouse is, and holds it until `page.mouse.up` releases it. Marked unguarded in Provenance: no element is checked (ADR 0085)
+
+Usage: goodfetch-foxhound page mouse.down [OPTIONS] <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --button <BUTTON>            The button; none for the left one
+      --click-count <CLICK_COUNT>  Which of a run of clicks it is, from 1, as `UIEvent.detail`; none for 1
+      --json                       Prints the result as JSON
+      --attached                   Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon                     Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>               When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                       Print help
+
+$ goodfetch-foxhound page mouse.up --help
+Releases a mouse button where the mouse is. Marked unguarded in Provenance: no element is checked (ADR 0085)
+
+Usage: goodfetch-foxhound page mouse.up [OPTIONS] <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --button <BUTTON>            The button; none for the left one
+      --click-count <CLICK_COUNT>  Which of a run of clicks it is, from 1, as `UIEvent.detail`; none for 1
+      --json                       Prints the result as JSON
+      --attached                   Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon                     Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>               When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                       Print help
+
+$ goodfetch-foxhound page mouse.click --help
+Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085)
+
+Usage: goodfetch-foxhound page mouse.click [OPTIONS] --x <X> --y <Y> <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --button <BUTTON>            The button; none for the left one
+      --click-count <CLICK_COUNT>  How many clicks, one after the other; none for 1. At most 10
+      --delay <DELAY>              The milliseconds the button stays down at each click, and between two clicks; none for no wait
+      --x <X>                      The point's distance from the viewport's left edge
+      --y <Y>                      The point's distance from the viewport's top edge
+      --json                       Prints the result as JSON
+      --attached                   Runs the call on an Attached engine in this process, even when a Daemon runs
+      --color <WHEN>               When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon                     Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help                       Print help
+
+$ goodfetch-foxhound page mouse.dblclick --help
+Moves the mouse to a point of the page's viewport and double-clicks there: two clicks, the second a `dblclick`. Marked unguarded in Provenance: no element is checked (ADR 0085)
+
+Usage: goodfetch-foxhound page mouse.dblclick [OPTIONS] --x <X> --y <Y> <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --button <BUTTON>  The button; none for the left one
+      --delay <DELAY>    The milliseconds the button stays down at each click, and between the two; none for no wait
+      --x <X>            The point's distance from the viewport's left edge
+      --y <Y>            The point's distance from the viewport's top edge
+      --json             Prints the result as JSON
+      --attached         Runs the call on an Attached engine in this process, even when a Daemon runs
+      --color <WHEN>     When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon           Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help             Print help
+
+$ goodfetch-foxhound page mouse.wheel --help
+Turns the mouse wheel where the mouse is: a `wheel` event, which scrolls what is under the mouse unless the page cancels it. Marked unguarded in Provenance: no element is checked (ADR 0085)
+
+Usage: goodfetch-foxhound page mouse.wheel [OPTIONS] --delta-x <DELTA_X> --delta-y <DELTA_Y> <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --delta-x <DELTA_X>  How far it scrolls right, in CSS pixels; a negative value scrolls left
+      --delta-y <DELTA_Y>  How far it scrolls down, in CSS pixels; a negative value scrolls up
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help               Print help
+
+$ goodfetch-foxhound page touchscreen.tap --help
+Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085)
+
+Usage: goodfetch-foxhound page touchscreen.tap [OPTIONS] --x <X> --y <Y> <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --x <X>         The point's distance from the viewport's left edge
+      --y <Y>         The point's distance from the viewport's top edge
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
 $ goodfetch-foxhound page close --help
 Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that
 
@@ -1483,6 +2128,24 @@ Options:
       --daemon                          Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
       --color <WHEN>                    When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help                            Print help
+
+$ goodfetch-foxhound page pause --help
+Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`
+
+Usage: goodfetch-foxhound page pause [OPTIONS] <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --reason <REASON>     Why the program paused, shown to the person
+      --timeout <DURATION>  How long the pause may wait, in milliseconds, at least 1: absent for `timeout.human_pause`, `null` for no limit (ADR 0080)
+      --until <UNTIL>       The condition that ends the pause by itself; a person's "Done" or "Hand back" is accepted only while it holds
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
 
 $ goodfetch-foxhound locator --help
 Calls the catalog's `locator` operations
@@ -1518,7 +2181,8 @@ Usage: goodfetch-foxhound locator fill [OPTIONS] --locator <LOCATOR> --value <VA
 
 Options:
       --locator <LOCATOR>  The locator
-      --value <VALUE>      The text the field holds afterwards; an empty text clears it
+      --secret <SECRET>    A Secret placeholder name bound in `secrets.placeholders` (ADR 0092): resolved at the moment of use only when the target field's frame is on the placeholder's bound domains and no other code may read the browser
+      --value <VALUE>      The text the field holds afterwards, or a `%name%` Secret placeholder (ADR 0092); an empty text clears it (or accompanies `secret`)
       --json               Prints the result as JSON
       --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
       --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
@@ -1627,6 +2291,8 @@ Usage: goodfetch-foxhound catalog-run start [OPTIONS] --target <TARGET>
 Options:
       --detached
           Whether the Run outlives the program (ADR 0102): closing its value then frees only the value, `run.finish` waits for its end and `run.stop` stops it
+      --group-member <GROUP_MEMBER>
+          Optional Group member pin in a Daemon group (ADR 0055)
       --limit <KIND=AMOUNT>
           Holds the Run to AMOUNT of the Usage kind KIND: a count, such as `requests=500`, or a price with its currency, such as `paid_fetch=0.50USD`; repeatable, and a start that names the Run again only lowers a Limit
       --project <PROJECT>
@@ -1635,10 +2301,10 @@ Options:
           The Response recording the Run replays or records (ADR 0105)
       --recording-bytes <RECORDING_BYTES>
           The Response recording's bytes in Base64, when the SDK read the file on the program's machine for `mode: "replay"` (ADR 0105); empty string for a test engine's empty replay recording
-      --run-id <RUN_ID>
-          The Run's ID, as `run.start`'s
       --color <WHEN>
           When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --run-id <RUN_ID>
+          The Run's ID, as `run.start`'s
       --set <KEY=VALUE>
           Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
       --settings <FILE|->
@@ -1917,6 +2583,104 @@ Options:
       --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help                Print help
 
+$ goodfetch-foxhound group --help
+Calls the catalog's `group` operations
+
+Usage: goodfetch-foxhound group [OPTIONS] <COMMAND>
+
+Commands:
+  init    Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits
+  token   Mints a join token on the Lead Daemon: 32 bytes of the OS generator, which one Daemon presents once with `group join` within 30 minutes, together with the SHA-256 of the authority's public key it pins. The group store keeps only the token's SHA-256, so the answer is the one place it shows. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`
+  join    Joins this Daemon to the Daemon group whose Lead Daemon listens at `lead`: makes the Daemon's key from the OS generator, opens a peer link that checks the Lead Daemon's certificate authority against `authority_key`, sends the join token, the name and the public key, and keeps the certificate the Lead Daemon signs, then listens for peer links at `peer_address`. The token works once, so a refusal of anything but the token leaves it valid. A Daemon in a group already fails with `group_exists`; a token the Lead Daemon does not hold with `join_token_refused`; a name taken with `group_member_exists`; another authority with `authority_key_mismatch`; a Lead Daemon out of reach with `group_lead_unreachable`
+  leave   Takes this Daemon out of its Daemon group: opens a peer link to the Lead Daemon with its certificate and sends `group.leave`, after which the Lead Daemon revokes every certificate it signed for it and no Group member accepts it again; then forgets its group and closes its peer listener. A Daemon in no group fails with `not_in_a_group`; the Lead Daemon with `lead_cannot_leave`; a Lead Daemon out of reach with `group_lead_unreachable`, after which the Daemon is in its group still
+  revoke  Removes the Group member `name` from the Daemon group, on the Lead Daemon: revokes every certificate the authority signed for it in a new revocation list, which the Lead Daemon's peer listener enforces from its next link and hands every Group member that renews, so no Group member accepts it again, and forgets it. One store transaction. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`; the Lead Daemon's own name with `lead_cannot_leave`; a name with no Group member with `group_member_unknown`
+  lead    Reports whether this Lead Daemon has confirmed its lead epoch, and under `--confirm` confirms it by hand when no majority of its last-known Group members can be reached (ADR 0055). Hand confirmation warns that the former Lead Daemon must not restart with its lead configuration. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`; one fenced off by a higher lead epoch with `lead_epoch_stale`
+
+Options:
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound group init --help
+Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits
+
+Usage: goodfetch-foxhound group init [OPTIONS] --name <NAME> --peer-address <PEER_ADDRESS>
+
+Options:
+      --name <NAME>                  The Lead Daemon's Group member name: one lowercase DNS label, such as its host's or pod's name
+      --peer-address <PEER_ADDRESS>  The `host:port` its peer listener takes, which the Group members dial; port 0 takes a free one, which the answer names
+      --json                         Prints the result as JSON
+      --attached                     Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon                       Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>                 When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                         Print help
+
+$ goodfetch-foxhound group token --help
+Mints a join token on the Lead Daemon: 32 bytes of the OS generator, which one Daemon presents once with `group join` within 30 minutes, together with the SHA-256 of the authority's public key it pins. The group store keeps only the token's SHA-256, so the answer is the one place it shows. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`
+
+Usage: goodfetch-foxhound group token [OPTIONS]
+
+Options:
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound group join --help
+Joins this Daemon to the Daemon group whose Lead Daemon listens at `lead`: makes the Daemon's key from the OS generator, opens a peer link that checks the Lead Daemon's certificate authority against `authority_key`, sends the join token, the name and the public key, and keeps the certificate the Lead Daemon signs, then listens for peer links at `peer_address`. The token works once, so a refusal of anything but the token leaves it valid. A Daemon in a group already fails with `group_exists`; a token the Lead Daemon does not hold with `join_token_refused`; a name taken with `group_member_exists`; another authority with `authority_key_mismatch`; a Lead Daemon out of reach with `group_lead_unreachable`
+
+Usage: goodfetch-foxhound group join [OPTIONS] --authority-key <AUTHORITY_KEY> --lead <LEAD> --name <NAME> --peer-address <PEER_ADDRESS> --token <TOKEN>
+
+Options:
+      --authority-key <AUTHORITY_KEY>  The SHA-256 of the group's certificate authority's public key, as `group token` answered it: `sha256/` and its standard base64
+      --lead <LEAD>                    The `host:port` of the Lead Daemon's peer listener
+      --name <NAME>                    The Group member name this Daemon takes: one lowercase DNS label, such as its host's or pod's name
+      --peer-address <PEER_ADDRESS>    The `host:port` its own peer listener takes, which the other Group members dial; port 0 takes a free one, which the answer names
+      --token <TOKEN>                  The join token `group token` minted on the Lead Daemon
+      --json                           Prints the result as JSON
+      --attached                       Runs the call on an Attached engine in this process, even when a Daemon runs
+      --color <WHEN>                   When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon                         Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help                           Print help
+
+$ goodfetch-foxhound group leave --help
+Takes this Daemon out of its Daemon group: opens a peer link to the Lead Daemon with its certificate and sends `group.leave`, after which the Lead Daemon revokes every certificate it signed for it and no Group member accepts it again; then forgets its group and closes its peer listener. A Daemon in no group fails with `not_in_a_group`; the Lead Daemon with `lead_cannot_leave`; a Lead Daemon out of reach with `group_lead_unreachable`, after which the Daemon is in its group still
+
+Usage: goodfetch-foxhound group leave [OPTIONS]
+
+Options:
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound group revoke --help
+Removes the Group member `name` from the Daemon group, on the Lead Daemon: revokes every certificate the authority signed for it in a new revocation list, which the Lead Daemon's peer listener enforces from its next link and hands every Group member that renews, so no Group member accepts it again, and forgets it. One store transaction. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`; the Lead Daemon's own name with `lead_cannot_leave`; a name with no Group member with `group_member_unknown`
+
+Usage: goodfetch-foxhound group revoke [OPTIONS] --name <NAME>
+
+Options:
+      --name <NAME>   The Group member name to remove
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound group lead --help
+Reports whether this Lead Daemon has confirmed its lead epoch, and under `--confirm` confirms it by hand when no majority of its last-known Group members can be reached (ADR 0055). Hand confirmation warns that the former Lead Daemon must not restart with its lead configuration. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`; one fenced off by a higher lead epoch with `lead_epoch_stale`
+
+Usage: goodfetch-foxhound group lead [OPTIONS]
+
+Options:
+      --confirm       Confirms this Lead Daemon's lead epoch by hand when no majority of its last-known Group members can be reached
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
 $ goodfetch-foxhound crawl --help
 Calls the catalog's `crawl` operations
 
@@ -1938,28 +2702,31 @@ Arguments:
   [URL]...  A seed of the crawl, its URL; repeatable
 
 Options:
-      --detached               Whether the Run outlives the Connection that started it (ADR 0102), as a Recipe's run does: only a code-free crawl with no Hook, started on a Daemon, detaches, and any other such start fails with `detach_unsupported`
-      --labels <LABELS>        The crawl's Labels, by name, each with its Payload's JSON Schema or none, and its own settings (ADRs 0082 and 0093): a scope between the Run and its requests. A Payload of a declared schema is checked against it at every enqueue. A seed, a sitemap rule or an enqueue naming a Label the crawl does not declare fails with `label_unknown`, and so does a start under the ID of a Run with pending requests of a Label no longer declared, before any work; a code-free crawl declares its own Label
-      --limit <KIND=AMOUNT>    Holds the Run to AMOUNT of the Usage kind KIND: a count, such as `requests=500`, or a price with its currency, such as `paid_fetch=0.50USD`; repeatable, and a start that names the Run again only lowers a Limit
-      --project <PROJECT>      The project configuration the Client found, layer 3 (ADR 0083)
-      --recording <RECORDING>  The Response recording the crawl replays or records (ADR 0105)
-      --run-id <RUN_ID>        The Run's ID, as `run.start` takes it
-      --color <WHEN>           When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-      --set <KEY=VALUE>        Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
-      --settings <FILE|->      Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
-      --tags <TAGS>            The Run's opaque tags
-      --declaration <FILE|->   Reads a reviewed CrawlDeclaration as one JSON object in FILE, or from standard input for `-`; naming it with `--format`, `--field`, `--fields` or `--links` is refused with `setting_invalid`
-      --format <NAME>          A format each page's Record holds, as `page.formats` gives it; repeatable; `markdown` when neither a format nor a field is given [possible values: contacts, html, images, links, markdown, media, metadata, tables, text]
-      --field <NAME=LOCATOR>   A named field each page's Record holds: the text of the first element a CSS selector, or an XPath expression after `xpath:`, finds; repeatable
-      --fields <FILE|->        Reads named fields, each with its locator and its Value transform, as one JSON object by name in FILE, or from standard input for `-`; `--field` beats it
-      --links <FOLLOW>         Which pages the crawl fetches beyond its seeds: every link its scope admits, its sites' sitemaps, or none; `scope` by default [possible values: scope, sitemap, none]
-      --seeds-file <FILE|->    Reads more seeds from FILE, or from standard input for `-`, one per line: a URL, or a seed as JSON
-      --follow                 Follows the Run's progress until it ends, and exits by how it ended; a first interrupt checkpoints the Run
-      --require-verified       Exits 21 when the Run ended with a Verdict other than `verified`
-      --json                   Prints the result as JSON
-      --attached               Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon                 Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-  -h, --help                   Print help
+      --checkpoint <CHECKPOINT>      A Checkpoint to resume from, a path on the engine's machine, which becomes the Run's state in this engine's run folder (ADRs 0002 and 0104): lets a program whose crawl declares Hooks in code resume the Run from a Checkpoint on another engine while declaring its Hooks again. Requires `run_id`
+      --detached                     Whether the Run outlives the Connection that started it (ADR 0102), as a Recipe's run does: only a code-free crawl with no Hook, started on a Daemon, detaches, and any other such start fails with `detach_unsupported`
+      --group-member <GROUP_MEMBER>  Optional Group member pin in a Daemon group (ADR 0055)
+      --labels <LABELS>              The crawl's Labels, by name, each with its Payload's JSON Schema or none, and its own settings (ADRs 0082 and 0093): a scope between the Run and its requests. A Payload of a declared schema is checked against it at every enqueue. A seed, a sitemap rule or an enqueue naming a Label the crawl does not declare fails with `label_unknown`, and so does a start under the ID of a Run with pending requests of a Label no longer declared, before any work; a code-free crawl declares its own Label
+      --limit <KIND=AMOUNT>          Holds the Run to AMOUNT of the Usage kind KIND: a count, such as `requests=500`, or a price with its currency, such as `paid_fetch=0.50USD`; repeatable, and a start that names the Run again only lowers a Limit
+      --partitions <PARTITIONS>      Partition count for a Partitioned crawl (ADR 0054): a positive integer or `"auto"` for one Partition per eligible Group member
+      --color <WHEN>                 When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --project <PROJECT>            The project configuration the Client found, layer 3 (ADR 0083)
+      --recording <RECORDING>        The Response recording the crawl replays or records (ADR 0105)
+      --run-id <RUN_ID>              The Run's ID, as `run.start` takes it
+      --set <KEY=VALUE>              Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
+      --settings <FILE|->            Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
+      --tags <TAGS>                  The Run's opaque tags
+      --declaration <FILE|->         Reads a reviewed CrawlDeclaration as one JSON object in FILE, or from standard input for `-`; naming it with `--format`, `--field`, `--fields` or `--links` is refused with `setting_invalid`
+      --format <NAME>                A format each page's Record holds, as `page.formats` gives it; repeatable; `markdown` when neither a format nor a field is given [possible values: contacts, html, images, links, markdown, media, metadata, tables, text]
+      --field <NAME=LOCATOR>         A named field each page's Record holds: the text of the first element a CSS selector, or an XPath expression after `xpath:`, finds; repeatable
+      --fields <FILE|->              Reads named fields, each with its locator and its Value transform, as one JSON object by name in FILE, or from standard input for `-`; `--field` beats it
+      --links <FOLLOW>               Which pages the crawl fetches beyond its seeds: every link its scope admits, its sites' sitemaps, or none; `scope` by default [possible values: scope, sitemap, none]
+      --seeds-file <FILE|->          Reads more seeds from FILE, or from standard input for `-`, one per line: a URL, or a seed as JSON
+      --follow                       Follows the Run's progress until it ends, and exits by how it ended; a first interrupt checkpoints the Run
+      --require-verified             Exits 21 when the Run ended with a Verdict other than `verified`
+      --json                         Prints the result as JSON
+      --attached                     Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon                       Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help                         Print help
 
 $ goodfetch-foxhound dataset --help
 Calls the catalog's `dataset` operations
@@ -2105,15 +2872,88 @@ Options:
 $ goodfetch-foxhound sink deliver --help
 Delivers committed Records or dead letters of a Run to a configured Sink after the Run (ADR 0026): `redeliver` resends one delivery by its `delivery_id`, `recover` retries dead letters committed since an RFC 3339 timestamp, `replay` delivers Records not yet at the destination, and `backfill` delivers every committed Record of a past Run to any Sink (including one configured after the Run ended)
 
-Usage: goodfetch-foxhound sink deliver [OPTIONS] --action <ACTION> --run-id <RUN_ID> --sink <SINK>
+Usage: goodfetch-foxhound sink deliver [OPTIONS] <COMMAND>
+
+Commands:
+  redeliver  Resends one delivery by its delivery ID (`<run>/<sink>/<dataset>/<number>`)
+  recover    Retries dead letters committed at or after an RFC 3339 UTC timestamp
+  replay     Delivers committed Records of a Run that were never delivered to the Sink
+  backfill   Delivers every committed Record of a past Run to any configured Sink
 
 Options:
-      --action <ACTION>    Which delivery operation to run (`redeliver`, `recover`, `replay` or `backfill`)
       --project <PROJECT>  The project configuration the Client found, layer 3 (ADR 0083)
-      --run-id <RUN_ID>    The Run whose Records or dead letters to deliver
       --set <KEY=VALUE>    Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
       --settings <FILE|->  Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
-      --sink <SINK>        The Sink's name, its key under `sinks`
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help               Print help
+
+$ goodfetch-foxhound sink deliver redeliver --help
+Resends one delivery by its delivery ID (`<run>/<sink>/<dataset>/<number>`)
+
+Usage: goodfetch-foxhound sink deliver redeliver [OPTIONS] --delivery <ID>
+
+Options:
+      --delivery <ID>      The delivery ID to redeliver (`<run_id>/<sink>/<dataset>/<number>`)
+      --project <PROJECT>  The project configuration the Client found, layer 3 (ADR 0083)
+      --run <ID>           The Run whose Records or dead letters to deliver [alias: --run-id]
+      --set <KEY=VALUE>    Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
+      --settings <FILE|->  Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
+      --sink <NAME>        The Sink's name, its key under `sinks`
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help               Print help
+
+$ goodfetch-foxhound sink deliver recover --help
+Retries dead letters committed at or after an RFC 3339 UTC timestamp
+
+Usage: goodfetch-foxhound sink deliver recover [OPTIONS] --since <DATE> --run <ID> --sink <NAME>
+
+Options:
+      --project <PROJECT>  The project configuration the Client found, layer 3 (ADR 0083)
+      --since <DATE>       RFC 3339 UTC timestamp lower bound (inclusive), e.g. `2026-01-01T00:00:00Z`
+      --run <ID>           The Run whose Records or dead letters to deliver [alias: --run-id]
+      --set <KEY=VALUE>    Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
+      --settings <FILE|->  Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
+      --sink <NAME>        The Sink's name, its key under `sinks`
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help               Print help
+
+$ goodfetch-foxhound sink deliver replay --help
+Delivers committed Records of a Run that were never delivered to the Sink
+
+Usage: goodfetch-foxhound sink deliver replay [OPTIONS] --run <ID> --sink <NAME>
+
+Options:
+      --project <PROJECT>  The project configuration the Client found, layer 3 (ADR 0083)
+      --run <ID>           The Run whose Records or dead letters to deliver [alias: --run-id]
+      --set <KEY=VALUE>    Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
+      --sink <NAME>        The Sink's name, its key under `sinks`
+      --settings <FILE|->  Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help               Print help
+
+$ goodfetch-foxhound sink deliver backfill --help
+Delivers every committed Record of a past Run to any configured Sink
+
+Usage: goodfetch-foxhound sink deliver backfill [OPTIONS] --run <ID> --sink <NAME>
+
+Options:
+      --project <PROJECT>  The project configuration the Client found, layer 3 (ADR 0083)
+      --run <ID>           The Run whose Records or dead letters to deliver [alias: --run-id]
+      --set <KEY=VALUE>    Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
+      --sink <NAME>        The Sink's name, its key under `sinks`
+      --settings <FILE|->  Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
       --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
       --json               Prints the result as JSON
       --attached           Runs the call on an Attached engine in this process, even when a Daemon runs

@@ -67,7 +67,7 @@ use goodfetch_protocol::connection::{
 };
 use goodfetch_protocol::daemon::{
     DaemonEndpoint, DaemonHealth, DaemonHealthOutput, DaemonRuntimeFile, DaemonState, DaemonStatus,
-    DaemonStopping, DaemonToken, HealthProbe, Unready,
+    DaemonStopping, DaemonToken, HealthProbe, InstalledService, ServiceManager, Unready,
 };
 use goodfetch_protocol::executables::{ExecutableKind, InstalledExecutable};
 use goodfetch_protocol::jsonrpc::ErrorObject;
@@ -76,8 +76,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::engine_choice::{Interrupt, Interrupts, Link, Opening, hello, unreachable};
 use super::exit_codes;
+pub(super) use super::link::{DaemonTarget, connect_target};
+use super::link::{Interrupt, Interrupts, Link, Opening, connection_lost_at, hello, unreachable};
 use super::output::{self, Human};
 
 mod for_attached;
@@ -410,7 +411,7 @@ impl Machine<'_> {
                 ))
             })?;
         Ok(Some(Reach {
-            endpoint: DaemonEndpoint::Unix(socket),
+            target: DaemonTarget::Plain(DaemonEndpoint::Unix(socket)),
             token: DaemonToken::new(token),
             service: true,
             remote: false,
@@ -545,7 +546,7 @@ impl Machine<'_> {
             Ok(Some((connection, found))) => Ok(Some(Connected {
                 runtime,
                 connection,
-                endpoint: found.endpoint,
+                target: found.target,
                 next: 1,
             })),
             Ok(None) => Ok(None),
@@ -573,7 +574,7 @@ impl Machine<'_> {
                 return Ok(None);
             };
             let hello = hello(self.identity, wanted.needs, Some(&found.token));
-            let opening = match runtime.block_on(Link::open(&found.endpoint, &hello, interrupts)) {
+            let opening = match runtime.block_on(Link::open(&found.target, &hello, interrupts)) {
                 Ok(link) => return Ok(Some((link, found))),
                 Err(opening) => opening,
             };
@@ -592,7 +593,7 @@ impl Machine<'_> {
                     return Err(NotOpened::Failed(Failure::of(unreachable(
                         format!(
                             "The Daemon at {} closed the Connection before it answered `hello`, as it does for a token it does not take.",
-                            found.endpoint
+                            found.target
                         ),
                         "Set `GOODFETCH_TOKEN` to the token the Daemon `GOODFETCH_URL` names takes, then run the command again.",
                     ))));
@@ -601,7 +602,7 @@ impl Machine<'_> {
                     return Err(NotOpened::Failed(Failure::of(unreachable(
                         format!(
                             "Nothing answers at {}, the Daemon `GOODFETCH_URL` names.",
-                            found.endpoint
+                            found.target
                         ),
                         "Start the Daemon `GOODFETCH_URL` names, or unset `GOODFETCH_URL` to use this machine's, then run the command again.",
                     ))));
@@ -612,12 +613,14 @@ impl Machine<'_> {
                     return Err(NotOpened::Failed(Failure::Unavailable(format!(
                         "the service of major {} does not answer at {}: run `daemon install` again to repair it, or `daemon uninstall`",
                         self.major(),
-                        found.endpoint
+                        found.target
                     ))));
                 }
                 // It went away in between: once it stopped, look again.
                 Opening::Gone | Opening::Unreachable => {
-                    self.stopped(&found.endpoint).map_err(NotOpened::Failed)?;
+                    if let Some(endpoint) = found.target.plain_endpoint() {
+                        self.stopped(endpoint).map_err(NotOpened::Failed)?;
+                    }
                 }
             }
         }
@@ -632,15 +635,13 @@ impl Machine<'_> {
     pub(super) fn daemon_for_mcp(
         &self,
         start: bool,
-    ) -> Result<Option<(DaemonEndpoint, DaemonToken)>, Failure> {
+    ) -> Result<Option<(DaemonTarget, DaemonToken)>, Failure> {
         let wanted = Wanted {
             start,
             remote: true,
             needs: self.identity.product,
         };
-        Ok(self
-            .find(&wanted)?
-            .map(|found| (found.endpoint, found.token)))
+        Ok(self.find(&wanted)?.map(|found| (found.target, found.token)))
     }
 
     /// The Daemon `wanted` asks for: the remote one `GOODFETCH_URL` names,
@@ -665,7 +666,7 @@ impl Machine<'_> {
     /// needing `needs`; it leaves the interrupts to their default.
     async fn open(&self, found: &Reach, needs: Product) -> Result<Link, Opening> {
         let hello = hello(self.identity, needs, Some(&found.token));
-        Link::open(&found.endpoint, &hello, Interrupts::none).await
+        Link::open(&found.target, &hello, Interrupts::none).await
     }
 
     /// The refusal `error` of this Client's `hello` by a Daemon, `remote`
@@ -698,7 +699,9 @@ impl Machine<'_> {
     pub(super) fn stopped(&self, endpoint: &DaemonEndpoint) -> Result<(), Failure> {
         for _ in 0..STOPPING.as_millis() / LOOK_AGAIN.as_millis() {
             match self.running()? {
-                Some(found) if &found.endpoint == endpoint => std::thread::sleep(LOOK_AGAIN),
+                Some(found) if found.target.plain_endpoint() == Some(endpoint) => {
+                    std::thread::sleep(LOOK_AGAIN);
+                }
                 _ => return Ok(()),
             }
         }
@@ -764,13 +767,26 @@ impl Machine<'_> {
     /// the per-install layout relays its Client to (ADR 0002).
     pub(super) fn reach_for_relay(&self) -> Result<(DaemonEndpoint, DaemonToken), Failure> {
         let (found, _) = self.running_or_started(false)?;
-        Ok((found.endpoint, found.token))
+        let DaemonTarget::Plain(endpoint) = found.target else {
+            return Err(Failure::Unavailable(
+                "local relay requires a local Daemon endpoint".to_owned(),
+            ));
+        };
+        Ok((endpoint, found.token))
     }
 
-    /// What the running Daemon of the major, or else the foreground Daemon
-    /// at `daemon.address`, answers `daemon.health`; `None` when neither
-    /// answers.
+    /// What the remote Daemon (`GOODFETCH_URL`), else the running Daemon of
+    /// the major, else the foreground Daemon at `daemon.address`, answers
+    /// `daemon.health`; `None` when none answers.
     fn health(&self) -> Result<Option<DaemonHealth>, Failure> {
+        if let Some(remote) = self.remote().map_err(Failure::of)? {
+            let Some(mut connected) = self.open_foreground(remote)? else {
+                return Ok(None);
+            };
+            let health = connected.call::<DaemonHealth>("daemon.health", &serde_json::json!({}));
+            connected.close();
+            return health.map(Some);
+        }
         if let Some(mut connected) = self.connect(false, Product::Collie)? {
             let health = connected.call::<DaemonHealth>("daemon.health", &serde_json::json!({}));
             connected.close();
@@ -787,14 +803,16 @@ impl Machine<'_> {
         health.map(Some)
     }
 
-    /// A Connection to the foreground Daemon `found` names, opened with
-    /// the persistent token; `None` when nothing answers there.
+    /// A Connection to the foreground or remote Daemon `found` names, opened
+    /// with its token; `None` when nothing answers there.
     fn open_foreground(&self, found: Reach) -> Result<Option<Connected>, Failure> {
         let runtime = runtime();
         let connection = match runtime.block_on(self.open(&found, Product::Collie)) {
             Ok(connection) => connection,
             Err(Opening::Refused(error)) => {
-                return Err(self.refusal(error, false).failure_of_a_daemon_command());
+                return Err(self
+                    .refusal(error, found.remote)
+                    .failure_of_a_daemon_command());
             }
             Err(
                 Opening::HandOver(_)
@@ -806,7 +824,7 @@ impl Machine<'_> {
         Ok(Some(Connected {
             runtime,
             connection,
-            endpoint: found.endpoint,
+            target: found.target,
             next: 1,
         }))
     }
@@ -852,7 +870,7 @@ impl Machine<'_> {
 /// Where a Client reaches the Daemon, and the token its `hello` carries,
 /// which nothing prints.
 pub(super) struct Reach {
-    pub(super) endpoint: DaemonEndpoint,
+    pub(super) target: DaemonTarget,
     token: DaemonToken,
     /// Whether it is the installed service's socket, which starts the
     /// Daemon at its first connection.
@@ -865,7 +883,7 @@ pub(super) struct Reach {
 impl From<DaemonRuntimeFile> for Reach {
     fn from(found: DaemonRuntimeFile) -> Self {
         Self {
-            endpoint: found.endpoint,
+            target: DaemonTarget::Plain(found.endpoint),
             token: found.token,
             service: false,
             remote: false,
@@ -918,7 +936,7 @@ impl NotOpened {
 pub(super) struct Connected {
     runtime: tokio::runtime::Runtime,
     connection: Link,
-    endpoint: DaemonEndpoint,
+    target: DaemonTarget,
     next: i64,
 }
 
@@ -945,10 +963,7 @@ impl Connected {
                     "The Daemon answered `{method}` with no result of it: {error}."
                 )))
             }),
-            Err(None) => Err(failed(super::engine_choice::connection_lost(
-                &self.endpoint,
-                method,
-            ))),
+            Err(None) => Err(failed(connection_lost_at(&self.target, method))),
             Err(Some(error)) => Err(failed(error)),
         }
     }
@@ -1055,7 +1070,7 @@ pub(super) fn status(machine: &Machine<'_>, json: bool, human: &Human) -> ExitCo
             None => output::line(&format!("No Daemon of major {} runs", machine.major())),
         }
         if let Some(service) = &service {
-            output::line(&super::service::describe(service));
+            output::line(&describe_service(service));
         }
     }
     ExitCode::SUCCESS
@@ -1139,6 +1154,26 @@ fn describe(status: &DaemonState) -> String {
         status.clients,
         status.live_runs,
     )
+}
+
+/// What `daemon status` and `daemon install` say of `service`.
+pub(super) fn describe_service(service: &InstalledService) -> String {
+    match (&service.socket, service.manager) {
+        (Some(socket), ServiceManager::Launchd) => format!(
+            "Installed as the launch agent {}: the first connection to {} starts the Daemon",
+            service.name,
+            socket.display()
+        ),
+        (Some(socket), _) => format!(
+            "Installed as the systemd user units {}: the first connection to {} starts the Daemon",
+            service.name,
+            socket.display()
+        ),
+        (None, _) => format!(
+            "Installed as the logon task {}, which starts the Daemon at each logon",
+            service.name
+        ),
+    }
 }
 
 /// Wall time now on `clock`.

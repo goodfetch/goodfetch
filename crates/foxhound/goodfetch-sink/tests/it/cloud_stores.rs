@@ -6,43 +6,70 @@
 //! non-vacuous Secret canary masking, and disabled Live checks.
 #![expect(
     clippy::disallowed_methods,
-    reason = "container test helpers spawn podman/docker and poll loopback TCP on the real clock"
+    reason = "container test helpers spawn podman/docker and poll loopback TCP on the real clock, and live checks read env vars"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "loopback TCP readiness probe for container emulators"
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_types,
+        reason = "loopback TCP readiness probe for container emulators"
+    )
 )]
 
+#[cfg(target_os = "linux")]
 use std::fmt::Write as _;
+#[cfg(target_os = "linux")]
 use std::net::TcpStream;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use futures_util::TryStreamExt as _;
 use goodfetch_engine::clock::Clock;
+#[cfg(target_os = "linux")]
 use goodfetch_engine::mask::{Masks, Reach, Redaction};
+#[cfg(target_os = "linux")]
 use goodfetch_protocol::foxhound::export::{ExportCompression, ExportFormat};
 use goodfetch_sink::{
-    Driver, FailureKind, FileDestination as _, FilesConfig, FilesSink, GuaranteeClass,
-    ObjectStoreBackend, ObjectStoreDestination, ObjectStoreError, Status,
+    Driver, FilesConfig, FilesSink, ObjectStoreBackend, ObjectStoreDestination, Status,
 };
+#[cfg(target_os = "linux")]
+use goodfetch_sink::{FailureKind, FileDestination as _, GuaranteeClass, ObjectStoreError};
+#[cfg(target_os = "linux")]
 use goodfetch_test_support::{Canaries, Output, SecretKind};
+#[cfg(target_os = "linux")]
 use hmac::{Hmac, Mac as _};
+#[cfg(target_os = "linux")]
 use http_body_util::{BodyExt as _, Full};
+#[cfg(target_os = "linux")]
 use hyper::body::Bytes;
+#[cfg(target_os = "linux")]
 use hyper::service::service_fn;
+#[cfg(target_os = "linux")]
 use hyper::{Method, Request, Response, StatusCode};
+#[cfg(target_os = "linux")]
 use hyper_util::rt::TokioIo;
+#[cfg(target_os = "linux")]
 use object_store::ObjectStoreExt as _;
+#[cfg(target_os = "linux")]
 use secrecy::SecretString;
-use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
+use serde_json::Value;
+use serde_json::json;
+#[cfg(target_os = "linux")]
 use sha2::Sha256;
+#[cfg(target_os = "linux")]
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
 use crate::containers::{
     ContainerGuard, allocate_ephemeral_port, decode_zstd_jsonl, unicode_value, url_with_credentials,
 };
+#[cfg(target_os = "linux")]
 use crate::faults::{Fault, Faulty};
-use crate::run_files::{copy, items, run_file};
+#[cfg(target_os = "linux")]
+use crate::run_files::items;
+use crate::run_files::{copy, run_file};
 
 const SINK: &str = "cloud";
 

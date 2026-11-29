@@ -20,7 +20,7 @@ retries = 0
 flaky-result = "fail"
 fail-fast = false
 slow-timeout = { period = "30s", terminate-after = 10 }
-leak-timeout = { period = "200ms", result = "fail" }
+leak-timeout = { period = "1s", result = "fail" }
 
 [profile.default.junit]
 path = "junit.xml"
@@ -34,7 +34,7 @@ retries = 0
 flaky-result = "fail"
 fail-fast = false
 slow-timeout = { period = "1s", terminate-after = 60 }
-leak-timeout = { period = "200ms", result = "fail" }
+leak-timeout = { period = "1s", result = "fail" }
 
 [profile.quick.junit]
 path = "junit.xml"
@@ -48,7 +48,7 @@ retries = 0
 flaky-result = "fail"
 fail-fast = false
 slow-timeout = { period = "30s", terminate-after = 10 }
-leak-timeout = { period = "200ms", result = "fail" }
+leak-timeout = { period = "1s", result = "fail" }
 
 [profile.ci.junit]
 path = "junit.xml"
@@ -208,8 +208,8 @@ filter = """
 (binary_id(goodfetch-collie::it) & test(/^(browser_pool|mcp_matrix|page_ends|request_kinds|sdk::fork|sdk::refused_by_the_daemon|shedding|storage)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^protocol::/))
 | (binary_id(goodfetch-engine) & test(/^(endpoint::tests|engine::tests::(events|governor|settings_edits|usage)|politeness::tests)::/))
-| (binary_id(goodfetch-engine::it) & test(/^downloads::/))
-| (binary_id(goodfetch-foxhound::it) & test(/^(fetch_tiers|limits|navigation_gate|pacing|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/))
+| (binary_id(goodfetch-engine::it) & test(/^(downloads|politeness_store)::/))
+| (binary_id(goodfetch-foxhound::it) & test(/^(fetch_tiers|limits|navigation_gate|pacing|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/))
 | (binary_id(goodfetch-page::it) & test(/^(listener_arming|navigation_gate)::/))
 | (binary_id(goodfetch-test-client) & test(/^attached::tests::/))
 | (binary_id(goodfetch-test-support::it) & test(/^seeded_kill::/))

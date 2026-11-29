@@ -94,7 +94,7 @@ fn engine(product: Product) -> Engine {
 
 /// Has an engine of `env` answer `calls`, then kills it: its runtime is
 /// dropped with its Runs live.
-fn killed_after(env: &TestEnv, calls: &[(&str, Value)]) {
+pub(super) fn killed_after(env: &TestEnv, calls: &[(&str, Value)]) {
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
         let (network, dialer) = transport::in_memory();

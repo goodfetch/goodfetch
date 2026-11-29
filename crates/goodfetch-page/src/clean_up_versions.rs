@@ -20,29 +20,32 @@
 //!
 //! What the engine cannot do yet is refused when the Run starts, never
 //! ignored (ADR 0083): `clean_up.update = daily`, whose versions are used
-//! only once the channel's signature is checked (ADR 0033's verifier),
-//! `filter_lists.page_scriptlets` and `filter_lists.extra`.
+//! only once the channel's signature is checked (ADR 0033's verifier).
 //!
 //! This release pins no full set (#207 pins the first), so `release` holds
 //! to the embedded part.
+//!
+//! Size: one concern — the lifecycle of Clean-up rules versions and their
+//! attached `filter_lists.extra` sets held by live Runs (selection at
+//! start/resume, Browser-cache artifact holding, compilation sharing, and
+//! Safe-point version switching under `clean_up.follow_latest`).
 #![expect(
     clippy::disallowed_methods,
     reason = "a version's files are read on the tasks module's blocking policy, never on an async worker"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "each lock guards a table for one operation, never across another lock or an `.await` (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use futures_util::StreamExt as _;
 use goodfetch_clean_up_rules::list::List;
 use goodfetch_clean_up_rules::rules::{
-    EMBEDDED_DIGEST, EMBEDDED_MANIFEST, EmbeddedList, FilterLists, ListTexts, LoadError,
+    EMBEDDED_DIGEST, EMBEDDED_MANIFEST, EMBEDDED_UNBREAK, EmbeddedList, ExtraLists, FilterLists,
+    ListTexts, LoadError,
 };
 use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{BrowserCache, CacheLocation, HeldArtifact};
@@ -55,11 +58,14 @@ use goodfetch_engine::run_state::{RunState, run_row};
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::runs::{
     Answering, Chosen, CleanUpVersions, Fallback, Holding, ReportWarnings, RulesContext, RunParts,
+    Switched,
 };
 use goodfetch_engine::settings::{Resolved, RunSettings, get_or_default};
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind};
-use goodfetch_protocol::clean_up_rules::{CleanUpRulesManifest, MANIFEST_FILE, RulesSource};
+use goodfetch_protocol::clean_up_rules::{
+    CleanUpRulesManifest, CleanUpRulesSwitch, MANIFEST_FILE, RulesSource,
+};
 use goodfetch_protocol::formats::{CLEAN_UP_RULES, Compatibility};
 use goodfetch_protocol::run::warning::{CLEAN_UP_RULES_FALLBACK, CLEAN_UP_RULES_STALE};
 use goodfetch_protocol::run::{RunId, RunKind, RunWarning};
@@ -74,10 +80,12 @@ use tokio_util::sync::CancellationToken;
 use crate::trace;
 
 mod daily;
+mod extra;
 mod failures;
 mod unbuilt;
 mod upstream;
 
+pub(crate) use self::extra::scriptlets_allowed;
 pub(crate) use self::failures::Unobtained;
 use self::failures::{fallback, refusal};
 use self::unbuilt::refuse_unbuilt;
@@ -95,10 +103,20 @@ const FILE_LIMIT: usize = 64 * 1024 * 1024;
 /// part a fallback holds beside a fetched version.
 const KEPT_VERSIONS: usize = 2;
 
+/// Minimum elapsed clock time between Safe-point `clean_up.follow_latest`
+/// disk/upstream refresh checks for the same Run, preventing blocking disk I/O
+/// on every idle turn (ADR 0139).
+const REFRESH_CHECK_INTERVAL: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
+
 /// The file a version's sources keep their state in, in the per-major
 /// folder of Goodfetch home: the newest version fetched from the lists'
 /// authors, and the URLs it came from.
 const STATE_FILE: &str = "clean-up-rules.json";
+
+/// Callback invoked when a live Run adopts a newer Clean-up rules version at
+/// a Safe point, dropping its `filter_lists.host_cache` entries and cached
+/// served cosmetic rules (spec #2164 story 11, #1873).
+pub(crate) type OnSwitch = Arc<dyn Fn(&RunId) + Send + Sync>;
 
 /// The engine's versions of the Clean-up rules: those loaded, by digest,
 /// and the version each live Run holds to.
@@ -117,8 +135,16 @@ pub(crate) struct Versions {
     /// each stays loaded once no Run holds it, for the next Run.
     kept: Mutex<VecDeque<(String, Arc<FilterLists>)>>,
     holding: Mutex<BTreeMap<RunId, Held>>,
+    /// Extra Filter lists fetched during `choose_version`, awaiting `record`.
+    pending_extra: Mutex<BTreeMap<(Vec<String>, SettingsLayer), extra::FetchedExtra>>,
+    /// Compiled `filter_lists.extra` sets, by their content digest.
+    loaded_extra: Mutex<BTreeMap<String, Arc<OnceCell<Arc<ExtraLists>>>>>,
     /// The fetches of the Filter lists from their authors' URLs.
     upstream: upstream::Fetches,
+    /// Called when a live Run switches to a newer Clean-up rules version at
+    /// a Safe point, to drop its `filter_lists.host_cache` entries and cached
+    /// served cosmetic rules (spec #2164 story 11, #1873).
+    on_switch: Option<OnSwitch>,
 }
 
 /// One version's load: the version once loaded, while a Run holds it or
@@ -132,13 +158,14 @@ struct Held {
     live: CancellationToken,
     digest: String,
     artifact: Option<Arc<HeldArtifact>>,
+    extra: Option<extra::FetchedExtra>,
+    last_refresh_check: Option<jiff::Timestamp>,
 }
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock()
 }
 
 /// The Filter lists of the version a Run holds to, loaded, and its digest,
@@ -147,6 +174,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct HeldLists {
     pub(crate) digest: String,
     pub(crate) lists: Arc<FilterLists>,
+    /// The layer that configured `filter_lists.extra`, when non-empty.
+    pub(crate) extra_layer: Option<SettingsLayer>,
 }
 
 /// What loading a live Run's Filter lists uses of it (ADR 0145): its
@@ -290,6 +319,22 @@ impl Kept {
             },
             held,
         ))
+    }
+
+    /// Keeps `filter_lists.extra` files in the Browser cache and returns
+    /// their content digest and held artifact.
+    pub(crate) async fn keep_extra(
+        &self,
+        files: Vec<(String, Vec<u8>)>,
+        now: jiff::Timestamp,
+    ) -> Result<(String, HeldArtifact), Unobtained> {
+        let cache = self.cache.clone();
+        let (digest, held) = self
+            .owner
+            .blocking(move || cache.keep(ArtifactKind::CleanUpRules, "extra", &files, now))
+            .await
+            .map_err(|error| Unobtained::NotKept(error.to_string()))?;
+        Ok((digest.to_string(), held))
     }
 
     /// The version of `digest` the cache holds, whatever its source, held.
@@ -518,6 +563,19 @@ impl Versions {
     /// Run's lists as it starts when `needs_lists` says its settings turn
     /// one on.
     pub(crate) fn new(needs_lists: fn(&RunIdentity) -> bool) -> Arc<Self> {
+        Self::build(needs_lists, None)
+    }
+
+    /// As [`Versions::new`], notifying `on_switch` whenever a live Run
+    /// switches to a newer Clean-up rules version at a Safe point.
+    pub(crate) fn with_on_switch(
+        needs_lists: fn(&RunIdentity) -> bool,
+        on_switch: OnSwitch,
+    ) -> Arc<Self> {
+        Self::build(needs_lists, Some(on_switch))
+    }
+
+    fn build(needs_lists: fn(&RunIdentity) -> bool, on_switch: Option<OnSwitch>) -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
             this: Weak::clone(this),
             needs_lists,
@@ -525,7 +583,10 @@ impl Versions {
             loaded: Mutex::default(),
             kept: Mutex::default(),
             holding: Mutex::default(),
+            pending_extra: Mutex::default(),
+            loaded_extra: Mutex::default(),
             upstream: upstream::Fetches::default(),
+            on_switch,
         })
     }
 
@@ -541,7 +602,7 @@ impl Versions {
         refuse_unbuilt(resolved)?;
         let asked = Asked::of(resolved);
         let now = now_of(context.clock);
-        if let Some((digest, layer)) = &asked.version {
+        let chosen = if let Some((digest, layer)) = &asked.version {
             let sources = Sources::of(&context).await;
             let obtained = within(
                 context.clock,
@@ -549,38 +610,71 @@ impl Versions {
                 obtain(digest, &asked, true, &sources, now),
             )
             .await;
-            return match obtained {
-                Ok((version, _)) => Ok(Chosen {
+            match obtained {
+                Ok((version, _)) => Chosen {
                     digest: version.digest,
                     fallback: None,
-                }),
-                Err(failure) => Err(refusal((digest, *layer), &failure, &context)),
-            };
-        }
-        let embedded = Chosen {
-            digest: EMBEDDED_DIGEST.to_owned(),
-            fallback: None,
-        };
-        match asked.update {
-            Update::Upstream => {
-                let sources = Sources::of(&context).await;
-                let newest = self
-                    .upstream
-                    .newest(&sources, now, context.clock, asked.timeout)
-                    .await;
-                Ok(match newest {
-                    Ok(version) => Chosen {
-                        digest: version.digest,
-                        fallback: None,
-                    },
-                    Err(failure) => Chosen {
-                        fallback: Some(fallback("the Filter lists from their authors", &failure)),
-                        ..embedded
-                    },
-                })
+                },
+                Err(failure) => return Err(refusal((digest, *layer), &failure, &context)),
             }
-            // Refused above until the channel's signature is checked.
-            Update::Daily | Update::Release => Ok(embedded),
+        } else {
+            let embedded = Chosen {
+                digest: EMBEDDED_DIGEST.to_owned(),
+                fallback: None,
+            };
+            match asked.update {
+                Update::Upstream => {
+                    let sources = Sources::of(&context).await;
+                    let newest = self
+                        .upstream
+                        .newest(&sources, now, context.clock, asked.timeout)
+                        .await;
+                    match newest {
+                        Ok(version) => Chosen {
+                            digest: version.digest,
+                            fallback: None,
+                        },
+                        Err(failure) => Chosen {
+                            fallback: Some(fallback(
+                                "the Filter lists from their authors",
+                                &failure,
+                            )),
+                            ..embedded
+                        },
+                    }
+                }
+                // Refused above until the channel's signature is checked.
+                Update::Daily | Update::Release => embedded,
+            }
+        };
+        if let Some(extra_asked) = extra::asked(resolved) {
+            let sources = Sources::of(&context).await;
+            let fetched = extra::fetch(&extra_asked, resolved, &sources, &context, now).await?;
+            lock(&self.pending_extra).insert((extra_asked.entries, extra_asked.layer), fetched);
+        }
+        Ok(chosen)
+    }
+
+    /// Claims the extra Filter lists fetched in `choose_version` for this Run,
+    /// or fetches them on resume.
+    async fn claim_extra(
+        &self,
+        resolved: Option<&Resolved>,
+        context: &RulesContext<'_>,
+        now: jiff::Timestamp,
+    ) -> Option<extra::FetchedExtra> {
+        let asked = extra::asked(resolved)?;
+        let key = (asked.entries.clone(), asked.layer);
+        if let Some(fetched) = lock(&self.pending_extra).get(&key).cloned() {
+            return Some(fetched);
+        }
+        let sources = Sources::of(context).await;
+        match extra::fetch(&asked, resolved, &sources, context, now).await {
+            Ok(fetched) => Some(fetched),
+            Err(error) => {
+                tracing::warn!(%error, "the Run's `filter_lists.extra` could not be loaded on resume");
+                None
+            }
         }
     }
 
@@ -621,7 +715,21 @@ impl Versions {
                 (Version::embedded(), None, Some(fallback))
             }
         };
-        self.hold(run, &version.digest, artifact);
+        let extra = self
+            .claim_extra(context.settings.map(RunSettings::resolved), &context, now)
+            .await;
+        self.hold(run, &version.digest, artifact, extra.clone());
+        let version_digest = version.digest.clone();
+        let published_at = version.manifest.published_at;
+        if let Err(error) = run
+            .state
+            .write(move |connection| {
+                run_row::set_clean_up_version(connection, &version_digest, published_at)
+            })
+            .await
+        {
+            tracing::warn!(%error, "the Run's Clean-up rules version date was not recorded");
+        }
         // A program's pages all match the lists; a crawl's may read none of
         // them, so its crawl asks for them once it knows (#2573).
         if context.kind == RunKind::Collie {
@@ -639,6 +747,13 @@ impl Versions {
             ),
             "resumed": resumed,
         });
+        if let Some(extra) = &extra {
+            entry["extra"] = json!({
+                "digest": extra.digest,
+                "sources": extra.entries,
+                "layer": extra.layer,
+            });
+        }
         if let Some(fallback) = &fallback {
             entry["fallback"] = json!({ "reason": fallback.reason, "message": fallback.message });
             entry["recorded"] = json!(recorded);
@@ -664,11 +779,138 @@ impl Versions {
         }
     }
 
+    /// Checks, at a Safe point of `run` under `clean_up.follow_latest`,
+    /// whether a newly published Clean-up rules version is available; when
+    /// one is, adopts it, drops `filter_lists.host_cache` entries and cached
+    /// served cosmetic rules, loads the new version's generic set, persists
+    /// the switch in run state and Provenance, and returns what switched.
+    async fn refresh_run(&self, run: &ListsRun, context: RulesContext<'_>) -> Option<Switched> {
+        self.remember(context.home);
+        let asked = Asked::of(context.settings.map(RunSettings::resolved));
+        if asked.version.is_some() || asked.update != Update::Upstream {
+            return None;
+        }
+        let now = now_of(context.clock);
+        let current = self.begin_refresh_check(run, now).await?;
+        let sources = Sources::of(&context).await;
+        let newest = self
+            .upstream
+            .newest(&sources, now, context.clock, asked.timeout)
+            .await
+            .ok()?;
+        if newest.digest == current {
+            return None;
+        }
+        let artifact = sources
+            .kept
+            .cached(&newest.digest, now)
+            .await
+            .map(|(_, held)| held);
+        let existing_extra = lock(&self.holding)
+            .get(run.identity.id())
+            .and_then(|held| held.extra.clone());
+        self.hold(run, &newest.digest, artifact, existing_extra);
+        if let Some(held) = lock(&self.holding).get_mut(run.identity.id()) {
+            held.last_refresh_check = Some(now);
+        }
+        if let Some(on_switch) = &self.on_switch {
+            on_switch(run.identity.id());
+        }
+        if (self.needs_lists)(&run.identity) {
+            let _ = self.lists(run).await;
+        }
+        let switched_at = SystemTime::from(now);
+        let switch = CleanUpRulesSwitch {
+            from_version: current,
+            to_version: newest.digest.clone(),
+            published_at: newest.manifest.published_at,
+            switched_at,
+        };
+        let persisted = switch.clone();
+        if let Err(error) = run
+            .state
+            .write(move |connection| {
+                run_row::set_clean_up_version(
+                    connection,
+                    &persisted.to_version,
+                    persisted.published_at,
+                )?;
+                run_row::record_clean_up_switch(connection, &persisted)
+            })
+            .await
+        {
+            tracing::warn!(%error, "the Run's Clean-up rules switch was not recorded");
+        }
+        let entry = json!({
+            "action": "clean_up_rules",
+            "digest": newest.digest,
+            "switched_from": switch.from_version,
+            "source": newest.manifest.source,
+            "published_at": clock::rfc3339(newest.manifest.published_at),
+            "applied_by": { "product": context.product, "product_version": context.product_version },
+            "update": get_or_default::<&str>(
+                context.settings.map(RunSettings::resolved),
+                &CLEAN_UP_UPDATE,
+            ),
+            "resumed": false,
+        });
+        trace::provenance(&run.trace, entry).await;
+        Some(Switched {
+            from_version: switch.from_version,
+            to_version: switch.to_version,
+            published_at: switch.published_at,
+            switched_at: switch.switched_at,
+        })
+    }
+
+    /// Returns the Run's current digest if `REFRESH_CHECK_INTERVAL` has elapsed
+    /// since its last refresh check, recording `now` on the Run's entry; returns
+    /// `None` when throttled or when no digest is recorded.
+    async fn begin_refresh_check(&self, run: &ListsRun, now: jiff::Timestamp) -> Option<String> {
+        let existing = {
+            let mut holding = lock(&self.holding);
+            if let Some(held) = holding.get_mut(run.identity.id()) {
+                if held
+                    .last_refresh_check
+                    .is_some_and(|at| now.duration_since(at) < REFRESH_CHECK_INTERVAL)
+                {
+                    return None;
+                }
+                held.last_refresh_check = Some(now);
+                Some(held.digest.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(digest) = existing {
+            return Some(digest);
+        }
+        let digest = recorded_digest(run).await?;
+        let mut holding = lock(&self.holding);
+        held_by(&mut holding, &run.identity, &digest, None, None);
+        if let Some(held) = holding.get_mut(run.identity.id()) {
+            held.last_refresh_check = Some(now);
+        }
+        Some(digest)
+    }
+
     /// `run` holds to the version of `digest`, whose files `artifact` holds
     /// in the Browser cache, until it ends; the Runs that ended let theirs
     /// go.
-    fn hold(&self, run: &ListsRun, digest: &str, artifact: Option<HeldArtifact>) {
-        held_by(&mut lock(&self.holding), &run.identity, digest, artifact);
+    fn hold(
+        &self,
+        run: &ListsRun,
+        digest: &str,
+        artifact: Option<HeldArtifact>,
+        extra: Option<extra::FetchedExtra>,
+    ) {
+        held_by(
+            &mut lock(&self.holding),
+            &run.identity,
+            digest,
+            artifact,
+            extra,
+        );
     }
 
     /// Starts loading the Filter lists `run` holds to on one of its tasks
@@ -700,7 +942,10 @@ impl Versions {
         {
             return false;
         }
-        held_by(&mut holding, &run.identity, EMBEDDED_DIGEST, None);
+        let extra = holding
+            .get(run.identity.id())
+            .and_then(|held| held.extra.clone());
+        held_by(&mut holding, &run.identity, EMBEDDED_DIGEST, None, extra);
         true
     }
 
@@ -711,23 +956,53 @@ impl Versions {
     /// longer read. Each comes with its digest.
     pub(crate) async fn lists(&self, run: &ListsRun) -> HeldLists {
         let owner = run.identity.owner();
-        let held = lock(&self.holding)
-            .get(run.identity.id())
-            .map(|held| (held.digest.clone(), held.artifact.clone()));
-        let (digest, artifact) = match held {
+        let held = lock(&self.holding).get(run.identity.id()).map(|held| {
+            (
+                held.digest.clone(),
+                held.artifact.clone(),
+                held.extra.clone(),
+            )
+        });
+        let (digest, artifact, extra) = match held {
             Some(held) => held,
             None => (
                 recorded_digest(run)
                     .await
                     .unwrap_or_else(|| EMBEDDED_DIGEST.to_owned()),
                 None,
+                None,
             ),
         };
+        let (base_digest, base_lists) = self.load_base(run, &digest, artifact, owner).await;
+        match extra {
+            Some(extra) => {
+                let compiled = self.compile_extra(&extra, owner).await;
+                HeldLists {
+                    digest: format!("{base_digest}+{}", extra.digest),
+                    lists: Arc::new(base_lists.with_extra(compiled)),
+                    extra_layer: Some(extra.layer),
+                }
+            }
+            None => HeldLists {
+                digest: base_digest,
+                lists: base_lists,
+                extra_layer: None,
+            },
+        }
+    }
+
+    async fn load_base(
+        &self,
+        run: &ListsRun,
+        digest: &str,
+        artifact: Option<Arc<HeldArtifact>>,
+        owner: &TaskStarter,
+    ) -> (String, Arc<FilterLists>) {
         if digest != EMBEDDED_DIGEST {
-            let loading = || self.load(&digest, artifact.clone(), run, owner);
-            match self.loaded_once(&digest, loading).await {
-                Ok(lists) => return HeldLists { digest, lists },
-                Err(failure) if self.fall_back(run, &digest) => {
+            let loading = || self.load(digest, artifact.clone(), run, owner);
+            match self.loaded_once(digest, loading).await {
+                Ok(lists) => return (digest.to_owned(), lists),
+                Err(failure) if self.fall_back(run, digest) => {
                     let fallback =
                         fallback(&format!("the Run's Clean-up rules, {digest},"), &failure);
                     trace::provenance(
@@ -756,10 +1031,31 @@ impl Versions {
             .loaded_once(EMBEDDED_DIGEST, embedded)
             .await
             .expect("invariant: the embedded part's loads never fail");
-        HeldLists {
-            digest: EMBEDDED_DIGEST.to_owned(),
-            lists,
-        }
+        (EMBEDDED_DIGEST.to_owned(), lists)
+    }
+
+    async fn compile_extra(
+        &self,
+        extra: &extra::FetchedExtra,
+        owner: &TaskStarter,
+    ) -> Arc<ExtraLists> {
+        let cell = Arc::clone(
+            lock(&self.loaded_extra)
+                .entry(extra.digest.clone())
+                .or_default(),
+        );
+        let texts = Arc::clone(&extra.texts);
+        Arc::clone(
+            cell.get_or_init(|| async move {
+                owner
+                    .blocking(move || {
+                        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                        Arc::new(ExtraLists::compile(&refs, EMBEDDED_UNBREAK))
+                    })
+                    .await
+            })
+            .await,
+        )
     }
 
     /// The version of `digest`, loaded by `load` unless a Run still holds
@@ -874,6 +1170,7 @@ fn held_by(
     run: &RunIdentity,
     digest: &str,
     artifact: Option<HeldArtifact>,
+    extra: Option<extra::FetchedExtra>,
 ) {
     holding.retain(|_, held| !held.live.is_cancelled());
     holding.insert(
@@ -882,6 +1179,8 @@ fn held_by(
             live: run.owner().child_token(),
             digest: digest.to_owned(),
             artifact: artifact.map(Arc::new),
+            extra,
+            last_refresh_check: None,
         },
     );
 }
@@ -992,6 +1291,15 @@ impl CleanUpVersions for Versions {
     ) -> Answering<'a, ()> {
         let run = ListsRun::of(run);
         Box::pin(async move { self.record(&run, holding, context).await })
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        run: &'a RunParts,
+        context: RulesContext<'a>,
+    ) -> Answering<'a, Option<Switched>> {
+        let run = ListsRun::of(run);
+        Box::pin(async move { self.refresh_run(&run, context).await })
     }
 }
 

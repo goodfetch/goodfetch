@@ -2,7 +2,11 @@
 
 mod j001;
 mod j009;
+mod j013;
 mod j015;
+mod j016;
+mod j018;
+mod j023;
 mod j027;
 mod j029;
 #[cfg(unix)]
@@ -13,3 +17,10 @@ mod j044;
 mod j046;
 mod j047;
 mod j048;
+mod j051;
+mod j052;
+mod j053;
+mod j058;
+mod j059;
+mod j061;
+mod j075;

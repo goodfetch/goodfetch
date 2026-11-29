@@ -147,9 +147,11 @@ pub(super) fn generate(root: &Path, layer: &Layer) -> Result<BTreeMap<String, Ve
         format!("{FOLDER}/handles.rs"),
         rustfmt(&asynchronous.text()).context("formatting the Rust handles")?,
     );
+    let mut blocking_text = blocking.text();
+    blocking_text.push_str(&listeners::blocking_module(&listeners));
     files.insert(
         format!("{FOLDER}/blocking.rs"),
-        rustfmt(&blocking.text()).context("formatting the blocking Rust handles")?,
+        rustfmt(&blocking_text).context("formatting the blocking Rust handles")?,
     );
     files.insert(
         format!("{FOLDER}/events.rs"),
@@ -907,10 +909,10 @@ impl Module {
                 own.entry(name.clone()).or_insert_with(|| {
                     let body = match &setter.scope {
                         Some(scope) => format!(
-                            "self.try_edit(move |params| {{\n            params.{name} = {}.within(::goodfetch_protocol::catalog::SettingScope::{scope})?;\n            Ok(())\n        }})",
+                            "self.try_edit(move |request| {{\n            request.{name} = {}.within(::goodfetch_protocol::catalog::SettingScope::{scope})?;\n            Ok(())\n        }})",
                             setter.set
                         ),
-                        None => format!("self.edit(move |params| params.{name} = {})", setter.set),
+                        None => format!("self.edit(move |request| request.{name} = {})", setter.set),
                     };
                     format!(
                         "{}    pub fn {name}(self, {name}: {}) -> Self {{\n        {body}\n    }}\n",

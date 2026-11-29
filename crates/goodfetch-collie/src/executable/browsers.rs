@@ -17,12 +17,14 @@ use std::process::ExitCode;
 use goodfetch_engine::Identity;
 use goodfetch_engine::browser_cache::{
     BrowserCache, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, CacheError, CleanUp, MaxUnusedAge,
-    Pins, Platform, kept_artifacts,
+    PROVING_GROUND, PROVING_GROUND_SEED, Pins, Platform, kept_artifacts,
 };
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::installed::{InstalledList, Seen, kept_inputs};
 use goodfetch_engine::pinned_download::Fetching;
+use goodfetch_engine::plugin_runtime::RuntimePlatform;
+use goodfetch_engine::plugin_store::PluginStore;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::browser_cache::{
@@ -65,14 +67,20 @@ fn pinned_by(identity: &Identity) -> PinnedBy {
     }
 }
 
-/// The names `browser install` takes: the builds Collie pins.
-pub(super) const INSTALLABLE: [&str; 2] = [CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL];
+/// The names `browser install` takes: the builds Collie pins, plus the
+/// Proving ground (`proving-ground`, which installs both its executable and
+/// pinned seed for `plugin test`).
+pub(super) const INSTALLABLE: [&str; 3] =
+    [CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, PROVING_GROUND];
 
 /// The builds of `pins` that `browser install` downloads: those `names`
 /// names, else every browser build a Run launches by default, all but the
 /// headless shell (`browser.headless_shell`, #3224) and optional runtime
 /// data artifacts (such as Cursory's mouse-movement recordings, #1018).
+/// Naming `proving-ground` selects both the Proving ground executable and its
+/// pinned seed artifact (`proving-ground-seed`).
 fn to_install(pins: &Pins, names: &[String]) -> Pins {
+    let wants_proving_ground = names.iter().any(|name| name == PROVING_GROUND);
     Pins {
         pinned_by: pins.pinned_by.clone(),
         artifacts: pins
@@ -84,6 +92,7 @@ fn to_install(pins: &Pins, names: &[String]) -> Pins {
                         && artifact.id.name != CHROME_HEADLESS_SHELL
                 } else {
                     names.contains(&artifact.id.name)
+                        || (wants_proving_ground && artifact.id.name == PROVING_GROUND_SEED)
                 }
             })
             .cloned()
@@ -264,7 +273,18 @@ fn kept(
         .iter()
         .map(|entry| Seen::look(entry, cache))
         .collect();
-    let mut kept = kept_artifacts(&kept_inputs(&seen), &[], now, max_unused_age);
+    let declared_by_plugins = PluginStore::new(home.plugins())
+        .declared_runtimes(RuntimePlatform::host().as_str())
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "the Plugin store cannot be listed; declared Plugin runtimes are unknown");
+            Vec::new()
+        });
+    let mut kept = kept_artifacts(
+        &kept_inputs(&seen),
+        &declared_by_plugins,
+        now,
+        max_unused_age,
+    );
     kept.extend(pins.artifacts.iter().map(|artifact| artifact.id.clone()));
     kept
 }

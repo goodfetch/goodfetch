@@ -23,6 +23,14 @@ pub const CHROME_FOR_TESTING: &str = "chrome-for-testing";
 /// under: the same release, headless only (#3224).
 pub const CHROME_HEADLESS_SHELL: &str = "chrome-headless-shell";
 
+/// The name the Proving ground executable is pinned under (ADRs 0025 and
+/// 0033, issue 212).
+pub const PROVING_GROUND: &str = "proving-ground";
+
+/// The name the Proving ground's pinned seed artifact is pinned under (ADRs
+/// 0025 and 0033, issue 212).
+pub const PROVING_GROUND_SEED: &str = "proving-ground-seed";
+
 /// An operating system the engine runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {

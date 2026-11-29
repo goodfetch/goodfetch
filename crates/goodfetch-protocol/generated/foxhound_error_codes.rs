@@ -40,6 +40,16 @@ pub const DATASET_UNKNOWN: ErrorCode = ErrorCode::from_static("dataset_unknown")
 /// The call would stage an output with its attempt (an enqueue, a seed added through `ctx.run`, a Record or a Key-value store write through `ctx.run`) while a declared Effect's body runs in that attempt. A re-run that finds the Effect in the Effect journal does not run the body again, so the output would be lost for good; nothing was staged. The details' `fix` says to stage it after the declaration, from the output the body returned.
 pub const EFFECT_STAGING_REFUSED: ErrorCode = ErrorCode::from_static("effect_staging_refused");
 
+/// `fetch_backend_unavailable`, in the `unavailable` group, retryable.
+///
+/// No one answers for the Fetch backend `fetch.backend` names: no installed Plugin of the `fetch` kind has its name, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the backend. Install the Plugin or unset `fetch.backend`, or retry once the program reads its Fetch backend's calls again.
+pub const FETCH_BACKEND_UNAVAILABLE: ErrorCode = ErrorCode::from_static("fetch_backend_unavailable");
+
+/// `fetch_handler_failed`, in the `program` group, not retryable.
+///
+/// The Fetch backend `fetch.backend` names raised an exception or answered `fetch.request` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ status, headers, body }`, an invalid status or header, or an Error code the catalog does not know. For a process Plugin, its text is logged, never returned. Retried only when `crawl.retry.handler_failed` is on for the request's Label. Fix the Fetch backend, or unset `fetch.backend` to use the engine's own client.
+pub const FETCH_HANDLER_FAILED: ErrorCode = ErrorCode::from_static("fetch_handler_failed");
+
 /// `handler_failed`, in the `program` group, retryable.
 ///
 /// The program's handler failed with its own error, such as an exception; the attempt committed nothing. It is retried only when `crawl.retry.handler_failed` is on, since a bug fails the same way every time.
@@ -50,11 +60,6 @@ pub const HANDLER_FAILED: ErrorCode = ErrorCode::from_static("handler_failed");
 /// The attempt's lease ended with no answer from the program's handler: its process ended, its Connection dropped, or it hung. The attempt committed nothing and counts against `crawl.retry.max`.
 pub const HANDLER_LOST: ErrorCode = ErrorCode::from_static("handler_lost");
 
-/// `hook_duplicate`, in the `program` group, not retryable.
-///
-/// The crawl declares a second Hook of a name one of its Hooks already carries, so the declaration failed at once, with no I/O: a name identifies one Hook, in `hook_failed`, in the Run trace and for a test's `runHook`. The details name the Hook and its stage. Give each Hook its own `name`.
-pub const HOOK_DUPLICATE: ErrorCode = ErrorCode::from_static("hook_duplicate");
-
 /// `hook_ineffective`, in the `program` group, not retryable.
 ///
 /// A Hook can never run, so nothing was done: its `labels` or `datasets` list is empty, which fails at once with no I/O, or, when the Run starts, it is a navigation Hook all of whose Labels force a tier that does not navigate (`http`, `discovered_api` or `browser_fetch`) through `fetch.tier`, so the Run was not started. The details name the Hook and its stage. Scope it to a Label or Dataset it can see, or let one of its Labels navigate.
@@ -62,7 +67,7 @@ pub const HOOK_INEFFECTIVE: ErrorCode = ErrorCode::from_static("hook_ineffective
 
 /// `hook_undeclared`, in the `program` group, not retryable.
 ///
-/// `run.resume` or `run.retry_failed` would reopen a Run whose crawl declared Hooks in code, which run in its program and which no start under its ID declared again, so the Run was not reopened and nothing was done: its Hooks would be skipped. The details name the Run and the Hooks its run file records. Resume the Run with `crawl.start` and its Run ID from the program that declares them; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`. `crawl.start` takes no Checkpoint yet, so a Checkpoint of such a Run cannot be resumed.
+/// `run.resume` or `run.retry_failed` would reopen a Run whose crawl declared Hooks in code, which run in its program and which no start under its ID declared again, so the Run was not reopened and nothing was done: its Hooks would be skipped. The details name the Run and the Hooks its run file records. Resume the Run with `crawl.start` and its Run ID (passing `checkpoint` to resume from a Checkpoint) from the program that declares them; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`.
 pub const HOOK_UNDECLARED: ErrorCode = ErrorCode::from_static("hook_undeclared");
 
 /// `hook_unknown`, in the `program` group, not retryable.
@@ -89,6 +94,16 @@ pub const LABEL_UNKNOWN: ErrorCode = ErrorCode::from_static("label_unknown");
 ///
 /// The attempt's lease ended before it committed: its handler answered after the lease's end, or the run file holds a later lease of its work item. Its outputs are discarded, and the commit of the work item's next attempt is the one that counts.
 pub const LEASE_LOST: ErrorCode = ErrorCode::from_static("lease_lost");
+
+/// `partitions_exceed_group_members`, in the `refused` group, not retryable.
+///
+/// The requested Partition count exceeds the number of eligible Group members that can run this crawl. Lower `partitions`, use `auto`, or add eligible Group members.
+pub const PARTITIONS_EXCEED_GROUP_MEMBERS: ErrorCode = ErrorCode::from_static("partitions_exceed_group_members");
+
+/// `partitions_need_group`, in the `refused` group, not retryable.
+///
+/// A Partitioned crawl of more than one Partition needs a Daemon group: on a standalone Daemon or an Attached engine, `partitions` can only be 1.
+pub const PARTITIONS_NEED_GROUP: ErrorCode = ErrorCode::from_static("partitions_need_group");
 
 /// `payload_invalid`, in the `program` group, not retryable.
 ///
@@ -140,6 +155,11 @@ pub const RESPONSE_UNAVAILABLE: ErrorCode = ErrorCode::from_static("response_una
 /// The handler asked for its attempt to run again, with `ctx.retry(message)`, whose message this is; the attempt committed nothing, and its request is retried under `crawl.retry.max`. When the retries run out, the request ends `failed` with this error.
 pub const RETRY_REQUESTED: ErrorCode = ErrorCode::from_static("retry_requested");
 
+/// `run_not_continuous`, in the `program` group, not retryable.
+///
+/// The Run is not a Continuous crawl, so `run.report_so_far` does not apply to it; call `run.report` once it ends. The details name the Run.
+pub const RUN_NOT_CONTINUOUS: ErrorCode = ErrorCode::from_static("run_not_continuous");
+
 /// `sample_crawl_refused`, in the `refused` group, retryable.
 ///
 /// The sample crawl refused its pages.
@@ -160,5 +180,10 @@ pub const SINK_GUARANTEE_UNMET: ErrorCode = ErrorCode::from_static("sink_guarant
 /// The call would stage one more admission (an enqueue, an `enqueueLinks` call or a seed added through `ctx.run`) with an attempt that already staged `crawl.max_staged_enqueues` of them, which the attempt holds in the engine's memory until it commits. Nothing was staged. Enqueue many links with one `enqueueLinks` call, or raise the setting, which `limit` names.
 pub const STAGING_FULL: ErrorCode = ErrorCode::from_static("staging_full");
 
+/// `websub_listener_required`, in the `program` group, not retryable.
+///
+/// A Continuous crawl was started with `crawl.syndication.websub.mode: on` and no public HTTP listener address (`http_listener.public_url`) configured.
+pub const WEBSUB_LISTENER_REQUIRED: ErrorCode = ErrorCode::from_static("websub_listener_required");
+
 /// Every Error code only Foxhound's catalog carries, in the catalog's order.
-pub const ALL: &[ErrorCode] = &[ATTEMPT_ENDED, BROWSER_REQUIRED, CLIENT_GONE, CRAWL_NOT_IMPORTABLE, DATASET_DUPLICATE, DATASET_KEY_INVALID, DATASET_UNKNOWN, EFFECT_STAGING_REFUSED, HANDLER_FAILED, HANDLER_LOST, HOOK_DUPLICATE, HOOK_INEFFECTIVE, HOOK_UNDECLARED, HOOK_UNKNOWN, LABEL_DUPLICATE, LABEL_UNHANDLED, LABEL_UNKNOWN, LEASE_LOST, PAYLOAD_INVALID, PAYLOAD_SCHEMA_CHANGED, QUERY_FAILED, QUERY_INVALID, QUERY_MEMORY_EXCEEDED, RECORD_INVALID, RESPONSE_NOT_DOCUMENT, RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE, RETRY_REQUESTED, SAMPLE_CRAWL_REFUSED, SHEET_CAPACITY_EXCEEDED, SINK_GUARANTEE_UNMET, STAGING_FULL];
+pub const ALL: &[ErrorCode] = &[ATTEMPT_ENDED, BROWSER_REQUIRED, CLIENT_GONE, CRAWL_NOT_IMPORTABLE, DATASET_DUPLICATE, DATASET_KEY_INVALID, DATASET_UNKNOWN, EFFECT_STAGING_REFUSED, FETCH_BACKEND_UNAVAILABLE, FETCH_HANDLER_FAILED, HANDLER_FAILED, HANDLER_LOST, HOOK_INEFFECTIVE, HOOK_UNDECLARED, HOOK_UNKNOWN, LABEL_DUPLICATE, LABEL_UNHANDLED, LABEL_UNKNOWN, LEASE_LOST, PARTITIONS_EXCEED_GROUP_MEMBERS, PARTITIONS_NEED_GROUP, PAYLOAD_INVALID, PAYLOAD_SCHEMA_CHANGED, QUERY_FAILED, QUERY_INVALID, QUERY_MEMORY_EXCEEDED, RECORD_INVALID, RESPONSE_NOT_DOCUMENT, RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE, RETRY_REQUESTED, RUN_NOT_CONTINUOUS, SAMPLE_CRAWL_REFUSED, SHEET_CAPACITY_EXCEEDED, SINK_GUARANTEE_UNMET, STAGING_FULL, WEBSUB_LISTENER_REQUIRED];

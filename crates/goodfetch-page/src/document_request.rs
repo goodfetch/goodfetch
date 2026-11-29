@@ -78,6 +78,16 @@ pub struct DocumentRequest {
 }
 
 impl DocumentRequest {
+    /// The `User-Agent` header value this browser build sends, if present.
+    pub(crate) fn user_agent(&self) -> Option<&str> {
+        self.trustworthy
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+impl DocumentRequest {
     /// The document request of the build a Session's browser launches on
     /// this platform, among `pins`: none where the platform has no pinned
     /// build and the browser is an installed one, whose version only a

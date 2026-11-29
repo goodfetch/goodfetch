@@ -55,24 +55,50 @@ struct Check {
     /// wrote.
     #[serde(default)]
     older_engine: bool,
+    /// Browser host skew direction (`older_engine` or `older_host`, ADR 0096).
+    #[serde(default)]
+    browser_host_skew: Option<BrowserHostSkew>,
     /// The ticket whose change gives the check its harness or its tests.
     awaiting: Option<u32>,
+}
+
+/// Direction of a Browser host skew check (ADR 0096; ticket #755).
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum BrowserHostSkew {
+    OlderEngine,
+    OlderHost,
+}
+
+impl BrowserHostSkew {
+    fn key(self) -> &'static str {
+        match self {
+            Self::OlderEngine => "older_engine",
+            Self::OlderHost => "older_host",
+        }
+    }
 }
 
 /// What a check runs.
 enum Harness<'a> {
     Journeys(&'a Journeys),
     OlderEngine,
+    BrowserHostSkew(BrowserHostSkew),
 }
 
 impl Check {
     /// What it runs; none while it awaits its ticket.
     fn runnable(&self) -> Option<Harness<'_>> {
-        match (self.awaiting, &self.journeys) {
-            (Some(_), _) => None,
-            (None, Some(journeys)) => Some(Harness::Journeys(journeys)),
-            (None, None) => self.older_engine.then_some(Harness::OlderEngine),
+        if self.awaiting.is_some() {
+            return None;
         }
+        if let Some(journeys) = &self.journeys {
+            return Some(Harness::Journeys(journeys));
+        }
+        if let Some(direction) = self.browser_host_skew {
+            return Some(Harness::BrowserHostSkew(direction));
+        }
+        self.older_engine.then_some(Harness::OlderEngine)
     }
 }
 
@@ -144,6 +170,11 @@ enum Run {
     OlderEngine {
         /// The Product whose older executable it runs.
         older_engine: &'static str,
+    },
+    /// `just browser-host-skew`.
+    BrowserHostSkew {
+        /// Direction: `older_engine` or `older_host` (ADR 0096).
+        browser_host_skew: &'static str,
     },
 }
 
@@ -242,8 +273,8 @@ fn refuse_bad_checks(checks: &[Check]) -> Result<()> {
             bail!("`{id}` takes no minute");
         }
         match &check.journeys {
-            Some(_) if check.older_engine => {
-                bail!("`{id}` runs Journeys and an older engine: make them two checks");
+            Some(_) if check.older_engine || check.browser_host_skew.is_some() => {
+                bail!("`{id}` runs Journeys and another harness: make them two checks");
             }
             Some(journeys) if journeys.surfaces.is_empty() => {
                 bail!("`{id}` runs the Journeys of no surface");
@@ -253,7 +284,13 @@ fn refuse_bad_checks(checks: &[Check]) -> Result<()> {
                     bail!("`{id}` names `{unknown}`, no surface of ADR 0063, nor `foxhound-cli`");
                 }
             }
-            None if check.awaiting.is_none() && !check.older_engine => {
+            None if check.older_engine && check.browser_host_skew.is_some() => {
+                bail!("`{id}` runs both older-engine and browser-host-skew: make them two checks");
+            }
+            None if check.awaiting.is_none()
+                && !check.older_engine
+                && check.browser_host_skew.is_none() =>
+            {
                 bail!("`{id}` runs nothing and awaits no ticket");
             }
             None => {}
@@ -397,6 +434,12 @@ fn steps(
                 checks: vec![check.id.clone()],
                 run: Run::OlderEngine {
                     older_engine: check.product.key(),
+                },
+            }),
+            Harness::BrowserHostSkew(direction) => steps.push(Step {
+                checks: vec![check.id.clone()],
+                run: Run::BrowserHostSkew {
+                    browser_host_skew: direction.key(),
                 },
             }),
         }

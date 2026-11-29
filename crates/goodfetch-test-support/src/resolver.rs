@@ -5,6 +5,10 @@
     clippy::disallowed_types,
     reason = "test support depends on no Goodfetch crate, so not on the sync module loom replaces, and no loom model runs it (ADRs 0060, 0062)"
 )]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test-only support fixture: a panicking test leaves scripted resolver state inspectable for cleanup"
+)]
 
 use std::collections::VecDeque;
 use std::fmt;

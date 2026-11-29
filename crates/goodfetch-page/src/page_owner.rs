@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
@@ -115,6 +116,73 @@ pub(crate) struct RequestPart {
     /// Its side of the interception: its Routes, its Filter lists' state,
     /// its handlers' failures and its pending navigation.
     pub(crate) interception: PageInterception,
+    /// Per-page lost-login recovery ladder attempt count and re-entrancy guard
+    /// (ADRs 0006, 0146; ticket #747). Reset when a pooled page is handed to a
+    /// new request and dropped when the page closes.
+    pub(crate) recovery: PageRecovery,
+    /// Pending `wall.on_wall: ask` Human pause left by Wall detection for the
+    /// page call to raise (ADR 0052; ticket #757).
+    pub(crate) wall_ask: crate::wall_state::WallAskSlot,
+}
+
+/// Per-page lost-login recovery attempt count and re-entrancy lock, owned by
+/// [`RequestPart`] so closing the page frees it automatically (ADR 0006; #747).
+#[derive(Clone, Default)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "per-page atomic attempt counter and re-entrancy flag, never locked or held across `.await` (ADR 0060)"
+)]
+pub(crate) struct PageRecovery {
+    attempts: Arc<std::sync::atomic::AtomicU32>,
+    in_recovery: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// RAII guard clearing [`PageRecovery::in_recovery`] when recovery exits.
+#[expect(
+    clippy::disallowed_types,
+    reason = "per-page atomic re-entrancy guard, never locked or held across `.await` (ADR 0060)"
+)]
+pub(crate) struct InRecoveryGuard {
+    in_recovery: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for InRecoveryGuard {
+    fn drop(&mut self) {
+        self.in_recovery.store(false, Ordering::Release);
+    }
+}
+
+impl PageRecovery {
+    /// Number of recovery attempts already recorded for this page.
+    pub(crate) fn count(&self) -> u32 {
+        self.attempts.load(Ordering::Acquire)
+    }
+
+    /// Increments the attempt count up to `max`, returning the new count or
+    /// `None` if `max` has already been reached.
+    pub(crate) fn record_attempt(&self, max: u32) -> Option<u32> {
+        self.attempts
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < max).then_some(current + 1)
+            })
+            .ok()
+            .map(|previous| previous + 1)
+    }
+
+    /// Enters recovery for this page if not already in recovery.
+    pub(crate) fn enter(&self) -> Option<InRecoveryGuard> {
+        self.in_recovery
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(InRecoveryGuard {
+            in_recovery: Arc::clone(&self.in_recovery),
+        })
+    }
+
+    fn reset(&self) {
+        self.attempts.store(0, Ordering::Release);
+        self.in_recovery.store(false, Ordering::Release);
+    }
 }
 
 impl RequestPart {
@@ -128,6 +196,8 @@ impl RequestPart {
         self.dialogs.replace_request();
         self.init_scripts.replace_request();
         self.interception.replace_request();
+        self.recovery.reset();
+        self.wall_ask.clear();
     }
 }
 
@@ -135,13 +205,15 @@ impl RequestPart {
 /// 0146), written when a Page is kept and when it ends, which a call that
 /// acts as it arrives, before anything is awaited, reads. Clones share it.
 #[derive(Clone, Default)]
-pub(crate) struct PageOwners(
-    #[expect(
-        clippy::disallowed_types,
-        reason = "one map read and changed for one operation, never across another lock or an `.await`; the Sessions table's lock may be held around it, and is never taken under it, so there is no lock order to test under loom (ADR 0060)"
-    )]
-    Arc<std::sync::Mutex<BTreeMap<PageId, PageOwner>>>,
-);
+pub(crate) struct PageOwners(Arc<crate::sync::Mutex<BTreeMap<PageId, PageOwner>>>);
+
+impl PageOwners {
+    /// An empty table of open Pages' owners whose lock notifies `owner` on
+    /// panic (ADR 0148).
+    pub(crate) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
+        Self(Arc::new(crate::sync::Mutex::owned(BTreeMap::new(), owner)))
+    }
+}
 
 /// One thing asked of a Page's owner, with where its answer goes.
 enum Ask {
@@ -231,6 +303,11 @@ impl PageOwner {
         &self.parts.request.interception
     }
 
+    /// Its Page's lost-login recovery attempt state.
+    pub(crate) fn recovery(&self) -> &PageRecovery {
+        &self.parts.request.recovery
+    }
+
     /// Its Page's consent walls.
     pub(crate) fn consent_walls(&self) -> &Walls {
         &self.parts.browser.walls
@@ -249,6 +326,17 @@ impl PageOwner {
     /// Its Run's identity that starts tasks on it, which its end waits for.
     pub(crate) fn tasks(&self) -> &RunIdentity {
         &self.parts.tasks
+    }
+
+    /// Records a pending `wall.on_wall: ask` Human pause on this Page.
+    pub(crate) fn put_wall_ask(&self, ask: crate::wall_state::WallAsk) {
+        self.parts.request.wall_ask.put(ask);
+    }
+
+    /// Takes any pending `wall.on_wall: ask` Human pause left by Wall
+    /// detection.
+    pub(crate) fn take_wall_ask(&self) -> Option<crate::wall_state::WallAsk> {
+        self.parts.request.wall_ask.take()
     }
 
     /// The reads of a call of the Page API on the page `cdp` drives,
@@ -365,11 +453,9 @@ impl PageOwner {
 }
 
 impl PageOwners {
-    /// Locks the index, whose holders never panic while they hold it.
-    fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<PageId, PageOwner>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Locks the index; never reads past an interrupted lock (ADR 0148).
+    fn held(&self) -> crate::sync::MutexGuard<'_, BTreeMap<PageId, PageOwner>> {
+        self.0.lock()
     }
 
     /// Lists `owner`, the owner of the Page `page_id`, kept now.

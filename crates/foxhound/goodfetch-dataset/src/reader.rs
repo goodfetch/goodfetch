@@ -14,9 +14,7 @@
 use goodfetch_engine::run::run_error;
 use goodfetch_engine::runs::RunError;
 use goodfetch_engine::{CallContext, CallError, Handler};
-use goodfetch_protocol::foxhound::dataset::{
-    RECORD, RUN_RECORDS, RecordRead, RecordsRead, RunRecordsParams,
-};
+use goodfetch_protocol::foxhound::dataset::{RECORD, RUN_RECORDS, RecordsRead, RunRecordsParams};
 
 use crate::open::open_dataset;
 use crate::records::Pages;
@@ -48,15 +46,7 @@ async fn read_records(
         for record in page {
             let _ = stream.spend(1).await;
             let number = record.number;
-            let sent = stream
-                .notify(
-                    RECORD,
-                    &RecordRead {
-                        id: stream.id().clone(),
-                        record,
-                    },
-                )
-                .await;
+            let sent = stream.notify_record(RECORD, number, &record).await;
             if !sent {
                 return Ok(read);
             }
@@ -66,7 +56,7 @@ async fn read_records(
         if full {
             continue;
         }
-        if committed || !live {
+        if committed || !live || stream.is_snapshot() {
             return Ok(read);
         }
         reader.changed().await;

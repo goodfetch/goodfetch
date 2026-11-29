@@ -27,7 +27,8 @@ export type MetricId =
   | "pss_peak_bytes"
   | "rss_peak_bytes"
   | "cdp_commands_per_task"
-  | "failure_rate";
+  | "failure_rate"
+  | "extraction_macro_f1";
 
 /** The metrics a run records for each cell. */
 export const metricCatalog: Readonly<Record<MetricId, MetricSpec>> = {
@@ -88,6 +89,13 @@ export const metricCatalog: Readonly<Record<MetricId, MetricSpec>> = {
     direction: "lower",
     description:
       "Measured attempts failed, falsely successful, incomplete, timed out or crashed, over those and the verified ones; aborted siblings, rejected and unsupported attempts left out",
+    probes: everywhere("harness"),
+  },
+  extraction_macro_f1: {
+    unit: "ratio",
+    direction: "higher",
+    description:
+      "Median field-level macro F1 reported by the Proving ground oracle against seeded ground truth across measured attempts",
     probes: everywhere("harness"),
   },
 };

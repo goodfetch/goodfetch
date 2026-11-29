@@ -10,8 +10,13 @@
 //! Foxhound's crate with its own composition, which starts from Collie's
 //! (ADR 0087). It names no Product's entries, so Foxhound's stay out of
 //! this crate's API (ADR 0095).
+//!
+//! Size: one concern, opening and closing a Product's connection to its
+//! linked engine or a Daemon from `ConnectOptions` through `Opening` and
+//! `LinkedEngine`, kept together so the option-checking, runtime sizing,
+//! handover fallback and shutdown share one private state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
@@ -31,6 +36,7 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::governor::System;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::installed::{InstalledList, fingerprint};
+use goodfetch_engine::plugin_shim::{PluginShim, default_pin};
 use goodfetch_engine::politeness::PolitenessOptions;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::secrets::Keychain;
@@ -72,6 +78,7 @@ pub struct ConnectOptions {
     engine: EngineChoice,
     settings: Settings,
     project: ProjectChoice,
+    handlers: BTreeMap<String, BTreeSet<String>>,
     resolve_secret: bool,
 }
 
@@ -89,6 +96,7 @@ impl fmt::Debug for ConnectOptions {
             .field("engine", &self.engine)
             .field("settings", &self.settings)
             .field("project", &self.project)
+            .field("handlers", &self.handlers)
             .field("resolve_secret", &self.resolve_secret)
             .finish()
     }
@@ -191,6 +199,55 @@ impl ConnectOptions {
         self
     }
 
+    /// Declares an Extractor SDK handler named `name` on this connection
+    /// (ADR 0104): sent in `hello` so Runs started by this connection route
+    /// `extract.content` calls for `name` back to this Client.
+    #[must_use]
+    pub fn extractor(mut self, name: impl Into<String>) -> Self {
+        self.handlers
+            .entry(
+                goodfetch_protocol::plugin::extractor::EXTRACTOR
+                    .name
+                    .to_owned(),
+            )
+            .or_default()
+            .insert(name.into());
+        self
+    }
+
+    /// Declares a Notification channel SDK handler named `name` on this
+    /// connection (ADR 0104): sent in `hello` so Runs started by this
+    /// connection route `notification.send` calls for `name` back to this
+    /// Client.
+    #[must_use]
+    pub fn notification_channel(mut self, name: impl Into<String>) -> Self {
+        self.handlers
+            .entry(
+                goodfetch_protocol::plugin::notification::NOTIFICATION_CHANNEL
+                    .name
+                    .to_owned(),
+            )
+            .or_default()
+            .insert(name.into());
+        self
+    }
+
+    /// Declares a Secret provider SDK handler named `name` on this connection
+    /// (ADR 0104): sent in `hello` so Runs started by this connection route
+    /// `secret.resolve` calls for `name` back to this Client.
+    #[must_use]
+    pub fn secret_provider(mut self, name: impl Into<String>) -> Self {
+        self.handlers
+            .entry(
+                goodfetch_protocol::plugin::secret::SECRET_PROVIDER
+                    .name
+                    .to_owned(),
+            )
+            .or_default()
+            .insert(name.into());
+        self
+    }
+
     /// Declares that this program answers `caller:<name>` Secret references
     /// through [`crate::Collie::secret_requests`] (ADRs 0092 and 0104).
     /// Calling `secret_requests()` without declaring this fails with
@@ -235,6 +292,7 @@ impl ConnectOptions {
             },
             engine: self.engine,
             settings,
+            handlers: self.handlers,
         })
     }
 }
@@ -283,6 +341,8 @@ struct Parts {
     engine: EngineChoice,
     /// The connection's own settings, nested by key.
     settings: serde_json::Map<String, serde_json::Value>,
+    /// The SDK handler names declared on `hello`, by Plugin kind (ADR 0104).
+    handlers: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// What the program asked of a connection, whatever engine it reaches: its
@@ -716,9 +776,11 @@ impl Opening {
             asked,
             engine: choice,
             settings,
+            handlers,
         } = options.into_parts()?;
         let hello = HelloParams {
             settings,
+            handlers,
             ..ProductConnection::hello(needs)
         };
         let auto = matches!(choice, EngineChoice::Auto);
@@ -867,13 +929,15 @@ impl LinkedEngine {
         dependencies: Dependencies,
     ) -> Result<(Self, Network), Error> {
         let product = engine.product;
+        let product_version = version();
         let identity = Identity {
             product,
-            product_version: version(),
+            product_version: product_version.clone(),
             channel: Channel::CratesIo,
         };
         let engine = Engine::new(identity, &(engine.composition)())
             .map_err(Error::engine_failed)?
+            .with_plugin_shim(PluginShim::linked(product, product_version, None))
             .with_governor(System::os());
         let (network, dialer) = transport::in_memory();
         let tasks = TaskTracker::new();
@@ -930,14 +994,17 @@ impl LinkedEngine {
 fn record(product: Product, home: &Home, clock: Clock) -> std::io::Result<()> {
     let path = std::env::current_exe()?;
     let (size, modified_at) = fingerprint(&path)?;
+    let product_version = version();
+    let mut pins = crate::pins::pinned_artifact_ids();
+    pins.push(default_pin(product, &product_version).id);
     InstalledList::of(home).record(&InstalledExecutable {
         kind: ExecutableKind::LinkedProgram,
         product,
-        product_version: version(),
+        product_version,
         path: path.display().to_string(),
         size,
         modified_at,
-        pins: crate::pins::pinned_artifact_ids(),
+        pins,
         copy: None,
         last_seen: clock.wall(),
     })

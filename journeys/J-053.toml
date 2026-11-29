@@ -1,0 +1,65 @@
+#:schema ./journey.schema.json
+id = "J-053"
+title = "Log in once with a secret, save the identity, reuse it headless, and report an expired login as logged_out"
+goal = """
+Golden scenario 04 (ADRs 0006, 0015, 0056, 0063, 0075 and 0092): a program \
+logs in once with a person in a visible browser using a password from a \
+Secret placeholder, saves the login as an encrypted Saved identity, reuses \
+it headless on a second Run, and reports an expired login as one typed \
+`logged_out` listing every recovery ladder step. The password canary MUST \
+never appear in any request log, engine log, Run trace, or saved file, and \
+every one of the six failure points (closed window, expired login, missing \
+secret, password canary kept anywhere, readable saved state, wrong browser \
+family) MUST be asserted typed."""
+area = 5
+product = "collie"
+status = "active"
+covers = [
+  "story:5-56",
+  "story:5-63",
+  "story:5-79",
+  "story:5-80",
+  "story:5-81",
+  "story:5-82",
+  "story:5-84",
+  "row:CO-13",
+  "row:SA-05",
+  "row:SA-11",
+]
+
+[proving_ground]
+seed = 53
+tasks = [
+  { id = "login/3", digest = "0760e0c545aa6e88107484575f605177e717cef8835d781493a0b47e49e0e164" },
+]
+
+[surfaces]
+cli = "M3"
+sdk-rust = "M3"
+sdk-typescript = "M3"
+sdk-python = "M3"
+
+[[steps]]
+text = "Open a visible Session bound to a Secret placeholder for the seeded login password, fill the login form without exposing the secret value, and finish the person's step via the CLI (`needs-you` / `page.pause_answer`)"
+
+[[steps]]
+text = "Save the logged-in Session as a named Saved identity (`session.save_identity`) and verify the file on disk is encrypted (no clear-text cookie or password canary)"
+
+[[steps]]
+text = "Start a headless Run using `source: { kind: \"saved_identity\" }` and read the account's orders without logging in again"
+
+[[steps]]
+text = "Advance the Proving ground time step so the login expires, navigate to the account page with `session.recovery.human_pause: false`, and observe one typed `logged_out` error listing each recovery ladder step"
+
+[[steps]]
+text = "Verify the remaining failure points typed: closing the paused window (`call_cancelled`), missing secret (`secret_unavailable`), and importing into a mismatched browser family"
+
+[[expect]]
+text = "No request log, engine log, Run trace, or Saved identity file holds the password canary"
+task = "login/3"
+
+[[expect]]
+text = "The expired login raises typed `logged_out` naming each recovery step and why it did not recover"
+
+[[expect]]
+text = "Every one of the six failure points is reported with its typed Error code"

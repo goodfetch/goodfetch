@@ -14,12 +14,16 @@
 //!
 //! Its root is `GOODFETCH_BROWSERS_PATH` when that is set, otherwise
 //! `browsers` in Goodfetch home (ADR 0059).
+//!
+//! Size: one concern, the `BrowserCache` interface and its prepare/install/
+//! clean-up lifecycle over the cache store.
 
 mod artifact;
 mod clean_up;
 mod copy;
 mod extract;
 mod platform;
+mod runtime;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -39,16 +43,20 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::egress::EGRESS_OFFLINE;
 use goodfetch_protocol::formats::BROWSER_CACHE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::settings::{BROWSERS_PATH_VARIABLE, SettingLimit, SettingsLayer};
+use goodfetch_protocol::settings::{
+    BROWSERS_PATH_VARIABLE, COLLIE_ENGINE_PATH_VARIABLE, FOXHOUND_ENGINE_PATH_VARIABLE,
+    SettingLimit, SettingsLayer,
+};
 
 pub use artifact::{BuildPlatform, PinnedArtifact, Pins, content_digest};
 pub(crate) use artifact::{FILE, file_digest, tree_digest};
 pub use clean_up::{CleanUp, CleanUpReport, InstalledExecutable, MaxUnusedAge, kept_artifacts};
 pub use copy::{ExecutableCopy, entry_present, hold as hold_copy, place_executable_copy};
 pub use platform::{
-    Arch, BrowserChoice, BrowserSource, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, Os, Platform,
-    PlatformNotice, browser_source,
+    Arch, BrowserChoice, BrowserSource, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, Os,
+    PROVING_GROUND, PROVING_GROUND_SEED, Platform, PlatformNotice, browser_source,
 };
+pub use runtime::PinnedRuntime;
 
 use crate::call_error::CallError;
 use crate::pinned_download::{self, Digest, Failure, Fetching};
@@ -185,12 +193,31 @@ fn install_command(product: Product, artifact: &ArtifactId) -> String {
     let executable = product.executable_name();
     if artifact.name == CHROME_HEADLESS_SHELL {
         format!("{executable} browser install {CHROME_HEADLESS_SHELL}")
+    } else if artifact.kind == ArtifactKind::ProvingGround {
+        format!("{executable} browser install {PROVING_GROUND}")
     } else {
         format!("{executable} browser install")
     }
 }
 
+/// The engine-path deployment variable that supplies `product`'s executable.
+fn engine_path_variable(product: Product) -> &'static str {
+    match product {
+        Product::Collie => COLLIE_ENGINE_PATH_VARIABLE,
+        Product::Foxhound => FOXHOUND_ENGINE_PATH_VARIABLE,
+    }
+}
+
 fn describe(artifact: &ArtifactId, pinned_by: &PinnedBy) -> String {
+    if artifact.kind == ArtifactKind::EngineExecutable {
+        return format!(
+            "the engine executable {} {}, pinned by {} {}",
+            artifact.name,
+            artifact.build,
+            pinned_by.product.name(),
+            pinned_by.product_version,
+        );
+    }
     format!(
         "the {} build {} {}, pinned by {} {}",
         artifact.kind.as_str(),
@@ -220,6 +247,14 @@ enum Present {
     /// A build with the wrong digest whose entry this engine cannot read,
     /// or in a cache it cannot write, so it can neither use nor remove it.
     Refused,
+}
+
+/// Shared outcome of locking an entry, hashing its `files/` tree against an
+/// expected digest, and updating `used_at`.
+enum VerifyOutcome {
+    Held(HeldArtifact),
+    Busy,
+    Mismatch(Option<BrowserCacheEntry>),
 }
 
 /// How an engine uses the Browser cache, which `browser_cache.read_only`
@@ -465,26 +500,54 @@ impl BrowserCache {
         now: jiff::Timestamp,
     ) -> Result<Present, CacheError> {
         let folder = store::entry_folder(&self.root, &artifact.id);
-        let failed = CacheError::cache(&folder);
         let entry = match store::read_entry(&folder, &artifact.id) {
             Read::Absent => return Ok(Present::Missing),
             Read::Entry(entry) => Some(entry),
             Read::Unreadable => None,
         };
-        let lock = match store::lock_shared(&folder).map_err(failed)? {
+        match self.verify_and_hold(&folder, entry, artifact.digest, now)? {
+            VerifyOutcome::Held(held) => Ok(Present::Held(held)),
+            VerifyOutcome::Busy => Ok(Present::Missing),
+            VerifyOutcome::Mismatch(entry) => {
+                if entry.is_none() || !self.writes() {
+                    tracing::warn!(
+                        folder = %folder.display(),
+                        "a build in the Browser cache does not have its pinned digest, and cannot be removed",
+                    );
+                    return Ok(Present::Refused);
+                }
+                tracing::warn!(
+                    folder = %folder.display(),
+                    "a build in the Browser cache does not have its pinned digest: removing it",
+                );
+                store::delete(&self.root, &folder, None).map_err(CacheError::cache(&folder))?;
+                Ok(Present::Missing)
+            }
+        }
+    }
+
+    fn verify_and_hold(
+        &self,
+        folder: &Path,
+        entry: Option<BrowserCacheEntry>,
+        expected: Digest,
+        now: jiff::Timestamp,
+    ) -> Result<VerifyOutcome, CacheError> {
+        let failed = CacheError::cache(folder);
+        let lock = match store::lock_shared(folder).map_err(failed)? {
             Locking::Taken(lock) => Some(lock),
             // A deletion holds it: the build is on its way out.
-            Locking::Held => return Ok(Present::Missing),
+            Locking::Held => return Ok(VerifyOutcome::Busy),
             Locking::Missing => None,
         };
-        let files = store::files(&folder);
+        let files = store::files(folder);
         // A tree it cannot read now is no tampered one: it stays.
         let digest = if files.is_dir() {
             Some(content_digest(&files).map_err(CacheError::cache(&files))?)
         } else {
             None
         };
-        if digest == Some(artifact.digest) {
+        if digest == Some(expected) {
             if let Some(mut entry) = entry
                 && self.writes()
             {
@@ -492,7 +555,7 @@ impl BrowserCache {
                 // A launch still runs when its use cannot be recorded; the
                 // clean-up then counts the build unused since its last
                 // recorded use.
-                if let Err(error) = store::write_entry(&folder, &entry) {
+                if let Err(error) = store::write_entry(folder, &entry) {
                     tracing::warn!(
                         folder = %folder.display(),
                         %error,
@@ -500,25 +563,49 @@ impl BrowserCache {
                     );
                 }
             }
-            return Ok(Present::Held(HeldArtifact {
-                folder,
+            return Ok(VerifyOutcome::Held(HeldArtifact {
+                folder: folder.to_path_buf(),
                 _lock: lock,
             }));
         }
         drop(lock);
-        if entry.is_none() || !self.writes() {
-            tracing::warn!(
-                folder = %folder.display(),
-                "a build in the Browser cache does not have its pinned digest, and cannot be removed",
-            );
-            return Ok(Present::Refused);
-        }
-        tracing::warn!(
-            folder = %folder.display(),
-            "a build in the Browser cache does not have its pinned digest: removing it",
-        );
-        store::delete(&self.root, &folder, None).map_err(CacheError::cache(&folder))?;
-        Ok(Present::Missing)
+        Ok(VerifyOutcome::Mismatch(entry))
+    }
+
+    /// The artifact `id` when the cache holds a self-consistent entry for it
+    /// (its `entry.json` parses cleanly and its recorded digest matches the
+    /// live tree digest of its `files/` folder), held under a shared lock.
+    /// Used when an artifact is supplied through `GOODFETCH_BROWSERS_PATH` or a
+    /// prepared cache before a release fixes an upstream archive digest.
+    ///
+    /// # Errors
+    ///
+    /// When the cache's files cannot be read or written.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses nothing.
+    pub async fn find_prepared(
+        &self,
+        id: &ArtifactId,
+        now: jiff::Timestamp,
+    ) -> Result<Option<HeldArtifact>, CacheError> {
+        let (cache, id) = (self.clone(), id.clone());
+        self.blocking
+            .run(move || {
+                let folder = store::entry_folder(&cache.root, &id);
+                let Read::Entry(entry) = store::read_entry(&folder, &id) else {
+                    return Ok(None);
+                };
+                let Ok(expected) = entry.digest.parse::<Digest>() else {
+                    return Ok(None);
+                };
+                match cache.verify_and_hold(&folder, Some(entry), expected, now)? {
+                    VerifyOutcome::Held(held) => Ok(Some(held)),
+                    VerifyOutcome::Busy | VerifyOutcome::Mismatch(_) => Ok(None),
+                }
+            })
+            .await
     }
 
     /// The artifact `id` when the cache holds it with files of `digest`,
@@ -663,15 +750,26 @@ impl BrowserCache {
                 archive,
             ));
         }
+        self.commit_partial(partial, &artifact.id, artifact.digest.to_string(), now)
+            .await
+    }
+
+    pub(super) async fn commit_partial(
+        &self,
+        partial: tempfile::TempDir,
+        id: &ArtifactId,
+        digest: String,
+        now: jiff::Timestamp,
+    ) -> Result<Option<HeldArtifact>, CacheError> {
         let entry = BrowserCacheEntry {
             format_version: BROWSER_CACHE.version,
-            artifact: artifact.id.clone(),
-            digest: artifact.digest.to_string(),
+            artifact: id.clone(),
+            digest,
             installed_at: SystemTime::from(now),
             used_at: SystemTime::from(now),
         };
-        let folder = store::entry_folder(&self.root, &artifact.id);
-        let (root, id) = (self.root.clone(), artifact.id.clone());
+        let folder = store::entry_folder(&self.root, id);
+        let (root, id) = (self.root.clone(), id.clone());
         let placed = self
             .blocking
             .run(move || store::install(&root, partial, &id, &entry))
@@ -703,6 +801,24 @@ impl BrowserCache {
         why: Unreachable,
     ) -> CacheError {
         let cache = self.root.display().to_string();
+        if artifact.id.kind == ArtifactKind::EngineExecutable {
+            let variable = engine_path_variable(pinned_by.product);
+            let reason = match why {
+                Unreachable::ReadOnly => "the cache is not writable",
+                Unreachable::NoArchiveDigest => "its pin names no archive digest yet",
+            };
+            return CacheError::Cache {
+                path: self.root.clone(),
+                source: io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "{} is not in the cache at {cache} ({reason}); set {variable} to the {} executable",
+                        describe(&artifact.id, pinned_by),
+                        pinned_by.product.executable_name(),
+                    ),
+                ),
+            };
+        }
         let install = install_command(pinned_by.product, &artifact.id);
         let read_only_mode =
             matches!(why, Unreachable::ReadOnly) && self.mode == CacheMode::ReadOnly;
@@ -792,6 +908,20 @@ impl BrowserCache {
             "{} is not in the Browser cache at {cache}, and `egress.offline` refuses its download",
             describe(&artifact.id, pinned_by),
         );
+        let fix = if artifact.id.kind == ArtifactKind::EngineExecutable {
+            format!(
+                "Set {} to the {} executable, or lift `{}` where it was set",
+                engine_path_variable(pinned_by.product),
+                pinned_by.product.executable_name(),
+                EGRESS_OFFLINE.name,
+            )
+        } else {
+            format!(
+                "Run `{}` beforehand where the Browser cache is writable, or lift `{}` where it was set",
+                install_command(pinned_by.product, &artifact.id),
+                EGRESS_OFFLINE.name,
+            )
+        };
         CacheError::Offline {
             message,
             details: Box::new(ArtifactUnavailableOfflineDetails {
@@ -804,11 +934,7 @@ impl BrowserCache {
                     layer,
                     origin: None,
                 },
-                fix: format!(
-                    "Run `{}` beforehand where the Browser cache is writable, or lift `{}` where it was set",
-                    install_command(pinned_by.product, &artifact.id),
-                    EGRESS_OFFLINE.name,
-                ),
+                fix,
             }),
         }
     }
@@ -853,6 +979,18 @@ fn download_failed(
         "downloading {} from {host} failed: {what}",
         describe(&artifact.id, pinned_by),
     );
+    let fix = if artifact.id.kind == ArtifactKind::EngineExecutable {
+        format!(
+            "Retry, or set {} to the {} executable, or point {BROWSERS_PATH_VARIABLE} at a prepared cache",
+            engine_path_variable(pinned_by.product),
+            pinned_by.product.executable_name(),
+        )
+    } else {
+        format!(
+            "Retry, or run `{}` beforehand, or point {BROWSERS_PATH_VARIABLE} at a prepared Browser cache",
+            install_command(pinned_by.product, &artifact.id),
+        )
+    };
     CacheError::DownloadFailed {
         message,
         details: Box::new(ArtifactDownloadFailedDetails {
@@ -860,10 +998,7 @@ fn download_failed(
             pinned_by: pinned_by.pinners(),
             host: host.to_owned(),
             failure,
-            fix: format!(
-                "Retry, or run `{}` beforehand, or point {BROWSERS_PATH_VARIABLE} at a prepared Browser cache",
-                install_command(pinned_by.product, &artifact.id),
-            ),
+            fix,
         }),
     }
 }

@@ -40,37 +40,22 @@
 //! Daemon client, [`Machine`]'s, which the `daemon` commands open their
 //! Connections through too, listening for no interrupt, so `SIGINT` keeps
 //! its default.
-//!
-//! Size: one concern, a command's Link to its engine: the choice of
-//! engine, `hello`, and the one call loop that interleaves the call's
-//! answers, its credits, the stream it sends and the interrupts, kept
-//! whole so a change to one of them is checked against the others.
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
-use goodfetch_engine::transport::{self, Connection, ConnectionReader, ConnectionWriter, Network};
-use goodfetch_engine::{CallError, Dependencies, Engine, Identity};
+use goodfetch_engine::transport::{self, Connection, Network};
+use goodfetch_engine::{Dependencies, Engine};
 use goodfetch_protocol::catalog::{Operation, Product};
-use goodfetch_protocol::connection::{
-    CANCEL, CONNECTION_LOST, CancelParams, HELLO, HelloParams, Surface,
-};
-use goodfetch_protocol::daemon::{
-    DAEMON_UNREACHABLE, DaemonEndpoint, DaemonToken, DaemonUnreachableDetails,
-};
-use goodfetch_protocol::events::{CREDIT, CreditParams};
-use goodfetch_protocol::jsonrpc::{
-    ErrorObject, Message, Notification, Request, RequestId, Version,
-};
-use serde::Serialize;
-use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
+use goodfetch_protocol::connection::{CANCEL, CancelParams, HELLO, HelloParams};
+use goodfetch_protocol::events::CREDIT;
+use goodfetch_protocol::jsonrpc::{ErrorObject, Message, RequestId};
+use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 use super::daemon::{Machine, NotOpened, Wanted};
 use super::exit_codes;
-use super::wire_record::{RECEIVED, SENT, record_wire};
+pub(super) use super::link::Link;
+pub use super::link::{Failed, Interrupt, connection_lost, unreachable};
+use super::link::{Interrupts, Opening, Turn, hello, notification, request, unanswered};
 use crate::runtime::{self, Threads};
-
-/// The id of `hello`.
-const HELLO_ID: i64 = 0;
 
 /// The id of the command's call.
 const CALL_ID: i64 = 1;
@@ -379,45 +364,6 @@ impl<T> From<Result<T, Failed>> for Answer<T> {
     }
 }
 
-/// How a call that answered no result failed, as [`Answer`] says it.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum Failed {
-    /// The engine's error, or its refusal of `hello`.
-    #[error("{}", .0.message)]
-    Error(ErrorObject),
-    /// Under `--daemon`, the Daemon's refusal of `hello` by Product or by
-    /// protocol version.
-    #[error("{}", .0.message)]
-    Refused(ErrorObject),
-    /// No call was made, for the reason its Error code says.
-    #[error("{}", .0.message)]
-    Unanswered(ErrorObject),
-    /// The command was interrupted, or sent `SIGTERM`.
-    #[error("the command was interrupted")]
-    Interrupted(Interrupt),
-}
-
-/// What stopped a command before its call was answered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Interrupt {
-    /// `SIGINT` (Ctrl-C), or `CTRL_BREAK_EVENT` on Windows.
-    Interrupted,
-    /// `SIGTERM`, as a service manager or `kill` sends.
-    Terminated,
-}
-
-impl Interrupt {
-    /// Its row of the exit-code table: `130` or `143`, the shell's `128`
-    /// plus the signal's number.
-    pub fn exit_code(self) -> u8 {
-        match self {
-            Self::Interrupted => exit_codes::INTERRUPTED,
-            Self::Terminated => exit_codes::TERMINATED,
-        }
-    }
-}
-
 /// Calls `call` on the engine `reach` chooses: the Daemon, or an Attached
 /// engine in this process, `engine` on `dependencies`; either opened by a
 /// Client that needs `needs`, on a runtime whose threads the machine's
@@ -440,7 +386,7 @@ pub fn call(
         needs,
         reach,
         reads,
-        async move |link: &mut Link| link.call(call).await,
+        async move |link: &mut Link| run_call(link, call).await,
     )
 }
 
@@ -539,19 +485,12 @@ fn on<T>(
     match answer {
         // The call in flight, the command's own or a later one on the same
         // Connection, is the one whose answer is lost.
-        Answer::Unanswered(_) => Answer::Error(connection_lost(&found.endpoint, &link.method)),
+        Answer::Unanswered(_) => Answer::Error(super::link::connection_lost_at(
+            &found.target,
+            link.method(),
+        )),
         answer => answer,
     }
-}
-
-/// The failure of a command that reached no Daemon, as `message` says,
-/// and what to do, `fix`: `daemon_unreachable`, which exits its group's
-/// row, `8`.
-pub fn unreachable(message: String, fix: &str) -> ErrorObject {
-    let details = DaemonUnreachableDetails {
-        fix: fix.to_owned(),
-    };
-    CallError::new(&DAEMON_UNREACHABLE, message, &details).to_error_object()
 }
 
 /// Runs `conversation` on an Attached engine in this process, `engine` on
@@ -621,38 +560,6 @@ impl CommandCall<'_> {
     }
 }
 
-/// The `hello` of a Client of the executable `identity` names that needs
-/// `needs`, carrying `token`, the Daemon's, which an Attached engine takes
-/// none of.
-pub(crate) fn hello(
-    identity: &Identity,
-    needs: Product,
-    token: Option<&DaemonToken>,
-) -> HelloParams {
-    HelloParams {
-        token: token.map(|token| token.expose().to_owned()),
-        needs: Some(needs),
-        ..HelloParams::new(Surface::Cli, identity.product_version.clone())
-    }
-}
-
-/// The failure of a call whose Connection to the Daemon at `endpoint`
-/// dropped before `method` was answered: `connection_lost`, which exits
-/// its group's row, `8`.
-pub fn connection_lost(endpoint: &DaemonEndpoint, method: &str) -> ErrorObject {
-    let details = json!({
-        "fix": "Check whether the call took effect, then run the command again; `daemon status` shows whether the Daemon still runs.",
-    });
-    CallError::new(
-        &CONNECTION_LOST,
-        format!(
-            "The Connection to the Daemon at {endpoint} dropped before it answered `{method}`, so whether the call took effect is unknown."
-        ),
-        &details,
-    )
-    .to_error_object()
-}
-
 /// Opens `connection` with `hello`, then runs `conversation`, and closes
 /// the Connection once it ended, which stops the Attached engine.
 async fn exchange<T>(
@@ -676,369 +583,195 @@ async fn exchange<T>(
     }
 }
 
-/// Why opening a Connection with `hello` failed.
-pub(crate) enum Opening {
-    /// Nothing answered at the endpoint.
-    Unreachable,
-    /// The engine closed the Connection before it answered.
-    Gone,
-    /// The engine refused this Client.
-    Refused(ErrorObject),
-    /// The Daemon refused this Client and hands over to its major's pick.
-    HandOver(ErrorObject),
-    /// The command was interrupted first.
-    Interrupted(Interrupt),
-}
-
-/// The Client's end of the Connection: the one Daemon client, which a
-/// generated command and the `daemon` commands both open.
-pub(crate) struct Link {
-    lines: Lines<BufReader<ConnectionReader>>,
-    writer: ConnectionWriter,
-    /// The operation of the call in flight, or last made.
-    method: String,
-    /// The signals that interrupt the command, listened for from the
-    /// Connection's opening to its end; none for a Link that leaves them
-    /// to their default, as a `daemon` command's does.
-    interrupts: Interrupts,
-}
-
-impl Link {
-    /// The Client's end of `connection`, listening for `interrupts`; called
-    /// on the command's runtime.
-    fn of(connection: Connection, interrupts: Interrupts) -> Self {
-        let (reader, writer) = connection.split();
-        Self {
-            lines: BufReader::new(reader).lines(),
-            writer,
-            method: HELLO.to_owned(),
-            interrupts,
-        }
+/// Makes the call on the opened Connection and reads its answer; for a
+/// command that makes more than one call, makes each next call the
+/// pager asks for, and answers the last one's answer. At its first
+/// interrupt, a command whose stopper gives a call makes it and ends
+/// once it is answered; any other cancels its call when it can. A
+/// follower that can print nothing more has its call cancelled, and the
+/// command then ends with whatever the engine answers. An error whose
+/// id is null, the engine's answer to a message it could not read, such
+/// as one past its size limit, ends the command with that error: no
+/// answer to the call in flight follows it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one loop reads every message of the command's calls; splitting it would pass its state between functions"
+)]
+async fn run_call(link: &mut Link, mut call: CommandCall<'_>) -> Answer {
+    let mut id = CALL_ID;
+    let mut method = call.method;
+    link.set_method(call.method);
+    let mut cancellable = call.cancellable;
+    let params = std::mem::take(&mut call.params);
+    if !link.send(&request(id, method, params)).await {
+        return closed(method);
     }
-
-    /// A Connection to the Daemon at `endpoint`, opened with `hello`; once
-    /// connected, it listens for the interrupts `interrupts` gives, on the
-    /// command's runtime.
-    pub(crate) async fn open(
-        endpoint: &DaemonEndpoint,
-        hello: &HelloParams,
-        interrupts: fn() -> Interrupts,
-    ) -> Result<Self, Opening> {
-        let connection = transport::connect_daemon(endpoint)
+    // Once the follower printed nothing more, what the call sends is
+    // no longer given it.
+    let mut abandoned = false;
+    // A call that takes a stream grants the credits itself, and a
+    // command that makes more than one call credits only those its
+    // pager says are followed.
+    let mut credited = call.follower.is_some() && call.input.is_none() && call.pager.is_none();
+    if credited && !link.credit(id, CREDITS).await {
+        return closed(method);
+    }
+    let mut cancelled = None;
+    // The stopping call, once the first interrupt made one.
+    let mut stopping: Option<(i64, Interrupt)> = None;
+    // The credits the stream's call granted that its values have not
+    // spent yet, and whether its last values were sent.
+    let mut owed: usize = 0;
+    let mut input_ended = false;
+    let readers = TaskOwner::root(BlockingPolicy::Threads);
+    if let Some(Input {
+        values: Values::Read(read),
+        ..
+    }) = call.input.as_mut()
+    {
+        read.start(&readers);
+    }
+    loop {
+        let wants_values = owed > 0 && !input_ended && cancelled.is_none() && stopping.is_none();
+        match link
+            .next_or_input(ready_values(call.input.as_mut(), owed), wants_values)
             .await
-            .map_err(|_| Opening::Unreachable)?;
-        let mut link = Self::of(connection, interrupts());
-        match link.hello(hello).await {
-            Ok(()) => Ok(link),
-            Err(failure) => {
-                link.close().await;
-                Err(failure)
+        {
+            Turn::Interrupted(interrupt_now) => {
+                if cancelled.is_some() || stopping.is_some() {
+                    return Answer::Interrupted(interrupt_now);
+                }
+                if let Some(stop) = call.stopper.as_mut().and_then(|stopper| stopper()) {
+                    let stop_id = id + 1;
+                    if !link.send(&request(stop_id, stop.method, stop.params)).await {
+                        return Answer::Interrupted(interrupt_now);
+                    }
+                    stopping = Some((stop_id, interrupt_now));
+                    continue;
+                }
+                if !cancellable {
+                    return Answer::Interrupted(interrupt_now);
+                }
+                let cancel = notification(
+                    CANCEL,
+                    &CancelParams {
+                        id: RequestId::Number(id),
+                    },
+                );
+                if !link.send(&cancel).await {
+                    return Answer::Interrupted(interrupt_now);
+                }
+                cancelled = Some(interrupt_now);
             }
-        }
-    }
-
-    /// Closes the Connection.
-    pub(crate) async fn close(&mut self) {
-        let _ = self.writer.shutdown().await;
-    }
-
-    /// Calls `method` with `params` as the call `id`, and reads its reply:
-    /// its result, its error, or `None` once the engine closed the
-    /// Connection. An error whose id is null, the engine's answer to a
-    /// message it could not read, is its reply, as it is to a command's
-    /// call; events and other replies are not.
-    pub(crate) async fn request(
-        &mut self,
-        id: i64,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, Option<ErrorObject>> {
-        method.clone_into(&mut self.method);
-        if !self.send(&request(id, method, params)).await {
-            return Err(None);
-        }
-        let id = RequestId::Number(id);
-        loop {
-            match next(&mut self.lines).await {
-                None => return Err(None),
-                Some(Message::Response(response)) if response.id == id => {
-                    return Ok(response.result);
+            Turn::Input((values, end)) => {
+                owed = owed.saturating_sub(values.len());
+                input_ended = end;
+                let Some(input) = call.input.as_ref() else {
+                    continue;
+                };
+                let mut batch = Map::new();
+                batch.insert("id".to_owned(), Value::from(id));
+                batch.insert(input.field.to_owned(), Value::Array(values));
+                batch.insert("end".to_owned(), Value::Bool(end));
+                if !link.send(&notification(input.method, &batch)).await {
+                    return closed(method);
+                }
+            }
+            Turn::Message(message) => match message {
+                None => return closed(method),
+                // The engine could not read a message the command
+                // sent, so the call it belongs to is never answered.
+                Some(Message::Error(failure)) if failure.id.is_none() => {
+                    return match stopping.map(|(_, interrupt)| interrupt).or(cancelled) {
+                        Some(interrupt) => Answer::Interrupted(interrupt),
+                        None => Answer::Error(failure.error),
+                    };
+                }
+                // The stopping call's answer, whatever it is, ends the
+                // command as interrupted.
+                Some(Message::Response(response))
+                    if stopping
+                        .is_some_and(|(stop_id, _)| response.id == RequestId::Number(stop_id)) =>
+                {
+                    return Answer::Interrupted(
+                        stopping.map_or(Interrupt::Interrupted, |(_, interrupt)| interrupt),
+                    );
                 }
                 Some(Message::Error(failure))
-                    if failure.id.is_none() || failure.id.as_ref() == Some(&id) =>
+                    if stopping.is_some_and(|(stop_id, _)| {
+                        failure.id == Some(RequestId::Number(stop_id))
+                    }) =>
                 {
-                    return Err(Some(failure.error));
+                    return Answer::Interrupted(
+                        stopping.map_or(Interrupt::Interrupted, |(_, interrupt)| interrupt),
+                    );
                 }
-                Some(_) => {}
-            }
-        }
-    }
-
-    /// Sends the call `id` of `method` with `params`, whose answer
-    /// [`Self::heard`] gives.
-    pub(super) async fn begin(
-        &mut self,
-        id: i64,
-        method: &str,
-        params: Value,
-    ) -> Result<(), Failed> {
-        method.clone_into(&mut self.method);
-        if self.send(&request(id, method, params)).await {
-            Ok(())
-        } else {
-            Err(self.gone())
-        }
-    }
-
-    /// Grants the call `id` `credits` more events.
-    pub(super) async fn grant(&mut self, id: i64, credits: u32) -> Result<(), Failed> {
-        if self.credit(id, credits).await {
-            Ok(())
-        } else {
-            Err(self.gone())
-        }
-    }
-
-    /// The next message the engine sends, or how the conversation failed:
-    /// interrupted, or its Connection closed.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future loses no message and no signal.
-    pub(super) async fn heard(&mut self) -> Result<Message, Failed> {
-        tokio::select! {
-            interrupt = self.interrupts.next() => Err(Failed::Interrupted(interrupt)),
-            message = next(&mut self.lines) => message.ok_or_else(|| self.gone()),
-        }
-    }
-
-    /// The failure of a conversation whose Connection ended before the last
-    /// call made was answered.
-    fn gone(&self) -> Failed {
-        Failed::Unanswered(unanswered(&self.method))
-    }
-
-    /// Says `hello` and reads its answer.
-    async fn hello(&mut self, hello: &HelloParams) -> Result<(), Opening> {
-        let hello = serde_json::to_value(hello).expect("invariant: hello encodes");
-        if !self.send(&request(HELLO_ID, HELLO, hello)).await {
-            return Err(Opening::Gone);
-        }
-        loop {
-            tokio::select! {
-                interrupt = self.interrupts.next() => return Err(Opening::Interrupted(interrupt)),
-                message = next(&mut self.lines) => match message {
-                    None => return Err(Opening::Gone),
-                    Some(Message::Response(response)) if response.id == RequestId::Number(HELLO_ID) => return Ok(()),
-                    // An error whose id is null answers a message the
-                    // engine could not read, which can only be `hello`.
-                    Some(Message::Error(failure)) if failure.id.is_none() || failure.id == Some(RequestId::Number(HELLO_ID)) => {
-                        let handover = failure.error.data.details.get("handover").and_then(Value::as_bool);
-                        return Err(if handover == Some(true) {
-                            Opening::HandOver(failure.error)
-                        } else {
-                            Opening::Refused(failure.error)
-                        });
+                // While it stops, the command's own calls are no longer
+                // read.
+                Some(_) if stopping.is_some() => {}
+                Some(Message::Response(response)) if response.id == RequestId::Number(id) => {
+                    if let Some(interrupt) = cancelled {
+                        return Answer::Interrupted(interrupt);
                     }
-                    Some(_) => {}
-                },
-            }
-        }
-    }
-
-    /// Makes the call on the opened Connection and reads its answer; for a
-    /// command that makes more than one call, makes each next call the
-    /// pager asks for, and answers the last one's answer. At its first
-    /// interrupt, a command whose stopper gives a call makes it and ends
-    /// once it is answered; any other cancels its call when it can. A
-    /// follower that can print nothing more has its call cancelled, and the
-    /// command then ends with whatever the engine answers. An error whose
-    /// id is null, the engine's answer to a message it could not read, such
-    /// as one past its size limit, ends the command with that error: no
-    /// answer to the call in flight follows it.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one loop reads every message of the command's calls; splitting it would pass its state between functions"
-    )]
-    async fn call(&mut self, mut call: CommandCall<'_>) -> Answer {
-        let mut id = CALL_ID;
-        let mut method = call.method;
-        call.method.clone_into(&mut self.method);
-        let mut cancellable = call.cancellable;
-        let params = std::mem::take(&mut call.params);
-        if !self.send(&request(id, method, params)).await {
-            return closed(method);
-        }
-        // Once the follower printed nothing more, what the call sends is
-        // no longer given it.
-        let mut abandoned = false;
-        // A call that takes a stream grants the credits itself, and a
-        // command that makes more than one call credits only those its
-        // pager says are followed.
-        let mut credited = call.follower.is_some() && call.input.is_none() && call.pager.is_none();
-        if credited && !self.credit(id, CREDITS).await {
-            return closed(method);
-        }
-        let mut cancelled = None;
-        // The stopping call, once the first interrupt made one.
-        let mut stopping: Option<(i64, Interrupt)> = None;
-        // The credits the stream's call granted that its values have not
-        // spent yet, and whether its last values were sent.
-        let mut owed: usize = 0;
-        let mut input_ended = false;
-        let readers = TaskOwner::root(BlockingPolicy::Threads);
-        if let Some(Input {
-            values: Values::Read(read),
-            ..
-        }) = call.input.as_mut()
-        {
-            read.start(&readers);
-        }
-        loop {
-            let wants_values =
-                owed > 0 && !input_ended && cancelled.is_none() && stopping.is_none();
-            tokio::select! {
-                interrupt_now = self.interrupts.next() => {
-                    if cancelled.is_some() || stopping.is_some() {
-                        return Answer::Interrupted(interrupt_now);
+                    let next = call
+                        .pager
+                        .as_mut()
+                        .and_then(|pager| pager(&response.result));
+                    let Some(next) = next else {
+                        return Answer::Result(response.result);
+                    };
+                    id += 1;
+                    method = next.method;
+                    link.set_method(next.method);
+                    cancellable = next.cancellable;
+                    if !link.send(&request(id, method, next.params)).await {
+                        return closed(method);
                     }
-                    if let Some(stop) = call.stopper.as_mut().and_then(|stopper| stopper()) {
-                        let stop_id = id + 1;
-                        if !self.send(&request(stop_id, stop.method, stop.params)).await {
-                            return Answer::Interrupted(interrupt_now);
-                        }
-                        stopping = Some((stop_id, interrupt_now));
-                        continue;
-                    }
-                    if !cancellable {
-                        return Answer::Interrupted(interrupt_now);
-                    }
-                    let cancel = notification(CANCEL, &CancelParams { id: RequestId::Number(id) });
-                    if !self.send(&cancel).await {
-                        return Answer::Interrupted(interrupt_now);
-                    }
-                    cancelled = Some(interrupt_now);
-                }
-                ready = ready_values(call.input.as_mut(), owed), if wants_values => {
-                    let (values, end) = ready;
-                    owed = owed.saturating_sub(values.len());
-                    input_ended = end;
-                    let Some(input) = call.input.as_ref() else { continue };
-                    let mut batch = Map::new();
-                    batch.insert("id".to_owned(), Value::from(id));
-                    batch.insert(input.field.to_owned(), Value::Array(values));
-                    batch.insert("end".to_owned(), Value::Bool(end));
-                    if !self.send(&notification(input.method, &batch)).await {
+                    credited = next.followed && call.follower.is_some();
+                    if credited && !link.credit(id, CREDITS).await {
                         return closed(method);
                     }
                 }
-                message = next(&mut self.lines) => match message {
-                    None => return closed(method),
-                    // The engine could not read a message the command
-                    // sent, so the call it belongs to is never answered.
-                    Some(Message::Error(failure)) if failure.id.is_none() => {
-                        return match stopping.map(|(_, interrupt)| interrupt).or(cancelled) {
-                            Some(interrupt) => Answer::Interrupted(interrupt),
-                            None => Answer::Error(failure.error),
-                        };
+                Some(Message::Error(failure)) if failure.id == Some(RequestId::Number(id)) => {
+                    return cancelled.map_or(Answer::Error(failure.error), Answer::Interrupted);
+                }
+                Some(Message::Notification(sent)) => {
+                    let params = sent.params.unwrap_or(Value::Null);
+                    if params["id"] != id {
+                        continue;
                     }
-                    // The stopping call's answer, whatever it is, ends the
-                    // command as interrupted.
-                    Some(Message::Response(response)) if stopping.is_some_and(|(stop_id, _)| response.id == RequestId::Number(stop_id)) => {
-                        return Answer::Interrupted(stopping.map_or(Interrupt::Interrupted, |(_, interrupt)| interrupt));
+                    if call.input.is_some() && sent.method == CREDIT {
+                        let credits = params["credits"].as_u64().unwrap_or(0);
+                        owed = owed.saturating_add(usize::try_from(credits).unwrap_or(usize::MAX));
+                        continue;
                     }
-                    Some(Message::Error(failure)) if stopping.is_some_and(|(stop_id, _)| failure.id == Some(RequestId::Number(stop_id))) => {
-                        return Answer::Interrupted(stopping.map_or(Interrupt::Interrupted, |(_, interrupt)| interrupt));
+                    if abandoned {
+                        continue;
                     }
-                    // While it stops, the command's own calls are no longer
-                    // read.
-                    Some(_) if stopping.is_some() => {}
-                    Some(Message::Response(response)) if response.id == RequestId::Number(id) => {
-                        if let Some(interrupt) = cancelled {
-                            return Answer::Interrupted(interrupt);
-                        }
-                        let next = call.pager.as_mut().and_then(|pager| pager(&response.result));
-                        let Some(next) = next else {
-                            return Answer::Result(response.result);
-                        };
-                        id += 1;
-                        method = next.method;
-                        next.method.clone_into(&mut self.method);
-                        cancellable = next.cancellable;
-                        if !self.send(&request(id, method, next.params)).await {
+                    let Some(follower) = call.follower.as_mut() else {
+                        continue;
+                    };
+                    if let Some(used) = follower(&sent.method, &params) {
+                        if credited && used > 0 && !link.credit(id, used).await {
                             return closed(method);
                         }
-                        credited = next.followed && call.follower.is_some();
-                        if credited && !self.credit(id, CREDITS).await {
+                    } else {
+                        // It prints nothing more: the call stops, and
+                        // its answer ends the command.
+                        abandoned = true;
+                        let cancel = notification(
+                            CANCEL,
+                            &CancelParams {
+                                id: RequestId::Number(id),
+                            },
+                        );
+                        if !cancellable || !link.send(&cancel).await {
                             return closed(method);
                         }
                     }
-                    Some(Message::Error(failure)) if failure.id == Some(RequestId::Number(id)) => {
-                        return cancelled.map_or(Answer::Error(failure.error), Answer::Interrupted);
-                    }
-                    Some(Message::Notification(sent)) => {
-                        let params = sent.params.unwrap_or(Value::Null);
-                        if params["id"] != id {
-                            continue;
-                        }
-                        if call.input.is_some() && sent.method == CREDIT {
-                            let credits = params["credits"].as_u64().unwrap_or(0);
-                            owed = owed.saturating_add(usize::try_from(credits).unwrap_or(usize::MAX));
-                            continue;
-                        }
-                        if abandoned {
-                            continue;
-                        }
-                        let Some(follower) = call.follower.as_mut() else { continue };
-                        if let Some(used) = follower(&sent.method, &params) {
-                            if credited && used > 0 && !self.credit(id, used).await {
-                                return closed(method);
-                            }
-                        } else {
-                            // It prints nothing more: the call stops, and
-                            // its answer ends the command.
-                            abandoned = true;
-                            let cancel = notification(CANCEL, &CancelParams { id: RequestId::Number(id) });
-                            if !cancellable || !self.send(&cancel).await {
-                                return closed(method);
-                            }
-                        }
-                    }
-                    Some(_) => {}
-                },
-            }
-        }
-    }
-
-    /// Grants the call `id` `credits` more events or chunks.
-    async fn credit(&mut self, id: i64, credits: u32) -> bool {
-        let id = RequestId::Number(id);
-        self.send(&notification(CREDIT, &CreditParams { id, credits }))
-            .await
-    }
-
-    /// Writes `message` as one line; `false` when the engine is gone.
-    async fn send(&mut self, message: &impl Serialize) -> bool {
-        let mut line = serde_json::to_vec(message).expect("invariant: a message encodes");
-        record_wire(SENT, &line);
-        line.push(b'\n');
-        self.writer.write_all(&line).await.is_ok() && self.writer.flush().await.is_ok()
-    }
-}
-
-/// The next message the engine sends on `lines`, or `None` once it closed
-/// the Connection; a line that is no message is passed over.
-///
-/// # Cancel safety
-///
-/// Dropping the future loses no message: `Lines::next_line` keeps a line
-/// it read part of.
-async fn next(lines: &mut Lines<BufReader<ConnectionReader>>) -> Option<Message> {
-    loop {
-        let line = lines.next_line().await.ok()??;
-        if let Ok(message) = serde_json::from_str(&line) {
-            record_wire(RECEIVED, line.as_bytes());
-            return Some(message);
+                }
+                Some(_) => {}
+            },
         }
     }
 }
@@ -1052,125 +785,9 @@ async fn ready_values(input: Option<&mut Input<'_>>, most: usize) -> (Vec<Value>
     }
 }
 
-/// The signals that interrupt a command (`SIGINT`, or Ctrl-C and
-/// `CTRL_BREAK_EVENT` on Windows) or end it (`SIGTERM`), each listened for
-/// from its creation on, so one that arrives while the command handles the
-/// last, such as a second interrupt while a stop is sent, waits for the
-/// next look; a signal the CLI cannot listen for never arrives.
-pub(crate) struct Interrupts {
-    #[cfg(unix)]
-    interrupt: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    terminate: Option<tokio::signal::unix::Signal>,
-    #[cfg(windows)]
-    ctrl_c: Option<tokio::signal::windows::CtrlC>,
-    /// `CTRL_BREAK_EVENT`, which a process group gets where Unix sends
-    /// `SIGINT` (ADR 0093).
-    #[cfg(windows)]
-    ctrl_break: Option<tokio::signal::windows::CtrlBreak>,
-}
-
-impl Interrupts {
-    /// None: the signals keep their default, which ends the process, as
-    /// they do for a `daemon` command, which installs no listener.
-    pub(crate) fn none() -> Self {
-        Self {
-            #[cfg(unix)]
-            interrupt: None,
-            #[cfg(unix)]
-            terminate: None,
-            #[cfg(windows)]
-            ctrl_c: None,
-            #[cfg(windows)]
-            ctrl_break: None,
-        }
-    }
-
-    /// Listens for them; called on the command's runtime.
-    #[cfg(unix)]
-    fn listening() -> Self {
-        use tokio::signal::unix::{SignalKind, signal};
-        Self {
-            interrupt: signal(SignalKind::interrupt()).ok(),
-            terminate: signal(SignalKind::terminate()).ok(),
-        }
-    }
-
-    /// Listens for them; called on the command's runtime.
-    #[cfg(windows)]
-    fn listening() -> Self {
-        Self {
-            ctrl_c: tokio::signal::windows::ctrl_c().ok(),
-            ctrl_break: tokio::signal::windows::ctrl_break().ok(),
-        }
-    }
-
-    /// The next one, once it arrives.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future loses no signal.
-    #[cfg(unix)]
-    async fn next(&mut self) -> Interrupt {
-        tokio::select! {
-            () = received(self.interrupt.as_mut().map(tokio::signal::unix::Signal::recv)) => Interrupt::Interrupted,
-            () = received(self.terminate.as_mut().map(tokio::signal::unix::Signal::recv)) => Interrupt::Terminated,
-        }
-    }
-
-    /// The next one, once it arrives.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future loses no signal.
-    #[cfg(windows)]
-    async fn next(&mut self) -> Interrupt {
-        tokio::select! {
-            () = received(self.ctrl_c.as_mut().map(tokio::signal::windows::CtrlC::recv)) => Interrupt::Interrupted,
-            () = received(self.ctrl_break.as_mut().map(tokio::signal::windows::CtrlBreak::recv)) => Interrupt::Interrupted,
-        }
-    }
-}
-
-/// Resolves once the signal `listening` waits for arrives; never when the
-/// CLI cannot listen for it.
-async fn received(listening: Option<impl Future<Output = Option<()>>>) {
-    let arrived = match listening {
-        Some(listening) => listening.await.is_some(),
-        None => false,
-    };
-    if !arrived {
-        std::future::pending::<()>().await;
-    }
-}
-
-fn request(id: i64, method: &str, params: Value) -> Request {
-    Request {
-        jsonrpc: Version,
-        id: RequestId::Number(id),
-        method: method.to_owned(),
-        params: Some(params),
-    }
-}
-
-fn notification(method: &str, params: &impl Serialize) -> Notification {
-    Notification {
-        jsonrpc: Version,
-        method: method.to_owned(),
-        params: Some(serde_json::to_value(params).expect("invariant: params encode")),
-    }
-}
-
 /// The answer of a call whose Connection ended before `method` was
 /// answered: a Daemon's call fails with `connection_lost`; an Attached
 /// engine never ends it first but by a bug.
 fn closed<T>(method: &str) -> Answer<T> {
     Answer::Unanswered(unanswered(method))
-}
-
-/// The failure of a Connection that ended before `method` was answered.
-fn unanswered(method: &str) -> ErrorObject {
-    exit_codes::internal(format!(
-        "The engine closed the Connection before it answered `{method}`."
-    ))
 }

@@ -1,0 +1,20 @@
+# OCI image recipe for deploying the release candidate's Proving ground binary
+# to Google Cloud Run gen2 (spec #130, issue 209; ADRs 0025 and 0049).
+#
+# Built on the same pinned Debian 13 slim digest as `packaging/oci/Containerfile`
+# and run as non-root UID 10001:10001.
+
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 10001 goodfetch \
+ && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin goodfetch
+
+ARG TARGETARCH
+COPY --chmod=0755 bin/${TARGETARCH}/goodfetch-proving-ground /usr/local/bin/goodfetch-proving-ground
+
+USER 10001:10001
+WORKDIR /home/goodfetch
+ENTRYPOINT ["/usr/local/bin/goodfetch-proving-ground"]

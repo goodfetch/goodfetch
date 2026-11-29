@@ -16,7 +16,12 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PRODUCT_PROFILES, productBinaryPath, runInspectorSuite } from "./src/inspector-runner.ts";
+import {
+  FOXHOUND_PROFILES,
+  PRODUCT_PROFILES,
+  productBinaryPath,
+  runInspectorSuite,
+} from "./src/inspector-runner.ts";
 
 function findExecutableInTree(root) {
   const candidates = ["goodfetch-collie", "goodfetch-foxhound"];
@@ -174,12 +179,14 @@ async function main() {
   for (const target of targets) {
     try {
       console.log(`\n=== [mcp-inspector] ${target.label} (${target.binary}) ===`);
+      const isFoxhound =
+        target.label.includes("foxhound") || path.basename(target.binary).includes("foxhound");
       const report = await runInspectorSuite({
         label: target.label,
         binary: target.binary,
         ...(target.baseArgs ? { baseArgs: target.baseArgs } : {}),
         ...(target.includeHttp === undefined ? {} : { includeHttp: target.includeHttp }),
-        profiles: PRODUCT_PROFILES,
+        profiles: isFoxhound ? FOXHOUND_PROFILES : PRODUCT_PROFILES,
       });
       console.log(
         `[mcp-inspector] ${report.label} PASSED: stdio=${report.stdioToolsCount} tools, ` +

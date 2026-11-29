@@ -152,6 +152,12 @@ impl Leases {
         self
     }
 
+    /// Updates the Clean-up rules digest stamped on subsequent Records'
+    /// Provenance after a Safe-point switch (ADR 0139).
+    pub(crate) fn set_clean_up_rules(&self, digest: Option<String>) {
+        self.clean_up_rules.set(digest);
+    }
+
     /// The same, each commit's Records counting their work on `work`
     /// (ADR 0140).
     #[must_use]
@@ -294,6 +300,11 @@ impl Commit {
     /// When its work item's outcome ends.
     pub(crate) fn ended_at(&self) -> &SystemTime {
         &self.ended_at
+    }
+
+    /// Whether record validation already refused this commit.
+    pub(crate) fn is_refused(&self) -> bool {
+        self.records.is_err()
     }
 
     /// Writes it in `connection`'s transaction: `None` when the run file no

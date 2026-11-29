@@ -107,6 +107,11 @@ pub struct AuditEntry {
     #[serde(default = "chained", skip_serializing_if = "is_chained")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub chained: bool,
+    /// The Group member whose event this entry records, in a Daemon group
+    /// (ADR 0055); none on a single machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub group_member: Option<String>,
 }
 
 /// An entry's `chained` when left out.
@@ -323,11 +328,15 @@ pub enum Listener {
     EgressRelay,
     /// A Session's upstream proxy relay.
     ProxyRelay,
+    /// A Lent page's scoped WebSocket CDP listener (ADR 0089).
+    LentPage,
+    /// A Daemon group's mutual-TLS peer link (ADRs 0055 and 0067).
+    PeerLink,
 }
 
 impl Listener {
     /// Every value, in declaration order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Stdio,
         Self::DaemonSocket,
         Self::ExposedDaemon,
@@ -339,6 +348,8 @@ impl Listener {
         Self::McpHttp,
         Self::EgressRelay,
         Self::ProxyRelay,
+        Self::LentPage,
+        Self::PeerLink,
     ];
 
     /// Its name on the wire.
@@ -373,11 +384,20 @@ pub enum RefusalReason {
     /// A Connection opened without TLS on a listener that serves TLS, such
     /// as an Exposed Daemon with its certificate files (ADR 0049).
     TlsRequired,
+    /// A peer link presented a certificate signed by another group's
+    /// certificate authority (ADRs 0055 and 0067).
+    CertificateUnknownAuthority,
+    /// A peer link presented a revoked Group member certificate (ADRs 0055
+    /// and 0067).
+    CertificateRevoked,
+    /// A peer link presented an expired Group member certificate (ADRs 0055
+    /// and 0067).
+    CertificateExpired,
 }
 
 impl RefusalReason {
     /// Every value, in declaration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::HelloNotFirst,
         Self::HelloTimedOut,
         Self::HelloTooLarge,
@@ -388,6 +408,9 @@ impl RefusalReason {
         Self::OriginForeign,
         Self::OriginMissing,
         Self::TlsRequired,
+        Self::CertificateUnknownAuthority,
+        Self::CertificateRevoked,
+        Self::CertificateExpired,
     ];
 
     /// Its name on the wire.
@@ -524,6 +547,27 @@ pub const AUDIT_LOG_PRUNED: SharedTypeValue = kind(
     "`audit.retention` pruned the Audit log's beginning: the last pruned sequence and its hash, which the anchor carries, and the retention, with the layer that set it.",
 );
 
+/// A Human pause ended by a person's answer or by its page or browser
+/// closing (ADR 0113).
+pub const HUMAN_PAUSE_ENDED: SharedTypeValue = kind(
+    "human_pause_ended",
+    "A Human pause ended by a person's answer (Done, Hand back or Decline) or by its page or browser closing outside every Client (ADR 0113).",
+);
+
+/// A consent wall was accepted under an explicit `consent.domains` approval
+/// (ADR 0048; ticket #2380).
+pub const CONSENT_WALL_ACCEPTED: SharedTypeValue = kind(
+    "consent_wall_accepted",
+    "A consent wall was accepted under an explicit `consent.domains` approval (ADR 0048), naming the domain and the settings layer that approved it.",
+);
+
+/// Extra Filter-list scriptlets from `filter_lists.extra` ran on a page
+/// (ADR 0047; ticket #2377).
+pub const FILTER_LIST_EXTRA_SCRIPTLETS: SharedTypeValue = kind(
+    "filter_list_extra_scriptlets",
+    "Extra Filter-list scriptlets from `filter_lists.extra` ran on a page, recorded under the configuration layer that set the list rather than as the engine's own acceptance (ADR 0047).",
+);
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -557,5 +601,8 @@ pub const ENTRIES: Entries = Entries {
         EXPOSED_DAEMON_SET_UP,
         PRESSING_HARDER_VALUE_SET,
         RUN_ROLLED_BACK,
+        HUMAN_PAUSE_ENDED,
+        CONSENT_WALL_ACCEPTED,
+        FILTER_LIST_EXTRA_SCRIPTLETS,
     ],
 };

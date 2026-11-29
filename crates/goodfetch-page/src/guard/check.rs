@@ -119,6 +119,16 @@ pub(crate) enum Seen {
         /// person picks rather than types, which the guard sets.
         #[serde(default)]
         set_value: bool,
+        /// For `fill`, whether the target is a password input
+        /// (`<input type="password">`), read from the same check with no
+        /// extra CDP command (ADR 0006, ticket #2447).
+        #[serde(default)]
+        password: bool,
+        /// The URL of the frame that owns the focused element, read from the
+        /// same check with no extra CDP command so a Secret placeholder checks
+        /// its bound domains against the target frame's origin (ADR 0092).
+        #[serde(default)]
+        frame_url: String,
     },
     /// A scroll's target, the last match, is visible and was scrolled to
     /// the top of the view.

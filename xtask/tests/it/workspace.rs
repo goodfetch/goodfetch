@@ -6,6 +6,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub(crate) fn repo_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits directly under the workspace root")
+}
+
 pub(crate) struct Workspace {
     folder: tempfile::TempDir,
     /// The Cargo target folder this workspace builds into.

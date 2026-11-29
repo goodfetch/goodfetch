@@ -5,10 +5,11 @@
 // Goodfetch home and answers, else an Attached engine. `attached` and
 // `daemon` choose one of the two, and `{ url, token }` a remote Daemon,
 // whatever the environment says; there is no `GOODFETCH_ENGINE`. A remote
-// Daemon's address is `ws://` on loopback, reached over WebSocket with the
-// subprotocol `goodfetch.v<major>` (ADR 0049; spec #606's Transports):
-// `wss://` and addresses beyond loopback wait for the Daemon's TLS, so a
-// token never crosses the network in the clear. A token
+// Daemon's address is `wss://<host>[:<port>]` (default port 443) or `ws://`
+// on loopback with an explicit port, reached over WebSocket with the
+// subprotocol `goodfetch.v<major>` (ADR 0049; spec #606's Transports): plain
+// `ws://` stays restricted to loopback so a token never crosses the network
+// in the clear. A token
 // goes into `hello` alone, never into a log, an error or `EngineInfo`
 // (ADR 0067).
 import { spawn } from "node:child_process";
@@ -38,7 +39,7 @@ export const HOME_VARIABLE = "GOODFETCH_HOME";
 
 /** A remote Daemon: an Exposed Daemon or Goodfetch Cloud, and the token its `hello` takes. */
 export interface RemoteDaemon {
-  /** Its address, `ws://` with a loopback IP address or `localhost` and a port, such as `ws://127.0.0.1:7878`. */
+  /** Its address: `wss://<host>[:<port>]` (port 443 when omitted) or loopback `ws://<address>:<port>` (such as `ws://127.0.0.1:7878`). */
   readonly url: string;
   /** The token its `hello` takes, which nothing the SDK shows holds. */
   readonly token: string;
@@ -122,7 +123,7 @@ export interface EngineChoiceContext {
  * Chooses the engine `choice` names, reading `GOODFETCH_URL` and
  * `GOODFETCH_TOKEN` at `auto` alone, and opens the bytes to a Daemon.
  *
- * @throws {SettingInvalidError} when a remote Daemon's URL names no loopback `ws://` address, or `GOODFETCH_URL` comes without `GOODFETCH_TOKEN`.
+ * @throws {SettingInvalidError} when a remote Daemon's URL names neither a `wss://` address nor a loopback `ws://` address, or `GOODFETCH_URL` comes without `GOODFETCH_TOKEN`.
  * @throws {EngineNotFoundError} when `engine` is `daemon`, none runs, and its executable is missing.
  * @throws {DaemonUnreachableError} when nothing answers where a remote Daemon's URL says, or a Daemon cannot be started or its runtime file read.
  */
@@ -224,8 +225,9 @@ async function reachRemote(
 
 /**
  * The origin of a remote Daemon's URL, which its WebSocket handshake sends
- * as a Client outside a browser does (ADR 0049): `ws://` with a loopback IP
- * address or `localhost` and a port, and nothing else, so no credential in
+ * as a Client outside a browser does (ADR 0049): `wss://` on any host
+ * (optional port, defaulting to 443) or `ws://` with a loopback IP address
+ * or `localhost` and an explicit port, and nothing else, so no credential in
  * it reaches a log, an error or `EngineInfo`.
  *
  * @throws {SettingInvalidError} naming `source` otherwise, without the URL
@@ -235,7 +237,7 @@ function remoteAddress(url: string, source: string): { origin: string } {
   const refused = (why: string, shown: string | null = url): SettingInvalidError => {
     const what = shown === null ? why : `${shown} ${why}`;
     return new SettingInvalidError(`${source} ${what}`, {
-      fix: `Give ${source} a Daemon's address on loopback, ws://<address>:<port>, such as ws://127.0.0.1:7878: a Daemon beyond loopback is reached through a forwarder that listens on it, such as an SSH tunnel, until the Daemon terminates TLS.`,
+      fix: `Give ${source} a TLS Daemon's address, wss://<host>[:<port>], or a loopback Daemon's address, ws://<address>:<port> (such as ws://127.0.0.1:7878).`,
       details: { key: source, reason: what },
     });
   };
@@ -256,17 +258,26 @@ function remoteAddress(url: string, source: string): { origin: string } {
       null,
     );
   }
-  if (parsed.protocol !== "ws:") {
-    throw refused("names no Daemon: give ws://<address>:<port>; wss:// waits for the Daemon's TLS");
+  if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+    throw refused("names no Daemon: give wss://<host>[:<port>] or ws://<address>:<port>");
   }
-  if (parsed.port === "" || (parsed.pathname !== "/" && parsed.pathname !== "")) {
-    throw refused("has no port, or has a path, where a Daemon's address has a port alone");
+  if (parsed.pathname !== "/" && parsed.pathname !== "") {
+    throw refused("has a path, where a Daemon's address has none");
+  }
+  if (parsed.protocol === "wss:") {
+    if (parsed.hostname === "") {
+      throw refused("has no host");
+    }
+    return { origin: `https://${parsed.host}` };
+  }
+  if (parsed.port === "") {
+    throw refused("has no port, where a ws:// Daemon's address has a port");
   }
   const host =
     parsed.hostname === "localhost" ? "127.0.0.1" : parsed.hostname.replace(/^\[|\]$/g, "");
   if (!isLoopback(host)) {
     throw refused(
-      "names an address beyond loopback, where its token would cross the network in the clear until the Daemon terminates TLS",
+      "names an address beyond loopback over plain ws://, where its token would cross the network in the clear: use wss:// or a loopback forwarder",
     );
   }
   return { origin: `http://${parsed.host}` };

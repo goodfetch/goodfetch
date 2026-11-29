@@ -397,6 +397,78 @@ entry = "typescript @goodfetch/collie-client/generated/types RunUsage"
 reason = "A Run report's durations are each language's duration type (ADR 0080, issue 1282): `RunUsage.browserTime` is `Milliseconds`, the alias of `number` that names a count of milliseconds, in place of a bare `number`; a program reads and writes the same values."
 
 [[announced]]
+entry = "typescript @goodfetch/collie-client/generated RunOwner"
+reason = "The group Run index names a run's owning Group member (ADR 0055, issue 242): `RunOwner` gains the `{ groupMember: string }` variant beside `daemon` and `attached`."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types RunOwner"
+reason = "The group Run index names a run's owning Group member (ADR 0055, issue 242): `RunOwner` gains the `{ groupMember: string }` variant beside `daemon` and `attached`."
+
+[[announced]]
+entry = "typescript @goodfetch/collie SettingsLayer"
+reason = "Daemon groups add the group-member settings scope for machine-specific settings (ADRs 0028 and 0055, issue 1617): `SettingsLayer` gains `group_member`."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client SettingsLayer"
+reason = "Daemon groups add the group-member settings scope for machine-specific settings (ADRs 0028 and 0055, issue 1617): `SettingsLayer` gains `group_member`."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated SettingsLayer"
+reason = "Daemon groups add the group-member settings scope for machine-specific settings (ADRs 0028 and 0055, issue 1617): `SettingsLayer` gains `group_member`."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types SettingsLayer"
+reason = "Daemon groups add the group-member settings scope for machine-specific settings (ADRs 0028 and 0055, issue 1617): `SettingsLayer` gains `group_member`."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound SettingsLayer"
+reason = "Daemon groups add the group-member settings scope for machine-specific settings (ADRs 0028 and 0055, issue 1617): `SettingsLayer` gains `group_member`."
+
+[[announced]]
+entry = "python goodfetch_collie_client.generated.models StopReason10"
+reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258): generated union member numbering shifts."
+
+[[announced]]
+entry = "python goodfetch_collie_client.generated.models StopReason11"
+reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258): generated union member numbering shifts."
+
+[[announced]]
+entry = "typescript @goodfetch/collie StopReason"
+reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client StopReason"
+reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated StopReason"
+reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types StopReason"
+reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound StopReason"
+reason = "Daemon groups add `lead_unreachable` to `StopReason` when a live Run needs a new Usage ledger Slice while the Lead Daemon is unreachable (ADR 0055, issue 258)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated ArtifactKind"
+reason = "An installed Plugin is a pinned artifact (ADR 0033, issue 889): `ArtifactKind` gains `\"plugin\"`, so an `artifact_download_failed` or `artifact_unavailable_offline` refusal can name a Plugin's pull."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types ArtifactKind"
+reason = "An installed Plugin is a pinned artifact (ADR 0033, issue 889): `ArtifactKind` gains `\"plugin\"`, so an `artifact_download_failed` or `artifact_unavailable_offline` refusal can name a Plugin's pull."
+
+[[announced]]
+entry = "python goodfetch_foxhound.generated.errors HookDuplicateError"
+reason = "`hook_duplicate` moves from Foxhound to Collie because Collie's `hooks` setting raises it too (ADR 0088, issue 954): `HookDuplicateError` now lives in `goodfetch_collie_client` and is inherited by Foxhound."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated HookDuplicateError"
+reason = "`hook_duplicate` moves from Foxhound to Collie because Collie's `hooks` setting raises it too (ADR 0088, issue 954): `HookDuplicateError` now lives in `@goodfetch/collie-client` and is inherited by Foxhound."
+
+[[announced]]
 entry = "typescript @goodfetch/collie-client/runtime SequenceOptions"
 reason = "A Product's sequence may make each item asynchronously, such as a Record its Dataset's schema parses (issue 1487): `SequenceOptions.itemOf` may answer a promise of the item; a program that answers the item itself still compiles."
 
@@ -445,6 +517,10 @@ entry = "typescript @goodfetch/collie-client/generated/types Surface"
 reason = "The Daemon's HTTP JSON-RPC listener joins the `Surface` union as `http_listener` (ADR 0027, issue 1400): a switch over every surface gains that member."
 
 [[announced]]
+entry = "typescript @goodfetch/collie-client/generated NeedsYouKind"
+reason = "An exhausted Usage limit records a `limit_reached` item in \"Needs you\" (ADR 0041, issue 233): the open `NeedsYouKind` union gains that member."
+
+[[announced]]
 entry = "python goodfetch_collie_client.run_view AsyncRunView"
 reason = "The SDK builds an `AsyncRunView` from a `ClientConnection` and a `RunId` in `open_run()` (issue 1284); a program never constructs one directly."
 
@@ -475,3 +551,63 @@ reason = "`UncertainEffect.crawlRequest` becomes `request: CrawlRequestRef | nul
 [[announced]]
 entry = "typescript @goodfetch/collie-client/generated/types UncertainEffect"
 reason = "`UncertainEffect.crawlRequest` becomes `request: CrawlRequestRef | null`, carrying the crawl request's `id`, `url` and `label` or `null` on a Collie Run (ADR 0106, issue 3168)."
+
+[[announced]]
+entry = "python goodfetch_foxhound.generated.models CrawlRequestOutcome5"
+reason = "`Ending` gains the `unchanged` variant for Continuous crawl revisits (ADR 0139, issue 1841), shifting the generated union's unknown-member fallback model."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated OutcomeKind"
+reason = "`OutcomeKind` gains `unchanged` for Continuous crawl revisits (ADR 0139, issue 1841): the open union's known members gain it; a program reading any kind still reads it."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated Seed"
+reason = "`Seed` gains `SyndicationSeed` for RSS and Atom syndication feed seeding (ADR 0139, issue 1851)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types Seed"
+reason = "`Seed` gains `SyndicationSeed` for RSS and Atom syndication feed seeding (ADR 0139, issue 1851)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated Seed"
+reason = "`Seed` gains `SyndicationSeed` for RSS and Atom syndication feed seeding (ADR 0139, issue 1851)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated RunWarningCode"
+reason = "`RunWarningCode` gains the 8 Continuous crawl and WebSub warning codes (`revisit_browser_signature`, `revisit_domain_behind`, `continuous_no_sink`, `lastmod_generated`, `websub_listener_unavailable`, `websub_private_hub`, `websub_bad_signature`, `websub_lease_lapsed`, ADR 0139, spec 1836): the type stays open, and a switch over every code needs their cases."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated RunWarningCode"
+reason = "The `gpc_forced` warning code joins the open list of Run warning codes (ADR 0048, issue 758): the type's closed members gain it; a program that reads any warning code still reads it."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated SessionSource"
+reason = "The `installed_browser` Session source gains optional `path` and `executable` fields for non-default Profile directories and custom browser installs (ADR 0056, issue 738): existing values remain valid."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types SessionSource"
+reason = "The `installed_browser` Session source gains optional `path` and `executable` fields for non-default Profile directories and custom browser installs (ADR 0056, issue 738): existing values remain valid."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated EngineStep"
+reason = "`approval` and `browser_offline` join the `EngineStep` union for Human pauses waiting on a person's approval or an offline personal Browser host (ADRs 0056 and 0096, issues 745 and 755): a switch over every step gains those members."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types EngineStep"
+reason = "`approval` and `browser_offline` join the `EngineStep` union for Human pauses waiting on a person's approval or an offline personal Browser host (ADRs 0056 and 0096, issues 745 and 755): a switch over every step gains those members."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated FetchTier"
+reason = "`FetchTier` reported by the engine is now an open union (`| (string & {})`) so a newer engine's tier reads as the string it sent (ADRs 0079 and 0095, issue 3968)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types FetchTier"
+reason = "`FetchTier` reported by the engine is now an open union (`| (string & {})`) so a newer engine's tier reads as the string it sent (ADRs 0079 and 0095, issue 3968)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated FetchTier"
+reason = "`FetchTier` reported by the engine is now an open union (`| (string & {})`) so a newer engine's tier reads as the string it sent (ADRs 0079 and 0095, issue 3968)."
+
+[[announced]]
+entry = "collie-client connection record"
+reason = "`FetchTier` in `TierProvenance.calls_sent_on` is now an open enumeration so a newer engine's tier reads as the string it sent (ADRs 0079 and 0095, issue 3968)."

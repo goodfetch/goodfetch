@@ -12,7 +12,7 @@
 # and the `session_bundle` ones base64 of age files.
 # The Clean-up rules' Filter lists and stand-ins are their authors' files,
 # kept as published (ADR 0047), full of host names and URL fragments.
-extend-exclude = ["rnd/", "vendor/", "crates/goodfetch-cdp/protocol.json", "crates/goodfetch-cdp/src/generated/", "Cargo.lock", "pnpm-lock.yaml", "uv.lock", "LICENSE-APACHE", "journeys/tasks/", "crates/goodfetch-engine/fuzz/certificate_file/seeds/", "crates/goodfetch-engine/fuzz/session_bundle/seeds/","crates/goodfetch-clean-up-rules/rules/*.txt", "crates/goodfetch-clean-up-rules/stand-ins/*.js", "crates/goodfetch-clean-up-rules/stand-ins/LICENSE.md", "crates/goodfetch-clean-up-rules/consent/autoconsent/"]
+extend-exclude = ["rnd/", "vendor/", "crates/goodfetch-cdp/protocol.json", "crates/goodfetch-cdp/src/generated/", "Cargo.lock", "pnpm-lock.yaml", "uv.lock", "LICENSE-APACHE", "journeys/tasks/", "crates/goodfetch-engine/fuzz/certificate_file/seeds/", "crates/goodfetch-engine/fuzz/session_bundle/seeds/", "crates/goodfetch-engine/fuzz/plugin_bundle/seeds/","crates/goodfetch-clean-up-rules/rules/*.txt", "crates/goodfetch-clean-up-rules/stand-ins/*.js", "crates/goodfetch-clean-up-rules/stand-ins/LICENSE.md", "crates/goodfetch-clean-up-rules/consent/autoconsent/"]
 
 [default]
 # Words typos misreads in the ADRs: a vendor's name, "mis-templated",
@@ -35,9 +35,15 @@ extend-exclude = ["rnd/", "vendor/", "crates/goodfetch-cdp/protocol.json", "crat
 # WebAuthn's `COSE` keys (RFC 9052), which the Accounts store keeps. And
 # `mail-send`'s `Error::UnparseableReply`, as the crate spells it. And the
 # `whpk_` key the webhook verification tests give with no endpoint (#1391).
+# And POSIX `msghdr.msg_controllen` for `SCM_RIGHTS` descriptor passing (#833).
+# And Windows SDDL Builtin Administrators (`BA`) and W3C Trace Context example
+# span ID (`00f067aa0ba902b7`) (#873, #879, #1029).
 # One entry a line, so two branches that each add one do not edit the same
 # line.
 extend-ignore-re = [
+  "\\bBA\\b",
+  "00f067aa0ba902b7",
+  "\\bmsg_controllen\\b",
   "2zPwzAhd9xyyTX6hydEXQjvUWwvpqA",
   "\\bUnparseableReply\\b",
   "(?i)abck",

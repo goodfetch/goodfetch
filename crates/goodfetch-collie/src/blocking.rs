@@ -10,8 +10,8 @@ use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
 pub use goodfetch_collie_client::blocking::{
     Call, Checkpoint, Connection, CreatedSchedule, EventIter, Exchange, HandlerlessStart,
-    KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall, Response, Run, RunTrace,
-    RunView, SaveFile, Schedule, Schedules, Session, Start,
+    Identities, KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall, Response, Run,
+    RunTrace, RunView, SaveFile, Schedule, Schedules, Session, Start, events,
 };
 
 use crate::linked::{Composed, ConnectOptions, ProductConnection};
@@ -146,6 +146,13 @@ impl Collie {
         self.connection.schedules()
     }
 
+    /// The connection's Saved identities, as [`crate::Collie::identities`]'s,
+    /// reached without I/O.
+    #[must_use]
+    pub fn identities(&self) -> Identities {
+        self.connection.identities()
+    }
+
     /// The engine's `secrets.resolve` requests as a blocking iterator, as
     /// [`crate::Collie::secret_requests`] reads them.
     ///
@@ -202,6 +209,10 @@ impl blocking::Connection for Collie {
 
     fn schedules(&self) -> Schedules {
         Collie::schedules(self)
+    }
+
+    fn identities(&self) -> Identities {
+        Collie::identities(self)
     }
 
     fn call(&self, operation: &str) -> RawCall {

@@ -104,6 +104,15 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie"
 receiver = "Collie"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `Connection::identities`'s member under the same name."
+words = ["identities"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "Collie"
 member = "secret_requests"
 entry = "none"
 reason = "The engine's `secrets.resolve` requests for `caller:<name>` Secret references opened by Runs on this connection (ADRs 0092 and 0104)."
@@ -118,6 +127,36 @@ member = "explain_settings"
 entry = "config.explain"
 words = ["explain", "settings"]
 form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "Collie"
+member = "extract_requests"
+entry = "none"
+reason = "Opens the EventStream of `extract.content` calls for a declared Extractor SDK handler by name (ADRs 0081 and 0104)."
+only = "TypeScript and Python pass handler callbacks on connect(); Rust's async API spawns no tasks and reads declared handler calls from an EventStream (ADRs 0081 and 0104)."
+words = ["extract", "requests"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "Collie"
+member = "notification_requests"
+entry = "none"
+reason = "Opens the EventStream of `notification.send` calls for a declared Notification channel SDK handler by name (ADRs 0081 and 0104)."
+only = "TypeScript and Python pass handler callbacks on connect(); Rust's async API spawns no tasks and reads declared handler calls from an EventStream (ADRs 0081 and 0104)."
+words = ["notification", "requests"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "Collie"
+member = "secret_provider_requests"
+entry = "none"
+reason = "Opens the EventStream of `secret.resolve` calls for a declared Secret provider SDK handler by name (ADRs 0081 and 0104)."
+only = "TypeScript and Python pass handler callbacks on connect(); Rust's async API spawns no tasks and reads declared handler calls from an EventStream (ADRs 0081 and 0104)."
+words = ["secret", "provider", "requests"]
+form = "opener"
 
 [[member]]
 crate = "goodfetch-collie"
@@ -217,6 +256,33 @@ member = "max_listener_queue"
 entry = "none"
 reason = "How many unread events each stream of a Session's events holds (ADR 0081), in place of 1,024: a stream left unread past it loses only its own events, hands those it held, then ends with `listener_events_lost`, while the other streams go on."
 words = ["max", "listener", "queue"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "ConnectOptions"
+member = "extractor"
+entry = "none"
+reason = "Declares an Extractor SDK handler by name in `hello` so Runs started by this connection route `extract.content` calls for it back to this Client (ADR 0104)."
+words = ["extractor"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "ConnectOptions"
+member = "notification_channel"
+entry = "none"
+reason = "Declares a Notification channel SDK handler by name in `hello` so Runs started by this connection route `notification.send` calls for it back to this Client (ADR 0104)."
+words = ["notification", "channel"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "ConnectOptions"
+member = "secret_provider"
+entry = "none"
+reason = "Declares a Secret provider SDK handler by name in `hello` so Runs started by this connection route `secret.resolve` calls for it back to this Client (ADR 0104)."
+words = ["secret", "provider"]
 form = "read"
 
 [[member]]
@@ -373,6 +439,15 @@ member = "schedules"
 entry = "none"
 reason = "The Schedules of the engine's major, reached without a round trip (spec 589); `blocking::Connection::schedules`'s member under the same name."
 words = ["schedules"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "blocking::Collie"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `blocking::Connection::identities`'s member under the same name."
+words = ["identities"]
 form = "read"
 
 [[member]]
@@ -609,6 +684,69 @@ member = "render"
 entry = "none"
 reason = "Renders a deployment target offline for the executable's own Product and version."
 words = ["render"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "EmbeddedPluginSuite"
+entry = "none"
+reason = "One zstd-compressed Plugin conformance suite an executable embeds for `plugin test`."
+words = ["embedded", "plugin", "suite"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "PluginSuiteLoadError"
+entry = "none"
+reason = "Why decompressing or parsing an embedded Plugin conformance suite failed."
+words = ["plugin", "suite", "load", "error"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "PluginSuites"
+entry = "none"
+reason = "The zstd-compressed Plugin conformance suites a Product's executable embeds for `plugin test`."
+words = ["plugin", "suites"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::PluginSuites"
+member = "COLLIE"
+entry = "none"
+reason = "Collie's executable's embedded Plugin conformance suites (Collie kinds only, ADR 0087)."
+words = ["collie"]
+form = "constant"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::PluginSuites"
+member = "new"
+entry = "none"
+reason = "Builds a Product's embedded Plugin conformance suite set."
+words = ["new"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::PluginSuites"
+member = "suites"
+entry = "none"
+reason = "Every embedded Plugin conformance suite carried by this executable."
+words = ["suites"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::PluginSuites"
+member = "load"
+entry = "none"
+reason = "Decompresses and parses the embedded Plugin conformance suite for one Plugin kind."
+words = ["load"]
 form = "read"
 
 [[member]]
@@ -1637,3 +1775,48 @@ entry = "none"
 reason = "Closes the connection, then removes the temporary Goodfetch home."
 words = ["close"]
 form = "closer"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "StandaloneCommand"
+entry = "none"
+reason = "A top-level hand-written CLI command owned by one Product (such as Foxhound's `auth <provider>`) that is not backed by a catalog operation."
+words = ["standalone", "command"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "StandaloneCall"
+entry = "none"
+reason = "The runnable call produced by parsing a `StandaloneCommand`'s arguments."
+words = ["standalone", "call"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::StandaloneCall"
+member = "run"
+entry = "none"
+reason = "Runs the parsed `StandaloneCommand` against the chosen engine and output channels and returns its exit code."
+words = ["run"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::catalog_commands::Generated"
+member = "standalone"
+entry = "none"
+reason = "Constructs the `Generated` dispatch variant for a matched `StandaloneCommand`."
+words = ["standalone"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::prompts"
+member = "require_person"
+entry = "none"
+reason = "Refuses an interactive CLI command with `person_required` (exit 4) when stdin is not a terminal or `--json` is set."
+words = ["require", "person"]
+form = "runtime"

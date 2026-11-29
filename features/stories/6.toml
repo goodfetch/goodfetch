@@ -1339,6 +1339,15 @@ status = "active"
 product = "foxhound"
 
 [[story]]
+id = 303
+title = "As a user, I want a failed WARC write, or WARC's filesystem at `critical`, to stop the Run resumably, so that the archive never has a silent gap (ADR 0122)."
+milestone = "M1 Core"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
 id = 304
 title = "As a CLI user, I want `goodfetch-foxhound crawl start <url> --format markdown` and `--field name=selector` to crawl in scope with no code and fill one Dataset, `pages`, keyed by URL, so that a site becomes Markdown and fields from one command (J-002, J-011, ADR 0103)."
 milestone = "M1 Core"

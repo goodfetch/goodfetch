@@ -13,13 +13,24 @@ resolution-markers = [
 [manifest]
 members = [
     "connection-library",
+    "goodfetch-bench-browser-use",
+    "goodfetch-bench-changedetection",
+    "goodfetch-bench-crawl4ai",
+    "goodfetch-bench-crawlee-py",
+    "goodfetch-bench-py-common",
+    "goodfetch-bench-scrapegraphai",
+    "goodfetch-bench-scrapling",
+    "goodfetch-bench-scrapy",
+    "goodfetch-bench-skyvern",
     "goodfetch-collie",
     "goodfetch-collie-client",
     "goodfetch-collie-langchain",
     "goodfetch-foxhound",
+    "goodfetch-foxhound-langchain",
     "goodfetch-mcp-conformance",
     "goodfetch-test-support",
     "goodfetch-workspace",
+    "source-goodfetch-foxhound",
 ]
 
 [[package]]
@@ -201,11 +212,11 @@ filecache = [
 
 [[package]]
 name = "certifi"
-version = "2026.10.19"
+version = "2026.11.20"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a6/bd/1436c50cc46699de0230fbaacc1d1de7bfec413176099949e9d5112e88f2/certifi-2026.10.19.tar.gz", hash = "sha256:035c1e85572b141bf1c3a3eff0e33a8eb74917522f2559075ff8d2fea780a1ae", size = 137598, upload-time = "2026-10-20T02:24:16.604Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/51/33/4cd27639502f010084bcef7a2036391dd637439901341ce1a530f36f6e51/certifi-2026.11.20.tar.gz", hash = "sha256:af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e", size = 128901, upload-time = "2026-11-20T23:37:49.522Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c4/51/29046e48f693c54e5b7412216d447a1d8362c9653148d98c02cdf65fa733/certifi-2026.10.19-py3-none-any.whl", hash = "sha256:42d35340cc5b9ba78e818ddbff0c5b1c2b779de448a340fd1b989f5fa8670e1b", size = 136464, upload-time = "2026-10-20T02:24:15.072Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl", hash = "sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f", size = 127913, upload-time = "2026-11-20T23:37:48.117Z" },
 ]
 
 [[package]]
@@ -762,12 +773,105 @@ wheels = [
 
 [[package]]
 name = "genson"
-version = "1.4.0"
+version = "1.3.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/f8/53/de162dc8e03fccd9ebe59d17c7812378fe8bd2b604f6b1b94d00165140ac/genson-1.4.0.tar.gz", hash = "sha256:bc7f1c1bae87a21ca44d81149aec95a3f4468d676de9b8b08caa064f3c50b3da", size = 47908, upload-time = "2026-07-06T08:21:50.331Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c5/cf/2303c8ad276dcf5ee2ad6cf69c4338fd86ef0f471a5207b069adf7a393cf/genson-1.3.0.tar.gz", hash = "sha256:e02db9ac2e3fd29e65b5286f7135762e2cd8a986537c075b06fc5f1517308e37", size = 34919, upload-time = "2024-05-15T22:08:49.123Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/16/02/767f744ab6d4cb7761e5008acc3d534b7a0481af62563d52e391fbcb2140/genson-1.4.0-py3-none-any.whl", hash = "sha256:03bc71bbe52defde70660cc4dcd1ea1097997da5a1cbb90a9dbd3acc7c9e1b65", size = 24484, upload-time = "2026-07-06T08:21:49.046Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/5c/e226de133afd8bb267ec27eead9ae3d784b95b39a287ed404caab39a5f50/genson-1.3.0-py3-none-any.whl", hash = "sha256:468feccd00274cc7e4c09e84b08704270ba8d95232aa280f65b986139cec67f7", size = 21470, upload-time = "2024-05-15T22:08:47.056Z" },
 ]
+
+[[package]]
+name = "goodfetch-bench-browser-use"
+version = "0.0.0"
+source = { editable = "bench/adapters/browser-use" }
+dependencies = [
+    { name = "goodfetch-bench-py-common" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "goodfetch-bench-py-common", editable = "bench/adapters/py-common" }]
+
+[[package]]
+name = "goodfetch-bench-changedetection"
+version = "0.0.0"
+source = { editable = "bench/adapters/changedetection" }
+dependencies = [
+    { name = "goodfetch-bench-py-common" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "goodfetch-bench-py-common", editable = "bench/adapters/py-common" }]
+
+[[package]]
+name = "goodfetch-bench-crawl4ai"
+version = "0.0.0"
+source = { editable = "bench/adapters/crawl4ai" }
+dependencies = [
+    { name = "goodfetch-bench-py-common" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "goodfetch-bench-py-common", editable = "bench/adapters/py-common" }]
+
+[[package]]
+name = "goodfetch-bench-crawlee-py"
+version = "0.0.0"
+source = { editable = "bench/adapters/crawlee-py" }
+dependencies = [
+    { name = "goodfetch-bench-py-common" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "goodfetch-bench-py-common", editable = "bench/adapters/py-common" }]
+
+[[package]]
+name = "goodfetch-bench-py-common"
+version = "0.0.0"
+source = { editable = "bench/adapters/py-common" }
+
+[[package]]
+name = "goodfetch-bench-scrapegraphai"
+version = "0.0.0"
+source = { editable = "bench/adapters/scrapegraphai" }
+dependencies = [
+    { name = "goodfetch-bench-py-common" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "goodfetch-bench-py-common", editable = "bench/adapters/py-common" }]
+
+[[package]]
+name = "goodfetch-bench-scrapling"
+version = "0.0.0"
+source = { editable = "bench/adapters/scrapling" }
+dependencies = [
+    { name = "goodfetch-bench-py-common" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "goodfetch-bench-py-common", editable = "bench/adapters/py-common" }]
+
+[[package]]
+name = "goodfetch-bench-scrapy"
+version = "0.0.0"
+source = { editable = "bench/adapters/scrapy" }
+dependencies = [
+    { name = "goodfetch-bench-py-common" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "goodfetch-bench-py-common", editable = "bench/adapters/py-common" }]
+
+[[package]]
+name = "goodfetch-bench-skyvern"
+version = "0.0.0"
+source = { editable = "bench/adapters/skyvern" }
+dependencies = [
+    { name = "goodfetch-bench-py-common" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "goodfetch-bench-py-common", editable = "bench/adapters/py-common" }]
 
 [[package]]
 name = "goodfetch-collie"
@@ -835,6 +939,23 @@ dependencies = [
 requires-dist = [{ name = "goodfetch-collie-client", editable = "sdks/python/collie-client" }]
 
 [[package]]
+name = "goodfetch-foxhound-langchain"
+version = "0.0.0"
+source = { editable = "adapters/foxhound/langchain" }
+dependencies = [
+    { name = "goodfetch-collie-client" },
+    { name = "goodfetch-foxhound" },
+    { name = "langchain-core" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "goodfetch-collie-client", editable = "sdks/python/collie-client" },
+    { name = "goodfetch-foxhound", editable = "sdks/python/foxhound" },
+    { name = "langchain-core", specifier = ">=1.0.0,<2" },
+]
+
+[[package]]
 name = "goodfetch-mcp-conformance"
 version = "0.0.0"
 source = { editable = "conformance/mcp/python" }
@@ -898,6 +1019,15 @@ dev = [
     { name = "connection-library" },
     { name = "cryptography" },
     { name = "datamodel-code-generator" },
+    { name = "goodfetch-bench-browser-use" },
+    { name = "goodfetch-bench-changedetection" },
+    { name = "goodfetch-bench-crawl4ai" },
+    { name = "goodfetch-bench-crawlee-py" },
+    { name = "goodfetch-bench-py-common" },
+    { name = "goodfetch-bench-scrapegraphai" },
+    { name = "goodfetch-bench-scrapling" },
+    { name = "goodfetch-bench-scrapy" },
+    { name = "goodfetch-bench-skyvern" },
     { name = "goodfetch-collie" },
     { name = "goodfetch-collie-client" },
     { name = "goodfetch-foxhound" },
@@ -919,12 +1049,14 @@ dev = [
     { name = "pytest-timeout" },
     { name = "pytest-xdist" },
     { name = "ruff" },
+    { name = "source-goodfetch-foxhound" },
     { name = "trio" },
     { name = "types-jsonschema" },
     { name = "types-openpyxl" },
 ]
 langchain = [
     { name = "goodfetch-collie-langchain" },
+    { name = "goodfetch-foxhound-langchain" },
     { name = "goodfetch-test-support", extra = ["langchain"] },
     { name = "langchain" },
     { name = "langchain-tests" },
@@ -938,6 +1070,15 @@ dev = [
     { name = "connection-library", editable = "sdks/python/collie/tests/libraries/connection-library" },
     { name = "cryptography", specifier = ">=50.0.2" },
     { name = "datamodel-code-generator", specifier = "==0.86.0" },
+    { name = "goodfetch-bench-browser-use", editable = "bench/adapters/browser-use" },
+    { name = "goodfetch-bench-changedetection", editable = "bench/adapters/changedetection" },
+    { name = "goodfetch-bench-crawl4ai", editable = "bench/adapters/crawl4ai" },
+    { name = "goodfetch-bench-crawlee-py", editable = "bench/adapters/crawlee-py" },
+    { name = "goodfetch-bench-py-common", editable = "bench/adapters/py-common" },
+    { name = "goodfetch-bench-scrapegraphai", editable = "bench/adapters/scrapegraphai" },
+    { name = "goodfetch-bench-scrapling", editable = "bench/adapters/scrapling" },
+    { name = "goodfetch-bench-scrapy", editable = "bench/adapters/scrapy" },
+    { name = "goodfetch-bench-skyvern", editable = "bench/adapters/skyvern" },
     { name = "goodfetch-collie", editable = "sdks/python/collie" },
     { name = "goodfetch-collie-client", editable = "sdks/python/collie-client" },
     { name = "goodfetch-foxhound", editable = "sdks/python/foxhound" },
@@ -959,12 +1100,14 @@ dev = [
     { name = "pytest-timeout", specifier = ">=2.4.0" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
     { name = "ruff", specifier = ">=0.17.1" },
+    { name = "source-goodfetch-foxhound", editable = "integrations/foxhound/airbyte" },
     { name = "trio", specifier = ">=0.35.0" },
     { name = "types-jsonschema", specifier = ">=4.26.0.20261006" },
     { name = "types-openpyxl", specifier = ">=3.1.5.20261122" },
 ]
 langchain = [
     { name = "goodfetch-collie-langchain", editable = "adapters/collie/langchain" },
+    { name = "goodfetch-foxhound-langchain", editable = "adapters/foxhound/langchain" },
     { name = "goodfetch-test-support", extras = ["langchain"], editable = "test-support/python" },
     { name = "langchain", specifier = ">=1.5.2" },
     { name = "langchain-tests", specifier = "==1.2.0" },
@@ -3293,6 +3436,21 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/e8/c4/ba2f8066cceb6f23394729afe52f3bf7adec04bf9ed2c820b39e19299111/sortedcontainers-2.4.0.tar.gz", hash = "sha256:25caa5a06cc30b6b83d11423433f65d1f9d76c4c6a0c90e3379eaa43b9bfdb88", size = 30594, upload-time = "2021-05-16T22:03:42.897Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/32/46/9cb0e58b2deb7f82b84065f37f3bffeb12413f947f9388e4cac22c4621ce/sortedcontainers-2.4.0-py2.py3-none-any.whl", hash = "sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0", size = 29575, upload-time = "2021-05-16T22:03:41.177Z" },
+]
+
+[[package]]
+name = "source-goodfetch-foxhound"
+version = "0.0.0"
+source = { editable = "integrations/foxhound/airbyte" }
+dependencies = [
+    { name = "jsonschema" },
+    { name = "pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "jsonschema", specifier = ">=4.23.0" },
+    { name = "pyyaml", specifier = ">=6.0.2" },
 ]
 
 [[package]]

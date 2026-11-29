@@ -63,24 +63,28 @@ pub(super) fn generate_table(policy: &PolicySpec, level: &LevelSpec) -> Result<P
             confined: confined.to_owned(),
             pid_namespace: None,
         });
-        if rule.name == "tgkill"
+        if !level.calls_only
+            && rule.name == "tgkill"
             && let Some(signal_rule) = &policy.signal_rule
         {
             call.push(signal_probe(signal_rule));
         }
     }
-    if let Some(signal_rule) = &policy.signal_rule
+    if !level.calls_only
+        && let Some(signal_rule) = &policy.signal_rule
         && !call.iter().any(|case| case.rule == *signal_rule)
     {
         call.push(signal_probe(signal_rule));
     }
 
     let mut path = Vec::new();
-    for entry in &policy.deny_list {
-        path.push(deny_probe(entry));
-    }
-    for rule in &policy.file_rules {
-        path.push(file_rule_probe(rule)?);
+    if !level.calls_only {
+        for entry in &policy.deny_list {
+            path.push(deny_probe(entry));
+        }
+        for rule in &policy.file_rules {
+            path.push(file_rule_probe(rule)?);
+        }
     }
     Ok(ProbeTable { call, path })
 }
@@ -113,6 +117,9 @@ fn call_template(rule: &SeccompRule) -> Result<CallTemplate> {
             )
         })?;
         return Ok(tpl([num(-1), num(req), num(0)], "EBADF"));
+    }
+    if let Some(template) = sandbox_baseline_template(&rule.name) {
+        return Ok(template);
     }
     let template = match rule.name.as_str() {
         "brk" | "set_tid_address" | "unshare" => tpl([num(0)], "ok"),
@@ -182,7 +189,11 @@ fn call_template(rule: &SeccompRule) -> Result<CallTemplate> {
         }
         "getsockopt" | "setsockopt" => tpl([num(-1), num(0), num(0), num(0), num(0)], "EBADF"),
         "ioctl.tiocsti" => tpl([num(-1), num(0x5412), num(0)], "EBADF"),
-        "io_uring_register" => tpl([num(-1), num(0), num(0), num(0)], "EINVAL"),
+        // Linux 6.13+ special-cases `fd == -1` for blind opcodes (`EINVAL`),
+        // whereas older kernels (e.g. Ubuntu 22.04) go straight to `fdget`
+        // (`EBADF`). Passing `fd = -2` with opcode `0` (`IORING_REGISTER_BUFFERS`)
+        // avoids blind-opcode dispatch and returns `EBADF` on every Linux kernel.
+        "io_uring_register" => tpl([num(-2), num(0), num(0), num(0)], "EBADF"),
         "ptrace" => tpl([num(16), num(0), num(0), num(0)], "ESRCH"),
         "process_vm_readv" | "process_vm_writev" => tpl(
             [text("self"), num(0), num(0), num(0), num(0), num(1)],
@@ -193,9 +204,32 @@ fn call_template(rule: &SeccompRule) -> Result<CallTemplate> {
         "msgget" => tpl([num(0x6766), num(0)], "ENOENT"),
         "semget" | "shmget" => tpl([num(0x6766), num(0), num(0)], "ENOENT"),
         "socket" => tpl([num(0), num(15), num(0)], "EINVAL"),
+        "socket.inet" => tpl([num(2), num(15), num(0)], "EINVAL"),
+        "socket.inet6" => tpl([num(10), num(15), num(0)], "EINVAL"),
+        "socket.unix" => tpl([num(1), num(15), num(0)], "EINVAL"),
+        "socket.netlink" => tpl([num(16), num(15), num(0)], "EINVAL"),
         other => bail!("no probe template registered for seccomp rule `{other}`"),
     };
     Ok(template)
+}
+
+/// Probe templates for `goodfetch-sandbox`'s baseline `clone(CLONE_NEW*)`
+/// rules: combining each `CLONE_NEW*` flag with `CLONE_THREAD` (0x10000)
+/// without `CLONE_SIGHAND` returns `EINVAL` unconfined on every Linux kernel
+/// and `EPERM` under the baseline seccomp filter.
+fn sandbox_baseline_template(name: &str) -> Option<CallTemplate> {
+    let flags = match name {
+        "clone.newns" => 0x30000,
+        "clone.newcgroup" => 0x201_0000,
+        "clone.newuts" => 0x401_0000,
+        "clone.newipc" => 0x801_0000,
+        "clone.newuser" => 0x1001_0000,
+        "clone.newpid" => 0x2001_0000,
+        "clone.newnet" => 0x4001_0000,
+        "clone.newtime" => 0x10080,
+        _ => return None,
+    };
+    Some(tpl([num(flags), num(0), num(0), num(0), num(0)], "EINVAL"))
 }
 
 fn deny_probe(entry: &DenyEntry) -> PathCase {
@@ -342,6 +376,14 @@ fn format_number(n: i64) -> String {
             | 0x6766
             | 0xffff
             | 0x10000
+            | 0x10080
+            | 0x30000
+            | 0x201_0000
+            | 0x401_0000
+            | 0x801_0000
+            | 0x1001_0000
+            | 0x2001_0000
+            | 0x4001_0000
     ) {
         format!("{n:#x}")
     } else {
@@ -537,6 +579,9 @@ fn check_coverage(
                 ));
             }
         }
+    }
+    if level.calls_only {
+        return;
     }
     if let Some(signal_rule) = &policy.signal_rule
         && !probed.contains(signal_rule.as_str())

@@ -24,6 +24,10 @@ fn launch(env: &[(&str, &str)]) -> Launch {
         program: PathBuf::from("/plugin/run"),
         args: Vec::new(),
         folder: PathBuf::from("/instance/tmp"),
+        proxy_relay: None,
+        proxy_loopback: None,
+        windows_broker: None,
+        reduced_confinement: false,
     }
 }
 
@@ -60,6 +64,11 @@ fn no_launcher_status_is_one_the_probe_reports() {
     use crate::linux::probe::Report;
 
     let errors = [
+        LaunchError::LimitExceeded(goodfetch_protocol::plugin::PluginResourceLimit::Memory),
+        LaunchError::LimitExceeded(goodfetch_protocol::plugin::PluginResourceLimit::CpuTime),
+        LaunchError::LimitExceeded(goodfetch_protocol::plugin::PluginResourceLimit::Processes),
+        LaunchError::LimitExceeded(goodfetch_protocol::plugin::PluginResourceLimit::OpenFiles),
+        LaunchError::BlockedBySmartAppControl(PathBuf::from("plugin.exe")),
         LaunchError::Request,
         LaunchError::Unsupported,
         LaunchError::Unavailable(String::new()),
@@ -67,6 +76,8 @@ fn no_launcher_status_is_one_the_probe_reports() {
         LaunchError::Folder(std::io::Error::other("")),
         LaunchError::Handles(std::io::Error::other("")),
         LaunchError::Start(std::io::Error::other("")),
+        LaunchError::Limits(std::io::Error::other("")),
+        LaunchError::DisallowedProgram(PathBuf::from("/tmp/other")),
     ];
 
     let reported: Vec<_> = errors

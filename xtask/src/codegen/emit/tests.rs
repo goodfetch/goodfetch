@@ -54,6 +54,7 @@ fn file_formats() -> serde_json::Value {
         stored_format("installed-executables", "json", "frozen_major", "InstalledExecutables"),
         stored_format("usage-ledger", "sqlite", "frozen_major", "Limit"),
         stored_format("politeness-file", "sqlite", "frozen_major", "PermitRow"),
+        stored_format("politeness-store", "json", "frozen_major", "PolitenessStoreLayout"),
         stored_format("audit-log", "sqlite", "frozen_major", "AuditEntry"),
         stored_format("known-certificates", "sqlite", "frozen_major", "CertificatePin"),
         stored_format("response-cache", "sqlite", "run_without", "ResponseCacheEntry"),
@@ -69,6 +70,15 @@ fn file_formats() -> serde_json::Value {
         stored_format("recipe-manifest", "toml", "default", "RecipeManifest"),
         stored_format("plugin-protocol", "transcript", "lower_minor", "Message"),
         stored_format("plugin-manifest", "json", "default", "PluginManifest"),
+        {
+            "name": "peer-protocol",
+            "version": "0.1",
+            "storage": "transcript",
+            "rule": "lower_minor",
+            "hello_from": ["group_member"],
+            "schema": { "$ref": "#/$defs/Message" },
+        },
+        stored_format("plugin-lockfile", "toml", "default", "PluginLockfile"),
         stored_format("notification-payload", "json", "frozen_major", "NotificationPayload"),
         {
             "name": "warc",
@@ -118,7 +128,7 @@ fn the_bundle_registers_each_format_with_its_rule_and_schema() {
                 "storage": "toml",
                 "rule": "shared_store",
                 "hello_from": [],
-                "tables": ["cap", "lock", "lowest_minor", "managed", "settings", "version"],
+                "tables": ["cap", "group_member", "lock", "lowest_minor", "managed", "settings", "version"],
             }),
             json!({
                 "name": "user-configuration",
@@ -126,7 +136,7 @@ fn the_bundle_registers_each_format_with_its_rule_and_schema() {
                 "storage": "toml",
                 "rule": "shared_store",
                 "hello_from": [],
-                "tables": ["lowest_minor", "settings", "version"],
+                "tables": ["group_member", "lowest_minor", "settings", "version"],
             }),
         ]
     );
@@ -348,7 +358,9 @@ fn the_bundle_holds_each_commands_json_output() {
             "doctor": { "$ref": "#/$defs/DoctorReport" },
             "init": { "$ref": "#/$defs/InitResult" },
             "init.deploy": { "$ref": "#/$defs/InitDeployResult" },
+            "plugin.test": { "$ref": "#/$defs/ResultDocument" },
             "recipe.digest": { "$ref": "#/$defs/RecipeDigestOutput" },
+            "runs.adopt": { "$ref": "#/$defs/RunsAdoptOutput" },
             "runs.reindex": { "$ref": "#/$defs/RunsReindexOutput" },
             "skill.install": { "$ref": "#/$defs/SkillsInstalled" },
             "upgrade-files": { "$ref": "#/$defs/FilesUpgraded" },
@@ -501,6 +513,14 @@ fn the_bundle_holds_the_plugin_protocols_types_and_the_plugin_manifest() {
                 "params": reference("PluginPingParams"),
                 "result": reference("PluginPingResult"),
             },
+            "net_fetch": {
+                "params": reference("NetFetchParams"),
+                "result": reference("NetFetchResult"),
+            },
+            "usage_report": {
+                "params": reference("UsageReportParams"),
+                "result": reference("UsageReportResult"),
+            },
             "manifest": reference("PluginManifest"),
         })
     );
@@ -590,6 +610,25 @@ fn the_bundle_holds_the_block_cause_type_with_every_cause() {
             "rate_limit"
         ]
     );
+}
+
+#[test]
+fn the_bundle_holds_every_products_notification_events() {
+    let emitted = emit();
+
+    let values: Vec<&str> = emitted.bundle["$defs"]["NotificationEvent"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value["const"].as_str().unwrap())
+        .collect();
+    assert!(values.contains(&"run_failed"), "Collie event missing");
+    assert!(values.contains(&"sink_failed"), "Foxhound event missing");
+    assert!(
+        values.contains(&"records_changed"),
+        "Foxhound event missing"
+    );
+    assert_eq!(values.len(), 25);
 }
 
 /// The types a crawl's `run.progress` value holds, which only Foxhound's

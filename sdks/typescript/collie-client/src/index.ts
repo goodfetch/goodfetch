@@ -46,6 +46,7 @@ export {
   type StoredBytes,
   type StoredValue,
 } from "./key-value-store.ts";
+export { Identities, type IdentityCallOptions, type IdentityWriteOptions } from "./identities.ts";
 export {
   Schedule,
   Schedules,
@@ -74,6 +75,7 @@ export {
   type WebhookHeaders,
 } from "./webhook.ts";
 export type { FieldValue, FieldValues } from "./field-values.ts";
+export { ExtractHandler } from "./generated/plugins.ts";
 export type {
   Acted,
   BlockCause,
@@ -84,8 +86,14 @@ export type {
   Completeness,
   ConsoleMessage,
   ExplainedSetting,
+  ExtractContentParams,
+  ExtractContentResult,
   FormatsRequest,
   FullNotification,
+  IdentityDeleted,
+  IdentityExportParams,
+  IdentityExported,
+  IdentityImportParams,
   Lifecycle,
   Navigated,
   NotificationData,
@@ -109,6 +117,7 @@ export type {
   RunOrigin,
   RunProgress,
   RunReport,
+  SavedIdentityInfo,
   SessionClosed,
   SettingsExplanation,
   SettingsFile,

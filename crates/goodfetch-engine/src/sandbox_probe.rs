@@ -21,17 +21,32 @@
 //!   control (one Audit log entry, `weakened`, one warning); if Operator
 //!   policy or configuration keeps `security.browser_sandbox` on, browser
 //!   runs are refused with `browser_sandbox_unavailable`;
+//! - WSL1, which offers neither seccomp nor user namespaces: browser runs
+//!   are refused, environment `wsl1`;
 //! - any other refusal: browser runs are refused with
 //!   `browser_sandbox_unavailable`, environment `unknown`, whose message
 //!   names what the probe met.
+//!
+//! The same reading decides a process Plugin's confinement (ADR 0033):
+//! where `goodfetch-confinement` finds the host confines none, neither by
+//! Landlock ABI 6 nor by a user namespace, or on WSL1, every Plugin's start
+//! is refused with `confinement_unavailable`, naming the environment the
+//! browser's refusal names and its fix for a Plugin
+//! ([`SandboxProbe::plugin_refusal`]).
 
 #[cfg(target_os = "linux")]
 mod linux;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use goodfetch_confinement::host::SIGNAL_SCOPE_ABI;
+pub use goodfetch_confinement::host::{HostFacts, UserNamespace};
+use goodfetch_protocol::plugin::{
+    CONFINEMENT_UNAVAILABLE, ConfinementUnavailableDetails, NetworkLevel,
+};
 use goodfetch_protocol::security::{
     BROWSER_SANDBOX_UNAVAILABLE, BrowserSandboxUnavailableDetails, SECURITY_BROWSER_SANDBOX,
     SandboxEnvironment,
@@ -42,19 +57,6 @@ use goodfetch_protocol::settings::EKS_FARGATE_PROFILE_VARIABLE;
 
 use crate::call_error::CallError;
 use crate::settings::HostDefaults;
-
-/// What the probe found of the user namespace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UserNamespace {
-    /// Created, and this user mapped into it.
-    Created,
-    /// `unshare(CLONE_NEWUSER)` refused, with its `errno`.
-    Refused(i32),
-    /// Created, but this user could not be mapped into it, with the
-    /// `errno` of the write to `uid_map`: AppArmor's restriction leaves the
-    /// namespace without the capabilities to map itself.
-    Unmapped(i32),
-}
 
 /// A platform that allows no sandbox and offers no fix (ADR 0049).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,28 +84,11 @@ impl NoSandboxPlatform {
     }
 }
 
-/// What this process's host allows, alike for every engine in it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Host {
-    /// The user namespace a child of this process tried to make.
-    pub(crate) user_namespace: UserNamespace,
-    /// Whether this process runs under a seccomp filter (`Seccomp: 2`).
-    pub(crate) seccomp_filtered: bool,
-    /// Whether AppArmor restricts unprivileged user namespaces
-    /// (`kernel.apparmor_restrict_unprivileged_userns=1`).
-    pub(crate) apparmor_restricts: bool,
-}
-
 /// What the probe read of the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Facts {
-    /// The user namespace a child of this process tried to make.
-    pub user_namespace: UserNamespace,
-    /// Whether this process runs under a seccomp filter (`Seccomp: 2`).
-    pub seccomp_filtered: bool,
-    /// Whether AppArmor restricts unprivileged user namespaces
-    /// (`kernel.apparmor_restrict_unprivileged_userns=1`).
-    pub apparmor_restricts: bool,
+    /// What this process's host allows, alike for every engine in it.
+    pub host: HostFacts,
     /// Whether this process runs in a Kubernetes pod
     /// (`KUBERNETES_SERVICE_HOST`).
     pub kubernetes: bool,
@@ -137,7 +122,14 @@ pub enum Probed {
 
 /// What `facts` decide.
 pub fn judge(facts: &Facts) -> Probed {
-    let failure = match facts.user_namespace {
+    let host = &facts.host;
+    if host.wsl1 {
+        return Probed::Refused {
+            environment: SandboxEnvironment::Wsl1,
+            failure: "this is WSL1, which offers neither seccomp nor user namespaces".to_owned(),
+        };
+    }
+    let failure = match host.user_namespace {
         UserNamespace::Created => return Probed::Starts,
         UserNamespace::Refused(errno) => format!(
             "creating a user namespace was refused ({})",
@@ -151,8 +143,8 @@ pub fn judge(facts: &Facts) -> Probed {
     if let Some(platform) = facts.platform {
         return Probed::NoSandbox(platform);
     }
-    let refused = matches!(facts.user_namespace, UserNamespace::Refused(_));
-    if refused && facts.seccomp_filtered {
+    let refused = matches!(host.user_namespace, UserNamespace::Refused(_));
+    if refused && host.seccomp_filtered {
         let environment = if facts.kubernetes {
             SandboxEnvironment::KubernetesRuntimeDefault
         } else {
@@ -163,10 +155,143 @@ pub fn judge(facts: &Facts) -> Probed {
             failure,
         };
     }
-    if facts.apparmor_restricts {
+    if host.apparmor_restricts {
         return Probed::Restricted;
     }
     Probed::Unknown { failure }
+}
+
+impl Facts {
+    /// The refusal of every process Plugin's start, where this host cannot
+    /// confine one: it names the environment that refuses the browser's
+    /// sandbox too, whatever platform this is, and the fix for a Plugin
+    /// there.
+    pub fn plugin_refusal(&self) -> Option<CallError> {
+        if self.host.confines() {
+            return None;
+        }
+        if self.host.seatbelt_refused {
+            return Some(CallError::new(
+                &CONFINEMENT_UNAVAILABLE,
+                "this host cannot confine a process Plugin (unknown): macOS Seatbelt (`sandbox_init`) refused confinement",
+                &ConfinementUnavailableDetails {
+                    environment: SandboxEnvironment::Unknown,
+                    fix: "Run Goodfetch outside any outer sandbox or policy that forbids macOS Seatbelt (`sandbox_init`); Plugins are never started unconfined.".to_owned(),
+                },
+            ));
+        }
+        if self.host.windows_appcontainer_refused {
+            return Some(CallError::new(
+                &CONFINEMENT_UNAVAILABLE,
+                "this host cannot confine a process Plugin (unknown): Windows AppContainer confinement is unavailable",
+                &ConfinementUnavailableDetails {
+                    environment: SandboxEnvironment::Unknown,
+                    fix: "Run Goodfetch in a Windows user session that allows AppContainer profiles; Plugins are never started unconfined.".to_owned(),
+                },
+            ));
+        }
+        let (environment, failure) = match judge(&Self {
+            platform: None,
+            ..*self
+        }) {
+            Probed::Refused {
+                environment,
+                failure,
+            } => (environment, failure),
+            Probed::Restricted => (
+                SandboxEnvironment::ApparmorUserns,
+                "AppArmor restricts unprivileged user namespaces".to_owned(),
+            ),
+            Probed::Unknown { failure } => (SandboxEnvironment::Unknown, failure),
+            // A namespace made confines a Plugin, and only WSL1 refuses one
+            // then, which `judge` names.
+            Probed::Starts | Probed::NoSandbox(_) => (
+                SandboxEnvironment::Unknown,
+                "the probe met no refusal it names".to_owned(),
+            ),
+        };
+        let failure = match environment {
+            SandboxEnvironment::Wsl1 => failure,
+            _ => format!(
+                "{failure}, and the kernel gives Landlock ABI {}, below the {SIGNAL_SCOPE_ABI} that confines without one",
+                self.host.landlock_abi
+            ),
+        };
+        Some(CallError::new(
+            &CONFINEMENT_UNAVAILABLE,
+            format!(
+                "this host cannot confine a process Plugin ({}): {failure}",
+                serde_name(environment)
+            ),
+            &ConfinementUnavailableDetails {
+                environment,
+                fix: plugin_fix(environment, self.platform),
+            },
+        ))
+    }
+
+    /// Checks whether this host can fully confine a process Plugin at
+    /// `network_level` (ADR 0033). Returns `Ok(())` when every layer is
+    /// available; otherwise returns the missing confinement part names and the
+    /// typed `confinement_unavailable` refusal.
+    pub fn plugin_confinement(
+        &self,
+        network_level: NetworkLevel,
+    ) -> Result<(), (Vec<String>, CallError)> {
+        let missing = self.host.missing_confinement(network_level);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let missing: Vec<String> = missing.into_iter().map(str::to_owned).collect();
+        if let Some(refusal) = self.plugin_refusal() {
+            return Err((missing, refusal));
+        }
+        if missing.iter().any(|part| part == "filter_broker") {
+            let refusal = CallError::new(
+                &CONFINEMENT_UNAVAILABLE,
+                format!(
+                    "this host cannot confine a process Plugin at `{}` on Windows without the filter broker",
+                    network_level.as_str(),
+                ),
+                &ConfinementUnavailableDetails {
+                    environment: SandboxEnvironment::Unknown,
+                    fix: "Install the Windows filter broker with `goodfetch plugins setup` (elevated) before running a Plugin at `proxy_tcp` or `direct`.".to_owned(),
+                },
+            );
+            return Err((missing, refusal));
+        }
+        let (environment, failure) = match judge(&Self {
+            platform: None,
+            ..*self
+        }) {
+            Probed::Refused {
+                environment,
+                failure,
+            } => (environment, failure),
+            Probed::Restricted => (
+                SandboxEnvironment::ApparmorUserns,
+                "AppArmor restricts unprivileged user namespaces".to_owned(),
+            ),
+            Probed::Unknown { failure } => (SandboxEnvironment::Unknown, failure),
+            Probed::Starts | Probed::NoSandbox(_) => (
+                SandboxEnvironment::Unknown,
+                "a user namespace is required for network isolation".to_owned(),
+            ),
+        };
+        let refusal = CallError::new(
+            &CONFINEMENT_UNAVAILABLE,
+            format!(
+                "this host cannot confine a process Plugin at `{}` ({}): {failure}",
+                network_level.as_str(),
+                serde_name(environment)
+            ),
+            &ConfinementUnavailableDetails {
+                environment,
+                fix: plugin_fix(environment, self.platform),
+            },
+        );
+        Err((missing, refusal))
+    }
 }
 
 /// One engine's probe, which its settings' host defaults and its browser
@@ -178,57 +303,133 @@ pub struct SandboxProbe(Arc<Probing>);
 
 struct Probing {
     environment: BTreeMap<OsString, OsString>,
-    host: fn() -> Host,
-    answer: OnceLock<Probed>,
+    host: fn() -> HostFacts,
+    sandbox_helper_path: PathBuf,
+    answer: OnceLock<(Facts, Probed)>,
+}
+
+/// Default Linux path of the installed `goodfetch-sandbox` helper (ADRs 0033
+/// and 0039, issue 884).
+fn default_sandbox_helper_path() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from(goodfetch_confinement::linux::host::DEFAULT_SANDBOX_HELPER_PATH)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        PathBuf::from("/usr/local/libexec/goodfetch/goodfetch-sandbox")
+    }
 }
 
 impl SandboxProbe {
+    /// The probe of an engine started with `environment` on this host.
+    #[must_use]
+    pub fn for_this_host(environment: BTreeMap<OsString, OsString>) -> Self {
+        Self::of(this_host, environment)
+    }
+
     /// The probe of an engine started with `environment`, on the host
     /// `host` reads: [`this_host`], for a real engine.
-    pub(crate) fn of(host: fn() -> Host, environment: BTreeMap<OsString, OsString>) -> Self {
+    pub(crate) fn of(host: fn() -> HostFacts, environment: BTreeMap<OsString, OsString>) -> Self {
+        Self::of_with_helper(host, environment, default_sandbox_helper_path())
+    }
+
+    /// The probe of an engine using a custom `goodfetch-sandbox` helper path
+    /// (for tests injecting a test-built helper, ADR 0059).
+    pub(crate) fn of_with_helper(
+        host: fn() -> HostFacts,
+        environment: BTreeMap<OsString, OsString>,
+        sandbox_helper_path: PathBuf,
+    ) -> Self {
         Self(Arc::new(Probing {
             environment,
             host,
+            sandbox_helper_path,
             answer: OnceLock::new(),
         }))
     }
 
-    /// The engine's answer. The process's first call blocks while a child
-    /// tries the user namespace, so it runs on the blocking policy.
+    /// Path to the `goodfetch-sandbox` helper executable configured for this
+    /// host.
+    #[must_use]
+    pub fn sandbox_helper_path(&self) -> &Path {
+        &self.0.sandbox_helper_path
+    }
+
+    /// Whether starting a process Plugin at `network_level` on this host
+    /// should launch through [`Self::sandbox_helper_path`] instead of the
+    /// Product executable's `plugin-shim` (ADR 0033, issue 884).
+    #[must_use]
+    pub fn needs_sandbox_helper(&self, network_level: NetworkLevel) -> bool {
+        self.answer().0.host.needs_sandbox_helper(network_level)
+    }
+
+    /// The engine's answer for the browser's sandbox. The process's first
+    /// call blocks while a child tries the user namespace, so it runs on
+    /// the blocking policy.
     pub fn probed(&self) -> &Probed {
+        &self.answer().1
+    }
+
+    /// The refusal of every process Plugin's start where this host cannot
+    /// confine one ([`Facts::plugin_refusal`]), from the same reading as
+    /// [`Self::probed`]; it blocks as that does.
+    pub fn plugin_refusal(&self) -> Option<CallError> {
+        self.answer().0.plugin_refusal()
+    }
+
+    /// Checks whether this host can fully confine a process Plugin at
+    /// `network_level` ([`Facts::plugin_confinement`]), from the same reading
+    /// as [`Self::probed`]; it blocks as that does.
+    pub fn plugin_confinement(
+        &self,
+        network_level: NetworkLevel,
+    ) -> Result<(), (Vec<String>, CallError)> {
+        self.answer().0.plugin_confinement(network_level)
+    }
+
+    fn answer(&self) -> &(Facts, Probed) {
         self.0.answer.get_or_init(|| {
-            let probed = judge(&facts((self.0.host)(), &self.0.environment));
+            let facts = facts((self.0.host)(), &self.0.environment);
+            let probed = judge(&facts);
             log(&probed);
-            probed
+            (facts, probed)
         })
     }
 }
 
 /// What this process's host allows, read once: no engine's environment
 /// changes it, and the child's fork costs each read.
-pub(crate) fn this_host() -> Host {
-    static HOST: OnceLock<Host> = OnceLock::new();
+pub(crate) fn this_host() -> HostFacts {
+    static HOST: OnceLock<HostFacts> = OnceLock::new();
     *HOST.get_or_init(read_host)
 }
 
 #[cfg(target_os = "linux")]
-fn read_host() -> Host {
-    linux::host()
+fn read_host() -> HostFacts {
+    goodfetch_confinement::linux::host::read()
 }
 
-/// Outside Linux, Chromium's sandboxes need no user namespace.
-#[cfg(not(target_os = "linux"))]
-fn read_host() -> Host {
-    Host {
-        user_namespace: UserNamespace::Created,
-        seccomp_filtered: false,
-        apparmor_restricts: false,
-    }
+#[cfg(target_os = "macos")]
+fn read_host() -> HostFacts {
+    goodfetch_confinement::macos::host::read()
+}
+
+#[cfg(windows)]
+fn read_host() -> HostFacts {
+    goodfetch_confinement::windows::host::read()
+}
+
+/// Outside Linux, macOS and Windows, Chromium's sandboxes and a Plugin's
+/// confinement need no user namespace, Seatbelt or `AppContainer` probe.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn read_host() -> HostFacts {
+    HostFacts::NO_NAMESPACE_NEEDED
 }
 
 /// What the probe judges: what `host` allows, and where `environment`, an
 /// engine's map, says it runs.
-fn facts(host: Host, environment: &BTreeMap<OsString, OsString>) -> Facts {
+fn facts(host: HostFacts, environment: &BTreeMap<OsString, OsString>) -> Facts {
     let variable = |name: &str| {
         environment
             .get(OsStr::new(name))
@@ -236,9 +437,7 @@ fn facts(host: Host, environment: &BTreeMap<OsString, OsString>) -> Facts {
             .map(str::to_owned)
     };
     Facts {
-        user_namespace: host.user_namespace,
-        seccomp_filtered: host.seccomp_filtered,
-        apparmor_restricts: host.apparmor_restricts,
+        host,
         kubernetes: variable("KUBERNETES_SERVICE_HOST").is_some(),
         platform: platform(variable),
     }
@@ -380,6 +579,7 @@ pub fn apparmor_refusal(executable: &std::path::Path, label: &str) -> CallError 
 
 fn serde_name(environment: SandboxEnvironment) -> &'static str {
     match environment {
+        SandboxEnvironment::Wsl1 => "wsl1",
         SandboxEnvironment::DockerDefaultSeccomp => "docker_default_seccomp",
         SandboxEnvironment::KubernetesRuntimeDefault => "kubernetes_runtime_default",
         SandboxEnvironment::ApparmorUserns => "apparmor_userns",
@@ -387,26 +587,68 @@ fn serde_name(environment: SandboxEnvironment) -> &'static str {
     }
 }
 
+/// The remedies the browser's fix and a Plugin's share, for the
+/// environment each names.
+const TO_WSL2: &str = "convert the distribution to WSL 2 (`wsl --set-version <distribution> 2`)";
+const DOCKER_PROFILE: &str = "run the container with a seccomp profile that allows `clone` and `unshare` with `CLONE_NEWUSER` (`docker run --security-opt seccomp=<profile.json>`)";
+const KUBERNETES_PROFILE: &str = "give the pod a `Localhost` seccomp profile that allows `clone` and `unshare` with `CLONE_NEWUSER` (`securityContext.seccompProfile: {type: Localhost, localhostProfile: <profile.json>}`)";
+const APPARMOR_RESTRICTS: &str = "Ubuntu's AppArmor restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`)";
+const UNSHARE_CHECK: &str = "check that `unshare --user --map-root-user true` works for this user (`user.max_user_namespaces` above 0, no seccomp or LSM rule refusing `CLONE_NEWUSER`)";
+
 /// The fix for `environment`, naming `executable` where one is known.
 fn fix(environment: SandboxEnvironment, executable: Option<&std::path::Path>) -> String {
     let off =
         "or switch `security.browser_sandbox` off in Operator policy, which every run then reports";
     match environment {
+        SandboxEnvironment::Wsl1 => format!(
+            "WSL1 offers neither the seccomp filters nor the user namespace Chromium's sandbox needs: {TO_WSL2}, {off}."
+        ),
         SandboxEnvironment::DockerDefaultSeccomp => format!(
-            "Docker's and containerd's default seccomp profiles refuse the user namespace Chromium's sandbox starts in: run the container with a seccomp profile that allows `clone` and `unshare` with `CLONE_NEWUSER` (`docker run --security-opt seccomp=<profile.json>`), {off}."
+            "Docker's and containerd's default seccomp profiles refuse the user namespace Chromium's sandbox starts in: {DOCKER_PROFILE}, {off}."
         ),
         SandboxEnvironment::KubernetesRuntimeDefault => format!(
-            "Kubernetes' `RuntimeDefault` seccomp profile refuses the user namespace Chromium's sandbox starts in: give the pod a `Localhost` seccomp profile that allows `clone` and `unshare` with `CLONE_NEWUSER` (`securityContext.seccompProfile: {{type: Localhost, localhostProfile: <profile.json>}}`), {off}."
+            "Kubernetes' `RuntimeDefault` seccomp profile refuses the user namespace Chromium's sandbox starts in: {KUBERNETES_PROFILE}, {off}."
         ),
         SandboxEnvironment::ApparmorUserns => format!(
-            "Ubuntu's AppArmor restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`), and no AppArmor profile gives one to {}: load a profile that grants it `userns`, as Chromium's docs/security/apparmor-userns-restrictions.md shows, {off}.",
+            "{APPARMOR_RESTRICTS}, and no AppArmor profile gives one to {}: load a profile that grants it `userns`, as Chromium's docs/security/apparmor-userns-restrictions.md shows, {off}.",
             executable.map_or_else(
                 || "the browser".to_owned(),
                 |executable| format!("`{}`", executable.display())
             )
         ),
         SandboxEnvironment::Unknown => format!(
-            "This host refuses the user namespace Chromium's sandbox starts in, for a reason the probe does not recognise: check that `unshare --user --map-root-user true` works for this user (`user.max_user_namespaces` above 0, no seccomp or LSM rule refusing `CLONE_NEWUSER`), {off}."
+            "This host refuses the user namespace Chromium's sandbox starts in, for a reason the probe does not recognise: {UNSHARE_CHECK}, {off}."
+        ),
+    }
+}
+
+/// The fix for `environment` when it keeps a process Plugin from being
+/// confined on `platform`, if one is known: from Linux 6.12, Landlock ABI 6
+/// confines one without a user namespace. A platform with no sandbox lets
+/// no one change its seccomp profile, so its fix is another host.
+fn plugin_fix(environment: SandboxEnvironment, platform: Option<NoSandboxPlatform>) -> String {
+    let kernel = "or run on a host with Linux 6.12 or later, whose Landlock ABI 6 confines a Plugin without a user namespace";
+    if let Some(platform) = platform {
+        return format!(
+            "{} gives no process the user namespace a Plugin is confined in, and its seccomp profile cannot be changed: run Plugins on a host that allows unprivileged user namespaces, {kernel}.",
+            platform.as_str()
+        );
+    }
+    match environment {
+        SandboxEnvironment::Wsl1 => format!(
+            "WSL1 offers neither seccomp nor user namespaces, so no Plugin can be confined there: {TO_WSL2}."
+        ),
+        SandboxEnvironment::DockerDefaultSeccomp => format!(
+            "Docker's and containerd's default seccomp profiles refuse the user namespace a Plugin is confined in on this kernel: {DOCKER_PROFILE}, {kernel}."
+        ),
+        SandboxEnvironment::KubernetesRuntimeDefault => format!(
+            "Kubernetes' `RuntimeDefault` seccomp profile refuses the user namespace a Plugin is confined in on this kernel: {KUBERNETES_PROFILE}, {kernel}."
+        ),
+        SandboxEnvironment::ApparmorUserns => format!(
+            "{APPARMOR_RESTRICTS}: run `plugin setup` (as root / with sudo) to install the `goodfetch-sandbox` helper and its AppArmor profile that grants it `userns`, {kernel}."
+        ),
+        SandboxEnvironment::Unknown => format!(
+            "This host refuses the user namespace a Plugin is confined in, for a reason the probe does not recognise: {UNSHARE_CHECK}, {kernel}."
         ),
     }
 }

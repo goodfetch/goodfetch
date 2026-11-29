@@ -15,7 +15,7 @@ use goodfetch_protocol::mcp_projection::{
 
 use super::HEADER;
 
-pub(super) fn file() -> Result<String> {
+pub(super) fn collie_file() -> Result<String> {
     let mut out = String::from(HEADER);
     out.push_str(
         "\n\
@@ -80,6 +80,80 @@ pub(super) fn file() -> Result<String> {
            const result: McpToolSpec[] = [];\n\
            for (const name of names) {\n\
              const spec = COLLIE_MCP_TOOLS[name];\n\
+             if (spec !== undefined) {\n\
+               result.push(spec);\n\
+             }\n\
+           }\n\
+           return result;\n\
+         }\n",
+    );
+
+    Ok(out)
+}
+
+pub(super) fn foxhound_file() -> Result<String> {
+    let mut out = String::from(HEADER);
+    out.push_str(
+        "\n\
+         import {\n\
+           COLLIE_MCP_TOOLS,\n\
+           KEPT_OFF_OPERATIONS,\n\
+           type McpOperationClass,\n\
+           type McpProfile,\n\
+           type McpToolSpec,\n\
+         } from \"@goodfetch/collie-client/mcp-tools\";\n\
+         \n\
+         export { KEPT_OFF_OPERATIONS, type McpOperationClass, type McpProfile, type McpToolSpec };\n\
+         \n\
+         /** Foxhound's seven MCP and Framework adapter tool profiles (ADRs 0011, 0095; spec #611). */\n\
+         export type FoxhoundMcpProfile = \"crawl\" | \"data\" | McpProfile;\n\n",
+    );
+
+    let collie_names: std::collections::BTreeSet<String> =
+        profile_tools(Product::Collie, ProfileName::Full)
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+    let foxhound_only: Vec<McpToolSpec> = profile_tools(Product::Foxhound, ProfileName::Full)
+        .into_iter()
+        .filter(|spec| !collie_names.contains(&spec.name))
+        .collect();
+
+    out.push_str(
+        "/** Foxhound-only eligible tools, keyed by MCP tool name. */\n\
+         const FOXHOUND_ONLY_MCP_TOOLS: Readonly<Record<string, McpToolSpec>> = {\n",
+    );
+    for spec in &foxhound_only {
+        write_tool_entry(&mut out, spec)?;
+    }
+    out.push_str(
+        "};\n\n\
+         /** Every eligible Foxhound tool (Collie's plus Foxhound's), keyed by MCP tool name. */\n\
+         export const FOXHOUND_MCP_TOOLS: Readonly<Record<string, McpToolSpec>> = {\n\
+           ...COLLIE_MCP_TOOLS,\n\
+           ...FOXHOUND_ONLY_MCP_TOOLS,\n\
+         };\n\n\
+         /** Sorted MCP tool names in each Foxhound profile. */\n\
+         export const FOXHOUND_MCP_PROFILES: Readonly<Record<FoxhoundMcpProfile, readonly string[]>> = {\n",
+    );
+    for profile in ProfileName::FOXHOUND_ALL {
+        let names: Vec<String> = profile_tools(Product::Foxhound, profile)
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        let names_json = serde_json::to_string(&names).context("serializing profile tool names")?;
+        writeln!(out, "  {}: {names_json},", profile.as_str())?;
+    }
+    out.push_str(
+        "};\n\n\
+         /** Returns the projected Foxhound tools for `profile` (default `crawl`). */\n\
+         export function foxhoundMcpTools(\n\
+           profile: FoxhoundMcpProfile = \"crawl\",\n\
+         ): readonly McpToolSpec[] {\n\
+           const names = FOXHOUND_MCP_PROFILES[profile];\n\
+           const result: McpToolSpec[] = [];\n\
+           for (const name of names) {\n\
+             const spec = FOXHOUND_MCP_TOOLS[name];\n\
              if (spec !== undefined) {\n\
                result.push(spec);\n\
              }\n\

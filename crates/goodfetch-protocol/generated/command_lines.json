@@ -23,6 +23,10 @@
         "name": "browser"
       },
       {
+        "commands": [],
+        "name": "browser-host"
+      },
+      {
         "commands": [
           {
             "commands": [],
@@ -51,6 +55,69 @@
           }
         ],
         "name": "certs"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "list"
+          },
+          {
+            "commands": [],
+            "name": "import"
+          },
+          {
+            "commands": [],
+            "name": "delete"
+          },
+          {
+            "commands": [],
+            "name": "export"
+          }
+        ],
+        "name": "identity"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "search"
+          },
+          {
+            "commands": [],
+            "name": "list"
+          },
+          {
+            "commands": [],
+            "name": "add"
+          },
+          {
+            "commands": [
+              {
+                "commands": [],
+                "name": "import"
+              }
+            ],
+            "name": "index"
+          },
+          {
+            "commands": [],
+            "name": "remove"
+          },
+          {
+            "commands": [],
+            "name": "update"
+          },
+          {
+            "commands": [],
+            "name": "setup"
+          },
+          {
+            "commands": [],
+            "name": "test"
+          }
+        ],
+        "name": "plugin"
       },
       {
         "commands": [
@@ -157,6 +224,10 @@
           {
             "commands": [],
             "name": "reindex"
+          },
+          {
+            "commands": [],
+            "name": "adopt"
           }
         ],
         "name": "runs"
@@ -313,6 +384,10 @@
           {
             "commands": [],
             "name": "pages"
+          },
+          {
+            "commands": [],
+            "name": "save-identity"
           }
         ],
         "name": "session"
@@ -349,7 +424,59 @@
           },
           {
             "commands": [],
+            "name": "keyboard.down"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.up"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.press"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.type"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.insert-text"
+          },
+          {
+            "commands": [],
+            "name": "mouse.move"
+          },
+          {
+            "commands": [],
+            "name": "mouse.down"
+          },
+          {
+            "commands": [],
+            "name": "mouse.up"
+          },
+          {
+            "commands": [],
+            "name": "mouse.click"
+          },
+          {
+            "commands": [],
+            "name": "mouse.dblclick"
+          },
+          {
+            "commands": [],
+            "name": "mouse.wheel"
+          },
+          {
+            "commands": [],
+            "name": "touchscreen.tap"
+          },
+          {
+            "commands": [],
             "name": "close"
+          },
+          {
+            "commands": [],
+            "name": "pause"
           }
         ],
         "name": "page"
@@ -468,6 +595,35 @@
           }
         ],
         "name": "schedule"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "init"
+          },
+          {
+            "commands": [],
+            "name": "token"
+          },
+          {
+            "commands": [],
+            "name": "join"
+          },
+          {
+            "commands": [],
+            "name": "leave"
+          },
+          {
+            "commands": [],
+            "name": "revoke"
+          },
+          {
+            "commands": [],
+            "name": "lead"
+          }
+        ],
+        "name": "group"
       }
     ],
     "name": "goodfetch-collie"
@@ -494,6 +650,10 @@
           }
         ],
         "name": "browser"
+      },
+      {
+        "commands": [],
+        "name": "browser-host"
       },
       {
         "commands": [
@@ -524,6 +684,69 @@
           }
         ],
         "name": "certs"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "list"
+          },
+          {
+            "commands": [],
+            "name": "import"
+          },
+          {
+            "commands": [],
+            "name": "delete"
+          },
+          {
+            "commands": [],
+            "name": "export"
+          }
+        ],
+        "name": "identity"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "search"
+          },
+          {
+            "commands": [],
+            "name": "list"
+          },
+          {
+            "commands": [],
+            "name": "add"
+          },
+          {
+            "commands": [
+              {
+                "commands": [],
+                "name": "import"
+              }
+            ],
+            "name": "index"
+          },
+          {
+            "commands": [],
+            "name": "remove"
+          },
+          {
+            "commands": [],
+            "name": "update"
+          },
+          {
+            "commands": [],
+            "name": "setup"
+          },
+          {
+            "commands": [],
+            "name": "test"
+          }
+        ],
+        "name": "plugin"
       },
       {
         "commands": [
@@ -630,6 +853,10 @@
           {
             "commands": [],
             "name": "reindex"
+          },
+          {
+            "commands": [],
+            "name": "adopt"
           }
         ],
         "name": "runs"
@@ -663,6 +890,10 @@
       {
         "commands": [],
         "name": "upgrade-files"
+      },
+      {
+        "commands": [],
+        "name": "auth"
       },
       {
         "commands": [
@@ -808,6 +1039,10 @@
           },
           {
             "commands": [],
+            "name": "report-so-far"
+          },
+          {
+            "commands": [],
             "name": "erase"
           }
         ],
@@ -826,6 +1061,10 @@
           {
             "commands": [],
             "name": "pages"
+          },
+          {
+            "commands": [],
+            "name": "save-identity"
           }
         ],
         "name": "session"
@@ -862,7 +1101,59 @@
           },
           {
             "commands": [],
+            "name": "keyboard.down"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.up"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.press"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.type"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.insert-text"
+          },
+          {
+            "commands": [],
+            "name": "mouse.move"
+          },
+          {
+            "commands": [],
+            "name": "mouse.down"
+          },
+          {
+            "commands": [],
+            "name": "mouse.up"
+          },
+          {
+            "commands": [],
+            "name": "mouse.click"
+          },
+          {
+            "commands": [],
+            "name": "mouse.dblclick"
+          },
+          {
+            "commands": [],
+            "name": "mouse.wheel"
+          },
+          {
+            "commands": [],
+            "name": "touchscreen.tap"
+          },
+          {
+            "commands": [],
             "name": "close"
+          },
+          {
+            "commands": [],
+            "name": "pause"
           }
         ],
         "name": "page"
@@ -990,6 +1281,35 @@
         "commands": [
           {
             "commands": [],
+            "name": "init"
+          },
+          {
+            "commands": [],
+            "name": "token"
+          },
+          {
+            "commands": [],
+            "name": "join"
+          },
+          {
+            "commands": [],
+            "name": "leave"
+          },
+          {
+            "commands": [],
+            "name": "revoke"
+          },
+          {
+            "commands": [],
+            "name": "lead"
+          }
+        ],
+        "name": "group"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
             "name": "start"
           }
         ],
@@ -1031,7 +1351,24 @@
             "name": "list"
           },
           {
-            "commands": [],
+            "commands": [
+              {
+                "commands": [],
+                "name": "redeliver"
+              },
+              {
+                "commands": [],
+                "name": "recover"
+              },
+              {
+                "commands": [],
+                "name": "replay"
+              },
+              {
+                "commands": [],
+                "name": "backfill"
+              }
+            ],
             "name": "deliver"
           }
         ],

@@ -68,7 +68,10 @@ const CLEAN_UP_BLOCKING_OFF: Part = ("clean-up-blocking-off", &["clean_up.blocki
 const CLEAN_UP_HIDING: Part = ("clean-up-hiding", &["clean_up.hiding"]);
 const CONSENT: Part = ("consent", &["clean_up.consent", "clean_up.consent_walls"]);
 const EVENTS: Part = ("events", &["events", "bodies"]);
-const PAGE_STATES: Part = ("page-states", &["page_states.service_workers"]);
+const PAGE_STATES: Part = (
+    "page-states",
+    &["page_states.service_workers", "page_states.prerendering"],
+);
 const PAGE_REQUEST: Part = (
     "page-request",
     &[
@@ -270,7 +273,7 @@ fn the_page_suite_proves_launch_against_collies_attached_engine() {
     prove(LAUNCH);
 }
 
-/// Covers: story:5-2, story:5-3, story:5-10, story:5-18, operation:locator.click, operation:locator.fill, operation:locator.press
+/// Covers: story:5-2, story:5-3, story:5-7, story:5-9, story:5-10, story:5-18, operation:locator.click, operation:locator.fill, operation:locator.press, operation:page.read, operation:page.keyboard.down, operation:page.keyboard.up, operation:page.keyboard.press, operation:page.keyboard.type, operation:page.keyboard.insert_text, operation:page.mouse.move, operation:page.mouse.down, operation:page.mouse.up, operation:page.mouse.click, operation:page.mouse.dblclick, operation:page.mouse.wheel, operation:page.touchscreen.tap
 #[test]
 fn the_page_suite_proves_locators_against_collies_attached_engine() {
     prove(LOCATORS);
@@ -300,7 +303,7 @@ fn the_page_suite_proves_clean_up_hiding_against_collies_attached_engine() {
     prove(CLEAN_UP_HIDING);
 }
 
-/// Covers: story:5-100, setting:consent.handling, story:5-101, error:blocked, operation:page.evaluate, setting:consent.domains, setting:consent.on_wall, error:setting_locked, error:capability_unavailable, story:12-26, operation:needs_you.list
+/// Covers: story:5-100, setting:consent.handling, story:5-101, error:blocked, operation:page.evaluate, setting:consent.domains, setting:consent.on_wall, error:setting_locked, error:capability_unavailable, story:12-26, operation:needs_you.list, story:5-103, setting:consent.gpc
 #[test]
 fn the_page_suite_proves_consent_against_collies_attached_engine() {
     prove(CONSENT);
@@ -312,7 +315,7 @@ fn the_page_suite_proves_events_against_collies_attached_engine() {
     prove(EVENTS);
 }
 
-/// Covers: operation:run.new_session, operation:page.route, operation:session.route, event:page.request, event:page.response, story:5-49, story:5-50, setting:browser.service_workers, operation:page.wait_for_response, operation:page.wait_for_load_state, story:5-56, setting:browser.headless, operation:page.goto
+/// Covers: operation:run.new_session, operation:page.route, operation:session.route, event:page.request, event:page.response, story:5-25, story:5-49, story:5-50, setting:browser.service_workers, operation:page.wait_for_response, operation:page.wait_for_load_state, operation:page.wait_for_url, operation:locator.click, setting:session.page_check, error:logged_out, story:5-56, setting:browser.headless, operation:page.goto
 #[test]
 fn the_page_suite_proves_page_states_against_collies_attached_engine() {
     if skipped_without_gui_session(

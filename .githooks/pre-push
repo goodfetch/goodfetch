@@ -103,7 +103,15 @@ while read -r _local_ref local_oid remote_ref remote_oid; do
   [[ $local_oid =~ ^0+$ ]] && continue
   pushed="$pushed $local_oid"
   if [[ $remote_ref == refs/heads/spec/* ]]; then
-    specs="$specs $local_oid"
+    spec_diff_base=""
+    if [[ ! $remote_oid =~ ^0+$ ]] && git cat-file -e "$remote_oid^{commit}" 2>/dev/null \
+      && git merge-base --is-ancestor "$remote_oid" "$local_oid"; then
+      if ! fork=$(git merge-base "$local_oid" origin/main 2>/dev/null) \
+        || git merge-base --is-ancestor "$fork" "$remote_oid"; then
+        spec_diff_base=$remote_oid
+      fi
+    fi
+    specs="$specs$local_oid ${spec_diff_base:-origin/main}"$'\n'
     echo "pre-push: a push to ${remote_ref#refs/heads/} runs no \`just quick\`: its batch's \`just batch-check\` runs it on the combined tree."
     continue
   elif served "$remote_ref"; then
@@ -174,13 +182,16 @@ copies_paths=(':(glob)crates/**/*.rs' ':(exclude,glob)crates/**/tests/**'
   ':(exclude,glob)crates/**/fixtures/**' ci/copies.sh ci/copies.json)
 drift=0
 copies=0
-for oid in $specs; do
+while read -r oid spec_base; do
+  [[ -n $oid ]] || continue
   just floor-guard origin/main "$oid" </dev/null || static=1
   just commit-leaks "" "$oid" </dev/null || static=1
   reaches_drift=0
   reaches_copies=0
-  git diff --quiet origin/main..."$oid" -- "${drift_paths[@]}" || reaches_drift=1
-  git diff --quiet origin/main..."$oid" -- "${copies_paths[@]}" || reaches_copies=1
+  diff_range="origin/main...$oid"
+  [[ $spec_base != origin/main ]] && diff_range="$spec_base..$oid"
+  git diff --quiet "$diff_range" -- "${drift_paths[@]}" || reaches_drift=1
+  git diff --quiet "$diff_range" -- "${copies_paths[@]}" || reaches_copies=1
   if [[ $oid == "$head" ]]; then
     modules=1
     drift=$((drift | reaches_drift))
@@ -188,7 +199,7 @@ for oid in $specs; do
   elif ((reaches_drift || reaches_copies)); then
     echo "pre-push: $oid reaches what the drift steps, xtask's tests or the copy check read, but they read the checkout, whose head it is not: run them in its own worktree (\`just lint-drift\`, \`cargo run --bin xtask -- containment\`, \`just test quick xtask\` and \`ci/copies.sh\`)."
   fi
-done
+done <<< "$specs"
 # pnpm's locked install, run once for the steps that need it: a new worktree
 # has no `node_modules`, through which the SDK steps read the TypeScript
 # packages and the copy check runs jscpd.

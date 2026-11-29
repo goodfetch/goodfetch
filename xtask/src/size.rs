@@ -31,9 +31,10 @@ use crate::check::{self, Finding};
 use crate::environment::Environment;
 use crate::{github, output};
 
+pub(crate) use budget::Kind;
 use budget::{Bytes, Limit};
-use files::Measured;
-pub(crate) use files::executables;
+pub(crate) use files::{Measured, executables};
+pub(crate) use report::Report;
 use table::{Row, Verdict};
 
 /// What a table without `main`'s report says under it (ADR 0061).

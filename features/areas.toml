@@ -96,10 +96,95 @@ number = 3
 kind = "error"
 prefix = "executable_blocked_by_smart_app_control"
 
+# Partitioned crawls and borrowed-browser refusal (#248, ADRs 0054 and 0056).
+[[area]]
+number = 3
+kind = "error"
+prefix = "browser_borrowed"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "partitions_need_group"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "partitions_exceed_group_members"
+
 [[area]]
 number = 3
 kind = "format"
 prefix = "protocol"
+
+# The Daemon group's peer link (spec #213, #242): its peer protocol and the
+# lead epoch's refusal.
+[[area]]
+number = 3
+kind = "format"
+prefix = "peer-protocol"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "lead_epoch"
+
+# Forming a Daemon group (spec #213, #242): `group.*` operations, commands and
+# their refusals.
+[[area]]
+number = 3
+kind = "operation"
+prefix = "group."
+
+[[area]]
+number = 3
+kind = "command"
+prefix = "group."
+
+[[area]]
+number = 3
+kind = "event"
+prefix = "group."
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "group_"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "authority_key_mismatch"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "join_token_refused"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "lead_cannot_leave"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "lead_unconfirmed"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "lead_unreachable"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "not_in_a_group"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "not_lead_daemon"
 
 # Area 3's Runs (spec #213, #215): the run operations, a crawl's start, their
 # Error codes, run state's location and the run-state and Run index formats.
@@ -246,6 +331,36 @@ number = 7
 kind = "error"
 prefix = "confinement_unavailable"
 
+# Each Plugin's settings, by its name (ADR 0033, issue 861), the Plugin index
+# setting (`plugin.index.url`, issue 916), and settings-named Hooks (`hooks`,
+# ADR 0104, issue 954).
+[[area]]
+number = 7
+kind = "setting"
+prefix = "plugins"
+
+[[area]]
+number = 7
+kind = "setting"
+prefix = "plugin."
+
+[[area]]
+number = 7
+kind = "setting"
+prefix = "hooks"
+
+# `goodfetch plugin add`, its command and the operation it calls (ADR 0033,
+# issue 889).
+[[area]]
+number = 7
+kind = "command"
+prefix = "plugin."
+
+[[area]]
+number = 7
+kind = "operation"
+prefix = "plugin."
+
 # The plugin protocol and the Plugin manifest (ADRs 0033 and 0066, spec #596).
 [[area]]
 number = 7
@@ -263,6 +378,40 @@ prefix = "extract_handler_failed"
 number = 7
 kind = "error"
 prefix = "extractor_unavailable"
+
+# A Notification channel's answer the engine cannot take, and a Notification
+# channel no one answers for (ADRs 0027, 0104 and 0127, issue 1023).
+[[area]]
+number = 7
+kind = "error"
+prefix = "notification_handler_failed"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "notification_channel_unavailable"
+
+# Foxhound's Fetch backend Plugin kind, its `fetch.backend` setting, and its
+# Error codes (spec #597, issue 1103; ADRs 0033, 0104 and 0127).
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "fetch"
+
+[[area]]
+number = 7
+kind = "setting"
+prefix = "fetch.backend"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "fetch_handler_failed"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "fetch_backend_unavailable"
 
 [[area]]
 number = 3
@@ -462,6 +611,16 @@ prefix = "politeness-file"
 
 [[area]]
 number = 3
+kind = "format"
+prefix = "politeness-store"
+
+[[area]]
+number = 3
+kind = "event"
+prefix = "politeness."
+
+[[area]]
+number = 3
 kind = "command"
 prefix = "daemon."
 
@@ -598,6 +757,36 @@ prefix = "crawl.domain_order"
 number = 3
 kind = "setting"
 prefix = "crawl.keep_alive"
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "crawl.continuous"
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "crawl.revisit."
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "crawl.sitemap."
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "crawl.syndication."
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "websub_"
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "revisit."
 
 [[area]]
 number = 3
@@ -1193,6 +1382,22 @@ number = 5
 kind = "operation"
 prefix = "locator."
 
+# Input with no target, each call marked unguarded (#3280).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.keyboard."
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.mouse."
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.touchscreen."
+
 [[area]]
 number = 5
 kind = "error"
@@ -1218,6 +1423,162 @@ prefix = "page_check_failed"
 number = 5
 kind = "error"
 prefix = "logged_out"
+
+# The Human pause (#732, ADRs 0092 and 0113).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.pause"
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "human_pause_declined"
+
+# HTTP authentication credentials bound to domains (#733, ADR 0092).
+[[area]]
+number = 5
+kind = "setting"
+prefix = "session.http_credentials"
+
+# Two-factor code sources and Human pause recovery toggle (#734, ADRs 0006, 0092).
+[[area]]
+number = 5
+kind = "setting"
+prefix = "code_sources"
+
+[[area]]
+number = 5
+kind = "setting"
+prefix = "session.recovery."
+
+# Profile directory used in place and session.save_identity (#737, ADRs 0056, 0092).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "session.save_identity"
+
+# SDK-only cookies and Web Storage (#746, ADR 0092).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "session.cookies"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "session.add_cookies"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "session.clear_cookies"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.local_storage"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.session_storage"
+
+# Saved identities: encrypted install store and identity.* operations (#736, ADRs 0015, 0035, 0056, 0098).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "identity."
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "saved_identity_"
+
+[[area]]
+number = 5
+kind = "setting"
+prefix = "saved_identity."
+
+[[area]]
+number = 5
+kind = "command"
+prefix = "identity."
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "profile_directory_"
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "session_not_savable"
+
+# Consented remote debugging of the person's running browser (#742, ADR 0056).
+[[area]]
+number = 5
+kind = "error"
+prefix = "remote_debugging_disabled_by_policy"
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "running_browser_unsupported"
+
+# Source domain bounds (#745, ADR 0056); `needs_you.answer_approval` is covered by `needs_you.`.
+[[area]]
+number = 5
+kind = "error"
+prefix = "domain_not_allowed"
+
+# Raw CDP sessions (page.newCDPSession(), #751, ADR 0085).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.new_cdp_session"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "cdp_session."
+
+[[area]]
+number = 5
+kind = "event"
+prefix = "cdp_session."
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "cdp_command_refused"
+
+# Lending a page to a third-party CDP library (page.lend(), #749, ADR 0089).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "page.lend"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "cdp_endpoint."
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "session_reserved"
+
+# Borrowing the program's own browser over the SDK connection (run.borrow(), #744, ADR 0056/0089).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "run.borrow"
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "borrow_requires_cdp"
 
 # A Block cause on a Session a program or an Agent opened (#711, ADRs 0088
 # and 0092).
@@ -1367,6 +1728,11 @@ prefix = "webhook."
 number = 6
 kind = "setting"
 prefix = "sinks"
+
+[[area]]
+number = 6
+kind = "setting"
+prefix = "sink."
 
 [[area]]
 number = 6
@@ -1616,6 +1982,12 @@ prefix = "browser_host_outdated"
 number = 5
 kind = "error"
 prefix = "browser_host_unreachable"
+
+# The `browser-host` command (ADRs 0022, 0096; #753).
+[[area]]
+number = 5
+kind = "command"
+prefix = "browser-host"
 
 # Area 10, Scheduling (specs #588 and #589): the Schedule operations, the
 # CLI's `schedule` commands and their Error codes (#854).
@@ -1963,6 +2335,12 @@ number = 6
 kind = "setting"
 prefix = "export."
 
+# The `warc.*` settings that configure a crawl's WARC 1.1 archive output (#1031, ADRs 0105 and 0122).
+[[area]]
+number = 6
+kind = "setting"
+prefix = "warc."
+
 # The refusal of an XLSX Export past what a sheet holds (#1678).
 [[area]]
 number = 6
@@ -2082,6 +2460,11 @@ number = 11
 kind = "error"
 prefix = "skill_"
 
+[[area]]
+number = 11
+kind = "command"
+prefix = "auth"
+
 # Sample Plugin kinds (area 1) and the real Plugin kinds (area 7, spec #596).
 [[area]]
 number = 1
@@ -2092,6 +2475,16 @@ prefix = "sample_"
 number = 7
 kind = "plugin-kind"
 prefix = "extract"
+
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "secret"
+
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "notification"
 
 # Area 6, Collection (spec #582): every built-in Sink.
 [[area]]

@@ -1,0 +1,36 @@
+#:schema ./journey.schema.json
+id = "J-059"
+title = "Install the skills for a coding agent and find them over MCP"
+goal = """
+A person installs Collie's embedded skills for a coding agent with `skill \
+install`, lists the skills over Collie's MCP server with `skills/list`, and \
+runs example commands from the installed CLI skill. `skill install` MUST \
+write the host's skills folder, every installed skill's digest MUST match \
+what `skills/list` serves over MCP, and the installed skill's example \
+commands MUST run and succeed (ADRs 0063, 0070; spec #609, issue 1454)."""
+area = 11
+product = "collie"
+status = "active"
+covers = ["story:11-237", "row:SDK-07"]
+
+[surfaces]
+skills = "M2"
+mcp-stdio = "M2"
+
+[[steps]]
+text = "Install Collie's embedded skills into a coding agent's project folder with `skill install`"
+
+[[steps]]
+text = "Connect an MCP client over stdio and list the embedded skills with `skills/list`"
+
+[[steps]]
+text = "Run example commands from the installed CLI skill against Collie's executable"
+
+[[expect]]
+text = "`skill install` writes the host's skills folder with each embedded skill and its digest"
+
+[[expect]]
+text = "Every installed skill's digest matches what `skills/list` serves over MCP"
+
+[[expect]]
+text = "The installed CLI skill's example commands run and produce valid JSON answers"

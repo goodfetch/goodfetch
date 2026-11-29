@@ -2,6 +2,9 @@ version = "0.1"
 lowest_minor = 0
 
 [settings]
+code_sources = { "example.test" = { from = "noreply@example.test", kind = { host = "imap.example.test", mailbox = "INBOX", password = "env:IMAP_PASS", port = 993, tls = true, type = "imap", username = "env:IMAP_USER" }, pattern = '\b(\d{6})\b', window = 300000 } }
+plugins = { "example.test" = { settings = { language = "fr", token = "env:EXTRACTOR_TOKEN" } } }
+hooks = [{ name = "cookie-setter", plugin = "site-cookies", stage = "before_navigation" }]
 datasets = { "example.test" = { retention = 86400000 } }
 sinks = { "example.test" = { batch = { max_bytes = 262144, max_records = 100 }, datasets = ["products"], deliver = "both", destination = "env:HOOK_URL", embedding = { chunk_chars = 2000, fields = ["body"], model = "openai/text-embedding-3-small" }, files = { compression = "zstd", format = "jsonl", part = { max_age = 300000, max_bytes = 268435456, max_records = 100000 } }, image = "airbyte/destination-postgres@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0", key = ["sku"], mode = "upsert", rate = { burst = 2, per_second = 10 }, schema = { contract = "evolve", flatten = false }, target = "products", type = "webhook", webhook = { max_batch_bytes = 262144, payload = "batch", signing_secret = "env:HOOK_SECRET" } } }
 
@@ -65,6 +68,7 @@ idle_timeout = 30000
 address = "example"
 drain_grace = 30000
 trusted_proxies = ["10.0.0.0/8", "192.0.2.7"]
+advertise_url = "example"
 
 [settings.daemon.tls]
 cert_file = "example"
@@ -75,6 +79,7 @@ upstream = true
 enabled = true
 address = "example"
 port = 4
+public_url = "example"
 
 [settings.accounts]
 enabled = true
@@ -124,11 +129,13 @@ read_only = true
 
 [settings.browser]
 mirror = "https://mirror.example/chrome-for-testing-public"
+executable_path = "example"
 headless = true
 headless_shell = true
 cdp_command_log = true
 block_resources = ["image"]
 service_workers = "allow"
+host = { address = "127.0.0.1:9444", mode = "hosted", token_file = "/run/goodfetch/browser-host.token" }
 access_mode = "standard"
 viewport = { height = 720, width = 1280 }
 device_scale_factor = 1.5
@@ -213,6 +220,9 @@ signing_key = "env:EXAMPLE"
 signature_agent = "https://bot.example"
 contact = "https://bot.example/contact"
 
+[settings.saved_identity]
+max_unused_age = 30000
+
 [settings.run_state]
 location = "example"
 durability = "full"
@@ -232,6 +242,23 @@ budget = 4
 
 [settings.checkpoint]
 interval = 30000
+
+[settings.checkpoint.object_storage.s3]
+endpoint = "example"
+region = "example"
+access_key_id = "env:EXAMPLE"
+secret_access_key = "env:EXAMPLE"
+session_token = "env:EXAMPLE"
+
+[settings.checkpoint.object_storage.gs]
+endpoint = "example"
+access_token = "env:EXAMPLE"
+
+[settings.checkpoint.object_storage.az]
+endpoint = "example"
+account = "example"
+account_key = "env:EXAMPLE"
+sas_token = "env:EXAMPLE"
 
 [settings.effect.output]
 max_size = 4
@@ -302,11 +329,13 @@ history = 30000
 handling = "answer"
 domains = ["example"]
 on_wall = "report"
+gpc = "auto"
 
 [settings.wall]
 domains = ["example"]
 refetch_domains = ["example"]
 denied_domains = ["example"]
+on_wall = "report"
 
 [settings.filter_lists]
 ads = true
@@ -323,10 +352,17 @@ version = "example"
 channel = "example"
 lists = { "example.test" = "example" }
 fetch_timeout = 30000
+follow_latest = true
 
 [settings.session]
 source = { kind = "saved_identity", name = "example" }
 page_check = { expected_page = { kind = "glob", pattern = "**/reports*" }, login_page = { kind = "css", selector = "form#login" } }
+http_credentials = [{ domains = ["example.com"], password = "env:SITE_PASSWORD", username = "alice" }]
+
+[settings.session.recovery]
+human_pause = true
+refresh = { method = "POST", url = "https://app.example/auth/refresh" }
+agent = true
 
 [settings.session.pool]
 max_size = 4
@@ -345,6 +381,7 @@ max_requests_per_minute = 4
 
 [settings.usage]
 ledger_read_interval = 30000
+thresholds = [4]
 
 [settings.version]
 age_notice = true
@@ -386,6 +423,9 @@ respect_robots_txt = true
 mark_robots_txt_ignored = true
 max_crawl_delay = 30000
 
+[settings.plugin.index]
+url = "https://plugins.example/plugin-index/index.json"
+
 [settings.crawl]
 sample_pages = 4
 handle_statuses = [4]
@@ -404,6 +444,36 @@ path_budgets = [{ max_requests = 100, pattern = "/shop?*" }]
 keep_url_fragment = true
 min_sink_guarantee = "fenced"
 on_sink_failure = "continue"
+
+[settings.crawl.continuous]
+enabled = true
+preset = "custom"
+max_entry_age = 30000
+retention = 30000
+merged_kept = 4
+forget_after = 30000
+
+[settings.crawl.sitemap]
+read_lastmod = true
+news_revisit = { kind = "never" }
+revisit = { kind = "never" }
+
+[settings.crawl.sitemap.lastmod_trust]
+min_claims = 4
+min_precision = 0.9
+window = 4
+
+[settings.crawl.syndication]
+revisit = { kind = "never" }
+discover = true
+
+[settings.crawl.syndication.websub]
+mode = "off"
+poll_factor = 4
+
+[settings.crawl.revisit]
+order = ["sources", "first_visits", "revisits"]
+domain_share = 0.5
 
 [settings.crawl.retry]
 max = 4
@@ -424,11 +494,36 @@ max_size = 4
 [settings.crawl.trap_links]
 avoid = true
 
+[settings.revisit]
+policy = { kind = "never" }
+change_check = "conditional+signature"
+on_unchanged = "skip"
+on_error = 30000
+gone_after = 4
+
+[settings.revisit.site_hints]
+cache_control = true
+expires = true
+retry_after = true
+changefreq = true
+priority = true
+lastmod = "learned"
+ttl = true
+sy_update_period = true
+
+[settings.sink]
+reprobe_interval = 30000
+
+[settings.sink.files]
+rotate_size = 4
+rotate_after = 30000
+
 [settings.fetch]
 tier = "auto"
 tier_race = true
 light_browser = true
 http_from = "browser"
+backend = "example"
 encoding = "example"
 coalesce = true
 block_classification = true
@@ -504,7 +599,17 @@ max_rows = 4
 [settings.dataset.search]
 index = true
 
+[settings.warc]
+enabled = true
+content = "all"
+max_file_size = 4
+compression = "gzip"
+folder = "example"
+
 [lock]
+code_sources = { "example.test" = { from = "noreply@example.test", kind = { host = "imap.example.test", mailbox = "INBOX", password = "env:IMAP_PASS", port = 993, tls = true, type = "imap", username = "env:IMAP_USER" }, pattern = '\b(\d{6})\b', window = 300000 } }
+plugins = { "example.test" = { settings = { language = "fr", token = "env:EXTRACTOR_TOKEN" } } }
+hooks = [{ name = "cookie-setter", plugin = "site-cookies", stage = "before_navigation" }]
 datasets = { "example.test" = { retention = 86400000 } }
 sinks = { "example.test" = { batch = { max_bytes = 262144, max_records = 100 }, datasets = ["products"], deliver = "both", destination = "env:HOOK_URL", embedding = { chunk_chars = 2000, fields = ["body"], model = "openai/text-embedding-3-small" }, files = { compression = "zstd", format = "jsonl", part = { max_age = 300000, max_bytes = 268435456, max_records = 100000 } }, image = "airbyte/destination-postgres@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0", key = ["sku"], mode = "upsert", rate = { burst = 2, per_second = 10 }, schema = { contract = "evolve", flatten = false }, target = "products", type = "webhook", webhook = { max_batch_bytes = 262144, payload = "batch", signing_secret = "env:HOOK_SECRET" } } }
 
@@ -568,6 +673,7 @@ idle_timeout = 30000
 address = "example"
 drain_grace = 30000
 trusted_proxies = ["10.0.0.0/8", "192.0.2.7"]
+advertise_url = "example"
 
 [lock.daemon.tls]
 cert_file = "example"
@@ -578,6 +684,7 @@ upstream = true
 enabled = true
 address = "example"
 port = 4
+public_url = "example"
 
 [lock.accounts]
 enabled = true
@@ -627,11 +734,13 @@ read_only = true
 
 [lock.browser]
 mirror = "https://mirror.example/chrome-for-testing-public"
+executable_path = "example"
 headless = true
 headless_shell = true
 cdp_command_log = true
 block_resources = ["image"]
 service_workers = "allow"
+host = { address = "127.0.0.1:9444", mode = "hosted", token_file = "/run/goodfetch/browser-host.token" }
 access_mode = "standard"
 viewport = { height = 720, width = 1280 }
 device_scale_factor = 1.5
@@ -716,6 +825,9 @@ signing_key = "env:EXAMPLE"
 signature_agent = "https://bot.example"
 contact = "https://bot.example/contact"
 
+[lock.saved_identity]
+max_unused_age = 30000
+
 [lock.run_state]
 location = "example"
 durability = "full"
@@ -735,6 +847,23 @@ budget = 4
 
 [lock.checkpoint]
 interval = 30000
+
+[lock.checkpoint.object_storage.s3]
+endpoint = "example"
+region = "example"
+access_key_id = "env:EXAMPLE"
+secret_access_key = "env:EXAMPLE"
+session_token = "env:EXAMPLE"
+
+[lock.checkpoint.object_storage.gs]
+endpoint = "example"
+access_token = "env:EXAMPLE"
+
+[lock.checkpoint.object_storage.az]
+endpoint = "example"
+account = "example"
+account_key = "env:EXAMPLE"
+sas_token = "env:EXAMPLE"
 
 [lock.effect.output]
 max_size = 4
@@ -805,11 +934,13 @@ history = 30000
 handling = "answer"
 domains = ["example"]
 on_wall = "report"
+gpc = "auto"
 
 [lock.wall]
 domains = ["example"]
 refetch_domains = ["example"]
 denied_domains = ["example"]
+on_wall = "report"
 
 [lock.filter_lists]
 ads = true
@@ -826,10 +957,17 @@ version = "example"
 channel = "example"
 lists = { "example.test" = "example" }
 fetch_timeout = 30000
+follow_latest = true
 
 [lock.session]
 source = { kind = "saved_identity", name = "example" }
 page_check = { expected_page = { kind = "glob", pattern = "**/reports*" }, login_page = { kind = "css", selector = "form#login" } }
+http_credentials = [{ domains = ["example.com"], password = "env:SITE_PASSWORD", username = "alice" }]
+
+[lock.session.recovery]
+human_pause = true
+refresh = { method = "POST", url = "https://app.example/auth/refresh" }
+agent = true
 
 [lock.session.pool]
 max_size = 4
@@ -848,6 +986,7 @@ max_requests_per_minute = 4
 
 [lock.usage]
 ledger_read_interval = 30000
+thresholds = [4]
 
 [lock.version]
 age_notice = true
@@ -889,6 +1028,9 @@ respect_robots_txt = true
 mark_robots_txt_ignored = true
 max_crawl_delay = 30000
 
+[lock.plugin.index]
+url = "https://plugins.example/plugin-index/index.json"
+
 [lock.crawl]
 sample_pages = 4
 handle_statuses = [4]
@@ -907,6 +1049,36 @@ path_budgets = [{ max_requests = 100, pattern = "/shop?*" }]
 keep_url_fragment = true
 min_sink_guarantee = "fenced"
 on_sink_failure = "continue"
+
+[lock.crawl.continuous]
+enabled = true
+preset = "custom"
+max_entry_age = 30000
+retention = 30000
+merged_kept = 4
+forget_after = 30000
+
+[lock.crawl.sitemap]
+read_lastmod = true
+news_revisit = { kind = "never" }
+revisit = { kind = "never" }
+
+[lock.crawl.sitemap.lastmod_trust]
+min_claims = 4
+min_precision = 0.9
+window = 4
+
+[lock.crawl.syndication]
+revisit = { kind = "never" }
+discover = true
+
+[lock.crawl.syndication.websub]
+mode = "off"
+poll_factor = 4
+
+[lock.crawl.revisit]
+order = ["sources", "first_visits", "revisits"]
+domain_share = 0.5
 
 [lock.crawl.retry]
 max = 4
@@ -927,11 +1099,36 @@ max_size = 4
 [lock.crawl.trap_links]
 avoid = true
 
+[lock.revisit]
+policy = { kind = "never" }
+change_check = "conditional+signature"
+on_unchanged = "skip"
+on_error = 30000
+gone_after = 4
+
+[lock.revisit.site_hints]
+cache_control = true
+expires = true
+retry_after = true
+changefreq = true
+priority = true
+lastmod = "learned"
+ttl = true
+sy_update_period = true
+
+[lock.sink]
+reprobe_interval = 30000
+
+[lock.sink.files]
+rotate_size = 4
+rotate_after = 30000
+
 [lock.fetch]
 tier = "auto"
 tier_race = true
 light_browser = true
 http_from = "browser"
+backend = "example"
 encoding = "example"
 coalesce = true
 block_classification = true
@@ -1006,6 +1203,13 @@ max_rows = 4
 
 [lock.dataset.search]
 index = true
+
+[lock.warc]
+enabled = true
+content = "all"
+max_file_size = 4
+compression = "gzip"
+folder = "example"
 
 [cap.timeout]
 hello = 30000
@@ -1090,6 +1294,9 @@ max_age_ceiling = 30000
 [cap.proxy]
 sticky_lifetime = 30000
 
+[cap.saved_identity]
+max_unused_age = 30000
+
 [cap.run_state]
 commit_interval = 30000
 
@@ -1170,6 +1377,15 @@ max_path_segments = 4
 max_segment_repeats = 4
 max_sitemap_nesting = 4
 
+[cap.crawl.continuous]
+max_entry_age = 30000
+retention = 30000
+merged_kept = 4
+forget_after = 30000
+
+[cap.crawl.sitemap.lastmod_trust]
+min_claims = 4
+
 [cap.crawl.retry]
 max = 4
 
@@ -1178,6 +1394,15 @@ concurrency = 4
 
 [cap.crawl.payload]
 max_size = 4
+
+[cap.revisit]
+on_error = 30000
+
+[cap.sink]
+reprobe_interval = 30000
+
+[cap.sink.files]
+rotate_after = 30000
 
 [cap.fetch.sample]
 count = 4
@@ -1210,6 +1435,34 @@ max_crawl_delay = 30000
 [cap.dataset.query]
 memory_limit = 4
 max_rows = 4
+
+[cap.warc]
+max_file_size = 4
+
+[group_member.member-a.daemon]
+advertise_url = "example"
+
+[group_member.member-a.daemon.tls]
+cert_file = "example"
+key_file = "example"
+upstream = true
+
+[group_member.member-a.browser]
+executable_path = "example"
+
+[group_member.member-a.egress]
+local_addresses = ["192.0.2.10", "2001:db8::10"]
+
+[group_member.member-a.egress.rotation_block]
+ipv4 = 24
+ipv6 = 64
+
+[group_member.member-a.tls]
+trusted_cas = { "example.test" = ["example"] }
+client_certificates = { "example.test" = { certificate = "client.pem", key = "env:CLIENT_KEY" } }
+
+[group_member.member-a.session]
+source = { kind = "saved_identity", name = "example" }
 
 [managed]
 install_limits = [{ usage_kind = "paid_solves", currency = "USD", period = { every = "month", time_zone = "UTC" }, amount = 20000000 }]

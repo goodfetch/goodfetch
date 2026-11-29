@@ -2,5 +2,6 @@
 [modules]
 errors = []
 sandbox = ["errors", "tables"]
-search = ["errors", "sandbox", "tables"]
-tables = []
+search = ["errors", "sandbox", "sync", "tables"]
+sync = []
+tables = ["sync"]

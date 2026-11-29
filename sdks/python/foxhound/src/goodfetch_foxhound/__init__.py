@@ -42,8 +42,10 @@ from goodfetch_foxhound.crawl import (
     Label,
     seed,
     sitemap,
+    syndication,
 )
 from goodfetch_foxhound.crawl_run import AsyncCrawlRun, CodeFreeCrawl, CrawlRun
+from goodfetch_foxhound.crawl_run_view import AsyncCrawlRunView, CrawlRunView
 from goodfetch_foxhound.export import AsyncExport, Export
 from goodfetch_foxhound.foxhound import AsyncFoxhound, Connecting, Foxhound
 from goodfetch_foxhound.generated.models import (
@@ -59,6 +61,7 @@ from goodfetch_foxhound.generated.models import (
     OutcomeRequest,
 )
 from goodfetch_foxhound.generated.open_values import OutcomeKind, SkipReason
+from goodfetch_foxhound.generated.settings import DatasetSettings, SinkSettings
 from goodfetch_foxhound.handlers import (
     AsyncFetchBackendHandler,
     AsyncSinkHandler,
@@ -74,6 +77,7 @@ __all__ = [
     "AsyncCrawl",
     "AsyncCrawlContext",
     "AsyncCrawlRun",
+    "AsyncCrawlRunView",
     "AsyncExport",
     "AsyncFetchBackendHandler",
     "AsyncFoxhound",
@@ -91,8 +95,10 @@ __all__ = [
     "CrawlRequest",
     "CrawlRequestOutcome",
     "CrawlRun",
+    "CrawlRunView",
     "Dataset",
     "DatasetRecord",
+    "DatasetSettings",
     "ExperimentalWarning",
     "Export",
     "ExportCompression",
@@ -107,7 +113,9 @@ __all__ = [
     "OutcomeRequest",
     "SinkDelivery",
     "SinkHandler",
+    "SinkSettings",
     "SkipReason",
     "seed",
     "sitemap",
+    "syndication",
 ]

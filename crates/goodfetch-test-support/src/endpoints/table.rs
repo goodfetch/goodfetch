@@ -53,15 +53,23 @@ pub enum ListenerKind {
     /// Daemon's `Host` and `Origin`, opened by an `open` carrying the
     /// Daemon's token.
     LiveView,
+    /// A Daemon group's peer link (ADRs 0055, 0060 and 0067): mutual TLS 1.3
+    /// carrying newline-delimited peer-protocol JSON-RPC, authenticated by
+    /// the group's certificate authority and revocation list.
+    PeerLink,
     /// The MCP server's Streamable HTTP listener (`POST /mcp`, ADRs 0017 and
     /// 0070): loopback by default, checked for `Host`, `Origin` and a
     /// per-launch bearer token.
     McpHttp,
+    /// A Lent page's scoped WebSocket CDP listener (ADRs 0017, 0067 and 0089):
+    /// loopback only, checked for `Host`, `Origin` and a per-attach bearer
+    /// token on the WebSocket upgrade handshake.
+    LentPage,
 }
 
 impl ListenerKind {
     /// Every listener, each of which must have a row.
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::DaemonSocket,
         Self::PrivateEndpoint,
         Self::OpsListener,
@@ -70,7 +78,9 @@ impl ListenerKind {
         Self::ExposedDaemon,
         Self::ProxyRelay,
         Self::LiveView,
+        Self::PeerLink,
         Self::McpHttp,
+        Self::LentPage,
     ];
 
     /// How the runner reaches this listener.
@@ -86,7 +96,9 @@ impl ListenerKind {
             Self::DaemonWebsocket => Transport::WebSocket,
             Self::ProxyRelay => Transport::HttpProxy,
             Self::LiveView => Transport::LiveViewChannel,
+            Self::PeerLink => Transport::PeerMutualTls,
             Self::McpHttp => Transport::McpHttp { path: "/mcp" },
+            Self::LentPage => Transport::LentWebSocket,
         }
     }
 }
@@ -115,6 +127,13 @@ pub(super) enum Transport {
     /// A Live view channel: a WebSocket that opens with an `open`
     /// carrying the token once its handshake is accepted (ADR 0031).
     LiveViewChannel,
+    /// A Lent page's WebSocket CDP listener: validates `Host`, `Origin`, and
+    /// `Authorization: Bearer <token>` on the WebSocket upgrade handshake
+    /// (ADRs 0017, 0067 and 0089).
+    LentWebSocket,
+    /// Mutual TLS 1.3 carrying newline-delimited peer-protocol JSON-RPC
+    /// authenticated by client certificate rather than a token (ADR 0055).
+    PeerMutualTls,
 }
 
 impl Transport {
@@ -174,6 +193,13 @@ pub enum Rule {
     /// A connection opens in plain, with the valid `hello` or handshake,
     /// where the listener terminates TLS.
     PlainWhereTlsConfigured,
+    /// A mutual-TLS peer presents a certificate signed by another group's
+    /// certificate authority.
+    CertificateUnknownAuthority,
+    /// A mutual-TLS peer presents a revoked Group member certificate.
+    CertificateRevoked,
+    /// A mutual-TLS peer presents an expired Group member certificate.
+    CertificateExpired,
     /// The ops listener's probes answer with a status and no body.
     ProbesAnswerStatusOnly,
 }
@@ -190,22 +216,27 @@ impl Rule {
             Transport::HttpRpc { .. } | Transport::McpHttp { .. }
         );
         let websocket = transport.is_websocket();
+        let lent_ws = transport == Transport::LentWebSocket;
         let proxy = transport == Transport::HttpProxy;
+        let peer_mtls = transport == Transport::PeerMutualTls;
         match self {
             Self::TokenMissing
             | Self::TokenWrong
             | Self::TokenFromAnotherListener
             | Self::TokenExpired
             | Self::TokenRevoked
-            | Self::TokenScopedElsewhere => true,
+            | Self::TokenScopedElsewhere => !peer_mtls,
             Self::TokenInQueryString
             | Self::OriginMissing
             | Self::HostForeign
-            | Self::OriginForeign => http || websocket,
+            | Self::OriginForeign => http || websocket || lent_ws,
             Self::OriginMissingWithoutHeaderToken => http,
             Self::ProbesAnswerStatusOnly => matches!(transport, Transport::Http { .. }),
-            Self::HelloNotFirst => !http && !proxy,
-            Self::PlainWhereTlsConfigured => (!http || http_rpc) && !proxy,
+            Self::HelloNotFirst => !http && !proxy && !lent_ws,
+            Self::PlainWhereTlsConfigured => (!http || http_rpc) && !proxy && !lent_ws,
+            Self::CertificateUnknownAuthority
+            | Self::CertificateRevoked
+            | Self::CertificateExpired => peer_mtls,
         }
     }
 
@@ -273,16 +304,19 @@ impl Expected {
             Transport::HttpRpc { .. } | Transport::McpHttp { .. }
         );
         let websocket = transport.is_websocket();
+        let lent_ws = transport == Transport::LentWebSocket;
         let at_the_handshake = rule.at_the_handshake();
         rule.tried_over(transport)
             && match self {
                 Self::Closed => {
-                    transport == Transport::JsonRpcStream
-                        || (websocket && !at_the_handshake)
+                    matches!(
+                        transport,
+                        Transport::JsonRpcStream | Transport::PeerMutualTls
+                    ) || (websocket && !at_the_handshake)
                         || (http_rpc && rule == Rule::PlainWhereTlsConfigured)
                 }
                 Self::Status { status } => {
-                    (http || (websocket && at_the_handshake))
+                    (http || lent_ws || (websocket && at_the_handshake))
                         && (400..=499).contains(&status)
                         && rule != Rule::ProbesAnswerStatusOnly
                 }
@@ -296,6 +330,7 @@ impl Expected {
                         Transport::Http { .. }
                             | Transport::HttpRpc { .. }
                             | Transport::McpHttp { .. }
+                            | Transport::LentWebSocket
                     ) && rule == Rule::OriginMissing
                 }
                 Self::Challenge => transport == Transport::HttpProxy && rule == Rule::TokenMissing,

@@ -44,13 +44,11 @@
 //!
 //! While a declared Effect's body runs in an attempt, a call that would
 //! stage an output with it fails with `effect_staging_refused` (ADR 0106).
-#![expect(
-    clippy::disallowed_types,
-    reason = "a lease's end discards its attempt's staging as it drops, which cannot wait, the run-state writer's thread stages inside its writes and a push stages from a blocking thread: one Mutex guards the entries for a lookup or a push and another the work items that declared an Effect for an insert or a lookup, each with nothing else under it and never both held, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_dataset::Checked;
 use goodfetch_engine::CallError;
@@ -242,9 +240,14 @@ impl Staged {
             positions.keeping(staged.positions.clone());
             match &staged.at_commit {
                 AtCommit::Apply(decided) => {
+                    let mut router = None;
                     for decided in decided {
+                        if router.is_none() {
+                            router = decided.partition_router();
+                        }
                         decided.apply(connection, &mut positions)?;
                     }
+                    positions.flush_forwarded(router);
                 }
                 AtCommit::Run(deferred) => {
                     self.suspected.extend(deferred(connection, &mut positions)?);
@@ -321,13 +324,11 @@ impl Staging {
     }
 
     fn entries(&self) -> MutexGuard<'_, HashMap<AttemptKey<String>, Entry>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+        self.entries.lock()
     }
 
     fn declaring(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.declaring
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.declaring.lock()
     }
 
     /// Whether `work_item` declared an Effect in one of its attempts so

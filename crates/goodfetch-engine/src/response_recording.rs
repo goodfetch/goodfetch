@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -51,6 +51,7 @@ pub use determinism::{
     system_time_millis,
 };
 pub use record::{Recorder, RecorderPolicy, SanitizedExchange, TABLES, encode_warc};
+pub(crate) use record::{format_uuid, write_exchange};
 
 /// The most recorded URLs a [`Miss`] names.
 const NEAREST: usize = 5;
@@ -192,11 +193,44 @@ impl Replay {
         masks: Masks,
         max_decompression_ratio: u64,
     ) -> Result<Self, RecordingInvalid> {
+        Self::open_with_owner(contents, masks, max_decompression_ratio, None)
+    }
+
+    /// As [`Self::open`], binding its usage state to `owner` (ADR 0148).
+    pub(crate) fn open_owned(
+        contents: &Bytes,
+        masks: Masks,
+        max_decompression_ratio: u64,
+        owner: crate::sync::StateOwner,
+    ) -> Result<Self, RecordingInvalid> {
+        Self::open_with_owner(contents, masks, max_decompression_ratio, Some(owner))
+    }
+
+    fn open_with_owner(
+        contents: &Bytes,
+        masks: Masks,
+        max_decompression_ratio: u64,
+        owner: Option<crate::sync::StateOwner>,
+    ) -> Result<Self, RecordingInvalid> {
         let records = warc::read(contents, max_decompression_ratio)?;
-        let index = Index::of(&records);
+        Self::from_records(&records, masks, owner)
+    }
+
+    /// Indexes pre-parsed WARC `records` (from one file or a rolled-over
+    /// sequence of WARC files in order; ADRs 0105 and 0122).
+    fn from_records(
+        records: &[Record],
+        masks: Masks,
+        owner: Option<crate::sync::StateOwner>,
+    ) -> Result<Self, RecordingInvalid> {
+        let index = Index::of(records);
         let warcinfo = records
             .iter()
             .find(|record| record.record_type() == RecordType::Warcinfo);
+        let used = match owner {
+            Some(owner) => Mutex::owned(Used::default(), owner),
+            None => Mutex::new(Used::default()),
+        };
         let mut replay = Self {
             masks,
             entries: HashMap::new(),
@@ -206,9 +240,9 @@ impl Replay {
                 .unwrap_or_default()
                 .to_owned(),
             written_by: warcinfo.and_then(software),
-            used: Mutex::new(Used::default()),
+            used,
         };
-        for record in &records {
+        for record in records {
             let kind = record.record_type();
             if !matches!(kind, RecordType::Response | RecordType::Revisit) || !record.holds_http() {
                 continue;
@@ -237,9 +271,7 @@ impl Replay {
     }
 
     fn lock(&self) -> crate::sync::MutexGuard<'_, Used> {
-        self.used
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.used.lock()
     }
 
     fn add(
@@ -513,6 +545,13 @@ pub struct Recordings {
 }
 
 impl Recordings {
+    /// A live Run recordings table owned by `owner` (ADR 0148).
+    pub(crate) fn owned(owner: crate::sync::StateOwner) -> Self {
+        Self {
+            runs: Arc::new(Mutex::owned(HashMap::new(), owner)),
+        }
+    }
+
     /// Reads and indexes the WARC file at `path` on `owner`'s blocking
     /// threads, failing with `recording_invalid` if the file cannot be
     /// read or is not a WARC recording the engine replays.
@@ -534,15 +573,49 @@ impl Recordings {
     ) -> Result<Replayed, CallError> {
         let display = path.to_owned();
         let file = PathBuf::from(path);
+        let state_owner = owner.state_owner();
         let parsed = owner
             .blocking(move || {
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "runs inside the TaskOwner's blocking policy (STYLE.md)"
                 )]
-                let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
-                Replay::open(&Bytes::from(bytes), masks, max_decompression_ratio)
+                if file.is_dir() {
+                    let mut paths: Vec<PathBuf> = std::fs::read_dir(&file)
+                        .map_err(|error| error.to_string())?
+                        .map(|entry| entry.map(|e| e.path()))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .filter(|path| {
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| warc::strip_warc_extension(name).is_some())
+                        })
+                        .collect();
+                    paths.sort();
+                    if paths.is_empty() {
+                        return Err("directory contains no .warc or .warc.gz files".to_owned());
+                    }
+                    let mut records = Vec::new();
+                    for part in paths {
+                        let bytes = std::fs::read(&part).map_err(|error| error.to_string())?;
+                        let part_records = warc::read(&Bytes::from(bytes), max_decompression_ratio)
+                            .map_err(|error| error.to_string())?;
+                        records.extend(part_records);
+                    }
+                    Replay::from_records(&records, masks, Some(state_owner))
+                        .map_err(|error| error.to_string())
+                } else {
+                    let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
+                    Replay::open_owned(
+                        &Bytes::from(bytes),
+                        masks,
+                        max_decompression_ratio,
+                        state_owner,
+                    )
                     .map_err(|error| error.to_string())
+                }
             })
             .await;
         match parsed {
@@ -593,25 +666,18 @@ impl Recordings {
 
     /// Attaches a replaying recording to the live Run `run_id`.
     pub fn attach(&self, run_id: RunId, replayed: Replayed) {
-        self.runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(run_id, Attached::Replay(replayed));
+        self.runs.lock().insert(run_id, Attached::Replay(replayed));
     }
 
     /// Attaches a live [`Recorder`] (`mode: "record"`) to `run_id`.
     pub fn attach_recorder(&self, run_id: RunId, recorder: Arc<Recorder>) {
-        self.runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(run_id, Attached::Record(recorder));
+        self.runs.lock().insert(run_id, Attached::Record(recorder));
     }
 
     /// The Run's replay recording as a [`Recording`], if it replays one.
     pub fn get(&self, run_id: &RunId) -> Option<Arc<dyn Recording>> {
         self.runs
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(run_id)
             .and_then(|attached| match attached {
                 Attached::Replay(replayed) => {
@@ -625,7 +691,6 @@ impl Recordings {
     pub fn recorder(&self, run_id: &RunId) -> Option<Arc<Recorder>> {
         self.runs
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(run_id)
             .and_then(|attached| match attached {
                 Attached::Record(recorder) => Some(Arc::clone(recorder)),
@@ -637,7 +702,6 @@ impl Recordings {
     pub fn is_replaying(&self, run_id: &RunId) -> bool {
         self.runs
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(run_id)
             .is_some_and(|attached| matches!(attached, Attached::Replay(_)))
     }
@@ -647,7 +711,6 @@ impl Recordings {
     pub fn replay_init_script(&self, run_id: &RunId, resolve: &HostMapping) -> Option<String> {
         self.runs
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get(run_id)
             .and_then(|attached| match attached {
                 Attached::Replay(replayed) => Some(replayed.init_script(resolve)),
@@ -660,7 +723,6 @@ impl Recordings {
     pub fn take_report_of(&self, run_id: &RunId) -> Option<RecordingReport> {
         self.runs
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .remove(run_id)
             .and_then(|attached| match attached {
                 Attached::Replay(replayed) => Some(replayed.report()),
@@ -681,11 +743,7 @@ impl Recordings {
         connection: &rusqlite::Connection,
     ) -> rusqlite::Result<Option<Result<RecordingReport, goodfetch_protocol::run::EndingError>>>
     {
-        let attached = self
-            .runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(run_id);
+        let attached = self.runs.lock().remove(run_id);
         match attached {
             Some(Attached::Replay(replayed)) => Ok(Some(Ok(replayed.report()))),
             Some(Attached::Record(recorder)) => recorder.finish_and_write(connection).map(Some),

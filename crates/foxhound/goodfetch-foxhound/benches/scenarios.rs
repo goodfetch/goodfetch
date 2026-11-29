@@ -219,6 +219,11 @@ const MOVED_TO: &str = "/moved/";
 const SITEMAP: &str = "/sitemap.xml";
 /// The sitemap's entry.
 const FROM_SITEMAP: &str = "/from-sitemap";
+/// The syndication feed served by the B1 fixture, whose one entry is
+/// [`FROM_FEED`] (ADR 0139, ADR 0140 F3).
+const FEED: &str = "/feed.xml";
+/// The syndication feed's entry.
+const FROM_FEED: &str = "/from-feed";
 /// The seed with a Payload.
 const WITH_PAYLOAD: &str = "/with-payload";
 
@@ -243,7 +248,7 @@ fn item_page(query: Option<&str>, items: usize) -> Option<Page> {
 
 /// The page at one of the paths only [`Frontier`] serves.
 fn frontier_page(path: &str) -> Option<Page> {
-    [MOVED_TO, FROM_SITEMAP, WITH_PAYLOAD]
+    [MOVED_TO, FROM_SITEMAP, FROM_FEED, WITH_PAYLOAD]
         .contains(&path)
         .then(|| Page {
             head: head(path, ""),
@@ -292,6 +297,39 @@ impl Site {
             MOVED_ON if self.second_hop => Some(MOVED_TO),
             _ => None,
         }
+    }
+
+    fn source_response(&self, path: &str) -> Option<Sent> {
+        self.frontier?;
+        if path == SITEMAP {
+            self.sitemaps.fetch_add(1, Ordering::Relaxed);
+            let body = format!(
+                "<?xml version=\"1.0\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>http://{HOST}{FROM_SITEMAP}</loc></url></urlset>"
+            );
+            let headers: goodfetch_fetch_tier::Headers = [
+                ("content-type", "application/xml".to_owned()),
+                ("content-length", body.len().to_string()),
+            ]
+            .into_iter()
+            .collect();
+            return Some(plain(200, headers, body));
+        }
+        if path == FEED {
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><title>B1</title><entry><link rel=\"alternate\" href=\"http://{HOST}{FROM_FEED}\"/></entry></feed>"
+            );
+            let headers: goodfetch_fetch_tier::Headers = [
+                (
+                    "content-type",
+                    "application/atom+xml; charset=utf-8".to_owned(),
+                ),
+                ("content-length", body.len().to_string()),
+            ]
+            .into_iter()
+            .collect();
+            return Some(plain(200, headers, body));
+        }
+        None
     }
 }
 
@@ -371,18 +409,8 @@ impl Transport for Site {
                     .collect();
             return Box::pin(std::future::ready(Ok(plain(302, headers, String::new()))));
         }
-        if self.frontier.is_some() && path == SITEMAP {
-            self.sitemaps.fetch_add(1, Ordering::Relaxed);
-            let body = format!(
-                "<?xml version=\"1.0\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>http://{HOST}{FROM_SITEMAP}</loc></url></urlset>"
-            );
-            let headers: goodfetch_fetch_tier::Headers = [
-                ("content-type", "application/xml".to_owned()),
-                ("content-length", body.len().to_string()),
-            ]
-            .into_iter()
-            .collect();
-            return Box::pin(std::future::ready(Ok(plain(200, headers, body))));
+        if let Some(sent) = self.source_response(path) {
+            return Box::pin(std::future::ready(Ok(sent)));
         }
         if path == "/page-0"
             && self
@@ -533,6 +561,10 @@ pub(crate) struct Crawled {
     /// The pages [`BESIDE_HOST`] answered: a handler's navigations beside
     /// its page, each a second copy of a request its Run admitted.
     pub(crate) besides: u64,
+    /// Outcomes ending `unchanged` in a Continuous crawl (ADR 0139, ADR 0140).
+    pub(crate) unchanged_outcomes: u64,
+    /// Outcomes ending `succeeded` (changed or first visit) in the Run report.
+    pub(crate) changed_outcomes: u64,
 }
 
 /// The entries the Run traces under `home` hold once its crawl ended: one
@@ -1087,7 +1119,17 @@ pub(crate) enum AfterStart {
     /// `crawl.keep_alive`, so it is still running when they come, and
     /// `run.finish` ends it once both are answered.
     BarrierCalls,
+    /// A Continuous crawl (`crawl.continuous: true`, `revisit.policy: every 2s`)
+    /// that completes its first pass, advances the paused clock through one full
+    /// revisit cycle, and then sends `run.finish` (ADR 0139, ADR 0140).
+    Continuous,
 }
+
+/// Revisit interval in milliseconds for [`AfterStart::Continuous`].
+const CONTINUOUS_INTERVAL_MS: u64 = 2_000;
+/// Simulated duration awaited before `run.finish` in [`AfterStart::Continuous`]:
+/// past one full revisit interval (plus batch-flush margin) and before the second.
+const CONTINUOUS_SETTLE_MS: u64 = 3_000;
 
 /// The calls a crawl sent [`AfterStart::BarrierCalls`] is made: the batches
 /// they may each write are `F2.batches`' own term.
@@ -1170,6 +1212,21 @@ fn foxhound(tiers: FetchTiers, metrics: Metrics) -> Engine {
         .with_metrics(metrics)
 }
 
+fn apply_after_start_settings(
+    after_start: AfterStart,
+    settings: &mut serde_json::Map<String, Value>,
+) {
+    if after_start == AfterStart::BarrierCalls {
+        let crawl = settings.entry("crawl").or_insert_with(|| json!({}));
+        crawl["keep_alive"] = json!(true);
+    } else if after_start == AfterStart::Continuous {
+        let crawl = settings.entry("crawl").or_insert_with(|| json!({}));
+        crawl["continuous"] = json!({ "enabled": true });
+        let revisit = settings.entry("revisit").or_insert_with(|| json!({}));
+        revisit["policy"] = json!({ "kind": "every", "interval": CONTINUOUS_INTERVAL_MS });
+    }
+}
+
 /// [`crawl`], with `options`.
 pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Options) -> Crawled {
     let Options {
@@ -1197,10 +1254,7 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
     let escalating_403 = escalation == Escalation::FirstPage403;
     let auto_tier = tier_mode == TierMode::Auto;
     let mut settings = settings;
-    if after_start == AfterStart::BarrierCalls {
-        let crawl = settings.entry("crawl").or_insert_with(|| json!({}));
-        crawl["keep_alive"] = json!(true);
-    }
+    apply_after_start_settings(after_start, &mut settings);
     let linked = linked_pages.unwrap_or(PAGES.len());
     if let Some(amount) = limit {
         set_limit(home, start, amount, setup_vfs);
@@ -1246,7 +1300,7 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         credits: CREDITS,
         after_start,
     };
-    let (records, handled) = run_site(
+    let (records, handled, unchanged_outcomes, changed_outcomes) = run_site(
         site,
         auto_tier.then_some(linked),
         &started,
@@ -1263,6 +1317,8 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         attempts: attempts.load(Ordering::Relaxed),
         requests: requests.load(Ordering::Relaxed),
         besides: besides.load(Ordering::Relaxed),
+        unchanged_outcomes,
+        changed_outcomes,
     }
 }
 
@@ -1273,19 +1329,19 @@ fn run_site<'a>(
     second_engine: bool,
     seed: u64,
     driven: impl Fn(u64) -> Driven<'a>,
-) -> (Vec<Value>, u64) {
+) -> (Vec<Value>, u64, u64, u64) {
     if second_engine {
         let mut beside = started.clone();
         beside["params"]["run_id"] = json!(BESIDE_RUN);
-        let ((mut records, handled), (more, more_handled)) = goodfetch_test_support::runtime()
-            .block_on(async {
+        let ((mut records, handled, u1, c1), (more, more_handled, u2, c2)) =
+            goodfetch_test_support::runtime().block_on(async {
                 tokio::join!(
                     serve_with(Arc::clone(&site), auto, started, driven(seed)),
                     serve_with(site, auto, &beside, driven(seed + 1)),
                 )
             });
         records.extend(more);
-        (records, handled + more_handled)
+        (records, handled + more_handled, u1 + u2, c1 + c2)
     } else {
         goodfetch_test_support::runtime().block_on(serve_with(site, auto, started, driven(seed)))
     }
@@ -1321,13 +1377,17 @@ pub(crate) fn drive(
     site: Arc<dyn Transport>,
     crawl_start: &Value,
     on: Driven<'_>,
-) -> (Vec<Value>, u64) {
+) -> (Vec<Value>, u64, u64, u64) {
     goodfetch_test_support::runtime().block_on(serve(site, crawl_start, on))
 }
 
 /// [`drive`]'s crawl, on the runtime it is awaited on: the Run is the one
 /// `crawl_start` names.
-async fn serve(site: Arc<dyn Transport>, crawl_start: &Value, on: Driven<'_>) -> (Vec<Value>, u64) {
+async fn serve(
+    site: Arc<dyn Transport>,
+    crawl_start: &Value,
+    on: Driven<'_>,
+) -> (Vec<Value>, u64, u64, u64) {
     serve_with(site, None, crawl_start, on).await
 }
 
@@ -1338,7 +1398,7 @@ async fn serve_with(
     auto_linked: Option<usize>,
     crawl_start: &Value,
     on: Driven<'_>,
-) -> (Vec<Value>, u64) {
+) -> (Vec<Value>, u64, u64, u64) {
     let Driven {
         home,
         start,
@@ -1375,6 +1435,8 @@ async fn serve_with(
         send(&mut writer, &hello()).await;
         send(&mut writer, &encode(crawl_start)).await;
         let mut records = Vec::new();
+        let mut unchanged_outcomes = 0u64;
+        let mut changed_outcomes = 0u64;
         let mut handled = Handled::of(handler, navigation);
         let mut calls_out = 0;
         while let Some(line) = next_line(&mut lines).await {
@@ -1387,6 +1449,10 @@ async fn serve_with(
                 send(&mut writer, &set(run)).await;
                 send(&mut writer, &add_seed(run)).await;
                 calls_out = BARRIER_CALLS;
+            } else if message["id"] == "start" && after_start == AfterStart::Continuous {
+                assert!(message.get("result").is_some(), "{message}");
+                tokio::time::sleep(std::time::Duration::from_millis(CONTINUOUS_SETTLE_MS)).await;
+                send(&mut writer, &finish(run)).await;
             } else if message["id"] == "start" {
                 assert!(message.get("result").is_some(), "{message}");
                 send(&mut writer, &finish(run)).await;
@@ -1398,6 +1464,12 @@ async fn serve_with(
                 }
             } else if message["id"] == "finish" {
                 assert!(message.get("result").is_some(), "{message}");
+                unchanged_outcomes = message["result"]["requests"]["unchanged"]
+                    .as_u64()
+                    .unwrap_or(0);
+                changed_outcomes = message["result"]["requests"]["succeeded"]
+                    .as_u64()
+                    .unwrap_or(0);
                 if handler.is_some() {
                     break;
                 }
@@ -1412,7 +1484,12 @@ async fn serve_with(
         }
         writer.shutdown().await.expect("invariant: in memory");
         while let Ok(Some(_)) = lines.next_line().await {}
-        (records, handled.answered())
+        (
+            records,
+            handled.answered(),
+            unchanged_outcomes,
+            changed_outcomes,
+        )
     };
     let (served, read) = tokio::join!(
         engine.run_attached(

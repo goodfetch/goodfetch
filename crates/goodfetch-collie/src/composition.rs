@@ -30,14 +30,32 @@ pub fn composition() -> Composition {
 pub fn composition_with(handler_pages: impl HandlerPages + 'static) -> Composition {
     Composition::default()
         .with(goodfetch_engine::contribution())
+        .with(goodfetch_engine::group::contribution())
+        .with(goodfetch_notification::contribution())
         .with(sample::contribution())
         .with(goodfetch_secret_providers::contribution())
         .with(goodfetch_schedule::contribution())
-        .with(goodfetch_notification::contribution())
         .with(goodfetch_page::contribution_with(
             (pins::pinned_artifacts(), Launcher::Executable),
             handler_pages,
             Arc::new(Detector),
+        ))
+}
+
+/// What a Browser host's engine is composed of (ADRs 0022, 0096): only the
+/// engine's minimal Browser-host core, secret providers, and `goodfetch-page`'s
+/// driver, guard and interception — no Daemon, HTTP listener, Schedule, Audit,
+/// Usage, Needs-you or KV store.
+#[cfg(feature = "executable")]
+pub(crate) fn browser_host_composition(single_session: bool, allow_raw_cdp: bool) -> Composition {
+    Composition::default()
+        .with(goodfetch_engine::browser_host_contribution())
+        .with(goodfetch_secret_providers::contribution())
+        .with(goodfetch_page::browser_host_contribution(
+            pins::pinned_artifacts(),
+            Arc::new(Detector),
+            single_session,
+            allow_raw_cdp,
         ))
 }
 

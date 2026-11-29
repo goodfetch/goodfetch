@@ -9,9 +9,12 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
 
+use goodfetch_protocol::page::cdp_session::{
+    CDP_SESSION_CLOSE, CdpSessionCloseParams, CdpSessionId,
+};
 use goodfetch_protocol::page::session::{SESSION_CLOSE, SessionParams};
 use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, PageCloseParams};
 use goodfetch_protocol::page::{BodyHandle, Locator, PageId, SessionId};
@@ -503,6 +506,20 @@ impl Held for Locator {
     }
 }
 
+impl Held for CdpSessionId {
+    fn dropped(&self) -> Option<Dropped> {
+        let params = CdpSessionCloseParams {
+            cdp_session_id: self.clone(),
+        };
+        Some(Dropped::new(
+            "CDP session",
+            self.0.clone(),
+            CDP_SESSION_CLOSE.name,
+            &params,
+        ))
+    }
+}
+
 /// The handles a handle keeps of the answers its calls get, each named by
 /// its ID, such as the Run's default Session, which each `run.new_page`
 /// answer names (ADRs 0078, 0092): the first answer that names one builds
@@ -527,7 +544,7 @@ impl<Id: PartialEq + Clone, T: Clone> Kept<Id, T> {
     /// The handle `id` names, which `build` builds when no answer named it
     /// before.
     pub(crate) fn share(&self, id: Id, build: impl FnOnce(Id) -> T) -> T {
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.0.lock();
         if let Some((_, held)) = kept.iter().find(|(named, _)| *named == id) {
             return held.clone();
         }
@@ -716,10 +733,7 @@ impl HeldRun {
 
     /// Takes and clears the Daemon recording path so it runs at most once.
     fn take_record_path(&self) -> Option<PathBuf> {
-        self.record_path
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        self.record_path.lock().take()
     }
 
     /// Streams and atomically writes the Daemon Run's recorded WARC when
@@ -846,7 +860,7 @@ impl HeldRun {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     fn state(&self) -> State {
@@ -862,7 +876,9 @@ impl Closes for HeldRun {
 
 impl Drop for HeldRun {
     fn drop(&mut self) {
-        let state = *self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let Some(&state) = self.state.get_mut_on_drop().as_deref() else {
+            return;
+        };
         // In another process, such as the child of a `fork`, nothing
         // reaches the engine: the opener closes the Run.
         // A detached Run outlives its value.

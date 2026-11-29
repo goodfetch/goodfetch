@@ -38,6 +38,13 @@ CREATE TABLE bounds_refusals (
             count INTEGER NOT NULL
         ) STRICT, WITHOUT ROWID;
 INSERT INTO "bounds_refusals" VALUES('crawl.max_segment_repeats',1);
+CREATE TABLE clean_up_switches (
+        position INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+        from_version TEXT NOT NULL,
+        to_version TEXT NOT NULL,
+        published_at TEXT NOT NULL,
+        switched_at TEXT NOT NULL
+    ) STRICT;
 CREATE TABLE code_free_declaration (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             declaration TEXT NOT NULL
@@ -68,6 +75,17 @@ CREATE TABLE effect_journal (entry INTEGER PRIMARY KEY AUTOINCREMENT, namespace 
 CREATE TABLE effect_secret (id INTEGER PRIMARY KEY CHECK (id = 1), secret BLOB NOT NULL) STRICT;
 CREATE TABLE format (name TEXT NOT NULL PRIMARY KEY, version TEXT NOT NULL) STRICT;
 INSERT INTO "format" VALUES('run-state','0.1');
+CREATE TABLE host_lastmod_trust (
+            host TEXT NOT NULL PRIMARY KEY,
+            domain_key TEXT NOT NULL,
+            trusted INTEGER NOT NULL DEFAULT 0,
+            claims_judged INTEGER NOT NULL DEFAULT 0,
+            confirmed INTEGER NOT NULL DEFAULT 0,
+            false_claims INTEGER NOT NULL DEFAULT 0,
+            misses INTEGER NOT NULL DEFAULT 0,
+            news_false_claims INTEGER NOT NULL DEFAULT 0,
+            window_outcomes TEXT NOT NULL DEFAULT ''
+        ) STRICT, WITHOUT ROWID;
 CREATE TABLE key_values (key TEXT NOT NULL PRIMARY KEY, value TEXT, content BLOB, content_type TEXT, file INTEGER, CHECK ((value IS NULL) <> (content_type IS NULL)), CHECK (content_type IS NULL OR ((content IS NULL) <> (file IS NULL)))) STRICT;
 CREATE TABLE labels (
             name TEXT NOT NULL PRIMARY KEY,
@@ -78,6 +96,10 @@ CREATE TABLE learned_identities (
             identity TEXT NOT NULL PRIMARY KEY,
             rule INTEGER NOT NULL,
             crawl_request TEXT NOT NULL
+        ) STRICT, WITHOUT ROWID;
+CREATE TABLE learned_merge_counts (
+            rule INTEGER NOT NULL PRIMARY KEY REFERENCES learned_rules (id),
+            total INTEGER NOT NULL DEFAULT 0
         ) STRICT, WITHOUT ROWID;
 CREATE TABLE learned_merges (
             rule INTEGER NOT NULL REFERENCES learned_rules (id),
@@ -106,6 +128,13 @@ CREATE TABLE notification_deliveries (
         failure TEXT,
         PRIMARY KEY (event_id, channel)
     ) STRICT;
+CREATE TABLE open_lastmod_claims (
+            work_item TEXT NOT NULL PRIMARY KEY,
+            host TEXT NOT NULL,
+            domain_key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            claimed_at_ms INTEGER NOT NULL
+        ) STRICT, WITHOUT ROWID;
 CREATE TABLE outcomes (
             position INTEGER NOT NULL PRIMARY KEY,
             work_item TEXT NOT NULL,
@@ -114,7 +143,19 @@ CREATE TABLE outcomes (
             attempts INTEGER NOT NULL,
             outcome TEXT NOT NULL
         ) STRICT;
-CREATE TABLE page_sessions (position INTEGER NOT NULL PRIMARY KEY, is_default INTEGER NOT NULL, closed INTEGER NOT NULL, settings TEXT NOT NULL, identity_seed INTEGER NOT NULL, source BLOB) STRICT;
+CREATE TABLE page_sessions (position INTEGER NOT NULL PRIMARY KEY, is_default INTEGER NOT NULL, closed INTEGER NOT NULL, settings TEXT NOT NULL, identity_seed INTEGER NOT NULL, source BLOB, state BLOB) STRICT;
+CREATE TABLE partition_domain_state (
+            domain_key TEXT NOT NULL,
+            area TEXT NOT NULL,
+            state_json TEXT NOT NULL,
+            PRIMARY KEY (domain_key, area)
+        ) STRICT;
+CREATE TABLE partitioned_crawl_membership (
+            id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+            crawl_id TEXT NOT NULL,
+            partition_index INTEGER NOT NULL,
+            map_json TEXT NOT NULL
+        ) STRICT;
 CREATE TABLE payload_cap (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             max_size INTEGER NOT NULL
@@ -130,6 +171,14 @@ CREATE TABLE payloads (
             request TEXT NOT NULL PRIMARY KEY,
             payload TEXT NOT NULL
         ) STRICT, WITHOUT ROWID;
+CREATE TABLE plugin_change_acceptances (
+        run_epoch INTEGER NOT NULL,
+        plugin TEXT NOT NULL,
+        previous_digest TEXT NOT NULL,
+        new_digest TEXT,
+        accepted_at TEXT NOT NULL,
+        PRIMARY KEY (run_epoch, plugin)
+    ) STRICT;
 CREATE TABLE pool_blocked_address_blocks (
             domain_key TEXT NOT NULL,
             block TEXT NOT NULL,
@@ -201,6 +250,24 @@ CREATE TABLE request_counts (
             name TEXT NOT NULL,
             count INTEGER NOT NULL,
             PRIMARY KEY (kind, name)
+        ) STRICT;
+CREATE TABLE revisits (
+            work_item TEXT NOT NULL PRIMARY KEY,
+            identity TEXT NOT NULL,
+            domain_key TEXT NOT NULL,
+            next_visit_at INTEGER,
+            interval_ms INTEGER,
+            last_fetched_at INTEGER,
+            last_changed_at INTEGER,
+            signature TEXT,
+            etag TEXT,
+            last_modified TEXT,
+            visits INTEGER NOT NULL,
+            changes INTEGER NOT NULL,
+            consecutive_gone INTEGER NOT NULL DEFAULT 0,
+            last_tier TEXT,
+            at_min_floor INTEGER NOT NULL DEFAULT 0,
+            floor_at_ms INTEGER
         ) STRICT;
 CREATE TABLE robots_txt_copies (location TEXT NOT NULL PRIMARY KEY, status INTEGER, body BLOB, unreachable TEXT, CHECK ((status IS NULL) = (body IS NULL)), CHECK ((status IS NULL) <> (unreachable IS NULL))) STRICT;
 CREATE TABLE rules_canonicals (
@@ -305,15 +372,17 @@ CREATE TABLE run (
         journal_position INTEGER NOT NULL DEFAULT 0,
         binding TEXT,
         clean_up_digest TEXT,
+        clean_up_published_at TEXT,
         fixed_settings TEXT NOT NULL DEFAULT '{}',
         setting_digests TEXT NOT NULL DEFAULT '{}',
         uncapped INTEGER NOT NULL DEFAULT 0,
         progress_message TEXT,
         nothing_done TEXT,
+        redone TEXT,
         report TEXT,
         charges TEXT NOT NULL DEFAULT 'synced' CHECK (charges IN ('synced', 'deferred', 'unsynced'))
     ) STRICT;
-INSERT INTO "run" VALUES('declared','crawl','foxhound','os_user',1,'{"seeds":[{"label":"page","url":"https://shop.test/more/more/more/"}]}','finished',NULL,'verified','unverified','2026-01-05T09:00:51.361Z','2026-01-05T09:00:51.361Z','sha256:0227dc879fda140d','[]',2,NULL,'sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9','{"crawl.keep_url_fragment":false,"crawl.scope.exclude":[],"crawl.scope.include":[],"crawl.scope.strategy":"same_hostname"}','{"fetch.tier":"a321f717224d7f734e098a468af88534a4b8e212f49fd254a9a8475dc3b248f3","network.resolve":"06f5be6d842aa7e34b596c0656c8cde06f867f0c378f182baf86022b7c584946"}',0,NULL,NULL,'{"run_id":"declared","lifecycle":"finished","verdict":"verified","completeness":"unverified","completeness_reasons":[{"code":"crawl.max_segment_repeats","message":"`crawl.max_segment_repeats` refused 1 URL the crawl would otherwise have admitted.","count":1}],"started_at":"2026-01-05T09:00:51.361Z","ended_at":"2026-01-05T09:00:51.361Z","usage":{"model":{"calls":0,"tokens":0,"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"reasoning_tokens":0,"price":null},"browser_time":0,"proxy_bytes":0,"requests":0,"limits":[{"scope":{"kind":"install","id":""},"usage_kind":"requests","amount":1000,"left":983,"set_by":"client"}]},"policy_version":"sha256:0227dc879fda140d","nothing_done":{"reason":"no_seed_handled","seeds":[{"reason":"max_segment_repeats","count":1}]},"learned_rules":[],"records":[],"requests":{"blocked":0,"failed":0,"pending":0,"skipped":0,"succeeded":0}}','unsynced');
+INSERT INTO "run" VALUES('declared','crawl','foxhound','os_user',1,'{"seeds":[{"label":"page","url":"https://shop.test/more/more/more/"}]}','finished',NULL,'verified','unverified','2026-01-05T09:00:51.361Z','2026-01-05T09:00:51.361Z','sha256:0227dc879fda140d','[]',3,NULL,'sha256:2b7bfe856b15b1e787a33e34c456e4cc96231510bcbe64e4de121ae177f11aca','2026-10-22T23:42:37Z','{"crawl.continuous.enabled":false,"crawl.keep_url_fragment":false,"crawl.scope.exclude":[],"crawl.scope.include":[],"crawl.scope.strategy":"same_hostname","plugins":{},"warc.compression":"gzip","warc.enabled":false,"warc.folder":null}','{"fetch.tier":"a321f717224d7f734e098a468af88534a4b8e212f49fd254a9a8475dc3b248f3","network.resolve":"06f5be6d842aa7e34b596c0656c8cde06f867f0c378f182baf86022b7c584946"}',0,NULL,NULL,NULL,'{"run_id":"declared","lifecycle":"finished","verdict":"verified","completeness":"unverified","completeness_reasons":[{"code":"crawl.max_segment_repeats","message":"`crawl.max_segment_repeats` refused 1 URL the crawl would otherwise have admitted.","count":1}],"started_at":"2026-01-05T09:00:51.361Z","ended_at":"2026-01-05T09:00:51.361Z","usage":{"model":{"calls":0,"tokens":0,"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"reasoning_tokens":0,"price":null},"browser_time":0,"proxy_bytes":0,"requests":0,"limits":[{"scope":{"kind":"install","id":""},"usage_kind":"requests","amount":1000,"left":983,"set_by":"client"}]},"policy_version":"sha256:0227dc879fda140d","clean_up_rules":{"version":"sha256:2b7bfe856b15b1e787a33e34c456e4cc96231510bcbe64e4de121ae177f11aca","published_at":"2026-10-22T23:42:37Z"},"nothing_done":{"reason":"no_seed_handled","seeds":[{"reason":"max_segment_repeats","count":1}]},"learned_rules":[],"records":[],"requests":{"blocked":0,"failed":0,"pending":0,"skipped":0,"succeeded":0}}','unsynced');
 CREATE TABLE run_file_chunks (sha256 TEXT NOT NULL, offset INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (sha256, offset)) STRICT;
 CREATE TABLE run_files (position INTEGER NOT NULL PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL) STRICT;
 CREATE TABLE run_key (
@@ -321,6 +390,16 @@ CREATE TABLE run_key (
     wrapped BLOB NOT NULL,
     key_reference TEXT NOT NULL
 ) STRICT;
+CREATE TABLE run_plugins (
+        name TEXT NOT NULL PRIMARY KEY,
+        form TEXT NOT NULL DEFAULT 'process',
+        kind TEXT,
+        origin TEXT,
+        digest TEXT,
+        network_level TEXT NOT NULL,
+        confinement TEXT NOT NULL DEFAULT 'full',
+        confinement_missing TEXT NOT NULL DEFAULT '[]'
+    ) STRICT;
 CREATE TABLE scope (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             strategy TEXT NOT NULL,
@@ -340,6 +419,12 @@ CREATE TABLE seeds (
             answer TEXT NOT NULL
         ) STRICT;
 INSERT INTO "seeds" VALUES(1,'{"kind":"not_added","reason":"max_segment_repeats","url":"https://shop.test/more/more/more/"}');
+CREATE TABLE sink_acknowledgements (
+            dataset TEXT NOT NULL,
+            sink TEXT NOT NULL,
+            acknowledged_number INTEGER NOT NULL,
+            PRIMARY KEY (dataset, sink)
+        ) STRICT, WITHOUT ROWID;
 CREATE TABLE sink_dead_letters (
             sink TEXT NOT NULL,
             delivery_id TEXT NOT NULL,
@@ -387,7 +472,28 @@ CREATE TABLE sitemaps (
             seed TEXT NOT NULL,
             rules TEXT NOT NULL,
             read INTEGER NOT NULL,
-            nesting INTEGER NOT NULL
+            nesting INTEGER NOT NULL,
+            is_news INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+CREATE TABLE syndication_entries (
+            work_item TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (work_item, reason)
+        ) STRICT, WITHOUT ROWID;
+CREATE TABLE syndication_failures (
+            work_item TEXT NOT NULL PRIMARY KEY,
+            url TEXT NOT NULL,
+            code TEXT NOT NULL,
+            status INTEGER,
+            message TEXT NOT NULL
+        ) STRICT;
+CREATE TABLE syndication_sources (
+            work_item TEXT NOT NULL PRIMARY KEY,
+            url TEXT NOT NULL UNIQUE,
+            rules TEXT NOT NULL,
+            reads INTEGER NOT NULL,
+            failures INTEGER NOT NULL
         ) STRICT;
 CREATE TABLE tags (position INTEGER NOT NULL PRIMARY KEY, tag TEXT NOT NULL) STRICT;
 CREATE TABLE tier_choices (
@@ -426,8 +532,10 @@ CREATE TABLE usage_totals (
     ) STRICT;
 CREATE TABLE visited (
             identity TEXT NOT NULL PRIMARY KEY,
-            crawl_request TEXT NOT NULL
+            crawl_request TEXT NOT NULL,
+            last_seen_at INTEGER
         ) STRICT, WITHOUT ROWID;
+CREATE TABLE warc_files ( sequence INTEGER NOT NULL PRIMARY KEY, filename TEXT NOT NULL, committed_length INTEGER NOT NULL ) STRICT;
 CREATE TABLE warnings (
         position INTEGER NOT NULL PRIMARY KEY,
         code TEXT NOT NULL,
@@ -455,17 +563,28 @@ CREATE TABLE work_items (
             error_code TEXT,
             domain_key TEXT,
             priority INTEGER NOT NULL,
-            forefront INTEGER
+            forefront INTEGER,
+            initial_interval_ms INTEGER
         ) STRICT;
 CREATE INDEX outcomes_by_work_item ON outcomes (work_item, position);
 CREATE INDEX pool_sessions_open ON pool_sessions (pool, position)
             WHERE retired_because IS NULL;
+CREATE INDEX revisits_by_identity
+            ON revisits (identity);
+CREATE INDEX revisits_due
+            ON revisits (domain_key, next_visit_at, work_item)
+            WHERE next_visit_at IS NOT NULL;
+CREATE INDEX revisits_next_due
+            ON revisits (next_visit_at, domain_key, work_item)
+            WHERE next_visit_at IS NOT NULL;
 CREATE INDEX rules_ended_by_rule ON rules_ended (rule);
 CREATE INDEX rules_pages_by_query ON rules_pages (host, path, query);
 CREATE INDEX rules_pages_by_url ON rules_pages (url);
 CREATE INDEX rules_residues_by_residue
             ON rules_residues (host, path, residue, parameter);
 CREATE INDEX scope_seeds_by_domain ON scope_seeds (domain);
+CREATE INDEX visited_by_last_seen
+            ON visited (last_seen_at) WHERE last_seen_at IS NOT NULL;
 CREATE INDEX work_items_by_domain
             ON work_items (status, domain_key, forefront DESC, priority DESC, position);
 CREATE INDEX work_items_by_status ON work_items (status, position);

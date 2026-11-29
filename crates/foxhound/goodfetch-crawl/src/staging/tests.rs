@@ -53,6 +53,7 @@ fn leased() -> Connection {
         .chain(goodfetch_frontier::payload::TABLES.statements)
         .chain(crate::invariants::fixture::PAGE_DECLARED.statements)
         .chain(goodfetch_frontier::sitemap::TABLES.statements)
+        .chain(goodfetch_frontier::syndication::TABLES.statements)
         .chain(goodfetch_frontier::trap_links::TABLES.statements)
     {
         connection.execute(statement, []).unwrap();
@@ -113,6 +114,7 @@ fn enqueue(
             priority: 0,
             forefront: false,
             depth: 1,
+            initial_interval_ms: None,
         };
         work_items::admit(
             connection,
@@ -391,6 +393,7 @@ fn separate_enqueues_of_one_attempt_run_one_admission_each() {
     let connection = leased();
     let staging = Staging::default();
     staging.open(request("1"), 1);
+    #[expect(clippy::disallowed_types, reason = "unit test counting closure calls")]
     let admissions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = |url: &'static str| {
         let admissions = std::sync::Arc::clone(&admissions);

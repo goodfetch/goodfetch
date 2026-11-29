@@ -95,7 +95,9 @@ pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Weak};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use data_encoding::BASE64;
 use goodfetch_clean_up_rules::matching::{Choices, ResourceKind};
@@ -120,8 +122,9 @@ use goodfetch_protocol::page::{
     BROWSER_BLOCK_RESOURCES, BROWSER_SERVICE_WORKERS, NAVIGATION_FAILED, NavigationFailedDetails,
     PageId, SessionId,
 };
-use goodfetch_protocol::run::warning::BLOCK_RESOURCES_VISIBLE;
+use goodfetch_protocol::run::warning::{BLOCK_RESOURCES_VISIBLE, FINGERPRINT_JS_INJECTION};
 use goodfetch_protocol::run::{RunId, RunWarning};
+use goodfetch_protocol::settings::{FILTER_LISTS_PAGE_SCRIPTLETS, SettingsLayer};
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -137,9 +140,13 @@ use self::navigations::{NavigatingPage, Pending, PendingNavigation};
 use self::pipeline::{PageContext, Sender};
 pub(crate) use self::routes::Armed;
 use self::routes::{Route, RouteTable};
+use crate::approvals::{Approvals, SourceDomains};
 use crate::blocks::{BlockClassifier, NoBlocks};
+use crate::browser_run::BrowserRun;
 use crate::cdp::driver::{OnWorker, PageDriver, ServiceWorkers};
-use crate::cdp::{CdpPage, ContinueRequest, Fulfill, Header, PausedId, RequestHeaders};
+use crate::cdp::{
+    CdpPage, ContinueRequest, Fulfill, Header, InitScriptId, PausedId, RequestHeaders,
+};
 use crate::clean_up_versions::{ListsRun, Versions};
 use crate::page_children::{Child, ChildKind, OnChild};
 use crate::page_events::Refusals;
@@ -262,9 +269,9 @@ struct Shared {
     /// held until the Run ends: a Run whose pages a fetch tier serves may
     /// hold no Session that keeps its Filter lists loaded, and without
     /// this each served document would compile them again.
-    served: Mutex<BTreeMap<RunId, ServedCosmetic>>,
+    served: Arc<Mutex<BTreeMap<RunId, ServedCosmetic>>>,
     /// The host cache each live Run's pages share, held until it ends.
-    hosts: HostCaches,
+    hosts: Arc<HostCaches>,
     /// The Product's Block classifier, which keeps blocked pages out of the
     /// Response cache (ADR 0046).
     blocks: Arc<dyn BlockClassifier>,
@@ -272,12 +279,20 @@ struct Shared {
 
 impl Default for Shared {
     fn default() -> Self {
+        let served: Arc<Mutex<BTreeMap<RunId, ServedCosmetic>>> = Arc::default();
+        let hosts = Arc::new(HostCaches::default());
+        let served_for_switch = Arc::clone(&served);
+        let hosts_for_switch = Arc::clone(&hosts);
+        let clean_up = CleanUp::with_on_switch(Arc::new(move |run_id| {
+            hosts_for_switch.clear_run(run_id);
+            lock(&served_for_switch).remove(run_id);
+        }));
         Self {
             answers: Answers::default(),
-            clean_up: CleanUp::default(),
+            clean_up,
             learned: Mutex::default(),
-            served: Mutex::default(),
-            hosts: HostCaches::default(),
+            served,
+            hosts,
             blocks: Arc::new(NoBlocks),
         }
     }
@@ -363,6 +378,12 @@ pub(crate) struct SessionInterception {
     pending: Arc<Pending>,
     /// Set once its Run was warned that `browser.block_resources` shows.
     warned: AtomicBool,
+    /// Set once its Run was warned that `filter_lists.page_scriptlets` injects
+    /// into the main world.
+    warned_scriptlets: AtomicBool,
+    /// Whether this Session's Access mode is `identified`, which exempts it
+    /// from the `block_resources_visible` warning (ADR 0047).
+    identified: bool,
     /// On a Borrowed browser, or launched with no relay, the lookups its
     /// requests' hosts are resolved through: no relay is under it, so the
     /// interception alone holds it to the policy (ADR 0056; #2435).
@@ -370,12 +391,24 @@ pub(crate) struct SessionInterception {
     /// When it is `identified`, the signer its requests are signed with
     /// (ADR 0045; #1551).
     signing: Option<Arc<RequestSigner>>,
+    /// Whether interception step 7 sends `Sec-GPC: 1` (Borrowed browser
+    /// with `consent.gpc: on`, ADR 0048, issue 758).
+    send_gpc_header: bool,
+    /// The Session's own settings, used at step 7 only when a route override
+    /// carries `secret_headers` (ADR 0092, ticket #733).
+    own_settings: Values,
     /// Where a Session route's handler that failed on a service worker's
     /// request leaves its failure, for the next call on any of its pages.
     failure: LeftFailure,
     /// What its requests are answered from before they leave, and kept in
     /// after, when its Run's cache or recording is on (ADR 0046).
     caching: Option<Arc<Caching>>,
+    /// The registrable domains this Session's source binds top-level
+    /// navigations and new tabs to (ADR 0056; ticket #745).
+    source_domains: Option<Arc<SourceDomains>>,
+    /// Shared Human pause approval registry and owning `BrowserRun` for
+    /// unlisted-domain approvals on model / Recipe runs (ADR 0056; #745).
+    approvals: Option<(Approvals, Arc<BrowserRun>, String)>,
     /// The one init script registered once per page on a replaying Run to fix
     /// `Date` and seed `Math.random` (ADR 0105, issue 801).
     replay_script: Option<Arc<str>>,
@@ -384,21 +417,32 @@ pub(crate) struct SessionInterception {
 impl SessionInterception {
     /// The side of the Session `id`: held by interception alone through
     /// `lookups` when no relay is under it, its requests signed by
-    /// `signing` when it is `identified`.
+    /// `signing` when it is `identified`, `Sec-GPC: 1` added in step 7
+    /// when `send_gpc_header` is set, and exempt from `block_resources_visible`
+    /// warnings when `identified` is true.
     pub(crate) fn new(
         id: SessionId,
         lookups: Option<Lookups>,
         signing: Option<Arc<RequestSigner>>,
+        send_gpc_header: bool,
+        identified: bool,
+        own_settings: Values,
     ) -> Self {
         Self {
             id,
             routes: Arc::default(),
             pending: Arc::default(),
             warned: AtomicBool::new(false),
+            warned_scriptlets: AtomicBool::new(false),
+            identified,
             lookups: lookups.map(Arc::new),
             signing,
+            send_gpc_header,
+            own_settings,
             failure: LeftFailure::default(),
             caching: None,
+            source_domains: None,
+            approvals: None,
             replay_script: None,
         }
     }
@@ -407,6 +451,21 @@ impl SessionInterception {
     /// kept in it after, when it is some (ADR 0046).
     pub(crate) fn with_caching(self, caching: Option<Arc<Caching>>) -> Self {
         Self { caching, ..self }
+    }
+
+    /// The same, binding top-level navigations and new tabs to `source_domains`
+    /// and routing model/Recipe unlisted-domain approvals through `approvals`
+    /// (ADR 0056; ticket #745).
+    pub(crate) fn with_source_domains(
+        self,
+        source_domains: Option<Arc<SourceDomains>>,
+        approvals: Option<(Approvals, Arc<BrowserRun>, String)>,
+    ) -> Self {
+        Self {
+            source_domains,
+            approvals,
+            ..self
+        }
     }
 
     /// The same, registering `replay_script` once on each page opened in the
@@ -423,6 +482,13 @@ impl SessionInterception {
     /// forgotten as it ends.
     pub(crate) fn caching(&self) -> Option<&Arc<Caching>> {
         self.caching.as_ref()
+    }
+
+    /// The source domain bounds of this Session, when opened from a bound
+    /// source (`running_browser`, `profile_directory`, or `cdp_url` naming
+    /// `domains`; ADRs 0056 and 0092).
+    pub(crate) fn source_domains(&self) -> Option<&Arc<SourceDomains>> {
+        self.source_domains.as_ref()
     }
 
     /// The time-and-randomness init script to register once on each opened
@@ -454,6 +520,9 @@ pub(super) type LeftFailure = Arc<Mutex<Option<CallError>>>;
 pub(super) struct PageState {
     routes: Arc<RouteTable>,
     session: Arc<RouteTable>,
+    /// The Session's own settings, used at step 7 only when a route override
+    /// carries `secret_headers` (ADR 0092, ticket #733).
+    own_settings: Values,
     /// Where its handlers' failures wait: the page's own slot, or a
     /// worker's Session's.
     failure: LeftFailure,
@@ -484,6 +553,11 @@ pub(super) struct PageState {
     /// (a sample comparison's blocking-off sample, or a Label that learned
     /// blocking off; ADR 0047, issue 1637).
     filter_lists_off: AtomicBool,
+    /// The Clean-up rules version digest held by this page when lists are on.
+    lists_version: Option<String>,
+    /// Present only when `filter_lists.page_scriptlets` is enabled for this
+    /// page's Session (ADR 0047).
+    scriptlets: Option<ScriptletsState>,
     /// Whether it is loading once more with blocking off.
     retrying: AtomicBool,
     /// How many of its requests the Filter lists blocked or redirected to a
@@ -497,6 +571,12 @@ pub(super) struct PageState {
     removed_fields: AtomicU16,
     /// The domains its Run learned blocking off for.
     learned: Arc<Learned>,
+    /// URL patterns blocked on this page by a Hook (`page.block_url`, ADR 0088,
+    /// issue 954). Checked only when `has_hook_blocks` is true, so empty `hooks`
+    /// pays one relaxed atomic load and zero allocations.
+    hook_blocked: Mutex<Vec<UrlPattern>>,
+    /// Lock-free fast-path flag for `hook_blocked`.
+    has_hook_blocks: AtomicBool,
     /// What it does with each document its main frame receives, when a
     /// program opened it; none for a service worker's own.
     on_document: Option<Arc<dyn OnDocument>>,
@@ -524,6 +604,10 @@ pub(super) struct PageState {
     /// Response cache so `page.goto` settles its `requests` reservation at 0
     /// and counts only `cache_hits` (ADR 0046, issue 803).
     navigation_cache_hit: AtomicBool,
+    /// When `Some(domain)`, this page is performing a Wall refetch without
+    /// site data on `domain`: Response cache reads are bypassed and any stored
+    /// entry is tagged `EntryScope::wall_refetch(&domain)` (ADR 0052:123).
+    wall_refetch_domain: Mutex<Option<String>>,
 }
 
 /// A main-frame navigation response waiting for post-load checks (Block
@@ -534,6 +618,7 @@ pub(super) struct PendingCacheStore {
     pub(super) request: goodfetch_engine::response_cache::CacheRequest,
     pub(super) head: goodfetch_engine::response_cache::ResponseHead,
     pub(super) body: bytes::Bytes,
+    pub(super) scope: goodfetch_engine::response_cache::EntryScope,
 }
 
 /// Whether `method` is a safe read-only HTTP method allowed during discovery
@@ -648,6 +733,40 @@ impl DiscoveryCapture {
     }
 }
 
+/// Per-page state for `filter_lists.page_scriptlets: true`.
+struct ScriptletsState {
+    session_id: SessionId,
+    /// The layer that set `filter_lists.extra`, when non-empty.
+    extra_layer: Option<SettingsLayer>,
+    /// Whether `filter_lists.extra` was supplied by a Client acting for a model.
+    extra_for_model: bool,
+    /// Whether the Daemon has accounts enabled (`accounts::enabled`).
+    accounts_enabled: bool,
+    /// The init-script installed for the current document's host, so a later
+    /// navigation to another host removes it before installing its own, and
+    /// same-host navigations avoid redundant CDP round-trips.
+    installed: Mutex<Option<InstalledScriptlets>>,
+    /// The most recent scriptlets applied for a main-frame navigation, waiting
+    /// to be recorded in Provenance and the Audit log once the document arrives.
+    pending_record: Mutex<Option<(String, AppliedScriptlets)>>,
+}
+
+struct InstalledScriptlets {
+    host: Option<String>,
+    id: InitScriptId,
+    applied: AppliedScriptlets,
+}
+
+/// Filter-list scriptlets installed for an upcoming navigation, to record in
+/// Provenance once the document arrives (ADR 0047).
+#[derive(Clone)]
+pub(crate) struct AppliedScriptlets {
+    pub(crate) session_id: SessionId,
+    pub(crate) extra_layer: Option<SettingsLayer>,
+    pub(crate) built_in: Vec<String>,
+    pub(crate) extra: Vec<String>,
+}
+
 /// What a crawl request's own document fetch sends in place of the
 /// browser's bodiless `GET` (issue 2471).
 struct OwnSent {
@@ -664,6 +783,17 @@ struct OwnSent {
 }
 
 impl PageState {
+    /// Whether `url` matches a subresource block pattern added by a Hook on
+    /// this page.
+    pub(super) fn blocked_by_hook(&self, url: &str) -> bool {
+        if !self.has_hook_blocks.load(Ordering::Relaxed) {
+            return false;
+        }
+        lock(&self.hook_blocked)
+            .iter()
+            .any(|pattern| pattern.matches(url))
+    }
+
     /// The overrides of the crawl request's own document fetch for the
     /// main-frame request to `url` that no redirect sent, when the
     /// navigation call going on fetches that document.
@@ -743,6 +873,115 @@ impl PageState {
     pub(super) fn discovery_handles(&self, method: &str, navigation: bool) -> bool {
         lock(&self.discovery).is_some() && (navigation || !is_safe_discovery_method(method))
     }
+
+    /// Installs matching Filter-list scriptlets for `url` when
+    /// `filter_lists.page_scriptlets` is enabled on this page, replacing any
+    /// prior host's scriptlet while reusing an already-installed scriptlet for
+    /// the same host.
+    pub(super) async fn prepare_page_scriptlets(
+        &self,
+        cdp: &CdpPage,
+        url: &str,
+    ) -> Option<AppliedScriptlets> {
+        let scriptlets = self.scriptlets.as_ref()?;
+        let target_host = url::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase));
+        if self.lists_off(url) {
+            let previous = lock(&scriptlets.installed).take();
+            if let Some(previous) = previous {
+                cdp.remove_init_script(previous.id).await;
+            }
+            *lock(&scriptlets.pending_record) = None;
+            return None;
+        }
+        if let Some(reused) = lock(&scriptlets.installed)
+            .as_ref()
+            .filter(|installed| installed.host == target_host)
+            .map(|installed| installed.applied.clone())
+        {
+            *lock(&scriptlets.pending_record) = Some((url.to_owned(), reused.clone()));
+            return Some(reused);
+        }
+        let previous = lock(&scriptlets.installed).take();
+        if let Some(previous) = previous {
+            cdp.remove_init_script(previous.id).await;
+        }
+        let lists = self.engine_requests.blocking.lists.as_ref()?;
+        let allow_extra = !scriptlets.extra_for_model
+            && scriptlets.extra_layer.is_some_and(|layer| {
+                crate::clean_up_versions::scriptlets_allowed(layer, scriptlets.accounts_enabled)
+            });
+        let matched = goodfetch_clean_up_rules::cosmetic::PageScriptlets::of(
+            lists,
+            &self.engine_requests.blocking.choices,
+            url,
+            allow_extra,
+        );
+        if matched.is_empty() {
+            *lock(&scriptlets.pending_record) = None;
+            return None;
+        }
+        let mut combined = String::new();
+        if !matched.built_in.is_empty() {
+            combined.push_str(&matched.built_in.script);
+            combined.push('\n');
+        }
+        if !matched.extra.is_empty() {
+            combined.push_str(&matched.extra.script);
+            combined.push('\n');
+        }
+        let source = match target_host
+            .as_deref()
+            .and_then(|host| serde_json::to_string(host).ok())
+        {
+            Some(host_json) => {
+                format!(
+                    "(() => {{ if (location.hostname.toLowerCase() !== {host_json}) return;\n{combined}}})();"
+                )
+            }
+            None => format!("(() => {{\n{combined}}})();"),
+        };
+        match cdp
+            .add_init_script(source, "filter_lists.page_scriptlets")
+            .await
+        {
+            Ok(id) => {
+                let applied = AppliedScriptlets {
+                    session_id: scriptlets.session_id.clone(),
+                    extra_layer: scriptlets.extra_layer,
+                    built_in: matched.built_in.invocations,
+                    extra: matched.extra.invocations,
+                };
+                *lock(&scriptlets.installed) = Some(InstalledScriptlets {
+                    host: target_host,
+                    id,
+                    applied: applied.clone(),
+                });
+                *lock(&scriptlets.pending_record) = Some((url.to_owned(), applied.clone()));
+                Some(applied)
+            }
+            Err(failure) => {
+                tracing::debug!(
+                    %failure,
+                    "the page went before its Filter-list scriptlets were installed"
+                );
+                None
+            }
+        }
+    }
+
+    /// Takes the most recently prepared scriptlets waiting for Provenance /
+    /// Audit recording.
+    pub(super) fn take_pending_scriptlets(&self) -> Option<(String, AppliedScriptlets)> {
+        let scriptlets = self.scriptlets.as_ref()?;
+        lock(&scriptlets.pending_record).take()
+    }
+
+    /// The registrable domain of an active Wall refetch on this page, if any.
+    pub(super) fn wall_refetch_domain(&self) -> Option<String> {
+        lock(&self.wall_refetch_domain).clone()
+    }
 }
 
 /// What a page a program opened does with each document its main frame
@@ -766,6 +1005,9 @@ pub(crate) struct EngineRequests {
     blocking: steps::Blocking,
     /// An `identified` Session's signer, step 7's last addition.
     signing: Option<Arc<RequestSigner>>,
+    /// Whether step 7 injects `Sec-GPC: 1` (Borrowed browser with
+    /// `consent.gpc: on`, ADR 0048, issue 758).
+    send_gpc_header: bool,
     /// The Session's Response cache and recording source, consulted at step 5.
     caching: Option<Arc<Caching>>,
     /// The Run's trace, where Provenance marks for replayed/cached responses
@@ -783,6 +1025,14 @@ pub(crate) struct EngineRequest<'a> {
 }
 
 impl EngineRequests {
+    /// Step 7's engine-owned additions (borrowed GPC header and request signing).
+    pub(super) fn additions(&self) -> steps::Additions<'_> {
+        steps::Additions {
+            signing: self.signing.as_deref(),
+            send_gpc_header: self.send_gpc_header,
+        }
+    }
+
     /// The Session's Response cache and recording source, if enabled.
     pub(crate) fn caching(&self) -> Option<&Arc<Caching>> {
         self.caching.as_ref()
@@ -827,22 +1077,14 @@ impl EngineRequests {
             source_url: url,
             egress: RequestKind::Page,
         };
+        let additions = steps::Additions {
+            signing: self.signing.as_deref(),
+            send_gpc_header: self.send_gpc_header,
+        };
         let stepped = if self.replays_url(url) {
-            steps::send_on_replaying(
-                &request,
-                &self.policy,
-                &self.blocking,
-                self.signing.as_deref(),
-                true,
-            )
+            steps::send_on_replaying(&request, &self.policy, &self.blocking, additions, true)
         } else {
-            steps::send_on(
-                &request,
-                &self.policy,
-                &self.blocking,
-                self.signing.as_deref(),
-                true,
-            )
+            steps::send_on(&request, &self.policy, &self.blocking, additions, true)
         };
         match stepped {
             Ok(steps::Sent::Continue(command)) => Ok(command),
@@ -981,11 +1223,10 @@ impl Drop for ListsOff {
     }
 }
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl Interception {
@@ -1031,16 +1272,35 @@ impl Interception {
         let policy = policy_of(run.identity())?;
         let resolved = run.identity().settings().map(RunSettings::resolved);
         let choices = clean_up::choices(resolved, own);
+        let page_scriptlets = clean_up::page_scriptlets(resolved, own);
         let blocked = (!choices.block_resources.is_empty())
             .then(|| clean_up::effective(resolved, own, &BROWSER_BLOCK_RESOURCES).to_string());
-        let (blocking, version) = self.shared.clean_up.blocking(choices, &run.lists).await;
+        let (blocking, version, extra_layer) =
+            self.shared.clean_up.blocking(choices, &run.lists).await;
         let clean_up = PageCleanUp {
-            cosmetic: Cosmetic::of(&blocking, version, run, &self.shared.hosts),
+            cosmetic: Cosmetic::of(&blocking, version.clone(), run, &self.shared.hosts),
             live_hiding: clean_up::live_hiding(resolved, own),
         };
         if let Some(blocked) = blocked {
             Self::warn_of_blocked_resources(session, run, &blocked).await;
         }
+        if page_scriptlets {
+            Self::warn_of_page_scriptlets(session, run).await;
+        }
+        let exposed =
+            resolved.is_some_and(goodfetch_engine::settings::Resolved::on_an_exposed_daemon);
+        let accounts_enabled = goodfetch_engine::accounts::enabled(resolved, exposed);
+        let extra_for_model = resolved
+            .and_then(|r| r.effective(&goodfetch_protocol::settings::FILTER_LISTS_EXTRA))
+            .is_some_and(|effective| effective.for_model);
+        let scriptlets = page_scriptlets.then(|| ScriptletsState {
+            session_id: session.id.clone(),
+            extra_layer,
+            extra_for_model,
+            accounts_enabled,
+            installed: Mutex::new(None),
+            pending_record: Mutex::new(None),
+        });
         let (state, lookups) = self.page_state(
             session,
             NavigatingPage {
@@ -1048,7 +1308,7 @@ impl Interception {
                 refusals: refusals.clone(),
             },
             run,
-            (&policy, &blocking),
+            (&policy, &blocking, version, scriptlets),
             (clean_up.cosmetic.clone(), on_document),
         );
         let (page, cdp) = (
@@ -1057,26 +1317,16 @@ impl Interception {
         );
         let events = cdp.paused_events(true);
         cdp.pause_requests_opening().await?;
-        let workers = match clean_up::effective(resolved, own, &BROWSER_SERVICE_WORKERS).as_str() {
-            Some(BLOCK) => ServiceWorkers::Block,
-            _ => ServiceWorkers::Allow(self.workers_of(
-                (session, Worker::Service),
-                driver,
-                run,
-                (policy.clone(), lookups.clone()),
-                blocking.clone(),
-            )),
-        };
-        driver.shared_workers(self.workers_of(
-            (session, Worker::Shared),
+        self.configure_workers(
+            resolved,
+            own,
+            session,
             driver,
             run,
             (policy.clone(), lookups.clone()),
             blocking.clone(),
-        ));
-        // Chosen before the page loads anything, so no worker of its sites
-        // runs before the interception holds it.
-        driver.service_workers(workers).await?;
+        )
+        .await?;
         // The page's own requests and its frames' are counted while a route
         // handler holds them; a worker's are not the page's.
         let routed = Arc::new(watch::Sender::new(0));
@@ -1103,7 +1353,12 @@ impl Interception {
                 refusals,
                 run.clone(),
             )
-            .with_lookups(lookups),
+            .with_lookups(lookups)
+            .with_source_domains(
+                session.id.clone(),
+                session.source_domains.clone(),
+                session.approvals.clone(),
+            ),
         );
         run.identity().spawn(pipeline::dispatch(events, context));
         Ok(HeldPage {
@@ -1112,6 +1367,41 @@ impl Interception {
             children,
             routed: routed.subscribe(),
         })
+    }
+
+    /// Configures service and shared worker interception before the page loads.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards start()'s worker-wiring handles without an extra struct"
+    )]
+    async fn configure_workers(
+        &self,
+        resolved: Option<&goodfetch_engine::settings::Resolved>,
+        own: &Values,
+        session: &Arc<SessionInterception>,
+        driver: &PageDriver,
+        run: &RunPowers,
+        (policy, lookups): (Policy, Option<Arc<Lookups>>),
+        blocking: steps::Blocking,
+    ) -> Result<(), CallError> {
+        let workers = match clean_up::effective(resolved, own, &BROWSER_SERVICE_WORKERS).as_str() {
+            Some(BLOCK) => ServiceWorkers::Block,
+            _ => ServiceWorkers::Allow(self.workers_of(
+                (session, Worker::Service),
+                driver,
+                run,
+                (policy.clone(), lookups.clone()),
+                blocking.clone(),
+            )),
+        };
+        driver.shared_workers(self.workers_of(
+            (session, Worker::Shared),
+            driver,
+            run,
+            (policy, lookups),
+            blocking,
+        ));
+        driver.service_workers(workers).await
     }
 
     /// The interception's side of a page of the Session whose side is
@@ -1124,21 +1414,30 @@ impl Interception {
         session: &SessionInterception,
         navigating: NavigatingPage,
         run: &RunPowers,
-        (policy, blocking): (&Policy, &steps::Blocking),
+        (policy, blocking, lists_version, scriptlets): (
+            &Policy,
+            &steps::Blocking,
+            Option<String>,
+            Option<ScriptletsState>,
+        ),
         (cosmetic, on_document): (Option<Cosmetic>, Option<Arc<dyn OnDocument>>),
     ) -> (Arc<PageState>, Option<Arc<Lookups>>) {
+        let owner = run.identity().owner().state_owner();
         let state = Arc::new(PageState {
-            routes: Arc::default(),
+            routes: Arc::new(RouteTable::owned(owner.clone())),
             session: Arc::clone(&session.routes),
+            own_settings: session.own_settings.clone(),
             pending: Arc::clone(&session.pending),
             navigation: PendingNavigation::default(),
             navigating: Some(navigating),
             failure: LeftFailure::default(),
             session_failure: Arc::clone(&session.failure),
-            files: Mutex::new(None),
-            own: Mutex::new(None),
+            files: Mutex::owned(None, owner.clone()),
+            own: Mutex::owned(None, owner.clone()),
             lists_on: blocking.lists.is_some(),
             filter_lists_off: AtomicBool::new(false),
+            lists_version,
+            scriptlets,
             retrying: AtomicBool::new(false),
             lists_blocked: AtomicU64::new(0),
             lists_blocked_wall: AtomicU64::new(0),
@@ -1149,14 +1448,18 @@ impl Interception {
                 policy: policy.clone(),
                 blocking: blocking.clone(),
                 signing: session.signing.clone(),
+                send_gpc_header: session.send_gpc_header,
                 caching: session.caching.clone(),
                 trace: Some(run.lists.trace.clone()),
             },
+            hook_blocked: Mutex::new(Vec::new()),
+            has_hook_blocks: AtomicBool::new(false),
             on_document,
-            discovery: Mutex::new(None),
+            discovery: Mutex::owned(None, owner.clone()),
             caching: session.caching.clone(),
-            pending_cache: Mutex::new(None),
-            set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+            pending_cache: Mutex::owned(None, owner.clone()),
+            wall_refetch_domain: Mutex::owned(None, owner.clone()),
+            set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner),
             blocks: self.shared.blocks(),
             navigation_cache_hit: AtomicBool::new(false),
         });
@@ -1282,9 +1585,11 @@ impl Interception {
                         tracing::warn!(%error, ?worker, "a worker's requests could not be paused, so it does not run");
                         return false;
                     }
+                    let owner = run.identity().owner().state_owner();
                     let state = Arc::new(PageState {
-                        routes: Arc::default(),
+                        routes: Arc::new(RouteTable::owned(owner.clone())),
                         session: Arc::clone(&session.routes),
+                        own_settings: session.own_settings.clone(),
                         pending: Arc::clone(&session.pending),
                         navigation: PendingNavigation::default(),
                         navigating: None,
@@ -1292,10 +1597,12 @@ impl Interception {
                         // wait on its Session.
                         failure: Arc::clone(&session.failure),
                         session_failure: Arc::clone(&session.failure),
-                        files: Mutex::new(None),
-                        own: Mutex::new(None),
+                        files: Mutex::owned(None, owner.clone()),
+                        own: Mutex::owned(None, owner.clone()),
                         lists_on: blocking.lists.is_some(),
                         filter_lists_off: AtomicBool::new(false),
+                        lists_version: None,
+                        scriptlets: None,
                         retrying: AtomicBool::new(false),
                         lists_blocked: AtomicU64::new(0),
                         lists_blocked_wall: AtomicU64::new(0),
@@ -1306,14 +1613,18 @@ impl Interception {
                             policy: policy.clone(),
                             blocking: blocking.clone(),
                             signing: session.signing.clone(),
+                            send_gpc_header: session.send_gpc_header,
                             caching: session.caching.clone(),
                             trace: Some(run.lists.trace.clone()),
                         },
+                        hook_blocked: Mutex::new(Vec::new()),
+                        has_hook_blocks: AtomicBool::new(false),
                         on_document: None,
-                        discovery: Mutex::new(None),
+                        discovery: Mutex::owned(None, owner.clone()),
                         caching: session.caching.clone(),
-                        pending_cache: Mutex::new(None),
-                        set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+                        pending_cache: Mutex::owned(None, owner.clone()),
+                        wall_refetch_domain: Mutex::owned(None, owner.clone()),
+                        set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner),
                         blocks: shared.blocks(),
                         navigation_cache_hit: AtomicBool::new(false),
                     });
@@ -1381,7 +1692,7 @@ impl Interception {
                 identity.settings().map(RunSettings::resolved),
                 &Values::default(),
             );
-            let (blocking, version) = self.shared.clean_up.blocking(choices, &run.lists).await;
+            let (blocking, version, _) = self.shared.clean_up.blocking(choices, &run.lists).await;
             Cosmetic::of(&blocking, version, run, &self.shared.hosts)
         })
         .await
@@ -1391,14 +1702,13 @@ impl Interception {
     /// Warns `run`, once for the Session whose side is `session`, that its
     /// `browser.block_resources`, `blocked`, blocks loads the site can see missing,
     /// since few people block images or fonts (ADRs 0047, 0117). It warns
-    /// in `standard` and `stealth`, never in `identified`; until area 8's
-    /// Access mode setting, every Session is `standard`.
+    /// in `standard` and `stealth`, never in `identified`.
     async fn warn_of_blocked_resources(
         session: &SessionInterception,
         run: &RunPowers,
         blocked: &str,
     ) {
-        if session.warned.swap(true, Ordering::Relaxed) {
+        if session.identified || session.warned.swap(true, Ordering::Relaxed) {
             return;
         }
         let session = &session.id;
@@ -1413,6 +1723,28 @@ impl Interception {
         };
         if let Err(error) = run.lists.warnings.warn(warning).await {
             tracing::warn!(%error, "the warning of `browser.block_resources` was not kept");
+        }
+    }
+
+    /// Warns `run`, once for the Session whose side is `session`, that
+    /// `filter_lists.page_scriptlets` injects Filter-list scriptlets into
+    /// each page's main world (ADR 0047, using ADR 0035's `js_injection`
+    /// warning code).
+    async fn warn_of_page_scriptlets(session: &SessionInterception, run: &RunPowers) {
+        if session.warned_scriptlets.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let warning = RunWarning {
+            code: FINGERPRINT_JS_INJECTION.to_owned(),
+            message: format!(
+                "The Session's `{}` runs Filter-list scriptlets in the page's main world, which a site can detect.",
+                FILTER_LISTS_PAGE_SCRIPTLETS.name
+            ),
+            sessions: vec![session.id.0.clone()],
+            folder: None,
+        };
+        if let Err(error) = run.lists.warnings.warn(warning).await {
+            tracing::warn!(%error, "the warning of `filter_lists.page_scriptlets` was not kept");
         }
     }
 
@@ -1477,11 +1809,12 @@ impl Interception {
     ) -> Result<EngineRequests, CallError> {
         let policy = policy_of(run.identity())?;
         let choices = clean_up::choices(run.identity().settings().map(RunSettings::resolved), own);
-        let (blocking, _) = self.shared.clean_up.blocking(choices, &run.lists).await;
+        let (blocking, _, _) = self.shared.clean_up.blocking(choices, &run.lists).await;
         Ok(EngineRequests {
             policy,
             blocking,
             signing: session.signing.clone(),
+            send_gpc_header: session.send_gpc_header,
             caching: session.caching.clone(),
             trace: Some(run.lists.trace.clone()),
         })
@@ -1560,6 +1893,12 @@ impl PageInterception {
             .map_or(0, |state| state.lists_blocked.load(Ordering::Acquire))
     }
 
+    /// The Clean-up rules version digest held by its page when Filter lists
+    /// are on; `None` when no Filter list is on.
+    pub(crate) fn blocking_version(&self) -> Option<String> {
+        self.held()?.lists_version.clone()
+    }
+
     /// Resets the main-frame cache-hit flag before starting a new navigation.
     pub(crate) fn clear_navigation_cache_hit(&self) {
         if let Some(state) = self.held() {
@@ -1587,9 +1926,37 @@ impl PageInterception {
                 pending.head.headers.push(("set-cookie".to_owned(), value));
             }
             caching
-                .store(&pending.request, &pending.head, pending.body)
+                .store_scoped(
+                    &pending.request,
+                    &pending.head,
+                    pending.body,
+                    &pending.scope,
+                )
                 .await;
         }
+    }
+
+    /// Marks the pending main-frame navigation cache entry as fetched under
+    /// `wall.domains` for `domain` (ADR 0052:123), preserving a stricter
+    /// `wall_refetch` tag if already set.
+    pub(crate) fn tag_pending_cache_wall(&self, domain: &str) {
+        if let Some(state) = self.held()
+            && let Some(pending) = lock(&state.pending_cache).as_mut()
+            && !pending.scope.wall_refetch
+        {
+            pending.scope = goodfetch_engine::response_cache::EntryScope::wall(domain);
+        }
+    }
+
+    /// Bypasses Response cache reads and tags stored responses as
+    /// `EntryScope::wall_refetch(domain)` for the lifetime of the returned
+    /// guard (ADR 0052:123).
+    pub(crate) fn wall_refetch(&self, domain: &str) -> WallRefetchGuard {
+        let state = self.held().cloned();
+        if let Some(state) = &state {
+            *lock(&state.wall_refetch_domain) = Some(domain.to_owned());
+        }
+        WallRefetchGuard(state)
     }
 
     /// Drops any main-frame navigation response held in memory when Block
@@ -1625,6 +1992,27 @@ impl PageInterception {
     /// lists is on.
     pub(crate) fn cosmetic(&self) -> Option<Cosmetic> {
         self.held()?.cosmetic.clone()
+    }
+
+    /// When `filter_lists.page_scriptlets` is enabled on this page, installs
+    /// the `+js(...)` scriptlets matching `url` (ADR 0047), replacing any
+    /// prior host's scriptlet. Called before `Page.navigate` and on every
+    /// intercepted main-frame navigation (redirects, reloads, back/forward,
+    /// and link clicks) so cross-host navigations evaluate the target host's
+    /// scriptlets.
+    pub(crate) async fn prepare_page_scriptlets(
+        &self,
+        cdp: &CdpPage,
+        url: &str,
+    ) -> Option<AppliedScriptlets> {
+        let state = self.held()?;
+        state.prepare_page_scriptlets(cdp, url).await
+    }
+
+    /// Takes the scriptlets most recently applied by interception or
+    /// navigation preparation, together with the URL they matched.
+    pub(crate) fn take_pending_scriptlets(&self) -> Option<(String, AppliedScriptlets)> {
+        self.held()?.take_pending_scriptlets()
     }
 
     /// Steps 3 to 8 of its page's pipeline, for a request the engine sends
@@ -1681,6 +2069,21 @@ impl PageInterception {
             });
         }
         OwnFetchSent(state)
+    }
+
+    /// Registers a glob URL pattern blocked by a Hook on this page (ADR 0088,
+    /// issue 954). Matching non-navigation requests fail as `BlockedByClient`.
+    ///
+    /// # Errors
+    ///
+    /// `pattern_unsupported` if `glob` is not a valid URL pattern, or `closed`
+    /// if the page has closed.
+    pub(crate) fn block_url(&self, glob: &str) -> Result<(), CallError> {
+        let pattern = UrlPattern::glob(glob)?;
+        let state = self.held().ok_or_else(|| closed(Scope::Page(self)))?;
+        lock(&state.hook_blocked).push(pattern);
+        state.has_hook_blocks.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Judges whether the `javascript:` URL `url` may run in its page's
@@ -1765,14 +2168,28 @@ impl PageInterception {
     }
 }
 
+/// Clears the page's active Wall refetch cache-bypass flag when dropped
+/// (ADR 0052:123).
+pub(crate) struct WallRefetchGuard(Option<Arc<PageState>>);
+
+impl Drop for WallRefetchGuard {
+    fn drop(&mut self) {
+        if let Some(state) = &self.0 {
+            *lock(&state.wall_refetch_domain) = None;
+        }
+    }
+}
+
 /// The main frame of a page loading `file:` URLs for a navigation call,
 /// until it goes.
 pub(crate) struct FilesAllowed(Option<Arc<PageState>>);
 
 impl Drop for FilesAllowed {
     fn drop(&mut self) {
-        if let Some(state) = &self.0 {
-            *lock(&state.files) = None;
+        if let Some(state) = &self.0
+            && let Some(mut files) = state.files.lock_on_drop()
+        {
+            *files = None;
         }
     }
 }
@@ -1783,8 +2200,10 @@ pub(crate) struct OwnFetchSent(Option<Arc<PageState>>);
 
 impl Drop for OwnFetchSent {
     fn drop(&mut self) {
-        if let Some(state) = &self.0 {
-            *lock(&state.own) = None;
+        if let Some(state) = &self.0
+            && let Some(mut own) = state.own.lock_on_drop()
+        {
+            *own = None;
         }
     }
 }
@@ -1794,8 +2213,10 @@ pub(crate) struct DiscoveryArmed(Option<Arc<PageState>>);
 
 impl Drop for DiscoveryArmed {
     fn drop(&mut self) {
-        if let Some(state) = &self.0 {
-            *lock(&state.discovery) = None;
+        if let Some(state) = &self.0
+            && let Some(mut discovery) = state.discovery.lock_on_drop()
+        {
+            *discovery = None;
         }
     }
 }

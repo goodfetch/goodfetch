@@ -46,12 +46,7 @@ fn session(id: &str) -> SessionId {
 }
 
 fn kept_count(sessions: &SessionTransports) -> usize {
-    sessions
-        .built
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .transports
-        .len()
+    sessions.built.lock().transports.len()
 }
 
 /// After the last Session holding a local source closes, the tier holds no
@@ -158,12 +153,17 @@ async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept
     let base: Arc<dyn Transport> = Arc::new(reqwest);
     let run_tier = HttpTier {
         transport: Arc::clone(&base),
-        uncached: base,
+        uncached: Arc::clone(&base),
+        site_transport: base,
+        backend: None,
         egress: cfg.egress.clone(),
         addresses,
         bridge_upstream,
         bounds: bounds.clone(),
-        redundant: Arc::new(Redundant::of(&resolved)),
+        redundant: Arc::new(Redundant::owned(
+            &resolved,
+            goodfetch_engine::sync::StateOwner::new(|| {}),
+        )),
         following: Following::of(&resolved),
         sessions: Arc::new(SessionTransports::new(cfg, presents, None)),
         jars: Arc::new(Jars::new(Clock::system())),
@@ -171,6 +171,7 @@ async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept
         session_proxy: None,
         caching: None,
         jar: None,
+        warc: None,
     };
 
     let french_id = session("s-fr");

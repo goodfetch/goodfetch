@@ -74,6 +74,12 @@
         product: Product::Collie,
     },
     Namespace {
+        name: "identity",
+        spelled: "identity",
+        about: "Calls the catalog's `identity` operations",
+        product: Product::Collie,
+    },
+    Namespace {
         name: "signing_key",
         spelled: "signing-key",
         about: "Calls the catalog's `signing_key` operations",
@@ -125,6 +131,18 @@
         name: "usage",
         spelled: "usage",
         about: "Calls the catalog's `usage` operations",
+        product: Product::Collie,
+    },
+    Namespace {
+        name: "group",
+        spelled: "group",
+        about: "Calls the catalog's `group` operations",
+        product: Product::Collie,
+    },
+    Namespace {
+        name: "plugin",
+        spelled: "plugin",
+        about: "Calls the catalog's `plugin` operations",
         product: Product::Collie,
     },
     Namespace {

@@ -12,14 +12,12 @@
 //! cookie for every site of `.com`; and it is bounded as a browser's is
 //! (STYLE.md, bounded memory), a `Set-Cookie` past [`MAX_SIZE`] bytes or
 //! past [`MAX_COOKIES`] kept being dropped.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a jar and the table of jars are each read or written in one step, never across an `.await` or under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use cookie_store::{Cookie, RawCookie};
 use goodfetch_engine::clock::Clock;
@@ -70,11 +68,7 @@ pub(crate) struct Jar {
 impl fmt::Debug for Jar {
     /// How many cookies it holds, never one of them (STYLE.md, secrets).
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let held = self
-            .cookies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len();
+        let held = self.cookies.lock().len();
         formatter
             .debug_struct("Jar")
             .field("cookies", &held)
@@ -96,7 +90,7 @@ impl Jar {
     /// longest path first, then by name; none when none matches.
     pub(crate) fn cookie(&self, url: &Url) -> Option<String> {
         let now = now_nanos(&self.clock);
-        let jar = self.cookies.lock().unwrap_or_else(PoisonError::into_inner);
+        let jar = self.cookies.lock();
         let mut matching: Vec<(usize, &str, &str)> = jar
             .values()
             .filter(|stored| !stored.is_expired(now) && stored.cookie.matches(url))
@@ -123,7 +117,7 @@ impl Jar {
     /// check reads [`Self::clock`].
     pub(crate) fn keep(&self, url: &Url, headers: &Headers) {
         let now = now_nanos(&self.clock);
-        let mut jar = self.cookies.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut jar = self.cookies.lock();
         for value in headers.all("set-cookie") {
             if value.len() > MAX_SIZE {
                 continue;
@@ -237,7 +231,6 @@ impl Jars {
         Arc::clone(
             self.by_session
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
                 .entry(session.clone())
                 .or_insert_with(|| Arc::new(Jar::new(self.clock))),
         )
@@ -245,10 +238,7 @@ impl Jars {
 
     /// Drops the jar of `session`, retired: its cookies end with it.
     pub(crate) fn forget(&self, session: &SessionId) {
-        self.by_session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(session);
+        self.by_session.lock().remove(session);
     }
 }
 

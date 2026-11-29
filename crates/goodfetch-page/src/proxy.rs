@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use data_encoding::BASE64;
 
-use tokio::sync::Mutex;
+use crate::sync::AsyncMutex as Mutex;
 use tokio::time::Instant;
 
 use goodfetch_engine::clock::Clock;
@@ -44,10 +44,9 @@ use goodfetch_engine::http_client;
 use goodfetch_engine::ledger::RunCharging;
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::politeness::RunPoliteness;
-use goodfetch_engine::run::secret_error;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::ReportWarnings;
-use goodfetch_engine::secrets::{Purpose, RunSecrets};
+use goodfetch_engine::secrets::{Purpose, RunSecrets, secret_error};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallError, named};
 use goodfetch_protocol::catalog::Setting;
@@ -619,6 +618,53 @@ impl SessionProxy {
         })
     }
 
+    /// Whether this proxy keeps a stable exit address across a refetch
+    /// (ADR 0052): true for a fixed proxy (`proxy.server`), a `list` provider
+    /// server, or a hosted provider within its sticky lifetime; false once a
+    /// sticky lifetime has elapsed or when a hosted provider gives no sticky
+    /// session.
+    pub(crate) fn keeps_exit(&self) -> bool {
+        let Some(provided) = &self.provided else {
+            return true;
+        };
+        match provided.chosen.lifetime {
+            Some(lifetime) => {
+                provided
+                    .clock
+                    .now()
+                    .saturating_duration_since(provided.opened)
+                    <= lifetime
+            }
+            None => provided.driver.name() == "list",
+        }
+    }
+
+    /// Returns the non-secret proxy binding metadata carried by a Saved
+    /// identity (ADR 0035): server URL without credentials, plus provider,
+    /// country and kind when chosen through a Proxy provider.
+    pub(crate) fn binding(&self) -> goodfetch_protocol::session_export::SavedProxyBinding {
+        match &self.provided {
+            Some(provided) => goodfetch_protocol::session_export::SavedProxyBinding {
+                server: Some(self.server.to_string()),
+                provider: Some(provided.driver.name().to_owned()),
+                country: provided
+                    .chosen
+                    .country
+                    .as_ref()
+                    .map(|code| code.as_str().to_owned()),
+                kind: Some(provided.chosen.kind),
+                sticky_session: None,
+            },
+            None => goodfetch_protocol::session_export::SavedProxyBinding {
+                server: Some(self.server.to_string()),
+                provider: None,
+                country: None,
+                kind: None,
+                sticky_session: None,
+            },
+        }
+    }
+
     /// Hands its Run's report, through `warnings`, a warning, once, when the
     /// Session `session` outlived its provider's sticky lifetime, so its
     /// exit may have changed (`proxy_exit_may_change`).
@@ -973,8 +1019,6 @@ where
     Ok(addresses)
 }
 
-/// `proxy_relay_unavailable` for the relay to `server`, which could not
-/// open for `error`: the engine's own failure, never the proxy's.
 fn relay_unavailable(server: &ProxyServer, error: &std::io::Error) -> CallError {
     CallError::new(
         &PROXY_RELAY_UNAVAILABLE,
@@ -986,8 +1030,6 @@ fn relay_unavailable(server: &ProxyServer, error: &std::io::Error) -> CallError 
     )
 }
 
-/// `proxy_unavailable` for `server`, met by a request to `url`, or by the
-/// Session's open when none.
 fn unavailable(server: &ProxyServer, url: Option<&str>, error: &str) -> CallError {
     CallError::new(
         &PROXY_UNAVAILABLE,

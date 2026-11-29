@@ -76,6 +76,8 @@ use goodfetch_protocol::live_view::{CHANNEL_PATH, LiveViewEngineMessage, LiveVie
 use goodfetch_protocol::log::LogEvent;
 use goodfetch_protocol::model::{ModelRequest, ModelResponsePart};
 use goodfetch_protocol::page::Chunk;
+use goodfetch_protocol::plugin::net::{NetFetchParams, NetFetchResult};
+use goodfetch_protocol::plugin::spend::{UsageReportParams, UsageReportResult};
 use goodfetch_protocol::plugin::{
     PluginCancelParams, PluginHelloParams, PluginHelloResult, PluginManifest, PluginPingParams,
     PluginPingResult,
@@ -83,7 +85,7 @@ use goodfetch_protocol::plugin::{
 use goodfetch_protocol::recipe::RecipeDigestOutput;
 use goodfetch_protocol::releases::ReleasesFile;
 use goodfetch_protocol::result_document::ResultDocument;
-use goodfetch_protocol::run::RunsReindexOutput;
+use goodfetch_protocol::run::{RunsAdoptOutput, RunsReindexOutput};
 use goodfetch_protocol::setting_scopes;
 use goodfetch_protocol::settings::SettingsExplanation;
 use goodfetch_protocol::skills::SkillsInstalled;
@@ -129,18 +131,7 @@ pub(super) fn emit() -> Emitted {
         "record": { "params": generator.subschema_for::<RecordRead>() },
         "meta": generator.subschema_for::<RequestMeta>(),
     });
-    let plugin = json!({
-        "hello": {
-            "params": generator.subschema_for::<PluginHelloParams>(),
-            "result": generator.subschema_for::<PluginHelloResult>(),
-        },
-        "cancel": { "params": generator.subschema_for::<PluginCancelParams>() },
-        "ping": {
-            "params": generator.subschema_for::<PluginPingParams>(),
-            "result": generator.subschema_for::<PluginPingResult>(),
-        },
-        "manifest": generator.subschema_for::<PluginManifest>(),
-    });
+    let plugin = plugin_protocol(&mut generator);
     let outputs = outputs(&mut generator);
     let command_failed = generator.subschema_for::<CommandFailed>();
     let shared_types = json!({ "block_cause": generator.subschema_for::<BlockCause>() });
@@ -168,6 +159,8 @@ pub(super) fn emit() -> Emitted {
         .iter()
         .map(|failure| protocol_failure_entry(*failure))
         .collect();
+    let catalog = sections.into_catalog(&exit_codes, &protocol_failures);
+    extend_open_shared_types(&mut definitions, &catalog);
     Emitted {
         bundle: json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -192,8 +185,33 @@ pub(super) fn emit() -> Emitted {
             "live_view": live_view,
             "$defs": definitions,
         }),
-        catalog: sections.into_catalog(&exit_codes, &protocol_failures),
+        catalog,
     }
+}
+
+/// The Plugin protocol's calls (ADR 0033): each call's params and result,
+/// and the Plugin's manifest.
+fn plugin_protocol(generator: &mut SchemaGenerator) -> Value {
+    json!({
+        "hello": {
+            "params": generator.subschema_for::<PluginHelloParams>(),
+            "result": generator.subschema_for::<PluginHelloResult>(),
+        },
+        "cancel": { "params": generator.subschema_for::<PluginCancelParams>() },
+        "ping": {
+            "params": generator.subschema_for::<PluginPingParams>(),
+            "result": generator.subschema_for::<PluginPingResult>(),
+        },
+        "net_fetch": {
+            "params": generator.subschema_for::<NetFetchParams>(),
+            "result": generator.subschema_for::<NetFetchResult>(),
+        },
+        "usage_report": {
+            "params": generator.subschema_for::<UsageReportParams>(),
+            "result": generator.subschema_for::<UsageReportResult>(),
+        },
+        "manifest": generator.subschema_for::<PluginManifest>(),
+    })
 }
 
 /// Each registered format's name, version, storage, rule and schema.
@@ -232,11 +250,60 @@ fn outputs(generator: &mut SchemaGenerator) -> Value {
         "doctor": generator.subschema_for::<DoctorReport>(),
         "init": generator.subschema_for::<InitResult>(),
         "init.deploy": generator.subschema_for::<InitDeployResult>(),
+        "plugin.test": generator.subschema_for::<ResultDocument>(),
         "recipe.digest": generator.subschema_for::<RecipeDigestOutput>(),
+        "runs.adopt": generator.subschema_for::<RunsAdoptOutput>(),
         "runs.reindex": generator.subschema_for::<RunsReindexOutput>(),
         "skill.install": generator.subschema_for::<SkillsInstalled>(),
         "upgrade-files": generator.subschema_for::<FilesUpgraded>(),
     })
+}
+
+/// Appends any Product's `shared_type_values` missing from a matching open
+/// string-value union in `definitions` (ADR 0095): e.g. `NotificationEvent`'s
+/// Rust `JsonSchema` lists Collie's values alone to avoid a `notifications ->
+/// foxhound` module edge, while the committed bundle holds every Product's
+/// values and Collie's projection filters them back down via
+/// `shared_values::with_own_values`.
+fn extend_open_shared_types(definitions: &mut serde_json::Map<String, Value>, catalog: &Value) {
+    let Some(values) = catalog.get("shared_type_values").and_then(Value::as_array) else {
+        return;
+    };
+    for entry in values {
+        let (Some(shared_type), Some(name), Some(description)) = (
+            entry.get("type").and_then(Value::as_str),
+            entry.get("name").and_then(Value::as_str),
+            entry.get("description").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let definition = super::pascal(shared_type);
+        let Some(schema) = definitions.get_mut(&definition) else {
+            continue;
+        };
+        if schema.get("open").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(members) = schema.get_mut("oneOf").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if !members
+            .iter()
+            .all(|member| member.get("const").is_some_and(Value::is_string))
+        {
+            continue;
+        }
+        let present = members
+            .iter()
+            .any(|member| member.get("const").and_then(Value::as_str) == Some(name));
+        if !present {
+            members.push(json!({
+                "type": "string",
+                "const": name,
+                "description": description,
+            }));
+        }
+    }
 }
 
 /// Adds `_meta`, the request's Trace context and raw mark, to the params type `params`

@@ -14,13 +14,15 @@ use goodfetch_protocol::plugin::extractor::{
     ExtractContentResult, ExtractHandlerFailedDetails, ExtractorUnavailableDetails,
     is_metadata_key,
 };
+use goodfetch_protocol::run::PluginConfinement;
 use url::Url;
 
-use super::{Accounts, Failure, PluginCall, Primitive};
+use super::{Accounts, Failure, PluginCall, Primitive, call_sdk_handler};
 use crate::call_error::{CallError, named};
+use crate::client::Client;
 use crate::clock::Clock;
 use crate::deadline::Deadline;
-use crate::plugin_host::instance::{CallFailure, PluginInstance};
+use crate::plugin_host::instance::{CallFailure, CallOptions, PluginInstance};
 use crate::wire::Received;
 
 /// What every Extractor implementation fills: the one primitive of its
@@ -34,6 +36,19 @@ pub trait ExtractPrimitives: Send + Sync {
         &'call self,
         params: &'call ExtractContentParams,
     ) -> BoxFuture<'call, Result<Received, CallFailure>>;
+
+    /// Answers `extract.content` for `params` under `deadline` directly
+    /// when the implementation enforces deadlines itself (such as a process
+    /// Plugin sending `$/cancel`). Defaults to delegating to
+    /// [`Self::content`] while the driver enforces `deadline`.
+    fn content_under<'call>(
+        &'call self,
+        params: &'call ExtractContentParams,
+        deadline: &'call Deadline,
+    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
+        let _ = (params, deadline);
+        None
+    }
 }
 
 /// An Extractor a process Plugin implements, through its instance.
@@ -41,13 +56,31 @@ pub trait ExtractPrimitives: Send + Sync {
 pub struct ProcessExtractor {
     name: String,
     instance: PluginInstance,
+    confinement: PluginConfinement,
 }
 
 impl ProcessExtractor {
     /// The Extractor `name`, which `instance` answers for.
     #[must_use]
     pub fn new(name: String, instance: PluginInstance) -> Self {
-        Self { name, instance }
+        Self {
+            name,
+            instance,
+            confinement: PluginConfinement::Full,
+        }
+    }
+
+    /// Records how this Extractor instance was confined (`full` or `reduced`).
+    #[must_use]
+    pub const fn with_confinement(mut self, confinement: PluginConfinement) -> Self {
+        self.confinement = confinement;
+        self
+    }
+
+    /// How this process Extractor instance was confined.
+    #[must_use]
+    pub const fn confinement(&self) -> PluginConfinement {
+        self.confinement
     }
 }
 
@@ -61,6 +94,148 @@ impl ExtractPrimitives for ProcessExtractor {
         params: &'call ExtractContentParams,
     ) -> BoxFuture<'call, Result<Received, CallFailure>> {
         Box::pin(self.instance.call(EXTRACT_CONTENT, params))
+    }
+
+    fn content_under<'call>(
+        &'call self,
+        params: &'call ExtractContentParams,
+        deadline: &'call Deadline,
+    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
+        Some(Box::pin(self.instance.call_under(
+            EXTRACT_CONTENT,
+            params,
+            CallOptions::read(deadline.clone()),
+        )))
+    }
+}
+
+/// An Extractor implemented by an SDK handler on the Run's owning Connection
+/// (ADR 0104): sends `extract.content` with `handler` naming it, cancels with
+/// `$/cancel` if the deadline passes, and returns the raw reply without
+/// copying (ADR 0140's E1).
+#[derive(Clone, Debug)]
+pub struct SdkExtractor {
+    name: String,
+    client: Client,
+    clock: Clock,
+}
+
+impl SdkExtractor {
+    /// The SDK-handler Extractor `name` served by `client`, timed on `clock`.
+    #[must_use]
+    pub fn new(name: String, client: Client, clock: Clock) -> Self {
+        Self {
+            name,
+            client,
+            clock,
+        }
+    }
+
+    async fn call_client(
+        &self,
+        params: &ExtractContentParams,
+        deadline: Option<&Deadline>,
+    ) -> Result<Received, CallFailure> {
+        let wire_params = ExtractContentParams {
+            url: params.url.clone(),
+            html: params.html.clone(),
+            handler: Some(self.name.clone()),
+        };
+        call_sdk_handler(
+            &self.client,
+            &self.clock,
+            EXTRACT_CONTENT,
+            &wire_params,
+            (deadline.map(|d| (d, WaitedFor::PLUGIN_ANSWER)), None),
+            || unavailable(&self.name),
+            (
+                EXTRACT_HANDLER_FAILED.name,
+                &[
+                    ("extractor", &self.name),
+                    ("handler", &self.name),
+                    ("url", &params.url),
+                ],
+            ),
+        )
+        .await
+    }
+}
+
+impl ExtractPrimitives for SdkExtractor {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn content<'call>(
+        &'call self,
+        params: &'call ExtractContentParams,
+    ) -> BoxFuture<'call, Result<Received, CallFailure>> {
+        Box::pin(self.call_client(params, None))
+    }
+
+    fn content_under<'call>(
+        &'call self,
+        params: &'call ExtractContentParams,
+        deadline: &'call Deadline,
+    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
+        Some(Box::pin(self.call_client(params, Some(deadline))))
+    }
+}
+
+/// An Extractor resolved for a Run: either a confined process Plugin or an
+/// unconfined SDK handler on the Run's owning Connection.
+#[derive(Clone, Debug)]
+pub enum RunExtractor {
+    /// A confined process Plugin instance.
+    Process(ProcessExtractor),
+    /// An unconfined SDK handler served by the Run's owning Client.
+    Sdk(SdkExtractor),
+}
+
+impl RunExtractor {
+    /// Whether this Extractor runs as an unconfined SDK handler.
+    #[must_use]
+    pub const fn is_sdk_handler(&self) -> bool {
+        matches!(self, Self::Sdk(_))
+    }
+
+    /// How this Extractor is confined (`full`, `reduced` or `unconfined`).
+    #[must_use]
+    pub const fn confinement(&self) -> PluginConfinement {
+        match self {
+            Self::Process(extractor) => extractor.confinement(),
+            Self::Sdk(_) => PluginConfinement::Unconfined,
+        }
+    }
+}
+
+impl ExtractPrimitives for RunExtractor {
+    fn name(&self) -> &str {
+        match self {
+            Self::Process(extractor) => extractor.name(),
+            Self::Sdk(extractor) => extractor.name(),
+        }
+    }
+
+    fn content<'call>(
+        &'call self,
+        params: &'call ExtractContentParams,
+    ) -> BoxFuture<'call, Result<Received, CallFailure>> {
+        match self {
+            Self::Process(extractor) => extractor.content(params),
+            Self::Sdk(extractor) => extractor.content(params),
+        }
+    }
+
+    fn content_under<'call>(
+        &'call self,
+        params: &'call ExtractContentParams,
+        deadline: &'call Deadline,
+    ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
+        match self {
+            Self::Process(extractor) => extractor.content_under(params, deadline),
+            Self::Sdk(extractor) => extractor.content_under(params, deadline),
+        }
     }
 }
 
@@ -130,18 +305,25 @@ impl<'a> ExtractorDriver<'a> {
         let params = ExtractContentParams {
             url: url.as_str().to_owned(),
             html,
+            handler: None,
         };
         let handler_failed = || self.handler_failed(url);
-        let received = self
-            .deadline
-            .within(
-                self.clock,
-                WaitedFor::PLUGIN_ANSWER,
-                self.implementation.content(&params),
-            )
-            .await
-            .map_err(Failure::DeadlineExceeded)?
-            .map_err(|failure| Failure::of(failure, handler_failed))?;
+        let received =
+            if let Some(under) = self.implementation.content_under(&params, self.deadline) {
+                under
+                    .await
+                    .map_err(|failure| Failure::of(failure, handler_failed))?
+            } else {
+                self.deadline
+                    .within(
+                        self.clock,
+                        WaitedFor::PLUGIN_ANSWER,
+                        self.implementation.content(&params),
+                    )
+                    .await
+                    .map_err(Failure::DeadlineExceeded)?
+                    .map_err(|failure| Failure::of(failure, handler_failed))?
+            };
         let result = received.read::<ExtractContentResult>().map_err(|error| {
             tracing::warn!(
                 extractor = self.implementation.name(),
@@ -174,6 +356,10 @@ impl<'a> ExtractorDriver<'a> {
             &ExtractHandlerFailedDetails {
                 extractor: extractor.to_owned(),
                 url: url.as_str().to_owned(),
+                handler: None,
+                exception_type: None,
+                exception_message: None,
+                exception_stack: None,
             },
         )
     }

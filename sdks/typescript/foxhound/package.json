@@ -3,10 +3,14 @@
   "version": "0.0.0",
   "private": true,
   "description": "Foxhound's TypeScript SDK, built on the Collie client package (ADR 0095).",
+  "bin": {
+    "goodfetch-foxhound": "./src/bin.ts"
+  },
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
     "./generated": "./src/generated/index.ts",
+    "./mcp-tools": "./src/generated/mcp-tools.ts",
     "./testing": "./src/testing.ts"
   },
   "scripts": {

@@ -1,5 +1,8 @@
 //! `crawl.start` and Foxhound's crawl contribution (ADRs 0028, 0087, 0093
 //! and 0102): the start resolves the Run's settings, refused before the Run
+//!
+//! Size: one concern, wiring `crawl.start` (both standalone and Partitioned
+//! crawl member starts) into Foxhound's crawl contribution and `CrawlRuntime`.
 //! begins, begins a crawl's Run through the engine's Runs, its scope and
 //! bounds recorded and each seed admitted by the Frontier, under the Run's
 //! domain policy (`setting_invalid` for an entry that is no host), as its first work items,
@@ -33,8 +36,12 @@
 //! by its handler or a Hook, or on an engine that is no Daemon, with
 //! `detach_unsupported`, before the Run begins; a code-free crawl started
 //! detached on a Daemon outlives its Connection.
+//!
+//! Size: one concern — `crawl.start`'s admission, settings/schema validation,
+//! Checkpoint resume, and handoff into the crawl delivery loop.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use goodfetch_dataset::{Began, Datasets};
@@ -42,15 +49,21 @@ use goodfetch_engine::admission::Keys;
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::run::{
-    InProgram, StartLimits, checkpoint_interval, client_start, resume_run, run_error, run_id,
-    run_layer, settings_error, start_error,
+    InProgram, ResumeSource, StartLimits, checkpoint_interval, client_start, resume_run, run_error,
+    run_id, run_layer, settings_error, start_error,
 };
-use goodfetch_engine::runs::{Driving, EndedBy, Initialize, RunError, Start, Started};
+use goodfetch_engine::runs::{
+    CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, RunError, Start, StartError,
+    Started,
+};
 use goodfetch_engine::settings::{Opening, Resolved, RunSettings};
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_fetch_tier::FetchTiers;
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::foxhound::continuous::{
+    CRAWL_CONTINUOUS, CRAWL_SYNDICATION_WEBSUB_MODE, WEBSUB_LISTENER_REQUIRED, WebSubMode,
+};
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_KEEP_ALIVE, CRAWL_SERVE, CRAWL_START, CrawlStartParams, CrawlStarted, LabelDeclaration,
     Seed,
@@ -62,6 +75,8 @@ use goodfetch_protocol::foxhound::hook::CrawlHookDeclaration;
 use goodfetch_protocol::foxhound::settings::{
     FEATURE_SWITCHED_OFF, PROVENANCE_LOG, SWITCHED_OFF_FEATURES,
 };
+use goodfetch_protocol::http_listener::PUBLIC_URL as HTTP_LISTENER_PUBLIC_URL;
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::warning::PERSONAL_DATA_NOTICE as PERSONAL_DATA_WARNING;
 use goodfetch_protocol::run::{
     Lifecycle, RUN_NOT_FOUND, RunDetails, RunId, RunKind, RunParams, RunReport, RunStarted,
@@ -81,6 +96,7 @@ use crate::hooks;
 use crate::invariants::Invariants;
 use crate::labels;
 use crate::outcomes;
+use crate::partition::{MembershipWriter, PartitionRouter, PartitionStartOptions};
 use crate::policy::domain_policy;
 use crate::push;
 use crate::redeclare::Redeclared;
@@ -91,6 +107,453 @@ use crate::servable;
 use crate::serving::Crawls;
 use crate::tier_choice::{self, TierChoices};
 use crate::work_items::{self, CheckedSeed};
+
+/// Shared runtime handle for Foxhound's crawl contribution, allowing
+/// `goodfetch-partitioned-crawl` to start Partition Runs, route forwarded links
+/// through Run-state admission, flush Run-state batches before handoff, and
+/// re-attach Partition routers on resume (ADRs 0054, 0087 and 0140).
+#[derive(Clone)]
+pub struct CrawlRuntime {
+    crawls: Crawls,
+    tiers: FetchTiers,
+    sinks: Sinks,
+    redeclared: Redeclared,
+    pages: code_free::Pages,
+}
+
+impl Default for CrawlRuntime {
+    fn default() -> Self {
+        Self::new(FetchTiers::new(), Sinks::new())
+    }
+}
+
+impl CrawlRuntime {
+    /// Creates a new crawl runtime bound to `tiers` and `sinks`.
+    #[must_use]
+    pub fn new(tiers: FetchTiers, sinks: Sinks) -> Self {
+        Self {
+            crawls: Crawls::default(),
+            tiers,
+            sinks,
+            redeclared: Redeclared::default(),
+            pages: code_free::Pages::default(),
+        }
+    }
+
+    /// Starts one Partition Run of a Partitioned crawl with its own
+    /// [`PartitionStartOptions`] (`extra_limit_scopes`, `PartitionRouter`,
+    /// membership persistence hook, and optional empty initial seeds).
+    ///
+    /// # Errors
+    ///
+    /// Any start refusal from `crawl.start`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before it resolves may leave the Partition Run
+    /// partially initialized or already started on the engine.
+    pub async fn start_partition(
+        &self,
+        params: CrawlStartParams,
+        initial_seeds: Vec<Seed>,
+        options: PartitionStartOptions,
+        context: CallContext,
+    ) -> Result<RunStarted, CallError> {
+        Box::pin(start_with_options(
+            params,
+            Some(initial_seeds),
+            Some(options),
+            context,
+            self.crawls.clone(),
+            (self.tiers.clone(), self.sinks),
+            self.redeclared.clone(),
+            self.pages.clone(),
+        ))
+        .await
+        .map(|started| started.started)
+    }
+
+    /// Admits links forwarded from another Partition through this Partition's
+    /// Run-state admission with its Run invariants (one actor round trip,
+    /// deduplicated by its Frontier; ADR 0140, F3).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live on this engine, or any
+    /// admission error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may still leave queued seeds admitted by the live
+    /// Run-state actor.
+    pub async fn admit_forwarded(
+        &self,
+        run_id: &RunId,
+        seeds: Vec<Seed>,
+    ) -> Result<usize, CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(CallError::new(
+                &RUN_NOT_FOUND,
+                format!("Partition Run `{run_id}` is not live on this Group member."),
+                &RunDetails {
+                    run_id: run_id.clone(),
+                    path: None,
+                },
+            ));
+        };
+        let count = seeds.len();
+        match live.asking.seeds(seeds, None).await {
+            Ok(Some(Some(Ok(_)))) => Ok(count),
+            Ok(Some(Some(Err(refused)))) => Err(refused),
+            Ok(Some(None) | None) => Ok(0),
+            Err(error) => Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("failed to admit forwarded links into `{run_id}`: {error}"),
+            )),
+        }
+    }
+
+    /// Flushes the current Run-state batch of live Partition `run_id` (required
+    /// before a Partition handoff, 2026-11-07 Foxhound refactor amendment).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when not live, or a run-state flush error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for the seal confirmation; the seal
+    /// request already sent to the Run-state actor may still complete.
+    pub async fn flush_run_state(&self, run_id: &RunId) -> Result<(), CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(CallError::new(
+                &RUN_NOT_FOUND,
+                format!("Partition Run `{run_id}` is not live on this Group member."),
+                &RunDetails {
+                    run_id: run_id.clone(),
+                    path: None,
+                },
+            ));
+        };
+        live.run.state.seal().await.map_err(|error| {
+            CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("failed to flush Run state for `{run_id}`: {error}"),
+            )
+        })
+    }
+
+    /// Registers `router` for `run_id` so resuming `run_id` re-attaches it.
+    pub fn register_router(&self, run_id: RunId, router: Arc<dyn PartitionRouter>) {
+        self.crawls.register_router(run_id, router);
+    }
+
+    /// Returns the current run epoch of live Partition `run_id`, if live.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs only a read lookup.
+    pub async fn live_run_epoch(&self, run_id: &RunId) -> Option<u64> {
+        self.crawls
+            .live(run_id)
+            .await
+            .map(|live| live.run.state.epoch())
+    }
+
+    /// Returns the run folder of live Partition `run_id`, if live.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs only a read lookup.
+    pub async fn live_folder(&self, run_id: &RunId) -> Option<std::path::PathBuf> {
+        self.crawls
+            .live(run_id)
+            .await
+            .map(|live| live.run.identity.folder().to_path_buf())
+    }
+
+    /// Returns whether Partition `run_id` is currently live on this engine.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs only a read lookup.
+    pub async fn is_live(&self, run_id: &RunId) -> bool {
+        self.crawls.live(run_id).await.is_some()
+    }
+
+    /// Synchronously fences `domains` on live Partition `run_id` so no new
+    /// request for them is admitted before draining begins (ADR 0054).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for acknowledgement; the fence command
+    /// already queued on the Partition actor may still take effect.
+    pub async fn fence_domains(
+        &self,
+        run_id: &RunId,
+        domains: Vec<String>,
+    ) -> Result<(), CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(CallError::new(
+                &RUN_NOT_FOUND,
+                format!("Partition Run `{run_id}` is not live on this Group member."),
+                &RunDetails {
+                    run_id: run_id.clone(),
+                    path: None,
+                },
+            ));
+        };
+        live.asking.fence_domains(domains).await.map_err(|error| {
+            CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("failed to fence domains on `{run_id}`: {error}"),
+            )
+        })
+    }
+
+    /// Fences `domains` on live Partition `run_id`, waits for their in-flight
+    /// requests to end, seals the current Run-state batch, extracts their
+    /// pending URLs, seen fingerprints and per-domain state, and removes them
+    /// from `run_id` (ADR 0054 and ADR 0142).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe: dropping the future after the command is sent may
+    /// leave the domains fenced or already drained without returning their
+    /// handoff snapshots to the caller.
+    pub async fn fence_and_drain_domains(
+        &self,
+        run_id: &RunId,
+        domains: Vec<String>,
+    ) -> Result<Vec<crate::partition::DomainHandoffSnapshot>, CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(CallError::new(
+                &RUN_NOT_FOUND,
+                format!("Partition Run `{run_id}` is not live on this Group member."),
+                &RunDetails {
+                    run_id: run_id.clone(),
+                    path: None,
+                },
+            ));
+        };
+        live.asking
+            .fence_and_drain_domains(domains)
+            .await
+            .map_err(|error| {
+                CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    format!("failed to drain domains on `{run_id}`: {error}"),
+                )
+            })
+    }
+
+    /// Seals the open Run-state batch on live Partition `run_id` and returns
+    /// every distinct domain key currently held in memory or persisted in its
+    /// run file (ADRs 0054 and 0142).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for the domain list; the seal already
+    /// queued on the Partition actor may still complete.
+    pub async fn seal_and_list_domains(&self, run_id: &RunId) -> Result<Vec<String>, CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(CallError::new(
+                &RUN_NOT_FOUND,
+                format!("Partition Run `{run_id}` is not live on this Group member."),
+                &RunDetails {
+                    run_id: run_id.clone(),
+                    path: None,
+                },
+            ));
+        };
+        live.asking.seal_and_list_domains().await.map_err(|error| {
+            CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("failed to list domains on `{run_id}`: {error}"),
+            )
+        })
+    }
+
+    /// Fences incoming `domains` on live Partition `run_id` until their
+    /// handoff is acknowledged (ADR 0054).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for acknowledgement; the hold command
+    /// already queued on the Partition actor may still take effect.
+    pub async fn hold_incoming_domains(
+        &self,
+        run_id: &RunId,
+        domains: Vec<String>,
+    ) -> Result<(), CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(CallError::new(
+                &RUN_NOT_FOUND,
+                format!("Partition Run `{run_id}` is not live on this Group member."),
+                &RunDetails {
+                    run_id: run_id.clone(),
+                    path: None,
+                },
+            ));
+        };
+        live.asking
+            .hold_incoming_domains(domains)
+            .await
+            .map_err(|error| {
+                CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    format!("failed to hold incoming domains on `{run_id}`: {error}"),
+                )
+            })
+    }
+
+    /// Installs one moving domain's pending URLs, seen fingerprints and
+    /// per-domain state on live Partition `run_id` while keeping the domain
+    /// fenced until unfenced after acknowledgement (ADR 0054).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for the count; the queued install
+    /// command may still commit the domain snapshot on the Partition actor.
+    pub async fn install_domain_handoff(
+        &self,
+        run_id: &RunId,
+        snapshot: crate::partition::DomainHandoffSnapshot,
+    ) -> Result<usize, CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(CallError::new(
+                &RUN_NOT_FOUND,
+                format!("Partition Run `{run_id}` is not live on this Group member."),
+                &RunDetails {
+                    run_id: run_id.clone(),
+                    path: None,
+                },
+            ));
+        };
+        live.asking
+            .install_domain_handoff(snapshot)
+            .await
+            .map_err(|error| {
+                CallError::protocol(
+                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                    format!("failed to install domain handoff on `{run_id}`: {error}"),
+                )
+            })
+    }
+
+    /// Lifts the handoff fence on `domains` on live Partition `run_id` once
+    /// the handoff has been acknowledged (ADR 0054).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for acknowledgement; the queued
+    /// unfence command may still lift the fence on the Partition actor.
+    pub async fn unfence_domains(
+        &self,
+        run_id: &RunId,
+        domains: Vec<String>,
+    ) -> Result<(), CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(CallError::new(
+                &RUN_NOT_FOUND,
+                format!("Partition Run `{run_id}` is not live on this Group member."),
+                &RunDetails {
+                    run_id: run_id.clone(),
+                    path: None,
+                },
+            ));
+        };
+        live.asking.unfence_domains(domains).await.map_err(|error| {
+            CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("failed to unfence domains on `{run_id}`: {error}"),
+            )
+        })
+    }
+}
+
+async fn drive_resumed_crawl(
+    run: goodfetch_engine::runs::RunParts,
+    context: CallContext,
+    settings: RunSettings,
+    sinks: Sinks,
+    redeclared: Redeclared,
+    crawls: Crawls,
+    tiers: FetchTiers,
+) {
+    // A resumed copy probes its Sinks again (ADR 0026): one that no longer
+    // meets the Run's minimum ends it. Read the Run's declared Datasets so
+    // inherited Sinks that were inactive for undeclared Datasets stay inactive
+    // on resume (ADR 0103).
+    let declared_datasets: Option<BTreeSet<String>> = match run
+        .state
+        .read(goodfetch_dataset::Declarations::read)
+        .await
+    {
+        Ok(declarations) => Some(
+            declarations
+                .declarations()
+                .iter()
+                .map(|declaration| declaration.name.clone())
+                .collect(),
+        ),
+        Err(error) => {
+            tracing::warn!(%error, run_id = %run.identity.id(), "resumed crawl could not read declared Datasets before starting Sinks");
+            None
+        }
+    };
+    let empty_sinks = BTreeSet::new();
+    let run = match CrawlRun::started(
+        &run,
+        &context,
+        (sinks, settings.resolved()),
+        declared_datasets.as_ref(),
+        &empty_sinks,
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => {
+            redeclared.restore_delivering(run.identity.id());
+            tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Sinks were refused");
+            return;
+        }
+    };
+    let hooks = redeclared.record(run.identity.id(), &run.state).await;
+    // Boxed: the resumed delivery's future is large.
+    Box::pin(delivery::resume(
+        run,
+        context,
+        settings,
+        (crawls, tiers),
+        hooks,
+    ))
+    .await;
+}
 
 /// What Foxhound's crawl adds to the engine: `crawl.start`, `crawl.serve`,
 /// a handler's enqueue and push, the seeds added to a running crawl, the reads of
@@ -103,7 +566,15 @@ use crate::work_items::{self, CheckedSeed};
 /// deliver their Records to the Sinks of `sinks` (ADR 0026), the value of
 /// Foxhound's composition.
 pub fn contribution(tiers: FetchTiers, sinks: Sinks) -> Contribution {
-    let crawls = Crawls::default();
+    contribution_with(&CrawlRuntime::new(tiers, sinks))
+}
+
+/// Same as [`contribution`], sharing `runtime` with sibling Foxhound crates
+/// such as `goodfetch-partitioned-crawl` (ADR 0087).
+pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
+    let crawls = runtime.crawls.clone();
+    let tiers = runtime.tiers.clone();
+    let sinks = runtime.sinks;
     let starting = tiers.clone();
     let serving = crawls.clone();
     let enqueuing = crawls.clone();
@@ -111,9 +582,9 @@ pub fn contribution(tiers: FetchTiers, sinks: Sinks) -> Contribution {
     let retrying = crawls.clone();
     let resuming = crawls.clone();
     let staging = crawls.clone();
-    let redeclared = Redeclared::default();
+    let redeclared = runtime.redeclared.clone();
     let (redeclaring, redeclared_retry) = (redeclared.clone(), redeclared.clone());
-    let pages = code_free::Pages::default();
+    let pages = runtime.pages.clone();
     let [read_outcomes, read_failed_requests] = outcomes::handlers();
     let [add_seed, add_seeds] = seeding::handlers(&crawls);
     let [read_links, enqueue_links, enqueue_links_by_clicking] =
@@ -150,7 +621,9 @@ pub fn contribution(tiers: FetchTiers, sinks: Sinks) -> Contribution {
         .with_handler(read_failed_requests)
         .with_handler(retry::handler(retrying, redeclared_retry))
         .with_handler(crate::dataset_list::handler())
+        .with_handler(crate::report::handler())
         .with_run_state_tables(work_items::TABLES)
+        .with_run_state_tables(crate::warc::TABLES)
         .with_run_state_tables(labels::TABLES)
         .with_run_state_tables(code_free::TABLES)
         .with_run_state_tables(hooks::TABLES)
@@ -165,31 +638,9 @@ pub fn contribution(tiers: FetchTiers, sinks: Sinks) -> Contribution {
             Arc::new(move |run, context, settings| {
                 let (redeclared, crawls, tiers) =
                     (redeclaring.clone(), resuming.clone(), tiers.clone());
-                Box::pin(async move {
-                    // A resumed copy probes its Sinks again (ADR 0026): one
-                    // that no longer meets the Run's minimum ends it.
-                    let run =
-                        match CrawlRun::started(&run, &context, (sinks, settings.resolved()))
-                            .await
-                        {
-                            Ok(started) => started,
-                            Err(error) => {
-                                redeclared.restore_delivering(run.identity.id());
-                                tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Sinks were refused");
-                                return;
-                            }
-                        };
-                    let hooks = redeclared.record(run.identity.id(), &run.state).await;
-                    // Boxed: the resumed delivery's future is large.
-                    Box::pin(delivery::resume(
-                        run,
-                        context,
-                        settings,
-                        (crawls, tiers),
-                        hooks,
-                    ))
-                    .await;
-                })
+                Box::pin(drive_resumed_crawl(
+                    run, context, settings, sinks, redeclared, crawls, tiers,
+                ))
             }),
             DRIVING,
         )
@@ -272,21 +723,92 @@ fn seed_inputs(
     inputs
 }
 
+fn check_client_start(params: &CrawlStartParams, context: &CallContext) -> Result<(), CallError> {
+    client_start(
+        &params.tags,
+        params.detached,
+        in_program(params),
+        &params.settings,
+        context,
+    )
+}
+
 async fn start(
+    params: CrawlStartParams,
+    context: CallContext,
+    crawls: Crawls,
+    tiers_and_sinks: (FetchTiers, Sinks),
+    redeclared: Redeclared,
+    pages: code_free::Pages,
+) -> Result<CrawlStarted, CallError> {
+    Box::pin(start_with_options(
+        params,
+        None,
+        None,
+        context,
+        crawls,
+        tiers_and_sinks,
+        redeclared,
+        pages,
+    ))
+    .await
+}
+
+struct UnpackedPartitionOptions {
+    extra_limit_scopes: Vec<goodfetch_protocol::run::LimitScope>,
+    router: Option<Arc<dyn PartitionRouter>>,
+    membership_writer: Option<MembershipWriter>,
+    initial_held_domains: Vec<String>,
+}
+
+impl UnpackedPartitionOptions {
+    fn from_option(options: Option<PartitionStartOptions>) -> Self {
+        match options {
+            Some(opts) => Self {
+                extra_limit_scopes: opts.extra_limit_scopes,
+                router: Some(opts.router),
+                membership_writer: opts.membership_writer,
+                initial_held_domains: opts.initial_held_domains,
+            },
+            None => Self {
+                extra_limit_scopes: Vec::new(),
+                router: None,
+                membership_writer: None,
+                initial_held_domains: Vec::new(),
+            },
+        }
+    }
+}
+
+fn record_output_path(recording: Option<&goodfetch_protocol::run::Recording>) -> Option<String> {
+    recording
+        .filter(|r| r.mode == goodfetch_protocol::run::RecordingMode::Record)
+        .map(|r| r.path.clone())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper uniting crawl.start and Partitioned crawl member starts without duplicating validation"
+)]
+async fn start_with_options(
     mut params: CrawlStartParams,
+    override_seeds: Option<Vec<Seed>>,
+    partition_options: Option<PartitionStartOptions>,
     context: CallContext,
     crawls: Crawls,
     (tiers, sinks): (FetchTiers, Sinks),
     redeclared: Redeclared,
     pages: code_free::Pages,
 ) -> Result<CrawlStarted, CallError> {
-    let run_id = run_id(params.run_id.as_deref())?;
-    client_start(&params.tags, params.detached, in_program(&params), &context)?;
+    let (run_id, checkpoint) = parse_start_identity(&mut params)?;
+    check_client_start(&params, &context)?;
     let given = std::mem::take(&mut params.limits);
     let limits = StartLimits::checked(given, run_id.as_ref(), &context).await?;
     let work = context.runs().metrics().counted_work().clone();
     let pages = code_free::declare(&mut params, &pages, &work, &context).await?;
+    let own_sinks = run_own_sinks(&params.settings);
     let settings = opened_settings(&mut params, &context).await?;
+    check_websub_listener(settings.resolved())?;
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
     check_label_session_settings(&settings, &label_settings, &context)?;
     servable::check(settings.resolved(), &label_settings)?;
@@ -296,84 +818,164 @@ async fn start(
     labels.sends_from_login_pools(settings.resolved())?;
     let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
     FetchTiers::check(settings.resolved(), &labels.settings, &context)?;
-    sinks.check(settings.resolved(), datasets.declarations())?;
+    sinks.check(settings.resolved(), datasets.declarations(), &own_sinks)?;
+    let unpacked = UnpackedPartitionOptions::from_option(partition_options);
     let invariants = Invariants::of_settings(
         settings.resolved(),
         &params.labels,
         fragments,
         avoid_trap_links.clone(),
-    )?;
+    )?
+    .with_partition_router(unpacked.router.clone());
     let egress = domain_policy(settings.resolved())?;
-    let existing_seeds =
-        schema_unchanged(&context, run_id.as_ref(), &invariants, &datasets).await?;
-    let seeding = egress.clone();
-    // Each seed is keyed in the write that adds it, as its gate will key
-    // it, so the crawl opens with no work item to key (#2168).
+    let existing_seeds = schema_unchanged(
+        &context,
+        run_id.as_ref(),
+        checkpoint.as_deref(),
+        &invariants,
+        &datasets,
+    )
+    .await?;
     let keys = context.runs().keys(settings.resolved());
-    let seeds: Vec<Seed> = params.seeds.iter().cloned().collect();
-    let record_path = params
-        .recording
-        .as_ref()
-        .filter(|r| r.mode == goodfetch_protocol::run::RecordingMode::Record)
-        .map(|r| r.path.clone());
+    let seeds: Vec<Seed> = override_seeds.unwrap_or_else(|| params.seeds.iter().cloned().collect());
+    let record_path = record_output_path(params.recording.as_ref());
     let inputs = seed_inputs(&seeds, params.recording.as_ref());
     let replayed = open_replay(params.recording.as_ref(), settings.resolved(), &context).await?;
-    // A Run that exists goes on with its seeds admitted once (ADR 0102).
+    let (declared, opening, serving) = (params.labels, datasets.clone(), invariants.clone());
+    let crawl = CodeFreeCrawl::of(params.extraction.clone(), params.declaration.clone());
+    let hooks = params.hooks;
+    if let Some(checkpoint) = checkpoint {
+        let run_id = run_id.expect("invariant: checkpoint requires run_id, checked above");
+        return resume_from_start(
+            (&context, run_id, Some(checkpoint)),
+            (replayed, record_path, software_label(&context)),
+            (settings, limits),
+            (redeclared, &crawls),
+            (opening, declared, serving.payloads().clone(), crawl),
+            hooks,
+            existing_seeds.unwrap_or_default(),
+        )
+        .await;
+    }
     let checked = if existing_seeds.is_some() {
         Vec::new()
     } else {
         work_items::check_seeds(&invariants, seeds, &work)?
     };
-    let (declared, opening, serving) = (params.labels, datasets.clone(), invariants.clone());
     let admitted = code_free::admitted(params.extraction.as_ref(), checked);
-    let crawl = CodeFreeCrawl::of(params.extraction, params.declaration);
-    let recording = crawl.clone();
-    let hooks = params.hooks;
     let new_answers: Arc<OnceLock<Vec<Enqueued>>> = Arc::default();
-    let weakened = weakened_settings(settings.resolved(), &avoid_trap_links);
-    let started = context
-        .runs()
-        .start(Start {
-            run_id,
-            tags: params.tags,
-            kind: RunKind::Crawl,
-            needs: Product::Foxhound,
-            inputs,
-            ended_by: DRIVING.ended_by,
-            initialize: Some(initialize(
-                invariants,
-                (declared.clone(), datasets, recording, hooks.clone()),
-                keys,
-                seeding,
-                admitted,
-                Arc::clone(&new_answers),
-            )),
-            policy_version: settings.resolved().policy_version().map(str::to_owned),
-            weakened,
-            binding: None,
-            clean_up_digest: None,
-            checkpoint_interval: checkpoint_interval(settings.resolved()),
-            timeout: settings.resolved().get(&TIMEOUT_RUN),
-            settings: Some(settings.clone()),
-            detached: params.detached,
-        })
-        .await
-        .map_err(start_error)?;
-    finish_started(
+    let started = open_crawl_run(
+        &context,
+        (run_id, params.tags, inputs, params.detached),
+        &settings,
+        &avoid_trap_links,
+        initialize(
+            invariants,
+            (declared.clone(), datasets, crawl.clone(), hooks.clone()),
+            keys,
+            egress.clone(),
+            admitted,
+            unpacked.membership_writer,
+            Arc::clone(&new_answers),
+        ),
+        unpacked.extra_limit_scopes,
+    )
+    .await?;
+    Box::pin(finish_started(
         started,
-        replayed,
-        record_path,
+        (replayed, record_path),
+        (unpacked.router, unpacked.initial_held_domains),
         context,
         crawls,
-        (tiers, sinks),
+        (tiers, sinks, own_sinks),
         redeclared,
         limits,
         settings,
         egress,
         (opening, declared, serving, crawl, labels, hooks),
         (new_answers, existing_seeds),
-    )
+    ))
     .await
+}
+
+/// The Sink names explicitly set in the crawl Run's own `settings` map (either
+/// nested under `"sinks": { "<name>": ... }` or dotted `"sinks.<name>..."`).
+fn run_own_sinks(settings: &serde_json::Map<String, serde_json::Value>) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if let Some(sinks) = settings.get("sinks").and_then(serde_json::Value::as_object) {
+        names.extend(sinks.keys().cloned());
+    }
+    for key in settings.keys() {
+        if let Some(rest) = key.strip_prefix("sinks.")
+            && let Some(name) = rest.split('.').next()
+            && !name.is_empty()
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    names
+}
+
+fn parse_start_identity(
+    params: &mut CrawlStartParams,
+) -> Result<(Option<RunId>, Option<PathBuf>), CallError> {
+    let run_id = run_id(params.run_id.as_deref())?;
+    let checkpoint = params.checkpoint.take().map(PathBuf::from);
+    if checkpoint.is_some() && run_id.is_none() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            "`checkpoint` requires `run_id` to name the Run it resumes.",
+        ));
+    }
+    Ok((run_id, checkpoint))
+}
+
+async fn open_crawl_run(
+    context: &CallContext,
+    (run_id, tags, inputs, detached): (
+        Option<RunId>,
+        goodfetch_protocol::run::Tags,
+        BTreeMap<StartInput, serde_json::Value>,
+        bool,
+    ),
+    settings: &RunSettings,
+    avoid_trap_links: &labels::TrapLinksAvoidance,
+    init: Initialize,
+    extra_limit_scopes: Vec<goodfetch_protocol::run::LimitScope>,
+) -> Result<Started, CallError> {
+    let weakened = weakened_settings(settings.resolved(), avoid_trap_links);
+    context
+        .runs()
+        .start_with_scopes(
+            Start {
+                run_id,
+                tags,
+                kind: RunKind::Crawl,
+                needs: Product::Foxhound,
+                inputs,
+                ended_by: DRIVING.ended_by,
+                initialize: Some(init),
+                policy_version: settings.resolved().policy_version().map(str::to_owned),
+                weakened,
+                binding: None,
+                clean_up_digest: None,
+                checkpoint_interval: checkpoint_interval(settings.resolved()),
+                timeout: settings.resolved().get(&TIMEOUT_RUN),
+                settings: Some(settings.clone()),
+                detached,
+            },
+            extra_limit_scopes,
+        )
+        .await
+        .map_err(start_error)
+}
+
+fn software_label(context: &CallContext) -> String {
+    format!(
+        "{} {}",
+        context.identity().product.name(),
+        context.identity().product_version
+    )
 }
 
 fn check_label_session_settings(
@@ -418,11 +1020,14 @@ async fn open_replay(
 )]
 async fn finish_started(
     started: Started,
-    replayed: Option<goodfetch_engine::response_recording::Replayed>,
-    record_path: Option<String>,
+    (replayed, record_path): (
+        Option<goodfetch_engine::response_recording::Replayed>,
+        Option<String>,
+    ),
+    partition: (Option<Arc<dyn PartitionRouter>>, Vec<String>),
     context: CallContext,
     crawls: Crawls,
-    (tiers, sinks): (FetchTiers, Sinks),
+    (tiers, sinks, own_sinks): (FetchTiers, Sinks, BTreeSet<String>),
     redeclared: Redeclared,
     limits: StartLimits,
     settings: RunSettings,
@@ -439,11 +1044,7 @@ async fn finish_started(
 ) -> Result<CrawlStarted, CallError> {
     let (opening, declared, serving, crawl, labels, hooks) = declarations;
     let (new_answers, existing_seeds) = seeds;
-    let software = format!(
-        "{} {}",
-        context.identity().product.name(),
-        context.identity().product_version
-    );
+    let software = software_label(&context);
     match started {
         Started::New(run) => {
             if let Some(replayed) = replayed {
@@ -467,8 +1068,8 @@ async fn finish_started(
             }
             start_new(
                 (run, &context),
-                (limits, settings, new_answers, sinks),
-                (crawls, egress, serving, opening),
+                (limits, settings, new_answers, (sinks, own_sinks)),
+                (crawls, egress, serving, opening, partition),
                 (tiers, labels, crawl, hooks),
             )
             .await
@@ -476,26 +1077,9 @@ async fn finish_started(
         // An interrupted Run resumes under the declarations this start
         // checked (ADR 0102), its driver recording them.
         Started::Interrupted(run_id) => {
-            if let Some(replayed) = replayed {
-                context
-                    .engine()
-                    .recordings()
-                    .attach(run_id.clone(), replayed);
-            } else if let Some(path) = record_path {
-                let recorder = context.engine().new_recorder(
-                    path,
-                    run_id.clone(),
-                    software,
-                    true,
-                    !context.is_daemon(),
-                );
-                context
-                    .engine()
-                    .recordings()
-                    .attach_recorder(run_id.clone(), recorder);
-            }
-            match resume_started(
-                (&context, run_id.clone()),
+            resume_from_start(
+                (&context, run_id, None),
+                (replayed, record_path, software),
                 (settings, limits),
                 (redeclared, &crawls),
                 (opening, declared, serving.payloads().clone(), crawl),
@@ -503,13 +1087,6 @@ async fn finish_started(
                 existing_seeds.unwrap_or_default(),
             )
             .await
-            {
-                Ok(resumed) => Ok(resumed),
-                Err(error) => {
-                    let _ = context.engine().recordings().take_report_of(&run_id);
-                    Err(error)
-                }
-            }
         }
         Started::Ended(ended) => {
             let kept = (opening, declared, serving.payloads().clone(), crawl);
@@ -518,6 +1095,7 @@ async fn finish_started(
             Ok(CrawlStarted {
                 started: ended,
                 seeds: existing_seeds.unwrap_or_default(),
+                partitions: Vec::new(),
             })
         }
     }
@@ -600,6 +1178,9 @@ async fn notify_personal_data(
     }
 }
 
+type PartitionWiring = (Option<Arc<dyn PartitionRouter>>, Vec<String>);
+type StartSinks = (Sinks, BTreeSet<String>);
+
 /// Weakened settings of a crawl: the Run's own, plus `crawl.trap_links.avoid`
 /// when a declared Label switches it off while the Run leaves it on.
 fn weakened_settings(
@@ -669,13 +1250,19 @@ async fn record_label_trap_links_off(
 /// Starts delivery for a newly created crawl Run after applying its Limits.
 async fn start_new(
     (run, context): (goodfetch_engine::runs::RunParts, &CallContext),
-    (limits, settings, new_answers, sinks): (
+    (limits, settings, new_answers, (sinks, own_sinks)): (
         StartLimits,
         RunSettings,
         Arc<OnceLock<Vec<Enqueued>>>,
-        Sinks,
+        StartSinks,
     ),
-    (crawls, egress, serving, opening): (Crawls, Policy, Invariants, Datasets),
+    (crawls, egress, serving, opening, (partition_router, initial_held_domains)): (
+        Crawls,
+        Policy,
+        Invariants,
+        Datasets,
+        PartitionWiring,
+    ),
     (tiers, labels, crawl, hooks): (
         FetchTiers,
         labels::Declared,
@@ -683,9 +1270,24 @@ async fn start_new(
         Vec<CrawlHookDeclaration>,
     ),
 ) -> Result<CrawlStarted, CallError> {
+    if let Some(router) = partition_router {
+        crawls.register_router(run.identity.id().clone(), router);
+    }
     // A Sink below the Run's `crawl.min_sink_guarantee` refuses it
     // before it does any work (ADR 0026).
-    let run = CrawlRun::started(&run, context, (sinks, settings.resolved())).await?;
+    let declared_datasets: BTreeSet<String> = opening
+        .declarations()
+        .iter()
+        .map(|declaration| declaration.name.clone())
+        .collect();
+    let run = CrawlRun::started(
+        &run,
+        context,
+        (sinks, settings.resolved()),
+        Some(&declared_datasets),
+        &own_sinks,
+    )
+    .await?;
     notify_personal_data(&run, &opening, settings.resolved(), context).await;
     record_label_trap_links_off(&run, &labels, settings.resolved(), context).await;
     let started = RunStarted {
@@ -706,30 +1308,65 @@ async fn start_new(
     run.identity.spawn(delivery::drive(
         Arc::clone(&run),
         context.clone(),
-        crawls.open(&run, egress, serving, opening).await,
+        crawls
+            .open_with_held(&run, egress, serving, opening, initial_held_domains)
+            .await,
         crawls,
         settings,
         (tiers, labels, TierChoices::default(), (code_free, hooks)),
     ));
-    Ok(CrawlStarted { started, seeds })
+    Ok(CrawlStarted {
+        started,
+        seeds,
+        partitions: Vec::new(),
+    })
+}
+
+/// Refuses a Continuous crawl start with `websub_listener_required` when
+/// `crawl.syndication.websub.mode: on` and no public HTTP listener address
+/// (`http_listener.public_url`) is configured (ADR 0139, issue 1880).
+fn check_websub_listener(resolved: &goodfetch_engine::settings::Resolved) -> Result<(), CallError> {
+    if !resolved.get::<bool>(&CRAWL_CONTINUOUS) {
+        return Ok(());
+    }
+    let mode = WebSubMode::from_setting(resolved.get::<&str>(&CRAWL_SYNDICATION_WEBSUB_MODE));
+    let public_url = resolved
+        .get::<Option<&str>>(&HTTP_LISTENER_PUBLIC_URL)
+        .filter(|value| !value.trim().is_empty());
+    if mode == WebSubMode::On && public_url.is_none() {
+        return Err(CallError::new(
+            &WEBSUB_LISTENER_REQUIRED,
+            "`crawl.syndication.websub.mode: on` requires a public HTTP listener address (`http_listener.public_url`)",
+            &serde_json::json!({}),
+        ));
+    }
+    Ok(())
 }
 
 /// Marks a newly started keep-alive crawl `idle: true` before its delivery task
 /// runs when every initial seed was refused, so an immediate `run.progress()`
 /// read sees `idle: true`.
 fn mark_initial_idle(run: &CrawlRun, settings: &RunSettings, seeds: &[Enqueued]) {
-    if settings.resolved().get::<bool>(&CRAWL_KEEP_ALIVE)
+    if (settings.resolved().get::<bool>(&CRAWL_KEEP_ALIVE)
+        || settings.resolved().get::<bool>(&CRAWL_CONTINUOUS))
         && seeds
             .iter()
             .all(|answer| !matches!(answer, Enqueued::Added { .. }))
     {
-        crate::progress::show_idle(run, true);
+        crate::progress::show_idle(run, true, None);
     }
 }
 
-/// Resumes an interrupted crawl under the declarations checked by `crawl.start`.
-async fn resume_started(
-    (context, run_id): (&CallContext, RunId),
+/// Attaches any Response recording for a resuming `crawl.start`, resumes the
+/// Run (from its local run file or `checkpoint`), and detaches the recording
+/// if the resume fails.
+async fn resume_from_start(
+    (context, run_id, checkpoint): (&CallContext, RunId, Option<PathBuf>),
+    (replayed, record_path, software): (
+        Option<goodfetch_engine::response_recording::Replayed>,
+        Option<String>,
+        String,
+    ),
     (settings, limits): (RunSettings, StartLimits),
     (redeclared, crawls): (Redeclared, &Crawls),
     kept: (
@@ -741,36 +1378,109 @@ async fn resume_started(
     hooks: Vec<CrawlHookDeclaration>,
     seeds: Vec<Enqueued>,
 ) -> Result<CrawlStarted, CallError> {
+    if let Some(replayed) = replayed {
+        context
+            .engine()
+            .recordings()
+            .attach(run_id.clone(), replayed);
+    } else if let Some(path) = record_path {
+        let recorder = context.engine().new_recorder(
+            path,
+            run_id.clone(),
+            software,
+            true,
+            !context.is_daemon(),
+        );
+        context
+            .engine()
+            .recordings()
+            .attach_recorder(run_id.clone(), recorder);
+    }
+    match resume_started(
+        (context, run_id.clone(), checkpoint),
+        (settings, limits),
+        (redeclared, crawls),
+        kept,
+        hooks,
+        seeds,
+    )
+    .await
+    {
+        Ok(resumed) => Ok(resumed),
+        Err(error) => {
+            let _ = context.engine().recordings().take_report_of(&run_id);
+            Err(error)
+        }
+    }
+}
+
+/// Resumes an interrupted crawl under the declarations checked by `crawl.start`.
+async fn resume_started(
+    (context, run_id, checkpoint): (&CallContext, RunId, Option<PathBuf>),
+    (settings, limits): (RunSettings, StartLimits),
+    (redeclared, crawls): (Redeclared, &Crawls),
+    kept: (
+        Datasets,
+        BTreeMap<String, LabelDeclaration>,
+        goodfetch_frontier::payload::PayloadRules,
+        Option<CodeFreeCrawl>,
+    ),
+    hooks: Vec<CrawlHookDeclaration>,
+    seeds: Vec<Enqueued>,
+) -> Result<CrawlStarted, CallError> {
+    let has_hooks = !hooks.is_empty();
     // A crawl still ending the Run keeps nothing: the reopen is then
     // checked as no start's (ADR 0104's note of #2912). Stage directly for
     // the resumed driver so a concurrent `run.retry_failed` cannot claim it.
     let pending = redeclared
         .keep_for_resume(&run_id, kept, hooks, crawls)
         .await;
+    // When resuming from a Checkpoint, skip `Driving::reopen_check` only when
+    // the start kept its declarations AND declared Hooks in code (ADR 0104's
+    // note of #3541): a Checkpoint of a crawl with no Hooks still passes
+    // `hooks::undeclared`, while a start that declares no Hooks (such as the
+    // CLI) cannot silently bypass a Checkpoint's recorded Hooks.
+    let redeclared_hooks = pending.is_some() && (checkpoint.is_none() || has_hooks);
+    let from_checkpoint = checkpoint.map(|path| FromCheckpoint {
+        path,
+        rollback: None,
+    });
     let timeout = settings.resolved().get(&TIMEOUT_RUN);
-    let resumed =
-        match resume_run(context, run_id, None, settings, timeout, pending.is_some()).await {
-            Ok(resumed) => {
-                if let Some(pending) = pending {
-                    match resumed.started_as {
-                        StartedAs::Resumed => pending.commit(),
-                        StartedAs::Ended => pending.move_to_kept(),
-                        StartedAs::New => pending.cancel(),
-                    }
+    let resumed = match resume_run(
+        context,
+        run_id,
+        from_checkpoint,
+        settings,
+        timeout,
+        ResumeSource::Start {
+            redeclared: redeclared_hooks,
+        },
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(resumed) => {
+            if let Some(pending) = pending {
+                match resumed.started_as {
+                    StartedAs::Resumed => pending.commit(),
+                    StartedAs::Ended => pending.move_to_kept(),
+                    StartedAs::New => pending.cancel(),
                 }
-                resumed
             }
-            Err(error) => {
-                if let Some(pending) = pending {
-                    pending.cancel();
-                }
-                return Err(error);
+            resumed
+        }
+        Err(error) => {
+            if let Some(pending) = pending {
+                pending.cancel();
             }
-        };
+            return Err(error);
+        }
+    };
     limits.give(&resumed, context).await?;
     Ok(CrawlStarted {
         started: resumed,
         seeds,
+        partitions: Vec::new(),
     })
 }
 
@@ -813,6 +1523,7 @@ fn initialize(
     keys: Option<Keys>,
     seeding: Policy,
     admitted: Vec<CheckedSeed>,
+    membership_writer: Option<MembershipWriter>,
     kept_answers: Arc<OnceLock<Vec<Enqueued>>>,
 ) -> Initialize {
     Box::new(move |connection| {
@@ -821,6 +1532,9 @@ fn initialize(
         datasets.record(connection)?;
         code_free::record(connection, recording.as_ref())?;
         hooks::record(connection, &hooks)?;
+        if let Some(writer) = membership_writer {
+            writer(connection)?;
+        }
         let mut positions = match keys {
             Some(keys) => work_items::Positions::keying(connection, keys)?,
             None => work_items::Positions::of(connection)?,
@@ -852,6 +1566,7 @@ fn initialize(
 async fn schema_unchanged(
     context: &CallContext,
     run_id: Option<&RunId>,
+    checkpoint: Option<&Path>,
     invariants: &Invariants,
     datasets: &Datasets,
 ) -> Result<Option<Vec<Enqueued>>, CallError> {
@@ -865,27 +1580,41 @@ async fn schema_unchanged(
         Err(RunError::NotFound(_)) => return Ok(None),
         Err(error) => return Err(failed(error)),
     };
-    let (changed, seeds) = match reader
-        .read(move |connection| {
-            let began = labels::Fragments::read(connection)?;
-            let pending = work_items::pending_labels(connection)?;
-            let changed = declared.schema_changed(connection, |label| {
-                work_items::pending_of(connection, label)
-            })?;
-            let seeds = goodfetch_frontier::seeds::read(connection)?;
-            Ok((began, Began::read(connection)?, pending, changed, seeds))
-        })
-        .await
-    {
-        Ok((began, began_with, pending, changed, seeds)) => {
-            invariants.payloads().resumes(&pending, run_id.as_str())?;
-            invariants.fragments().unchanged(&began, run_id)?;
-            datasets.resumes(&began_with, run_id.as_str())?;
-            (changed, seeds)
-        }
-        Err(RunError::NotFound(_)) => return Ok(None),
-        Err(error) => return Err(failed(error)),
+    let inspect = move |connection: &rusqlite::Connection| {
+        let began = labels::Fragments::read(connection)?;
+        let pending = work_items::pending_labels(connection)?;
+        let changed = declared.schema_changed(connection, |label| {
+            work_items::pending_of(connection, label)
+        })?;
+        let seeds = goodfetch_frontier::seeds::read(connection)?;
+        Ok((began, Began::read(connection)?, pending, changed, seeds))
     };
+    let found = if let Some(checkpoint) = checkpoint {
+        match reader
+            .read_checkpoint(checkpoint.to_path_buf(), RunKind::Crawl, inspect)
+            .await
+        {
+            Ok(Some(CheckpointRead::Matched(found))) => found,
+            Ok(Some(CheckpointRead::WrongKind)) => {
+                return Err(start_error(StartError::Conflict {
+                    run_id: run_id.clone(),
+                    differences: vec![StartInput::Kind],
+                }));
+            }
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(failed(error)),
+        }
+    } else {
+        match reader.read(inspect).await {
+            Ok(found) => found,
+            Err(RunError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(failed(error)),
+        }
+    };
+    let (began, began_with, pending, changed, seeds) = found;
+    invariants.payloads().resumes(&pending, run_id.as_str())?;
+    invariants.fragments().unchanged(&began, run_id)?;
+    datasets.resumes(&began_with, run_id.as_str())?;
     match changed {
         None => Ok(Some(seeds)),
         Some(changed) => Err(CallError::new(

@@ -1694,6 +1694,8 @@ dependencies = [
 name = "goodfetch-confinement"
 version = "0.0.0"
 dependencies = [
+ "data-encoding",
+ "ed25519-dalek",
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
  "landlock",
@@ -1701,8 +1703,11 @@ dependencies = [
  "seccompiler",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1712,6 +1717,7 @@ dependencies = [
  "dom_query",
  "glob",
  "goodfetch-workspace-hack",
+ "html5ever 0.39.0",
  "lol_html",
  "moka",
  "regex",
@@ -1763,6 +1769,7 @@ dependencies = [
  "ignore",
  "indexmap",
  "jiff",
+ "jsonschema",
  "keyring-core",
  "libc",
  "memchr",
@@ -1770,6 +1777,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "psl",
+ "rcgen",
  "redis",
  "rusqlite",
  "rustls",
@@ -1782,8 +1790,10 @@ dependencies = [
  "socket2",
  "sqlite-plugin",
  "subtle",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -1971,6 +1981,7 @@ dependencies = [
  "toml 1.1.8+spec-1.1.0",
  "tracing",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

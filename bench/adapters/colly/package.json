@@ -1,0 +1,10 @@
+{
+  "name": "@goodfetch/bench-colly",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Colly (Go, async mode) competitor adapter launcher for bench/ (spec #152, #181).",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

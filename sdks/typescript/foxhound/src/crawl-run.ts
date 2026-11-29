@@ -91,6 +91,7 @@ import {
   type RejectedRecords,
   type RunExportParams,
   type RunOutcomesParams,
+  type RunReportSoFar,
   type RunRetryFailedParams,
   type Seed,
   type SeedAttempt,
@@ -126,6 +127,10 @@ const REJECTED_REGRANT = 32;
 export interface RecordsOptions {
   /** The number of the last Record a reader handled, read past; absent, from the first. */
   readonly after?: number | undefined;
+  /** The number of the last Record to read; absent, follows a live Run until it ends. */
+  readonly through?: number | undefined;
+  /** `true` reads only Records whose page was read past a Wall, `false` only the others; absent, every Record. */
+  readonly wall?: boolean | undefined;
   /** Stops reading: the stream is cancelled and the iteration fails with the signal's reason. */
   readonly signal?: AbortSignal | undefined;
 }
@@ -404,49 +409,16 @@ export class CrawlRun extends Run {
     options: RecordsOptions,
     reach: Reach,
   ): Sequence<DatasetRecord<O>> {
-    warnEntry(foxhoundOperations, "run.records");
-    ensureRunOpen(this, "run.records");
-    const connection = this.#crawlHost.connection;
-    const calls = this.#crawlHost.calls;
-    const runId = this.id();
-    const params: { run_id: string; dataset: string; after?: number; through?: number } = {
-      run_id: runId,
-      dataset: dataset.name,
-      ...(options.after === undefined ? {} : { after: options.after }),
-    };
-    const send = (opened: Opened, sending: typeof params): Stream =>
-      resumable<number>((sent) => connection.stream("run.records", sending, sent), opened, {
-        read: (method, notification) => {
-          const number = method === "$/record" ? recordNumberOf(notification) : undefined;
-          return number === undefined ? undefined : { count: 1, last: number };
-        },
-        params: (last) => (last === undefined ? sending : { ...sending, after: last }),
-      });
-    return new Sequence({
-      open: (opened) =>
-        reach === "follows"
-          ? send(opened, params)
-          : // The last Record committed now, which `dataset.page` answers
-            // as its `through` even for a page of one Record.
-            sentAfter(
-              async () => {
-                const page = await calls.call(
-                  "dataset.page",
-                  { runId, dataset: dataset.name, columns: [], limit: 1 },
-                  { signal: opened.signal },
-                );
-                return page.through;
-              },
-              (through) => send(opened, { ...params, through }),
-            ),
-      itemOf: (method, notification) => {
-        const record = recordOf(method, notification);
-        return record === undefined ? undefined : readRecord(dataset, record);
+    return readCrawlRecords(
+      this.#crawlHost,
+      this.id(),
+      (operation) => {
+        ensureRunOpen(this, operation);
       },
-      credits: RECORD_CREDITS,
-      regrant: RECORD_REGRANT,
-      signal: options.signal,
-    });
+      dataset,
+      options,
+      reach,
+    );
   }
 
   /**
@@ -517,23 +489,15 @@ export class CrawlRun extends Run {
     dataset: Dataset<I, O>,
     options: ExportOptions,
   ): Promise<Export> {
-    warnEntry(foxhoundOperations, "run.export");
-    ensureRunOpen(this, "run.export");
-    const settings = settingsOnWire(options.settings);
-    const project = this.#crawlHost.connection.project();
-    const params: RunExportParams = {
-      runId: this.id(),
-      dataset: dataset.name,
-      format: options.format,
-      ...(options.compression === undefined ? {} : { compression: options.compression }),
-      ...(options.wall === undefined ? {} : { wall: options.wall }),
-      ...(settings === undefined ? {} : { settings }),
-      ...(project === undefined ? {} : { project }),
-    };
-    const descriptor = await this.#crawlHost.calls.call("run.export", params, {
-      signal: options.signal,
-    });
-    return makeExport(this.#crawlHost.connection, descriptor);
+    return exportCrawlDataset(
+      this.#crawlHost,
+      this.id(),
+      (operation) => {
+        ensureRunOpen(this, operation);
+      },
+      dataset,
+      options,
+    );
   }
 
   /**
@@ -553,47 +517,14 @@ export class CrawlRun extends Run {
    * @experimental
    */
   outcomes(options: OutcomesOptions = {}): Sequence<CrawlRequestOutcome> {
-    warnEntry(foxhoundOperations, "run.outcomes");
-    ensureRunOpen(this, "run.outcomes");
-    const calls = this.#crawlHost.calls;
-    const runId = this.id();
-    const kinds = options.kinds === undefined ? undefined : [...options.kinds];
-    const labels =
-      options.labels === undefined
-        ? undefined
-        : options.labels.map((label) => (typeof label === "string" ? label : label.name));
-    const codes = options.codes === undefined ? undefined : [...options.codes];
-    let take: (() => CrawlRequestOutcome | undefined) | undefined;
-    return new Sequence({
-      open: (opened) => {
-        const reading = paged<CrawlRequestOutcomes, CrawlRequestOutcome>(
-          {
-            read: async (read, signal) => {
-              ensureRunOpen(this, "run.outcomes");
-              const after: OutcomesAfter | undefined = read ?? options.after;
-              const params: RunOutcomesParams = {
-                runId,
-                ...(kinds === undefined ? {} : { kinds }),
-                ...(labels === undefined ? {} : { labels }),
-                ...(codes === undefined ? {} : { codes }),
-                ...(after === undefined ? {} : { after }),
-              };
-              return calls.call("run.outcomes", params, { signal });
-            },
-            position: (page) => page.next,
-            last: (page) => page.ended,
-            items: (page) => page.outcomes,
-          },
-          opened,
-        );
-        take = reading.take;
-        return reading.stream;
+    return readCrawlOutcomes(
+      this.#crawlHost,
+      this.id(),
+      (operation) => {
+        ensureRunOpen(this, operation);
       },
-      itemOf: (method) => (method === FOLLOWED_VALUE ? take?.() : undefined),
-      credits: REJECTED_CREDITS,
-      regrant: REJECTED_REGRANT,
-      signal: options.signal,
-    });
+      options,
+    );
   }
 
   /**
@@ -607,14 +538,14 @@ export class CrawlRun extends Run {
   async failedRequests(
     options: FailedRequestsOptions = {},
   ): Promise<readonly CrawlRequestOutcome[]> {
-    warnEntry(foxhoundOperations, "run.failed_requests");
-    ensureRunOpen(this, "run.failed_requests");
-    const result = await this.#crawlHost.calls.call(
-      "run.failed_requests",
-      { runId: this.id(), blocked: options.blocked === true },
-      { signal: options.signal },
+    return readCrawlFailedRequests(
+      this.#crawlHost,
+      this.id(),
+      (operation) => {
+        ensureRunOpen(this, operation);
+      },
+      options,
     );
-    return result.requests;
   }
 
   /**
@@ -662,54 +593,16 @@ export class CrawlRun extends Run {
     options: RejectedRecordsOptions,
     reach: Reach,
   ): Sequence<RejectedRecord> {
-    warnEntry(foxhoundOperations, "run.rejected_records");
-    ensureRunOpen(this, "run.rejected_records");
-    const calls = this.#crawlHost.calls;
-    const runId = this.id();
-    let take: (() => RejectedRecord | undefined) | undefined;
-    return new Sequence({
-      open: (opened) => {
-        // The entries rejected now, numbered without gaps, so the count
-        // `dataset.list` answers is the last one's number.
-        let bound: Promise<number> | undefined;
-        const through = async (signal: AbortSignal | undefined): Promise<number | undefined> => {
-          if (reach === "follows") return undefined;
-          bound ??= calls
-            .call("dataset.list", { runId }, { signal })
-            .then(
-              (list) =>
-                list.datasets.find((summary) => summary.name === dataset.name)?.rejected ?? 0,
-            );
-          return bound;
-        };
-        const reading = paged<RejectedRecords, RejectedRecord>(
-          {
-            read: async (read, signal) => {
-              ensureRunOpen(this, "run.rejected_records");
-              const after = read ?? options.after;
-              const last = await through(signal);
-              const params = {
-                runId,
-                dataset: dataset.name,
-                ...(after === undefined ? {} : { after }),
-                ...(last === undefined ? {} : { through: last }),
-              };
-              return calls.call("run.rejected_records", params, { signal });
-            },
-            position: (page) => page.next,
-            last: (page) => page.ended,
-            items: (page) => page.records,
-          },
-          opened,
-        );
-        take = reading.take;
-        return reading.stream;
+    return readCrawlRejectedRecords(
+      this.#crawlHost,
+      this.id(),
+      (operation) => {
+        ensureRunOpen(this, operation);
       },
-      itemOf: (method) => (method === FOLLOWED_VALUE ? take?.() : undefined),
-      credits: REJECTED_CREDITS,
-      regrant: REJECTED_REGRANT,
-      signal: options.signal,
-    });
+      dataset,
+      options,
+      reach,
+    );
   }
 
   /**
@@ -746,10 +639,13 @@ export class CrawlRun extends Run {
   /**
    * Stops a Run at its next safe point with a Checkpoint, `stopped` and
    * `incomplete` as an abort by its program, resumable by its Run ID, and
-   * answers its Run report; an ended Run's report is answered as it is. The
-   * wait is bounded by `timeout.close`, or the call's `timeout`: past it, the
-   * call fails with `deadline_exceeded` and the Run still stops at its next
-   * safe point. A Run that ended `failed` fails the call as `run.finish` does.
+   * answers its Run report; an ended Run's report is answered as it is. By
+   * default, waiting for the safe point is bounded by `timeout.close` and the
+   * safe point then waits up to `timeout.close` for any running Effect bodies
+   * to settle; an explicit `timeout` bounds the whole wait (or `null` for no
+   * bound). Past the bound, the call fails with `deadline_exceeded` and the
+   * Run still stops. A Run that ended `failed` fails the call as `run.finish`
+   * does.
    *
    * The report is a crawl's: no attempt in flight commits, and its work items
    * return to pending.
@@ -785,6 +681,29 @@ export class CrawlRun extends Run {
   ): Promise<CrawlRunReport> {
     // A crawl's Run reads `run.report`'s answer as a crawl's report (`crawlRunHost`).
     return super.report(options);
+  }
+
+  /**
+   * Reads a Continuous crawl's report while it runs: its Lifecycle, Usage,
+   * Learned rules, Sinks, warnings and Freshness, built from the same parts
+   * as the Run report, with no Verdict and no Completeness. A Run another
+   * engine works is read through that engine, and one no engine works from
+   * its committed state, never taking its writer lock. On a Run that is not
+   * a Continuous crawl, fails with `run_not_continuous`; on a Run ID the Run
+   * index does not list, fails with `run_not_found`.
+   *
+   * @experimental
+   */
+  async reportSoFar(
+    options: { readonly signal?: AbortSignal | undefined } = {},
+  ): Promise<RunReportSoFar> {
+    warnEntry(foxhoundOperations, "run.report_so_far");
+    ensureRunOpen(this, "run.report_so_far");
+    return await this.#crawlHost.calls.call(
+      "run.report_so_far",
+      { runId: this.id() },
+      { signal: options.signal },
+    );
   }
 
   /**
@@ -1067,7 +986,7 @@ const CRAWL_TYPES = { ...collieWire.types, ...foxhoundWire.types };
  * the fields only a crawl's carry as sent, so these are read again as
  * Foxhound's types.
  */
-function crawlRunHost(host: RunHost): RunHost {
+export function crawlRunHost(host: RunHost): RunHost {
   const calls = host.calls;
   const crawlCalls: Caller<CollieOperationTypes> = {
     call: async (operation, params, options) => {
@@ -1176,4 +1095,211 @@ function handlerFailed(label: string, thrown: unknown): HandlerFailedError {
       },
     },
   );
+}
+
+/** @internal Shared `run.records` reader for `CrawlRun` and `CrawlRunView`. */
+export function readCrawlRecords<I extends object, O>(
+  crawlHost: CrawlHost,
+  runId: string,
+  ensureOpen: (operation: string) => void,
+  dataset: Dataset<I, O>,
+  options: RecordsOptions,
+  reach: Reach,
+): Sequence<DatasetRecord<O>> {
+  warnEntry(foxhoundOperations, "run.records");
+  ensureOpen("run.records");
+  const connection = crawlHost.connection;
+  const calls = crawlHost.calls;
+  const params: {
+    run_id: string;
+    dataset: string;
+    after?: number;
+    through?: number;
+    wall?: boolean;
+  } = {
+    run_id: runId,
+    dataset: dataset.name,
+    ...(options.after === undefined ? {} : { after: options.after }),
+    ...(options.through === undefined ? {} : { through: options.through }),
+    ...(options.wall === undefined ? {} : { wall: options.wall }),
+  };
+  const send = (opened: Opened, sending: typeof params): Stream =>
+    resumable<number>((sent) => connection.stream("run.records", sending, sent), opened, {
+      read: (method, notification) => {
+        const number = method === "$/record" ? recordNumberOf(notification) : undefined;
+        return number === undefined ? undefined : { count: 1, last: number };
+      },
+      params: (last) => (last === undefined ? sending : { ...sending, after: last }),
+    });
+  return new Sequence({
+    open: (opened) =>
+      reach === "follows" || options.through !== undefined
+        ? send(opened, params)
+        : sentAfter(
+            async () => {
+              const page = await calls.call(
+                "dataset.page",
+                { runId, dataset: dataset.name, columns: [], limit: 1 },
+                { signal: opened.signal },
+              );
+              return page.through;
+            },
+            (through) => send(opened, { ...params, through }),
+          ),
+    itemOf: (method, notification) => {
+      const record = recordOf(method, notification);
+      return record === undefined ? undefined : readRecord(dataset, record);
+    },
+    credits: RECORD_CREDITS,
+    regrant: RECORD_REGRANT,
+    signal: options.signal,
+  });
+}
+
+/** @internal Shared `run.rejected_records` reader for `CrawlRun` and `CrawlRunView`. */
+export function readCrawlRejectedRecords<I extends object, O>(
+  crawlHost: CrawlHost,
+  runId: string,
+  ensureOpen: (operation: string) => void,
+  dataset: Dataset<I, O>,
+  options: RejectedRecordsOptions,
+  reach: Reach,
+): Sequence<RejectedRecord> {
+  warnEntry(foxhoundOperations, "run.rejected_records");
+  ensureOpen("run.rejected_records");
+  const calls = crawlHost.calls;
+  let take: (() => RejectedRecord | undefined) | undefined;
+  return new Sequence({
+    open: (opened) => {
+      let bound: Promise<number> | undefined;
+      const through = async (signal: AbortSignal | undefined): Promise<number | undefined> => {
+        if (reach === "follows") return undefined;
+        bound ??= calls
+          .call("dataset.list", { runId }, { signal })
+          .then(
+            (list) => list.datasets.find((summary) => summary.name === dataset.name)?.rejected ?? 0,
+          );
+        return bound;
+      };
+      const reading = paged<RejectedRecords, RejectedRecord>(
+        {
+          read: async (read, signal) => {
+            ensureOpen("run.rejected_records");
+            const after = read ?? options.after;
+            const last = await through(signal);
+            const params = {
+              runId,
+              dataset: dataset.name,
+              ...(after === undefined ? {} : { after }),
+              ...(last === undefined ? {} : { through: last }),
+            };
+            return calls.call("run.rejected_records", params, { signal });
+          },
+          position: (page) => page.next,
+          last: (page) => page.ended,
+          items: (page) => page.records,
+        },
+        opened,
+      );
+      take = reading.take;
+      return reading.stream;
+    },
+    itemOf: (method) => (method === FOLLOWED_VALUE ? take?.() : undefined),
+    credits: REJECTED_CREDITS,
+    regrant: REJECTED_REGRANT,
+    signal: options.signal,
+  });
+}
+
+/** @internal Shared `run.export` helper for `CrawlRun` and `CrawlRunView`. */
+export async function exportCrawlDataset<I extends object, O>(
+  crawlHost: CrawlHost,
+  runId: string,
+  ensureOpen: (operation: string) => void,
+  dataset: Dataset<I, O>,
+  options: ExportOptions,
+): Promise<Export> {
+  warnEntry(foxhoundOperations, "run.export");
+  ensureOpen("run.export");
+  const settings = settingsOnWire(options.settings);
+  const project = crawlHost.connection.project();
+  const params: RunExportParams = {
+    runId,
+    dataset: dataset.name,
+    format: options.format,
+    ...(options.compression === undefined ? {} : { compression: options.compression }),
+    ...(options.wall === undefined ? {} : { wall: options.wall }),
+    ...(settings === undefined ? {} : { settings }),
+    ...(project === undefined ? {} : { project }),
+  };
+  const descriptor = await crawlHost.calls.call("run.export", params, {
+    signal: options.signal,
+  });
+  return makeExport(crawlHost.connection, descriptor);
+}
+
+/** @internal Shared `run.outcomes` reader for `CrawlRun` and `CrawlRunView`. */
+export function readCrawlOutcomes(
+  crawlHost: CrawlHost,
+  runId: string,
+  ensureOpen: (operation: string) => void,
+  options: OutcomesOptions,
+): Sequence<CrawlRequestOutcome> {
+  warnEntry(foxhoundOperations, "run.outcomes");
+  ensureOpen("run.outcomes");
+  const calls = crawlHost.calls;
+  const kinds = options.kinds === undefined ? undefined : [...options.kinds];
+  const labels =
+    options.labels === undefined
+      ? undefined
+      : options.labels.map((label) => (typeof label === "string" ? label : label.name));
+  const codes = options.codes === undefined ? undefined : [...options.codes];
+  let take: (() => CrawlRequestOutcome | undefined) | undefined;
+  return new Sequence({
+    open: (opened) => {
+      const reading = paged<CrawlRequestOutcomes, CrawlRequestOutcome>(
+        {
+          read: async (read, signal) => {
+            ensureOpen("run.outcomes");
+            const after: OutcomesAfter | undefined = read ?? options.after;
+            const params: RunOutcomesParams = {
+              runId,
+              ...(kinds === undefined ? {} : { kinds }),
+              ...(labels === undefined ? {} : { labels }),
+              ...(codes === undefined ? {} : { codes }),
+              ...(after === undefined ? {} : { after }),
+            };
+            return calls.call("run.outcomes", params, { signal });
+          },
+          position: (page) => page.next,
+          last: (page) => page.ended,
+          items: (page) => page.outcomes,
+        },
+        opened,
+      );
+      take = reading.take;
+      return reading.stream;
+    },
+    itemOf: (method) => (method === FOLLOWED_VALUE ? take?.() : undefined),
+    credits: REJECTED_CREDITS,
+    regrant: REJECTED_REGRANT,
+    signal: options.signal,
+  });
+}
+
+/** @internal Shared `run.failed_requests` reader for `CrawlRun` and `CrawlRunView`. */
+export async function readCrawlFailedRequests(
+  crawlHost: CrawlHost,
+  runId: string,
+  ensureOpen: (operation: string) => void,
+  options: FailedRequestsOptions,
+): Promise<readonly CrawlRequestOutcome[]> {
+  warnEntry(foxhoundOperations, "run.failed_requests");
+  ensureOpen("run.failed_requests");
+  const result = await crawlHost.calls.call(
+    "run.failed_requests",
+    { runId, blocked: options.blocked === true },
+    { signal: options.signal },
+  );
+  return result.requests;
 }

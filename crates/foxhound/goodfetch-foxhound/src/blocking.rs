@@ -22,11 +22,12 @@ pub use crawl::{
 pub use export::{Export, ExportDataset};
 pub use goodfetch_collie_client::blocking::{
     Call, Checkpoint, Connection, CreatedSchedule, EventIter, Exchange, HandlerlessStart,
-    KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall, Response, Run, RunTrace,
-    RunView, SaveFile, Schedule, Schedules, Session, Start,
+    Identities, KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall, Response, Run,
+    RunTrace, RunView, SaveFile, Schedule, Schedules, Session, Start, events,
 };
 pub use outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 pub use seeds::{AddSeed, AddSeeds};
+pub use view::CrawlRunView;
 
 use crate::crawl_requests::CrawlRequests;
 use crate::foxhound::{ConnectOptions, ENGINE};
@@ -35,6 +36,7 @@ mod crawl;
 mod export;
 mod outcomes;
 mod seeds;
+mod view;
 
 /// A connection to Foxhound whose calls block: `foxhound.start().send()`
 /// starts a Run. Cloning it is cheap and every clone is the same
@@ -162,11 +164,32 @@ impl Foxhound {
         self.connection.open_run(run_id)
     }
 
+    /// Opens a read-only view of the crawl Run `run_id` names, as
+    /// [`crate::Foxhound::open_crawl_run`] does, with no round trip, so
+    /// nothing blocks.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Foxhound::open_crawl_run`].
+    pub fn open_crawl_run(&self, run_id: &RunId) -> Result<CrawlRunView, Error> {
+        let view = self.connection.open_run(run_id)?;
+        let async_view = self.linked.connection().open_run(run_id)?;
+        let inner = crate::CrawlRunView::new(async_view, self.linked.connection().clone());
+        Ok(CrawlRunView::new(inner, view, self.connection.clone()))
+    }
+
     /// The connection's Schedules, as [`crate::Foxhound::schedules`]'s,
     /// reached without I/O.
     #[must_use]
     pub fn schedules(&self) -> Schedules {
         self.connection.schedules()
+    }
+
+    /// The connection's Saved identities, as [`crate::Foxhound::identities`]'s,
+    /// reached without I/O.
+    #[must_use]
+    pub fn identities(&self) -> Identities {
+        self.connection.identities()
     }
 
     /// Shows each setting's effective value, the layer that set it and the
@@ -216,6 +239,10 @@ impl Connection for Foxhound {
 
     fn schedules(&self) -> Schedules {
         Foxhound::schedules(self)
+    }
+
+    fn identities(&self) -> Identities {
+        Foxhound::identities(self)
     }
 
     fn call(&self, operation: &str) -> RawCall {

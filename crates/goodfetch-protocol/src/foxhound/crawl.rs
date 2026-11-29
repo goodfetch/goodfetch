@@ -35,8 +35,54 @@ use crate::settings::ProjectSettings;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
-/// What a crawl starts from (ADR 0093): a request, or a sitemap seed, which
-/// seeds the entries of a site's sitemaps.
+/// The `"auto"` value of `partitions` (ADR 0054): one Partition per eligible
+/// Group member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoPartitions {
+    /// One Partition per eligible Group member.
+    Auto,
+}
+
+/// How many Partitions a Partitioned crawl runs as (ADR 0054): a positive
+/// integer count or `"auto"` for one per eligible Group member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Partitions {
+    /// A fixed count of Partitions (at least 1).
+    Count(std::num::NonZeroU32),
+    /// One Partition per eligible Group member.
+    Auto(AutoPartitions),
+}
+
+impl Partitions {
+    /// Whether this asks for more than one Partition (`Count(> 1)` or `Auto`).
+    #[must_use]
+    pub const fn is_multi(self) -> bool {
+        match self {
+            Self::Count(n) => n.get() > 1,
+            Self::Auto(_) => true,
+        }
+    }
+}
+
+/// One Partition of a started Partitioned crawl (ADR 0054): its index, its
+/// own Run ID, and the Group member it was placed on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StartedPartition {
+    /// Zero-based Partition index.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub partition: u32,
+    /// The Partition's Run ID.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// The Group member this Partition was placed on.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub member: String,
+}
+
+/// What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
+/// syndication seed, which seeds the entries of an RSS or Atom feed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Seed {
@@ -45,6 +91,29 @@ pub enum Seed {
     /// The entries of a sitemap, or of the sitemaps a site's robots.txt
     /// names.
     Sitemap(SitemapSeed),
+    /// The entries of an RSS 2.0, RSS 1.0 or Atom 1.0 syndication feed
+    /// (ADR 0139).
+    Syndication(SyndicationSeed),
+}
+
+/// A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
+/// RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
+/// running, through the domain policy, Politeness and robots.txt, running no
+/// handler; each entry's link is checked as an enqueue is, at depth 0, with
+/// the Label of the first rule whose pattern matches its URL and no Payload,
+/// and one no rule matches is not added, with `no_rule`, while one outside the
+/// scope is not added, with `out_of_scope`. The seed widens the crawl's scope
+/// by the host of the URL it names. In a batch crawl it is read once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SyndicationSeed {
+    /// The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub syndication: String,
+    /// The rules that give each entry its Label, in order: the first whose
+    /// pattern matches the entry's URL wins.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub rules: Vec<SitemapRule>,
 }
 
 /// A sitemap seed (ADRs 0093 and 0120; CO-10): `sitemap` names a sitemap,
@@ -388,6 +457,14 @@ pub struct CrawlStartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1", "pattern" = RUN_ID_PATTERN))]
     pub run_id: Option<String>,
+    /// A Checkpoint to resume from, a path on the engine's machine, which
+    /// becomes the Run's state in this engine's run folder (ADRs 0002 and
+    /// 0104): lets a program whose crawl declares Hooks in code resume the
+    /// Run from a Checkpoint on another engine while declaring its Hooks
+    /// again. Requires `run_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub checkpoint: Option<String>,
     /// The Run's opaque tags.
     #[serde(default, skip_serializing_if = "Tags::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
@@ -463,6 +540,15 @@ pub struct CrawlStartParams {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub detached: bool,
+    /// Optional Group member pin in a Daemon group (ADR 0055).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub group_member: Option<String>,
+    /// Partition count for a Partitioned crawl (ADR 0054): a positive integer
+    /// or `"auto"` for one Partition per eligible Group member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub partitions: Option<Partitions>,
 }
 
 /// One work item of a crawl as its handler receives it (ADR 0093).
@@ -589,6 +675,11 @@ pub struct CrawlStarted {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub seeds: Vec<Enqueued>,
+    /// For a Partitioned crawl (ADR 0054), each Partition's Run ID and Group
+    /// member placement beside the Partitioned crawl ID; empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub partitions: Vec<StartedPartition>,
 }
 
 /// `crawl.start`.
@@ -1109,6 +1200,39 @@ pub const WORK_ITEM_RETRIED: Metric = Metric {
     arrived_in: ARRIVED_IN,
 };
 
+/// Refusal when a Partitioned crawl asks for more than one Partition outside a
+/// Daemon group (ADR 0054).
+pub const PARTITIONS_NEED_GROUP: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "partitions_need_group",
+    description: "A Partitioned crawl of more than one Partition needs a Daemon group: on a standalone Daemon or an Attached engine, `partitions` can only be 1.",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// Refusal when `partitions` exceeds the eligible Group members that can run
+/// the crawl (ADR 0054).
+pub const PARTITIONS_EXCEED_GROUP_MEMBERS: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "partitions_exceed_group_members",
+    description: "The requested Partition count exceeds the number of eligible Group members that can run this crawl. Lower `partitions`, use `auto`, or add eligible Group members.",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `partitions_exceed_group_members` details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PartitionsExceedGroupMembersDetails {
+    /// How many Partitions were requested.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub requested: u32,
+    /// How many eligible Group members can run the crawl.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub eligible: u32,
+}
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -1130,6 +1254,8 @@ pub const ENTRIES: Entries = Entries {
         CRAWL_NOT_IMPORTABLE,
         EFFECT_STAGING_REFUSED,
         STAGING_FULL,
+        PARTITIONS_NEED_GROUP,
+        PARTITIONS_EXCEED_GROUP_MEMBERS,
     ],
     plugin_kinds: &[],
     metrics: &[WORK_ITEM_QUEUED, WORK_ITEM_LEASED, WORK_ITEM_RETRIED],

@@ -208,6 +208,48 @@ impl KeyState for RobotsCopy {
                 .insert(location.to_owned(), copy.clone());
         }
     }
+
+    const STORE_PART: Option<&'static str> = Some("robots_txt");
+
+    fn store_key(location: &str) -> Option<&str> {
+        Some(location)
+    }
+
+    fn encode_store(&self) -> Option<Vec<u8>> {
+        self.0.as_ref().and_then(|copy| {
+            let body: Vec<u8> = copy.body.clone();
+            serde_json::to_vec(&serde_json::json!({
+                "fetched_at": copy.fetched_at,
+                "status": copy.status,
+                "body": body,
+            }))
+            .ok()
+        })
+    }
+
+    fn load_store(bytes: Option<&[u8]>, reads: bool) -> Option<Self> {
+        Some(Self(if reads {
+            bytes
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+                .and_then(|value| {
+                    let fetched_at = value.get("fetched_at")?.as_i64()?;
+                    let status = u16::try_from(value.get("status")?.as_u64()?).ok()?;
+                    let body = value
+                        .get("body")?
+                        .as_array()?
+                        .iter()
+                        .map(|byte| u8::try_from(byte.as_u64()?).ok())
+                        .collect::<Option<Vec<u8>>>()?;
+                    Some(Copy {
+                        fetched_at,
+                        status,
+                        body,
+                    })
+                })
+        } else {
+            None
+        }))
+    }
 }
 
 /// The robots.txt copy a user's runs share, in the Politeness file they
@@ -237,11 +279,7 @@ struct Parse {
 }
 
 /// The readings in flight, by origin.
-#[expect(
-    clippy::disallowed_types,
-    reason = "the map is read or written in one step, never across an `.await` or another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-type InFlight = Arc<std::sync::Mutex<HashMap<String, Reading>>>;
+type InFlight = Arc<crate::sync::Mutex<HashMap<String, Reading>>>;
 
 /// One origin's reading: what applies, once its first reader read it.
 type Reading = Arc<OnceCell<Arc<Fetched>>>;
@@ -259,13 +297,7 @@ impl Held {
     /// A hold on `origin`'s reading in `in_flight`, which starts it when
     /// none is in flight.
     fn on(in_flight: &InFlight, origin: String) -> Self {
-        let reading = Arc::clone(
-            in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(origin.clone())
-                .or_default(),
-        );
+        let reading = Arc::clone(in_flight.lock().entry(origin.clone()).or_default());
         Self {
             in_flight: Arc::clone(in_flight),
             origin,
@@ -282,10 +314,9 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let mut in_flight = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut in_flight) = self.in_flight.lock_on_drop() else {
+            return;
+        };
         // Every hold is taken and dropped under the lock, so the count
         // seen here is exact: the map's and this hold's.
         if let Some(reading) = self.reading.take()

@@ -35,6 +35,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::sync::AsyncMutex as Mutex;
 pub use goodfetch_protocol::dns::IpFamily;
 use goodfetch_protocol::dns::{
     NAME_LOOKUP_FAILED, NAME_NOT_RESOLVED, NameLookupFailedDetails, NameNotResolvedDetails,
@@ -50,7 +51,6 @@ use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError, NoRecords};
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{RData, RecordType};
-use tokio::sync::Mutex;
 
 use self::cache::{AnswerCache, Kept, Outcome};
 use crate::call_error::CallError;
@@ -160,10 +160,10 @@ impl ResolverConfiguration {
     /// [`ConfigurationUnreadable`] when the system's configuration cannot be
     /// read, such as a container with no `/etc/resolv.conf`.
     pub fn system() -> Result<Self, ConfigurationUnreadable> {
-        let (mut config, mut options) = hickory_resolver::system_conf::read_system_conf()
+        let (config, mut options) = hickory_resolver::system_conf::read_system_conf()
             .map_err(|error| ConfigurationUnreadable(error.to_string()))?;
         #[cfg(unix)]
-        {
+        let config = {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "ResolverConfiguration::system reads /etc/resolv.conf on a blocking thread before the engine serves, beside hickory's read_system_conf"
@@ -177,9 +177,11 @@ impl ResolverConfiguration {
                         connection.protocol == hickory_resolver::config::ProtocolConfig::Tcp
                     });
                 }
-                config = ResolverConfig::from_parts(domain, search, name_servers);
+                ResolverConfig::from_parts(domain, search, name_servers)
+            } else {
+                config
             }
-        }
+        };
         options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
         Ok(Self { config, options })
     }
@@ -395,6 +397,22 @@ impl Dns {
             configuration: Arc::new(configuration),
             clock,
             cache: Arc::new(Mutex::new(AnswerCache::default())),
+        }
+    }
+
+    /// As [`Self::new`], binding the answer cache lock to `owner` (ADR 0148).
+    pub fn owned(
+        mapping: HostMapping,
+        configuration: ResolverConfiguration,
+        clock: Clock,
+        owner: crate::sync::StateOwner,
+    ) -> Self {
+        Self {
+            mapping: Arc::new(mapping),
+            engine: engine_resolver(configuration.clone()),
+            configuration: Arc::new(configuration),
+            clock,
+            cache: Arc::new(Mutex::owned(AnswerCache::default(), owner)),
         }
     }
 

@@ -4,7 +4,7 @@
 
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use futures_util::Stream;
@@ -14,7 +14,7 @@ use goodfetch_collie_client::{
 use goodfetch_protocol::foxhound::export::ExportFormat;
 use goodfetch_protocol::foxhound::frontier::Enqueued;
 use goodfetch_protocol::foxhound::progress::CrawlRunProgress;
-use goodfetch_protocol::foxhound::report::CrawlRunReport;
+use goodfetch_protocol::foxhound::report::{CrawlRunReport, RUN_REPORT_SO_FAR, RunReportSoFar};
 use goodfetch_protocol::run::{
     RUN_REPORT, RunFinishParams, RunId, RunParams, RunStopParams, StartedAs,
 };
@@ -194,11 +194,13 @@ impl CrawlRun {
 
     /// Stops a Run at its next safe point with a Checkpoint, `stopped` and
     /// `incomplete` as an abort by its program, resumable by its Run ID, and
-    /// answers its Run report; an ended Run's report is answered as it is. The
-    /// wait is bounded by `timeout.close`, or the call's `timeout`: past it,
-    /// the call fails with `deadline_exceeded` and the Run still stops at its
-    /// next safe point. A Run that ended `failed` fails the call as
-    /// `run.finish` does.
+    /// answers its Run report; an ended Run's report is answered as it is. By
+    /// default, waiting for the safe point is bounded by `timeout.close` and
+    /// the safe point then waits up to `timeout.close` for any running Effect
+    /// bodies to settle; an explicit `timeout` bounds the whole wait (or
+    /// `null` for no bound). Past the bound, the call fails with
+    /// `deadline_exceeded` and the Run still stops. A Run that ended `failed`
+    /// fails the call as `run.finish` does.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
@@ -227,6 +229,29 @@ impl CrawlRun {
     /// Once sent, as [`Run::report`].
     pub fn report(&self) -> Call<Answer<CrawlRunReport>, RunParams> {
         self.run.report().typed()
+    }
+
+    /// Reads a Continuous crawl's report while it runs: its Lifecycle, Usage,
+    /// Learned rules, Sinks, warnings and Freshness, built from the same parts
+    /// as the Run report, with no Verdict and no Completeness. A Run another
+    /// engine works is read through that engine, and one no engine works from
+    /// its committed state, never taking its writer lock. On a Run that is not
+    /// a Continuous crawl, fails with `run_not_continuous`; on a Run ID the Run
+    /// index does not list, fails with `run_not_found`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, fails with `run_not_continuous` on any Run that is not a
+    /// Continuous crawl, or `run_not_found` if the Run does not exist.
+    pub fn report_so_far(&self) -> Call<Answer<RunReportSoFar>> {
+        self.connection.call(
+            RUN_REPORT_SO_FAR.name,
+            &RunParams {
+                run_id: self.id().clone(),
+            },
+        )
     }
 
     /// Reads a Run's progress: what it does and why it waits. Without `after`,
@@ -379,6 +404,14 @@ impl CrawlRun {
         )
     }
 
+    /// Reads the committed Records of `dataset` numbered past `after`
+    /// (`run.records`, ADR 0103), shorthand for `self.records(dataset).after(after)`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn records_after<I>(&self, dataset: &Dataset<I>, after: u64) -> ReadRecords<I> {
+        self.records(dataset).after(after)
+    }
+
     /// Reads one Dataset's rejection table from a crawl's committed state:
     /// each Record rejected rather than committed, numbered from 1 in
     /// commit order, with the Record as JSON, the reason, each issue's
@@ -418,6 +451,19 @@ impl CrawlRun {
             &dataset.name,
             Reach::Follows,
         )
+    }
+
+    /// Reads `dataset`'s rejection table past entry `after`
+    /// (`run.rejected_records`, ADRs 0103 and 0104), shorthand for
+    /// `self.rejected_records(dataset).after(after)`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn rejected_records_after<I>(
+        &self,
+        dataset: &Dataset<I>,
+        after: u64,
+    ) -> ReadRejectedRecords {
+        self.rejected_records(dataset).after(after)
     }
 
     /// Writes an Export of one Dataset of a crawl's Run: the Records it
@@ -570,7 +616,7 @@ impl Stream for Reading {
         let Some(ended) = reading.ended.as_mut() else {
             return Poll::Ready(None);
         };
-        let report = ended.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let report = ended.get_mut();
         if report.as_mut().poll(context).is_ready() {
             reading.next = None;
             reading.ended = None;

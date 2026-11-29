@@ -51,6 +51,7 @@ pub use determinism::{
     system_time_millis,
 };
 pub use record::{Recorder, RecorderPolicy, SanitizedExchange, TABLES, encode_warc};
+pub(crate) use record::{format_uuid, write_exchange};
 
 /// The most recorded URLs a [`Miss`] names.
 const NEAREST: usize = 5;
@@ -582,16 +583,14 @@ impl Recordings {
                 if file.is_dir() {
                     let mut paths: Vec<PathBuf> = std::fs::read_dir(&file)
                         .map_err(|error| error.to_string())?
-                        .filter_map(|entry| entry.ok().map(|e| e.path()))
+                        .map(|entry| entry.map(|e| e.path()))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
                         .filter(|path| {
                             path.file_name()
                                 .and_then(|name| name.to_str())
-                                .is_some_and(|name| {
-                                    std::path::Path::new(name)
-                                        .extension()
-                                        .is_some_and(|ext| ext.eq_ignore_ascii_case("warc"))
-                                        || name.to_ascii_lowercase().ends_with(".warc.gz")
-                                })
+                                .is_some_and(|name| warc::strip_warc_extension(name).is_some())
                         })
                         .collect();
                     paths.sort();

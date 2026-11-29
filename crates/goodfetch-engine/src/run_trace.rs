@@ -174,6 +174,11 @@ enum Entry {
         exchanges: Vec<SanitizedExchange>,
         done: oneshot::Sender<io::Result<Vec<CommittedWarcFile>>>,
     },
+    /// Roll back the immediately preceding uncommitted WARC append when its
+    /// SQLite transaction failed, lost its lease, or was refused (ADR 0122).
+    WarcRollback {
+        done: oneshot::Sender<io::Result<()>>,
+    },
 }
 
 /// One of the Run trace's files.
@@ -588,6 +593,29 @@ impl RunTrace {
         rx.await.unwrap_or_else(|_| Err(ended()))
     }
 
+    /// Rolls back the bytes written by the immediately preceding
+    /// [`Self::warc_append`] when its attempt did not commit in SQLite
+    /// (ADR 0122).
+    ///
+    /// # Errors
+    ///
+    /// When the writer cannot start, WARC output is not configured, or
+    /// truncating/removing the uncommitted tail fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; any rollback already sent runs to
+    /// completion on the actor.
+    pub async fn warc_rollback(&self) -> io::Result<()> {
+        let writer = self.writer().await?;
+        let (done, rx) = oneshot::channel();
+        writer
+            .send(Entry::WarcRollback { done })
+            .await
+            .map_err(|_| ended())?;
+        rx.await.unwrap_or_else(|_| Err(ended()))
+    }
+
     /// Sends `entry` to the writer, starting it first unless an entry did,
     /// and waiting for its place in the mailbox.
     async fn sent(&self, entry: Entry) -> io::Result<()> {
@@ -959,6 +987,15 @@ impl Files {
                 Entry::WarcAppend { exchanges, done } => {
                     let result = match self.warc.as_mut() {
                         Some(warc) => warc.append(&exchanges),
+                        None => Err(io::Error::other(
+                            "WARC output is not configured for this Run",
+                        )),
+                    };
+                    let _ = done.send(result);
+                }
+                Entry::WarcRollback { done } => {
+                    let result = match self.warc.as_mut() {
+                        Some(warc) => warc.rollback(),
                         None => Err(io::Error::other(
                             "WARC output is not configured for this Run",
                         )),

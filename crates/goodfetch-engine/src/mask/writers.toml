@@ -329,8 +329,8 @@ how = "masked: the Run trace's one writer: the request log's lines and the Prove
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_trace/warc.rs"
-count = 3
-how = "masked: every WARC exchange passes through `SanitizedExchange::from_raw`, redacting credential headers (`Authorization`, `Cookie`, `Proxy-Authorization`, `Set-Cookie` values) and masking every resolved Secret value with `Scope::Kept` before reaching disk"
+count = 4
+how = "masked: every WARC exchange passes through `SanitizedExchange::from_raw`, redacting credential headers (`Authorization`, `Cookie`, `Proxy-Authorization`, `Set-Cookie` values) and masking every resolved Secret value with `Scope::Kept` before reaching disk; rollback and cut-back opens only truncate uncommitted tails"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/rpc/connection.rs"

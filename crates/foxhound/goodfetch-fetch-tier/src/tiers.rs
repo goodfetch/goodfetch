@@ -3582,13 +3582,19 @@ fn bind_secret_hop(
     };
     let transport: Arc<dyn Transport> = if tier.replaying() {
         Arc::clone(serve_transport)
-    } else if let Some(jar) = &tier.jar {
-        Arc::new(WithJar {
-            transport: Arc::clone(&tier.uncached),
-            jar: Arc::clone(jar),
-        })
     } else {
-        Arc::clone(&tier.uncached)
+        let base: Arc<dyn Transport> = if let Some(jar) = &tier.jar {
+            Arc::new(WithJar {
+                transport: Arc::clone(&tier.uncached),
+                jar: Arc::clone(jar),
+            })
+        } else {
+            Arc::clone(&tier.uncached)
+        };
+        match &tier.warc {
+            Some(capture) => crate::warc::wrap(capture.clone(), base),
+            None => base,
+        }
     };
     Ok(Some(SecretHop {
         placeholders: Arc::new(placeholders),

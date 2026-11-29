@@ -19155,7 +19155,7 @@
       "default": "gzip",
       "deprecated": null,
       "description": "Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.",
-      "fixed_for_run": false,
+      "fixed_for_run": true,
       "name": "warc.compression",
       "product": "foxhound",
       "products": [
@@ -19207,7 +19207,7 @@
       "default": false,
       "deprecated": null,
       "description": "Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.",
-      "fixed_for_run": false,
+      "fixed_for_run": true,
       "name": "warc.enabled",
       "product": "foxhound",
       "products": [
@@ -19230,7 +19230,7 @@
       "default": null,
       "deprecated": null,
       "description": "The folder a crawl writes its WARC files into when `warc.enabled` is true; `null` by default, which writes under the Run's folder (`warc/`). Set in user or project configuration or an Operator policy only.",
-      "fixed_for_run": false,
+      "fixed_for_run": true,
       "name": "warc.folder",
       "product": "foxhound",
       "products": [

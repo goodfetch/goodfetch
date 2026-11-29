@@ -13,6 +13,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::mask::Mask;
 use goodfetch_engine::response_cache::{CacheRequest, ResponseHead};
 use goodfetch_engine::response_recording::SanitizedExchange;
+use goodfetch_engine::sync::StateOwner;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::warc::WarcContent;
 use url::Url;
@@ -32,14 +33,15 @@ pub struct WarcCapture {
 }
 
 impl WarcCapture {
-    /// Creates an empty capture buffer for one attempt.
+    /// Creates an empty capture buffer for one attempt, binding its lock to
+    /// `owner` so a panic holding it interrupts only that Run (ADR 0148).
     #[must_use]
-    pub fn new(content: WarcContent, mask: Mask, clock: Clock) -> Self {
+    pub fn new(content: WarcContent, mask: Mask, clock: Clock, owner: StateOwner) -> Self {
         Self {
             content,
             mask,
             clock,
-            exchanges: Arc::new(Mutex::new(Vec::new())),
+            exchanges: Arc::new(Mutex::owned(Vec::new(), owner)),
         }
     }
 
@@ -54,6 +56,30 @@ impl WarcCapture {
         let exchange =
             SanitizedExchange::from_raw(masks, request, head, body, truncated, self.clock.wall());
         self.exchanges.lock().push(exchange);
+    }
+
+    /// Drop-safe variant of [`Self::record`]: skips recording while unwinding
+    /// or when `Masks` is interrupted, and locks via `lock_on_drop` so `Drop`
+    /// never double-panics into `SIGABRT` (ADR 0148).
+    fn record_on_drop(
+        &self,
+        request: CacheRequest,
+        head: ResponseHead,
+        body: Bytes,
+        truncated: bool,
+    ) {
+        if std::thread::panicking() {
+            return;
+        }
+        let masks = self.mask.masks();
+        if masks.is_interrupted() {
+            return;
+        }
+        let exchange =
+            SanitizedExchange::from_raw(masks, request, head, body, truncated, self.clock.wall());
+        if let Some(mut exchanges) = self.exchanges.lock_on_drop() {
+            exchanges.push(exchange);
+        }
     }
 }
 
@@ -83,6 +109,7 @@ impl Transport for WarcTap {
 
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
         Box::pin(async move {
+            let is_head = hop.method.as_str().eq_ignore_ascii_case("HEAD");
             let request = CacheRequest::new(
                 hop.method.as_str(),
                 &hop.url,
@@ -102,6 +129,7 @@ impl Transport for WarcTap {
                         capture: self.capture.clone(),
                         request,
                         head,
+                        is_head,
                     }),
                 }),
                 ..sent
@@ -114,6 +142,7 @@ struct Pending {
     capture: WarcCapture,
     request: CacheRequest,
     head: ResponseHead,
+    is_head: bool,
 }
 
 struct TappedBody {
@@ -155,13 +184,119 @@ impl Body for TappedBody {
 
 impl Drop for TappedBody {
     fn drop(&mut self) {
-        // Redirect hops (301/302/303/307/308) or head-only responses may drop
-        // their body without polling to EOF; still record the exchange.
         if let Some(pending) = self.pending.take() {
+            // Only responses that legitimately carry no body (HEAD, 204, 304)
+            // or redirect hops dropped unread are complete; any other body
+            // dropped before EOF was aborted/size-limited and is truncated.
+            let no_body_expected = pending.is_head
+                || matches!(pending.head.status, 204 | 304)
+                || ((300..400).contains(&pending.head.status) && self.read.is_empty());
             let body = std::mem::take(&mut self.read).freeze();
             pending
                 .capture
-                .record(pending.request, pending.head, body, false);
+                .record_on_drop(pending.request, pending.head, body, !no_body_expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::mask::{Masks, Redaction};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::foxhound::warc::WarcContent;
+
+    use super::*;
+
+    struct EmptyBody;
+
+    impl Body for EmptyBody {
+        fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    fn make_tapped(
+        capture: &WarcCapture,
+        method: &str,
+        status: u16,
+        already_read: &[u8],
+    ) -> TappedBody {
+        let url = Url::parse("https://example.test/page").unwrap();
+        let request = CacheRequest::new(method, &url, &[], Bytes::new());
+        let head = ResponseHead {
+            status,
+            headers: Vec::new(),
+        };
+        let mut read = BytesMut::new();
+        read.extend_from_slice(already_read);
+        TappedBody {
+            body: Box::new(EmptyBody),
+            read,
+            pending: Some(Pending {
+                capture: capture.clone(),
+                request,
+                head,
+                is_head: method.eq_ignore_ascii_case("HEAD"),
+            }),
+        }
+    }
+
+    #[test]
+    fn dropped_body_marks_aborted_responses_truncated_and_bodyless_complete() {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let masks = Masks::new();
+        let capture = WarcCapture::new(
+            WarcContent::All,
+            masks.for_run(Redaction::On),
+            Clock::system(),
+            owner.state_owner(),
+        );
+
+        drop(make_tapped(&capture, "GET", 200, b"partial"));
+        drop(make_tapped(&capture, "GET", 200, b""));
+        drop(make_tapped(&capture, "HEAD", 200, b""));
+        drop(make_tapped(&capture, "GET", 204, b""));
+        drop(make_tapped(&capture, "GET", 304, b""));
+        drop(make_tapped(&capture, "GET", 302, b""));
+        drop(make_tapped(&capture, "GET", 302, b"partial-redirect"));
+
+        let recorded = capture.take();
+        let flags: Vec<(u16, bool)> = recorded.iter().map(|e| (e.status, e.truncated)).collect();
+        assert_eq!(
+            flags,
+            vec![
+                (200, true),
+                (200, true),
+                (200, false),
+                (204, false),
+                (304, false),
+                (302, false),
+                (302, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn drop_while_unwinding_skips_recording_without_double_panic() {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let masks = Masks::new();
+        let capture = WarcCapture::new(
+            WarcContent::All,
+            masks.for_run(Redaction::On),
+            Clock::system(),
+            owner.state_owner(),
+        );
+
+        let cap_clone = capture.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _body = make_tapped(&cap_clone, "GET", 200, b"mid-stream");
+            panic!("simulated panic while holding TappedBody");
+        }));
+        assert!(result.is_err());
+        assert!(
+            capture.take().is_empty(),
+            "unwind drop must not record partial exchange or double-panic"
+        );
     }
 }

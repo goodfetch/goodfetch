@@ -440,3 +440,203 @@ fn warc_records_on_run_trace_cost_zero_per_record_opens_and_spawns_and_cut_back_
         ]
     );
 }
+
+/// Resuming a Run whose `run_id` is a hyphen-prefix of another Run in a shared
+/// `warc.folder` (`crawl` vs `crawl-2`) must delete only uncommitted files of
+/// `crawl`, leaving `crawl-2`'s WARC files untouched.
+#[test]
+fn warc_cut_back_preserves_other_runs_sharing_hyphen_prefix() {
+    use goodfetch_protocol::run::RunId;
+
+    let env = TestEnv::new();
+    let warc_folder = env.folder().join("shared-warc");
+    std::fs::create_dir_all(&warc_folder).unwrap();
+
+    let crawl = RunId::parse("crawl").unwrap();
+    let crawl_2 = RunId::parse("crawl-2").unwrap();
+    let other_file = warc_folder.join(crate::run_trace::warc_filename(&crawl_2, 1, true));
+    let uncommitted_own = warc_folder.join(crate::run_trace::warc_filename(&crawl, 2, true));
+    std::fs::write(&other_file, b"other-run-warc").unwrap();
+    std::fs::write(&uncommitted_own, b"stale-uncommitted").unwrap();
+
+    let work = CountedWork::default();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let rt = goodfetch_test_support::runtime();
+    rt.block_on(async {
+        let trace = trace(&owner, &env, Redaction::On, &work);
+        trace
+            .warc_configure(test_warc_config(&warc_folder, &crawl, Vec::new()))
+            .await
+            .unwrap();
+        owner.stop().await;
+    });
+
+    assert!(
+        other_file.exists(),
+        "crawl-2-00001.warc.gz must not be deleted when resuming crawl"
+    );
+    assert!(
+        !uncommitted_own.exists(),
+        "uncommitted crawl-00002.warc.gz must be cleaned up"
+    );
+}
+
+/// Resuming when a committed WARC file is missing or shorter than its
+/// recorded `committed_length` returns an error instead of silently seeking
+/// past EOF or proceeding with corrupt files.
+#[test]
+fn warc_configure_rejects_missing_or_shortened_committed_files() {
+    use goodfetch_protocol::run::RunId;
+
+    let env = TestEnv::new();
+    let warc_folder = env.folder().join("warc");
+    let run_id = RunId::parse("warc-missing").unwrap();
+    let committed = vec![crate::run_trace::CommittedWarcFile {
+        sequence: 1,
+        filename: crate::run_trace::warc_filename(&run_id, 1, true),
+        committed_length: 128,
+    }];
+
+    let rt = goodfetch_test_support::runtime();
+    // Missing folder / file.
+    let work = CountedWork::default();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let err = rt.block_on(async {
+        let trace = trace(&owner, &env, Redaction::On, &work);
+        let res = trace
+            .warc_configure(test_warc_config(&warc_folder, &run_id, committed.clone()))
+            .await;
+        owner.stop().await;
+        res
+    });
+    assert!(err.is_err(), "missing committed WARC file must error");
+
+    // File shorter than committed_length.
+    std::fs::create_dir_all(&warc_folder).unwrap();
+    std::fs::write(warc_folder.join(&committed[0].filename), b"too-short").unwrap();
+    let work2 = CountedWork::default();
+    let owner2 = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let err2 = rt.block_on(async {
+        let trace = trace(&owner2, &env, Redaction::On, &work2);
+        let res = trace
+            .warc_configure(test_warc_config(&warc_folder, &run_id, committed))
+            .await;
+        owner2.stop().await;
+        res
+    });
+    assert!(err2.is_err(), "shortened committed WARC file must error");
+}
+
+/// `warc_rollback` truncates uncommitted bytes (including removing any newly
+/// rolled-over file) so the next committed append never seals uncommitted data,
+/// and a failed `warc_append` latches failure so subsequent appends fail too.
+#[test]
+fn warc_rollback_removes_uncommitted_tail_and_failed_append_latches() {
+    use bytes::Bytes;
+    use goodfetch_protocol::run::RunId;
+
+    use crate::warc::{self, RecordType};
+
+    let env = TestEnv::new();
+    let warc_folder = env.folder().join("warc");
+    let run_id = RunId::parse("warc-rollback").unwrap();
+
+    let work = CountedWork::default();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let rt = goodfetch_test_support::runtime();
+    let committed = rt.block_on(async {
+        let trace = trace(&owner, &env, Redaction::On, &work);
+        let mut cfg = test_warc_config(&warc_folder, &run_id, Vec::new());
+        cfg.max_file_size = 1; // force rollover on the second append
+        trace.warc_configure(cfg).await.unwrap();
+
+        let c1 = trace
+            .warc_append(vec![test_warc_exchange("/committed-1")])
+            .await
+            .unwrap();
+        // Second append rolls over into seq 2, then SQLite does not commit it.
+        let rolled = trace
+            .warc_append(vec![test_warc_exchange("/uncommitted-rolled")])
+            .await
+            .unwrap();
+        assert_eq!(rolled[0].sequence, 2);
+        assert!(warc_folder.join(&rolled[0].filename).exists());
+
+        trace.warc_rollback().await.unwrap();
+        assert!(
+            !warc_folder.join(&rolled[0].filename).exists(),
+            "rolled-over uncommitted file must be removed on rollback"
+        );
+
+        // Next append rolls over cleanly into seq 2 with only the committed exchange.
+        let c2 = trace
+            .warc_append(vec![test_warc_exchange("/committed-2")])
+            .await
+            .unwrap();
+        assert_eq!(c2[0].sequence, 2);
+        owner.stop().await;
+        (c1, c2)
+    });
+
+    let p1 = warc::read(
+        &Bytes::from(std::fs::read(warc_folder.join(&committed.0[0].filename)).unwrap()),
+        100,
+    )
+    .unwrap();
+    let p2 = warc::read(
+        &Bytes::from(std::fs::read(warc_folder.join(&committed.1[0].filename)).unwrap()),
+        100,
+    )
+    .unwrap();
+    let uris: Vec<&str> = p1
+        .iter()
+        .chain(p2.iter())
+        .filter(|r| r.record_type() == RecordType::Response)
+        .filter_map(warc::Record::target_uri)
+        .collect();
+    assert_eq!(
+        uris,
+        vec![
+            "https://example.test/committed-1",
+            "https://example.test/committed-2",
+        ]
+    );
+
+    // Latched failure after an I/O error (e.g. symlink to /dev/full on Linux).
+    #[cfg(target_os = "linux")]
+    {
+        let fail_dir = env.folder().join("warc-fail");
+        std::fs::create_dir_all(&fail_dir).unwrap();
+        let fail_id = RunId::parse("warc-fail").unwrap();
+        let target = fail_dir.join(crate::run_trace::warc_filename(&fail_id, 1, true));
+
+        let work_f = CountedWork::default();
+        let owner_f = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        rt.block_on(async {
+            let trace_f = trace(&owner_f, &env, Redaction::On, &work_f);
+            trace_f
+                .warc_configure(test_warc_config(&fail_dir, &fail_id, Vec::new()))
+                .await
+                .unwrap();
+            // Place the `/dev/full` symlink after configure (since configure cleans
+            // uncommitted files belonging to `fail_id`).
+            std::os::unix::fs::symlink("/dev/full", &target).unwrap();
+            assert!(
+                trace_f
+                    .warc_append(vec![test_warc_exchange("/one")])
+                    .await
+                    .is_err()
+            );
+            // Even after removing the /dev/full symlink, latched failure rejects
+            // subsequent appends until resume cuts back.
+            let _ = std::fs::remove_file(&target);
+            assert!(
+                trace_f
+                    .warc_append(vec![test_warc_exchange("/two")])
+                    .await
+                    .is_err()
+            );
+            owner_f.stop().await;
+        });
+    }
+}

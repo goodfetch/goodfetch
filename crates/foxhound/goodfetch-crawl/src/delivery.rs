@@ -1065,7 +1065,10 @@ async fn deliver(
     }
     let (in_flight, mut halt) = (
         &fetching.in_flight,
-        run.sink_failure_reason().map(Halt::SinkFailed),
+        run.identity
+            .stop_reason()
+            .map(Halt::Stop)
+            .or_else(|| run.sink_failure_reason().map(Halt::SinkFailed)),
     );
     show_counted(run, &state, in_flight, []).await;
     let run_leases = leases_of(run, arrivals, &admission);
@@ -1168,9 +1171,10 @@ async fn deliver(
                 handoffs.resolve_ready_drains(run, &mut admission, &mut state, in_flight).await;
             }
             moved = taught.taken() => merged(run, (&mut admission, &mut state), in_flight, moved).await,
-            ended = pages.ended() => {
+            ended = pages.ended(), if !run.has_warc() || settling.is_empty() => {
                 let state = (&mut state, fetching);
-                let settlement = settled(run, read, state, servers, websub.as_deref(), ended).await;
+                let settlement =
+                    Box::pin(settled(run, read, state, servers, websub.as_deref(), ended)).await;
                 settling.push(settlement);
             }
             () = sleep_until(run.identity.clock(), wake), if wake.is_some() => {}
@@ -2559,8 +2563,19 @@ async fn settled(
             )
             .await;
     }
-    let mut queued = Vec::with_capacity(attempts.len());
     let now_ms = wall_ms(&run.identity);
+    let stored = state.stored().clone();
+    if run.has_warc() {
+        return warc_settlement(
+            run,
+            read,
+            (state, fetching),
+            websub,
+            (attempts, settlings, scores),
+            now_ms,
+        );
+    }
+    let mut queued = Vec::with_capacity(attempts.len());
     for ((attempt, settling), scored) in attempts.into_iter().zip(&settlings).zip(scores) {
         let held = settling.held.is_some();
         let on = (run, state.stored());
@@ -2589,9 +2604,61 @@ async fn settled(
             .await,
         );
     }
-    let stored = state.stored().clone();
     Box::pin(async move {
         let finished = join_all(queued.into_iter().map(|queued| queued.finished(&stored))).await;
+        (settlings, finished)
+    })
+}
+
+/// Builds a sequential [`Settlement`] for WARC-enabled crawls so each attempt's
+/// SQLite outcome settles (or triggers `warc_rollback`) before the next attempt
+/// appends to the WARC file (ADR 0122).
+fn warc_settlement(
+    run: &std::sync::Arc<CrawlRun>,
+    read: Read,
+    (state, fetching): (&RunState, &Fetching<'_>),
+    websub: Option<&websub::WebSubManager>,
+    (attempts, settlings, scores): (Vec<Attempt>, Vec<Settling>, Vec<Scored>),
+    now_ms: u64,
+) -> Settlement {
+    let stored = state.stored().clone();
+    let mut prepared = Vec::with_capacity(attempts.len());
+    for ((attempt, settling), scored) in attempts.into_iter().zip(&settlings).zip(scores) {
+        let held = settling.held.is_some();
+        let policy = read.policy.under_label(
+            fetching
+                .labels
+                .settings
+                .retries_handler_failed(&attempt.leased.crawl_request.label),
+        );
+        let revisit_row = planned_revisit(run, read, state, fetching, &attempt, now_ms);
+        let claim_judgement =
+            planned_claim_judgement(read, fetching, &attempt, revisit_row.as_ref());
+        let source_options =
+            source_read_options(run, read, state, fetching, websub, &attempt, now_ms);
+        prepared.push((
+            policy,
+            held,
+            attempt,
+            (scored, revisit_row, claim_judgement, source_options),
+        ));
+    }
+    let run = std::sync::Arc::clone(run);
+    let touch_visited = read.forget_after_enabled;
+    Box::pin(async move {
+        let mut finished = Vec::with_capacity(prepared.len());
+        for (policy, held, attempt, planned) in prepared {
+            let outcome = queue_outcome(
+                (&run, &stored),
+                policy,
+                held,
+                touch_visited,
+                attempt,
+                planned,
+            )
+            .await;
+            finished.push(outcome.finished(&stored).await);
+        }
         (settlings, finished)
     })
 }
@@ -3731,6 +3798,9 @@ struct QueuedOutcome {
     policy: CrawlPolicy,
     /// Whether it commits its answer.
     commits: bool,
+    /// Whether this attempt appended bytes to the Run's WARC output that must
+    /// be rolled back if SQLite does not commit it.
+    wrote_warc: bool,
     /// Revisit row and outcome written with this attempt if it settles (ADR 0139).
     revisit: Option<(RevisitRow, crate::work_items::CountedAs)>,
     written: QueuedEnd,
@@ -3797,35 +3867,6 @@ async fn queue_outcome(
         retried_or_failed(policy, tries, failure, why, retryable)
     };
     let mut commits = false;
-    let should_write_warc = matches!(answer, Answer::Handled(_) | Answer::SourceRead(_));
-    let warc_files = if should_write_warc {
-        let Ok(touched) = run.warc_append(warc_exchanges).await else {
-            let ending = attempt_outcome::Ending::End {
-                work_item,
-                lease_epoch,
-                unsuccessful: Unsuccessful::Released,
-                ended_at: run.identity.point_in_time(),
-            };
-            return queued(
-                on,
-                (leased, lease),
-                QueuedParts {
-                    scored,
-                    revisit: None,
-                    touch_visited: false,
-                    claim_judgement: None,
-                    discovered_feeds: None,
-                    warc_files: Vec::new(),
-                    ending,
-                },
-                false,
-            )
-            .await;
-        };
-        touched
-    } else {
-        Vec::new()
-    };
     let unsuccessful = match answer {
         Answer::Handled(CrawlRequestHandled {
             skipped: Some(skip),
@@ -3844,6 +3885,14 @@ async fn queue_outcome(
             refused(SkipReason::RobotsTxt)
         }
         Answer::SourceRead(document) => {
+            let warc_files = if run.has_warc() && !warc_exchanges.is_empty() {
+                let Ok(touched) = Box::pin(run.warc_append(warc_exchanges)).await else {
+                    return Box::pin(release_after_warc_failure(on, (leased, lease), scored)).await;
+                };
+                touched
+            } else {
+                Vec::new()
+            };
             let ending = file.source_read(
                 AttemptKey::new(work_item, lease_epoch),
                 *document,
@@ -3875,6 +3924,21 @@ async fn queue_outcome(
                 run.identity.point_in_time(),
             ) {
                 Ok(commit) => {
+                    let warc_files =
+                        if !commit.is_refused() && run.has_warc() && !warc_exchanges.is_empty() {
+                            let Ok(touched) = Box::pin(run.warc_append(warc_exchanges)).await
+                            else {
+                                return Box::pin(release_after_warc_failure(
+                                    on,
+                                    (leased, lease),
+                                    scored,
+                                ))
+                                .await;
+                            };
+                            touched
+                        } else {
+                            Vec::new()
+                        };
                     commits = true;
                     let refused: Refusing =
                         Box::new(move |refusal: goodfetch_engine::CallError| {
@@ -3945,10 +4009,40 @@ async fn queue_outcome(
             touch_visited,
             claim_judgement,
             discovered_feeds: None,
-            warc_files,
+            warc_files: Vec::new(),
             ending,
         },
         commits,
+    )
+    .await
+}
+
+/// Releases an attempt without committing when its WARC write failed, so
+/// resuming after fixing storage retries the work item cleanly (ADR 0122).
+async fn release_after_warc_failure(
+    on: (&std::sync::Arc<CrawlRun>, &Stored, CrawlPolicy),
+    (leased, lease): (Leased, WorkItemLease),
+    scored: Scored,
+) -> QueuedOutcome {
+    let ending = attempt_outcome::Ending::End {
+        work_item: leased.crawl_request.id.clone(),
+        lease_epoch: leased.lease_epoch,
+        unsuccessful: Unsuccessful::Released,
+        ended_at: on.0.identity.point_in_time(),
+    };
+    queued(
+        on,
+        (leased, lease),
+        QueuedParts {
+            scored,
+            revisit: None,
+            touch_visited: false,
+            claim_judgement: None,
+            discovered_feeds: None,
+            warc_files: Vec::new(),
+            ending,
+        },
+        false,
     )
     .await
 }
@@ -4027,6 +4121,7 @@ async fn queued(
         warc_files,
         ending,
     } = parts;
+    let wrote_warc = !warc_files.is_empty();
     let outcome = Outcome {
         scored: scored.changes,
         chosen: scored.chosen,
@@ -4044,6 +4139,7 @@ async fn queued(
         run: std::sync::Arc::clone(run),
         policy,
         commits,
+        wrote_warc,
         revisit,
         written,
     }
@@ -4067,12 +4163,16 @@ impl QueuedOutcome {
             run,
             policy,
             commits,
+            wrote_warc,
             revisit,
             written,
         } = self;
         let written = match written.await {
             Ok(written) => written,
             Err(error) => {
+                if wrote_warc {
+                    run.warc_rollback().await;
+                }
                 let cause = error.to_string();
                 if commits {
                     // Traced as a commit the run file refused.
@@ -4136,6 +4236,9 @@ impl QueuedOutcome {
                 finished.revisit = revisit;
             }
             attempt_outcome::Ended::LeaseLost => {
+                if wrote_warc {
+                    run.warc_rollback().await;
+                }
                 let _ = lease.committed(Ok(None));
                 lease.release();
             }
@@ -4144,6 +4247,9 @@ impl QueuedOutcome {
                 recorded,
                 again,
             } => {
+                if wrote_warc {
+                    run.warc_rollback().await;
+                }
                 lease.release();
                 if ended {
                     if let Some(code) = recorded {
@@ -4163,6 +4269,9 @@ impl QueuedOutcome {
                 lastmod_generated,
                 discovered_hub,
             } => {
+                if added.is_none() && wrote_warc {
+                    run.warc_rollback().await;
+                }
                 lease.release();
                 finished.forgotten_work_items = forgotten_work_items;
                 if let Some(keyed) = added {

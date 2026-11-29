@@ -1462,8 +1462,8 @@ enum Command {
 
 /// Per-Run storage action on [`Command::RunStorage`] (ADR 0122).
 enum RunStorageAction {
-    WatchEssential(PathBuf),
-    Failed(PathBuf),
+    WatchEssential(PathBuf, oneshot::Sender<bool>),
+    Failed(PathBuf, oneshot::Sender<()>),
 }
 
 impl Command {
@@ -2529,22 +2529,37 @@ impl Runs {
 
     /// Registers `folder` as an additional essential folder for `run_id`
     /// (such as a crawl's WARC output folder, ADR 0122): the governor samples
-    /// its filesystem while the Run lives, and `critical` stops the Run
-    /// resumably at its next safe point.
-    pub fn watch_essential_folder(&self, run_id: RunId, folder: PathBuf) {
+    /// its filesystem while the Run lives, checks its current level before
+    /// returning, and stops the Run resumably if it is already `critical`.
+    /// Returns `true` when the filesystem is already at `critical`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; once queued, the folder stays
+    /// watched for the Run's lifetime.
+    pub async fn watch_essential_folder(&self, run_id: RunId, folder: PathBuf) -> bool {
+        let (done, rx) = oneshot::channel();
         self.send_now(Command::RunStorage(
             run_id,
-            RunStorageAction::WatchEssential(folder),
+            RunStorageAction::WatchEssential(folder, done),
         ));
+        rx.await.unwrap_or(false)
     }
 
     /// Stops `run_id` resumably at its next safe point after an essential
-    /// write in `folder` (such as a WARC write, ADR 0122) failed.
-    pub fn run_storage_failed(&self, run_id: RunId, folder: PathBuf) {
+    /// write in `folder` (such as a WARC write, ADR 0122) failed, waiting
+    /// until the stop signal has been posted to the Run.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; once queued, the Run still stops.
+    pub async fn run_storage_failed(&self, run_id: RunId, folder: PathBuf) {
+        let (done, rx) = oneshot::channel();
         self.send_now(Command::RunStorage(
             run_id,
-            RunStorageAction::Failed(folder),
+            RunStorageAction::Failed(folder, done),
         ));
+        let _ = rx.await;
     }
 
     /// Hands `command` to the registry now, whatever becomes of the caller:
@@ -4523,44 +4538,59 @@ impl Registry {
     /// Dispatches a per-Run storage action (ADR 0122).
     fn run_storage(&mut self, run_id: &RunId, action: RunStorageAction) {
         match action {
-            RunStorageAction::WatchEssential(folder) => self.watch_essential_folder(run_id, folder),
-            RunStorageAction::Failed(folder) => self.run_storage_failed(run_id, &folder),
+            RunStorageAction::WatchEssential(folder, done) => {
+                self.watch_essential_folder(run_id, folder, done);
+            }
+            RunStorageAction::Failed(folder, done) => {
+                self.run_storage_failed(run_id, &folder);
+                let _ = done.send(());
+            }
         }
     }
 
     /// Registers an additional essential folder (such as a crawl's WARC
-    /// folder) on a live Run so the governor samples its filesystem and
-    /// `critical` stops the Run resumably (ADR 0122).
-    fn watch_essential_folder(&mut self, run_id: &RunId, folder: PathBuf) {
+    /// folder) on a live Run so the governor samples its filesystem, checks
+    /// its current level immediately on the Run's blocking pool, stops the Run
+    /// if already `critical`, and reports whether it was `critical` on `done`
+    /// (ADR 0122).
+    fn watch_essential_folder(
+        &mut self,
+        run_id: &RunId,
+        folder: PathBuf,
+        done: oneshot::Sender<bool>,
+    ) {
         let Some(live) = self.live.get_mut(run_id) else {
+            let _ = done.send(false);
             return;
         };
         let held = self.setup.governor.sample(folder.clone());
         live.essential_folder = Some((folder.clone(), held));
-        if let Some(run) = &live.run {
-            let governor = self.setup.governor.clone();
-            let runs = self.runs.clone();
-            let run_id = run_id.clone();
-            let owner = run.identity.owner().clone();
-            run.identity.owner().spawn(async move {
-                let check_folder = folder.clone();
-                let critical = owner
-                    .blocking(move || {
-                        governor
-                            .storage_at(&check_folder)
-                            .is_some_and(|fs| fs.is_critical())
-                    })
-                    .await;
-                if critical && let Some(commands) = runs.upgrade() {
-                    let _ = commands
-                        .send(Command::RunStorage(
-                            run_id,
-                            RunStorageAction::Failed(folder),
-                        ))
-                        .await;
-                }
-            });
-        }
+        let Some(run) = live.run.clone() else {
+            let _ = done.send(false);
+            return;
+        };
+        let governor = self.setup.governor.clone();
+        let owner = run.identity.owner().clone();
+        owner.clone().spawn(async move {
+            let check_folder = folder.clone();
+            let critical = owner
+                .blocking(move || {
+                    governor
+                        .storage_at(&check_folder)
+                        .is_some_and(|fs| fs.is_critical())
+                })
+                .await;
+            if critical {
+                stop_at_safe_point(
+                    &run,
+                    StopReason::Resources {
+                        resource: goodfetch_protocol::run::Resource::Storage,
+                        folder: Some(folder.display().to_string()),
+                    },
+                );
+            }
+            let _ = done.send(critical);
+        });
     }
 
     /// Stops one live Run at its next safe point, as at `critical`, after one

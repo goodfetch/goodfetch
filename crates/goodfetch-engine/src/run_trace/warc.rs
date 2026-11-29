@@ -15,10 +15,8 @@ use std::path::{Path, PathBuf};
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::run::RunId;
 
-use crate::response_recording::SanitizedExchange;
-use crate::warc::{
-    RequestRecord, ResponseRecord, TRUNCATED_DISCONNECT, WRITER_VERSION, WarcInfo, Writer,
-};
+use crate::response_recording::{self, SanitizedExchange};
+use crate::warc::{self, WRITER_VERSION, WarcInfo, Writer};
 
 use super::opening;
 
@@ -63,6 +61,23 @@ enum FolderState {
     Ready,
 }
 
+/// Pre-append snapshot of [`WarcOutput`] so an I/O error mid-append or a
+/// subsequent SQLite refusal / `LeaseLost` can roll back any uncommitted bytes
+/// without ever letting a later attempt seal them into `committed_length`.
+#[derive(Clone)]
+struct RollbackPoint {
+    sequence: u64,
+    filename: String,
+    length: u64,
+    has_data_records: bool,
+    file_tried: bool,
+    record_counter: u64,
+    /// Whether `filename` already existed with committed bytes before this
+    /// append (`length > 0`). When false, rollback removes the newly created
+    /// file.
+    existed: bool,
+}
+
 /// State of a Run's WARC output writer held by the `RunTrace` actor.
 pub(super) struct WarcOutput {
     config: WarcOutputConfig,
@@ -75,6 +90,12 @@ pub(super) struct WarcOutput {
     has_data_records: bool,
     record_counter: u64,
     file: Option<File>,
+    /// Latched once any WARC write or rollback fails so subsequent appends on
+    /// this Run immediately fail instead of writing past uncommitted bytes.
+    failed: bool,
+    /// Snapshot captured before the last successful `append`, available for
+    /// [`Self::rollback`] if SQLite does not commit that attempt.
+    pending_rollback: Option<RollbackPoint>,
 }
 
 impl WarcOutput {
@@ -82,7 +103,7 @@ impl WarcOutput {
     /// existing committed files back to their committed length and removing
     /// any uncommitted files left by an earlier stop or crash (ADR 0122).
     pub(super) fn configure(config: WarcOutputConfig, work: CountedWork) -> io::Result<Self> {
-        cut_back_and_clean(&config.folder, &config.run_id, &config.committed)?;
+        cut_back_and_clean(&config.folder, &config.run_id, &config.committed, &work)?;
         let (current_sequence, current_filename, current_length, has_data_records, record_counter) =
             if let Some(last) = config.committed.last() {
                 let offset = config
@@ -117,19 +138,118 @@ impl WarcOutput {
             has_data_records,
             record_counter,
             file: None,
+            failed: false,
+            pending_rollback: None,
         })
     }
 
     /// Appends `exchanges` as whole `request` + `response` record pairs,
     /// rolling over at `max_file_size`, flushes the active file, and returns
     /// the updated committed-length entries for every file touched.
+    ///
+    /// On any I/O error, latches [`Self::failed`] and best-effort truncates or
+    /// removes anything written by this call so no uncommitted bytes can be
+    /// sealed by a subsequent attempt.
     pub(super) fn append(
         &mut self,
         exchanges: &[SanitizedExchange],
     ) -> io::Result<Vec<CommittedWarcFile>> {
+        if self.failed {
+            return Err(io::Error::other(
+                "WARC output has already failed for this Run",
+            ));
+        }
         if exchanges.is_empty() {
             return Ok(Vec::new());
         }
+        let before = self.snapshot();
+        match self.append_inner(exchanges) {
+            Ok(touched) => {
+                self.pending_rollback = Some(before);
+                Ok(touched)
+            }
+            Err(error) => {
+                self.failed = true;
+                self.pending_rollback = None;
+                let _ = self.restore_to(&before);
+                Err(error)
+            }
+        }
+    }
+
+    /// Rolls back the bytes written by the immediately preceding [`Self::append`]
+    /// when its attempt did not commit in SQLite (`LeaseLost`, refusal, or
+    /// write failure). If rollback itself encounters an I/O error, latches
+    /// [`Self::failed`] and returns the error.
+    pub(super) fn rollback(&mut self) -> io::Result<()> {
+        let Some(before) = self.pending_rollback.take() else {
+            return Ok(());
+        };
+        if let Err(error) = self.restore_to(&before) {
+            self.failed = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn snapshot(&self) -> RollbackPoint {
+        RollbackPoint {
+            sequence: self.current_sequence,
+            filename: self.current_filename.clone(),
+            length: self.current_length,
+            has_data_records: self.has_data_records,
+            file_tried: self.file_tried,
+            record_counter: self.record_counter,
+            existed: self.current_length > 0,
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs on the Run trace's dedicated blocking actor thread (ADR 0140)"
+    )]
+    fn restore_to(&mut self, before: &RollbackPoint) -> io::Result<()> {
+        self.file = None;
+        for seq in before.sequence.saturating_add(1)..=self.current_sequence {
+            let path =
+                self.config
+                    .folder
+                    .join(warc_filename(&self.config.run_id, seq, self.config.gzip));
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
+        }
+        let path = self.config.folder.join(&before.filename);
+        if before.existed {
+            let current_len = std::fs::metadata(&path)?.len();
+            if current_len != before.length {
+                let file = self.work.open_file(
+                    Row::RunTraceFileOpens,
+                    OpenOptions::new().write(true),
+                    &path,
+                )?;
+                file.set_len(before.length)?;
+            }
+        } else if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        self.current_sequence = before.sequence;
+        self.current_filename.clone_from(&before.filename);
+        self.current_length = before.length;
+        self.has_data_records = before.has_data_records;
+        self.file_tried = before.file_tried;
+        self.record_counter = before.record_counter;
+        Ok(())
+    }
+
+    fn append_inner(
+        &mut self,
+        exchanges: &[SanitizedExchange],
+    ) -> io::Result<Vec<CommittedWarcFile>> {
         let mut touched: BTreeMap<u64, CommittedWarcFile> = BTreeMap::new();
         for exchange in exchanges {
             let pair_bytes = self.encode_exchange(exchange)?;
@@ -179,6 +299,7 @@ impl WarcOutput {
             warc_filename(&self.config.run_id, self.current_sequence, self.config.gzip);
         self.current_length = 0;
         self.has_data_records = false;
+        self.file_tried = false;
         Ok(())
     }
 
@@ -196,11 +317,7 @@ impl WarcOutput {
             self.folder_state = FolderState::Ready;
         }
         let path = self.config.folder.join(&self.current_filename);
-        let row = if self.current_sequence > 1 && self.current_length == 0 {
-            Row::RunTraceRunFileOpens
-        } else {
-            opening(&mut self.file_tried)
-        };
+        let row = opening(&mut self.file_tried);
         if self.current_length > 0 {
             let mut file = self
                 .work
@@ -223,18 +340,7 @@ impl WarcOutput {
 
     fn next_record_id(&mut self) -> String {
         self.record_counter = self.record_counter.wrapping_add(1);
-        let hi = self.config.id_seed;
-        let lo = self.record_counter;
-        let versioned_hi = (hi & !0xF000) | 0x4000;
-        let variant_lo = (lo & !(0xC000 << 48)) | (0x8000 << 48);
-        format!(
-            "urn:uuid:{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-            (versioned_hi >> 32) as u32,
-            ((versioned_hi >> 16) & 0xFFFF) as u16,
-            (versioned_hi & 0xFFFF) as u16,
-            (variant_lo >> 48) as u16,
-            variant_lo & 0xFFFF_FFFF_FFFF,
-        )
+        response_recording::format_uuid(self.config.id_seed, self.record_counter)
     }
 
     fn encode_warcinfo(&mut self) -> io::Result<Vec<u8>> {
@@ -257,28 +363,8 @@ impl WarcOutput {
     }
 
     fn encode_exchange(&mut self, exchange: &SanitizedExchange) -> io::Result<Vec<u8>> {
-        let request_id = self.next_record_id();
-        let response_id = self.next_record_id();
         let mut writer = Writer::new(Vec::new(), self.config.gzip);
-        writer.write_request(&RequestRecord {
-            record_id: &request_id,
-            concurrent_to: Some(&response_id),
-            target_uri: &exchange.url,
-            date: exchange.recorded_at,
-            method: &exchange.method,
-            headers: &exchange.request_headers,
-            body: &exchange.request_body,
-        })?;
-        writer.write_response(&ResponseRecord {
-            record_id: &response_id,
-            concurrent_to: Some(&request_id),
-            target_uri: &exchange.url,
-            date: exchange.recorded_at,
-            status: exchange.status,
-            headers: &exchange.response_headers,
-            body: &exchange.response_body,
-            truncated: exchange.truncated.then_some(TRUNCATED_DISCONNECT),
-        })?;
+        response_recording::write_exchange(&mut writer, exchange, || self.next_record_id())?;
         Ok(writer.into_inner())
     }
 }
@@ -287,6 +373,22 @@ impl WarcOutput {
 pub fn warc_filename(run_id: &RunId, sequence: u64, gzip: bool) -> String {
     let ext = if gzip { "warc.gz" } else { "warc" };
     format!("{run_id}-{sequence:05}.{ext}")
+}
+
+/// Whether `name` is a sequence WARC file belonging strictly to `run_id`
+/// (`<run_id>-<digits>.warc[.gz]`), so a Run whose ID is a hyphen-prefix of
+/// another Run (`crawl` vs `crawl-2`) never matches the other Run's files.
+fn is_run_warc_file(run_id: &RunId, name: &str) -> bool {
+    let Some(stem) = warc::strip_warc_extension(name) else {
+        return false;
+    };
+    let Some(rest) = stem.strip_prefix(run_id.as_str()) else {
+        return false;
+    };
+    let Some(seq) = rest.strip_prefix('-') else {
+        return false;
+    };
+    !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Truncates every committed WARC file back to its committed length and removes
@@ -299,35 +401,51 @@ fn cut_back_and_clean(
     folder: &Path,
     run_id: &RunId,
     committed: &[CommittedWarcFile],
+    work: &CountedWork,
 ) -> io::Result<()> {
     if !folder.exists() {
+        if let Some(missing) = committed.first() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "WARC folder `{}` is missing committed file `{}`",
+                    folder.display(),
+                    missing.filename
+                ),
+            ));
+        }
         return Ok(());
     }
     let committed_names: BTreeSet<&str> = committed.iter().map(|f| f.filename.as_str()).collect();
     for entry in committed {
         let path = folder.join(&entry.filename);
-        if path.exists() {
-            let file = OpenOptions::new().write(true).open(&path)?;
-            let current_len = file.metadata()?.len();
-            if current_len > entry.committed_length {
-                file.set_len(entry.committed_length)?;
-            }
+        let current_len = std::fs::metadata(&path)?.len();
+        if current_len < entry.committed_length {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "committed WARC file `{}` is shorter than recorded ({current_len} < {})",
+                    entry.filename, entry.committed_length
+                ),
+            ));
+        }
+        if current_len > entry.committed_length {
+            let file = work.open_file(
+                Row::RunTraceRunFileOpens,
+                OpenOptions::new().write(true),
+                &path,
+            )?;
+            file.set_len(entry.committed_length)?;
         }
     }
-    let prefix = format!("{run_id}-");
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let is_run_warc = name_str.starts_with(&prefix)
-            && (Path::new(name_str)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("warc"))
-                || name_str.to_ascii_lowercase().ends_with(".warc.gz"));
-        if is_run_warc && !committed_names.contains(name_str) {
-            let _ = std::fs::remove_file(entry.path());
+        if is_run_warc_file(run_id, name_str) && !committed_names.contains(name_str) {
+            std::fs::remove_file(entry.path())?;
         }
     }
     Ok(())

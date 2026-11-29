@@ -333,9 +333,7 @@ fn record_warc_if_committed(
 ) -> rusqlite::Result<()> {
     if matches!(
         ended,
-        Ended::Committed(_)
-            | Ended::Unsuccessful { ended: true, .. }
-            | Ended::SitemapRead { added: Some(_), .. }
+        Ended::Committed(_) | Ended::SitemapRead { added: Some(_), .. }
     ) {
         crate::warc::record_committed(connection, warc_files)?;
     }

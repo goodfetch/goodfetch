@@ -106,21 +106,46 @@ impl CrawlRun {
         let Err(error) = run.sinks.start().await else {
             if let Some(warc) = &run.warc {
                 let folder = warc.folder().to_owned();
-                run.runs
-                    .watch_essential_folder(run.identity.id().clone(), folder.clone());
-                let committed = match run.state.read(crate::warc::read_committed).await {
-                    Ok(rows) => rows,
-                    Err(error) => {
-                        tracing::warn!(%error, run_id = %run.identity.id(), "could not read committed WARC state");
-                        Vec::new()
+                let critical = run
+                    .runs
+                    .watch_essential_folder(run.identity.id().clone(), folder.clone())
+                    .await;
+                if critical {
+                    tracing::warn!(
+                        run_id = %run.identity.id(),
+                        folder = %folder.display(),
+                        "WARC output filesystem is at critical storage; stopping Run resumably"
+                    );
+                } else {
+                    match run.state.read(crate::warc::read_committed).await {
+                        Ok(committed) => {
+                            let now = run.identity.clock().wall();
+                            let id_seed = run.entropy.fork().await.next_u64();
+                            let config = warc.output_config(
+                                run.identity.id().clone(),
+                                now,
+                                id_seed,
+                                committed,
+                            );
+                            if let Err(error) = run.trace.warc_configure(config).await {
+                                tracing::warn!(
+                                    %error,
+                                    run_id = %run.identity.id(),
+                                    folder = %folder.display(),
+                                    "WARC output initialization failed; stopping Run resumably"
+                                );
+                                run.storage_failed(folder).await;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                run_id = %run.identity.id(),
+                                "could not read committed WARC state; stopping Run resumably"
+                            );
+                            run.storage_failed(folder).await;
+                        }
                     }
-                };
-                let now = run.identity.clock().wall();
-                let id_seed = run.entropy.fork().await.next_u64();
-                let config = warc.output_config(run.identity.id().clone(), now, id_seed, committed);
-                if let Err(error) = run.trace.warc_configure(config).await {
-                    tracing::warn!(%error, run_id = %run.identity.id(), folder = %folder.display(), "WARC output initialization failed; stopping Run resumably");
-                    run.storage_failed(folder);
                 }
             }
             goodfetch_dataset::start_retention_pruning(settings, run.state.clone(), &run.identity);
@@ -180,6 +205,12 @@ impl CrawlRun {
         })
     }
 
+    /// Whether WARC 1.1 output is enabled for this Run (`warc.enabled`).
+    #[must_use]
+    pub(crate) fn has_warc(&self) -> bool {
+        self.warc.is_some()
+    }
+
     /// Creates a per-attempt WARC capture tap when `warc.enabled` is true
     /// (ADRs 0105 and 0122).
     pub(crate) fn warc_capture(&self) -> Option<goodfetch_fetch_tier::WarcCapture> {
@@ -188,6 +219,7 @@ impl CrawlRun {
             warc.content(),
             self.keys.secrets().mask().clone(),
             self.identity.clock(),
+            self.identity.owner().state_owner(),
         ))
     }
 
@@ -214,17 +246,36 @@ impl CrawlRun {
                     folder = %folder.display(),
                     "WARC output write failed; stopping Run resumably"
                 );
-                self.storage_failed(folder);
+                self.storage_failed(folder).await;
                 Err(())
             }
         }
     }
 
+    /// Rolls back the immediately preceding [`Self::warc_append`] when its
+    /// SQLite outcome did not commit; on I/O failure stops the Run resumably.
+    pub(crate) async fn warc_rollback(&self) {
+        let Some(warc) = &self.warc else {
+            return;
+        };
+        if let Err(error) = self.trace.warc_rollback().await {
+            let folder = warc.folder().to_owned();
+            tracing::warn!(
+                %error,
+                run_id = %self.identity.id(),
+                folder = %folder.display(),
+                "WARC output rollback failed; stopping Run resumably"
+            );
+            self.storage_failed(folder).await;
+        }
+    }
+
     /// Stops this Run resumably at its next safe point after an essential
     /// write in `folder` (such as WARC output) failed (ADR 0122).
-    fn storage_failed(&self, folder: std::path::PathBuf) {
+    async fn storage_failed(&self, folder: std::path::PathBuf) {
         self.runs
-            .run_storage_failed(self.identity.id().clone(), folder);
+            .run_storage_failed(self.identity.id().clone(), folder)
+            .await;
     }
 
     /// Checks for and adopts a newly published Clean-up rules version at a

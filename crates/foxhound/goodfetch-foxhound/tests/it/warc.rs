@@ -27,7 +27,8 @@ use bytes::Bytes;
 use goodfetch_engine::warc::{self, RecordType};
 use goodfetch_test_client::{Attached, HomeLayout};
 use goodfetch_test_support::{
-    MESSAGE_DEADLINE, TestEnv, fill_filesystem, free_filesystem, tmpfs_mounted_home,
+    Canaries, MESSAGE_DEADLINE, Output, SecretKind, TestEnv, fill_filesystem, free_filesystem,
+    inside_mount, tmpfs_mounted_home,
 };
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -94,47 +95,40 @@ impl LocalHttpSite {
     fn start(routes: BTreeMap<String, Route>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let handle = thread::spawn(move || {
-            while !flag.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let mut buf = [0_u8; 8192];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let path = req
-                            .lines()
-                            .next()
-                            .and_then(|line| line.split_whitespace().nth(1))
-                            .unwrap_or("/");
-                        let route = routes.get(path).cloned().unwrap_or_else(|| Route {
-                            status: 404,
-                            reason: "Not Found",
-                            headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
-                            body: b"not found".to_vec(),
-                        });
-                        let mut response = format!(
-                            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                            route.status,
-                            route.reason,
-                            route.body.len()
-                        );
-                        for (k, v) in &route.headers {
-                            let _ = write!(response, "{k}: {v}\r\n");
-                        }
-                        response.push_str("\r\n");
-                        let _ = stream.write_all(response.as_bytes());
-                        let _ = stream.write_all(&route.body);
-                        let _ = stream.flush();
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(_) => break,
+            while let Ok((mut stream, _)) = listener.accept() {
+                if flag.load(Ordering::Acquire) {
+                    break;
                 }
+                let mut buf = [0_u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let route = routes.get(path).cloned().unwrap_or_else(|| Route {
+                    status: 404,
+                    reason: "Not Found",
+                    headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    body: b"not found".to_vec(),
+                });
+                let mut response = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    route.status,
+                    route.reason,
+                    route.body.len()
+                );
+                for (k, v) in &route.headers {
+                    let _ = write!(response, "{k}: {v}\r\n");
+                }
+                response.push_str("\r\n");
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&route.body);
+                let _ = stream.flush();
             }
         });
         Self {
@@ -600,20 +594,55 @@ fn warc_rollover_at_max_file_size_gives_a_replayable_sequence() {
     );
 }
 
-/// A failed WARC write stops the Run resumably, and resuming once the folder
-/// is writable finishes the crawl and writes valid whole WARC records; a
-/// torn tail left past the committed length is cut back on resume and the
-/// resumed Run continues the same WARC file.
-///
-/// Covers: story:6-303, setting:warc.folder, setting:warc.enabled
-#[test]
-fn failed_warc_write_stops_run_resumably_and_resume_continues_same_files() {
-    let env = TestEnv::new();
-    let warc_dir = env.folder().join("warc-blocked");
-    // Place a regular file at `warc_dir` so creating the WARC directory fails.
-    std::fs::write(&warc_dir, b"not-a-directory").unwrap();
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+fn warc_handler_settings(resolve: &Value, warc: &Value) -> Value {
+    crawl_settings(
+        resolve,
+        &json!({
+            "crawl": { "handler": { "concurrency": 1 } },
+            "run_state": { "durability": "full" },
+            "warc": warc,
+        }),
+    )
+}
 
+fn handler_start_params(run_id: &str, seeds: &[Value], settings: &Value) -> Value {
+    json!({
+        "run_id": run_id,
+        "seeds": seeds,
+        "labels": { "page": {} },
+        "datasets": [{ "name": "pages" }],
+        "settings": settings,
+    })
+}
+
+fn record_reply(url: &str) -> Value {
+    json!({
+        "result": {
+            "records": [{
+                "dataset": "pages",
+                "data": { "url": url }
+            }]
+        }
+    })
+}
+
+fn assert_warc_has_responses(path: &Path, expected_suffixes: &[&str]) {
+    let parsed = warc::read(&Bytes::from(std::fs::read(path).unwrap()), 100)
+        .expect("WARC file must parse cleanly");
+    let response_uris: Vec<&str> = parsed
+        .iter()
+        .filter(|r| r.record_type() == RecordType::Response)
+        .filter_map(warc::Record::target_uri)
+        .collect();
+    for suffix in expected_suffixes {
+        assert!(
+            response_uris.iter().any(|u| u.ends_with(suffix)),
+            "WARC file missing response ending with {suffix}: {response_uris:?}"
+        );
+    }
+}
+
+fn two_page_site() -> LocalHttpSite {
     let mut routes = BTreeMap::new();
     routes.insert(
         "/robots.txt".to_owned(),
@@ -623,57 +652,184 @@ fn failed_warc_write_stops_run_resumably_and_resume_continues_same_files() {
         "/p1".to_owned(),
         Route::html("<!doctype html><html><body><h1>First</h1></body></html>"),
     );
-    let site = LocalHttpSite::start(routes);
-    let seed_url = site.url("/p1");
-    let resolve = LocalHttpSite::resolve_map();
+    routes.insert(
+        "/p2".to_owned(),
+        Route::html("<!doctype html><html><body><h1>Second</h1></body></html>"),
+    );
+    LocalHttpSite::start(routes)
+}
 
-    let mut engine = attached(&env);
-    let settings = crawl_settings(&resolve, &json!({ "warc": { "enabled": true } }));
-    let (stopped_report, _) = run_code_free(
-        &mut engine,
-        "warc-failed-write",
-        &[seed(&seed_url)],
-        &settings,
-        None,
-    );
-    assert_eq!(
-        stopped_report["result"]["lifecycle"], "stopped",
-        "failed WARC write must stop the Run resumably: {stopped_report}"
-    );
-    assert_eq!(stopped_report["result"]["stop_reason"]["kind"], "resources");
-    assert_eq!(
-        stopped_report["result"]["stop_reason"]["resource"],
-        "storage"
-    );
-
-    // Unblock the WARC folder and resume the same Run.
-    std::fs::remove_file(&warc_dir).unwrap();
-    let (resumed_report, resumed_records) = run_code_free(
-        &mut engine,
-        "warc-failed-write",
-        &[seed(&seed_url)],
-        &settings,
-        None,
-    );
-    let _ = engine.finish();
-    assert_eq!(
-        resumed_report["result"]["lifecycle"], "finished",
-        "resumed report: {resumed_report}"
-    );
-    assert_eq!(resumed_records.len(), 1);
-    let files = warc_files_in(&warc_dir);
-    assert_eq!(files.len(), 1);
-    let parsed = warc::read(&Bytes::from(std::fs::read(&files[0]).unwrap()), 100)
-        .expect("WARC written after resume must parse cleanly");
+fn append_torn_tail(path: &Path) {
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(b"TORN_UNCOMMITTED_TAIL").unwrap();
     assert!(
-        parsed
-            .iter()
-            .any(|r| r.record_type() == RecordType::Response)
+        warc::read(&Bytes::from(std::fs::read(path).unwrap()), 100).is_err(),
+        "torn tail must render the WARC unreadable before resume cuts it back"
     );
 }
 
-/// When WARC's filesystem reaches `critical`, the crawl stops resumably; once
-/// space is freed, a resume continues the same WARC files and finishes cleanly.
+/// A mid-crawl WARC write failure after page 1 has committed stops the Run
+/// resumably without committing page 2; any torn tail appended past the
+/// committed length is cut back on resume, and resuming continues the exact
+/// same WARC file with both pages' valid records. Changing `warc.compression`
+/// on resume is refused because it is fixed for the Run.
+///
+/// Covers: story:6-303, setting:warc.folder, setting:warc.enabled, setting:warc.compression
+#[test]
+fn failed_warc_write_stops_run_resumably_and_resume_continues_same_files() {
+    let env = TestEnv::new();
+    let warc_dir = env.folder().join("warc-midcrawl");
+    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+
+    let site = two_page_site();
+    let resolve = LocalHttpSite::resolve_map();
+    let seeds = [seed(&site.url("/p1")), seed(&site.url("/p2"))];
+    let blocker = warc_dir.join("warc-failed-write-00002.warc.gz");
+
+    let mut engine = attached(&env);
+    let run1_settings = warc_handler_settings(
+        &resolve,
+        &json!({ "enabled": true, "content": "documents", "compression": "gzip", "max_file_size": 100 }),
+    );
+
+    let mut blocked_rollover = false;
+    let mut handle_run1 = |params: &Value| -> Option<Value> {
+        let url = params["crawl_request"]["url"].as_str().unwrap_or_default();
+        if url.ends_with("/p2") && !blocked_rollover {
+            assert_eq!(warc_files_in(&warc_dir).len(), 1);
+            std::fs::create_dir(&blocker).unwrap();
+            blocked_rollover = true;
+        }
+        Some(record_reply(url))
+    };
+    let start1 = engine.call(
+        "start-1",
+        "crawl.start",
+        &handler_start_params("warc-failed-write", &seeds, &run1_settings),
+        &mut handle_run1,
+    );
+    assert_eq!(start1["result"]["started_as"], "new", "{start1}");
+    let stopped = engine.call(
+        "finish-1",
+        "run.finish",
+        &json!({ "run_id": "warc-failed-write" }),
+        &mut handle_run1,
+    );
+    assert!(blocked_rollover, "handler must have reached /p2");
+    assert_eq!(stopped["result"]["lifecycle"], "stopped", "{stopped}");
+    assert_eq!(stopped["result"]["stop_reason"]["kind"], "resources");
+    assert_eq!(stopped["result"]["stop_reason"]["resource"], "storage");
+    assert_eq!(read_records(&mut engine, "warc-failed-write").len(), 1);
+
+    std::fs::remove_dir(&blocker).unwrap();
+    let existing = warc_files_in(&warc_dir);
+    assert_eq!(existing.len(), 1);
+    let warc_path = existing[0].clone();
+    append_torn_tail(&warc_path);
+
+    // Changing `warc.compression` on resume is refused (`fixed_for_run: true`).
+    let bad_compression =
+        warc_handler_settings(&resolve, &json!({ "enabled": true, "compression": "none" }));
+    let refused = engine.call(
+        "resume-bad-compression",
+        "crawl.start",
+        &handler_start_params("warc-failed-write", &seeds, &bad_compression),
+        &mut |_| None,
+    );
+    assert!(refused.get("error").is_some(), "{refused}");
+
+    let run2_settings = warc_handler_settings(
+        &resolve,
+        &json!({ "enabled": true, "content": "documents", "compression": "gzip", "max_file_size": 1_048_576 }),
+    );
+    let mut handle_run2 = |params: &Value| -> Option<Value> {
+        Some(record_reply(
+            params["crawl_request"]["url"].as_str().unwrap_or_default(),
+        ))
+    };
+    let resumed_start = engine.call(
+        "start-2",
+        "crawl.start",
+        &handler_start_params("warc-failed-write", &seeds, &run2_settings),
+        &mut handle_run2,
+    );
+    assert_eq!(resumed_start["result"]["started_as"], "resumed");
+    let resumed = engine.call(
+        "finish-2",
+        "run.finish",
+        &json!({ "run_id": "warc-failed-write" }),
+        &mut handle_run2,
+    );
+    let records = read_records(&mut engine, "warc-failed-write");
+    let _ = engine.finish();
+    assert_eq!(resumed["result"]["lifecycle"], "finished", "{resumed}");
+    assert_eq!(records.len(), 2);
+    assert_eq!(warc_files_in(&warc_dir), vec![warc_path.clone()]);
+    assert_warc_has_responses(&warc_path, &["/p1", "/p2"]);
+}
+
+fn drive_until_critical_stop(
+    engine: &mut Attached,
+    env: &TestEnv,
+    pid: u32,
+    critical_room: u64,
+    mut pending_handles: Vec<Value>,
+) -> (Value, PathBuf) {
+    let mut filler = None;
+    let mut held_p2: Option<(Value, String)> = None;
+    let mut saw_critical = false;
+    let send_reply = |engine: &mut Attached, req_id: Value, url: &str| {
+        let mut msg = record_reply(url);
+        msg["jsonrpc"] = json!("2.0");
+        msg["id"] = req_id;
+        engine.send(&msg);
+    };
+
+    let stopped = loop {
+        let msg = pending_handles
+            .pop()
+            .unwrap_or_else(|| engine.next().expect("engine closed before finish-1"));
+        if msg["id"] == "finish-1" {
+            break msg;
+        }
+        if let Some(events) = msg["params"]["events"].as_array() {
+            if !saw_critical
+                && events.iter().any(|ev| {
+                    ev["event"] == "run.progress" && ev["data"]["storage"]["level"] == "critical"
+                })
+            {
+                saw_critical = true;
+                if let Some((req_id, url)) = held_p2.take() {
+                    send_reply(engine, req_id, &url);
+                }
+            }
+            continue;
+        }
+        if msg.get("id").is_some()
+            && msg
+                .get("params")
+                .and_then(|p| p.get("crawl_request"))
+                .is_some()
+        {
+            let url = msg["params"]["crawl_request"]["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if url.ends_with("/p2") && filler.is_none() {
+                filler = Some(fill_filesystem(pid, env.home(), critical_room));
+                held_p2 = Some((msg["id"].clone(), url));
+            } else {
+                send_reply(engine, msg["id"].clone(), &url);
+            }
+        }
+    };
+    assert!(saw_critical, "governor must have observed critical storage");
+    (stopped, filler.expect("filler created"))
+}
+
+/// When WARC's filesystem reaches `critical` mid-crawl (after page 1 has
+/// committed), the Run stops resumably; once space is freed, resuming continues
+/// the exact same WARC file and finishes with valid records from both halves.
 ///
 /// Covers: story:6-303, setting:warc.enabled, setting:storage.critical_free
 #[test]
@@ -694,16 +850,15 @@ fn warc_filesystem_at_critical_stops_run_resumably_and_resume_continues() {
         "/robots.txt".to_owned(),
         Route::text("User-agent: *\nAllow: /\n"),
     );
-    routes.insert(
-        "/p1".to_owned(),
-        Route::html("<!doctype html><html><body><h1>Page 1</h1></body></html>"),
-    );
-    routes.insert(
-        "/p2".to_owned(),
-        Route::html("<!doctype html><html><body><h1>Page 2</h1></body></html>"),
-    );
+    for (path, label) in [("/p1", "Page 1"), ("/p2", "Page 2"), ("/p3", "Page 3")] {
+        routes.insert(
+            path.to_owned(),
+            Route::html(&format!(
+                "<!doctype html><html><body><h1>{label}</h1></body></html>"
+            )),
+        );
+    }
     let site = LocalHttpSite::start(routes);
-    let resolve = LocalHttpSite::resolve_map();
 
     let mut command = tmpfs_mounted_home(&env, SIZE, FOXHOUND);
     command.arg("attached-engine");
@@ -713,60 +868,130 @@ fn warc_filesystem_at_critical_stops_run_resumably_and_resume_continues() {
         goodfetch_protocol::catalog::Product::Foxhound,
     ));
     let _ = engine.next();
-
-    // Fill the tmpfs below `storage.critical_free` before finishing the crawl.
-    let filler = fill_filesystem(pid, env.home(), CRITICAL_ROOM);
-    let settings = crawl_settings(&resolve, &json!({ "warc": { "enabled": true } }));
-    let seeds = [seed(&site.url("/p1")), seed(&site.url("/p2"))];
-    let started = engine.ask(
-        1,
-        "crawl.start",
-        &json!({
-            "run_id": "warc-critical",
-            "seeds": seeds,
-            "labels": seed_labels(&seeds),
-            "datasets": [],
-            "extraction": { "formats": { "markdown": true }, "follow": "none" },
-            "settings": settings,
-        }),
+    engine.send(
+        &json!({ "jsonrpc": "2.0", "id": "sub", "method": "events.subscribe", "params": {} }),
     );
-    // Starting while storage is already critical either refuses start with
-    // `resources_exhausted` or stops resumably; either way, freeing space
-    // allows the crawl to run and write valid WARC files.
-    let refused_at_start = started.get("error").is_some();
-    if refused_at_start {
-        assert_eq!(started["error"]["data"]["code"], "resources_exhausted");
-    } else {
-        let stopped = engine.ask(2, "run.finish", &json!({ "run_id": "warc-critical" }));
-        assert_eq!(stopped["result"]["lifecycle"], "stopped");
-        assert_eq!(stopped["result"]["stop_reason"]["kind"], "resources");
-        assert_eq!(stopped["result"]["stop_reason"]["resource"], "storage");
-    }
+    engine.send(&json!({ "jsonrpc": "2.0", "method": "$/credit", "params": { "id": "sub", "credits": 10_000 } }));
+
+    let settings = warc_handler_settings(
+        &LocalHttpSite::resolve_map(),
+        &json!({ "enabled": true, "compression": "gzip" }),
+    );
+    let seeds = [
+        seed(&site.url("/p1")),
+        seed(&site.url("/p2")),
+        seed(&site.url("/p3")),
+    ];
+    let start_params = handler_start_params("warc-critical", &seeds, &settings);
+    engine.send(&json!({
+        "jsonrpc": "2.0", "id": "start-1", "method": "crawl.start", "params": start_params,
+    }));
+
+    let mut pending_handles = Vec::new();
+    let started = loop {
+        let msg = engine.next().expect("engine closed before start-1");
+        if msg["id"] == "start-1" {
+            break msg;
+        }
+        if msg
+            .get("params")
+            .and_then(|p| p.get("crawl_request"))
+            .is_some()
+        {
+            pending_handles.push(msg);
+        }
+    };
+    assert_eq!(started["result"]["started_as"], "new", "{started}");
+
+    engine.send(&json!({
+        "jsonrpc": "2.0", "id": "finish-1", "method": "run.finish",
+        "params": { "run_id": "warc-critical" }
+    }));
+    let (stopped, filler) =
+        drive_until_critical_stop(&mut engine, &env, pid, CRITICAL_ROOM, pending_handles);
+    assert_eq!(stopped["result"]["lifecycle"], "stopped", "{stopped}");
+    assert_eq!(stopped["result"]["stop_reason"]["kind"], "resources");
+    assert_eq!(stopped["result"]["stop_reason"]["resource"], "storage");
 
     free_filesystem(&filler);
 
-    let (resumed_report, records) = run_code_free(
-        &mut engine,
-        "warc-critical",
-        &[seed(&site.url("/p1")), seed(&site.url("/p2"))],
-        &settings,
-        None,
+    let mut handle_resume = |params: &Value| -> Option<Value> {
+        Some(record_reply(
+            params["crawl_request"]["url"].as_str().unwrap_or_default(),
+        ))
+    };
+    let resumed_start = engine.call("start-2", "crawl.start", &start_params, &mut handle_resume);
+    assert_eq!(resumed_start["result"]["started_as"], "resumed");
+    let resumed = engine.call(
+        "finish-2",
+        "run.finish",
+        &json!({ "run_id": "warc-critical" }),
+        &mut handle_resume,
     );
+    let records = read_records(&mut engine, "warc-critical");
+    assert_eq!(resumed["result"]["lifecycle"], "finished");
+    assert_eq!(records.len(), 3);
+
+    let warc_dir = inside_mount(
+        pid,
+        &HomeLayout::of(env.home())
+            .run_folder("warc-critical")
+            .join("warc"),
+    );
+    let files = warc_files_in(&warc_dir);
+    assert_eq!(files.len(), 1);
+    assert_warc_has_responses(&files[0], &["/p1", "/p2", "/p3"]);
     let _ = engine.finish();
-    assert_eq!(resumed_report["result"]["lifecycle"], "finished");
-    assert_eq!(records.len(), 2);
 }
 
-/// Secret canaries and raw `Set-Cookie` values never appear in written WARC
-/// files (neither raw nor decompressed; ADR 0067, #379).
+fn assert_secret_warc_masked_and_clean(path: &Path, canaries: &Canaries) {
+    let raw = std::fs::read(path).unwrap();
+    let parsed = warc::read(&Bytes::from(raw), 100).expect("WARC parses cleanly");
+    let secret_req = parsed
+        .iter()
+        .find(|r| {
+            r.record_type() == RecordType::Request
+                && r.target_uri().is_some_and(|u| u.ends_with("/secret"))
+        })
+        .expect("WARC must contain Request record for /secret");
+    let secret_resp = parsed
+        .iter()
+        .find(|r| {
+            r.record_type() == RecordType::Response
+                && r.target_uri().is_some_and(|u| u.ends_with("/secret"))
+        })
+        .expect("WARC must contain Response record for /secret");
+
+    assert!(String::from_utf8_lossy(secret_req.block()).contains("%warc_canary%"));
+    assert!(String::from_utf8_lossy(secret_resp.block()).contains("%warc_canary%"));
+
+    let mut outputs: Vec<Output<'_>> = vec![Output::Path(path)];
+    for record in &parsed {
+        outputs.push(Output::Bytes {
+            name: "warc-block",
+            bytes: record.block(),
+        });
+    }
+    let leaks = canaries.leaks(&outputs).unwrap();
+    assert!(
+        leaks.is_empty(),
+        "secret or cookie canary leaked into WARC file (raw or decoded): {leaks:?}"
+    );
+}
+
+/// Secret canaries (in all `Canaries` encodings) and raw `Set-Cookie` values
+/// never appear in written WARC files (neither raw nor decompressed), while the
+/// `/secret` request and response ARE recorded with masked/redacted values
+/// (ADR 0067, #379).
 ///
 /// Covers: story:6-303, setting:warc.enabled
 #[test]
 fn secret_canaries_are_absent_from_warc_files() {
-    const CANARY: &str = "gf-warc-canary-9a7f3e21b0c4";
-    const COOKIE_SECRET: &str = "gf-warc-cookie-secret-42";
-
     let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let header_canary = canaries.plant(SecretKind::HeaderValue).value().to_owned();
+    let cookie_canary = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+
     let mut routes = BTreeMap::new();
     routes.insert(
         "/robots.txt".to_owned(),
@@ -778,30 +1003,26 @@ fn secret_canaries_are_absent_from_warc_files() {
             status: 200,
             reason: "OK",
             headers: vec![
-                (
-                    "Content-Type".to_owned(),
-                    "text/html; charset=utf-8".to_owned(),
-                ),
-                ("X-Echoed".to_owned(), format!("token={CANARY}")),
+                ("Content-Type".to_owned(), "text/html; charset=utf-8".to_owned()),
+                ("X-Echoed".to_owned(), format!("token={header_canary}")),
                 (
                     "Set-Cookie".to_owned(),
-                    format!("sid={COOKIE_SECRET}; Path=/; HttpOnly"),
+                    format!("sid={cookie_canary}; Path=/; HttpOnly"),
                 ),
             ],
             body: format!(
-                "<!doctype html><html><body><h1>Secret</h1><p>Leaked: {CANARY}</p></body></html>"
+                "<!doctype html><html><body><h1>Secret</h1><p>Leaked: {header_canary}</p></body></html>"
             )
             .into_bytes(),
         },
     );
     let site = LocalHttpSite::start(routes);
-    let resolve = LocalHttpSite::resolve_map();
 
     let mut engine = attached_with(&env, None, |cmd| {
-        cmd.env("WARC_TEST_CANARY", CANARY);
+        cmd.env("WARC_TEST_CANARY", &header_canary);
     });
     let settings = crawl_settings(
-        &resolve,
+        &LocalHttpSite::resolve_map(),
         &json!({
             "warc": { "enabled": true, "compression": "gzip" },
             "secrets": {
@@ -819,22 +1040,14 @@ fn secret_canaries_are_absent_from_warc_files() {
             Some(json!({
                 "result": {
                     "secret_headers": {
-                        "X-Auth-Canary": {
-                            "form": "value",
-                            "placeholder": "warc_canary",
-                        }
+                        "X-Auth-Canary": { "form": "value", "placeholder": "warc_canary" }
                     }
                 }
             }))
         } else {
-            Some(json!({
-                "result": {
-                    "records": [{
-                        "dataset": "pages",
-                        "data": { "url": params["crawl_request"]["url"] }
-                    }]
-                }
-            }))
+            Some(record_reply(
+                params["crawl_request"]["url"].as_str().unwrap_or_default(),
+            ))
         }
     };
     let started = engine.call(
@@ -859,10 +1072,7 @@ fn secret_canaries_are_absent_from_warc_files() {
     );
     let records = read_records(&mut engine, "warc-canary");
     let _ = engine.finish();
-    assert_eq!(
-        report["result"]["lifecycle"], "finished",
-        "canary report: {report}"
-    );
+    assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
     assert_eq!(records.len(), 1);
 
     let warc_dir = HomeLayout::of(env.home())
@@ -870,32 +1080,5 @@ fn secret_canaries_are_absent_from_warc_files() {
         .join("warc");
     let files = warc_files_in(&warc_dir);
     assert_eq!(files.len(), 1);
-    assert_no_canary_in_warc(&files[0], CANARY, COOKIE_SECRET);
-}
-
-fn assert_no_canary_in_warc(path: &Path, canary: &str, cookie_secret: &str) {
-    let raw = std::fs::read(path).unwrap();
-    assert!(
-        !raw.windows(canary.len()).any(|w| w == canary.as_bytes()),
-        "raw WARC file must not contain secret canary"
-    );
-    assert!(
-        !raw.windows(cookie_secret.len())
-            .any(|w| w == cookie_secret.as_bytes()),
-        "raw WARC file must not contain raw Set-Cookie value"
-    );
-    let records = warc::read(&Bytes::from(raw), 100).expect("WARC parses cleanly");
-    for record in &records {
-        let block = record.block();
-        assert!(
-            !block.windows(canary.len()).any(|w| w == canary.as_bytes()),
-            "decompressed WARC block must not contain secret canary"
-        );
-        assert!(
-            !block
-                .windows(cookie_secret.len())
-                .any(|w| w == cookie_secret.as_bytes()),
-            "decompressed WARC block must not contain raw Set-Cookie value"
-        );
-    }
+    assert_secret_warc_masked_and_clean(&files[0], &canaries);
 }

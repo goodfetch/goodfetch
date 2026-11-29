@@ -1127,7 +1127,7 @@ fn a_certificate_exception_is_refused_on_a_borrowed_and_a_third_party_cdp_browse
     ca_program.finish("cert-ca");
     lent.stop();
 
-    for (label, answer, expected_setting, expected_source) in [
+    for (label, answer, setting, source) in [
         (
             "lent cdp_url",
             &borrowed,
@@ -1159,31 +1159,40 @@ fn a_certificate_exception_is_refused_on_a_borrowed_and_a_third_party_cdp_browse
             "cdp_url",
         ),
     ] {
-        let (code, details) = error(answer);
-        assert_eq!(
-            code,
-            json!("certificate_exception_unsupported"),
-            "{label}: {answer}"
-        );
-        assert_eq!(
-            details["setting"],
-            json!(expected_setting),
-            "{label}: {answer}"
-        );
-        assert_eq!(
-            details["source"],
-            json!(expected_source),
-            "{label}: {answer}"
-        );
-        assert!(
-            details["fix"].as_str().is_some_and(|f| !f.is_empty()),
-            "{label}: {answer}"
-        );
+        assert_certificate_exception_refused(label, answer, setting, source);
     }
     assert_eq!(
         reached["result"]["response"]["status"],
         json!(200),
         "{reached}"
+    );
+}
+
+fn assert_certificate_exception_refused(
+    label: &str,
+    answer: &Value,
+    expected_setting: &str,
+    expected_source: &str,
+) {
+    let (code, details) = error(answer);
+    assert_eq!(
+        code,
+        json!("certificate_exception_unsupported"),
+        "{label}: {answer}"
+    );
+    assert_eq!(
+        details["setting"],
+        json!(expected_setting),
+        "{label}: {answer}"
+    );
+    assert_eq!(
+        details["source"],
+        json!(expected_source),
+        "{label}: {answer}"
+    );
+    assert!(
+        details["fix"].as_str().is_some_and(|f| !f.is_empty()),
+        "{label}: {answer}"
     );
 }
 

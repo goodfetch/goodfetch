@@ -80,6 +80,7 @@ fn listener_name(kind: ListenerKind) -> &'static str {
         ListenerKind::OpsListener => "ops_listener",
         ListenerKind::HttpListener => "http_listener",
         ListenerKind::ProxyRelay => "proxy_relay",
+        ListenerKind::EgressRelay => "egress_relay",
         ListenerKind::LiveView => "live_view",
         ListenerKind::PeerLink => "peer_link",
         ListenerKind::McpHttp => "mcp_http",

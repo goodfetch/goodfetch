@@ -1625,8 +1625,11 @@ fn terminating_of(host: &str, stores: &super::terminate_tests::Stores) -> Termin
             ExceptionHosts::default(),
         )
         .unwrap(),
-        examiner: Trust::default_roots().examiner(goodfetch_engine::clock::Clock::system()),
+        examiner: std::sync::Arc::new(
+            Trust::default_roots().examiner(goodfetch_engine::clock::Clock::system()),
+        ),
         trust: Trust::default_roots(),
+        client_certificates: goodfetch_engine::tls::ClientCertificates::default(),
         application_settings: std::sync::Arc::default(),
         sessions: std::sync::Arc::default(),
     }
@@ -2218,6 +2221,7 @@ async fn run_egress_relay_endpoint_table(
             authority: None,
             exceptions: CertificateExceptions::default(),
             trust: Trust::default(),
+            client_certificates: goodfetch_engine::tls::ClientCertificates::default(),
             application_settings: Arc::new(ApplicationSettings::default()),
         },
         None,

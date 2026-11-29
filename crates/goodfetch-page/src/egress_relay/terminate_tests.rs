@@ -30,7 +30,9 @@ use goodfetch_engine::home::Home;
 use goodfetch_engine::known_certificates::{ExceptionKind, KeyHash, KnownCertificates};
 use goodfetch_engine::secrets::ExceptionHosts;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
-use goodfetch_engine::tls::{CertificateExceptions, ExceptionUsed, PinBook, Presented, Trust};
+use goodfetch_engine::tls::{
+    CertificateExceptions, ClientCertificates, ExceptionUsed, PinBook, Presented, Trust,
+};
 use goodfetch_protocol::tls::{CertificateFailure, KnownCertificateFailure};
 use goodfetch_test_support::{TestEnv, runtime};
 use rcgen::{
@@ -288,8 +290,9 @@ fn terminating(stores: &Stores, trusted: &SiteAuthority) -> Terminating {
             ExceptionHosts::default(),
         )
         .unwrap(),
-        examiner: trust(trusted).examiner(Clock::system()),
+        examiner: Arc::new(trust(trusted).examiner(Clock::system())),
         trust: Trust::default_roots(),
+        client_certificates: ClientCertificates::default(),
         application_settings: Arc::default(),
         sessions: Arc::default(),
     }
@@ -978,8 +981,9 @@ fn a_stopped_connection_is_told_before_the_browser_sees_it_end() {
             ExceptionHosts::default(),
         )
         .unwrap(),
-        examiner: trust(&trusted).examiner(Clock::system()),
+        examiner: Arc::new(trust(&trusted).examiner(Clock::system())),
         trust: trust(&trusted),
+        client_certificates: ClientCertificates::default(),
         application_settings: Arc::default(),
         sessions: Arc::default(),
     };

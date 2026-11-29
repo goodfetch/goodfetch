@@ -105,6 +105,7 @@ mod needs_you;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod no_console;
+mod no_telemetry;
 mod notification_suite;
 mod operations_guide;
 mod ops;
@@ -126,6 +127,7 @@ mod plugin_kinds;
 mod plugin_shim;
 mod private_endpoint;
 mod private_ranges;
+mod protocol_counts;
 mod proxy;
 #[cfg(unix)]
 mod proxy_limits;

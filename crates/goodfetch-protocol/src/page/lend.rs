@@ -95,6 +95,18 @@ impl AttachEndReason {
     }
 }
 
+pub use crate::run::AttachCutReason;
+
+impl From<AttachEndReason> for AttachCutReason {
+    fn from(reason: AttachEndReason) -> Self {
+        match reason {
+            AttachEndReason::LeaseLost => Self::LeaseLost,
+            AttachEndReason::LeaseReleased => Self::LeaseReleased,
+            AttachEndReason::Unconfirmed => Self::Unconfirmed,
+        }
+    }
+}
+
 /// What `attach_ended` details: why the raw CDP attach ended and, when bound
 /// to a crawl work item, its ID (ADR 0003).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

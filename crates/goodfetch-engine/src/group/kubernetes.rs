@@ -24,13 +24,14 @@ use goodfetch_protocol::group::{
     GROUP_KUBERNETES_STATEFULSET, GROUP_KUBERNETES_TOKEN_PATH, KUBERNETES_JOIN_AUDIENCE,
     KUBERNETES_LEAD_ANNOTATION, KUBERNETES_LEAD_ENV,
 };
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -39,6 +40,7 @@ use url::Url;
 
 use crate::call_error::CallError;
 use crate::clock::Clock;
+use crate::group::authority::GroupMemberName;
 use crate::group::errors::former_lead_running;
 use crate::settings::{Resolved, get_or_default};
 use crate::tasks::BlockingThreads;
@@ -56,14 +58,17 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub struct KubernetesConfig {
     /// Kubernetes API server base URL (e.g. `https://10.96.0.1:443`).
     pub api_url: String,
-    /// Namespace containing the `StatefulSet` and its pods.
-    pub namespace: String,
+    /// Explicitly configured namespace (`group.kubernetes.namespace` or
+    /// `POD_NAMESPACE`). When `None`, reads the in-cluster `ServiceAccount`
+    /// namespace file and falls back to `"default"` only if absent.
+    pub namespace: Option<String>,
     /// Name of the owning `StatefulSet`.
     pub statefulset: String,
     /// Name of this pod within the `StatefulSet` (e.g. `goodfetch-0`).
     pub pod_name: String,
     /// Path to the pod's `ServiceAccount` bearer token for API calls.
-    pub token_path: PathBuf,
+    /// When `None` (unauthenticated test endpoints only), omits `Authorization`.
+    pub token_path: Option<PathBuf>,
     /// Path to the Kubernetes cluster CA bundle PEM file.
     pub ca_path: PathBuf,
     /// Path to the projected `ServiceAccount` token of audience `goodfetch-group`.
@@ -101,18 +106,16 @@ impl KubernetesConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .or_else(|| env_str(environment, "POD_NAMESPACE"))
-            .unwrap_or_else(|| "default".to_owned());
+            .or_else(|| env_str(environment, "POD_NAMESPACE"));
 
-        let pod_name = env_str(environment, "POD_NAME")
+        // Explicit setting overrides environment variables (ADR 0083).
+        let pod_name = resolved
+            .get::<Option<&str>>(&GROUP_KUBERNETES_POD_NAME)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| env_str(environment, "POD_NAME"))
             .or_else(|| env_str(environment, crate::group::drain::POD_NAME_ENV))
-            .or_else(|| {
-                resolved
-                    .get::<Option<&str>>(&GROUP_KUBERNETES_POD_NAME)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
             .unwrap_or_else(|| fallback_pod_name.to_owned());
 
         let token_path = get_or_default::<&str>(Some(resolved), &GROUP_KUBERNETES_TOKEN_PATH);
@@ -126,7 +129,7 @@ impl KubernetesConfig {
             namespace,
             statefulset,
             pod_name,
-            token_path: PathBuf::from(token_path),
+            token_path: Some(PathBuf::from(token_path)),
             ca_path: PathBuf::from(ca_path),
             join_token_path: PathBuf::from(join_token_path),
             lease_period,
@@ -271,12 +274,16 @@ impl KubernetesClient {
     /// # Errors
     ///
     /// [`KubernetesError::File`] if the token file cannot be read or is empty.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs only a read-only file read with no side effects.
     pub async fn read_join_token(
         &self,
         override_path: Option<&str>,
-    ) -> Result<String, KubernetesError> {
+    ) -> Result<SecretString, KubernetesError> {
         let path = override_path.map_or_else(|| self.config.join_token_path.clone(), PathBuf::from);
-        read_trimmed_file(&self.blocking, path).await
+        read_secret_file(&self.blocking, path).await
     }
 
     /// Verifies a joining pod's projected `ServiceAccount` token through
@@ -288,16 +295,26 @@ impl KubernetesClient {
     /// [`KubernetesError::JoinRefused`] when the token is unauthenticated,
     /// lacks audience `goodfetch-group`, names another pod, or the pod does
     /// not belong to this `StatefulSet`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs only idempotent Kubernetes API reads/reviews and
+    /// mutates no local state.
     pub async fn verify_pod_join(
         &self,
-        projected_token: &str,
+        projected_token: &SecretString,
         expected_pod_name: &str,
     ) -> Result<VerifiedPodJoin, KubernetesError> {
+        if GroupMemberName::new(expected_pod_name).is_err() {
+            return Err(KubernetesError::JoinRefused(format!(
+                "invalid Kubernetes pod name `{expected_pod_name}`"
+            )));
+        }
         let review_body = json!({
             "apiVersion": "authentication.k8s.io/v1",
             "kind": "TokenReview",
             "spec": {
-                "token": projected_token,
+                "token": projected_token.expose_secret(),
                 "audiences": [KUBERNETES_JOIN_AUDIENCE],
             },
         });
@@ -328,11 +345,10 @@ impl KubernetesClient {
                 "Kubernetes TokenReview rejected the projected ServiceAccount token: {reason}"
             )));
         }
-        if !status.audiences.is_empty()
-            && !status
-                .audiences
-                .iter()
-                .any(|aud| aud == KUBERNETES_JOIN_AUDIENCE)
+        if !status
+            .audiences
+            .iter()
+            .any(|aud| aud == KUBERNETES_JOIN_AUDIENCE)
         {
             return Err(KubernetesError::JoinRefused(format!(
                 "projected ServiceAccount token does not carry required audience `{KUBERNETES_JOIN_AUDIENCE}`"
@@ -355,10 +371,10 @@ impl KubernetesClient {
             .cloned();
 
         // Confirm the pod exists in our namespace and is owned by our StatefulSet.
+        let ns = self.resolved_namespace().await;
         let pod = self.read_pod(expected_pod_name).await?.ok_or_else(|| {
             KubernetesError::JoinRefused(format!(
-                "pod `{expected_pod_name}` was not found in namespace `{}`",
-                self.config.namespace
+                "pod `{expected_pod_name}` was not found in namespace `{ns}`",
             ))
         })?;
         if pod.owner_statefulset.as_deref() != Some(self.config.statefulset.as_str()) {
@@ -390,6 +406,10 @@ impl KubernetesClient {
     ///
     /// [`KubernetesError`] if the API server cannot be reached or returns an
     /// error status or unreadable body.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs only a read-only GET request with no side effects.
     pub async fn read_statefulset(&self) -> Result<StatefulSetState, KubernetesError> {
         let ns = self.resolved_namespace().await;
         let path = format!(
@@ -427,11 +447,18 @@ impl KubernetesClient {
     ///
     /// # Errors
     ///
-    /// [`KubernetesError`] on transport, HTTP error other than 404, or decode
-    /// failure.
+    /// [`KubernetesError`] on invalid pod name, transport, HTTP error other
+    /// than 404, or decode failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs only a read-only GET request with no side effects.
     pub async fn read_pod(&self, pod_name: &str) -> Result<Option<PodState>, KubernetesError> {
+        let valid_name = GroupMemberName::new(pod_name).map_err(|_| {
+            KubernetesError::JoinRefused(format!("invalid Kubernetes pod name `{pod_name}`"))
+        })?;
         let ns = self.resolved_namespace().await;
-        let path = format!("/api/v1/namespaces/{ns}/pods/{pod_name}");
+        let path = format!("/api/v1/namespaces/{ns}/pods/{}", valid_name.as_str());
         let (status, body) = self.request(Method::GET, &path, None).await?;
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -473,6 +500,11 @@ impl KubernetesClient {
     /// [`CallError`] (`former_lead_running`) if the former Lead Daemon's pod
     /// still exists with a template naming it as lead, or if the Kubernetes API
     /// cannot confirm its state.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs only a read-only pod lookup and an optional sleep;
+    /// dropping the future leaves no partial state.
     pub async fn verify_former_lead_cleared(
         &self,
         former_lead_pod: &str,
@@ -505,12 +537,12 @@ impl KubernetesClient {
     }
 
     async fn resolved_namespace(&self) -> String {
-        if self.config.namespace != "default" {
-            return self.config.namespace.clone();
+        if let Some(ns) = &self.config.namespace {
+            return ns.clone();
         }
         read_trimmed_file(&self.blocking, PathBuf::from(DEFAULT_NAMESPACE_PATH))
             .await
-            .unwrap_or_else(|_| self.config.namespace.clone())
+            .unwrap_or_else(|_| "default".to_owned())
     }
 
     async fn request(
@@ -548,9 +580,10 @@ impl KubernetesClient {
             } else {
                 authority.clone()
             };
-        let bearer = read_trimmed_file(&self.blocking, self.config.token_path.clone())
-            .await
-            .ok();
+        let bearer = match &self.config.token_path {
+            Some(path) => Some(read_secret_file(&self.blocking, path.clone()).await?),
+            None => None,
+        };
         let full_path = format!("{}{}", url.path().trim_end_matches('/'), path);
 
         let mut req_builder = Request::builder()
@@ -559,7 +592,8 @@ impl KubernetesClient {
             .header("host", host_header)
             .header("accept", "application/json");
         if let Some(token) = bearer {
-            req_builder = req_builder.header("authorization", format!("Bearer {token}"));
+            req_builder =
+                req_builder.header("authorization", format!("Bearer {}", token.expose_secret()));
         }
         if body.is_some() {
             req_builder = req_builder.header("content-type", "application/json");
@@ -631,32 +665,35 @@ where
             message: error.to_string(),
         })?;
 
-    let request_fut =
-        async move {
-            let response =
-                sender
-                    .send_request(req)
-                    .await
-                    .map_err(|error| KubernetesError::Transport {
-                        path: path.to_owned(),
-                        message: error.to_string(),
-                    })?;
-            let status = response.status();
-            let collected = response.into_body().collect().await.map_err(|error| {
-                KubernetesError::Transport {
+    let request_fut = async move {
+        let response =
+            sender
+                .send_request(req)
+                .await
+                .map_err(|error| KubernetesError::Transport {
                     path: path.to_owned(),
                     message: error.to_string(),
+                })?;
+        let status = response.status();
+        let collected = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|error| {
+                if error.downcast_ref::<LengthLimitError>().is_some() {
+                    KubernetesError::Decode {
+                        path: path.to_owned(),
+                        message: format!("response exceeded {MAX_RESPONSE_BYTES} bytes"),
+                    }
+                } else {
+                    KubernetesError::Transport {
+                        path: path.to_owned(),
+                        message: error.to_string(),
+                    }
                 }
             })?;
-            let bytes = collected.to_bytes();
-            if bytes.len() > MAX_RESPONSE_BYTES {
-                return Err(KubernetesError::Decode {
-                    path: path.to_owned(),
-                    message: format!("response exceeded {MAX_RESPONSE_BYTES} bytes"),
-                });
-            }
-            Ok((status, bytes.to_vec()))
-        };
+        let bytes = collected.to_bytes();
+        Ok((status, bytes.to_vec()))
+    };
 
     tokio::pin!(request_fut);
     tokio::pin!(conn);
@@ -730,6 +767,15 @@ async fn read_trimmed_file(
         });
     }
     Ok(trimmed)
+}
+
+async fn read_secret_file(
+    blocking: &BlockingThreads,
+    path: PathBuf,
+) -> Result<SecretString, KubernetesError> {
+    read_trimmed_file(blocking, path)
+        .await
+        .map(SecretString::from)
 }
 
 #[expect(
@@ -885,22 +931,29 @@ struct PodStatus {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
     use goodfetch_protocol::group::{KUBERNETES_JOIN_AUDIENCE, LeadEpoch};
     use http_body_util::{BodyExt as _, Full};
     use hyper::body::{Bytes, Incoming};
     use hyper::service::service_fn;
     use hyper::{Request, Response, StatusCode};
     use hyper_util::rt::TokioIo;
+    use secrecy::SecretString;
     use serde_json::{Value, json};
 
     use super::{KubernetesClient, KubernetesConfig, KubernetesError};
     use crate::clock::Clock;
     use crate::group::drain::{DrainMode, classify_drain, pod_ordinal};
     use crate::group::leadership::{LeadRefusal, Leadership};
+    use crate::home::Home;
+    use crate::settings::{Settings, SettingsFiles};
     use crate::sync::Mutex as SyncMutex;
     use crate::tasks::{BlockingPolicy, TaskOwner};
     use crate::transport::listen_peer;
@@ -1022,96 +1075,110 @@ mod tests {
     fn test_config(api_url: String, pod_name: &str, lease_period: Duration) -> KubernetesConfig {
         KubernetesConfig {
             api_url,
-            namespace: "goodfetch-ns".to_owned(),
+            namespace: Some("goodfetch-ns".to_owned()),
             statefulset: "goodfetch".to_owned(),
             pod_name: pod_name.to_owned(),
-            token_path: PathBuf::from("/nonexistent/token"),
+            token_path: None,
             ca_path: PathBuf::from("/nonexistent/ca.crt"),
             join_token_path: PathBuf::from("/nonexistent/join-token"),
             lease_period,
         }
     }
 
+    fn base_mock_state() -> MockK8sState {
+        MockK8sState {
+            replicas: 2,
+            template_lead: Some("goodfetch-0".to_owned()),
+            pods: [
+                (
+                    "goodfetch-1".to_owned(),
+                    json!({
+                        "metadata": {
+                            "name": "goodfetch-1",
+                            "uid": "uid-pod-1",
+                            "ownerReferences": [{ "kind": "StatefulSet", "name": "goodfetch" }]
+                        },
+                        "spec": { "containers": [] },
+                        "status": { "phase": "Running" }
+                    }),
+                ),
+                (
+                    "goodfetch-0".to_owned(),
+                    json!({
+                        "metadata": {
+                            "name": "goodfetch-0",
+                            "uid": "uid-pod-0",
+                            "annotations": { "goodfetch.io/lead": "goodfetch-0" },
+                            "ownerReferences": [{ "kind": "StatefulSet", "name": "goodfetch" }]
+                        },
+                        "spec": { "containers": [] },
+                        "status": { "phase": "Running" }
+                    }),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            token_review: Some(json!({
+                "status": {
+                    "authenticated": true,
+                    "audiences": [KUBERNETES_JOIN_AUDIENCE],
+                    "user": {
+                        "extra": {
+                            "authentication.kubernetes.io/pod-name": ["goodfetch-1"],
+                            "authentication.kubernetes.io/pod-uid": ["uid-pod-1"]
+                        }
+                    }
+                }
+            })),
+            cut_off: false,
+        }
+    }
+
+    async fn start_test_k8s(
+        initial: MockK8sState,
+        lease_period: Duration,
+    ) -> (
+        TaskOwner,
+        Arc<SyncMutex<MockK8sState>>,
+        String,
+        Clock,
+        KubernetesClient,
+    ) {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let state = Arc::new(SyncMutex::new(initial));
+        let api_url = start_mock_k8s(Arc::clone(&state), &owner).await;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test uses Clock::paused for deterministic Kubernetes client timing"
+        )]
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let client = KubernetesClient::new(
+            test_config(api_url.clone(), "goodfetch-1", lease_period),
+            clock,
+            owner.blocking_threads(),
+        );
+        (owner, state, api_url, clock, client)
+    }
+
     /// Covers: story:3-114
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exercises TokenReview, StatefulSet drain, former-lead pod verification, and self-fencing against one mock K8s API server"
-    )]
-    fn kubernetes_token_review_statefulset_drain_and_former_lead_checks() {
+    fn verify_pod_join_accepts_valid_token_and_refuses_wrong_pod_or_missing_audience() {
         goodfetch_runtime::current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
-                let owner = TaskOwner::root(BlockingPolicy::Inline);
-                let state = Arc::new(SyncMutex::new(MockK8sState {
-                    replicas: 2,
-                    template_lead: Some("goodfetch-0".to_owned()),
-                    pods: [(
-                        "goodfetch-1".to_owned(),
-                        json!({
-                            "metadata": {
-                                "name": "goodfetch-1",
-                                "uid": "uid-pod-1",
-                                "ownerReferences": [{ "kind": "StatefulSet", "name": "goodfetch" }]
-                            },
-                            "spec": { "containers": [] },
-                            "status": { "phase": "Running" }
-                        }),
-                    ),
-                    (
-                        "goodfetch-0".to_owned(),
-                        json!({
-                            "metadata": {
-                                "name": "goodfetch-0",
-                                "uid": "uid-pod-0",
-                                "annotations": { "goodfetch.io/lead": "goodfetch-0" },
-                                "ownerReferences": [{ "kind": "StatefulSet", "name": "goodfetch" }]
-                            },
-                            "spec": { "containers": [] },
-                            "status": { "phase": "Running" }
-                        }),
-                    )]
-                    .into_iter()
-                    .collect(),
-                    token_review: Some(json!({
-                        "status": {
-                            "authenticated": true,
-                            "audiences": [KUBERNETES_JOIN_AUDIENCE],
-                            "user": {
-                                "extra": {
-                                    "authentication.kubernetes.io/pod-name": ["goodfetch-1"],
-                                    "authentication.kubernetes.io/pod-uid": ["uid-pod-1"]
-                                }
-                            }
-                        }
-                    })),
-                    cut_off: false,
-                }));
-                let api_url = start_mock_k8s(Arc::clone(&state), &owner).await;
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "test uses Clock::paused to exercise lease-period waits deterministically"
-                )]
-                let clock = Clock::paused(SystemTime::UNIX_EPOCH);
-                let client = KubernetesClient::new(
-                    test_config(api_url, "goodfetch-1", Duration::from_secs(30)),
-                    clock,
-                    owner.blocking_threads(),
-                );
+                let (owner, state, _api_url, _clock, client) =
+                    start_test_k8s(base_mock_state(), Duration::from_secs(30)).await;
+                let token = SecretString::from("synthetic-projected-sa-jwt".to_owned());
 
-                // 1. Valid projected SA token passes TokenReview + StatefulSet ownership.
-                let verified = client
-                    .verify_pod_join("synthetic-projected-sa-jwt", "goodfetch-1")
-                    .await
-                    .unwrap();
+                let verified = client.verify_pod_join(&token, "goodfetch-1").await.unwrap();
                 assert_eq!(verified.pod_name, "goodfetch-1");
                 assert_eq!(verified.statefulset, "goodfetch");
 
                 // Wrong pod name is refused.
                 let err = client
-                    .verify_pod_join("synthetic-projected-sa-jwt", "goodfetch-2")
+                    .verify_pod_join(&token, "goodfetch-2")
                     .await
                     .unwrap_err();
                 assert!(matches!(err, KubernetesError::JoinRefused(_)), "{err:?}");
@@ -1125,12 +1192,40 @@ mod tests {
                     }
                 }));
                 let err = client
-                    .verify_pod_join("synthetic-projected-sa-jwt", "goodfetch-1")
+                    .verify_pod_join(&token, "goodfetch-1")
                     .await
                     .unwrap_err();
                 assert!(matches!(err, KubernetesError::JoinRefused(_)), "{err:?}");
 
-                // 2. Draining pod reads StatefulSet: ordinal 2 >= replicas 2 means removal; ordinal 1 < 2 means restart.
+                // Empty/omitted audiences must fail closed, never fail open.
+                state.lock().token_review = Some(json!({
+                    "status": {
+                        "authenticated": true,
+                        "audiences": [],
+                        "user": { "extra": { "authentication.kubernetes.io/pod-name": ["goodfetch-1"] } }
+                    }
+                }));
+                let err = client
+                    .verify_pod_join(&token, "goodfetch-1")
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, KubernetesError::JoinRefused(_)), "{err:?}");
+
+                owner.stop().await;
+            });
+    }
+
+    /// Covers: story:3-114
+    #[test]
+    fn statefulset_read_and_drain_classification() {
+        goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (owner, _state, _api_url, _clock, client) =
+                    start_test_k8s(base_mock_state(), Duration::from_secs(30)).await;
+
                 let ss = client.read_statefulset().await.unwrap();
                 assert_eq!(ss.replicas, 2);
                 assert_eq!(ss.lead_pod.as_deref(), Some("goodfetch-0"));
@@ -1143,14 +1238,29 @@ mod tests {
                     DrainMode::Removal
                 );
 
-                // 3. Former lead pod still running with template naming it -> refused!
+                owner.stop().await;
+            });
+    }
+
+    /// Covers: story:3-114
+    #[test]
+    fn verify_former_lead_cleared_checks_running_recreated_and_deleted_pod() {
+        goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (owner, state, _api_url, _clock, client) =
+                    start_test_k8s(base_mock_state(), Duration::from_secs(30)).await;
+
+                // Former lead pod still running with template naming it -> refused.
                 let err = client
                     .verify_former_lead_cleared("goodfetch-0", false)
                     .await
                     .unwrap_err();
                 assert_eq!(err.code(), "former_lead_running");
 
-                // 4. Former lead pod recreated from template naming `goodfetch-1` -> allowed!
+                // Former lead pod recreated from template naming `goodfetch-1` -> allowed.
                 state.lock().pods.insert(
                     "goodfetch-0".to_owned(),
                     json!({
@@ -1169,28 +1279,140 @@ mod tests {
                     .await
                     .unwrap();
 
-                // 5. Former lead pod deleted (404) -> allowed!
+                // Former lead pod deleted (404) -> allowed immediately when force_deleted = false.
                 state.lock().pods.remove("goodfetch-0");
                 client
                     .verify_former_lead_cleared("goodfetch-0", false)
                     .await
                     .unwrap();
 
-                // 6. Lead self-fencing & fresh re-confirmation through Leadership.
-                let mut lead = Leadership::starting(
-                    "goodfetch-0",
-                    LeadEpoch::new(1),
-                    vec!["goodfetch-0".to_owned(), "goodfetch-1".to_owned()],
+                owner.stop().await;
+            });
+    }
+
+    /// Covers: story:3-114
+    #[test]
+    fn verify_former_lead_cleared_waits_one_lease_period_on_force_delete() {
+        goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut initial = base_mock_state();
+                initial.pods.remove("goodfetch-0");
+                let lease_period = Duration::from_secs(30);
+                let (owner, _state, _api_url, clock, client) =
+                    start_test_k8s(initial, lease_period).await;
+
+                let before = clock.now();
+                let mut wait =
+                    std::pin::pin!(client.verify_former_lead_cleared("goodfetch-0", true));
+                // Before the lease period elapses, verify_former_lead_cleared must still be pending.
+                let early = tokio::select! {
+                    biased;
+                    res = &mut wait => Some(res),
+                    () = clock.sleep(Duration::from_secs(29)) => None,
+                };
+                assert!(
+                    early.is_none(),
+                    "force_deleted promotion must wait the full lease_period before completing"
                 );
-                assert!(lead.can_act().is_err());
-                lead.confirm_from_kubernetes().unwrap();
-                assert_eq!(lead.can_act().unwrap(), LeadEpoch::new(1));
-                assert!(lead.self_fence("API server unreachable past lease period"));
-                assert!(matches!(lead.can_act(), Err(LeadRefusal::Unconfirmed { .. })));
-                lead.confirm_from_kubernetes().unwrap();
-                assert_eq!(lead.can_act().unwrap(), LeadEpoch::new(1));
+                let result = wait.await;
+                assert!(result.is_ok(), "{result:?}");
+                assert!(
+                    clock.now().duration_since(before) >= lease_period,
+                    "force_deleted wait finished before lease_period"
+                );
 
                 owner.stop().await;
             });
+    }
+
+    /// Covers: story:3-114
+    #[test]
+    fn kubernetes_client_rejects_invalid_pod_name_and_missing_bearer_token_file() {
+        goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (owner, _state, api_url, clock, client) =
+                    start_test_k8s(base_mock_state(), Duration::from_secs(30)).await;
+
+                // Path-traversal / non-member pod names are rejected before any request.
+                let err = client.read_pod("../secrets/admin").await.unwrap_err();
+                assert!(matches!(err, KubernetesError::JoinRefused(_)), "{err:?}");
+
+                // Missing bearer token file returns KubernetesError::File instead of silently dropping auth.
+                let mut cfg = test_config(api_url, "goodfetch-1", Duration::from_secs(30));
+                cfg.token_path = Some(PathBuf::from("/nonexistent/goodfetch-missing-sa-token"));
+                let authed = KubernetesClient::new(cfg, clock, owner.blocking_threads());
+                let err = authed.read_statefulset().await.unwrap_err();
+                assert!(matches!(err, KubernetesError::File { .. }), "{err:?}");
+
+                owner.stop().await;
+            });
+    }
+
+    /// Covers: story:3-114
+    #[test]
+    fn kubernetes_config_setting_precedence_and_explicit_default_namespace() {
+        goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let test_env = goodfetch_test_support::TestEnv::new();
+                test_env.user_configuration(
+                    "group.kubernetes.api_url = \"http://127.0.0.1:6443\"\n\
+                     group.kubernetes.namespace = \"default\"\n\
+                     group.kubernetes.statefulset = \"goodfetch\"\n\
+                     group.kubernetes.pod_name = \"setting-pod-0\"\n",
+                );
+                let home = Home::new(test_env.home().to_path_buf());
+                let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+
+                let owner = TaskOwner::root(BlockingPolicy::Inline);
+                let settings = Settings::new(
+                    SettingsFiles::of(&home, &version),
+                    Product::Collie,
+                    owner.part("settings"),
+                );
+                let snapshot = settings.snapshot().await;
+                let resolved = snapshot.resolved().unwrap();
+
+                let mut env = BTreeMap::new();
+                env.insert(OsString::from("POD_NAME"), OsString::from("env-pod-0"));
+                env.insert(
+                    OsString::from(crate::group::drain::POD_NAME_ENV),
+                    OsString::from("goodfetch-env-0"),
+                );
+                env.insert(OsString::from("POD_NAMESPACE"), OsString::from("env-ns"));
+
+                let cfg = KubernetesConfig::from_settings(resolved, &env, "fallback-0").unwrap();
+                assert_eq!(cfg.pod_name, "setting-pod-0");
+                assert_eq!(cfg.namespace.as_deref(), Some("default"));
+                owner.stop().await;
+            });
+    }
+
+    /// Covers: story:3-114
+    #[test]
+    fn kubernetes_leadership_self_fences_and_reconfirms() {
+        let mut lead = Leadership::starting(
+            "goodfetch-0",
+            LeadEpoch::new(1),
+            vec!["goodfetch-0".to_owned(), "goodfetch-1".to_owned()],
+        );
+        assert!(lead.can_act().is_err());
+        lead.confirm_from_kubernetes().unwrap();
+        assert_eq!(lead.can_act().unwrap(), LeadEpoch::new(1));
+        assert!(lead.self_fence("API server unreachable past lease period"));
+        assert!(matches!(
+            lead.can_act(),
+            Err(LeadRefusal::Unconfirmed { .. })
+        ));
+        lead.confirm_from_kubernetes().unwrap();
+        assert_eq!(lead.can_act().unwrap(), LeadEpoch::new(1));
     }
 }

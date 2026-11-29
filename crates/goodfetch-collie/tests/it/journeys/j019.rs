@@ -484,8 +484,12 @@ fn cli() {
                 "former Lead Daemon must be fenced / demoted, got: {former_lead_status_after_restart}"
             );
             assert!(
-                usage_after_second >= usage_after_first,
-                "new Lead Daemon Usage must reflect runs across promotion ({usage_after_second} vs {usage_after_first})"
+                usage_after_first > 0,
+                "first script's Usage must be non-zero before promotion ({usage_after_first})"
+            );
+            assert!(
+                usage_after_second > usage_after_first,
+                "new Lead Daemon Usage must strictly increase after the second script ({usage_after_second} vs {usage_after_first})"
             );
         },
     );

@@ -424,8 +424,8 @@ how = "holds no value: Checkpoint file bytes already masked and written by the R
 
 [[writer]]
 path = "crates/goodfetch-engine/src/group/store.rs"
-count = 13
-how = "holds no value: group membership metadata, mTLS certificates, revocation lists, join token SHA-256 hashes, lead epoch state, replicated store snapshots (settings by reference), pending erasure target IDs (Run IDs and Saved identity names), and Group backup/member watermarks and retained slices, charges, and sealed Saved identity writebacks"
+count = 14
+how = "holds no value: group membership metadata, mTLS certificates, revocation lists, join token SHA-256 hashes, lead epoch state, replicated store snapshots (settings by reference), pending erasure target IDs (Run IDs and Saved identity names), member-local ledger sequence counters, and Group backup/member watermarks and retained slices, charges, and sealed Saved identity writebacks"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/group/backup.rs"

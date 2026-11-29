@@ -662,7 +662,7 @@ impl Stores {
         let cache_folder = home.response_cache(version);
         Self {
             known_certificates: KnownCertificates::of(home, vfs.clone(), Arc::clone(&connections)),
-            attach_leases: AttachLeaseHost::default(),
+            attach_leases: AttachLeaseHost::owned(owner.state_owner()),
             response_cache: ResponseCache::of(
                 cache_folder.clone(),
                 vfs.clone(),

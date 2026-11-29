@@ -33,7 +33,7 @@ use goodfetch_engine::endpoint::{self, Authorities};
 use goodfetch_engine::lease::AttachLeaseSignal;
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::page::PageId;
-use goodfetch_protocol::page::lend::AttachEndReason;
+use goodfetch_protocol::page::lend::{AttachCutReason, AttachEndReason};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -210,9 +210,8 @@ pub(crate) struct LendStart {
     /// handed to this lending endpoint (ADR 0003).
     pub(crate) lease_signal: Option<watch::Receiver<AttachLeaseSignal>>,
     /// Callback invoked once when the attach ends from the library/listener side
-    /// (with the reason string, e.g. `"browser_close"`, `"client_disconnected"`,
-    /// `"lease_lost"`, `"lease_released"`, `"unconfirmed"`).
-    pub(crate) on_end: Arc<dyn Fn(&'static str) + Send + Sync>,
+    /// (with the [`AttachCutReason`]).
+    pub(crate) on_end: Arc<dyn Fn(AttachCutReason) + Send + Sync>,
     /// Callback awaited immediately after the library closes the lent page
     /// target itself via `Target.closeTarget` so the program's `Page` reports
     /// `closed` before the WebSocket reply returns (ADR 0089, spec #594 P9).
@@ -398,7 +397,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                 () = task_shutdown.cancelled() => break,
                 reason = lease_guard.ended() => {
                     task_shutdown.cancel();
-                    (on_end)(reason.as_str());
+                    (on_end)(AttachCutReason::from(reason));
                     return;
                 }
                 accepted = listener.accept() => accepted,
@@ -498,7 +497,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
         }
         if !connected_once && !task_shutdown.is_cancelled() {
             task_shutdown.cancel();
-            (on_end)("listener_stopped");
+            (on_end)(AttachCutReason::Closed);
         }
     });
 
@@ -530,7 +529,7 @@ async fn serve_connection<S>(
     lease_guard: &mut LeaseGuard,
     shutdown: CancellationToken,
     on_lent_target_closed: Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
-) -> &'static str
+) -> AttachCutReason
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -565,13 +564,13 @@ where
                         .map(goodfetch_engine::lease::LeaseEnded::as_attach_reason)
                 }) {
                     let _ = send_ws_close(&mut ws_tx, reason).await;
-                    break reason.as_str();
+                    break AttachCutReason::from(reason);
                 }
-                break "closed";
+                break AttachCutReason::Closed;
             }
             reason = lease_guard.ended() => {
                 let _ = send_ws_close(&mut ws_tx, reason).await;
-                break reason.as_str();
+                break AttachCutReason::from(reason);
             }
             Some(msg) = event_rx.recv() => {
                 if !client_sessions.contains_key(&msg.session_id) {
@@ -616,12 +615,12 @@ where
                     "params": msg.params,
                 });
                 if send_ws_json(&mut ws_tx, &frame).await.is_err() {
-                    break "client_disconnected";
+                    break AttachCutReason::ClientDisconnected;
                 }
             }
             next = browser_events.next() => {
                 let Some(event) = next else {
-                    break "browser_closed";
+                    break AttachCutReason::BrowserClose;
                 };
                 if handle_browser_event(
                     &event.method,
@@ -641,18 +640,18 @@ where
                 .await
                 .is_err()
                 {
-                    break "client_disconnected";
+                    break AttachCutReason::ClientDisconnected;
                 }
             }
             incoming = ws_rx.next() => {
                 let Some(Ok(message)) = incoming else {
-                    break "client_disconnected";
+                    break AttachCutReason::ClientDisconnected;
                 };
                 match message {
-                    Message::Close(_) => break "client_disconnected",
+                    Message::Close(_) => break AttachCutReason::ClientDisconnected,
                     Message::Ping(payload) => {
                         if ws_tx.send(Message::Pong(payload)).await.is_err() {
-                            break "client_disconnected";
+                            break AttachCutReason::ClientDisconnected;
                         }
                     }
                     Message::Text(text) => {
@@ -677,7 +676,7 @@ where
                             )
                             .await;
                             let _ = send_ws_close(&mut ws_tx, reason).await;
-                            break reason.as_str();
+                            break AttachCutReason::from(reason);
                         }
                         if let Some(lease) = page.lease()
                             && let Err(ended) = lease.check()
@@ -692,7 +691,7 @@ where
                             )
                             .await;
                             let _ = send_ws_close(&mut ws_tx, reason).await;
-                            break reason.as_str();
+                            break AttachCutReason::from(reason);
                         }
 
                         // Verify session_id belongs to this client's visible targets.
@@ -709,7 +708,7 @@ where
                             .await
                             .is_err()
                             {
-                                break "client_disconnected";
+                                break AttachCutReason::ClientDisconnected;
                             }
                             continue;
                         }
@@ -718,11 +717,11 @@ where
                         match decision {
                             CommandDecision::EndAttach => {
                                 let _ = send_ws_result(&mut ws_tx, &id, session_id, json!({})).await;
-                                break "browser_close";
+                                break AttachCutReason::BrowserClose;
                             }
                             CommandDecision::NoOp => {
                                 if send_ws_result(&mut ws_tx, &id, session_id, json!({})).await.is_err() {
-                                    break "client_disconnected";
+                                    break AttachCutReason::ClientDisconnected;
                                 }
                             }
                             CommandDecision::Refuse(reason) => {
@@ -736,7 +735,7 @@ where
                                 .await
                                 .is_err()
                                 {
-                                    break "client_disconnected";
+                                    break AttachCutReason::ClientDisconnected;
                                 }
                             }
                             CommandDecision::RescopeContext => {
@@ -758,12 +757,12 @@ where
                                         )
                                         .await;
                                         let _ = send_ws_close(&mut ws_tx, reason).await;
-                                        break reason.as_str();
+                                        break AttachCutReason::from(reason);
                                     }
                                     res = forward_raw(driver, &mut ws_tx, &id, session_id, method, rescoped) => res,
                                 };
                                 if forwarded.is_err() {
-                                    break "client_disconnected";
+                                    break AttachCutReason::ClientDisconnected;
                                 }
                             }
                             CommandDecision::HandleTargets => {
@@ -795,7 +794,7 @@ where
                                 .await
                                 .is_err()
                                 {
-                                    break "client_disconnected";
+                                    break AttachCutReason::ClientDisconnected;
                                 }
                             }
                             CommandDecision::Pass => {
@@ -818,12 +817,12 @@ where
                                         )
                                         .await;
                                         let _ = send_ws_close(&mut ws_tx, reason).await;
-                                        break reason.as_str();
+                                        break AttachCutReason::from(reason);
                                     }
                                     res = forward_raw(driver, &mut ws_tx, &id, session_id, method, params) => res,
                                 };
                                 if forwarded.is_err() {
-                                    break "client_disconnected";
+                                    break AttachCutReason::ClientDisconnected;
                                 }
                             }
                         }

@@ -721,6 +721,46 @@
       "const": true,
       "description": "The format, with its default options."
     },
+    "AttachCutReason": {
+      "description": "Why a raw CDP attach (`page.lend()`) ended or was cut (ADR 0003).",
+      "oneOf": [
+        {
+          "const": "lease_lost",
+          "description": "The work item's lease ran out before its attempt ended.",
+          "type": "string"
+        },
+        {
+          "const": "lease_released",
+          "description": "The work item's attempt ended and released its lease.",
+          "type": "string"
+        },
+        {
+          "const": "unconfirmed",
+          "description": "The attach's cut could not be confirmed against the lease (for example,\na Browser host's link dropped or its fail-safe timer expired, or the\nengine crashed while the attach was open).",
+          "type": "string"
+        },
+        {
+          "const": "closed",
+          "description": "Closed explicitly by `cdp_endpoint.close` or normal listener shutdown.",
+          "type": "string"
+        },
+        {
+          "const": "browser_close",
+          "description": "The browser hosting the lent page closed or received `Browser.close`.",
+          "type": "string"
+        },
+        {
+          "const": "client_disconnected",
+          "description": "The CDP client disconnected from the lending endpoint.",
+          "type": "string"
+        },
+        {
+          "const": "page_closed",
+          "description": "The lent page closed.",
+          "type": "string"
+        }
+      ]
+    },
     "AttachEndReason": {
       "description": "Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003).",
       "oneOf": [
@@ -1347,9 +1387,9 @@
           "type": "integer"
         },
         "state": {
+          "$ref": "#/$defs/BackupSliceState",
           "arrived_in": "0.1",
-          "description": "Slice state (`held`, `returned`, `reclaimed`, `review`).",
-          "type": "string"
+          "description": "Slice state (`held`, `returned`, `reclaimed`, `review`)."
         },
         "taken_at": {
           "arrived_in": "0.1",
@@ -1369,6 +1409,31 @@
         "taken_at"
       ],
       "type": "object"
+    },
+    "BackupSliceState": {
+      "description": "State of one Slice row in a Group backup's Usage ledger snapshot (ADR 0055).",
+      "oneOf": [
+        {
+          "const": "held",
+          "description": "Slice is currently held by a Run.",
+          "type": "string"
+        },
+        {
+          "const": "returned",
+          "description": "Slice was returned with its actual charged amount.",
+          "type": "string"
+        },
+        {
+          "const": "reclaimed",
+          "description": "Slice was reclaimed after its holder ended.",
+          "type": "string"
+        },
+        {
+          "const": "review",
+          "description": "Slice is marked for review.",
+          "type": "string"
+        }
+      ]
     },
     "BackupUsageLedger": {
       "description": "Snapshot of the Lead Daemon's Usage ledger inside a Group backup.",
@@ -25605,12 +25670,16 @@
           "type": "string"
         },
         "cut_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttachCutReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "arrived_in": "0.1",
-          "description": "Why the attach ended (`lease_lost`, `lease_released`, `unconfirmed`,\n`closed`, `browser_close`, `client_disconnected`, `page_closed`), or\n`None` while still open under a live writer.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Why the attach ended (`lease_lost`, `lease_released`, `unconfirmed`,\n`closed`, `browser_close`, `client_disconnected`, `page_closed`), or\n`None` while still open under a live writer."
         },
         "page_id": {
           "arrived_in": "0.1",

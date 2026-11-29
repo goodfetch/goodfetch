@@ -39,8 +39,8 @@ use goodfetch_counted_work::{CountedWork, Row as CountedRow};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::formats::{Compatibility, USAGE_LEDGER};
 use goodfetch_protocol::group::{
-    BackupReportedUsage, BackupRunLimit, BackupSlice, BackupUsageLedger, GROUP_REDIRECT_SCOPE,
-    GroupRedirectRow, JournaledUsageReport,
+    BackupReportedUsage, BackupRunLimit, BackupSlice, BackupSliceState, BackupUsageLedger,
+    GROUP_REDIRECT_SCOPE, GroupRedirectRow, JournaledUsageReport,
 };
 use goodfetch_protocol::run::LimitSetter;
 use goodfetch_protocol::run::{LimitScope, Period, PeriodLength, ReachedLimit};
@@ -733,7 +733,19 @@ impl Ledger {
                         charged: row
                             .get::<_, Option<i64>>(7)?
                             .map(|value| u64::try_from(value).unwrap_or(0)),
-                        state: row.get(8)?,
+                        state: {
+                            let raw: String = row.get(8)?;
+                            BackupSliceState::parse(&raw).ok_or_else(|| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    8,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!("unknown slice state `{raw}`"),
+                                    )),
+                                )
+                            })?
+                        },
                         taken_at: row.get(9)?,
                     })
                 })?
@@ -845,7 +857,7 @@ impl Ledger {
                         slice.run_folder,
                         amount(slice.size),
                         slice.charged.map(amount),
-                        slice.state,
+                        slice.state.as_str(),
                         slice.taken_at,
                     ])?;
                 }
@@ -912,7 +924,7 @@ impl Ledger {
                         slice.run_folder,
                         amount(slice.size),
                         slice.charged.map(amount),
-                        slice.state,
+                        slice.state.as_str(),
                         slice.taken_at,
                     ])?;
                 Ok(inserted > 0)
@@ -967,6 +979,11 @@ impl Ledger {
                     .into_iter()
                     .filter(|stored| !is_group_redirect(stored))
                     .collect();
+                let mut existing_stmt = transaction.prepare_cached(
+                    "SELECT COALESCE(SUM(CASE WHEN state = 'held' THEN size ELSE COALESCE(charged, 0) END), 0)
+                     FROM slices
+                     WHERE limit_id = ?1 AND period_start = ?2 AND run_id = ?3",
+                )?;
                 let mut ins_reported = transaction.prepare_cached(
                     "INSERT OR IGNORE INTO reported_usage (
                         run_id, journal_position, limit_id, period_start, usage_kind,
@@ -990,10 +1007,9 @@ impl Ledger {
                         {
                             continue;
                         }
-                        let scope_matches = report.scopes.is_empty()
-                            || report.scopes.iter().any(|scope| {
-                                scope.kind == stored.scope.kind && scope.id == stored.scope.id
-                            });
+                        let scope_matches = report.scopes.iter().any(|scope| {
+                            scope.kind == stored.scope.kind && scope.id == stored.scope.id
+                        });
                         if !scope_matches {
                             continue;
                         }
@@ -1002,6 +1018,12 @@ impl Ledger {
                             .and_then(|period| bounds(&period, recorded_at).ok())
                             .map(|b| b.start.to_string())
                             .unwrap_or_default();
+                        let existing_covered = u64::try_from(existing_stmt.query_row(
+                            rusqlite::params![stored.id, period_start, report.run_id],
+                            |row| row.get::<_, i64>(0),
+                        )?)
+                        .unwrap_or(0);
+                        let delta = report.amount.saturating_sub(existing_covered);
                         let inserted = ins_reported.execute(rusqlite::params![
                             report.run_id,
                             amount(report.journal_position),
@@ -1009,17 +1031,19 @@ impl Ledger {
                             period_start,
                             report.usage_kind,
                             report.currency,
-                            amount(report.amount),
+                            amount(delta),
                             report.recorded_at,
                         ])?;
                         if inserted > 0 {
-                            ins_charge.execute(rusqlite::params![
-                                stored.id,
-                                period_start,
-                                report.run_id,
-                                amount(report.amount),
-                                report.recorded_at,
-                            ])?;
+                            if delta > 0 {
+                                ins_charge.execute(rusqlite::params![
+                                    stored.id,
+                                    period_start,
+                                    report.run_id,
+                                    amount(delta),
+                                    report.recorded_at,
+                                ])?;
+                            }
                             report_applied = true;
                         }
                     }

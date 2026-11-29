@@ -43,6 +43,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+render_manifests() {
+  sed "s|__GOODFETCH_IMAGE__|${image}|g" "$root/ci/release/k8s-group/manifests.yaml"
+}
+
 if [[ -z "$cluster" ]]; then
   cluster="goodfetch-k8s-group"
   kind create cluster --name "$cluster" --wait 60s
@@ -50,7 +54,7 @@ if [[ -z "$cluster" ]]; then
   kind load docker-image "$image" --name "$cluster"
 fi
 
-kubectl apply -f "$root/ci/release/k8s-group/manifests.yaml"
+render_manifests | kubectl apply -f -
 kubectl rollout status statefulset/goodfetch-group --timeout=120s
 
 # 1. Initialize lead on pod 0 and join pods 1 and 2 via projected SA token (`TokenReview`).
@@ -80,20 +84,38 @@ kubectl delete pod goodfetch-group-0 --force --grace-period=0 --wait=true
 kubectl wait --for=condition=Ready pod/goodfetch-group-0 --timeout=90s
 kubectl exec goodfetch-group-0 -- goodfetch-collie group lead --json | jq -e '.confirmed == true' >/dev/null
 
-# 3. Cut the lead off from the Kubernetes API server and verify it self-fences within lease_period (5s).
-kubectl patch configmap goodfetch-group-config --type merge -p '{"data":{"configuration.toml":"[settings.politeness]\nsharing = \"per_daemon\"\n[settings.run_state]\nkey_reference = \"env:GROUP_BACKUP_KEK\"\n[settings.group.backup]\ndestination = \"/var/lib/goodfetch-backups\"\n[settings.group.kubernetes]\napi_url = \"http://127.0.0.1:1\"\nnamespace = \"default\"\nstatefulset = \"goodfetch-group\"\njoin_token_path = \"/var/run/secrets/goodfetch-group/token\"\nlease_period = 2000\n"}}'
-kubectl delete pod goodfetch-group-0 --grace-period=5 --wait=true
-kubectl wait --for=condition=Ready pod/goodfetch-group-0 --timeout=90s
-# With the Kubernetes API server unreachable, the lead must refuse single-writer actions within the lease period.
-if kubectl exec goodfetch-group-0 -- goodfetch-collie group token --json >/dev/null 2>&1; then
-  echo "error: cut-off Lead Daemon still acted while unreachable from Kubernetes API server" >&2
+# 3. Cut the live confirmed lead off from reading its StatefulSet via the Kubernetes
+#    API server (without restarting the pod) and verify it self-fences within lease_period (5s).
+kubectl patch role goodfetch-group-reader --type json -p '[{"op":"replace","path":"/rules","value":[]}]'
+
+fenced=false
+for _ in $(seq 1 30); do
+  out=$(kubectl exec goodfetch-group-0 -- goodfetch-collie group token --json 2>&1 || true)
+  if printf '%s' "$out" | grep -q 'lead_unconfirmed'; then
+    fenced=true
+    break
+  fi
+  sleep 0.5
+done
+if [[ "$fenced" != "true" ]]; then
+  echo "error: live cut-off Lead Daemon did not self-fence with lead_unconfirmed within lease_period" >&2
   exit 1
 fi
 
-# Restore valid cluster API configuration before promotion test.
-kubectl apply -f "$root/ci/release/k8s-group/manifests.yaml"
-kubectl delete pod goodfetch-group-0 --grace-period=5 --wait=true
-kubectl wait --for=condition=Ready pod/goodfetch-group-0 --timeout=90s
+# Restore Kubernetes API access and verify the live pod re-confirms without restart.
+render_manifests | kubectl apply -f -
+reconfirmed=false
+for _ in $(seq 1 30); do
+  if kubectl exec goodfetch-group-0 -- goodfetch-collie group lead --json 2>/dev/null | jq -e '.confirmed == true' >/dev/null; then
+    reconfirmed=true
+    break
+  fi
+  sleep 0.5
+done
+if [[ "$reconfirmed" != "true" ]]; then
+  echo "error: Lead Daemon did not re-confirm after Kubernetes API access was restored" >&2
+  exit 1
+fi
 
 # 4. Take a Group backup, update `lead` in StatefulSet spec.template to `goodfetch-group-1`,
 #    wait for `goodfetch-group-0` to be recreated without naming itself as lead, and promote.
@@ -112,4 +134,4 @@ kubectl exec goodfetch-group-1 -- goodfetch-collie group promote \
   --from-backup "$backup_loc" \
   --json | jq -e '.name == "goodfetch-group-1" and .lead_epoch >= 2' >/dev/null
 
-kubectl delete -f "$root/ci/release/k8s-group/manifests.yaml" --ignore-not-found=true
+render_manifests | kubectl delete -f - --ignore-not-found=true

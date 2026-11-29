@@ -359,6 +359,45 @@ impl std::fmt::Debug for BackupAuthority {
     }
 }
 
+/// State of one Slice row in a Group backup's Usage ledger snapshot (ADR 0055).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupSliceState {
+    /// Slice is currently held by a Run.
+    Held,
+    /// Slice was returned with its actual charged amount.
+    Returned,
+    /// Slice was reclaimed after its holder ended.
+    Reclaimed,
+    /// Slice is marked for review.
+    Review,
+}
+
+impl BackupSliceState {
+    /// SQLite and wire string form of this Slice state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Held => "held",
+            Self::Returned => "returned",
+            Self::Reclaimed => "reclaimed",
+            Self::Review => "review",
+        }
+    }
+
+    /// Parses a stored Slice state string from SQLite.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "held" => Some(Self::Held),
+            "returned" => Some(Self::Returned),
+            "reclaimed" => Some(Self::Reclaimed),
+            "review" => Some(Self::Review),
+            _ => None,
+        }
+    }
+}
+
 /// One Slice row captured in a Group backup's Usage ledger snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BackupSlice {
@@ -389,7 +428,7 @@ pub struct BackupSlice {
     pub charged: Option<u64>,
     /// Slice state (`held`, `returned`, `reclaimed`, `review`).
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub state: String,
+    pub state: BackupSliceState,
     /// When the Slice was taken (RFC 3339).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub taken_at: String,
@@ -815,6 +854,11 @@ pub struct PeerMemberReReportParams {
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub writebacks: Vec<SavedIdentityWritebackReport>,
+    /// True when pushing incremental saved-identity write-backs during normal
+    /// operation rather than completing a full post-promotion re-report.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub writeback_only: bool,
 }
 
 /// Reply to `group.member.re_report`.

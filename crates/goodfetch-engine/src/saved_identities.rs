@@ -844,6 +844,15 @@ impl SavedIdentityStore {
                     name: record.name.clone(),
                     message: format!("invalid JSON in backup saved identity: {error}"),
                 })?;
+            if raw.name != record.name {
+                return Err(StoreError::Corrupt {
+                    name: record.name.clone(),
+                    message: format!(
+                        "backup saved identity name `{}` does not match sealed row name `{}`",
+                        record.name, raw.name
+                    ),
+                });
+            }
             let wrapped_key =
                 BASE64
                     .decode(raw.wrapped_key_base64.as_bytes())

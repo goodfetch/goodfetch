@@ -19,7 +19,7 @@ use crate::audit::Origin;
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::engine_context::EngineContext;
-use crate::group::authority::KeptAuthority;
+use crate::group::authority::{GroupMemberName, KeptAuthority};
 use crate::group::backup::{
     read_backup_location, resolve_shared_kek, scan_volume_journaled_usage, unwrap_ca_key,
 };
@@ -223,6 +223,15 @@ fn validate_backup_for_member(
     identity: &Identity,
     kept: &KeptIdentity,
 ) -> Result<(), CallError> {
+    if GroupMemberName::new(&backup.lead_name).is_err() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!(
+                "Group backup `{}` has an invalid lead_name `{}`.",
+                backup.backup_id, backup.lead_name
+            ),
+        ));
+    }
     if backup.product != identity.product {
         return Err(CallError::protocol(
             ProtocolFailure::InvalidParams,
@@ -362,7 +371,11 @@ async fn restore_lead_stores(
         .collect();
     engine
         .audit()
-        .restore_from_backup(backup.audit_entries.clone(), audit_member_progress)
+        .restore_from_backup(
+            backup.audit_entries.clone(),
+            backup.audit_head.clone(),
+            audit_member_progress,
+        )
         .await
         .map_err(|error| internal(&error))?;
 
@@ -423,6 +436,10 @@ async fn apply_own_retained_and_volume_usage(
         let home = engine.home().clone();
         let version = identity.product_version.clone();
         let now_ts = clock.timestamp().to_string();
+        let readers = engine
+            .runs_handle::<crate::runs::Runs>()
+            .map(|r| r.limit_scope_readers())
+            .unwrap_or_default();
         engine
             .owner()
             .blocking(move || {
@@ -432,7 +449,7 @@ async fn apply_own_retained_and_volume_usage(
                 for c in &own_retained.charges {
                     let _ = ledger.apply_retained_charge(c.slice_id, c.charged);
                 }
-                let local_usage = scan_volume_journaled_usage(&home, &version, &now_ts);
+                let local_usage = scan_volume_journaled_usage(&home, &version, &now_ts, &readers);
                 let _ = ledger.report_journaled_usage(&local_usage);
             })
             .await;

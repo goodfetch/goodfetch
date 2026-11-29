@@ -594,12 +594,51 @@ impl std::fmt::Debug for HandlerLease {
 
 struct SessionAttachRelease {
     asking: Asking,
+    owner: goodfetch_engine::tasks::TaskStarter,
     session_id: SessionId,
 }
 
 impl Drop for SessionAttachRelease {
     fn drop(&mut self) {
-        self.asking.release_raw_cdp_attach(self.session_id.clone());
+        self.asking
+            .release_raw_cdp_attach_on(&self.owner, self.session_id.clone());
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PendingAttachState {
+    Waiting,
+    Granted,
+}
+
+/// Drop guard that cancels or releases a Session reservation if
+/// `reserve_session_for_attach` is cancelled while awaiting drain or grant.
+struct PendingAttachGuard {
+    asking: Asking,
+    owner: goodfetch_engine::tasks::TaskStarter,
+    session_id: SessionId,
+    state: Option<PendingAttachState>,
+}
+
+impl PendingAttachGuard {
+    fn disarm(&mut self) {
+        self.state = None;
+    }
+}
+
+impl Drop for PendingAttachGuard {
+    fn drop(&mut self) {
+        match self.state {
+            Some(PendingAttachState::Waiting) => {
+                self.asking
+                    .cancel_raw_cdp_wait_on(&self.owner, self.session_id.clone());
+            }
+            Some(PendingAttachState::Granted) => {
+                self.asking
+                    .release_raw_cdp_attach_on(&self.owner, self.session_id.clone());
+            }
+            None => {}
+        }
     }
 }
 
@@ -679,6 +718,18 @@ impl LeaseCheck for HandlerLease {
                 ));
             };
 
+            let owner = self.run.identity.owner().clone();
+            let mut guard = PendingAttachGuard {
+                asking: self.asking.clone(),
+                owner: owner.clone(),
+                session_id: session_id.clone(),
+                state: Some(if waiting.is_some() {
+                    PendingAttachState::Waiting
+                } else {
+                    PendingAttachState::Granted
+                }),
+            };
+
             if let Some(ready) = waiting {
                 let outcome = tokio::select! {
                     biased;
@@ -686,14 +737,16 @@ impl LeaseCheck for HandlerLease {
                     _ = ready => Ok(()),
                 };
                 if let Err(ended) = outcome {
-                    self.asking.cancel_raw_cdp_wait(session_id);
+                    self.asking.cancel_raw_cdp_wait(session_id).await;
+                    guard.disarm();
                     return Err(attach_ended_error(
                         ended.as_attach_reason(),
                         &self.request_id,
                     ));
                 }
                 if let Err(ended) = self.lease.check() {
-                    self.asking.cancel_raw_cdp_wait(session_id);
+                    self.asking.cancel_raw_cdp_wait(session_id).await;
+                    guard.disarm();
                     return Err(attach_ended_error(
                         ended.as_attach_reason(),
                         &self.request_id,
@@ -705,23 +758,27 @@ impl LeaseCheck for HandlerLease {
                     .map_err(|_| {
                         attach_ended_error(AttachEndReason::LeaseReleased, &self.request_id)
                     })?;
+                guard.state = Some(PendingAttachState::Granted);
             }
 
             let signal = match self.lease.subscribe_attach(self.run.identity.owner()) {
                 Ok(signal) => signal,
                 Err(ended) => {
-                    self.asking.release_raw_cdp_attach(session_id);
+                    self.asking.release_raw_cdp_attach(session_id).await;
+                    guard.disarm();
                     return Err(attach_ended_error(
                         ended.as_attach_reason(),
                         &self.request_id,
                     ));
                 }
             };
+            guard.disarm();
             Ok(Some(AttachReservation::new(
                 self.request_id.clone(),
                 signal,
                 SessionAttachRelease {
                     asking: self.asking.clone(),
+                    owner,
                     session_id,
                 },
             )))

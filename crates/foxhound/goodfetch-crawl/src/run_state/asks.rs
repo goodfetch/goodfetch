@@ -592,12 +592,30 @@ impl Asking {
 
     /// Cancels a pending raw CDP attach reservation when the requesting lease
     /// ended before the attach was granted (ADR 0003).
-    pub(crate) fn cancel_raw_cdp_wait(&self, session_id: SessionId) {
+    pub(crate) async fn cancel_raw_cdp_wait(&self, session_id: SessionId) {
         let _ = self
             .mailbox
-            .try_send(Message::RawCdpAttach(RawCdpAttachAsk::CancelWait {
+            .send(Message::RawCdpAttach(RawCdpAttachAsk::CancelWait {
                 session_id,
-            }));
+            }))
+            .await;
+    }
+
+    /// Non-blocking drop path for cancelling a pending raw CDP attach wait:
+    /// falls back to an owned delivery task on `owner` if the mailbox is full
+    /// so the Session reservation is never stranded (ADR 0003).
+    pub(crate) fn cancel_raw_cdp_wait_on(
+        &self,
+        owner: &goodfetch_engine::tasks::TaskStarter,
+        session_id: SessionId,
+    ) {
+        let msg = Message::RawCdpAttach(RawCdpAttachAsk::CancelWait { session_id });
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) = self.mailbox.try_send(msg) {
+            let mailbox = self.mailbox.clone();
+            owner.spawn(async move {
+                let _ = mailbox.send(msg).await;
+            });
+        }
     }
 
     /// Confirms grant of a raw CDP attach after waiting for other work items
@@ -619,12 +637,30 @@ impl Asking {
 
     /// Releases the Session reservation once the raw CDP attach has ended
     /// (keeping `session_id` permanently out of any Session pool, ADR 0003).
-    pub(crate) fn release_raw_cdp_attach(&self, session_id: SessionId) {
+    pub(crate) async fn release_raw_cdp_attach(&self, session_id: SessionId) {
         let _ = self
             .mailbox
-            .try_send(Message::RawCdpAttach(RawCdpAttachAsk::Release {
+            .send(Message::RawCdpAttach(RawCdpAttachAsk::Release {
                 session_id,
-            }));
+            }))
+            .await;
+    }
+
+    /// Non-blocking drop path for releasing a raw CDP attach Session
+    /// reservation: falls back to an owned delivery task on `owner` if the
+    /// mailbox is full so the Session reservation is never stranded (ADR 0003).
+    pub(crate) fn release_raw_cdp_attach_on(
+        &self,
+        owner: &goodfetch_engine::tasks::TaskStarter,
+        session_id: SessionId,
+    ) {
+        let msg = Message::RawCdpAttach(RawCdpAttachAsk::Release { session_id });
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) = self.mailbox.try_send(msg) {
+            let mailbox = self.mailbox.clone();
+            owner.spawn(async move {
+                let _ = mailbox.send(msg).await;
+            });
+        }
     }
 }
 

@@ -371,9 +371,9 @@
             "type": "integer"
           },
           "state": {
+            "$ref": "#/$defs/BackupSliceState",
             "arrived_in": "0.1",
-            "description": "Slice state (`held`, `returned`, `reclaimed`, `review`).",
-            "type": "string"
+            "description": "Slice state (`held`, `returned`, `reclaimed`, `review`)."
           },
           "taken_at": {
             "arrived_in": "0.1",
@@ -393,6 +393,31 @@
           "taken_at"
         ],
         "type": "object"
+      },
+      "BackupSliceState": {
+        "description": "State of one Slice row in a Group backup's Usage ledger snapshot (ADR 0055).",
+        "oneOf": [
+          {
+            "const": "held",
+            "description": "Slice is currently held by a Run.",
+            "type": "string"
+          },
+          {
+            "const": "returned",
+            "description": "Slice was returned with its actual charged amount.",
+            "type": "string"
+          },
+          {
+            "const": "reclaimed",
+            "description": "Slice was reclaimed after its holder ended.",
+            "type": "string"
+          },
+          {
+            "const": "review",
+            "description": "Slice is marked for review.",
+            "type": "string"
+          }
+        ]
       },
       "BackupUsageLedger": {
         "description": "Snapshot of the Lead Daemon's Usage ledger inside a Group backup.",

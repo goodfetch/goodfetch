@@ -682,7 +682,7 @@ fn a_rolling_upgrade_preserves_every_record_within_the_sinks_guarantee_class() {
     clippy::too_many_lines,
     reason = "end-to-end rolling-upgrade test driving older Lead Daemon backup and current-minor promotion"
 )]
-fn promotion_from_a_group_backup_written_by_an_older_minor_restores_group_state() {
+fn promotion_from_a_group_backup_written_by_an_older_collie_restores_group_state() {
     const GROUP_KEK_ENV: &str = "ROLLING_GROUP_KEK";
     const GROUP_KEK_VALUE: &str = "rolling-group-backup-kek-for-test-only-not-a-secret";
 

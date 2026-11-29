@@ -6,40 +6,35 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
-use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use data_encoding::HEXLOWER;
 use goodfetch_protocol::formats::{Compatibility, GROUP_BACKUP};
 use goodfetch_protocol::group::{GroupBackupDocument, JournaledUsageReport};
 use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::run::LimitScope;
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::{
     RUN_STATE_KEY_REFERENCE, SECRET_PROVIDER_NOT_SHARED, SecretProviderNotSharedDetails,
 };
-use hkdf::Hkdf;
+use goodfetch_protocol::usage::{DAEMON, INSTALL, PERSON, RUN};
 use hyper::body::Bytes;
+use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
-use secrecy::{ExposeSecret as _, SecretString};
 use sha2::{Digest as _, Sha256};
 
 use crate::call_error::CallError;
 use crate::checkpoint_storage::{Driver as CheckpointStorage, Location};
 use crate::clock::Clock;
 use crate::durable;
-use crate::engine_context::EngineContext;
+use crate::engine_context::{CALLER, EngineContext};
 use crate::home::Home;
 use crate::run::format_refusal;
-use crate::run_key::KeyError;
-use crate::run_state::open_reader;
+use crate::run_key::{KeyError, sealing};
+use crate::run_state::{LimitScopeReader, open_reader};
 use crate::secrets::{Purpose, secret_error};
 use crate::settings::Resolved;
 use crate::tasks::BlockingThreads;
 
-/// First byte of a wrapped CA key blob (`layout ‖ nonce ‖ ciphertext+tag`).
-const LAYOUT: u8 = 1;
-const KEY_LENGTH: usize = 32;
-const NONCE_LENGTH: usize = 24;
 const CA_WRAP_DOMAIN: &[u8] = b"goodfetch group_backup ca_key wrap";
 const CA_WRAPPING_KEY_INFO: &[u8] = b"goodfetch group_backup key-encryption key";
 
@@ -55,24 +50,13 @@ pub fn wrap_ca_key(
     ca_key_pkcs8_der: &[u8],
     kek: &SecretString,
 ) -> Result<Vec<u8>, KeyError> {
-    let key = derive_wrapping_key(kek);
-    let aad = associated_data(authority_name);
-    let mut nonce = [0_u8; NONCE_LENGTH];
-    getrandom::fill(&mut nonce).map_err(KeyError::NoRandomness)?;
-    let ciphertext = XChaCha20Poly1305::new(Key::from_slice(&*key))
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: ca_key_pkcs8_der,
-                aad: &aad,
-            },
-        )
-        .expect("invariant: XChaCha20-Poly1305 seals any CA private key");
-    let mut out = Vec::with_capacity(1 + NONCE_LENGTH + ciphertext.len());
-    out.push(LAYOUT);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ciphertext);
-    Ok(out)
+    sealing::wrap_bytes(
+        CA_WRAPPING_KEY_INFO,
+        CA_WRAP_DOMAIN,
+        &[authority_name],
+        ca_key_pkcs8_der,
+        kek,
+    )
 }
 
 /// Unwraps a group certificate authority's PKCS #8 DER private key wrapped by
@@ -87,42 +71,13 @@ pub fn unwrap_ca_key(
     wrapped: &[u8],
     kek: &SecretString,
 ) -> Result<Zeroizing<Vec<u8>>, KeyError> {
-    let Some((&LAYOUT, rest)) = wrapped.split_first() else {
-        return Err(KeyError::DoesNotOpen);
-    };
-    let Some((nonce, ciphertext)) = rest.split_at_checked(NONCE_LENGTH) else {
-        return Err(KeyError::DoesNotOpen);
-    };
-    let key = derive_wrapping_key(kek);
-    let aad = associated_data(authority_name);
-    XChaCha20Poly1305::new(Key::from_slice(&*key))
-        .decrypt(
-            XNonce::from_slice(nonce),
-            Payload {
-                msg: ciphertext,
-                aad: &aad,
-            },
-        )
-        .map(Zeroizing::new)
-        .map_err(|_| KeyError::DoesNotOpen)
-}
-
-fn derive_wrapping_key(kek: &SecretString) -> Zeroizing<[u8; KEY_LENGTH]> {
-    let mut out = Zeroizing::new([0_u8; KEY_LENGTH]);
-    Hkdf::<Sha256>::new(None, kek.expose_secret().as_bytes())
-        .expand(CA_WRAPPING_KEY_INFO, out.as_mut_slice())
-        .expect("invariant: 32 bytes is a valid HKDF-SHA256 output length");
-    out
-}
-
-fn associated_data(authority_name: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(1 + CA_WRAP_DOMAIN.len() + 4 + authority_name.len());
-    aad.push(LAYOUT);
-    aad.extend_from_slice(CA_WRAP_DOMAIN);
-    let len = u32::try_from(authority_name.len()).expect("invariant: CA name fits u32");
-    aad.extend_from_slice(&len.to_be_bytes());
-    aad.extend_from_slice(authority_name.as_bytes());
-    aad
+    sealing::unwrap_bytes(
+        CA_WRAPPING_KEY_INFO,
+        CA_WRAP_DOMAIN,
+        &[authority_name],
+        wrapped,
+        kek,
+    )
 }
 
 /// Resolves the shared Secret provider's key-encryption key from
@@ -481,11 +436,13 @@ pub(crate) fn scan_volume_journaled_usage(
     home: &Home,
     product_version: &goodfetch_protocol::connection::ProductVersion,
     recorded_at: &str,
+    limit_scope_readers: &[LimitScopeReader],
 ) -> Vec<JournaledUsageReport> {
     let runs_dir = home.runs(product_version);
     let Ok(entries) = std::fs::read_dir(&runs_dir) else {
         return Vec::new();
     };
+    let daemon_line = product_version.line().to_string();
     let mut reports = Vec::new();
     for entry in entries.flatten() {
         let run_file = entry.path().join(RUN_FILE);
@@ -499,6 +456,29 @@ pub(crate) fn scan_volume_journaled_usage(
             continue;
         };
         let journal_position = held.position.journal_position;
+        let mut scopes = vec![
+            LimitScope {
+                kind: INSTALL.to_owned(),
+                id: String::new(),
+            },
+            LimitScope {
+                kind: PERSON.to_owned(),
+                id: CALLER.to_owned(),
+            },
+            LimitScope {
+                kind: RUN.to_owned(),
+                id: held.run_id.clone(),
+            },
+            LimitScope {
+                kind: DAEMON.to_owned(),
+                id: daemon_line.clone(),
+            },
+        ];
+        for reader in limit_scope_readers {
+            if let Ok(extra) = reader(&conn) {
+                scopes.extend(extra);
+            }
+        }
         let Ok(mut stmt) = conn.prepare_cached(
             "SELECT usage_kind, currency, amount FROM usage_totals ORDER BY usage_kind, currency",
         ) else {
@@ -523,7 +503,7 @@ pub(crate) fn scan_volume_journaled_usage(
                 usage_kind,
                 currency,
                 amount,
-                scopes: Vec::new(),
+                scopes: scopes.clone(),
                 recorded_at: recorded_at.to_owned(),
             });
         }
@@ -539,7 +519,7 @@ mod tests {
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::ProductVersion;
     use goodfetch_protocol::group::{
-        BackupAuthority, BackupMemberWatermark, BackupSlice, BackupUsageLedger,
+        BackupAuthority, BackupMemberWatermark, BackupSlice, BackupSliceState, BackupUsageLedger,
         GROUP_BACKUP_VERSION, GroupBackupDocument, JournaledUsageReport, LeadEpoch,
     };
     use goodfetch_protocol::run::{LimitScope, LimitSetter, Period, PeriodLength};
@@ -698,7 +678,7 @@ mod tests {
                     run_folder: "/tmp/run-1".to_owned(),
                     size: 50,
                     charged: None,
-                    state: "held".to_owned(),
+                    state: BackupSliceState::Held,
                     taken_at: "2026-01-05T09:00:00Z".to_owned(),
                 };
                 let s1 = store::record_retained_slice(&store, &slice).await.unwrap();
@@ -784,5 +764,364 @@ mod tests {
         let snap = ledger.snapshot_for_backup().unwrap();
         assert_eq!(snap.reported_usage.len(), 1);
         assert_eq!(snap.reported_usage[0].amount, 15);
+    }
+
+    /// Regression for S2: member-local ledger sequences keep slices and charges
+    /// in one member-originated sequence space independent of global `slice_id`.
+    /// Covers: story:3-113
+    #[test]
+    fn retained_watermark_uses_member_sequence_not_global_slice_id() {
+        goodfetch_runtime::current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+                let store = UserStore::open(
+                    dir.path().join("group.sqlite"),
+                    &store::STORE,
+                    None,
+                    Arc::clone(&owner),
+                );
+                let make_slice = |slice_id: i64| BackupSlice {
+                    slice_id,
+                    limit_id: 1,
+                    period_start: "2026-01-05T00:00:00Z".to_owned(),
+                    run_id: "run-1".to_owned(),
+                    run_epoch: 1,
+                    run_folder: "/tmp/run-1".to_owned(),
+                    size: 50,
+                    charged: None,
+                    state: BackupSliceState::Held,
+                    taken_at: "2026-01-05T09:00:00Z".to_owned(),
+                };
+                // Simulate global slice_ids far above the member's local sequence space.
+                let seq1 = store::next_ledger_sequence(&store).await.unwrap();
+                store::record_retained_slice_at(&store, seq1, &make_slice(500))
+                    .await
+                    .unwrap();
+                let seq2 = store::next_ledger_sequence(&store).await.unwrap();
+                store::record_retained_charges_at(&store, seq2, vec![(500, 12)])
+                    .await
+                    .unwrap();
+                let seq3 = store::next_ledger_sequence(&store).await.unwrap();
+                store::record_retained_slice_at(&store, seq3, &make_slice(501))
+                    .await
+                    .unwrap();
+                assert_eq!((seq1, seq2, seq3), (1, 2, 3));
+
+                // Trimming to watermark ledger_sequence = seq2 deletes seq1 & seq2
+                // while preserving the uncovered slice at seq3!
+                store::trim_retained_to_watermark(
+                    &store,
+                    "e1-2".to_owned(),
+                    BackupMemberWatermark {
+                        audit_sequence: 0,
+                        ledger_sequence: seq2,
+                        writeback_sequence: 0,
+                    },
+                )
+                .await
+                .unwrap();
+
+                let after = store::load_retained_state(&store).await.unwrap();
+                assert_eq!(after.slices.len(), 1);
+                assert_eq!(after.slices[0].sequence, seq3);
+                assert_eq!(after.slices[0].slice.slice_id, 501);
+                assert_eq!(after.charges.len(), 0);
+                owner.stop().await;
+            });
+    }
+
+    /// Regression for S3: `switch_lead` refuses equal `lead_epoch` when naming
+    /// a different Lead Daemon, keeping the active Lead Daemon's authority intact.
+    /// Covers: story:3-113
+    #[test]
+    fn switch_lead_rejects_equal_epoch_for_different_lead() {
+        goodfetch_runtime::current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+                let store = UserStore::open(
+                    dir.path().join("group.sqlite"),
+                    &store::STORE,
+                    None,
+                    Arc::clone(&owner),
+                );
+                let now =
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_hours(491_001);
+                let mut authority = crate::group::GroupAuthority::create(now).unwrap();
+                let lead_name = crate::group::GroupMemberName::new("lead").unwrap();
+                let kept = crate::group::identity::KeptIdentity::lead(
+                    &mut authority,
+                    &lead_name,
+                    "127.0.0.1:9443".to_owned(),
+                    now,
+                )
+                .unwrap();
+                store::form(&store, authority.kept(), kept, now)
+                    .await
+                    .unwrap();
+
+                // Equal epoch naming a different lead MUST be rejected as Stale!
+                let outcome = store::switch_lead(
+                    &store,
+                    "attacker".to_owned(),
+                    "127.0.0.1:9999".to_owned(),
+                    LeadEpoch::new(1),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    matches!(outcome, store::SwitchLeadOutcome::Stale(_)),
+                    "equal epoch for different lead must be rejected: {outcome:?}"
+                );
+                assert!(
+                    store::authority(&store).await.unwrap().is_some(),
+                    "active Lead Daemon authority must stay intact"
+                );
+
+                // Admitting epoch 2 via `hello` before `group.promotion.notify`
+                // raises `highest` without binding epoch 2 to the old lead, so
+                // the promoted lead at epoch 2 still switches cleanly.
+                assert_eq!(
+                    store::admit_epoch(&store, LeadEpoch::new(2))
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    LeadEpoch::new(2)
+                );
+                let outcome = store::switch_lead(
+                    &store,
+                    "worker-a".to_owned(),
+                    "127.0.0.1:9444".to_owned(),
+                    LeadEpoch::new(2),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    matches!(
+                        outcome,
+                        store::SwitchLeadOutcome::Switched {
+                            epoch,
+                            was_lead: true,
+                        } if epoch == LeadEpoch::new(2)
+                    ),
+                    "higher epoch must switch lead: {outcome:?}"
+                );
+                assert!(store::authority(&store).await.unwrap().is_none());
+
+                // Once epoch 2 is bound to `worker-a`, a different lead at
+                // equal epoch 2 MUST be rejected as Stale!
+                let hijacked = store::switch_lead(
+                    &store,
+                    "worker-b".to_owned(),
+                    "127.0.0.1:9445".to_owned(),
+                    LeadEpoch::new(2),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    matches!(hijacked, store::SwitchLeadOutcome::Stale(_)),
+                    "equal bound epoch for different lead must be rejected: {hijacked:?}"
+                );
+                owner.stop().await;
+            });
+    }
+
+    /// Regression for S5: `report_journaled_usage` never wildcard-matches empty
+    /// scopes and reconciles against existing `slices` to prevent double-counting.
+    /// Covers: story:3-113
+    #[test]
+    fn report_journaled_usage_requires_matching_scope_and_reconciles_existing_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path().join("usage-ledger.sqlite"), None);
+        let now: Timestamp = "2026-01-05T09:00:00Z".parse().unwrap();
+        let scope_a = LimitScope {
+            kind: "daemon".to_owned(),
+            id: "0.1".to_owned(),
+        };
+        let scope_b = LimitScope {
+            kind: "run".to_owned(),
+            id: "other-run".to_owned(),
+        };
+        for scope in [&scope_a, &scope_b] {
+            ledger
+                .add_limit(
+                    &Limit {
+                        scope: scope.clone(),
+                        usage_kind: REQUESTS.to_owned(),
+                        currency: None,
+                        period: Some(Period {
+                            every: PeriodLength::Day,
+                            time_zone: "UTC".to_owned(),
+                        }),
+                        amount: 100,
+                        must_understand: true,
+                        set_by: LimitSetter::Person,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+
+        // Empty scopes MUST NOT wildcard-charge any Limit!
+        let empty_scope_report = JournaledUsageReport {
+            run_id: "vol-run-empty".to_owned(),
+            journal_position: 1,
+            usage_kind: REQUESTS.to_owned(),
+            currency: None,
+            amount: 25,
+            scopes: Vec::new(),
+            recorded_at: now.to_string(),
+        };
+        assert_eq!(
+            ledger
+                .report_journaled_usage(&[empty_scope_report])
+                .unwrap(),
+            0
+        );
+        assert_eq!(ledger.snapshot_for_backup().unwrap().slices.len(), 0);
+
+        // Existing slice for (limit 1, period, run-1) already charged 40.
+        let snap_limits = ledger.snapshot_for_backup().unwrap().limits;
+        let limit_a = snap_limits.iter().find(|l| l.scope == scope_a).unwrap().id;
+        let period_start = "2026-01-05T00:00:00Z".to_owned();
+        ledger
+            .apply_retained_slice(&BackupSlice {
+                slice_id: 1,
+                limit_id: limit_a,
+                period_start: period_start.clone(),
+                run_id: "run-1".to_owned(),
+                run_epoch: 1,
+                run_folder: "/tmp/run-1".to_owned(),
+                size: 50,
+                charged: Some(40),
+                state: BackupSliceState::Returned,
+                taken_at: now.to_string(),
+            })
+            .unwrap();
+
+        // Reporting cumulative journaled amount = 50 must only insert delta = 10
+        // (total 50, NOT 40 + 50 = 90) and leave unrelated scope_b untouched!
+        let report = JournaledUsageReport {
+            run_id: "run-1".to_owned(),
+            journal_position: 2,
+            usage_kind: REQUESTS.to_owned(),
+            currency: None,
+            amount: 50,
+            scopes: vec![scope_a],
+            recorded_at: now.to_string(),
+        };
+        assert_eq!(ledger.report_journaled_usage(&[report]).unwrap(), 1);
+        let snap = ledger.snapshot_for_backup().unwrap();
+        let charged_a: u64 = snap
+            .slices
+            .iter()
+            .filter(|s| s.limit_id == limit_a)
+            .filter_map(|s| s.charged)
+            .sum();
+        assert_eq!(
+            charged_a, 50,
+            "must reconcile delta without double-counting"
+        );
+        assert!(
+            snap.slices.iter().all(|s| s.limit_id == limit_a),
+            "unrelated scope_b must receive zero charges"
+        );
+    }
+
+    /// Regression for S10: Audit restore rejects tampered hash chains and
+    /// mismatched `audit_head`, and `SavedIdentityStore` restore rejects
+    /// `raw.name != record.name`.
+    /// Covers: story:3-113
+    #[test]
+    fn backup_restore_rejects_tampered_audit_chain_and_mismatched_saved_identity_name() {
+        goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+                let audit = crate::audit::AuditLog::of(
+                    &crate::home::Home::new(dir.path().to_path_buf()),
+                    None,
+                    Arc::clone(&owner),
+                );
+                let bad_entry = goodfetch_protocol::audit::ExportedAuditEntry {
+                    entry: goodfetch_protocol::audit::AuditEntry {
+                        sequence: 1,
+                        time: std::time::SystemTime::UNIX_EPOCH,
+                        actor: goodfetch_protocol::audit::Actor::Engine,
+                        surface: None,
+                        layer: None,
+                        run_id: None,
+                        kind: goodfetch_protocol::audit::SECRET_REFERENCE_USED
+                            .name
+                            .to_owned(),
+                        details: serde_json::json!({}),
+                        chained: true,
+                        group_member: None,
+                    },
+                    hash: "0000000000000000000000000000000000000000000000000000000000000000"
+                        .to_owned(),
+                };
+                let head = goodfetch_protocol::group::BackupAuditHead {
+                    sequence: 1,
+                    hash: bad_entry.hash.clone(),
+                    time: std::time::SystemTime::UNIX_EPOCH,
+                };
+                let err = audit
+                    .restore_from_backup(vec![bad_entry], Some(head), BTreeMap::new())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("broken at sequence 1"),
+                    "tampered audit chain must be refused: {err}"
+                );
+
+                let store = crate::saved_identities::SavedIdentityStore::of(
+                    dir.path().join("saved-identities.sqlite"),
+                    dir.path().join("saved-identities.lock"),
+                    &ProductVersion::parse("0.1.0").unwrap(),
+                    None,
+                    Arc::clone(&owner),
+                );
+                let mismatched_raw = serde_json::json!({
+                    "name": "victim-account",
+                    "access_mode": "managed",
+                    "identity_seed": 1,
+                    "browser_family": "chromium",
+                    "was_lent": 0,
+                    "domains": "[]",
+                    "domain_expiries": "{}",
+                    "cookie_count": 0,
+                    "origin_count": 0,
+                    "created_at": "2026-01-05T09:00:00Z",
+                    "updated_at": "2026-01-05T09:00:00Z",
+                    "last_used_at": "2026-01-05T09:00:00Z",
+                    "wrapped_key_base64": "AAAA",
+                    "key_reference": "env:K",
+                    "sealed_payload_base64": "AAAA"
+                });
+                let err = store
+                    .restore_from_backup(&[goodfetch_protocol::group::BackupSavedIdentity {
+                        name: "declared-name".to_owned(),
+                        sealed_record_base64: data_encoding::BASE64
+                            .encode(mismatched_raw.to_string().as_bytes()),
+                    }])
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("does not match sealed row name"),
+                    "mismatched saved identity name must be refused: {err}"
+                );
+                owner.stop().await;
+            });
     }
 }

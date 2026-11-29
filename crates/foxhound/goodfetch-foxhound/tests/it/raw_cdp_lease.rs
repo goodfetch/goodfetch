@@ -341,19 +341,20 @@ fn raw_cdp_attach_reserves_session_waits_refuses_second_cuts_on_release_and_reti
         .as_str()
         .unwrap()
         .to_owned();
+    let wid2 = h2["params"]["crawl_request"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
-    // 1. Handler 1 calls `page.lend`: reserves `s1` immediately and WAITS for Handler 2!
+    // 1. Both concurrent handlers on `s1` call `page.lend` without sleeping:
+    //    one reserves `s1` and waits for the other to finish, while the second
+    //    MUST fail immediately with `session_reserved`!
     engine.send(&json!({
         "jsonrpc": "2.0",
         "id": "lend-1",
         "method": "page.lend",
         "params": { "page_id": page1 }
     }));
-
-    // Give the reservation message a moment to enter the delivery loop, then have
-    // Handler 2 request `page.lend` on the SAME reserved Session: MUST fail
-    // immediately with `session_reserved`!
-    std::thread::sleep(Duration::from_millis(150));
     engine.send(&json!({
         "jsonrpc": "2.0",
         "id": "lend-2",
@@ -361,38 +362,42 @@ fn raw_cdp_attach_reserves_session_waits_refuses_second_cuts_on_release_and_reti
         "params": { "page_id": page2 }
     }));
 
-    let lend2_reply = loop {
-        let msg = engine.next().expect("engine closed before lend-2");
-        if msg.get("id") == Some(&json!("lend-2")) {
+    let first_reply = loop {
+        let msg = engine
+            .next()
+            .expect("engine closed before first lend reply");
+        if msg.get("id") == Some(&json!("lend-1")) || msg.get("id") == Some(&json!("lend-2")) {
             break msg;
         }
-        assert_ne!(
-            msg.get("id"),
-            Some(&json!("lend-1")),
-            "lend-1 must wait until Handler 2 finishes: {msg}"
-        );
     };
     assert_eq!(
-        lend2_reply["error"]["data"]["code"],
+        first_reply["error"]["data"]["code"],
         json!("session_reserved"),
-        "second attach on reserved Session must fail with session_reserved: {lend2_reply}"
+        "second attach on reserved Session must fail with session_reserved while the other waits: {first_reply}"
     );
+    let (winner_lend_id, winner_handler, loser_handler, wid1) =
+        if first_reply.get("id") == Some(&json!("lend-2")) {
+            ("lend-1", h1, h2, wid1)
+        } else {
+            ("lend-2", h2, h1, wid2)
+        };
 
-    // 2. Finish Handler 2 -> `lend-1` must now be GRANTED!
+    // 2. Finish the non-reserving handler -> the reserving `page.lend` must now be GRANTED!
     engine.send(&json!({
         "jsonrpc": "2.0",
-        "id": h2["id"],
+        "id": loser_handler["id"],
         "result": { "records": [{ "dataset": "pages", "data": { "which": 2 } }] }
     }));
     let lend1_reply = loop {
-        let msg = engine.next().expect("engine closed before lend-1");
-        if msg.get("id") == Some(&json!("lend-1")) {
+        let msg = engine.next().expect("engine closed before winning lend");
+        if msg.get("id") == Some(&json!(winner_lend_id)) {
             break msg;
         }
     };
+    let h1 = winner_handler;
     let eid = lend1_reply["result"]["cdp_endpoint_id"]
         .as_str()
-        .expect("lend-1 must succeed once Handler 2 finished")
+        .expect("winning lend must succeed once sibling handler finished")
         .to_owned();
     let ws_url = lend1_reply["result"]["url"].as_str().unwrap().to_owned();
     let auth = lend1_reply["result"]["headers"]["Authorization"]
@@ -831,4 +836,296 @@ fn raw_cdp_attach_after_crash_shows_unconfirmed_read_only_and_records_unconfirme
     );
     assert_eq!(verified["result"]["intact"], json!(true), "{verified}");
     reader_engine.finish();
+}
+
+struct BrowserHostGuard {
+    child: std::process::Child,
+    ready: goodfetch_protocol::page::browser_host::BrowserHostReady,
+}
+
+impl BrowserHostGuard {
+    fn start(host_env: &TestEnv, browsers: &std::path::Path, token_path: &std::path::Path) -> Self {
+        let mut child = std::process::Command::new(FOXHOUND)
+            .env_clear()
+            .envs(host_env.env())
+            .env(BROWSERS_PATH_VARIABLE, browsers)
+            .args([
+                "browser-host",
+                "--listen",
+                "127.0.0.1:0",
+                "--token-file",
+                token_path.to_str().unwrap(),
+                "--allow-raw-cdp",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn goodfetch-foxhound browser-host");
+        let stdout = child.stdout.take().expect("browser-host stdout");
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut ready_line = String::new();
+        let n = reader
+            .read_line(&mut ready_line)
+            .expect("read BrowserHostReady");
+        if n == 0 {
+            let mut stderr_text = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_string(&mut stderr_text);
+            }
+            let _ = child.wait();
+            panic!("browser-host exited before printing BrowserHostReady; stderr: {stderr_text}");
+        }
+        let ready: goodfetch_protocol::page::browser_host::BrowserHostReady =
+            serde_json::from_str(ready_line.trim()).expect("valid BrowserHostReady JSON");
+        std::thread::spawn(move || {
+            let mut sink = String::new();
+            let _ = reader.read_to_string(&mut sink);
+        });
+        Self { child, ready }
+    }
+
+    fn kill_now(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for BrowserHostGuard {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Regression for S1: a remote Browser host page opened inside a crawl handler
+/// binds the work item's `LeaseCheck` (`RemoteSessions::bind_page_lease`), so
+/// `page.lend()` forwards grant + cut over `$/attach_lease`, cuts the remote
+/// WebSocket with `lease_released` when the handler finishes, and records
+/// `unconfirmed` in Run state and the Audit log if the Browser host link drops
+/// while an attach is open.
+///
+/// Covers: story:3-44, story:5-109, operation:page.lend, operation:audit.export, operation:audit.verify
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Browser host raw CDP lease scenario covering grant, cut on release, and link-drop unconfirmed"
+)]
+fn remote_browser_host_page_lend_binds_crawl_lease_cuts_on_release_and_records_unconfirmed_on_link_drop()
+ {
+    let site = LocalSite::start();
+    let ip = site.address.split(':').next().unwrap().to_owned();
+    let host_env = TestEnv::new();
+    host_env.user_configuration(&format!(
+        "{ADMITTED_WHATEVER_THE_LOAD}egress.private_ranges = [\"{ip}/32\"]\n"
+    ));
+    let token_path = host_env.folder().join("bh-lease.token");
+    std::fs::write(&token_path, "remote-lease-test-token-not-a-secret").unwrap();
+    let browsers = browser_cache(&host_env).expect("Playwright's Chrome for Testing is installed");
+
+    // 1. Remote Browser host #1: crawl handler opens a remote page, lends it,
+    //    executes CDP over WebSocket, and finishes the handler -> lease release
+    //    sends `$/attach_lease` Cut, closing WS with `lease_released` and
+    //    recording `lent_page_ended` (`reason = lease_released`).
+    let host1 = BrowserHostGuard::start(&host_env, &browsers, &token_path);
+    let env1 = TestEnv::new();
+    env1.user_configuration(&format!(
+        "{ADMITTED_WHATEVER_THE_LOAD}browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        host1.ready.address,
+        token_path.display()
+    ));
+    let mut engine1 = attached_with(&env1, Some(Duration::from_secs(60)), |command| {
+        command.env(BROWSERS_PATH_VARIABLE, &browsers);
+    });
+    let mut settings = site.settings(json!({
+        "crawl": { "handler": { "concurrency": 1 } },
+    }));
+    settings["fetch"] = json!({ "tier": "http" });
+    engine1.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start-1",
+        "method": "crawl.start",
+        "params": {
+            "run_id": "remote-cdp-lease-release",
+            "seeds": [{ "url": site.page("/one"), "label": "page" }],
+            "settings": settings,
+            "labels": { "page": {} },
+        }
+    }));
+    let h1 = loop {
+        let msg = engine1.next().expect("engine1 closed before h1");
+        if msg.get("id") == Some(&json!("start-1")) {
+            assert!(msg.get("result").is_some(), "crawl.start failed: {msg}");
+        }
+        if msg.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
+            break msg;
+        }
+    };
+    let wid1 = h1["params"]["crawl_request"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let remote_page1 = rpc(
+        &mut engine1,
+        "new-page-1",
+        "run.new_page",
+        &json!({ "run_id": "remote-cdp-lease-release" }),
+    );
+    let rpid1 = remote_page1["result"]["page_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("remote run.new_page must succeed: {remote_page1}"))
+        .to_owned();
+    let lent1 = rpc(
+        &mut engine1,
+        "lend-remote-1",
+        "page.lend",
+        &json!({ "page_id": rpid1 }),
+    );
+    let eid1 = lent1["result"]["cdp_endpoint_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("remote page.lend must succeed: {lent1}"))
+        .to_owned();
+    let ws_url1 = lent1["result"]["url"].as_str().unwrap().to_owned();
+    let auth1 = lent1["result"]["headers"]["Authorization"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut ws1 = WsClient::connect(&ws_url1, &auth1).expect("connect to remote Browser host WS");
+    ws1.send_text(r#"{"id":1,"method":"Browser.getVersion","params":{}}"#);
+    let (opcode, payload) = ws1.read_frame().expect("Browser.getVersion frame");
+    assert_eq!(opcode, 0x1);
+    assert!(String::from_utf8_lossy(&payload).contains("\"product\""));
+
+    // Finishing handler 1 releases its lease -> engine sends `$/attach_lease`
+    // Cut -> Browser host closes WS1 with `lease_released` and mirrors `$/attach_cut`!
+    engine1.send(&json!({
+        "jsonrpc": "2.0",
+        "id": h1["id"],
+        "result": { "records": [{ "dataset": "pages", "data": { "which": 1 } }] }
+    }));
+    let close_reason = ws1
+        .wait_for_close_reason()
+        .expect("remote Browser host WebSocket must close when handler lease releases");
+    assert!(
+        close_reason.contains("lease_released"),
+        "expected lease_released close reason, got: {close_reason:?}"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let exported = rpc(&mut engine1, "audit-check-1", "audit.export", &json!({}));
+        let entries = exported["result"]["entries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if entries.iter().any(|e| {
+            e["kind"] == json!("lent_page_ended")
+                && e["details"]["cdp_endpoint_id"] == json!(eid1)
+                && e["details"]["reason"] == json!("lease_released")
+                && e["details"]["work_item_id"] == json!(wid1)
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected remote lease_released ({eid1}/{wid1}) in Audit log, got: {entries:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let verified1 = rpc(&mut engine1, "audit-verify-1", "audit.verify", &json!({}));
+    assert_eq!(verified1["result"]["intact"], json!(true), "{verified1}");
+    engine1.finish();
+    drop(host1);
+
+    // 2. Remote Browser host #2: crawl handler opens a remote page, lends it,
+    //    and we hard-kill the Browser host -> engine MUST record `unconfirmed`
+    //    in Run state & Audit log!
+    let mut host2 = BrowserHostGuard::start(&host_env, &browsers, &token_path);
+    let env2 = TestEnv::new();
+    env2.user_configuration(&format!(
+        "{ADMITTED_WHATEVER_THE_LOAD}browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        host2.ready.address,
+        token_path.display()
+    ));
+    let mut engine2 = attached_with(&env2, Some(Duration::from_secs(60)), |command| {
+        command.env(BROWSERS_PATH_VARIABLE, &browsers);
+    });
+    engine2.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start-2",
+        "method": "crawl.start",
+        "params": {
+            "run_id": "remote-cdp-lease-drop",
+            "seeds": [{ "url": site.page("/two"), "label": "page" }],
+            "settings": settings,
+            "labels": { "page": {} },
+        }
+    }));
+    let h2 = loop {
+        let msg = engine2.next().expect("engine2 closed before h2");
+        if msg.get("id") == Some(&json!("start-2")) {
+            assert!(msg.get("result").is_some(), "crawl.start 2 failed: {msg}");
+        }
+        if msg.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
+            break msg;
+        }
+    };
+    let wid2 = h2["params"]["crawl_request"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let remote_page2 = rpc(
+        &mut engine2,
+        "new-page-2",
+        "run.new_page",
+        &json!({ "run_id": "remote-cdp-lease-drop" }),
+    );
+    let rpid2 = remote_page2["result"]["page_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("second remote run.new_page must succeed: {remote_page2}"))
+        .to_owned();
+    let lent2 = rpc(
+        &mut engine2,
+        "lend-remote-2",
+        "page.lend",
+        &json!({ "page_id": rpid2 }),
+    );
+    let eid2 = lent2["result"]["cdp_endpoint_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("second remote page.lend must succeed: {lent2}"))
+        .to_owned();
+
+    host2.kill_now();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let exported = rpc(&mut engine2, "audit-check-2", "audit.export", &json!({}));
+        let entries = exported["result"]["entries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if entries.iter().any(|e| {
+            e["kind"] == json!("lent_page_ended")
+                && e["details"]["cdp_endpoint_id"] == json!(eid2)
+                && e["details"]["reason"] == json!("unconfirmed")
+                && e["details"]["work_item_id"] == json!(wid2)
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected link-drop unconfirmed ({eid2}/{wid2}) in Audit log, got: {entries:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    engine2.send(&json!({
+        "jsonrpc": "2.0",
+        "id": h2["id"],
+        "result": { "records": [{ "dataset": "pages", "data": { "which": 2 } }] }
+    }));
+    let verified2 = rpc(&mut engine2, "audit-verify-2", "audit.verify", &json!({}));
+    assert_eq!(verified2["result"]["intact"], json!(true), "{verified2}");
+    engine2.finish();
 }

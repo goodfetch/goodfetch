@@ -22,9 +22,9 @@ use goodfetch_protocol::connection::{
 };
 use goodfetch_protocol::group::{
     BackupAuditHead, BackupAuthority, BackupMemberWatermark, BackupPendingErasure,
-    BackupReportedUsage, BackupRunLimit, BackupSavedIdentity, BackupSlice, BackupUsageLedger,
-    ErasureTarget, GROUP_BACKUP_VERSION, GroupBackupDocument, LeadEpoch, StoredCertificate,
-    StoredMember, StoredReplicatedStore, WireStoredLimit,
+    BackupReportedUsage, BackupRunLimit, BackupSavedIdentity, BackupSlice, BackupSliceState,
+    BackupUsageLedger, ErasureTarget, GROUP_BACKUP_VERSION, GroupBackupDocument, LeadEpoch,
+    StoredCertificate, StoredMember, StoredReplicatedStore, WireStoredLimit,
 };
 use goodfetch_protocol::run::{
     Completeness, Lifecycle, LimitScope, Period, PeriodLength, Presence, ReachedLimit, Resource,
@@ -129,7 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 run_folder: "/var/lib/goodfetch/runs/01JGF000000000000000000001".to_owned(),
                 size: 50,
                 charged: Some(12),
-                state: "returned".to_owned(),
+                state: BackupSliceState::Returned,
                 taken_at: START.to_owned(),
             }],
             run_limits: vec![BackupRunLimit {

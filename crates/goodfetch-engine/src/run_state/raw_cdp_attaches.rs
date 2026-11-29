@@ -13,10 +13,10 @@
 use std::time::SystemTime;
 
 use goodfetch_protocol::audit::{Actor, LENT_PAGE_ENDED};
-use goodfetch_protocol::page::lend::AttachEndReason;
+use goodfetch_protocol::page::lend::AttachCutReason;
 use goodfetch_protocol::run::{RawCdpAttachView, RunId};
 use jiff::Timestamp;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Type};
 use serde_json::json;
 
 use crate::audit::{AuditLog, Origin};
@@ -73,7 +73,7 @@ pub fn record_open(
 pub fn record_cut(
     connection: &Connection,
     attach_id: &str,
-    reason: &str,
+    reason: AttachCutReason,
     cut_at: SystemTime,
 ) -> rusqlite::Result<()> {
     if !table_exists(connection)? {
@@ -86,14 +86,14 @@ pub fn record_cut(
              SET cut_reason = ?1, cut_at = ?2
              WHERE attach_id = ?3 AND cut_reason IS NULL",
         )?
-        .execute(params![reason, cut, attach_id])
+        .execute(params![reason.as_str(), cut, attach_id])
         .map(drop)
 }
 
 /// Reads all raw CDP attaches recorded in `connection` for display.
 ///
 /// When `writer_live` is `false` (no live writer holds the Run's lock), any
-/// attach with no recorded cut is returned with `cut_reason = Some("unconfirmed")`
+/// attach with no recorded cut is returned with `cut_reason = Some(AttachCutReason::Unconfirmed)`
 /// without writing to the database or the Audit log (ADR 0003).
 ///
 /// # Errors
@@ -114,8 +114,17 @@ pub fn read_views(
     let rows = statement.query_map([], |row| {
         let recorded_cut: Option<String> = row.get(4)?;
         let cut_reason = match recorded_cut {
-            Some(reason) => Some(reason),
-            None if !writer_live => Some(AttachEndReason::Unconfirmed.as_str().to_owned()),
+            Some(reason) => Some(AttachCutReason::parse(&reason).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    Type::Text,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("unknown raw CDP attach cut reason `{reason}`"),
+                    )),
+                )
+            })?),
+            None if !writer_live => Some(AttachCutReason::Unconfirmed),
             None => None,
         };
         Ok(RawCdpAttachView {
@@ -172,14 +181,14 @@ pub(crate) async fn reconcile_unconfirmed(
         return;
     }
 
-    let reason = AttachEndReason::Unconfirmed.as_str();
+    let reason = AttachCutReason::Unconfirmed;
     let mut reconciled = Vec::with_capacity(unclosed.len());
     for (attach_id, page_id, session_id, work_item_id) in unclosed {
         let mut details = json!({
             "cdp_endpoint_id": attach_id,
             "page_id": page_id,
             "session_id": session_id,
-            "reason": reason,
+            "reason": reason.as_str(),
         });
         if let Some(ref wid) = work_item_id
             && let Some(obj) = details.as_object_mut()

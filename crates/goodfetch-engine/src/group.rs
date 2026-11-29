@@ -362,7 +362,7 @@ impl PeerLink {
 }
 
 /// `lead_epoch_stale` for `details`.
-fn stale(details: &LeadEpochStaleDetails) -> CallError {
+pub(in crate::group) fn stale(details: &LeadEpochStaleDetails) -> CallError {
     CallError::new(
         &LEAD_EPOCH_STALE,
         format!(

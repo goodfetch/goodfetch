@@ -14,14 +14,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_protocol::effect::EffectAttempt;
-use goodfetch_protocol::page::lend::AttachEndReason;
+use goodfetch_protocol::page::lend::{AttachCutReason, AttachEndReason};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 use crate::CallError;
 use crate::deadline::Enclosing;
-use crate::sync::Mutex;
+use crate::sync::{Mutex, StateOwner};
 use crate::wire;
 
 /// Internal JSON-RPC notification sent by the engine to a Browser host to
@@ -205,22 +205,31 @@ impl Debug for PermitWait {
 /// Payload of [`ATTACH_LEASE_NOTIFICATION`] sent from an engine to a Browser
 /// host (ADR 0003).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttachLeaseNotice {
-    /// Target page ID (set on initial grant before `page.lend` runs).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub page_id: Option<String>,
-    /// Active lending endpoint ID (set on renewal and lease termination).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cdp_endpoint_id: Option<String>,
-    /// Crawl work item ID whose lease bounds the attach.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work_item_id: Option<String>,
-    /// Remaining lease duration in milliseconds on grant or renewal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remaining_ms: Option<u64>,
-    /// Lease termination reason (`lease_lost`, `lease_released`, `unconfirmed`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_reason: Option<AttachEndReason>,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AttachLeaseNotice {
+    /// Initial lease grant sent before `page.lend` runs on the Browser host.
+    Grant {
+        /// Target page ID.
+        page_id: String,
+        /// Crawl work item ID whose lease bounds the attach.
+        work_item_id: String,
+        /// Remaining lease duration in milliseconds.
+        remaining_ms: u64,
+    },
+    /// Lease renewal for an active lending endpoint.
+    Renew {
+        /// Active lending endpoint ID.
+        cdp_endpoint_id: String,
+        /// Remaining lease duration in milliseconds.
+        remaining_ms: u64,
+    },
+    /// Immediate lease termination for an active lending endpoint.
+    Cut {
+        /// Active lending endpoint ID.
+        cdp_endpoint_id: String,
+        /// Lease termination reason (`lease_lost`, `lease_released`, `unconfirmed`).
+        end_reason: AttachEndReason,
+    },
 }
 
 /// Payload of [`ATTACH_CUT_NOTIFICATION`] reported by a Browser host back to
@@ -238,7 +247,7 @@ pub struct AttachCutNotice {
     pub work_item_id: Option<String>,
     /// Why the attach ended (`lease_lost`, `lease_released`, `unconfirmed`,
     /// `closed`, `browser_close`, `client_disconnected`, `page_closed`).
-    pub reason: String,
+    pub reason: AttachCutReason,
 }
 
 #[derive(Default)]
@@ -262,6 +271,14 @@ pub struct AttachLeaseHost {
 }
 
 impl AttachLeaseHost {
+    /// Creates an [`AttachLeaseHost`] whose mutex belongs to `owner` (ADR 0148).
+    #[must_use]
+    pub(crate) fn owned(owner: StateOwner) -> Self {
+        Self {
+            state: Arc::new(Mutex::owned(AttachLeaseHostState::default(), owner)),
+        }
+    }
+
     /// Attaches the Browser host's outbound notification channel to the engine.
     pub(crate) fn attach_mirror(&self, outgoing: mpsc::Sender<wire::Line>) {
         self.state.lock().mirror = Some(outgoing);
@@ -285,27 +302,34 @@ impl AttachLeaseHost {
             return;
         };
         let mut state = self.state.lock();
-        if let Some(endpoint_id) = notice.cdp_endpoint_id {
-            if let Some(reason) = notice.end_reason {
-                if let Some(sender) = state.active.remove(&endpoint_id) {
-                    let _ = sender.send(AttachLeaseSignal::Ended(reason));
-                }
-            } else if let Some(remaining_ms) = notice.remaining_ms
-                && let Some(sender) = state.active.get(&endpoint_id)
-            {
-                let _ = sender.send(AttachLeaseSignal::Active {
-                    remaining: Duration::from_millis(remaining_ms),
-                });
+        match notice {
+            AttachLeaseNotice::Grant {
+                page_id,
+                work_item_id,
+                remaining_ms,
+            } => {
+                state
+                    .pending_grants
+                    .insert(page_id, (work_item_id, Duration::from_millis(remaining_ms)));
             }
-            return;
-        }
-        if let Some(page_id) = notice.page_id
-            && let Some(remaining_ms) = notice.remaining_ms
-        {
-            let work_item_id = notice.work_item_id.unwrap_or_default();
-            state
-                .pending_grants
-                .insert(page_id, (work_item_id, Duration::from_millis(remaining_ms)));
+            AttachLeaseNotice::Renew {
+                cdp_endpoint_id,
+                remaining_ms,
+            } => {
+                if let Some(sender) = state.active.get(&cdp_endpoint_id) {
+                    let _ = sender.send(AttachLeaseSignal::Active {
+                        remaining: Duration::from_millis(remaining_ms),
+                    });
+                }
+            }
+            AttachLeaseNotice::Cut {
+                cdp_endpoint_id,
+                end_reason,
+            } => {
+                if let Some(sender) = state.active.remove(&cdp_endpoint_id) {
+                    let _ = sender.send(AttachLeaseSignal::Ended(end_reason));
+                }
+            }
         }
     }
 
@@ -331,7 +355,12 @@ impl AttachLeaseHost {
 
     /// Reports a raw CDP attach cut back to the engine over `$/attach_cut`
     /// when running as a Browser host.
-    pub fn report_cut(&self, notice: &AttachCutNotice) {
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before the send completes removes the endpoint from
+    /// active tracking but may omit the `$/attach_cut` notification.
+    pub async fn report_cut(&self, notice: &AttachCutNotice) {
         let mirror = {
             let mut state = self.state.lock();
             state.active.remove(&notice.cdp_endpoint_id);
@@ -342,7 +371,7 @@ impl AttachLeaseHost {
                 ATTACH_CUT_NOTIFICATION,
                 &json!(notice),
             ));
-            let _ = outgoing.try_send(line);
+            let _ = outgoing.send(line).await;
         }
     }
 }
@@ -354,7 +383,9 @@ struct HostAttachCleanup {
 
 impl Drop for HostAttachCleanup {
     fn drop(&mut self) {
-        self.host.state.lock().active.remove(&self.endpoint);
+        if let Some(mut state) = self.host.state.lock_on_drop() {
+            state.active.remove(&self.endpoint);
+        }
     }
 }
 
@@ -364,67 +395,101 @@ mod tests {
 
     #[test]
     fn attach_lease_host_delivers_grant_renewal_cut_and_link_drop_unconfirmed() {
-        let host = AttachLeaseHost::default();
-        let (tx, mut rx) = mpsc::channel(8);
-        host.attach_mirror(tx);
+        goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let host = AttachLeaseHost::default();
+                let (tx, mut rx) = mpsc::channel(8);
+                host.attach_mirror(tx);
 
-        // Initial grant notification from engine -> Browser host.
-        host.receive_notice(
-            &json!({
-                "page_id": "p-1",
-                "work_item_id": "req-42",
-                "remaining_ms": 5000,
-            })
-            .to_string(),
-        );
-        let reservation = host
-            .take_grant("p-1", "p-1.lend-1")
-            .expect("pending grant must bind to endpoint");
-        assert_eq!(reservation.work_item_id, "req-42");
-        assert_eq!(
-            *reservation.signal.borrow(),
-            AttachLeaseSignal::Active {
-                remaining: Duration::from_millis(5000),
-            }
-        );
+                // Initial grant notification from engine -> Browser host.
+                host.receive_notice(
+                    &serde_json::to_string(&AttachLeaseNotice::Grant {
+                        page_id: "p-1".to_owned(),
+                        work_item_id: "req-42".to_owned(),
+                        remaining_ms: 5000,
+                    })
+                    .unwrap(),
+                );
+                let reservation = host
+                    .take_grant("p-1", "p-1.lend-1")
+                    .expect("pending grant must bind to endpoint");
+                assert_eq!(reservation.work_item_id, "req-42");
+                assert_eq!(
+                    *reservation.signal.borrow(),
+                    AttachLeaseSignal::Active {
+                        remaining: Duration::from_millis(5000),
+                    }
+                );
 
-        // Renewal delivers updated remaining lease time.
-        host.receive_notice(
-            &json!({
-                "cdp_endpoint_id": "p-1.lend-1",
-                "work_item_id": "req-42",
-                "remaining_ms": 9500,
-            })
-            .to_string(),
-        );
-        assert_eq!(
-            *reservation.signal.borrow(),
-            AttachLeaseSignal::Active {
-                remaining: Duration::from_millis(9500),
-            }
-        );
+                // Renewal delivers updated remaining lease time.
+                host.receive_notice(
+                    &serde_json::to_string(&AttachLeaseNotice::Renew {
+                        cdp_endpoint_id: "p-1.lend-1".to_owned(),
+                        remaining_ms: 9500,
+                    })
+                    .unwrap(),
+                );
+                assert_eq!(
+                    *reservation.signal.borrow(),
+                    AttachLeaseSignal::Active {
+                        remaining: Duration::from_millis(9500),
+                    }
+                );
 
-        // Link drop cuts every active attach with `unconfirmed`.
-        host.detach_mirror();
-        assert_eq!(
-            *reservation.signal.borrow(),
-            AttachLeaseSignal::Ended(AttachEndReason::Unconfirmed)
-        );
+                // Link drop cuts every active attach with `unconfirmed`.
+                host.detach_mirror();
+                assert_eq!(
+                    *reservation.signal.borrow(),
+                    AttachLeaseSignal::Ended(AttachEndReason::Unconfirmed)
+                );
 
-        // Cut report goes back over `$/attach_cut` when mirror is attached.
-        let (tx2, mut rx2) = mpsc::channel(8);
-        host.attach_mirror(tx2);
-        host.report_cut(&AttachCutNotice {
-            cdp_endpoint_id: "p-1.lend-1".to_owned(),
-            page_id: "p-1".to_owned(),
-            session_id: "s-1".to_owned(),
-            work_item_id: Some("req-42".to_owned()),
-            reason: "lease_lost".to_owned(),
+                // Cut report goes back over `$/attach_cut` when mirror is attached.
+                let (tx2, mut rx2) = mpsc::channel(8);
+                host.attach_mirror(tx2);
+                host.report_cut(&AttachCutNotice {
+                    cdp_endpoint_id: "p-1.lend-1".to_owned(),
+                    page_id: "p-1".to_owned(),
+                    session_id: "s-1".to_owned(),
+                    work_item_id: Some("req-42".to_owned()),
+                    reason: AttachCutReason::LeaseLost,
+                })
+                .await;
+                let raw = rx2.try_recv().expect("$/attach_cut must be sent");
+                let parsed: serde_json::Value = serde_json::from_slice(&raw.bytes).unwrap();
+                assert_eq!(parsed["method"], json!(ATTACH_CUT_NOTIFICATION));
+                assert_eq!(parsed["params"]["reason"], json!("lease_lost"));
+                assert!(rx.try_recv().is_err());
+            });
+    }
+
+    #[test]
+    fn host_attach_cleanup_drop_does_not_panic_on_interrupted_owner() {
+        let told = Arc::new(crate::sync::AtomicBool::new(false));
+        let told_flag = Arc::clone(&told);
+        let owner = StateOwner::new(move || {
+            told_flag.store(true, crate::sync::Ordering::SeqCst);
         });
-        let raw = rx2.try_recv().expect("$/attach_cut must be sent");
-        let parsed: serde_json::Value = serde_json::from_slice(&raw.bytes).unwrap();
-        assert_eq!(parsed["method"], json!(ATTACH_CUT_NOTIFICATION));
-        assert_eq!(parsed["params"]["reason"], json!("lease_lost"));
-        assert!(rx.try_recv().is_err());
+        let host = AttachLeaseHost::owned(owner);
+        host.receive_notice(
+            &serde_json::to_string(&AttachLeaseNotice::Grant {
+                page_id: "p-drop".to_owned(),
+                work_item_id: "req-99".to_owned(),
+                remaining_ms: 1000,
+            })
+            .unwrap(),
+        );
+        let reservation = host.take_grant("p-drop", "p-drop.lend-1").unwrap();
+        // Drop `reservation` while unwinding after `_guard` poisoned the mutex:
+        // `lock_on_drop` avoids a double-panic abort and notifies the StateOwner.
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _reservation = reservation;
+            let _guard = host.state.lock();
+            panic!("simulate panic while holding mutex");
+        }));
+        assert!(interrupted.is_err());
+        assert!(told.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

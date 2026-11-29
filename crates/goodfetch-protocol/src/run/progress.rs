@@ -89,6 +89,59 @@ pub struct RunProgress {
     pub kind_parts: Map<String, Value>,
 }
 
+/// Why a raw CDP attach (`page.lend()`) ended or was cut (ADR 0003).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachCutReason {
+    /// The work item's lease ran out before its attempt ended.
+    LeaseLost,
+    /// The work item's attempt ended and released its lease.
+    LeaseReleased,
+    /// The attach's cut could not be confirmed against the lease (for example,
+    /// a Browser host's link dropped or its fail-safe timer expired, or the
+    /// engine crashed while the attach was open).
+    Unconfirmed,
+    /// Closed explicitly by `cdp_endpoint.close` or normal listener shutdown.
+    Closed,
+    /// The browser hosting the lent page closed or received `Browser.close`.
+    BrowserClose,
+    /// The CDP client disconnected from the lending endpoint.
+    ClientDisconnected,
+    /// The lent page closed.
+    PageClosed,
+}
+
+impl AttachCutReason {
+    /// Wire, SQLite, and Audit log string form of this cut reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LeaseLost => "lease_lost",
+            Self::LeaseReleased => "lease_released",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Closed => "closed",
+            Self::BrowserClose => "browser_close",
+            Self::ClientDisconnected => "client_disconnected",
+            Self::PageClosed => "page_closed",
+        }
+    }
+
+    /// Parses a stored cut reason string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "lease_lost" => Some(Self::LeaseLost),
+            "lease_released" => Some(Self::LeaseReleased),
+            "unconfirmed" => Some(Self::Unconfirmed),
+            "closed" => Some(Self::Closed),
+            "browser_close" => Some(Self::BrowserClose),
+            "client_disconnected" => Some(Self::ClientDisconnected),
+            "page_closed" => Some(Self::PageClosed),
+            _ => None,
+        }
+    }
+}
+
 /// One raw CDP attach recorded in a Run's state (ADR 0003).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RawCdpAttachView {
@@ -110,7 +163,7 @@ pub struct RawCdpAttachView {
     /// `None` while still open under a live writer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub cut_reason: Option<String>,
+    pub cut_reason: Option<AttachCutReason>,
 }
 
 /// Whether an engine works a Run (ADR 0102).

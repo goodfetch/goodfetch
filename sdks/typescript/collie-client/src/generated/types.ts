@@ -233,6 +233,14 @@ export type ProductVersion = string;
  */
 export type Asked = true;
 /**
+ * Why a raw CDP attach (`page.lend()`) ended or was cut (ADR 0003).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AttachCutReason".
+ */
+export type AttachCutReason =
+  "lease_lost" | "lease_released" | "unconfirmed" | "closed" | "browser_close" | "client_disconnected" | "page_closed";
+/**
  * Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -11553,7 +11561,7 @@ export interface RawCdpAttachView {
    * `closed`, `browser_close`, `client_disconnected`, `page_closed`), or
    * `None` while still open under a live writer.
    */
-  cutReason?: string | null;
+  cutReason?: AttachCutReason | null;
   /**
    * The lent page ID.
    */

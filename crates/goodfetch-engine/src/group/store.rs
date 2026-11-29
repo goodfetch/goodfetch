@@ -65,6 +65,7 @@ const TABLES: &[&str] = &[
     "certificates",
     "replicated_stores",
     "pending_erasures",
+    "ledger_sequences",
     "retained_slices",
     "retained_charges",
     "retained_writebacks",
@@ -83,7 +84,8 @@ const STATEMENTS: &[&str] = &[
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS lead_epoch (
         only INTEGER PRIMARY KEY CHECK (only = 1),
-        highest INTEGER NOT NULL
+        highest INTEGER NOT NULL,
+        bound INTEGER NOT NULL DEFAULT 0
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS join_tokens (
         digest TEXT PRIMARY KEY,
@@ -123,12 +125,16 @@ const STATEMENTS: &[&str] = &[
         target TEXT NOT NULL,
         PRIMARY KEY (member, target)
     ) STRICT",
+    "CREATE TABLE IF NOT EXISTS ledger_sequences (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT
+    ) STRICT",
     "CREATE TABLE IF NOT EXISTS retained_slices (
-        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+        sequence INTEGER PRIMARY KEY,
         payload TEXT NOT NULL
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS retained_charges (
-        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sequence INTEGER NOT NULL,
         slice_id INTEGER NOT NULL,
         charged INTEGER NOT NULL
     ) STRICT",
@@ -483,7 +489,7 @@ fn enter(
             StoredTime(identity.renew_at),
         ])?;
     connection
-        .prepare_cached("INSERT INTO lead_epoch (only, highest) VALUES (1, ?1)")?
+        .prepare_cached("INSERT INTO lead_epoch (only, highest, bound) VALUES (1, ?1, ?1)")?
         .execute([stored(lead_epoch.get())?])?;
     Ok(())
 }
@@ -1113,15 +1119,22 @@ pub(crate) async fn restore_from_promotion(
                 ])?;
             connection
                 .prepare_cached(
-                    "INSERT INTO lead_epoch (only, highest) VALUES (1, ?1)
-                     ON CONFLICT (only) DO UPDATE SET highest = MAX(lead_epoch.highest, excluded.highest)",
+                    "INSERT INTO lead_epoch (only, highest, bound) VALUES (1, ?1, ?1)
+                     ON CONFLICT (only) DO UPDATE SET
+                         highest = MAX(lead_epoch.highest, excluded.highest),
+                         bound = MAX(lead_epoch.bound, excluded.bound)",
                 )?
                 .execute([stored(restore.new_epoch.get())?])?;
             connection
                 .prepare_cached("DELETE FROM members")?
                 .execute([])?;
             for member in &restore.members {
-                insert_member(connection, &member.name, &member.peer_address, member.joined_at)?;
+                insert_member(
+                    connection,
+                    &member.name,
+                    &member.peer_address,
+                    member.joined_at,
+                )?;
             }
             connection
                 .prepare_cached("DELETE FROM certificates")?
@@ -1212,46 +1225,82 @@ pub(crate) async fn demote_to_member(
             connection
                 .prepare_cached("UPDATE identity SET lead_name = ?1, lead_address = ?2")?
                 .execute(params![identity.lead_name, identity.lead_address])?;
-            let current: i64 = connection
-                .prepare_cached("SELECT highest FROM lead_epoch")?
-                .query_row([], |row| row.get(0))?;
+            let (current, bound): (i64, i64) = connection
+                .prepare_cached("SELECT highest, bound FROM lead_epoch")?
+                .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             let current = LeadEpoch::new(u64::try_from(current).unwrap_or(0));
+            let bound = LeadEpoch::new(u64::try_from(bound).unwrap_or(0));
             let final_epoch = match new_epoch {
-                Some(epoch) if epoch > current => {
-                    connection
-                        .prepare_cached("UPDATE lead_epoch SET highest = ?1")?
-                        .execute([stored(epoch.get())?])?;
-                    epoch
-                }
+                Some(epoch) if epoch > current => epoch,
                 _ => current,
             };
+            let new_bound = if identity.lead_name.is_empty() {
+                bound
+            } else {
+                bound.max(final_epoch)
+            };
+            if final_epoch > current || new_bound > bound {
+                connection
+                    .prepare_cached("UPDATE lead_epoch SET highest = ?1, bound = ?2")?
+                    .execute(params![
+                        stored(final_epoch.get())?,
+                        stored(new_bound.get())?,
+                    ])?;
+            }
             Ok(Some((identity, final_epoch, was_lead)))
         })
         .await
 }
 
+/// Outcome of an atomic [`switch_lead`] attempt.
+#[derive(Clone, Debug)]
+pub(crate) enum SwitchLeadOutcome {
+    /// This Daemon belongs to no Daemon group.
+    NotInGroup,
+    /// `new_epoch` was below the recorded epoch, or equal to the epoch at
+    /// which another Lead Daemon was already bound.
+    Stale(LeadEpochStaleDetails),
+    /// Lead pointer switched (or confirmed idempotently for the same lead at
+    /// the current epoch).
+    Switched { epoch: LeadEpoch, was_lead: bool },
+}
+
 /// Switches a Group member's Lead Daemon pointer to `(new_lead_name,
 /// new_lead_address)` and raises its durable `lead_epoch` to at least
-/// `new_epoch`. If this Daemon still held a former Lead Daemon's authority,
-/// that authority is dropped so it becomes an ordinary Group member (ADR 0055).
+/// `new_epoch`. Switching to a different `lead_name` requires `new_epoch` to
+/// be at least the highest seen `lead_epoch` and strictly higher than the
+/// epoch at which the current `lead_name` was bound; equal bound epoch is
+/// accepted only for idempotent retries naming the already-recorded Lead
+/// Daemon. If this Daemon still held a former Lead Daemon's authority, that
+/// authority is dropped so it becomes an ordinary Group member (ADR 0055).
 pub(crate) async fn switch_lead(
     store: &UserStore,
     new_lead_name: String,
     new_lead_address: String,
     new_epoch: LeadEpoch,
-) -> Result<Option<(KeptIdentity, LeadEpoch)>, UserStoreError> {
+) -> Result<SwitchLeadOutcome, UserStoreError> {
     store
         .write(move |connection| {
             let Some(mut identity) = kept_identity(connection)? else {
-                return Ok(None);
+                return Ok(SwitchLeadOutcome::NotInGroup);
             };
-            let current: i64 = connection
-                .prepare_cached("SELECT highest FROM lead_epoch")?
-                .query_row([], |row| row.get(0))?;
+            let (current, bound): (i64, i64) = connection
+                .prepare_cached("SELECT highest, bound FROM lead_epoch")?
+                .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             let current = LeadEpoch::new(u64::try_from(current).unwrap_or(0));
-            if new_epoch < current {
-                return Ok(Some((identity, current)));
+            let bound = LeadEpoch::new(u64::try_from(bound).unwrap_or(0));
+            if new_epoch < current
+                || new_epoch < bound
+                || (new_epoch == bound
+                    && !identity.lead_name.is_empty()
+                    && new_lead_name != identity.lead_name)
+            {
+                return Ok(SwitchLeadOutcome::Stale(LeadEpochStaleDetails {
+                    lead_epoch: new_epoch,
+                    highest_lead_epoch: current.max(bound),
+                }));
             }
+            let was_lead = identity.is_lead();
             if new_lead_name != identity.name {
                 connection
                     .prepare_cached("DELETE FROM authority")?
@@ -1275,18 +1324,65 @@ pub(crate) async fn switch_lead(
                 .prepare_cached("UPDATE identity SET lead_name = ?1, lead_address = ?2")?
                 .execute(params![identity.lead_name, identity.lead_address])?;
             let final_epoch = current.max(new_epoch);
-            if final_epoch > current {
+            let final_bound = bound.max(new_epoch);
+            if final_epoch > current || final_bound > bound {
                 connection
-                    .prepare_cached("UPDATE lead_epoch SET highest = ?1")?
-                    .execute([stored(final_epoch.get())?])?;
+                    .prepare_cached("UPDATE lead_epoch SET highest = ?1, bound = ?2")?
+                    .execute(params![
+                        stored(final_epoch.get())?,
+                        stored(final_bound.get())?,
+                    ])?;
             }
-            Ok(Some((identity, final_epoch)))
+            Ok(SwitchLeadOutcome::Switched {
+                epoch: final_epoch,
+                was_lead,
+            })
+        })
+        .await
+}
+
+fn allocate_ledger_sequence(connection: &Connection) -> rusqlite::Result<u64> {
+    connection
+        .prepare_cached("INSERT INTO ledger_sequences DEFAULT VALUES")?
+        .execute([])?;
+    let seq = connection.last_insert_rowid();
+    Ok(u64::try_from(seq).unwrap_or(0))
+}
+
+/// Allocates the next monotonic member-local ledger sequence for a
+/// `TakeSlice` or `GiveBack` RPC so the Lead Daemon's backup watermark stays
+/// in the member's own sequence space (ADR 0055).
+pub(crate) async fn next_ledger_sequence(store: &UserStore) -> Result<u64, UserStoreError> {
+    store.write(allocate_ledger_sequence).await
+}
+
+/// Durably retains a Slice taken by this Group member under member-assigned
+/// `sequence` until a covering Group backup is announced (ADR 0055).
+pub(crate) async fn record_retained_slice_at(
+    store: &UserStore,
+    sequence: u64,
+    slice: &BackupSlice,
+) -> Result<u64, UserStoreError> {
+    let payload = serde_json::to_string(slice).map_err(|error| UserStoreError::Sqlite {
+        path: std::path::PathBuf::from("group-store.sqlite"),
+        message: error.to_string(),
+    })?;
+    store
+        .write(move |connection| {
+            connection
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO retained_slices (sequence, payload) VALUES (?1, ?2)",
+                )?
+                .execute(params![stored(sequence)?, payload])?;
+            Ok(sequence)
         })
         .await
 }
 
 /// Durably retains a Slice taken by this Group member until a covering Group
-/// backup is announced (ADR 0055), returning its local sequence number.
+/// backup is announced (ADR 0055), allocating and returning its local ledger
+/// sequence number.
+#[cfg(test)]
 pub(crate) async fn record_retained_slice(
     store: &UserStore,
     slice: &BackupSlice,
@@ -1297,17 +1393,40 @@ pub(crate) async fn record_retained_slice(
     })?;
     store
         .write(move |connection| {
+            let seq = allocate_ledger_sequence(connection)?;
             connection
-                .prepare_cached("INSERT INTO retained_slices (payload) VALUES (?1)")?
-                .execute([payload])?;
-            let seq = connection.last_insert_rowid();
-            Ok(u64::try_from(seq).unwrap_or(0))
+                .prepare_cached("INSERT INTO retained_slices (sequence, payload) VALUES (?1, ?2)")?
+                .execute(params![stored(seq)?, payload])?;
+            Ok(seq)
+        })
+        .await
+}
+
+/// Durably retains one or more Slice charges/give-backs under member-assigned
+/// `sequence` until a covering Group backup is announced (ADR 0055).
+pub(crate) async fn record_retained_charges_at(
+    store: &UserStore,
+    sequence: u64,
+    charges: Vec<(i64, u64)>,
+) -> Result<u64, UserStoreError> {
+    store
+        .write(move |connection| {
+            let seq_stored = stored(sequence)?;
+            let mut stmt = connection.prepare_cached(
+                "INSERT INTO retained_charges (sequence, slice_id, charged) VALUES (?1, ?2, ?3)",
+            )?;
+            for (slice_id, charged) in charges {
+                stmt.execute(params![seq_stored, slice_id, stored(charged)?])?;
+            }
+            Ok(sequence)
         })
         .await
 }
 
 /// Durably retains a Slice charge/give-back made by this Group member until a
-/// covering Group backup is announced (ADR 0055), returning its local sequence.
+/// covering Group backup is announced (ADR 0055), allocating and returning its
+/// local ledger sequence.
+#[cfg(test)]
 pub(crate) async fn record_retained_charge(
     store: &UserStore,
     slice_id: i64,
@@ -1315,11 +1434,13 @@ pub(crate) async fn record_retained_charge(
 ) -> Result<u64, UserStoreError> {
     store
         .write(move |connection| {
+            let seq = allocate_ledger_sequence(connection)?;
             connection
-                .prepare_cached("INSERT INTO retained_charges (slice_id, charged) VALUES (?1, ?2)")?
-                .execute(params![slice_id, stored(charged)?])?;
-            let seq = connection.last_insert_rowid();
-            Ok(u64::try_from(seq).unwrap_or(0))
+                .prepare_cached(
+                    "INSERT INTO retained_charges (sequence, slice_id, charged) VALUES (?1, ?2, ?3)",
+                )?
+                .execute(params![stored(seq)?, slice_id, stored(charged)?])?;
+            Ok(seq)
         })
         .await
 }
@@ -1371,7 +1492,7 @@ pub(crate) async fn load_retained_state(
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let charges = connection
                 .prepare_cached(
-                    "SELECT sequence, slice_id, charged FROM retained_charges ORDER BY sequence",
+                    "SELECT sequence, slice_id, charged FROM retained_charges ORDER BY sequence, id",
                 )?
                 .query_map([], |row| {
                     Ok(RetainedChargeReport {

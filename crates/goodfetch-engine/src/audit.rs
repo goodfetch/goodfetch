@@ -638,13 +638,13 @@ impl AuditLog {
 
     /// Replaces this Audit log's entries and `member_progress` watermarks with
     /// the consistent snapshot from a Group backup during Lead Daemon
-    /// promotion (ADR 0055), keeping the hash chain intact and updating the
-    /// head file.
+    /// promotion (ADR 0055), verifying the hash chain and `expected_head`
+    /// before committing and updating the head file.
     ///
     /// # Errors
     ///
-    /// When the store or head file cannot be written, or the writer is not
-    /// running.
+    /// When the backup Audit chain or `expected_head` fails verification, the
+    /// store or head file cannot be written, or the writer is not running.
     ///
     /// # Cancel safety
     ///
@@ -652,10 +652,13 @@ impl AuditLog {
     pub async fn restore_from_backup(
         &self,
         entries: Vec<ExportedAuditEntry>,
+        expected_head: Option<goodfetch_protocol::group::BackupAuditHead>,
         member_progress: std::collections::BTreeMap<String, u64>,
     ) -> Result<(), AuditError> {
-        self.write(move |store, held| store.restore_from_backup(held, &entries, &member_progress))
-            .await
+        self.write(move |store, held| {
+            store.restore_from_backup(held, &entries, expected_head.as_ref(), &member_progress)
+        })
+        .await
     }
 }
 
@@ -887,15 +890,55 @@ impl Store {
     }
 
     /// Replaces `entries` and `member_progress` with a Group backup's
-    /// snapshot, dropping and recreating the append-only triggers inside one
-    /// IMMEDIATE transaction and refreshing the head file (ADR 0055).
+    /// snapshot after verifying every entry's SHA-256 hash chain and
+    /// `expected_head`, dropping and recreating the append-only triggers
+    /// inside one IMMEDIATE transaction and refreshing the head file
+    /// (ADR 0055).
     fn restore_from_backup(
         &self,
         held: &mut Held,
         entries: &[ExportedAuditEntry],
+        expected_head: Option<&goodfetch_protocol::group::BackupAuditHead>,
         member_progress: &std::collections::BTreeMap<String, u64>,
     ) -> Result<(), AuditError> {
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
+        let mut verified = Vec::with_capacity(entries.len());
+        let mut walk = Walk::new();
+        for item in entries {
+            let canonical =
+                serde_json_canonicalizer::to_string(&item.entry).map_err(|error| failed(&error))?;
+            walk.step(stored(item.entry.sequence), &canonical, &item.hash);
+            verified.push((item.entry.sequence, canonical, item.hash.as_str()));
+        }
+        let (_, _, first_broken) = walk.end();
+        if let Some(broken_at) = first_broken {
+            return Err(failed(&format!(
+                "backup Audit hash chain is broken at sequence {broken_at}"
+            )));
+        }
+        match (entries.last(), expected_head) {
+            (None, None) => {}
+            (None, Some(declared)) => {
+                return Err(failed(&format!(
+                    "backup declared Audit head at sequence {} with no Audit entries",
+                    declared.sequence
+                )));
+            }
+            (Some(last), None) => {
+                return Err(failed(&format!(
+                    "backup contains Audit entries through sequence {} but omitted audit_head",
+                    last.entry.sequence
+                )));
+            }
+            (Some(last), Some(declared)) => {
+                if declared.sequence != last.entry.sequence || declared.hash != last.hash {
+                    return Err(failed(&format!(
+                        "backup audit_head ({}:{}) does not match last verified entry ({}:{})",
+                        declared.sequence, declared.hash, last.entry.sequence, last.hash
+                    )));
+                }
+            }
+        }
         let connection = self.connection(&mut held.connection, &mut held.opened)?;
         let last_head = self.immediate(connection, |transaction| {
             let execute = |statement: &str, parameters: &[&dyn rusqlite::ToSql]| {
@@ -910,16 +953,11 @@ impl Store {
             execute(MEMBER_PROGRESS_SCHEMA, &[])?;
             execute("DELETE FROM member_progress", &[])?;
             let mut last = None;
-            for item in entries {
-                let canonical = serde_json_canonicalizer::to_string(&item.entry)
-                    .map_err(|error| failed(&error))?;
-                execute(
-                    INSERT,
-                    &[&stored(item.entry.sequence), &canonical, &item.hash],
-                )?;
+            for (sequence, canonical, hash) in &verified {
+                execute(INSERT, &[&stored(*sequence), canonical, hash])?;
                 last = Some(Head {
-                    sequence: item.entry.sequence,
-                    hash: item.hash.clone(),
+                    sequence: *sequence,
+                    hash: (*hash).to_owned(),
                 });
             }
             for (member, sequence) in member_progress {

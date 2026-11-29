@@ -276,7 +276,13 @@ pub fn contribution_with(
     let interception = Interception::with_blocks(Arc::clone(&blocks));
     let dialogs = Dialogs::default();
     let approvals = Approvals::default();
-    let remote = Arc::new(RemoteSessions::default());
+    let remote_handler_pages = Arc::clone(&handler_pages);
+    let remote = Arc::new(RemoteSessions::new(Arc::new(move |run_id, session_id| {
+        remote_handler_pages
+            .value(run_id, session_id)
+            .lease()
+            .cloned()
+    })));
     let identity_pins = pins.clone();
     let pages = Pages {
         sessions: Sessions::new(

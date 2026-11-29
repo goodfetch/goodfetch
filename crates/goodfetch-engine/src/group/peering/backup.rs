@@ -14,7 +14,7 @@ use goodfetch_protocol::group::{
     GROUP_MEMBER_RE_REPORT, GroupBackupDocument, GroupBackupTaken, LeadEpoch, NOT_IN_A_GROUP,
     PEER_PROTOCOL_VERSION, PeerBackupAnnouncedParams, PeerBackupAnnouncedResult,
     PeerLeadInfoParams, PeerLeadInfoResult, PeerMemberReReportParams, PeerMemberReReportResult,
-    PeerPromotionNotifyParams, PeerPromotionNotifyResult,
+    PeerPromotionNotifyParams, PeerPromotionNotifyResult, SavedIdentityWritebackReport,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::RunOwner;
@@ -28,7 +28,8 @@ use crate::group::backup::{
     write_backup_location,
 };
 use crate::group::errors::{group_re_reporting, internal, store_failed};
-use crate::group::{failure_line, result_line, store};
+use crate::group::store::SwitchLeadOutcome;
+use crate::group::{failure_line, result_line, stale, store};
 use crate::settings::get_or_default;
 use crate::sync::Mutex;
 use crate::tasks::TaskOwner;
@@ -142,15 +143,68 @@ impl Peering {
     }
 
     /// Retains a saved-identity write-back on this Group member until a
-    /// covering Group backup is announced (ADR 0055).
+    /// covering Group backup is announced and replicates it immediately to the
+    /// Lead Daemon so the member's `writeback_sequence` watermark advances
+    /// during normal operation (ADR 0055).
     pub(in crate::group) async fn retain_saved_identity_writeback(
         &self,
         name: String,
         sealed_record_base64: String,
     ) -> Result<u64, CallError> {
-        store::record_retained_writeback(&self.store, name, sealed_record_base64)
+        let _guard = self.writeback_lock.lock().await;
+        let sequence = store::record_retained_writeback(
+            &self.store,
+            name.clone(),
+            sealed_record_base64.clone(),
+        )
+        .await
+        .map_err(|error| store_failed(&error))?;
+        if let Ok(Some((kept, lead_epoch))) = store::identity(&self.store).await
+            && !kept.is_lead()
+            && !kept.lead_address.is_empty()
+        {
+            let params = PeerMemberReReportParams {
+                protocol_version: PEER_PROTOCOL_VERSION,
+                product: self.identity.product,
+                product_version: self.identity.product_version.clone(),
+                lead_epoch,
+                member: kept.name.clone(),
+                slices: Vec::new(),
+                charges: Vec::new(),
+                journaled_usage: Vec::new(),
+                audit_entries: Vec::new(),
+                control_state_snapshots: Vec::new(),
+                run_index_rows: Vec::new(),
+                writebacks: vec![SavedIdentityWritebackReport {
+                    sequence,
+                    name,
+                    sealed_record_base64,
+                }],
+                writeback_only: true,
+            };
+            match ask_lead::<PeerMemberReReportResult>(
+                &kept,
+                self.clock,
+                GROUP_MEMBER_RE_REPORT,
+                &params,
+            )
             .await
-            .map_err(|error| store_failed(&error))
+            {
+                Ok(reply) => {
+                    if reply.lead_epoch > lead_epoch {
+                        let _ = self.admit_epoch(reply.lead_epoch).await;
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        sequence,
+                        "could not replicate saved-identity write-back to Lead Daemon; retained locally"
+                    );
+                }
+            }
+        }
+        Ok(sequence)
     }
 
     /// Checks whether this Lead Daemon may grant a Usage ledger Slice right
@@ -464,21 +518,36 @@ impl Peering {
         params: PeerPromotionNotifyParams,
     ) -> Result<PeerPromotionNotifyResult, CallError> {
         let _ = presented_name(presented, &params.new_lead_name)?;
-        let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
-        let was_lead = store::identity(&self.store)
-            .await
-            .map_err(|error| store_failed(&error))?
-            .is_some_and(|(kept, _)| kept.is_lead());
-        let _ = store::switch_lead(
+        let (lead_epoch, was_lead) = match store::switch_lead(
             &self.store,
             params.new_lead_name.clone(),
             params.new_lead_address.clone(),
-            lead_epoch,
+            params.lead_epoch,
         )
         .await
-        .map_err(|error| store_failed(&error))?;
+        .map_err(|error| store_failed(&error))?
+        {
+            SwitchLeadOutcome::NotInGroup => {
+                return Err(CallError::new(&NOT_IN_A_GROUP, "Not in a group.", &()));
+            }
+            SwitchLeadOutcome::Stale(details) => {
+                let mut epochs = self.epochs.lock().await;
+                if details.highest_lead_epoch > epochs.highest() {
+                    let _ = epochs.admit(details.highest_lead_epoch);
+                }
+                return Err(stale(&details));
+            }
+            SwitchLeadOutcome::Switched { epoch, was_lead } => {
+                let mut epochs = self.epochs.lock().await;
+                if epoch > epochs.highest() {
+                    let _ = epochs.admit(epoch);
+                }
+                (epoch, was_lead)
+            }
+        };
         if was_lead {
             self.leadership.lock().demote();
+            self.swap_to_member_tasks().await;
             if let Some(engine) = &self.services.engine
                 && let Some(peering) = super::running(engine)
             {
@@ -548,8 +617,17 @@ impl Peering {
         let journaled_usage = if let Some(home) = self.services.home.clone() {
             let version = self.identity.product_version.clone();
             let now_ts = self.clock.timestamp().to_string();
-            self.run_blocking(move || scan_volume_journaled_usage(&home, &version, &now_ts))
-                .await
+            let readers = self
+                .services
+                .engine
+                .as_ref()
+                .and_then(crate::engine_context::EngineContext::runs_handle::<crate::runs::Runs>)
+                .map(|r| r.limit_scope_readers())
+                .unwrap_or_default();
+            self.run_blocking(move || {
+                scan_volume_journaled_usage(&home, &version, &now_ts, &readers)
+            })
+            .await
         } else {
             Vec::new()
         };
@@ -567,6 +645,7 @@ impl Peering {
             control_state_snapshots,
             run_index_rows,
             writebacks: retained.writebacks,
+            writeback_only: false,
         };
         let reply: PeerMemberReReportResult =
             ask_lead(&kept, self.clock, GROUP_MEMBER_RE_REPORT, &params).await?;
@@ -682,10 +761,12 @@ impl Peering {
             }
         }
 
-        let accepted_writebacks = u64::try_from(params.writebacks.len()).unwrap_or(0);
-        if !params.writebacks.is_empty()
-            && let Some(engine) = &self.services.engine
-        {
+        let mut accepted_writebacks = 0_u64;
+        let mut max_wb_seq = 0_u64;
+        if !params.writebacks.is_empty() {
+            let engine = self.services.engine.as_ref().ok_or_else(|| {
+                internal(&"no engine context wired for saved-identity writebacks")
+            })?;
             let records: Vec<goodfetch_protocol::group::BackupSavedIdentity> = params
                 .writebacks
                 .iter()
@@ -694,20 +775,19 @@ impl Peering {
                     sealed_record_base64: wb.sealed_record_base64.clone(),
                 })
                 .collect();
-            if let Err(error) = engine
+            engine
                 .saved_identities()
                 .restore_from_backup(&records)
                 .await
-            {
-                tracing::warn!(%error, "failed to apply re-reported saved-identity writebacks");
-            }
+                .map_err(|error| internal(&error))?;
+            accepted_writebacks = u64::try_from(params.writebacks.len()).unwrap_or(0);
+            max_wb_seq = params
+                .writebacks
+                .iter()
+                .map(|wb| wb.sequence)
+                .max()
+                .unwrap_or(0);
         }
-        let max_wb_seq = params
-            .writebacks
-            .iter()
-            .map(|wb| wb.sequence)
-            .max()
-            .unwrap_or(0);
         let _ = store::advance_member_watermark(
             &self.store,
             member.as_str().to_owned(),
@@ -719,7 +799,11 @@ impl Peering {
         )
         .await;
 
-        let re_reporting_complete = self.re_reporting.mark_reported(member.as_str());
+        let re_reporting_complete = if params.writeback_only {
+            self.re_reporting.snapshot().0
+        } else {
+            self.re_reporting.mark_reported(member.as_str())
+        };
 
         Ok(PeerMemberReReportResult {
             protocol_version: settled,
@@ -777,13 +861,29 @@ impl Peering {
             return;
         }
         let (new_lead_name, new_lead_address) = (info.lead_name, info.lead_address);
-        if let Err(error) =
-            store::switch_lead(&self.store, new_lead_name, new_lead_address, higher_epoch).await
+        let target_epoch = info.lead_epoch.max(higher_epoch);
+        match store::demote_to_member(
+            &self.store,
+            Some(new_lead_name),
+            Some(new_lead_address),
+            Some(target_epoch),
+        )
+        .await
         {
-            tracing::warn!(%error, "could not demote fenced former Lead Daemon in group store");
-            return;
+            Ok(Some((_, epoch, _))) => {
+                let mut epochs = self.epochs.lock().await;
+                if epoch > epochs.highest() {
+                    let _ = epochs.admit(epoch);
+                }
+            }
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "could not demote fenced former Lead Daemon in group store");
+                return;
+            }
         }
         self.leadership.lock().demote();
+        self.swap_to_member_tasks().await;
         if let Some(engine) = &self.services.engine
             && let Some(peering) = super::running(engine)
         {

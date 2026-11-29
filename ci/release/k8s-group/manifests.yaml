@@ -88,10 +88,29 @@ spec:
         goodfetch.io/lead: "goodfetch-group-0"
     spec:
       serviceAccountName: goodfetch-group
+      securityContext:
+        fsGroup: 10001
       terminationGracePeriodSeconds: 15
+      initContainers:
+        - name: prepare-volumes
+          image: __GOODFETCH_IMAGE__
+          imagePullPolicy: Never
+          securityContext:
+            runAsUser: 0
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              mkdir -p /home/goodfetch/.goodfetch/0.1 /var/lib/goodfetch-backups
+              chown 10001:10001 /home/goodfetch/.goodfetch /home/goodfetch/.goodfetch/0.1 /var/lib/goodfetch-backups
+          volumeMounts:
+            - name: goodfetch-home
+              mountPath: /home/goodfetch/.goodfetch
+            - name: backup-share
+              mountPath: /var/lib/goodfetch-backups
       containers:
         - name: daemon
-          image: goodfetch/collie:deploy-smoke
+          image: __GOODFETCH_IMAGE__
           imagePullPolicy: Never
           command: ["goodfetch-collie", "daemon", "run"]
           ports:
@@ -111,11 +130,18 @@ spec:
             - name: GROUP_BACKUP_KEK
               value: "kind-release-test-synthetic-kek-not-a-secret"
           volumeMounts:
+            - name: goodfetch-home
+              mountPath: /home/goodfetch/.goodfetch
             - name: join-token
               mountPath: /var/run/secrets/goodfetch-group
               readOnly: true
             - name: config
-              mountPath: /home/goodfetch/.config/goodfetch
+              mountPath: /home/goodfetch/.goodfetch/0.1/configuration.toml
+              subPath: configuration.toml
+              readOnly: true
+            - name: config
+              mountPath: /home/goodfetch/.goodfetch/0.1/operator-policy.toml
+              subPath: operator-policy.toml
               readOnly: true
             - name: backup-share
               mountPath: /var/lib/goodfetch-backups
@@ -134,6 +160,14 @@ spec:
           hostPath:
             path: /tmp/goodfetch-group-backups
             type: DirectoryOrCreate
+  volumeClaimTemplates:
+    - metadata:
+        name: goodfetch-home
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -141,9 +175,16 @@ metadata:
   name: goodfetch-group-config
   namespace: default
 data:
-  configuration.toml: |
+  operator-policy.toml: |
+    version = "0.1"
+
     [settings.politeness]
     sharing = "per_daemon"
+
+    [settings.run_state]
+    key_reference = "env:GROUP_BACKUP_KEK"
+  configuration.toml: |
+    version = "0.1"
 
     [settings.run_state]
     key_reference = "env:GROUP_BACKUP_KEK"

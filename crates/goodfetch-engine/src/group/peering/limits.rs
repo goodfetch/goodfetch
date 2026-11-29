@@ -1,6 +1,10 @@
 //! Group-wide Usage ledger slices, local *group redirect* server, heartbeat
 //! renewal, Lead Daemon reachability metric/event and 10-minute token check
 //! cache (ADRs 0041 and 0055, issue 258).
+//!
+//! Size: one concern, the Group member / Lead Daemon Usage ledger RPC bridge
+//! and its machine-local redirect server, kept together so Slice sequencing,
+//! retained watermark updates, and redirect forwarding stay in sync.
 #![expect(
     clippy::disallowed_types,
     reason = "machine-local redirect endpoint binds 127.0.0.1:0 for Attached engines on the same host (ADR 0060)"
@@ -14,8 +18,8 @@ use std::time::{Duration, SystemTime};
 use data_encoding::HEXLOWER;
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
-    BackupMemberWatermark, BackupSlice, GROUP_LEAD_REACHABILITY_CHANGED, GROUP_LEDGER,
-    GROUP_REDIRECT_FORMAT_VERSION, GROUP_TOKEN_CHECK, GroupLeadReachabilityChanged,
+    BackupMemberWatermark, BackupSlice, BackupSliceState, GROUP_LEAD_REACHABILITY_CHANGED,
+    GROUP_LEDGER, GROUP_REDIRECT_FORMAT_VERSION, GROUP_TOKEN_CHECK, GroupLeadReachabilityChanged,
     GroupRedirectRow, LEAD_UNREACHABLE, PEER_PROTOCOL_VERSION, PeerLedgerAction, PeerLedgerParams,
     PeerLedgerReply, PeerLedgerResult, PeerTokenCheckParams, PeerTokenCheckResult, RedirectAction,
     RedirectConfig, RedirectReply, RedirectRequest, WireSlice, WireStoredLimit,
@@ -391,14 +395,19 @@ impl Peering {
             self.require_confirmed_lead()?
         };
         let member = presented_name(presented, &params.member)?;
+        let member_sequence = params.member_sequence;
         let reply = self.execute_local_ledger_action(params.action).await?;
-        if let PeerLedgerReply::Slice { slice: Some(ref s) } = reply {
+        let advance_ledger = matches!(
+            reply,
+            PeerLedgerReply::Slice { slice: Some(_) } | PeerLedgerReply::GivenBack
+        );
+        if advance_ledger && let Some(ledger_sequence) = member_sequence {
             let _ = store::advance_member_watermark(
                 &self.store,
                 member.as_str().to_owned(),
                 BackupMemberWatermark {
                     audit_sequence: 0,
-                    ledger_sequence: u64::try_from(s.id).unwrap_or(0),
+                    ledger_sequence,
                     writeback_sequence: 0,
                 },
             )
@@ -507,6 +516,24 @@ impl Peering {
             }
             return self.execute_local_ledger_action(action).await;
         }
+        let needs_sequence = matches!(
+            action,
+            PeerLedgerAction::TakeSlice { .. } | PeerLedgerAction::GiveBack { .. }
+        );
+        let _mutation_guard = if needs_sequence {
+            Some(self.ledger_mutation_lock.lock().await)
+        } else {
+            None
+        };
+        let member_sequence = if needs_sequence {
+            Some(
+                store::next_ledger_sequence(&self.store)
+                    .await
+                    .map_err(|error| store_failed(&error))?,
+            )
+        } else {
+            None
+        };
         let lead_epoch = self.highest_epoch().await;
         let params = PeerLedgerParams {
             protocol_version: PEER_PROTOCOL_VERSION,
@@ -514,6 +541,7 @@ impl Peering {
             product_version: self.identity.product_version.clone(),
             lead_epoch,
             member: self.name.clone(),
+            member_sequence,
             action: action.clone(),
         };
         match ask_lead::<PeerLedgerResult>(&kept, self.clock, GROUP_LEDGER, &params).await {
@@ -522,7 +550,8 @@ impl Peering {
                     let _ = self.admit_epoch(answered.lead_epoch).await;
                 }
                 self.report_lead_reachable(true, None).await;
-                self.retain_ledger_outcome(&action, &answered.reply).await;
+                self.retain_ledger_outcome(member_sequence, &action, &answered.reply)
+                    .await;
                 Ok(answered.reply)
             }
             Err(error) => {
@@ -542,7 +571,15 @@ impl Peering {
 
     /// Durably retains Slices and charges taken/returned by this non-lead
     /// Group member until a covering Group backup is announced (ADR 0055).
-    async fn retain_ledger_outcome(&self, action: &PeerLedgerAction, reply: &PeerLedgerReply) {
+    async fn retain_ledger_outcome(
+        &self,
+        member_sequence: Option<u64>,
+        action: &PeerLedgerAction,
+        reply: &PeerLedgerReply,
+    ) {
+        let Some(sequence) = member_sequence else {
+            return;
+        };
         match (action, reply) {
             (
                 PeerLedgerAction::TakeSlice {
@@ -570,15 +607,16 @@ impl Peering {
                     run_folder: holder.folder.clone(),
                     size: wire.size,
                     charged: None,
-                    state: "held".to_owned(),
+                    state: BackupSliceState::Held,
                     taken_at: at.clone(),
                 };
-                let _ = store::record_retained_slice(&self.store, &retained).await;
+                let _ = store::record_retained_slice_at(&self.store, sequence, &retained).await;
             }
-            (PeerLedgerAction::GiveBack { used }, PeerLedgerReply::GivenBack) => {
-                for &(slice_id, charged) in used {
-                    let _ = store::record_retained_charge(&self.store, slice_id, charged).await;
-                }
+            (PeerLedgerAction::GiveBack { used }, PeerLedgerReply::GivenBack)
+                if !used.is_empty() =>
+            {
+                let _ =
+                    store::record_retained_charges_at(&self.store, sequence, used.clone()).await;
             }
             _ => {}
         }

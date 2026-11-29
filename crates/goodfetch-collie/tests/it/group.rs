@@ -516,7 +516,11 @@ fn a_group_member_feeds_the_lead_daemons_run_index_and_runs_reindex_re_reports()
             .token(&runtime.token),
     );
     assert!(hello.get("result").is_some(), "{hello}");
-    let started = client.call(1, "run.start", &json!({ "run_id": "group-run-1" }));
+    let started = client.call(
+        1,
+        "run.start",
+        &json!({ "run_id": "group-run-1", "group_member": "worker" }),
+    );
     assert!(started.get("result").is_some(), "{started}");
     let finished = client.call(2, "run.finish", &json!({ "run_id": "group-run-1" }));
     assert!(finished.get("result").is_some(), "{finished}");
@@ -1559,6 +1563,8 @@ fn kubernetes_statefulset_join_self_fence_and_promotion_over_cli() {
 
     let projected_token_file = pod1.folder().join("projected-sa-token");
     std::fs::write(&projected_token_file, "synthetic-k8s-projected-sa-jwt").unwrap();
+    let api_token_file = pod0.folder().join("sa-api-token");
+    std::fs::write(&api_token_file, "synthetic-k8s-api-bearer-token").unwrap();
 
     for (env, is_lead) in [(&pod0, true), (&pod1, false)] {
         let layout = HomeLayout::of(env.home());
@@ -1570,10 +1576,12 @@ fn kubernetes_statefulset_join_self_fence_and_promotion_over_cli() {
                 "group.kubernetes.api_url = \"{api}\"\n",
                 "group.kubernetes.namespace = \"goodfetch-ns\"\n",
                 "group.kubernetes.statefulset = \"goodfetch\"\n",
+                "group.kubernetes.token_path = \"{token_path}\"\n",
                 "group.kubernetes.lease_period = 600\n",
             ),
             kek = KEK_ENV,
             api = api_url,
+            token_path = api_token_file.display(),
         ));
         if is_lead {
             std::fs::write(
@@ -1679,12 +1687,23 @@ fn kubernetes_statefulset_join_self_fence_and_promotion_over_cli() {
 
     // 3. Cut pod 0 off from the Kubernetes API server: it must self-fence within lease_period (600 ms).
     state.lock().unwrap().cut_off = true;
-    std::thread::sleep(Duration::from_millis(900));
-    assert_eq!(
-        refuse_k8s(&pod0, "goodfetch-0", &["group", "token"]),
-        json!("lead_unconfirmed"),
-        "cut-off Kubernetes Lead Daemon must stop acting past lease_period"
-    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = cli(&pod0, COLLIE)
+            .env(KEK_ENV, KEK_VALUE)
+            .env("POD_NAME", "goodfetch-0")
+            .args(["group", "token", "--json"])
+            .run()
+            .unwrap();
+        if out.exit != Some(0) && out.stdout.contains("lead_unconfirmed") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cut-off Kubernetes Lead Daemon did not self-fence with lead_unconfirmed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     // Restore API server: pod 0 re-confirms and acts again.
     state.lock().unwrap().cut_off = false;

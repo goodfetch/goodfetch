@@ -222,6 +222,19 @@ pub(super) struct Peering {
     /// Active authenticated peer links by ID, so revoking a Group member
     /// immediately closes its existing open link(s) (ADR 0055, issue 670).
     active_links: Mutex<ActiveLinks>,
+    /// Serializes `TakeSlice` / `GiveBack` member RPCs so member-assigned
+    /// ledger sequences commit on the Lead Daemon in strict monotonic order
+    /// (ADR 0055).
+    ledger_mutation_lock: AsyncMutex<()>,
+    /// Serializes saved-identity write-backs so member-assigned writeback
+    /// sequences commit on the Lead Daemon in strict monotonic order.
+    writeback_lock: AsyncMutex<()>,
+    /// Parent `daemon group` task starter, set at `peering::start_with_mode` so
+    /// in-place demotion can swap role tasks without stopping the peer link.
+    group_owner: std::sync::OnceLock<crate::tasks::TaskStarter>,
+    /// Child task owner holding role-specific background tasks (lead tasks vs
+    /// member tasks), swapped atomically on in-place demotion (ADR 0055).
+    role_tasks: Mutex<Option<TaskOwner>>,
     /// Engine services (settings, Run index, endpoint refusals, ledger, cache).
     services: PeerServices,
     /// Weak self-handle set once at `peering::start` so membership hooks can
@@ -379,10 +392,6 @@ pub(super) async fn start(
     clippy::too_many_arguments,
     reason = "peer listener startup takes identity, store, listener, epoch, member roster, and promotion gate"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "wires peer listener services, ledger authority, and background tasks in one startup sequence"
-)]
 pub(super) async fn start_with_mode(
     engine: &EngineContext,
     identity: Identity,
@@ -460,53 +469,64 @@ pub(super) async fn start_with_mode(
     if k8s_lead {
         let _ = peering.confirm_kubernetes_once().await;
     }
+    let _ = peering.group_owner.set(group.clone());
+    let role_tasks = group.part("role tasks");
     if k8s_lead {
-        group.spawn(confirmation::confirm_kubernetes(
+        role_tasks.spawn(confirmation::confirm_kubernetes(
             Arc::clone(&peering),
-            group.part("kubernetes lead lease"),
+            role_tasks.part("kubernetes lead lease"),
         ));
     } else if peering.is_unconfirmed() || peering.needs_previous_majority() {
-        group.spawn(confirmation::confirm_majority(
+        role_tasks.spawn(confirmation::confirm_majority(
             Arc::clone(&peering),
-            group.part("lead confirmation"),
+            role_tasks.part("lead confirmation"),
         ));
     }
     if kept.is_lead() {
-        group.spawn(control_state::replicate_control_state(
+        role_tasks.spawn(control_state::replicate_control_state(
             Arc::clone(&peering),
-            group.part("control state replication"),
+            role_tasks.part("control state replication"),
         ));
-        group.spawn(erasure::retry_pending_erasures(
+        role_tasks.spawn(erasure::retry_pending_erasures(
             Arc::clone(&peering),
-            group.part("group erasure retries"),
+            role_tasks.part("group erasure retries"),
         ));
-        group.spawn(backup::backup_periodically(
+        role_tasks.spawn(backup::backup_periodically(
             Arc::clone(&peering),
-            group.part("group backups"),
+            role_tasks.part("group backups"),
         ));
     } else {
-        group.spawn(run_index::feed_run_index(
-            Arc::clone(&peering),
-            group.part("run index feed"),
-        ));
-        group.spawn(audit::feed_audit_log(
-            Arc::clone(&peering),
-            group.part("audit log feed"),
-        ));
-        group.spawn(control_state::sync_control_state(
-            Arc::clone(&peering),
-            group.part("control state sync"),
-        ));
-        if let Some(hold) = erasure_sync_hold {
-            group.spawn(erasure::sync_pending_erasures(
-                Arc::clone(&peering),
-                hold,
-                group.part("group erasure sync"),
-            ));
-        }
+        spawn_member_role_tasks(&peering, &role_tasks, erasure_sync_hold);
     }
+    *peering.role_tasks.lock() = Some(role_tasks);
     engine.hold_peer_link(group, peering);
     Ok(())
+}
+
+fn spawn_member_role_tasks(
+    peering: &Arc<Peering>,
+    role_tasks: &TaskOwner,
+    erasure_sync_hold: Option<crate::response_cache::ErasureSyncHold>,
+) {
+    role_tasks.spawn(run_index::feed_run_index(
+        Arc::clone(peering),
+        role_tasks.part("run index feed"),
+    ));
+    role_tasks.spawn(audit::feed_audit_log(
+        Arc::clone(peering),
+        role_tasks.part("audit log feed"),
+    ));
+    role_tasks.spawn(control_state::sync_control_state(
+        Arc::clone(peering),
+        role_tasks.part("control state sync"),
+    ));
+    if let Some(hold) = erasure_sync_hold {
+        role_tasks.spawn(erasure::sync_pending_erasures(
+            Arc::clone(peering),
+            hold,
+            role_tasks.part("group erasure sync"),
+        ));
+    }
 }
 
 /// The running peer link state on `engine`, if this Daemon is currently in a
@@ -1077,9 +1097,51 @@ impl Peering {
                 || Mutex::new(ActiveLinks::default()),
                 |owner| Mutex::owned(ActiveLinks::default(), owner.state_owner()),
             ),
+            ledger_mutation_lock: AsyncMutex::new(()),
+            writeback_lock: AsyncMutex::new(()),
+            group_owner: std::sync::OnceLock::new(),
+            role_tasks: Mutex::new(None),
             services,
             self_peer: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Stops Lead Daemon background tasks (`replicate_control_state`,
+    /// `retry_pending_erasures`, `backup_periodically`, confirmation loops)
+    /// and starts ordinary Group member background tasks (`feed_run_index`,
+    /// `feed_audit_log`, `sync_control_state`, and `sync_pending_erasures` if
+    /// needed) under the parent `daemon group` owner without tearing down the
+    /// live peer listener (ADR 0055).
+    pub(super) async fn swap_to_member_tasks(&self) {
+        let Some(group) = self.group_owner.get().cloned() else {
+            return;
+        };
+        let Some(peering) = self.self_peer.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let old = self.role_tasks.lock().take();
+        if let Some(old_tasks) = old {
+            old_tasks.token().cancel();
+            group.spawn(async move {
+                old_tasks.stop().await;
+            });
+        }
+        let erasure_sync_hold = if let Err(error) = peering.sync_pending_erasures_once().await {
+            tracing::warn!(
+                %error,
+                "post-demotion group erasure sync deferred; retrying in background"
+            );
+            peering
+                .services
+                .engine
+                .as_ref()
+                .map(|engine| engine.response_cache().hold_reads_until_erasure_sync())
+        } else {
+            None
+        };
+        let member_tasks = group.part("role tasks");
+        spawn_member_role_tasks(&peering, &member_tasks, erasure_sync_hold);
+        *self.role_tasks.lock() = Some(member_tasks);
     }
 
     /// This Group member's name.
@@ -1670,7 +1732,8 @@ impl Peering {
                     &(),
                 ));
             };
-            k8s.verify_pod_join(k8s_token.expose(), name.as_str())
+            let projected = secrecy::SecretString::from(k8s_token.expose().to_owned());
+            k8s.verify_pod_join(&projected, name.as_str())
                 .await
                 .map_err(|error| CallError::new(&JOIN_TOKEN_REFUSED, error.to_string(), &()))?;
             store::admit_kubernetes(&self.store, joining, now)

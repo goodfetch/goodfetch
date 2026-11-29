@@ -12,7 +12,7 @@ use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::audit::{Actor, LENT_PAGE_ATTACHED, LENT_PAGE_ENDED};
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::lend::{
-    CDP_ENDPOINT_CLOSE, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointId,
+    AttachCutReason, CDP_ENDPOINT_CLOSE, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointId,
     CdpEndpointOpened, PAGE_LEND, PageLendParams,
 };
 use serde_json::json;
@@ -96,7 +96,9 @@ pub(super) fn with_lend_handlers(contribution: Contribution, pages: &Pages) -> C
             move |params: CdpEndpointCloseParams, context: CallContext| {
                 let pages = closing.clone();
                 in_call((CDP_ENDPOINT_CLOSE.name, context.form()), async move {
-                    Ok(pages.close_lend(&params.cdp_endpoint_id, "closed").await)
+                    Ok(pages
+                        .close_lend(&params.cdp_endpoint_id, AttachCutReason::Closed)
+                        .await)
                 })
             },
         ))
@@ -247,7 +249,7 @@ impl Pages {
         let cleanup_pages = self.clone();
         let cleanup_id = cdp_endpoint_id.clone();
         let cleanup_owner = page.owner.clone();
-        let on_end: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(move |reason| {
+        let on_end: Arc<dyn Fn(AttachCutReason) + Send + Sync> = Arc::new(move |reason| {
             let pages = cleanup_pages.clone();
             let id = cleanup_id.clone();
             cleanup_owner.tasks().spawn(async move {
@@ -316,7 +318,9 @@ impl Pages {
             let reason = lease
                 .as_ref()
                 .and_then(|l| l.check().err())
-                .map_or("page_closed", |ended| ended.as_attach_reason().as_str());
+                .map_or(AttachCutReason::PageClosed, |ended| {
+                    AttachCutReason::from(ended.as_attach_reason())
+                });
             watch_pages.close_lend(&cdp_endpoint_id, reason).await;
         });
     }
@@ -325,7 +329,7 @@ impl Pages {
     /// records the cut in Run state and the Audit log (and reports back over
     /// `$/attach_cut` when running as a Browser host), releases guards and
     /// Session reservation, and returns the Session to `Open`.
-    async fn close_lend(&self, id: &CdpEndpointId, reason: &str) -> CdpEndpointClosed {
+    async fn close_lend(&self, id: &CdpEndpointId, reason: AttachCutReason) -> CdpEndpointClosed {
         let Some(open) = self.lends.remove(id) else {
             return CdpEndpointClosed {};
         };
@@ -351,8 +355,9 @@ impl Pages {
                 page_id: open.page_id.0.clone(),
                 session_id: open.page.session.0.clone(),
                 work_item_id: open.work_item_id.clone(),
-                reason: reason.to_owned(),
-            });
+                reason,
+            })
+            .await;
         trace::provenance(
             &open.page.run.trace,
             json!({
@@ -361,7 +366,7 @@ impl Pages {
                 "session_id": open.page.session,
                 "cdp_endpoint_id": open.id,
                 "work_item_id": open.work_item_id,
-                "reason": reason,
+                "reason": reason.as_str(),
             }),
         )
         .await;
@@ -397,16 +402,19 @@ async fn record_open_in_run_state(
         .await;
 }
 
-async fn record_cut_in_run_state(page: &OpenPage, cdp_endpoint_id: &CdpEndpointId, reason: &str) {
+async fn record_cut_in_run_state(
+    page: &OpenPage,
+    cdp_endpoint_id: &CdpEndpointId,
+    reason: AttachCutReason,
+) {
     let attach_id = cdp_endpoint_id.0.clone();
-    let reason = reason.to_owned();
     let cut_at = page.clock.wall();
     let _ = page
         .run
         .state
         .write(move |conn| {
             goodfetch_engine::run_state::raw_cdp_attaches::record_cut(
-                conn, &attach_id, &reason, cut_at,
+                conn, &attach_id, reason, cut_at,
             )
         })
         .await;
@@ -444,13 +452,13 @@ async fn record_lend_end_audit(
     page_id: &PageId,
     cdp_endpoint_id: &CdpEndpointId,
     work_item_id: Option<&str>,
-    reason: &str,
+    reason: AttachCutReason,
 ) {
     let mut details = json!({
         "page_id": page_id,
         "session_id": page.session,
         "cdp_endpoint_id": cdp_endpoint_id,
-        "reason": reason,
+        "reason": reason.as_str(),
     });
     if let Some(wid) = work_item_id
         && let Some(obj) = details.as_object_mut()

@@ -404,13 +404,19 @@ pub(super) async fn retry_pending_erasures(peering: Arc<Peering>, owner: TaskOwn
 /// Retries pulling pending erasures on a non-lead Group member when the Lead
 /// Daemon was unreachable during startup.
 pub(super) async fn sync_pending_erasures(peering: Arc<Peering>, owner: TaskOwner) {
-    loop {
-        tokio::select! {
-            () = owner.token().cancelled() => return,
-            () = peering.clock.sleep(ERASURE_RETRY_INTERVAL) => {}
-        }
-        if peering.sync_pending_erasures_once().await.is_ok() {
-            return;
+    peering.run_sync_pending_erasures(owner).await;
+}
+
+impl Peering {
+    async fn run_sync_pending_erasures(self: Arc<Self>, owner: TaskOwner) {
+        loop {
+            tokio::select! {
+                () = owner.token().cancelled() => return,
+                () = self.clock.sleep(ERASURE_RETRY_INTERVAL) => {}
+            }
+            if self.sync_pending_erasures_once().await.is_ok() {
+                return;
+            }
         }
     }
 }

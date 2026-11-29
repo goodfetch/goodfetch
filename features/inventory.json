@@ -1750,7 +1750,7 @@
     {
       "id": "error:browser_borrowed",
       "kind": "error",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [

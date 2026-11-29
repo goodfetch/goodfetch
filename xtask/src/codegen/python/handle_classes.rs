@@ -538,6 +538,11 @@ fn build(signature: &Signature, local: &str, text: &mut String) -> String {
     if signature.optional.is_empty() {
         return signature.construct.clone();
     }
+    let local = if signature.optional.iter().any(|opt| opt.name == local) {
+        format!("_{local}")
+    } else {
+        local.to_owned()
+    };
     let _ = writeln!(text, "        {local} = {}", signature.construct);
     for Optional {
         name,
@@ -551,7 +556,7 @@ fn build(signature: &Signature, local: &str, text: &mut String) -> String {
         }
         let _ = writeln!(text, "            {local}.{name} = {passed}");
     }
-    local.to_owned()
+    local
 }
 
 /// The description of `member`'s docstring: its operation's, then the

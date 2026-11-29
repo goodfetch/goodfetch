@@ -992,10 +992,10 @@ class AsyncCDPSession(AsyncHandle):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("cdp_session.send")
-        params = models.CdpSessionSendParams(cdp_session_id=self._host.id, method=method)
+        _params = models.CdpSessionSendParams(cdp_session_id=self._host.id, method=method)
         if not isinstance(params, NotGiven):
-            params.params = params
-        return result_of(models.CdpSessionAnswer, await self._host.call("cdp_session.send", params)).result
+            _params.params = params
+        return result_of(models.CdpSessionAnswer, await self._host.call("cdp_session.send", _params)).result
 
 
 class Run(Handle):
@@ -1950,7 +1950,7 @@ class CDPSession(Handle):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("cdp_session.send")
-        params = models.CdpSessionSendParams(cdp_session_id=self._host.id, method=method)
+        _params = models.CdpSessionSendParams(cdp_session_id=self._host.id, method=method)
         if not isinstance(params, NotGiven):
-            params.params = params
-        return result_of(models.CdpSessionAnswer, self._host.call("cdp_session.send", params)).result
+            _params.params = params
+        return result_of(models.CdpSessionAnswer, self._host.call("cdp_session.send", _params)).result

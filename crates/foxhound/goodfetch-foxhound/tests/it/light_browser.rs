@@ -974,3 +974,76 @@ fn the_light_browser_bridge_applies_per_host_tls_exceptions_pins_and_client_cert
         )
     );
 }
+
+/// Crawling `tiers.test/cross-host-refused` on `light_browser` drives the
+/// real Lightpanda process through the egress bridge: the page itself is
+/// served, while its inline script's cross-host fetch to the Proving ground's
+/// loopback watched target is refused by the bridge and the target accepts no
+/// connection (#1776).
+///
+/// Covers: story:5-120, setting:fetch.light_browser
+#[test]
+fn the_light_browser_bridge_refuses_a_scripts_cross_host_fetch_while_serving_the_page() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let mut handled: Vec<(Value, String)> = Vec::new();
+    let report = crawl_declaring(
+        &mut engine,
+        "light-bridge-cross-host",
+        &seeds(&proving_ground, &[("/cross-host-refused", "page")]),
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({ "fetch": { "tier": "light_browser", "light_browser": true } }),
+        ),
+        &mut |inside, handle| {
+            let html = raw_html(inside, handle);
+            handled.push((handle["tier"].clone(), html));
+            json!({ "result": { "records": [] } })
+        },
+    );
+    let observations = proving_ground.observations().unwrap();
+    assert!(engine.finished());
+
+    let target_connections = observations["connections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|connection| connection["listener"] == "target")
+        .count();
+    let lightpanda_served_page = observations["requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|request| {
+            request["target"] == "/cross-host-refused"
+                && serde_json::to_string(request)
+                    .unwrap()
+                    .contains("Lightpanda/")
+        });
+    assert_eq!(handled.len(), 1, "expected one handled page: {report}");
+    let (tier, html) = &handled[0];
+    let result = html
+        .split("class=\"fetch-result\"")
+        .nth(1)
+        .and_then(|rest| rest.split_once('>'))
+        .and_then(|(_, after)| after.split('<').next())
+        .unwrap_or_default();
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            tier,
+            html.contains("<h1>cross-host-refused</h1>"),
+            lightpanda_served_page,
+            target_connections,
+        ),
+        (&json!("finished"), &json!("light_browser"), true, true, 0),
+        "html={html}"
+    );
+    assert!(
+        result == "refused" || result == "status 403",
+        "expected the script's cross-host fetch to be refused (got `{result}`, html={html})"
+    );
+}

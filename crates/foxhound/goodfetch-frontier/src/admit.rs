@@ -54,10 +54,9 @@ use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpMethod, NotAddedReaso
 use rusqlite::Connection;
 use url::Url;
 
-use crate::bounds::{Bounds, SoFar, count_admitted, count_refused, keep_counts};
+use crate::bounds::{SoFar, count_admitted, count_refused};
 use crate::identity::{
-    Declared, Fixed, Key, Seen, fixed_only, keep_learned, keyed as keyed_url, seen, under_rules,
-    visit_all,
+    Declared, Fixed, Key, Seen, keep_learned, keyed as keyed_url, seen, visit_all,
 };
 use crate::invariants::Invariants;
 use crate::rules;
@@ -331,12 +330,11 @@ fn key(
         Ok(url) => url,
         Err(reason) => return Keyed(Err(Unkeyed::Unparsed(reason))),
     };
-    let scope = invariants.scope();
     let asked = match narrowing {
-        Some(narrowing) if !scope.lets_through(&url, narrowing) => {
-            return Keyed(Err(Unkeyed::Narrowed(url)));
-        }
-        Some(_) => Some(scope.asks(&url)),
+        Some(narrowing) => match invariants.ask_scope(&url, narrowing) {
+            Some(asked) => Some(asked),
+            None => return Keyed(Err(Unkeyed::Narrowed(url))),
+        },
         None => None,
     };
     let request = Request {
@@ -349,7 +347,7 @@ fn key(
     let key = Key::of(&url, declared.keeps_fragment);
     let fixed = Fixed::of(&key, declared);
     let budget = invariants.budget_at(&url);
-    let shape = invariants.bounds().shape_refuses(&url);
+    let shape = invariants.shape_refuses(&url);
     Keyed(Ok(Measured {
         url,
         asked,
@@ -391,7 +389,6 @@ pub fn admit_keyed(
     admitting: &mut Admitting,
     add: impl FnOnce(&Url) -> rusqlite::Result<String>,
 ) -> rusqlite::Result<Enqueued> {
-    let scope = invariants.scope();
     match &keyed.0 {
         Ok(measured) => admit_measured(
             connection, invariants, given, measured, entering, admitting, add,
@@ -409,13 +406,7 @@ pub fn admit_keyed(
         Err(Unkeyed::Policed { url, asked }) => {
             let reason = match asked {
                 Some(asked)
-                    if !scope.reached(
-                        connection,
-                        url,
-                        asked,
-                        admitting.earlier(),
-                        invariants.unwritten(),
-                    )? =>
+                    if !invariants.reached(connection, url, asked, admitting.earlier())? =>
                 {
                     NotAddedReason::OutOfScope
                 }
@@ -489,27 +480,17 @@ fn admit_measured(
     } = measured;
     let answered = (given, url);
     if let Some(asked) = asked
-        && !invariants.scope().reached(
-            connection,
-            url,
-            asked,
-            admitting.earlier(),
-            invariants.unwritten(),
-        )?
+        && !invariants.reached(connection, url, asked, admitting.earlier())?
     {
         let reason = NotAddedReason::OutOfScope;
         return Ok(not_added(admitting, answered, reason, None));
     }
-    let bounds = invariants.bounds();
+    let learning = invariants.learning();
     // Held from the keying through the visit, so no reader's chain takes
     // the identity between them (#2168).
     let mut holding = invariants.unwritten().map(UnwrittenVisits::lock);
-    keep_rules(connection, bounds, admitting, holding.as_mut())?;
-    let identities = if bounds.learning {
-        under_rules(connection, key, fixed, holding.as_ref())?
-    } else {
-        fixed_only(fixed)
-    };
+    keep_rules(connection, learning, admitting, holding.as_mut())?;
+    let identities = fixed.identities(connection, key, learning, holding.as_ref())?;
     match seen(
         connection,
         &identities,
@@ -536,7 +517,7 @@ fn admit_measured(
         }
     }
     let held = holding.as_ref().and_then(Holding::rules);
-    if let Some((reason, rule)) = rules::refuses(connection, key.url(), bounds.learning, held)? {
+    if let Some((reason, rule)) = rules::refuses(connection, key.url(), learning, held)? {
         rules::merged(
             connection,
             rule,
@@ -553,9 +534,12 @@ fn admit_measured(
         connection,
         holding: holding.as_mut(),
         admitting,
-        learning: bounds.learning,
+        learning,
     };
-    if let Some(reason) = bounds.past(depth, budget, &mut so_far)?.or(shape.clone()) {
+    if let Some(reason) = invariants
+        .bounds_past(depth, budget, &mut so_far)?
+        .or(shape.clone())
+    {
         count_refused(connection, &reason, budget)?;
         admitting.leaves();
         return Ok(not_added(admitting, answered, reason, None));
@@ -575,7 +559,7 @@ fn admit_measured(
         identities.learned(),
         budget.map(|budget| budget.pattern.as_str()),
     );
-    if bounds.learning {
+    if learning {
         invariants.admission_evidence(
             connection,
             (key.url(), entering.from.map(keyed_url)),
@@ -608,11 +592,10 @@ pub(crate) fn keep_memory(
     let Some(unwritten) = invariants.unwritten() else {
         return Ok(());
     };
-    let bounds = invariants.bounds();
     let mut holding = unwritten.opening();
     let hosts = rules::keep_held(connection, &mut holding)?;
     keep_learned(connection, &mut holding, &hosts)?;
-    keep_counts(connection, bounds, &mut holding)
+    invariants.keep_counts(connection, &mut holding)
 }
 
 /// Brings the learned rules memory holds, `holding` under its lock, and
@@ -626,12 +609,12 @@ pub(crate) fn keep_memory(
 /// When the run file cannot be read.
 fn keep_rules(
     connection: &Connection,
-    bounds: &Bounds,
+    learning: bool,
     admitting: &Admitting,
     holding: Option<&mut Holding<'_>>,
 ) -> rusqlite::Result<()> {
     match holding {
-        Some(holding) if bounds.learning && admitting.writes() => {
+        Some(holding) if learning && admitting.writes() => {
             let hosts = rules::keep_held(connection, holding)?;
             keep_learned(connection, holding, &hosts)
         }
@@ -659,7 +642,7 @@ pub(crate) fn widen(
     if let Some(holding) = holding {
         let measure = admitting
             .writes()
-            .then(|| invariants.scope().seed_key(seed))
+            .then(|| invariants.seed_key(seed))
             .flatten();
         holding.widened(measure.as_deref());
     }

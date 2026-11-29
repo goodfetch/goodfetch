@@ -13,7 +13,7 @@ use goodfetch_protocol::foxhound::settings::{
     SITE_PREFERENCES_RESPECT_ROBOTS_TXT,
 };
 
-use super::{Limits, Pacing, duration_milliseconds};
+use super::{Pacing, duration_milliseconds};
 
 /// A crawl's pacing of its starts on a domain key under its own settings:
 /// its delay between starts and its rate, which its admissions wait for
@@ -85,22 +85,22 @@ impl Pace {
     }
 
     /// The moment a crawl request's own send at `now` waits for on a key
-    /// whose state is `limits` and `pacing` and whose hosts ask for
-    /// `crawl_delays`: its delay after the key's last send, as the key's
-    /// latency now lengthens it, and its rate's token of the key's sends;
-    /// `None` when it may go. `now` is the whole millisecond the send falls
-    /// in, rounded down: the key's last send and theoretical send are kept
-    /// rounded up, so the send then never goes sooner than either allows.
+    /// whose last send was `last_send`, whose pacing is `pacing`, and whose
+    /// hosts ask for `crawl_delays`: its delay after the key's last send, as
+    /// the key's latency now lengthens it, and its rate's token of the key's
+    /// sends; `None` when it may go. `now` is the whole millisecond the send
+    /// falls in, rounded down: the key's last send and theoretical send are
+    /// kept rounded up, so the send then never goes sooner than either allows.
     pub(super) fn send_waits_until(
         &self,
-        limits: &Limits,
+        last_send: Option<i64>,
         pacing: &Pacing,
         crawl_delays: impl IntoIterator<Item = Duration>,
         now: i64,
     ) -> Option<i64> {
         let delayed = self
             .between_starts(crawl_delays, pacing.latency)
-            .zip(limits.last_send)
+            .zip(last_send)
             .map(|(delay, last_send)| last_send.saturating_add(duration_milliseconds(delay)))
             .filter(|next| *next > now);
         let rated = self

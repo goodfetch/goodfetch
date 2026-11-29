@@ -189,10 +189,7 @@ fn domain_is_ready(domain: &Domain, now: Instant) -> bool {
 /// Whether as many of its requests are in flight as the ceiling a 429
 /// left it admits.
 fn domain_is_full(domain: &Domain) -> bool {
-    domain
-        .limits
-        .ceiling
-        .is_some_and(|ceiling| u64::try_from(domain.in_flight).unwrap_or(u64::MAX) >= ceiling)
+    domain.limits.is_full(domain.in_flight)
 }
 
 /// When it is ready, whatever the moment: once its hold and its wait
@@ -782,19 +779,12 @@ impl Gate for DomainQueues {
                         &mut entropy,
                     );
                 }
-                domain
-                    .limits
-                    .ready_at
-                    .and_then(|ready_at| u64::try_from(ready_at - wall_now).ok())
-                    .filter(|wait| *wait > 0)
-                    .map(|wait| now + Duration::from_millis(wait))
+                domain.limits.wait_duration(wall_now).map(|wait| now + wait)
             }
         };
         domain.backoffs = match ended {
             Ended::Done => 0,
-            Ended::BackOff(_) | Ended::TooManyRequests(_)
-                if self.waiting_for.backoff().is_some() =>
-            {
+            Ended::BackOff(_) | Ended::TooManyRequests(_) if self.waiting_for.backs_off() => {
                 domain.backoffs.saturating_add(1)
             }
             _ => domain.backoffs,
@@ -871,24 +861,17 @@ impl BatchRows for JournalRows {
 /// The gates Foxhound's composition passes in: each crawl's per-domain
 /// queues, keyed under its `crawl.domain_keys` and served in its
 /// `crawl.domain_order`.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DomainGates;
-
-impl Gates for DomainGates {
-    fn keys(&self, settings: &Resolved) -> Keys {
-        let keys = DomainKeys::of(settings);
-        Keys::new(move |url| keys.key(url))
-    }
-
+impl DomainQueues {
+    /// Opens per-domain queues configured from `settings`, restoring persisted
+    /// domain waits from `journal` anchored at `(wall, now)`.
     fn open(
-        &self,
         settings: &Resolved,
         journal: &Connection,
         wall: SystemTime,
         now: Instant,
         entropy: Entropy,
-    ) -> rusqlite::Result<Box<dyn Gate>> {
-        let mut queues = DomainQueues::new(DomainKeys::of(settings), BOUND, entropy);
+    ) -> rusqlite::Result<Self> {
+        let mut queues = Self::new(DomainKeys::of(settings), BOUND, entropy);
         queues.waiting_for = politeness::Waits::of(settings);
         queues.turns = Turns::new(DomainOrder::of(settings));
         if settings.get::<bool>(&CRAWL_CONTINUOUS) {
@@ -926,7 +909,30 @@ impl Gates for DomainGates {
                 },
             );
         }
-        Ok(Box::new(queues))
+        Ok(queues)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DomainGates;
+
+impl Gates for DomainGates {
+    fn keys(&self, settings: &Resolved) -> Keys {
+        let keys = DomainKeys::of(settings);
+        Keys::new(move |url| keys.key(url))
+    }
+
+    fn open(
+        &self,
+        settings: &Resolved,
+        journal: &Connection,
+        wall: SystemTime,
+        now: Instant,
+        entropy: Entropy,
+    ) -> rusqlite::Result<Box<dyn Gate>> {
+        Ok(Box::new(DomainQueues::open(
+            settings, journal, wall, now, entropy,
+        )?))
     }
 }
 

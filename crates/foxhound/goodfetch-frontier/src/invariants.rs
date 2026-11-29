@@ -16,20 +16,23 @@ use std::sync::{Arc, OnceLock};
 use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_engine::egress::Policy;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::WriteWatch;
 use goodfetch_page::url_pattern::{UnsupportedPattern, UrlPattern};
 use goodfetch_protocol::foxhound::crawl::SitemapRule;
-use goodfetch_protocol::foxhound::frontier::PathBudget;
+use goodfetch_protocol::foxhound::frontier::{HttpMethod, NotAddedReason, PathBudget};
 use rusqlite::{Connection, OptionalExtension as _};
 use url::{Position, Url};
 
 use crate::behind::{Behind, Lesson, Watches};
-use crate::bounds::Bounds;
+use crate::bounds::{Bounds, SoFar, keep_counts};
+use crate::identity::{self, Hop};
 use crate::learn::EndMerged;
 use crate::rules;
-use crate::scope::Scope;
-use crate::unwritten::{SharedBudget, UnwrittenVisits};
+use crate::scope::{Asked, Narrowing, Scope};
+use crate::staged::Staged;
+use crate::unwritten::{Holding, SharedBudget, UnwrittenVisits};
 
 /// What every admission of a Run measures a candidate against, built once.
 pub struct Invariants {
@@ -79,11 +82,7 @@ impl Invariants {
     /// The first path budget's pattern the matcher cannot read, which the
     /// start raises as `pattern_unsupported`.
     pub fn new(scope: Scope, bounds: Bounds) -> Result<Self, UnsupportedPattern> {
-        let budgets = bounds
-            .path_budgets
-            .iter()
-            .map(|budget| UrlPattern::glob(&budget.pattern))
-            .collect::<Result<_, _>>()?;
+        let budgets = bounds.compile_path_budgets()?;
         let owner = goodfetch_engine::sync::OwnerSlot::new();
         Ok(Self {
             scope,
@@ -126,16 +125,138 @@ impl Invariants {
         Ok(invariants)
     }
 
-    /// The Run's Scope.
-    #[must_use]
-    pub const fn scope(&self) -> &Scope {
-        &self.scope
+    /// Records the Scope and Bounds in the run file `connection` holds.
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be written.
+    pub fn record(&self, connection: &Connection) -> rusqlite::Result<()> {
+        self.scope.record(connection)?;
+        self.bounds.record(connection)
     }
 
-    /// The Run's Bounds.
-    #[must_use]
-    pub const fn bounds(&self) -> &Bounds {
-        &self.bounds
+    /// Checks a redirect hop against the Run's scope, policy, and visited set.
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be read.
+    pub fn admit_hop(
+        &self,
+        connection: &Connection,
+        policy: &Policy,
+        crawl_request: &str,
+        hop: (&Url, &HttpMethod, Option<&[u8]>),
+    ) -> rusqlite::Result<Hop> {
+        identity::admit_hop(
+            connection,
+            (&self.scope, self.unwritten()),
+            policy,
+            crawl_request,
+            hop,
+        )
+    }
+
+    /// The SQL query this Run's Scope strategy runs during admission, if any.
+    pub(crate) fn scope_query(&self) -> Option<&'static str> {
+        self.scope.strategy().query()
+    }
+
+    /// Checks `url` against `narrowing` and the Run's Scope patterns, returning
+    /// what the Scope asks its seeds when allowed (`Some(asked)`), or `None`
+    /// when narrowed out of scope.
+    pub(crate) fn ask_scope(&self, url: &Url, narrowing: Narrowing<'_>) -> Option<Asked> {
+        self.scope
+            .lets_through(url, narrowing)
+            .then(|| self.scope.asks(url))
+    }
+
+    /// Whether a seed reaches `url` under the Run's Scope.
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be read.
+    pub(crate) fn reached(
+        &self,
+        connection: &Connection,
+        url: &Url,
+        asked: &Asked,
+        staged: Option<&Staged>,
+    ) -> rusqlite::Result<bool> {
+        self.scope
+            .reached(connection, url, asked, staged, self.unwritten())
+    }
+
+    /// Whether a seed reaches `url`, asking the Scope directly (for tests).
+    #[cfg(test)]
+    pub(crate) fn url_in_scope(
+        &self,
+        connection: &Connection,
+        url: &Url,
+    ) -> rusqlite::Result<bool> {
+        let asked = self.scope.asks(url);
+        self.reached(connection, url, &asked, None)
+    }
+
+    /// The seed measure of `seed` under the Run's Scope, if any.
+    pub(crate) fn seed_key(&self, seed: &Url) -> Option<String> {
+        self.scope.seed_key(seed)
+    }
+
+    /// Whether the Run learns (`frontier.learning`).
+    pub(crate) fn learning(&self) -> bool {
+        self.bounds.learning
+    }
+
+    /// Why `url`'s shape is refused by the Run's Bounds, if it is.
+    pub(crate) fn shape_refuses(&self, url: &Url) -> Option<NotAddedReason> {
+        self.bounds.shape_refuses(url)
+    }
+
+    /// Why a candidate at `depth` under `budget` is refused by the Run's
+    /// Bounds, if it is.
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be read.
+    pub(crate) fn bounds_past(
+        &self,
+        depth: u64,
+        budget: Option<&PathBudget>,
+        so_far: &mut SoFar<'_, '_>,
+    ) -> rusqlite::Result<Option<NotAddedReason>> {
+        self.bounds.past(depth, budget, so_far)
+    }
+
+    /// Loads the Bounds' counts into `holding` when the Run caps requests.
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be read.
+    pub(crate) fn keep_counts(
+        &self,
+        connection: &Connection,
+        holding: &mut Holding<'_>,
+    ) -> rusqlite::Result<()> {
+        keep_counts(connection, &self.bounds, holding)
+    }
+
+    /// Why a nested sitemap at `url` and `level` is refused by the Run's
+    /// Bounds, if it is.
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be read.
+    pub(crate) fn refuses_sitemap(
+        &self,
+        url: &Url,
+        level: u64,
+        budget: Option<&PathBudget>,
+        so_far: &mut SoFar<'_, '_>,
+    ) -> rusqlite::Result<Option<NotAddedReason>> {
+        if self.bounds.refuses_sitemap_nesting(level) {
+            return Ok(Some(NotAddedReason::MaxSitemapNesting));
+        }
+        self.bounds.refuses(url, level, budget, so_far)
     }
 
     /// Holds, from now on, the visits the Run's writer has not committed
@@ -361,7 +482,7 @@ impl Invariants {
 
     /// The path budget at `at` among the Run's ([`Self::budget_at`]).
     pub(crate) fn budget(&self, at: usize) -> Option<&PathBudget> {
-        self.bounds.path_budgets.get(at)
+        self.bounds.path_budget(at)
     }
 
     /// Keeps `rules`, a sitemap seed's, compiled unless they are kept, for

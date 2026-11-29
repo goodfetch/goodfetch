@@ -191,12 +191,12 @@ fn whole_milliseconds(duration: Duration) -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Limits {
     /// No request before this moment, in milliseconds.
-    pub(crate) ready_at: Option<i64>,
+    ready_at: Option<i64>,
     /// The last wait of the backoffs in a row, in milliseconds; `None`
     /// once a request succeeded.
     backoff: Option<i64>,
     /// The most requests in flight a 429 left it.
-    pub(crate) ceiling: Option<u64>,
+    ceiling: Option<u64>,
     /// When the ceiling last changed, in milliseconds.
     ceiling_changed_at: Option<i64>,
     /// The last request start by any sharing run, in milliseconds.
@@ -211,6 +211,21 @@ impl Limits {
     /// backoff in a row, and no ceiling.
     pub(crate) fn is_clear(&self) -> bool {
         self.backoff.is_none() && self.ceiling.is_none()
+    }
+
+    /// Whether `in_flight` requests reach or exceed the 429 ceiling.
+    pub(crate) fn is_full(&self, in_flight: usize) -> bool {
+        self.ceiling
+            .is_some_and(|ceiling| u64::try_from(in_flight).unwrap_or(u64::MAX) >= ceiling)
+    }
+
+    /// The remaining wait duration until `ready_at` after `wall_now`; `None`
+    /// when none applies or it has already elapsed.
+    pub(crate) fn wait_duration(&self, wall_now: i64) -> Option<Duration> {
+        self.ready_at
+            .and_then(|ready_at| u64::try_from(ready_at - wall_now).ok())
+            .filter(|wait| *wait > 0)
+            .map(Duration::from_millis)
     }
 
     fn read(connection: &Connection, key: &str) -> rusqlite::Result<Self> {
@@ -339,18 +354,12 @@ impl Limits {
                 (true, asked)
             }
         };
-        let Some(backoff) = &waits.backoff else {
+        let Some((backoff, until)) = waits.next_wait(backs_off, self.backoff, asked, now, entropy)
+        else {
             return self;
         };
-        let mut until = asked.map(milliseconds);
-        if backs_off {
-            let previous = self
-                .backoff
-                .and_then(|wait| u64::try_from(wait).ok())
-                .map(Duration::from_millis);
-            let wait = duration_milliseconds(backoff.next(previous, entropy));
+        if let Some(wait) = backoff {
             self.backoff = Some(wait);
-            until = until.max(Some(now.saturating_add(wait)));
         }
         if let Some(until) = until {
             self.ready_at = Some(self.ready_at.map_or(until, |ready_at| ready_at.max(until)));
@@ -504,10 +513,35 @@ impl Waits {
         Some(self.retry_after_max.max(backoff.max()))
     }
 
-    /// The backoff it draws, `None` while `politeness.backoff.enabled` is
+    /// Whether `politeness.backoff.enabled` is on.
+    pub(crate) fn backs_off(&self) -> bool {
+        self.backoff.is_some()
+    }
+
+    /// Computes the next backoff wait (in ms) and target `ready_at` (in ms)
+    /// when backoff is enabled; `None` while `politeness.backoff.enabled` is
     /// off.
-    pub(crate) fn backoff(&self) -> Option<Backoff> {
-        self.backoff
+    fn next_wait(
+        &self,
+        backs_off: bool,
+        previous_ms: Option<i64>,
+        asked: Option<SystemTime>,
+        now: i64,
+        entropy: &mut Entropy,
+    ) -> Option<(Option<i64>, Option<i64>)> {
+        let backoff = self.backoff?;
+        let mut until = asked.map(milliseconds);
+        let next_backoff = if backs_off {
+            let previous = previous_ms
+                .and_then(|wait| u64::try_from(wait).ok())
+                .map(Duration::from_millis);
+            let wait = duration_milliseconds(backoff.next(previous, entropy));
+            until = until.max(Some(now.saturating_add(wait)));
+            Some(wait)
+        } else {
+            None
+        };
+        Some((next_backoff, until))
     }
 }
 
@@ -912,6 +946,11 @@ impl DomainState {
 }
 
 impl DomainState {
+    /// Replaces the domain's stored limits.
+    fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+    }
+
     /// The Crawl-delays the robots.txt of its hosts ask for.
     fn asked(&self) -> impl Iterator<Item = Duration> + '_ {
         self.crawl_delays.values().copied()
@@ -944,7 +983,7 @@ impl DomainState {
         let mut wrote = Wrote::default();
         if let Some(pace) = pace {
             if let Some(until) =
-                pace.send_waits_until(&self.limits, &self.pacing, self.asked(), checked)
+                pace.send_waits_until(self.limits.last_send, &self.pacing, self.asked(), checked)
             {
                 return (Some(moment(until)), wrote);
             }
@@ -965,7 +1004,12 @@ impl DomainState {
     /// sends, and notes the true send, of which the later is kept.
     pub(crate) fn send_reserved(&mut self, now: SystemTime, pace: Pace) -> (SystemTime, Wrote) {
         let at = pace
-            .send_waits_until(&self.limits, &self.pacing, self.asked(), milliseconds(now))
+            .send_waits_until(
+                self.limits.last_send,
+                &self.pacing,
+                self.asked(),
+                milliseconds(now),
+            )
             .map_or(now, moment);
         let (_, wrote) = self.send_taken(at, Some(pace));
         (at, wrote)
@@ -1188,7 +1232,7 @@ impl KeyState for DocumentStart {
                 .0
                 .entry(key.clone())
                 .or_default()
-                .limits = self.limits;
+                .set_limits(self.limits);
         }
     }
 

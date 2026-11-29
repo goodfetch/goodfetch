@@ -107,6 +107,59 @@ impl Fixed {
         learned.push_str(&self.plain[at.end..]);
         Some(learned)
     }
+
+    /// The learned identity of a request whose URL's key is `key`, with the
+    /// rules that changed it, when the learned rules of the run file
+    /// `connection` holds, or memory's, `held`, change it.
+    fn learned_of(
+        &self,
+        connection: &Connection,
+        key: &Key,
+        held: Option<&LearnedRules>,
+    ) -> rusqlite::Result<Option<(String, Vec<i64>)>> {
+        if self.key.is_none() {
+            return Ok(None);
+        }
+        let (merged, rules) = rules::without_learned(connection, &key.url, held)?;
+        if rules.is_empty() {
+            return Ok(None);
+        }
+        Ok(self.learned(&merged).map(|learned| (learned, rules)))
+    }
+
+    /// The identities of a request whose URL's key is `key`, under the learned
+    /// rules of the run file `connection` holds, or `holding`'s memory, when
+    /// `learning` is true; otherwise its fixed identity alone, reading nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be read.
+    pub(crate) fn identities<'a>(
+        &'a self,
+        connection: &Connection,
+        key: &Key,
+        learning: bool,
+        holding: Option<&Holding<'_>>,
+    ) -> rusqlite::Result<Identities<'a>> {
+        if !learning {
+            return Ok(Identities {
+                plain: Cow::Borrowed(&self.plain),
+                learned: None,
+                learning: false,
+            });
+        }
+        let held = holding.and_then(Holding::rules);
+        if held.is_none()
+            && let Some(holding) = holding
+        {
+            holding.reads_state();
+        }
+        Ok(Identities {
+            plain: Cow::Borrowed(&self.plain),
+            learned: self.learned_of(connection, key, held)?,
+            learning: true,
+        })
+    }
 }
 
 /// Whether the Frontier saw a request's identities before.
@@ -156,79 +209,18 @@ impl Key {
 /// # Errors
 ///
 /// When the run file cannot be read.
-pub(crate) fn identities(
+fn identities(
     connection: &Connection,
     key: &Key,
     declared: Declared<'_>,
 ) -> rusqlite::Result<Identities<'static>> {
     let fixed = Fixed::of(key, declared);
-    let learned = learned_of(connection, key, &fixed, None)?;
+    let learned = fixed.learned_of(connection, key, None)?;
     Ok(Identities {
         plain: Cow::Owned(fixed.plain),
         learned,
         learning: true,
     })
-}
-
-/// The identities of a request whose URL's key is `key` and whose fixed
-/// identity is `fixed`, under the learned rules as the run file
-/// `connection` holds them now, or as memory, `holding`, holds them, while
-/// it does (#2169): the rules are the Run's state, which a rule learned or
-/// stopped changes, so a request keyed before either has the learned
-/// identity of the moment it is admitted (#2244). A read of the file's
-/// while memory holds the visits counts in `F3.state_reads`.
-///
-/// # Errors
-///
-/// When the run file cannot be read.
-pub(crate) fn under_rules<'a>(
-    connection: &Connection,
-    key: &Key,
-    fixed: &'a Fixed,
-    holding: Option<&Holding<'_>>,
-) -> rusqlite::Result<Identities<'a>> {
-    let held = holding.and_then(Holding::rules);
-    if held.is_none()
-        && let Some(holding) = holding
-    {
-        holding.reads_state();
-    }
-    Ok(Identities {
-        plain: Cow::Borrowed(&fixed.plain),
-        learned: learned_of(connection, key, fixed, held)?,
-        learning: true,
-    })
-}
-
-/// The identities of a request whose fixed identity is `fixed` in a Run
-/// that does not learn (`frontier.learning: false`): its fixed one alone,
-/// read from nothing, since no learned rule applies (ADR 0138).
-pub(crate) fn fixed_only(fixed: &Fixed) -> Identities<'_> {
-    Identities {
-        plain: Cow::Borrowed(&fixed.plain),
-        learned: None,
-        learning: false,
-    }
-}
-
-/// The learned identity of a request whose URL's key is `key` and whose
-/// fixed identity is `fixed`, with the rules that changed it, when the
-/// learned rules of the run file `connection` holds, or memory's, `held`,
-/// change it.
-fn learned_of(
-    connection: &Connection,
-    key: &Key,
-    fixed: &Fixed,
-    held: Option<&LearnedRules>,
-) -> rusqlite::Result<Option<(String, Vec<i64>)>> {
-    if fixed.key.is_none() {
-        return Ok(None);
-    }
-    let (merged, rules) = rules::without_learned(connection, &key.url, held)?;
-    if rules.is_empty() {
-        return Ok(None);
-    }
-    Ok(fixed.learned(&merged).map(|learned| (learned, rules)))
 }
 
 impl<'a> Identities<'a> {
@@ -496,11 +488,7 @@ pub fn read_lookup(
 
 /// Adds `identity` to the visited set for `crawl_request`, unless it is
 /// there already.
-pub(crate) fn visit(
-    connection: &Connection,
-    identity: &str,
-    crawl_request: &str,
-) -> rusqlite::Result<()> {
+fn visit(connection: &Connection, identity: &str, crawl_request: &str) -> rusqlite::Result<()> {
     connection
         .prepare_cached(
             "INSERT INTO visited (identity, crawl_request) VALUES (?1, ?2)

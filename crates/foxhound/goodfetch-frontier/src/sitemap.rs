@@ -1004,14 +1004,8 @@ impl Nested<'_> {
         {
             return Ok(Some(NotAddedReason::OutOfScope));
         }
-        let bounds = self.invariants.bounds();
-        if bounds
-            .max_sitemap_nesting
-            .is_some_and(|max| self.level > max)
-        {
-            return Ok(Some(NotAddedReason::MaxSitemapNesting));
-        }
-        bounds.refuses(url, self.level, budget, so_far)
+        self.invariants
+            .refuses_sitemap(url, self.level, budget, so_far)
     }
 }
 
@@ -1075,7 +1069,7 @@ fn admit_fetch(
             connection,
             holding: holding.as_mut(),
             admitting,
-            learning: nested.invariants.bounds().learning,
+            learning: nested.invariants.learning(),
         };
         if let Some(reason) = nested.refuses(&url, budget, &mut so_far)? {
             count_refused(connection, &reason, budget)?;

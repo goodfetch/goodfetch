@@ -162,9 +162,7 @@ pub fn keep_memory(invariants: &Invariants, connection: &Connection) -> rusqlite
 #[must_use]
 pub fn admission_statements(invariants: &Invariants) -> Vec<&'static str> {
     invariants
-        .scope()
-        .strategy()
-        .query()
+        .scope_query()
         .into_iter()
         .chain([
             rules::STREAK_ENDED,

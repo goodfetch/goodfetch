@@ -1121,3 +1121,84 @@ fn a_planted_unit_per_page_moves_its_politeness_row_by_a_page_each(
         default.read(row)
     );
 }
+
+/// B1's `auto_tier` cell (issue 2513): leaves `fetch.tier` unset (`auto`),
+/// drives the browser side from an in-memory stand-in (no browser process, no
+/// socket), records engine-chosen tiers (`sample` and `compared`, zero
+/// `forced`), stays within `F2.transactions`'s limit, and sees a planted extra
+/// transaction per page.
+#[test]
+fn the_auto_tier_cell_chooses_tiers_in_memory_and_sees_a_planted_transaction() {
+    let run_crawl = |auto_tier: bool, planted: Option<&str>| {
+        let env = TestEnv::new();
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let vfs = CountingVfs::register();
+        let plant = planted.map(|row| {
+            run_state_plant(
+                row,
+                &Counted {
+                    work: &work,
+                    vfs: vfs.name(),
+                },
+            )
+        });
+        let crawled = crawl_with(
+            env.home(),
+            env.start_time(),
+            env.seed(),
+            Options {
+                metrics,
+                plant,
+                run_state_vfs: Some(vfs.name().to_owned()),
+                robots_txt: true,
+                tier_mode: if auto_tier {
+                    crate::crawl_scenario::TierMode::Auto
+                } else {
+                    crate::crawl_scenario::TierMode::ForcedHttp
+                },
+                ..Options::default()
+            },
+        );
+        let chosen = crate::crawl_scenario::tier_choices_chosen(env.home());
+        (crawled, work.read(Row::RunTransactions), chosen)
+    };
+
+    let (forced_crawled, _, (forced_sampled, forced_compared, forced_count)) =
+        run_crawl(false, None);
+    assert_eq!(forced_crawled.records.len(), PAGES.len() + 1);
+    assert_eq!(
+        (forced_sampled, forced_compared),
+        (0, 0),
+        "forced http must not record engine-chosen tiers"
+    );
+    assert!(
+        forced_count > 0,
+        "forced http must record forced tier entries"
+    );
+
+    let (crawled, transactions, (sampled, compared, forced)) = run_crawl(true, None);
+    let pages = u64::try_from(PAGES.len() + 1).unwrap();
+    assert_eq!(crawled.records.len(), PAGES.len() + 1);
+    assert_eq!(crawled.body_bytes, body_bytes());
+    assert_eq!(
+        crawled.attempts, pages,
+        "expected every page served over http (samples + learned http): attempts={}, sampled={sampled}, compared={compared}, forced={forced}, transactions={transactions}",
+        crawled.attempts
+    );
+    assert!(
+        sampled > 0 && compared > 0 && forced == 0,
+        "expected engine-chosen tiers under auto: sampled={sampled}, compared={compared}, forced={forced}"
+    );
+    assert!(
+        transactions * 1_000 <= crawled.attempts * 1_616,
+        "F2.transactions on auto_tier ({transactions} / {}) exceeded Today limit 1.616",
+        crawled.attempts,
+    );
+
+    let (_, planted_transactions, _) = run_crawl(true, Some("F2.transactions"));
+    assert!(
+        planted_transactions >= transactions + pages,
+        "planted F2.transactions ({planted_transactions}) did not exceed unplanted ({transactions}) by at least {pages}"
+    );
+}

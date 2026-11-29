@@ -80,6 +80,6 @@ gh attestation verify goodfetch-collie-<target>.tar.xz --repo goodfetch/goodfetc
 
 ## Download sizes
 
-Each release measures every published archive and package from the release artifacts; Goodfetch Browser's download sits beside the executable (ADRs 0087 and 0097).
+Each release measures every published archive and package from the release artifacts; Goodfetch Chromium's download sits beside the executable (ADRs 0087 and 0097).
 
 {/* release-sizes */}

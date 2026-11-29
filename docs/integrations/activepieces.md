@@ -38,11 +38,11 @@ Every action calls the same engine operations as the SDK:
 ```ts
 import { {{connection}} } from "{{npm}}";
 
-const client = await {{connection}}.connect();
-const run = await client.start();
+const connection = await {{connection}}.connect();
+const run = await connection.start();
 const report = await run.finish();
 if (!report.runId) {
   throw new Error("expected a runId");
 }
-await client.close();
+await connection.close();
 ```

@@ -3,23 +3,10 @@
 //! Cloud until it exists, and carries runnable code samples (ADRs 0027, 0097).
 //! Covers: story:11-256
 
-use std::path::Path;
-
 use rstest::rstest;
 use serde_json::Value;
 
-use crate::workspace::{Workspace, finding};
-
-const INTEGRATION_PAGES: [&str; 2] = [
-    "docs/integrations/n8n.md",
-    "docs/integrations/activepieces.md",
-];
-
-fn repo_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask sits directly under the workspace root")
-}
+use crate::workspace::{Workspace, finding, repo_root};
 
 #[rstest]
 #[case::integration_page("docs/integrations/n8n.md")]
@@ -44,36 +31,60 @@ fn goodfetch_cloud_in_published_docs_fails_wording(#[case] relative: &str) {
 }
 
 #[test]
-fn integration_docs_state_reach_omit_cloud_and_extract_runnable_samples() {
-    let root = repo_root();
+fn goodfetch_cloud_across_sentence_break_passes_wording() {
     let workspace = Workspace::from_fixture("wording");
+    workspace.write(
+        "docs/integrations/n8n.md",
+        b"# Integration\n\nUse Goodfetch Collie with Goodfetch.\n\nCloud providers run it over a tunnel.\n",
+    );
 
-    for relative in INTEGRATION_PAGES {
-        let source = root.join(relative);
-        let text = std::fs::read_to_string(&source)
-            .unwrap_or_else(|error| panic!("reading {}: {error}", source.display()));
-        let lower = text.to_ascii_lowercase();
-        assert!(
-            lower.contains("local daemon"),
-            "{relative} must state local Daemon reachability"
-        );
-        assert!(
-            lower.contains("exposed daemon"),
-            "{relative} must state Exposed Daemon reachability"
-        );
-        assert!(
-            lower.contains("tunnel"),
-            "{relative} must state tunnel reachability"
-        );
-        assert!(
-            !lower.contains("goodfetch cloud"),
-            "{relative} must not name Goodfetch Cloud before it exists"
-        );
-        workspace.write(relative, text.as_bytes());
-    }
+    let outcome = workspace.xtask(&["wording"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0);
+}
+
+#[rstest]
+#[case::n8n("docs/integrations/n8n.md")]
+#[case::activepieces("docs/integrations/activepieces.md")]
+fn integration_doc_states_reach_omits_cloud_and_passes_wording(#[case] relative: &str) {
+    let source = repo_root().join(relative);
+    let text = std::fs::read_to_string(&source)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", source.display()));
+    let lower = text.to_ascii_lowercase();
+    assert!(
+        lower.contains("local daemon"),
+        "{relative} must state local Daemon reachability"
+    );
+    assert!(
+        lower.contains("exposed daemon"),
+        "{relative} must state Exposed Daemon reachability"
+    );
+    assert!(
+        lower.contains("tunnel"),
+        "{relative} must state tunnel reachability"
+    );
+    assert!(
+        !lower.contains("goodfetch cloud"),
+        "{relative} must not name Goodfetch Cloud before it exists"
+    );
+
+    let workspace = Workspace::from_fixture("wording");
+    workspace.write(relative, text.as_bytes());
 
     let wording = workspace.xtask(&["wording"]);
     assert_eq!(wording.code, 0, "wording failed:\n{}", wording.stderr);
+}
+
+#[rstest]
+#[case::n8n("n8n.md")]
+#[case::activepieces("activepieces.md")]
+fn integration_doc_renders_for_collie_and_foxhound(#[case] page: &str) {
+    let relative = format!("docs/integrations/{page}");
+    let text = std::fs::read(repo_root().join(&relative))
+        .unwrap_or_else(|error| panic!("reading {relative}: {error}"));
+    let workspace = Workspace::from_fixture("wording");
+    workspace.write(&relative, &text);
 
     let rendered = workspace.xtask(&["docs-site", "render"]);
     assert_eq!(
@@ -81,15 +92,32 @@ fn integration_docs_state_reach_omit_cloud_and_extract_runnable_samples() {
         "docs-site render failed:\n{}",
         rendered.stderr
     );
-    for product in ["collie", "foxhound"] {
-        for page in ["integrations/n8n.md", "integrations/activepieces.md"] {
-            let output = format!("target/docs-site/source/docs/{product}/{page}");
-            assert!(
-                workspace.read(&output).is_some(),
-                "expected rendered page at {output}"
-            );
-        }
-    }
+    assert!(
+        workspace
+            .read(&format!(
+                "target/docs-site/source/docs/collie/integrations/{page}"
+            ))
+            .is_some(),
+        "expected Collie rendering for {page}"
+    );
+    assert!(
+        workspace
+            .read(&format!(
+                "target/docs-site/source/docs/foxhound/integrations/{page}"
+            ))
+            .is_some(),
+        "expected Foxhound rendering for {page}"
+    );
+}
+
+#[rstest]
+#[case::n8n("docs/integrations/n8n.md")]
+#[case::activepieces("docs/integrations/activepieces.md")]
+fn integration_doc_extracts_runnable_collie_sample(#[case] relative: &str) {
+    let text = std::fs::read(repo_root().join(relative))
+        .unwrap_or_else(|error| panic!("reading {relative}: {error}"));
+    let workspace = Workspace::from_fixture("wording");
+    workspace.write(relative, &text);
 
     let extracted = workspace.xtask(&["docs-samples", "extract"]);
     assert_eq!(
@@ -103,16 +131,14 @@ fn integration_docs_state_reach_omit_cloud_and_extract_runnable_samples() {
     let samples = manifest["samples"]
         .as_array()
         .expect("samples array in manifest.json");
-    for relative in INTEGRATION_PAGES {
-        let has_runnable_collie = samples.iter().any(|sample| {
-            sample["page"] == relative
-                && sample["rendering"] == "collie"
-                && sample["product"] == "collie"
-                && sample["check"] == "run"
-        });
-        assert!(
-            has_runnable_collie,
-            "{relative} must have at least one runnable Collie docs sample"
-        );
-    }
+    let has_runnable_collie = samples.iter().any(|sample| {
+        sample["page"] == relative
+            && sample["rendering"] == "collie"
+            && sample["product"] == "collie"
+            && sample["check"] == "run"
+    });
+    assert!(
+        has_runnable_collie,
+        "{relative} must have at least one runnable Collie docs sample"
+    );
 }

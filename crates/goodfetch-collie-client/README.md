@@ -10,18 +10,21 @@ cargo add goodfetch-collie-client
 
 ```rust
 use goodfetch_collie::{Collie, ConnectOptions};
+use goodfetch_collie_client::{Connection, Error};
+
+async fn finish_run(connection: &impl Connection) -> Result<String, Error> {
+    let report = connection.start().await?.finish().await?;
+    Ok(report.run_id.as_str().to_owned())
+}
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let home = tempfile::tempdir()?;
 # let options = ConnectOptions::default()
 #     .environment([("GOODFETCH_HOME".into(), home.path().into())].into());
 # goodfetch_runtime::current_thread().enable_all().build()?.block_on(async {
-let report = Collie::scope(options, async |collie| {
-    collie.start().await?.finish().await
-})
-.await?;
-assert!(!report.run_id.is_empty());
-# Ok::<(), goodfetch_collie::Error>(())
+let run_id = Collie::scope(options, async |collie| finish_run(collie).await).await?;
+assert!(!run_id.is_empty());
+# Ok::<(), Error>(())
 # })?;
 # Ok(())
 # }

@@ -38,6 +38,7 @@ use crate::docs_samples::render::{self, Rendering};
 use crate::environment::Environment;
 use crate::output;
 use crate::products::Product;
+use crate::size::{Kind, Measured, Report};
 use crate::tree;
 
 mod reference;
@@ -75,7 +76,7 @@ const COLLIE_NOTE: [&str; 6] = [
 
 pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCode> {
     match command {
-        Command::Render => render(&environment.root),
+        Command::Render => render(environment),
     }
 }
 
@@ -141,7 +142,8 @@ fn is_page(path: &str) -> bool {
         .is_some_and(|extension| extension == "md" || extension == "mdx")
 }
 
-fn render(root: &Path) -> Result<ExitCode> {
+fn render(environment: &Environment) -> Result<ExitCode> {
+    let root = &environment.root;
     let mut pages = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
     for source in tree::files(root, "docs")? {
@@ -188,7 +190,7 @@ fn render(root: &Path) -> Result<ExitCode> {
                 for rendering in renderings {
                     let output = format!("{}/{}", rendering.product.key(), page.relative);
                     let text = rendered(
-                        root,
+                        environment,
                         page,
                         rendering,
                         &output,
@@ -239,49 +241,60 @@ fn is_release_sizes_directive(line: &str) -> bool {
         .is_some_and(|inner| inner.trim() == "release-sizes")
 }
 
-#[derive(serde::Deserialize)]
-struct ReleaseSizeReport {
-    files: Vec<ReleaseSizeFile>,
-}
+/// Fallback prose when no release size report has been populated for the
+/// current docs build (ADR 0097).
+const RELEASE_SIZES_FALLBACK: &str = "Measured download sizes are populated from the release's \
+     artifacts at build time (ADR 0097); no size ceiling is quoted here.";
 
-#[derive(serde::Deserialize)]
-struct ReleaseSizeFile {
-    product: String,
-    #[serde(default)]
-    target: Option<String>,
-    name: String,
-    bytes: u64,
-}
-
-fn format_megabytes(bytes: u64) -> String {
-    let hundredths = bytes.div_ceil(10_000);
-    format!("{}.{:02} MB", hundredths / 100, hundredths % 100)
+/// Looks up the Goodfetch Chromium browser archive for `target`, falling back
+/// from `-musl` targets to their `-gnu` browser bundle.
+fn browser_for_target<'a>(
+    browsers: &BTreeMap<&'a str, &'a Measured>,
+    target: Option<&str>,
+) -> Option<&'a Measured> {
+    let target = target?;
+    if let Some(browser) = browsers.get(target) {
+        return Some(*browser);
+    }
+    let gnu_target = target
+        .strip_suffix("-musl")
+        .map(|prefix| format!("{prefix}-gnu"));
+    gnu_target
+        .as_deref()
+        .and_then(|gnu| browsers.get(gnu).copied())
 }
 
 /// Renders the measured download sizes table for `product` from the release
 /// size report artifact (ADR 0097), never quoting size ceilings.
-fn render_release_sizes(root: &Path, product: Product) -> Result<String> {
-    let report_path = if let Some(path) = std::env::var_os("GOODFETCH_RELEASE_SIZE_REPORT") {
-        Some(Path::new(&path).to_path_buf())
+fn render_release_sizes(environment: &Environment, product: Product) -> Result<String> {
+    let report_path = if let Some(path) = &environment.release_size_report {
+        Some(environment.path(path))
     } else {
-        let default = root.join("target/release-sizes.json");
+        let default = environment.root.join("target/release-sizes.json");
         default.is_file().then_some(default)
     };
     let Some(path) = report_path else {
-        return Ok(
-            "Measured download sizes are populated from the release's artifacts at build time \
-             (ADR 0097); no size ceiling is quoted here."
-                .to_owned(),
-        );
+        return Ok(RELEASE_SIZES_FALLBACK.to_owned());
     };
     let raw =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let report: ReleaseSizeReport =
+    let report: Report =
         serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-    let mut rows: Vec<&ReleaseSizeFile> = report
+    let target_product = protocol_product(product);
+    let mut rows: Vec<&Measured> = report
         .files
         .iter()
-        .filter(|file| file.product == product.key())
+        .filter(|file| {
+            file.product == target_product
+                && matches!(
+                    file.kind,
+                    Kind::ReleaseArchive
+                        | Kind::Wheel
+                        | Kind::NpmPackage
+                        | Kind::Crate
+                        | Kind::OciImage
+                )
+        })
         .collect();
     rows.sort_by(|left, right| {
         left.target
@@ -289,17 +302,24 @@ fn render_release_sizes(root: &Path, product: Product) -> Result<String> {
             .then_with(|| left.name.cmp(&right.name))
     });
     if rows.is_empty() {
-        return Ok(
-            "Measured download sizes are populated from the release's artifacts at build time \
-             (ADR 0097); no size ceiling is quoted here."
-                .to_owned(),
-        );
+        return Ok(RELEASE_SIZES_FALLBACK.to_owned());
     }
-    let mut out = String::from("| Target | Artifact | Size |\n|---|---|---:|\n");
+    let mut browsers: BTreeMap<&str, &Measured> = BTreeMap::new();
+    for file in &report.files {
+        if file.kind == Kind::BrowserArchive
+            && let Some(target) = file.target.as_deref()
+        {
+            browsers.entry(target).or_insert(file);
+        }
+    }
+    let mut out =
+        String::from("| Target | Artifact | Size | Browser download |\n|---|---|---:|---:|\n");
     for file in rows {
         let target = file.target.as_deref().unwrap_or("—");
-        let size = format_megabytes(file.bytes);
-        let _ = writeln!(out, "| `{target}` | `{}` | {size} |", file.name);
+        let size = file.bytes.megabytes();
+        let browser = browser_for_target(&browsers, file.target.as_deref())
+            .map_or_else(|| "—".to_owned(), |entry| entry.bytes.megabytes());
+        let _ = writeln!(out, "| `{target}` | `{}` | {size} | {browser} |", file.name);
     }
     Ok(out)
 }
@@ -313,7 +333,7 @@ fn protocol_product(product: Product) -> ProtocolProduct {
 
 /// The page's text in `rendering`'s section, written at `output`.
 fn rendered(
-    root: &Path,
+    environment: &Environment,
     page: &Page,
     rendering: &Rendering,
     output: &str,
@@ -321,6 +341,7 @@ fn rendered(
     deploy_version: &mut Option<ProductVersion>,
     findings: &mut Vec<Finding>,
 ) -> Result<String> {
+    let root = &environment.root;
     let section = Section::Of(rendering.product);
     let mut lines: Vec<String> = front_matter(&page.text);
     let body_start = lines.len();
@@ -349,7 +370,7 @@ fn rendered(
             continue;
         }
         if is_release_sizes_directive(text) {
-            let block = render_release_sizes(root, rendering.product)?;
+            let block = render_release_sizes(environment, rendering.product)?;
             lines.extend(block.trim_end_matches('\n').lines().map(str::to_owned));
             continue;
         }

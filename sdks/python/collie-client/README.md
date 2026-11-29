@@ -10,7 +10,7 @@ uv add goodfetch-collie-client
 
 ```python
 from goodfetch_collie import Collie
-from goodfetch_collie_client import Connection
+from goodfetch_collie_client.connection_type import Connection
 
 
 def finish_run(connection: Connection) -> None:

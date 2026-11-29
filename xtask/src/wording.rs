@@ -1,6 +1,14 @@
-//! The wording check (ADR 0035's wording policy, as ADR 0097 amends it): no
-//! text published about either Product uses a term of `wording.toml`. It
-//! matches whole words, whatever their case, in prose only, and skips code.
+//! The wording check (ADRs 0035, 0090 and 0097):
+//! - no text published about either Product uses a term of `wording.toml`
+//!   (whole words, case-insensitive, in prose only, skipping code);
+//! - no published docs page or rendered skill names "Goodfetch Cloud" before
+//!   it exists (ADRs 0027 and 0097);
+//! - no repository README, docs home, published package README opening, or
+//!   published package registry description leads with stealth, blocks,
+//!   challenges or access (ADR 0097);
+//! - every published Collie Markdown file, README, release note, skill and
+//!   package manifest description writes "Goodfetch Collie" at first mention
+//!   (ADRs 0090 and 0097).
 //!
 //! It reads the docs pages (`docs/` but `docs/adr/`, `docs/agents/` and
 //! `docs/testing/`, and the site's own pages in `website/`), every README and
@@ -78,10 +86,26 @@ impl Term {
     }
 }
 
-/// A word of prose, lowercased, with the line it is on (from 1).
+/// How a token is separated from the previous token in prose.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gap {
+    /// First token in the scanned text.
+    Start,
+    /// Separated only by spaces/tabs, a single non-heading line wrap, or
+    /// Markdown emphasis (`*`).
+    Space,
+    /// Separated by a single hyphen (`-`) with no surrounding punctuation.
+    Hyphen,
+    /// Separated by sentence/clause punctuation, a blank line, or a heading.
+    Break,
+}
+
+/// A word of prose, lowercased, with the line it is on (from 1) and the gap
+/// before it.
 struct Token {
     word: String,
     line: usize,
+    gap: Gap,
 }
 
 /// Where a text sits, for its finding's subject.
@@ -93,17 +117,32 @@ enum Place<'a> {
 }
 
 /// The findings in `text`, a Markdown file at `file` that is published
-/// though no walk reads it, such as a skill's rendering (ADR 0065).
+/// though no walk reads it, such as a skill's source (ADR 0065).
 pub(crate) fn markdown(root: &Path, file: &str, text: &str) -> Result<Vec<Finding>> {
     let terms = read_terms(root)?;
     let mut findings = Vec::new();
-    scan(
-        &terms,
-        &markdown_prose(text),
-        &Place::Lines(file),
-        &mut findings,
-    );
+    let prose = markdown_prose(text);
+    scan(&terms, &prose, &Place::Lines(file), &mut findings);
     Ok(findings)
+}
+
+/// The findings in a rendered skill Markdown file (`written`), checking
+/// "Goodfetch Cloud" and (for Collie skills) the first-mention "Goodfetch
+/// Collie" rule (ADRs 0065, 0090 and 0097); `wording.toml` terms are already
+/// checked on the source by [`markdown`].
+pub(crate) fn rendered_skill(
+    file: &str,
+    check_collie_first_mention: bool,
+    text: &str,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let prose = markdown_prose(text);
+    scan_goodfetch_cloud(&prose, file, &mut findings);
+    if check_collie_first_mention {
+        let cleaned = strip_non_prose_directives(&prose);
+        scan_first_mention_collie(&cleaned, &Place::Lines(file), &mut findings);
+    }
+    findings
 }
 
 pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
@@ -123,10 +162,11 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
                     scan_goodfetch_cloud(&prose, &file, &mut findings);
                 }
                 if is_opening_checked(&file) {
-                    scan_opening_lead(&text, &file, &mut findings);
+                    let opening = markdown_opening(&text, &prose);
+                    scan_opening_lead(&opening, &Place::Lines(&file), &mut findings);
                 }
                 if is_collie_first_mention_markdown(&file) {
-                    let cleaned = markdown_prose(&strip_non_prose_directives(&text));
+                    let cleaned = strip_non_prose_directives(&prose);
                     scan_first_mention_collie(&cleaned, &Place::Lines(&file), &mut findings);
                 }
             }
@@ -154,14 +194,22 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
                     .filter(|(pointer, _)| is_published_field(&prefix, pointer))
                 {
                     scan(&terms, &text, &Place::Field(&file, &pointer), &mut findings);
-                    if is_collie_first_mention_manifest(&file)
-                        && pointer == format!("{prefix}/description")
-                    {
-                        scan_first_mention_collie(
-                            &blank_code_spans(&text),
-                            &Place::Field(&file, &pointer),
-                            &mut findings,
-                        );
+                    if pointer == format!("{prefix}/description") {
+                        let cleaned = blank_code_spans(&text);
+                        if is_collie_first_mention_manifest(&file) {
+                            scan_first_mention_collie(
+                                &cleaned,
+                                &Place::Field(&file, &pointer),
+                                &mut findings,
+                            );
+                        }
+                        if is_opening_checked_manifest(&file) {
+                            scan_opening_lead(
+                                &cleaned,
+                                &Place::Field(&file, &pointer),
+                                &mut findings,
+                            );
+                        }
                     }
                 }
             }
@@ -339,7 +387,8 @@ fn is_docs_page(file: &str) -> bool {
 fn scan_goodfetch_cloud(prose: &str, file: &str, findings: &mut Vec<Finding>) {
     let tokens = tokens(prose);
     for window in tokens.windows(2) {
-        if window[0].word == "goodfetch" && window[1].word == "cloud" {
+        if window[0].word == "goodfetch" && window[1].word == "cloud" && window[1].gap == Gap::Space
+        {
             findings.push(Finding::new(
                 "wording",
                 format!("{file}:{}", window[0].line),
@@ -361,36 +410,58 @@ fn is_opening_checked(file: &str) -> bool {
                 .any(|folder| file.starts_with(folder)))
 }
 
-/// The opening of a Markdown document: every line before the first `## `
-/// heading (keeping original 1-based line numbers by blanking front matter and
-/// everything from the first `## ` onward).
-fn markdown_opening(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut output = Vec::with_capacity(lines.len());
+/// Whether `file` is a published package manifest whose registry description
+/// is subject to ADR 0097's opening-lead rule (scoped to published packages,
+/// excluding internal support crates).
+fn is_opening_checked_manifest(file: &str) -> bool {
+    let Some((dir, _)) = file.rsplit_once('/') else {
+        return false;
+    };
+    is_published_collie_package_dir(dir) || is_published_foxhound_package_dir(dir)
+}
+
+/// Whether `dir` is a published Foxhound package directory (excluding internal
+/// support crates/packages).
+fn is_published_foxhound_package_dir(dir: &str) -> bool {
+    if dir == "integrations/foxhound/core" || dir.contains("/tests/") {
+        return false;
+    }
+    matches!(
+        dir,
+        "crates/foxhound/goodfetch-foxhound" | "sdks/typescript/foxhound" | "sdks/python/foxhound"
+    ) || dir.starts_with("adapters/foxhound/")
+        || dir.starts_with("integrations/foxhound/")
+}
+
+/// The opening prose of a Markdown document: every line of `prose` before the
+/// first `## ` heading outside fenced code blocks in `raw` (keeping original
+/// 1-based line numbers by blanking front matter).
+fn markdown_opening(raw: &str, prose: &str) -> String {
+    let raw_lines: Vec<&str> = raw.lines().collect();
+    let prose_lines: Vec<&str> = prose.lines().collect();
+    let mut output = Vec::with_capacity(prose_lines.len());
     let mut index = 0;
-    if lines.first() == Some(&"---")
-        && let Some(end) = lines.iter().skip(1).position(|line| *line == "---")
+    if raw_lines.first() == Some(&"---")
+        && let Some(end) = raw_lines.iter().skip(1).position(|line| *line == "---")
     {
         output.extend(std::iter::repeat_n("", end + 2));
         index = end + 2;
     }
-    let mut in_fence = false;
-    for &line in &lines[index..] {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-        }
-        if !in_fence && line.starts_with("## ") {
+    let mut fence: Option<(char, usize)> = None;
+    for (offset, &raw_line) in raw_lines.iter().enumerate().skip(index) {
+        let fenced = step_fence(&mut fence, raw_line);
+        if !fenced && raw_line.starts_with("## ") {
             break;
         }
-        output.push(line);
+        output.push(prose_lines.get(offset).copied().unwrap_or(""));
     }
     output.join("\n")
 }
 
-/// Fails when a README or docs-home opening leads with stealth, blocks,
-/// challenges or access (ADR 0097).
-fn scan_opening_lead(text: &str, file: &str, findings: &mut Vec<Finding>) {
+/// Fails when a README opening, docs-home opening, or published package
+/// registry description leads with stealth, blocks, challenges or access
+/// (ADR 0097).
+fn scan_opening_lead(prose: &str, place: &Place<'_>, findings: &mut Vec<Finding>) {
     const SINGLE_EXACT: [&str; 7] = [
         "stealth",
         "access",
@@ -402,8 +473,7 @@ fn scan_opening_lead(text: &str, file: &str, findings: &mut Vec<Finding>) {
     ];
     const SINGLE_PREFIX: [&str; 3] = ["unblock", "circumvent", "evade"];
 
-    let opening_prose = markdown_prose(&markdown_opening(text));
-    let tokens = tokens(&opening_prose);
+    let tokens = tokens(prose);
     for (index, token) in tokens.iter().enumerate() {
         let matched = SINGLE_EXACT
             .iter()
@@ -417,13 +487,19 @@ fn scan_opening_lead(text: &str, file: &str, findings: &mut Vec<Finding>) {
             })
             .or_else(|| {
                 (token.word == "anti"
-                    && tokens.get(index + 1).is_some_and(|next| next.word == "bot"))
+                    && tokens.get(index + 1).is_some_and(|next| {
+                        next.word == "bot" && matches!(next.gap, Gap::Space | Gap::Hyphen)
+                    }))
                 .then_some("anti-bot")
             });
         if let Some(word) = matched {
+            let subject = match place {
+                Place::Lines(file) => format!("{file}:{}", token.line),
+                Place::Field(file, pointer) => format!("{file}#{pointer}"),
+            };
             findings.push(Finding::new(
                 "wording",
-                format!("{file}:{}", token.line),
+                subject,
                 format!(
                     "\"{word}\" in the opening leads with stealth, blocks or access (ADR 0097); lead with what the Product guarantees"
                 ),
@@ -435,12 +511,17 @@ fn scan_opening_lead(text: &str, file: &str, findings: &mut Vec<Finding>) {
 /// Whether `file` is a published Collie Markdown file whose first prose
 /// mention of Collie must read "Goodfetch Collie" (ADRs 0090 and 0097).
 fn is_collie_first_mention_markdown(file: &str) -> bool {
-    if (file.starts_with("docs/") && file != "docs/release-notes-template.md")
+    if file == "README.md"
+        || file == "CHANGELOG.md"
+        || file.starts_with("docs/")
         || (file.starts_with("website/") && file != "website/README.md")
     {
         return true;
     }
-    if file.starts_with("skills/goodfetch-collie") {
+    if file.starts_with("skills/")
+        && !file.starts_with("skills/foxhound/")
+        && file != "skills/README.md"
+    {
         return true;
     }
     let Some(dir) = file.strip_suffix("/README.md") else {
@@ -516,6 +597,18 @@ fn strip_non_prose_directives(text: &str) -> String {
     output.join("\n")
 }
 
+/// Whether `token` is a Goodfetch package/crate/module identifier
+/// (`@goodfetch/...`, `goodfetch-...`, `goodfetch_...`) rather than prose.
+fn is_goodfetch_identifier(token: &str) -> bool {
+    let cleaned = token.trim_matches(|character: char| {
+        !character.is_alphanumeric() && !matches!(character, '@' | '/' | '-' | '_')
+    });
+    let lower = cleaned.to_ascii_lowercase();
+    lower.starts_with("@goodfetch/")
+        || lower.starts_with("goodfetch-")
+        || lower.starts_with("goodfetch_")
+}
+
 /// Fails when "Collie" appears in prose before "Goodfetch Collie" (ADRs 0090
 /// and 0097). Package identifiers such as `@goodfetch/collie`,
 /// `goodfetch-collie` and `goodfetch_collie` are skipped so they neither fail
@@ -526,7 +619,7 @@ fn scan_first_mention_collie(prose: &str, place: &Place<'_>, findings: &mut Vec<
         for piece in line.split_inclusive(char::is_whitespace) {
             let trimmed = piece.trim_end_matches(char::is_whitespace);
             let trailing = &piece[trimmed.len()..];
-            if trimmed.contains(['/', '-', '_']) {
+            if is_goodfetch_identifier(trimmed) {
                 cleaned.extend(std::iter::repeat_n(' ', trimmed.chars().count()));
             } else {
                 cleaned.push_str(trimmed);
@@ -540,7 +633,8 @@ fn scan_first_mention_collie(prose: &str, place: &Place<'_>, findings: &mut Vec<
         if token.word != "collie" {
             continue;
         }
-        let preceded_by_goodfetch = index > 0 && tokens[index - 1].word == "goodfetch";
+        let preceded_by_goodfetch =
+            index > 0 && tokens[index - 1].word == "goodfetch" && token.gap == Gap::Space;
         if !preceded_by_goodfetch {
             let subject = match place {
                 Place::Lines(file) => format!("{file}:{}", token.line),
@@ -556,20 +650,115 @@ fn scan_first_mention_collie(prose: &str, place: &Place<'_>, findings: &mut Vec<
     }
 }
 
-/// The words of a text, lowercased: runs of letters and digits.
+fn is_soft_gap(separator: &str) -> bool {
+    separator
+        .chars()
+        .all(|character| character.is_whitespace() || character == '*')
+}
+
+/// The words of a text, lowercased: runs of letters and digits, with the gap
+/// separating each token from the previous one.
 fn tokens(text: &str) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        for word in line.split(|character: char| !character.is_alphanumeric()) {
-            if !word.is_empty() {
-                tokens.push(Token {
-                    word: word.to_lowercase(),
-                    line: index + 1,
+    let mut result: Vec<Token> = Vec::new();
+    let mut pending_gap = Gap::Start;
+    let mut prev_line_heading = false;
+    let mut saw_blank_line = false;
+
+    for (line_index, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !result.is_empty() {
+                saw_blank_line = true;
+            }
+            continue;
+        }
+        let is_heading = trimmed.starts_with('#');
+        let line_number = line_index + 1;
+
+        let mut chars = line.char_indices().peekable();
+        let mut line_first = true;
+        let mut separator = String::new();
+
+        while let Some(&(start, character)) = chars.peek() {
+            if character.is_alphanumeric() {
+                let mut end = start;
+                while let Some(&(idx, next)) = chars.peek() {
+                    if next.is_alphanumeric() {
+                        end = idx + next.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let gap = if result.is_empty() {
+                    Gap::Start
+                } else if line_first {
+                    if saw_blank_line
+                        || prev_line_heading
+                        || is_heading
+                        || !is_soft_gap(&separator)
+                        || pending_gap == Gap::Break
+                    {
+                        Gap::Break
+                    } else {
+                        Gap::Space
+                    }
+                } else if separator == "-" {
+                    Gap::Hyphen
+                } else if is_soft_gap(&separator) {
+                    Gap::Space
+                } else {
+                    Gap::Break
+                };
+                result.push(Token {
+                    word: line[start..end].to_lowercase(),
+                    line: line_number,
+                    gap,
                 });
+                line_first = false;
+                saw_blank_line = false;
+                pending_gap = Gap::Space;
+                separator.clear();
+            } else {
+                separator.push(character);
+                chars.next();
             }
         }
+        if !line_first {
+            if !is_soft_gap(&separator) {
+                pending_gap = Gap::Break;
+            }
+            prev_line_heading = is_heading;
+        } else if !result.is_empty() {
+            saw_blank_line = true;
+        }
     }
-    tokens
+    result
+}
+
+/// Advances Markdown fenced-code state for `line` and returns `true` when
+/// `line` is inside or delimits a fenced code block.
+fn step_fence(fence: &mut Option<(char, usize)>, line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    let opener = trimmed
+        .chars()
+        .next()
+        .filter(|&c| indent < 4 && (c == '`' || c == '~'));
+    let run = opener.map_or(0, |c| trimmed.chars().take_while(|&d| d == c).count());
+    match *fence {
+        Some((character, length)) => {
+            if opener == Some(character) && run >= length && trimmed[run..].trim().is_empty() {
+                *fence = None;
+            }
+            true
+        }
+        None if run >= 3 => {
+            *fence = opener.map(|character| (character, run));
+            true
+        }
+        None => false,
+    }
 }
 
 /// A Markdown text with its code blanked out, line for line: fenced code
@@ -578,25 +767,10 @@ fn markdown_prose(text: &str) -> String {
     let mut fence: Option<(char, usize)> = None;
     let mut lines = Vec::new();
     for line in text.lines() {
-        let trimmed = line.trim_start_matches(' ');
-        let indent = line.len() - trimmed.len();
-        let opener = trimmed
-            .chars()
-            .next()
-            .filter(|&c| indent < 4 && (c == '`' || c == '~'));
-        let run = opener.map_or(0, |c| trimmed.chars().take_while(|&d| d == c).count());
-        match fence {
-            Some((character, length)) => {
-                if opener == Some(character) && run >= length && trimmed[run..].trim().is_empty() {
-                    fence = None;
-                }
-                lines.push(String::new());
-            }
-            None if run >= 3 => {
-                fence = opener.map(|character| (character, run));
-                lines.push(String::new());
-            }
-            None => lines.push(line.to_owned()),
+        if step_fence(&mut fence, line) {
+            lines.push(String::new());
+        } else {
+            lines.push(line.to_owned());
         }
     }
     let joined = lines.join("\n");

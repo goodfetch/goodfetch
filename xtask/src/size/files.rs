@@ -169,7 +169,12 @@ fn measure_entry(root: &Path, entry: Entry) -> Result<Measured> {
                 .with_context(|| format!("parsing the OCI image manifest {}", path.display()))?;
             image.config.size + image.layers.iter().map(|layer| layer.size).sum::<u64>()
         }
-        Kind::NpmPackage | Kind::Wheel | Kind::ReleaseArchive | Kind::Executable | Kind::Crate => {
+        Kind::NpmPackage
+        | Kind::Wheel
+        | Kind::ReleaseArchive
+        | Kind::Executable
+        | Kind::Crate
+        | Kind::BrowserArchive => {
             let metadata =
                 std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
             if !metadata.is_file() {

@@ -70,7 +70,7 @@ pub use document::{
     Matched, SelectorInvalid, check_fields, check_selector, check_xpath, value_locators,
 };
 pub use driver::{
-    Body, FetchBounds, FetchFailure, Fetched, Hop, Reuse, Sending, Sent, Transport,
+    Body, CallFailure, FetchBounds, FetchFailure, Fetched, Hop, Reuse, Sending, Sent, Transport,
     TransportFailure, fetch, met,
 };
 pub use gate::{

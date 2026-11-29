@@ -167,10 +167,12 @@ impl AttemptFailure {
             error.details().cloned().unwrap_or_default(),
         );
         let transport = match failure.transport() {
-            // The browser's own error is an error object entering the
-            // crawl, classed as one: its transport's failure names no
-            // network error of its own.
-            None | Some(TransportFailure::Browser(_)) => return entered,
+            // The browser's and Fetch backend's own errors are error objects
+            // entering the crawl, classed as one: their transport failure names
+            // no network error of its own.
+            None | Some(TransportFailure::Browser(_) | TransportFailure::Backend(_)) => {
+                return entered;
+            }
             Some(transport) => transport,
         };
         let why = match class(transport.met()) {

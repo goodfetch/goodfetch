@@ -246,17 +246,32 @@ fn answer(script: &Value, method: &str, params: &Value, calls: &[Value]) -> Valu
             None => json!({ "result": {} }),
         },
         _ => match script["answers"].get(method).cloned() {
-            Some(Value::Object(mut scripted)) => {
-                let scripted = if scripted.remove("with_environment") == Some(json!(true)) {
-                    expanded(Value::Object(scripted))
-                } else {
-                    Value::Object(scripted)
-                };
-                written(scripted)
+            Some(Value::Array(items)) if !items.is_empty() => {
+                let seen = calls
+                    .iter()
+                    .filter(|entry| entry["method"].as_str() == Some(method))
+                    .count();
+                resolve_scripted(items[seen.min(items.len() - 1)].clone())
             }
-            Some(scripted) => scripted,
+            Some(scripted) => resolve_scripted(scripted),
             None => error(METHOD_NOT_FOUND, &format!("no answer to `{method}`")),
         },
+    }
+}
+
+/// Applies optional `with_environment` expansion and `writes` side effects to
+/// a scripted answer object.
+fn resolve_scripted(scripted: Value) -> Value {
+    match scripted {
+        Value::Object(mut members) => {
+            let scripted = if members.remove("with_environment") == Some(json!(true)) {
+                expanded(Value::Object(members))
+            } else {
+                Value::Object(members)
+            };
+            written(scripted)
+        }
+        other => other,
     }
 }
 

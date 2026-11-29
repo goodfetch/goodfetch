@@ -1271,12 +1271,17 @@ impl FetchTiers {
         if name.is_empty() {
             return None;
         }
+        let timeout = if bounds.first_byte.duration() < bounds.navigation.duration() {
+            bounds.first_byte.clone()
+        } else {
+            bounds.navigation.clone()
+        };
         Some(Arc::new(FetchBackendTransport::new(
             name.to_owned(),
             Arc::clone(run),
             settings.clone(),
             addresses.clone(),
-            bounds.navigation.clone(),
+            timeout,
             fallback,
         )))
     }
@@ -1379,6 +1384,13 @@ impl FetchTiers {
             accepts: &accepts,
             encoding: hand_over.encoding,
             readers: Some(&hand_over.untouched),
+        };
+        let tier_bound;
+        let tier = if tier.backend.is_some() {
+            tier_bound = tier.with_lease(Arc::clone(&hand_over.lease));
+            &tier_bound
+        } else {
+            tier
         };
         let (serve_transport, deferred_cache) = tier.deferred_transport();
         let secret_hop = bind_secret_hop(run, hand_over, tier, &serve_transport)?;
@@ -3073,7 +3085,7 @@ impl HttpTier {
             }
             None => (None, self.addresses.clone()),
         };
-        let (uncached, session_proxy) = if let Some(backend) = &self.backend {
+        let (uncached, session_proxy, backend) = if let Some(backend) = &self.backend {
             let session_proxy = self
                 .proxies
                 .as_ref()
@@ -3085,15 +3097,16 @@ impl HttpTier {
             };
             let bound =
                 Arc::new(backend.for_session(addresses.clone(), session_proxy.clone(), fallback));
-            (bound as Arc<dyn Transport>, session_proxy)
+            let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
+            (uncached, session_proxy, Some(bound))
         } else {
             match (&self.proxies, direct) {
                 (Some(proxies), direct) => {
                     let bound = proxies.of(session, proxy_kind, own.cloned(), direct);
                     let session_proxy = Arc::clone(&bound);
-                    (bound as Arc<dyn Transport>, Some(session_proxy))
+                    (bound as Arc<dyn Transport>, Some(session_proxy), None)
                 }
-                (None, Some(direct)) => (direct, None),
+                (None, Some(direct)) => (direct, None, None),
                 // The Run's own transport, already answering from its source.
                 (None, None) => {
                     return Ok(HttpTier {
@@ -3106,6 +3119,7 @@ impl HttpTier {
         Ok(HttpTier {
             transport: answering(self.caching.as_ref(), &uncached),
             uncached,
+            backend,
             session_proxy,
             addresses,
             ..self.clone()
@@ -3185,6 +3199,48 @@ impl HttpTier {
             None => cached_transport,
         };
         (transport, deferred)
+    }
+
+    /// Returns a clone whose Fetch backend transport is bound to `lease` so
+    /// every `fetch.request` checks and never outlives the attempt's lease
+    /// (ADRs 0033 and 0080).
+    pub(crate) fn with_lease(&self, lease: Arc<dyn goodfetch_engine::lease::LeaseCheck>) -> Self {
+        let Some(backend) = &self.backend else {
+            return self.clone();
+        };
+        let bound = Arc::new(backend.for_lease(lease));
+        let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
+        let cached = answering(self.caching.as_ref(), &uncached);
+        let transport: Arc<dyn Transport> = match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: cached,
+                jar: Arc::clone(jar),
+            }),
+            None => cached,
+        };
+        Self {
+            transport,
+            uncached,
+            backend: Some(bound),
+            ..self.clone()
+        }
+    }
+
+    /// The Session's engine HTTP transport, bypassing any Fetch backend while
+    /// keeping the Session's cookie jar (used by `page.request` inside a
+    /// declared Effect, ADR 0106).
+    pub(crate) fn engine_transport(&self) -> Arc<dyn Transport> {
+        let Some(backend) = &self.backend else {
+            return Arc::clone(&self.transport);
+        };
+        let fallback = backend.fallback();
+        match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: fallback,
+                jar: Arc::clone(jar),
+            }),
+            None => fallback,
+        }
     }
 
     /// The tier Provenance names for a document this tier fetched under

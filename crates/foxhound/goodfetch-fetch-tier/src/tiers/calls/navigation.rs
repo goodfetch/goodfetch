@@ -97,7 +97,13 @@ pub(super) async fn navigate(
     let mut permit = Some(gate.admit(&first).await.map_err(stopped)?);
     let identity = &run.identity;
     let clock = identity.clock();
-    let http = &page.http;
+    let http_bound;
+    let http = if page.http.backend.is_some() {
+        http_bound = page.http.with_lease(Arc::clone(&page.hand_over.lease));
+        &http_bound
+    } else {
+        &page.http
+    };
     // A document tier runs no refresh: a handler's own navigation is given
     // the stub (ADR 0118).
     let following = Following {

@@ -10,10 +10,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use goodfetch_engine::client::Client;
+use goodfetch_engine::client::{Client, ClientRawError};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::framing::Received;
+use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::plugin_host::instance::{CallFailure, CallOptions, PluginInstance};
 use goodfetch_engine::plugin_kinds::run_plugins::{RunKindPlugin, StartError};
 use goodfetch_engine::plugin_kinds::{Accounts, Failure, PluginCall, call_sdk_handler};
@@ -73,6 +74,7 @@ pub struct ProcessFetchBackend {
     name: String,
     instance: PluginInstance,
     confinement: PluginConfinement,
+    lease: Option<Arc<dyn LeaseCheck>>,
 }
 
 impl ProcessFetchBackend {
@@ -83,6 +85,7 @@ impl ProcessFetchBackend {
             name,
             instance,
             confinement: PluginConfinement::Full,
+            lease: None,
         }
     }
 
@@ -94,10 +97,36 @@ impl ProcessFetchBackend {
         self
     }
 
+    /// Bounds every `fetch.request` call on this backend by `lease`, refusing
+    /// calls once the lease ends and never outliving [`LeaseCheck::enclosing`].
+    #[must_use]
+    pub fn with_lease(mut self, lease: Arc<dyn LeaseCheck>) -> Self {
+        self.lease = Some(lease);
+        self
+    }
+
     /// How this process Fetch backend instance was confined.
     #[must_use]
     pub const fn confinement(&self) -> PluginConfinement {
         self.confinement
+    }
+
+    fn call_options(
+        &self,
+        params: &FetchRequestParams,
+        deadline: Option<&Deadline>,
+    ) -> CallOptions {
+        let mut options = match deadline {
+            Some(deadline) => CallOptions::read(deadline.clone()),
+            None => CallOptions::default(),
+        };
+        if let Ok(url) = url::Url::parse(&params.url) {
+            options = options.with_fetch_target(url.origin());
+        }
+        if let Some(lease) = &self.lease {
+            options = options.with_lease(Arc::clone(lease));
+        }
+        options
     }
 }
 
@@ -110,10 +139,7 @@ impl FetchBackendPrimitives for ProcessFetchBackend {
         &'call self,
         params: &'call FetchRequestParams,
     ) -> BackendFuture<'call, Result<Received, CallFailure>> {
-        let mut options = CallOptions::default();
-        if let Ok(url) = url::Url::parse(&params.url) {
-            options = options.with_fetch_target(url.origin());
-        }
+        let options = self.call_options(params, None);
         Box::pin(self.instance.call_under(FETCH_REQUEST, params, options))
     }
 
@@ -122,10 +148,7 @@ impl FetchBackendPrimitives for ProcessFetchBackend {
         params: &'call FetchRequestParams,
         deadline: &'call Deadline,
     ) -> Option<BackendFuture<'call, Result<Received, CallFailure>>> {
-        let mut options = CallOptions::read(deadline.clone());
-        if let Ok(url) = url::Url::parse(&params.url) {
-            options = options.with_fetch_target(url.origin());
-        }
+        let options = self.call_options(params, Some(deadline));
         Some(Box::pin(self.instance.call_under(
             FETCH_REQUEST,
             params,
@@ -143,6 +166,7 @@ pub struct SdkFetchBackend {
     name: String,
     client: Client,
     clock: Clock,
+    lease: Option<Arc<dyn LeaseCheck>>,
 }
 
 impl SdkFetchBackend {
@@ -154,7 +178,16 @@ impl SdkFetchBackend {
             name,
             client,
             clock,
+            lease: None,
         }
+    }
+
+    /// Bounds every `fetch.request` call on this backend by `lease`, refusing
+    /// calls once the lease ends and never outliving [`LeaseCheck::enclosing`].
+    #[must_use]
+    pub fn with_lease(mut self, lease: Arc<dyn LeaseCheck>) -> Self {
+        self.lease = Some(lease);
+        self
     }
 
     async fn call_client(
@@ -162,25 +195,77 @@ impl SdkFetchBackend {
         params: &FetchRequestParams,
         deadline: Option<&Deadline>,
     ) -> Result<Received, CallFailure> {
+        if let Some(lease) = &self.lease
+            && let Err(ended) = lease.check()
+        {
+            return Err(CallFailure::Unavailable(
+                lease.withheld(ended, FETCH_REQUEST),
+            ));
+        }
         let mut wire_params = params.clone();
         wire_params.handler = Some(self.name.clone());
-        call_sdk_handler(
-            &self.client,
-            &self.clock,
-            FETCH_REQUEST,
-            &wire_params,
-            deadline.map(|d| (d, WaitedFor::NAVIGATION)),
-            || unavailable(&self.name),
-            (
-                FETCH_HANDLER_FAILED.name,
-                &[
-                    ("backend", &self.name),
-                    ("handler", &self.name),
-                    ("url", &params.url),
-                ],
-            ),
-        )
-        .await
+        let enclosing = self.lease.as_deref().and_then(LeaseCheck::enclosing);
+        let Some(enclosing) = enclosing else {
+            return call_sdk_handler(
+                &self.client,
+                &self.clock,
+                FETCH_REQUEST,
+                &wire_params,
+                deadline.map(|d| (d, WaitedFor::NAVIGATION)),
+                || unavailable(&self.name),
+                (
+                    FETCH_HANDLER_FAILED.name,
+                    &[
+                        ("backend", &self.name),
+                        ("handler", &self.name),
+                        ("url", &params.url),
+                    ],
+                ),
+            )
+            .await;
+        };
+        let mut sent = self
+            .client
+            .send_raw(FETCH_REQUEST, &wire_params)
+            .await
+            .map_err(|_| CallFailure::Unavailable(unavailable(&self.name)))?;
+        let timed = async {
+            match deadline {
+                Some(deadline) => {
+                    deadline
+                        .within(&self.clock, WaitedFor::NAVIGATION, sent.answer())
+                        .await
+                }
+                None => Ok(sent.answer().await),
+            }
+        };
+        let outcome = match enclosing.bound(&self.clock, timed, || None).await {
+            Ok(outcome) => outcome,
+            Err(exceeded) => {
+                sent.cancel().await;
+                return Err(CallFailure::DeadlineExceeded(exceeded));
+            }
+        };
+        match outcome {
+            Ok(received) => Ok(received),
+            Err(ClientRawError::Answered(mut error)) => {
+                if error.data.code == FETCH_HANDLER_FAILED.name {
+                    for (key, value) in [
+                        ("backend", self.name.as_str()),
+                        ("handler", self.name.as_str()),
+                        ("url", params.url.as_str()),
+                    ] {
+                        error
+                            .data
+                            .details
+                            .entry(key.to_owned())
+                            .or_insert_with(|| serde_json::Value::String(value.to_owned()));
+                    }
+                }
+                Err(CallFailure::Answered(error))
+            }
+            Err(_) => Err(CallFailure::Unavailable(unavailable(&self.name))),
+        }
     }
 }
 
@@ -229,6 +314,15 @@ impl RunFetchBackend {
             RunKindPlugin::Sdk { client, clock } => {
                 Self::Sdk(SdkFetchBackend::new(name, client, clock))
             }
+        }
+    }
+
+    /// Bounds every `fetch.request` call on this backend by `lease`.
+    #[must_use]
+    pub fn with_lease(self, lease: Arc<dyn LeaseCheck>) -> Self {
+        match self {
+            Self::Process(backend) => Self::Process(backend.with_lease(lease)),
+            Self::Sdk(backend) => Self::Sdk(backend.with_lease(lease)),
         }
     }
 }
@@ -470,6 +564,7 @@ pub(crate) struct FetchBackendTransport {
     timeout: Deadline,
     fallback: Arc<dyn Transport>,
     session_proxy: Option<Arc<Proxied>>,
+    lease: Option<Arc<dyn LeaseCheck>>,
 }
 
 impl FetchBackendTransport {
@@ -493,6 +588,7 @@ impl FetchBackendTransport {
             timeout,
             fallback,
             session_proxy: None,
+            lease: None,
         }
     }
 
@@ -510,6 +606,23 @@ impl FetchBackendTransport {
             session_proxy,
             ..self.clone()
         }
+    }
+
+    /// Returns a clone bound to an attempt's lease so every `fetch.request`
+    /// call refuses once the lease ends and never outlives its enclosing bound
+    /// (ADRs 0033 and 0080).
+    pub(crate) fn for_lease(&self, lease: Arc<dyn LeaseCheck>) -> Self {
+        Self {
+            lease: Some(lease),
+            ..self.clone()
+        }
+    }
+
+    /// The engine's own HTTP transport behind this backend, used when a request
+    /// must bypass the Fetch backend (such as an Effect sent through
+    /// `page.request`, ADR 0106).
+    pub(crate) fn fallback(&self) -> Arc<dyn Transport> {
+        Arc::clone(&self.fallback)
     }
 }
 
@@ -559,7 +672,10 @@ impl Transport for FetchBackendTransport {
                     TransportFailure::Backend(DriverCallFailure(call_error))
                 })?;
 
-            let backend = RunFetchBackend::from_resolved(self.name.clone(), resolved);
+            let mut backend = RunFetchBackend::from_resolved(self.name.clone(), resolved);
+            if let Some(lease) = &self.lease {
+                backend = backend.with_lease(Arc::clone(lease));
+            }
             let params = FetchRequestParams {
                 url: hop.url.as_str().to_owned(),
                 method: hop.method.as_str().to_owned(),
@@ -873,5 +989,292 @@ mod tests {
     #[case::control("bad\nname", false)]
     fn backend_name_validation(#[case] name: &str, #[case] ok: bool) {
         assert_eq!(validate_name(name).is_ok(), ok);
+    }
+
+    /// A POST crawl request carried by a Fetch backend is still accounted as
+    /// `OperationClass::Read` (ADR 0106; story:7-233).
+    ///
+    /// Covers: story:7-233
+    #[test]
+    fn post_crawl_request_accounts_as_read_in_driver() {
+        let accounts = RecordedAccounts::default();
+        let body = NetFetchBody::new(b"{\"items\":[]}".to_vec());
+        let wire = json!({
+            "status": 200,
+            "headers": [{ "name": "Content-Type", "value": "application/json" }],
+            "body": body,
+        });
+        let outcome = real_time_runtime().block_on(async {
+            let clock = Clock::system();
+            let deadline = Deadline::given(&TIMEOUT_NAVIGATION, 5_000, SettingsLayer::Default);
+            let stub = StubBackend {
+                name: "toy-fetch".to_owned(),
+                answer: Ok(wire),
+            };
+            let mut params = sample_params();
+            params.method = "POST".to_owned();
+            params.body = Some(NetFetchBody::new(b"{\"query\":\"{ products }\"}".to_vec()));
+            FetchBackendDriver::new(&stub, &accounts, &clock, &deadline)
+                .request(&params)
+                .await
+        });
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let recorded = accounts.calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].1["class"], json!("read"));
+    }
+
+    #[derive(Debug)]
+    struct TestLease {
+        enclosing: goodfetch_engine::deadline::Enclosing,
+        ended: std::sync::atomic::AtomicBool,
+    }
+
+    impl goodfetch_engine::lease::LeaseCheck for TestLease {
+        fn check(&self) -> Result<(), goodfetch_engine::lease::LeaseEnded> {
+            if self.ended.load(std::sync::atomic::Ordering::Relaxed) {
+                Err(goodfetch_engine::lease::LeaseEnded::Lost)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn withheld(&self, ended: goodfetch_engine::lease::LeaseEnded, method: &str) -> CallError {
+            CallError::new(
+                &goodfetch_protocol::connection::CALL_CANCELLED,
+                format!("lease {ended}: `{method}` withheld"),
+                &(),
+            )
+        }
+
+        fn enclosing(&self) -> Option<goodfetch_engine::deadline::Enclosing> {
+            Some(self.enclosing.clone())
+        }
+    }
+
+    struct InMemoryFetchPeer {
+        lines: tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    }
+
+    impl InMemoryFetchPeer {
+        fn new(peer: goodfetch_engine::plugin_host::instance::InMemoryPeer) -> Self {
+            use tokio::io::AsyncBufReadExt as _;
+            let (reader, _unused_writer) = tokio::io::split(peer.from_engine);
+            let (_unused_reader, to_engine) = tokio::io::split(peer.to_engine);
+            Self {
+                lines: tokio::io::BufReader::new(reader).lines(),
+                writer: to_engine,
+            }
+        }
+
+        async fn read(&mut self) -> Value {
+            loop {
+                let line = self
+                    .lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("engine closed peer stream unexpectedly");
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg["method"] != json!("$/ping") {
+                    return msg;
+                }
+            }
+        }
+
+        async fn accept_hello(&mut self) {
+            use tokio::io::AsyncWriteExt as _;
+            let hello = self.read().await;
+            assert_eq!(hello["method"], json!("hello"));
+            let mut reply = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "result": {
+                    "protocol_version": "0.1",
+                    "name": "hung-fetch",
+                    "version": "1.0.0",
+                    "kinds": [{ "kind": "fetch", "capabilities": ["transport"] }],
+                    "network_level": "none",
+                },
+            }))
+            .unwrap();
+            reply.push(b'\n');
+            self.writer.write_all(&reply).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+    }
+
+    fn start_in_memory_fetch(
+        owner: &goodfetch_engine::tasks::TaskOwner,
+        clock: Clock,
+    ) -> (super::PluginInstance, InMemoryFetchPeer) {
+        let manifest_json = json!({
+            "manifest_version": "0.1",
+            "name": "hung-fetch",
+            "version": "1.0.0",
+            "kinds": ["fetch"],
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "plugin",
+            "network_level": "none",
+        });
+        let manifest =
+            goodfetch_protocol::plugin::PluginManifest::read(manifest_json.to_string().as_bytes())
+                .unwrap();
+        let settings = goodfetch_engine::settings::resolve(
+            &goodfetch_engine::settings::Layers::default(),
+            goodfetch_protocol::catalog::Product::Foxhound,
+            goodfetch_protocol::catalog::Product::Foxhound,
+        )
+        .unwrap();
+        let fetch = goodfetch_engine::plugin_gate::PluginFetch::of(
+            &settings,
+            "hung-fetch",
+            clock,
+            owner.blocking_threads(),
+        )
+        .unwrap();
+        let (instance, peer) = super::PluginInstance::start_in_memory(
+            owner,
+            goodfetch_engine::plugin_host::instance::InMemoryPlugin {
+                manifest,
+                product: goodfetch_protocol::catalog::Product::Foxhound,
+                fetch: super::Arc::new(fetch),
+                clock,
+                spend: None,
+            },
+            goodfetch_engine::plugin_host::instance::Scope::Task(None),
+        );
+        (instance, InMemoryFetchPeer::new(peer))
+    }
+
+    /// A hung Fetch backend fails with `deadline_exceeded` naming the tier's
+    /// request timeout (`timeout.navigation`) and receives `$/cancel`.
+    #[tokio::test(start_paused = true)]
+    async fn hung_process_backend_fails_deadline_exceeded_naming_tier_timeout_and_sends_cancel() {
+        let clock = Clock::paused(std::time::SystemTime::UNIX_EPOCH);
+        let root = goodfetch_engine::tasks::TaskOwner::root(
+            goodfetch_engine::tasks::BlockingPolicy::Threads,
+        );
+        let (instance, mut peer) = start_in_memory_fetch(&root, clock);
+        peer.accept_hello().await;
+
+        let backend = super::ProcessFetchBackend::new("hung-fetch".to_owned(), instance.clone());
+        let accounts = RecordedAccounts::default();
+        let deadline = Deadline::given(&TIMEOUT_NAVIGATION, 500, SettingsLayer::Run);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        root.spawn(async move {
+            let result = FetchBackendDriver::new(&backend, &accounts, &clock, &deadline)
+                .request(&sample_params())
+                .await;
+            let _ = tx.send(result);
+        });
+
+        let req = peer.read().await;
+        assert_eq!(req["method"], json!("fetch.request"));
+
+        tokio::time::advance(std::time::Duration::from_millis(501)).await;
+        let outcome = rx.await.unwrap();
+        let Err(Failure::DeadlineExceeded(error)) = outcome else {
+            panic!("expected DeadlineExceeded, got {outcome:?}");
+        };
+        assert_eq!(error.code(), "deadline_exceeded");
+        assert_eq!(
+            error.details().map(|d| d["limit"]["key"].clone()),
+            Some(json!("timeout.navigation")),
+            "{error:?}"
+        );
+
+        let cancel = peer.read().await;
+        assert_eq!(cancel["method"], json!("$/cancel"), "{cancel}");
+        assert_eq!(cancel["params"]["call_id"], req["id"], "{cancel}");
+        assert_eq!(cancel["params"]["deadline"], json!(true), "{cancel}");
+
+        instance.stop().await;
+        root.stop().await;
+    }
+
+    /// A hung Fetch backend never outlives the work item's lease: it is
+    /// cancelled with `$/cancel` at the lease's end even when
+    /// `timeout.navigation` is much longer, and once the lease ends any new
+    /// `fetch.request` is withheld immediately without sending.
+    #[tokio::test(start_paused = true)]
+    async fn hung_process_backend_never_outlives_enclosing_lease_and_withholds_after_lease_ends() {
+        let clock = Clock::paused(std::time::SystemTime::UNIX_EPOCH);
+        let root = goodfetch_engine::tasks::TaskOwner::root(
+            goodfetch_engine::tasks::BlockingPolicy::Threads,
+        );
+        let (instance, mut peer) = start_in_memory_fetch(&root, clock);
+        peer.accept_hello().await;
+
+        let lease_end = clock.now() + std::time::Duration::from_millis(5_000);
+        let enclosing = goodfetch_engine::deadline::Enclosing::new(
+            &Deadline::given(
+                &goodfetch_protocol::settings::TIMEOUT_HOOK,
+                5_000,
+                SettingsLayer::Run,
+            ),
+            goodfetch_protocol::connection::EnclosingCall {
+                operation: "crawl_request.handle".to_owned(),
+                call_id: goodfetch_protocol::jsonrpc::RequestId::Number(1),
+            },
+            move || lease_end,
+        );
+        let lease = super::Arc::new(TestLease {
+            enclosing,
+            ended: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let backend = super::ProcessFetchBackend::new("hung-fetch".to_owned(), instance.clone())
+            .with_lease(super::Arc::clone(&lease) as _);
+        let accounts = RecordedAccounts::default();
+        let deadline = Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Default);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let backend = backend.clone();
+            root.spawn(async move {
+                let result = FetchBackendDriver::new(&backend, &accounts, &clock, &deadline)
+                    .request(&sample_params())
+                    .await;
+                let _ = tx.send(result);
+            });
+        }
+
+        let req = peer.read().await;
+        assert_eq!(req["method"], json!("fetch.request"));
+
+        tokio::time::advance(std::time::Duration::from_millis(5_001)).await;
+        let outcome = rx.await.unwrap();
+        let Err(Failure::DeadlineExceeded(error)) = outcome else {
+            panic!("expected DeadlineExceeded from enclosing lease, got {outcome:?}");
+        };
+        assert_eq!(error.code(), "deadline_exceeded");
+        assert_eq!(
+            error.details().map(|d| d["ended_by"]["operation"].clone()),
+            Some(json!("crawl_request.handle")),
+            "{error:?}"
+        );
+
+        let cancel = peer.read().await;
+        assert_eq!(cancel["method"], json!("$/cancel"), "{cancel}");
+        assert_eq!(cancel["params"]["call_id"], req["id"], "{cancel}");
+        assert_eq!(cancel["params"]["deadline"], json!(true), "{cancel}");
+
+        // Once the lease has ended, a new fetch.request is withheld immediately.
+        lease
+            .ended
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let accounts_after = RecordedAccounts::default();
+        let deadline_after = Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Default);
+        let withheld = FetchBackendDriver::new(&backend, &accounts_after, &clock, &deadline_after)
+            .request(&sample_params())
+            .await;
+        assert!(
+            matches!(withheld, Err(Failure::Ended(_))),
+            "expected withheld call after lease ended, got {withheld:?}"
+        );
+
+        instance.stop().await;
+        root.stop().await;
     }
 }

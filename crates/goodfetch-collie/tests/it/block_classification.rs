@@ -15,28 +15,24 @@ use std::path::Path;
 use goodfetch_protocol::audit::FEATURE_SWITCHED_OFF;
 use goodfetch_protocol::page::BROWSER_BLOCK_CLASSIFICATION;
 use goodfetch_protocol::run::warning::BLOCK_CLASSIFICATION_OFF;
-use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache, cli};
+use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
+use rstest::rstest;
 use serde_json::{Map, Value, json};
 
-use crate::COLLIE;
+use crate::endpoint::audit_entries;
 use crate::page::{opened, started_with};
 
 const SEED: u64 = 857;
 
-/// Exports the Audit log of `env`'s Goodfetch home as JSONL entries.
-fn audit_entries(env: &TestEnv) -> Vec<Value> {
-    let checked = cli(env, COLLIE).args(["audit", "export"]).run().unwrap();
-    assert_eq!(
-        checked.exit,
-        Some(0),
-        "audit export failed: {}",
-        checked.stderr
-    );
-    checked
-        .stdout
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .collect()
+/// Settings map with `browser.block_classification: false` and offline egress.
+fn block_classification_off_settings() -> Map<String, Value> {
+    Map::from_iter([
+        (
+            "browser".to_owned(),
+            json!({ "block_classification": false }),
+        ),
+        ("egress".to_owned(), json!({ "offline": true })),
+    ])
 }
 
 /// Lists field `field` of every object in `report[array]`.
@@ -90,28 +86,26 @@ fn assert_default_classifies_corpus(env: &TestEnv, cache: &Path, proving_ground:
     );
 }
 
-/// With `browser.block_classification: false`, navigating a Session to
-/// captured corpus pages (document-marker rules on 200 and 403, header-only
+/// With `browser.block_classification: false`, navigating a Session to a
+/// captured corpus page (document-marker rules on 200 and 403, header-only
 /// challenge rules, and 429 rate-limit rules) raises no `blocked` error and
-/// answers each page's response as served; the Run's report lists the setting
-/// in `weakened`, carries warning `block_classification_off`, ends with
-/// Verdict `needs_review` naming `browser.block_classification`, and records
-/// `feature_switched_off` in the Audit log.
+/// answers the page's response as served.
 ///
 /// Covers: setting:browser.block_classification
-#[test]
-fn browser_block_classification_off_raises_no_block_cause_and_reports_it() {
+#[rstest]
+#[case::captcha_document_markers("/corpus/captcha", 200)]
+#[case::cloudflare_block_body("/corpus/cloudflare-block", 403)]
+#[case::interstitial_challenge_header("/corpus/interstitial", 403)]
+#[case::rate_limit_status_only("/corpus/rate-limit", 429)]
+fn browser_block_classification_off_raises_no_block_cause(
+    #[case] path: &str,
+    #[case] expected_status: u16,
+) {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
 
-    let off_settings = Map::from_iter([
-        (
-            "browser".to_owned(),
-            json!({ "block_classification": false }),
-        ),
-        ("egress".to_owned(), json!({ "offline": true })),
-    ]);
+    let off_settings = block_classification_off_settings();
     let mut off_engine = started_with(
         &env,
         &cache,
@@ -122,23 +116,50 @@ fn browser_block_classification_off_raises_no_block_cause_and_reports_it() {
     );
     let page =
         opened(&off_engine.ask(2, "run.new_page", &json!({ "run_id": "block-off" }))).page_id;
-    let mut id = 3_u64;
-    for (path, expected_status) in [
-        ("/corpus/captcha", 200),
-        ("/corpus/cloudflare-block", 403),
-        ("/corpus/interstitial", 403),
-        ("/corpus/rate-limit", 429),
-    ] {
-        let url = proving_ground.url("5.access.test", path);
-        let went = off_engine.ask(id, "page.goto", &json!({ "page_id": page, "url": url }));
-        id += 1;
-        assert_eq!(
-            went["result"]["response"]["status"],
-            json!(expected_status),
-            "{path} should answer {expected_status} without raising `blocked`: {went}"
-        );
-    }
-    let finished = off_engine.ask(id, "run.finish", &json!({ "run_id": "block-off" }));
+    let url = proving_ground.url("5.access.test", path);
+    let went = off_engine.ask(3, "page.goto", &json!({ "page_id": page, "url": url }));
+    let _ = off_engine.ask(4, "run.finish", &json!({ "run_id": "block-off" }));
+    let _ = off_engine.finish();
+
+    assert_eq!(
+        went["result"]["response"]["status"],
+        json!(expected_status),
+        "{path} should answer {expected_status} without raising `blocked`: {went}"
+    );
+}
+
+/// With `browser.block_classification: false`, the Run's report lists the
+/// setting in `weakened`, carries warning `block_classification_off`, ends
+/// with Verdict `needs_review` naming `browser.block_classification`, and
+/// records `feature_switched_off` in the Audit log; at default (`true`), the
+/// same corpus page raises `blocked` with no weakening.
+///
+/// Covers: setting:browser.block_classification
+#[test]
+fn browser_block_classification_off_reports_weakening_and_audit_entry() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+
+    let off_settings = block_classification_off_settings();
+    let mut off_engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "block-off",
+        &off_settings,
+        |_| {},
+    );
+    let page =
+        opened(&off_engine.ask(2, "run.new_page", &json!({ "run_id": "block-off" }))).page_id;
+    let url = proving_ground.url("5.access.test", "/corpus/captcha");
+    let went = off_engine.ask(3, "page.goto", &json!({ "page_id": page, "url": url }));
+    assert_eq!(
+        went["result"]["response"]["status"],
+        json!(200),
+        "/corpus/captcha should answer 200 without raising `blocked`: {went}"
+    );
+    let finished = off_engine.ask(4, "run.finish", &json!({ "run_id": "block-off" }));
     let _ = off_engine.finish();
 
     let report = &finished["result"];

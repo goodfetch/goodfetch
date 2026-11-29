@@ -99,7 +99,7 @@ pub(crate) fn serving_tls(
 
 /// A TLS Connection to `address`, naming [`SERVER_NAME`], from a Client
 /// that trusts only `trusted`.
-fn connected(
+pub(crate) fn connected(
     address: SocketAddr,
     trusted: &CertificateDer<'static>,
 ) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {

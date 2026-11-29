@@ -21,6 +21,16 @@ export const REPO_ROOT: string = path.resolve(MCP_CONFORMANCE_DIR, "../..");
 
 export const PRODUCT_PROFILES: readonly string[] = ["browser", "agent", "run", "code", "full"];
 
+export const FOXHOUND_PROFILES: readonly string[] = [
+  "crawl",
+  "data",
+  "browser",
+  "agent",
+  "run",
+  "code",
+  "full",
+];
+
 export type InspectorPhase =
   | "boot-smoke-stdio"
   | "boot-smoke-http"

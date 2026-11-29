@@ -105,7 +105,7 @@ fn a_block_moves_its_request_to_the_browser_only_for_a_challenge_on_a_tier_short
     #[case] met: Met,
     #[case] action: Action,
 ) {
-    assert_eq!(on_block(&cause, met), action);
+    assert_eq!(on_block(&cause, &met), action);
 }
 
 /// A refusal of a Label's transport is answered on the fetch tier first:
@@ -151,7 +151,7 @@ fn a_refusal_of_the_transport_samples_its_label_again(
     #[case] met: Met,
     #[case] action: Action,
 ) {
-    assert_eq!(on_block(&cause, met), action);
+    assert_eq!(on_block(&cause, &met), action);
 }
 
 const HIGHER: TierPosition = TierPosition {
@@ -482,11 +482,11 @@ fn escalation_decides_from_typed_variants_never_failure_text() {
         })
     );
     assert_eq!(
-        on_block(&BlockCause::IpBlock, by_transport(FetchTier::Http, false)),
+        on_block(&BlockCause::IpBlock, &by_transport(FetchTier::Http, false)),
         Action::Sample
     );
     assert_eq!(
-        on_block(&BlockCause::RateLimit, on(FetchTier::Http, false)),
+        on_block(&BlockCause::RateLimit, &on(FetchTier::Http, false)),
         Action::Blocked
     );
 }

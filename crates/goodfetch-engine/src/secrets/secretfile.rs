@@ -64,8 +64,8 @@ impl SecretProvider for SecretFiles {
     }
 }
 
-/// The value of the file `name` in `folder`.
-fn read(folder: &Path, name: &str) -> Result<SecretString, ProviderFailure> {
+/// Reads the encrypted file `name` in `folder`.
+pub(super) fn read(folder: &Path, name: &str) -> Result<SecretString, ProviderFailure> {
     let identity_path = folder.join(IDENTITY);
     let file = folder.join(format!("{name}.age"));
     let identities = identities(&identity_path)?;
@@ -114,6 +114,32 @@ fn read(folder: &Path, name: &str) -> Result<SecretString, ProviderFailure> {
 /// As a read's: an identity others may read is `NotConfigured`, with the
 /// `chmod` that closes it, and what the file system refuses is translated.
 pub(super) fn make(folder: &Path, name: &str, value: &SecretString) -> Result<(), ProviderFailure> {
+    write_with(folder, name, value, false)
+}
+
+/// Writes or replaces the file `name` in `folder` so it holds `value`,
+/// encrypted to the folder's identity (creating the identity when absent,
+/// only its owner's). Each file appears whole or not at all through an
+/// atomic replace. It blocks: run it under a blocking policy.
+///
+/// # Errors
+///
+/// As a read's: an identity others may read is `NotConfigured`, with the
+/// `chmod` that closes it, and what the file system refuses is translated.
+pub(super) fn write(
+    folder: &Path,
+    name: &str,
+    value: &SecretString,
+) -> Result<(), ProviderFailure> {
+    write_with(folder, name, value, true)
+}
+
+fn write_with(
+    folder: &Path,
+    name: &str,
+    value: &SecretString,
+    replace: bool,
+) -> Result<(), ProviderFailure> {
     use secrecy::ExposeSecret as _;
     use std::io::Write as _;
 
@@ -126,10 +152,10 @@ pub(super) fn make(folder: &Path, name: &str, value: &SecretString) -> Result<()
             identity.to_public(),
             identity.to_string().expose_secret()
         ));
-        publish(folder, &identity_path, text.as_bytes())?;
+        publish(folder, &identity_path, text.as_bytes(), false)?;
     }
     let file = folder.join(format!("{name}.age"));
-    if file.exists() {
+    if !replace && file.exists() {
         return Ok(());
     }
     let identities = identities(&identity_path)?;
@@ -148,15 +174,15 @@ pub(super) fn make(folder: &Path, name: &str, value: &SecretString) -> Result<()
         .write_all(value.expose_secret().as_bytes())
         .and_then(|()| writer.finish().map(drop))
         .map_err(|error| translate_io(&error, &file))?;
-    publish(folder, &file, &encrypted)
+    publish(folder, &file, &encrypted, replace)
 }
 
 /// Writes `bytes` to `path` in `folder` through a temporary file only its
-/// owner may read, synced, then linked where no file is, so a reader never
-/// sees half of one; a file another maker put there first is kept. The
-/// folder is synced after the link, so the file survives a power cut once
-/// this answers (ADR 0002), whichever maker linked it.
-fn publish(folder: &Path, path: &Path, bytes: &[u8]) -> Result<(), ProviderFailure> {
+/// owner may read, synced, then linked (or atomically renamed when
+/// `replace` is true), so a reader never sees half of one. The folder is
+/// synced after the link/rename, so the file survives a power cut once this
+/// answers (ADR 0002).
+fn publish(folder: &Path, path: &Path, bytes: &[u8], replace: bool) -> Result<(), ProviderFailure> {
     use std::io::Write as _;
 
     let failed = |error: io::Error| translate_io(&error, path);
@@ -164,10 +190,16 @@ fn publish(folder: &Path, path: &Path, bytes: &[u8]) -> Result<(), ProviderFailu
     let mut temporary = tempfile::NamedTempFile::new_in(folder).map_err(failed)?;
     temporary.write_all(bytes).map_err(failed)?;
     temporary.as_file().sync_all().map_err(failed)?;
-    match temporary.persist_noclobber(path) {
-        Ok(_) => {}
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(failed(error.error)),
+    if replace {
+        temporary
+            .persist(path)
+            .map_err(|error| failed(error.error))?;
+    } else {
+        match temporary.persist_noclobber(path) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(failed(error.error)),
+        }
     }
     durable::sync_folder(folder);
     Ok(())

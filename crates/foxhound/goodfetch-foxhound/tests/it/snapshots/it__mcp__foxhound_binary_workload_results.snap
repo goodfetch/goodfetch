@@ -1,0 +1,89 @@
+---
+source: crates/foxhound/goodfetch-foxhound/tests/it/mcp.rs
+expression: "serde_json::to_string_pretty(&json!({\n    \"crawl_start\":\n    {\n        \"redacted_bytes\":\n        serde_json::to_vec(&redacted_crawl_start).unwrap().len(), \"payload\":\n        redacted_crawl_start,\n    }, \"run_outcomes\":\n    {\n        \"redacted_bytes\":\n        serde_json::to_vec(&redacted_outcomes).unwrap().len(), \"payload\":\n        redacted_outcomes,\n    }, \"run_records\":\n    {\n        \"redacted_bytes\":\n        serde_json::to_vec(&redacted_records).unwrap().len(), \"payload\":\n        redacted_records,\n    },\n})).unwrap()"
+---
+{
+  "crawl_start": {
+    "payload": {
+      "lifecycle": "running",
+      "needs": "foxhound",
+      "run_id": "<run_id>",
+      "seeds": [
+        {
+          "id": "<id>",
+          "kind": "added",
+          "url": "http://2.catalog.test:<port>/products/P-0028"
+        }
+      ],
+      "started_as": "new"
+    },
+    "redacted_bytes": 173
+  },
+  "run_outcomes": {
+    "payload": {
+      "ended": true,
+      "next": 1,
+      "outcomes": [
+        {
+          "attempts": 1,
+          "ended_at": "<timestamp>",
+          "errors": [],
+          "kind": "succeeded",
+          "position": 1,
+          "records": [
+            {
+              "committed": 1,
+              "dataset": "pages",
+              "dropped": 0,
+              "rejected": 0
+            }
+          ],
+          "request": {
+            "depth": 0,
+            "id": "<id>",
+            "label": "page",
+            "url": "http://2.catalog.test:<port>/products/P-0028"
+          }
+        }
+      ]
+    },
+    "redacted_bytes": 293
+  },
+  "run_records": {
+    "payload": {
+      "count": 1,
+      "last": 1,
+      "records": [
+        {
+          "committed_at": "<timestamp>",
+          "number": 1,
+          "provenance": {
+            "clean_up_rules": "sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9",
+            "encoding": {
+              "encoding": "UTF-8",
+              "source": "header"
+            },
+            "request_id": "<request_id>",
+            "tier": {
+              "chosen": "forced",
+              "forced_by": "run",
+              "tier": "http"
+            },
+            "value_transforms": []
+          },
+          "request_id": "<request_id>",
+          "url": "http://2.catalog.test:<port>/products/P-0028",
+          "value": {
+            "base_url": "http://2.catalog.test:<port>/products/P-0028",
+            "fetched_at": "<timestamp>",
+            "main_content": "found",
+            "markdown": "Product ID: P-0028\n\nPrice: $449.92\n\n[Back to page 3 of the catalog](http://2.catalog.test:<port>/catalog/3)\n",
+            "status": 200,
+            "url": "http://2.catalog.test:<port>/products/P-0028"
+          }
+        }
+      ]
+    },
+    "redacted_bytes": 731
+  }
+}

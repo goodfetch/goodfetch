@@ -47,6 +47,8 @@ export UV_PYTHON=${pythons[0]}
 echo "UV_PYTHON=$UV_PYTHON" >>"$environment"
 uv sync --frozen --quiet --directory sdks/python/collie/tests/integration/mcp-frameworks
 uv sync --frozen --quiet --directory sdks/python/collie/tests/integration/google-adk
+uv sync --frozen --quiet --directory integrations/foxhound/airbyte/runtime
+uv sync --frozen --quiet --directory adapters/foxhound/llamaindex
 just fetch
 # The browsers of the locked Playwright: the Release suite runs every
 # Playwright test on Chromium, Firefox and WebKit (TESTING.md, Browsers), and

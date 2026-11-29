@@ -11,6 +11,7 @@ import path from "node:path";
 import { provingGroundObservations, taskStartUrl, test, toolPath } from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
 import {
+  FOXHOUND_PROFILES,
   InspectorCheckError,
   PRODUCT_PROFILES,
   REPO_ROOT,
@@ -232,6 +233,7 @@ describe("MCP Inspector CLI runs (#418)", () => {
     expect(report.verifiedSkillUris.length).toBeGreaterThan(0);
   });
 
+  // Covers: story:11-1134, mcp-profile:crawl, mcp-profile:data
   test("real commit artifact: goodfetch-foxhound passes boot smoke (with Proving ground), --strict on all profiles, and --verify --require-digests", async ({
     provingGround,
     testEnv,
@@ -243,7 +245,7 @@ describe("MCP Inspector CLI runs (#418)", () => {
     const report = await runInspectorSuite({
       label: "goodfetch-foxhound",
       binary: toolPath(testEnv.tools, "foxhound"),
-      profiles: PRODUCT_PROFILES,
+      profiles: FOXHOUND_PROFILES,
       provingGround: {
         url,
         resolve,
@@ -255,7 +257,7 @@ describe("MCP Inspector CLI runs (#418)", () => {
     expect(report.stdioToolsCount).toBeGreaterThan(0);
     expect(report.httpToolsCount).toBeGreaterThan(0);
     expect(report.provingGroundVisited).toBe(true);
-    expect(report.checkedProfiles).toEqual(PRODUCT_PROFILES);
+    expect(report.checkedProfiles).toEqual(FOXHOUND_PROFILES);
     expect(report.verifiedSkillUris.length).toBeGreaterThan(0);
   });
 

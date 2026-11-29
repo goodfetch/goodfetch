@@ -1,0 +1,21 @@
+data:
+  connectorSubtype: api
+  connectorType: source
+  definitionId: 8c6e1b8e-4d89-4c76-9f61-5c5c7f6f6110
+  dockerImageTag: 0.0.0
+  dockerRepository: goodfetch/source-goodfetch-foxhound
+  githubIssueLabel: source-goodfetch-foxhound
+  license: MIT
+  name: Goodfetch Foxhound
+  registries:
+    cloud:
+      enabled: false
+    oss:
+      enabled: true
+  releaseStage: alpha
+  documentationUrl: https://goodfetch.dev/docs/integrations/airbyte
+  supportLevel: community
+  tags:
+    - language:manifest-only
+    - cdk:low-code
+metadataSpecVersion: "1.0"

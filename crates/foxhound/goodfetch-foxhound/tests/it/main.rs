@@ -209,6 +209,7 @@ mod learned_rules;
 #[cfg(not(windows))]
 mod light_browser;
 mod limits;
+mod mcp;
 mod navigation_gate;
 mod needs_you;
 #[cfg(all(
@@ -245,6 +246,7 @@ mod seeds;
 mod served_calls;
 mod service_manager;
 mod session_pool;
+mod sink_cli;
 mod sinks;
 mod sinks_security;
 mod site;

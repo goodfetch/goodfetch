@@ -14,6 +14,7 @@ from goodfetch_collie_client.generated.open_values import (
     CancelledBy,
     Claim,
     ClosedValue,
+    FetchTier,
     ListEnded,
     ModelUnavailableReason,
     NotAddedReason,
@@ -1676,27 +1677,6 @@ class ExtractorUnavailableDetails(BaseModel):
     )
     extractor: str
     """The Extractor, as `content.extractor` names it."""
-
-
-class FetchTier(StrEnum):
-    """
-    A tier that fetches a crawl request's document (ADR 0020), from the
-    cheapest up.
-    """
-
-    http = "http"
-    """
-    An HTTP request, over reqwest in `standard` and `identified`
-    Sessions.
-    """
-    discovered_api = "discovered_api"
-    """The site's own API, found from its pages."""
-    browser_fetch = "browser_fetch"
-    """A request sent from a browser page's context."""
-    light_browser = "light_browser"
-    """A browser that runs scripts without layout."""
-    browser = "browser"
-    """Collie's browser page."""
 
 
 class FieldLocator1(BaseModel):
@@ -7525,6 +7505,7 @@ class TierProvenance(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
     call: str | None = None
     """

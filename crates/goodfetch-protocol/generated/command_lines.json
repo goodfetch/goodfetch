@@ -892,6 +892,10 @@
         "name": "upgrade-files"
       },
       {
+        "commands": [],
+        "name": "auth"
+      },
+      {
         "commands": [
           {
             "commands": [],
@@ -1347,7 +1351,24 @@
             "name": "list"
           },
           {
-            "commands": [],
+            "commands": [
+              {
+                "commands": [],
+                "name": "redeliver"
+              },
+              {
+                "commands": [],
+                "name": "recover"
+              },
+              {
+                "commands": [],
+                "name": "replay"
+              },
+              {
+                "commands": [],
+                "name": "backfill"
+              }
+            ],
             "name": "deliver"
           }
         ],

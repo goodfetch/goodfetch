@@ -1572,7 +1572,7 @@ impl FetchTiers {
             (Some(_), _) => None,
             (None, Some(forced)) => {
                 return Err(Stop::failed(undeclared(
-                    choice.tier,
+                    choice.tier.clone(),
                     forced,
                     &opened.document.url,
                 )));
@@ -1652,7 +1652,7 @@ impl FetchTiers {
         });
         if let Some(call) = unsent {
             let error = match &choice.forced {
-                Some(forced) => unsendable(choice.tier, forced, call),
+                Some(forced) => unsendable(choice.tier.clone(), forced, call),
                 None => match unserved(choice, call, false) {
                     Unserved::Escalated(error) | Unserved::Refused(error) => error,
                 },
@@ -3347,7 +3347,7 @@ impl HttpTier {
     pub fn sent_on(&self, chosen: FetchTier) -> FetchTier {
         match chosen {
             FetchTier::Http | FetchTier::BrowserFetch => self.transport.tier(),
-            FetchTier::DiscoveredApi | FetchTier::LightBrowser | FetchTier::Browser => chosen,
+            other => other,
         }
     }
 
@@ -3513,7 +3513,7 @@ pub fn tier_provenance(choice: &TierChoice, how: Chosen) -> TierProvenance {
         Chosen::Raced => (TierChosen::Race, None),
     };
     TierProvenance {
-        tier: choice.tier,
+        tier: choice.tier.clone(),
         chosen,
         forced_by: choice.forced.as_ref().map(|forced| {
             if forced.label.is_some() {
@@ -3580,7 +3580,7 @@ pub async fn record_tier(
             entry["encoding_source"] = serde_json::json!(EncodingSource::Detected);
         }
     }
-    if let Some(calls_sent_on) = tier.calls_sent_on {
+    if let Some(calls_sent_on) = &tier.calls_sent_on {
         entry["calls_sent_on"] = serde_json::json!(calls_sent_on);
     }
     if let Some(origin) = origin {
@@ -3632,7 +3632,7 @@ impl RaceEnd {
 }
 
 /// How a tier race of one crawl request ran, for its Provenance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Race<'a> {
     /// The crawl request's ID.
     pub request_id: &'a str,

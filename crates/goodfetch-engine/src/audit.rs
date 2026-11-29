@@ -562,8 +562,11 @@ impl AuditLog {
         layer: Option<SettingsLayer>,
         now: Timestamp,
     ) -> Result<Option<AuditEntry>, AuditError> {
-        self.write(move |store, held| store.prune(held, retention, layer, now))
-            .await
+        let group_member = self.group_member();
+        self.write(move |store, held| {
+            store.prune(held, retention, layer, now, group_member.as_deref())
+        })
+        .await
     }
 
     /// Runs `work` on the writer, starting it at the first write, and
@@ -748,13 +751,13 @@ impl Store {
                 tail,
             )))
         })?;
+        held.member_progress_ready = true;
         let Some((stored_entry, tail)) = committed else {
             return Ok(MemberAppendOutcome::Duplicate {
                 highest_member_sequence: duplicate_highest.unwrap_or(0),
             });
         };
         held.tail = Some(tail);
-        held.member_progress_ready = true;
         let entry = self
             .appended(vec![stored_entry])?
             .pop()
@@ -773,6 +776,7 @@ impl Store {
         retention: Duration,
         layer: Option<SettingsLayer>,
         now: Timestamp,
+        group_member: Option<&str>,
     ) -> Result<Option<AuditEntry>, AuditError> {
         self.work.count(Row::Prunes);
         self.work.count(Row::AuditPrunes);
@@ -822,7 +826,7 @@ impl Store {
                     "retention": u64::try_from(retention.as_millis()).unwrap_or(u64::MAX),
                 }),
                 chained: true,
-                group_member: None,
+                group_member: group_member.map(str::to_owned),
             };
             let (canonical, hash) = self.append(transaction, &tail.previous, &pruned)?;
             Ok(Some((pruned, canonical, hash, tail)))

@@ -27,6 +27,10 @@ use crate::tasks::TaskOwner;
 /// How long the live Audit log feeder waits before retrying a failed send.
 const FEED_RETRY: Duration = Duration::from_millis(250);
 
+/// Maximum number of entries sent in a single `group.audit.append` request so
+/// catch-up replays after restarts stay well below the peer-link line limit.
+const FEED_BATCH_SIZE: usize = 64;
+
 /// Converts a member's local [`AuditEntry`] into the wire [`PeerAuditEntry`]
 /// sent to the Lead Daemon, preserving its local sequence for deduplication.
 pub(crate) fn peer_entry_from(entry: AuditEntry) -> PeerAuditEntry {
@@ -66,10 +70,12 @@ pub(super) async fn feed_audit_log(peering: Arc<Peering>, owner: TaskOwner) {
         && !existing.is_empty()
     {
         let batch: Vec<PeerAuditEntry> = existing.into_iter().map(peer_entry_from).collect();
-        if let Some(highest) = peering.send_audit_with_retry(&owner, batch).await {
-            acked = acked.max(highest);
-        } else {
-            return;
+        for chunk in batch.chunks(FEED_BATCH_SIZE) {
+            if let Some(highest) = peering.send_audit_with_retry(&owner, chunk.to_vec()).await {
+                acked = acked.max(highest);
+            } else {
+                return;
+            }
         }
     }
 
@@ -97,10 +103,12 @@ pub(super) async fn feed_audit_log(peering: Arc<Peering>, owner: TaskOwner) {
             }
             Err(RecvError::Closed) => return,
         };
-        if let Some(highest) = peering.send_audit_with_retry(&owner, batch).await {
-            acked = acked.max(highest);
-        } else {
-            return;
+        for chunk in batch.chunks(FEED_BATCH_SIZE) {
+            if let Some(highest) = peering.send_audit_with_retry(&owner, chunk.to_vec()).await {
+                acked = acked.max(highest);
+            } else {
+                return;
+            }
         }
     }
 }

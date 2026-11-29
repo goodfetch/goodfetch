@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use goodfetch_protocol::events::{
-    EVENTS, EVENTS_SUBSCRIBE, EventsSubscribeParams, LastRead, SubscriptionEnded,
+    EVENTS, EVENTS_SUBSCRIBE, EventsSubscribeParams, LastRead, StreamRedirect, SubscriptionEnded,
 };
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::page::{
@@ -26,6 +26,7 @@ use super::record_event;
 use crate::body;
 use crate::call_error::CallError;
 use crate::composition::{CallContext, CallStream, Handler};
+use crate::engine_context::{EventsRoute, ForwardedEvent};
 use crate::events::{Credits, Envelope, Events};
 use crate::mask::{Masks, Scope};
 use crate::tasks::TaskOwner;
@@ -51,21 +52,69 @@ async fn subscribe(
     context: CallContext,
 ) -> Result<SubscriptionEnded, CallError> {
     let stream = context.stream();
+    if let Some(ref run_id) = params.run_id
+        && let Some(router) = context.engine().group_router()
+    {
+        match router.route_events(run_id.clone()).await? {
+            EventsRoute::Local => {}
+            EventsRoute::Redirect { url, owner } => {
+                return Ok(SubscriptionEnded {
+                    redirect: Some(StreamRedirect { url, owner }),
+                });
+            }
+            EventsRoute::Forward {
+                owner,
+                peer_address,
+            } => {
+                let mut rx = router.forward_events(owner, peer_address, params).await?;
+                let mut pending = std::collections::VecDeque::new();
+                loop {
+                    let credits = stream.credits.spend(MAX_BATCH).await;
+                    if pending.is_empty() {
+                        let Some(batch) = rx.recv().await else {
+                            stream.credits.refund(credits);
+                            return Ok(SubscriptionEnded::default());
+                        };
+                        pending.extend(batch);
+                    }
+                    let mut out = Vec::with_capacity(credits.min(pending.len()));
+                    while out.len() < credits {
+                        let Some(ev) = pending.pop_front() else {
+                            break;
+                        };
+                        record_event(&ev.event);
+                        out.push(ev);
+                    }
+                    stream.credits.refund(credits.saturating_sub(out.len()));
+                    if out.is_empty() {
+                        continue;
+                    }
+                    let batch = ForwardedBatch {
+                        id: stream.id(),
+                        events: &out,
+                    };
+                    if !stream.notify_events(EVENTS, &batch).await {
+                        return Ok(SubscriptionEnded::default());
+                    }
+                }
+            }
+        }
+    }
     let Some(mut subscription) = context
         .events()
-        .subscribe(params.after, params.system_info)
+        .subscribe_for_run(params.after, params.run_id, params.system_info)
         .await
     else {
-        return Ok(SubscriptionEnded {});
+        return Ok(SubscriptionEnded::default());
     };
     loop {
         let credits = stream.credits.spend(MAX_BATCH).await;
         let Some(events) = subscription.next(credits).await else {
-            return Ok(SubscriptionEnded {});
+            return Ok(SubscriptionEnded::default());
         };
         stream.credits.refund(credits.saturating_sub(events.len()));
         if !send_events(stream, events).await {
-            return Ok(SubscriptionEnded {});
+            return Ok(SubscriptionEnded::default());
         }
     }
 }
@@ -94,6 +143,14 @@ pub async fn send_events(stream: &CallStream, events: Vec<Envelope>) -> bool {
 struct Batch<'a> {
     id: &'a RequestId,
     events: &'a [Envelope],
+}
+
+/// Same as [`Batch`], for peer-forwarded raw events without re-encoding
+/// (ADR 0140's E1).
+#[derive(Serialize)]
+struct ForwardedBatch<'a> {
+    id: &'a RequestId,
+    events: &'a [ForwardedEvent],
 }
 
 /// One Server-Sent Events HTTP body streamed through `rpc`'s event-stream
@@ -178,28 +235,100 @@ pub(crate) async fn open_sse_stream(
     Some(SseStream { frames, credits })
 }
 
+/// Opens a Server-Sent Events stream fed by peer-forwarded raw events,
+/// splicing each event's pre-encoded JSON payload verbatim without re-encoding
+/// (ADRs 0055 and 0140's E1).
+pub(crate) fn open_forwarded_sse_stream(
+    mut rx: mpsc::Receiver<Vec<ForwardedEvent>>,
+    masks: Masks,
+    owner: &TaskOwner,
+) -> SseStream {
+    let credits = Credits::new();
+    credits.grant(SSE_CREDITS);
+    let (sender, frames) = mpsc::channel(SSE_CREDITS as usize);
+    let pump_credits = credits.clone();
+    let stopping = owner.token().clone();
+    owner.spawn(async move {
+        let mut pending = std::collections::VecDeque::new();
+        loop {
+            let granted = tokio::select! {
+                biased;
+                () = stopping.cancelled() => return,
+                () = sender.closed() => return,
+                granted = pump_credits.spend(MAX_BATCH) => granted,
+            };
+            if pending.is_empty() {
+                let batch = tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => return,
+                    () = sender.closed() => return,
+                    batch = rx.recv() => match batch {
+                        Some(batch) => batch,
+                        None => return,
+                    },
+                };
+                pending.extend(batch);
+            }
+            let take = granted.min(pending.len());
+            pump_credits.refund(granted.saturating_sub(take));
+            for _ in 0..take {
+                let Some(ev) = pending.pop_front() else {
+                    break;
+                };
+                record_event(&ev.event);
+                let frame = format_raw_sse_frame(
+                    ev.position.0,
+                    &ev.event,
+                    ev.data.get(),
+                    ev.dropped,
+                    &masks,
+                );
+                let sent = tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => false,
+                    outcome = sender.send(frame) => outcome.is_ok(),
+                };
+                if !sent {
+                    return;
+                }
+            }
+        }
+    });
+    SseStream { frames, credits }
+}
+
 /// Formats one [`Envelope`] as a Server-Sent Event frame (`id`, `event`,
 /// `data`), splicing the pre-encoded `envelope.data.json()` verbatim so an
 /// event is encoded once whichever transport carries it (ADR 0140's E1).
 pub(crate) fn format_sse_frame(envelope: &Envelope, masks: &Masks) -> Bytes {
-    let payload = envelope.data.json();
-    let mut json_line = Vec::with_capacity(payload.len() + envelope.event.len() + 64);
+    format_raw_sse_frame(
+        envelope.position.0,
+        envelope.event,
+        envelope.data.json(),
+        envelope.dropped,
+        masks,
+    )
+}
+
+fn format_raw_sse_frame(
+    position: u64,
+    event: &str,
+    payload: &str,
+    dropped: u64,
+    masks: &Masks,
+) -> Bytes {
+    let mut json_line = Vec::with_capacity(payload.len() + event.len() + 64);
     let _ = write!(
         json_line,
-        "{{\"position\":{},\"event\":\"{}\",\"data\":{}",
-        envelope.position.0, envelope.event, payload
+        "{{\"position\":{position},\"event\":\"{event}\",\"data\":{payload}"
     );
-    if envelope.dropped > 0 {
-        let _ = write!(json_line, ",\"dropped\":{}", envelope.dropped);
+    if dropped > 0 {
+        let _ = write!(json_line, ",\"dropped\":{dropped}");
     }
     json_line.push(b'}');
     let masked = masks.apply_json_line(json_line, Scope::Returned);
-    let mut wire = Vec::with_capacity(masked.len() + envelope.event.len() + 40);
-    let _ = write!(
-        wire,
-        "id: {}\nevent: {}\ndata: ",
-        envelope.position.0, envelope.event
-    );
+    let mut wire = Vec::with_capacity(masked.len() + event.len() + 40);
+    let _ = write!(wire, "id: {position}\nevent: {event}\ndata: ");
     wire.extend_from_slice(&masked);
     wire.extend_from_slice(b"\n\n");
     Bytes::from(wire)

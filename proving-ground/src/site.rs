@@ -67,6 +67,7 @@ use crate::site_tools;
 use crate::solvers::{self, Solvers};
 use crate::task::{Task, TaskList};
 use crate::version::VERSION;
+use crate::websub::WebSubHub;
 
 /// The site of one `serve`: its seed and the port it bound.
 pub(crate) struct Site {
@@ -92,6 +93,8 @@ pub(crate) struct Site {
     online: Option<Online>,
     /// Paid fetches state (local chain, facilitator, payment accounting).
     payments: Payments,
+    /// Local `WebSub` hub served under `/websub/` on the control address.
+    websub: WebSubHub,
 }
 
 /// The Proving ground's time step, as `PUT /time-step` sets it.
@@ -156,6 +159,7 @@ impl Site {
             builds,
             online,
             payments: Payments::new(seed),
+            websub: WebSubHub::new(),
         }
     }
 
@@ -731,6 +735,12 @@ impl Site {
                     .respond(method, &host_name, host, target, headers)
                     .await,
             );
+        }
+        if !self.hosts.contains_key(&host_name) {
+            let query = target.split_once('?').map_or("", |(_, q)| q);
+            if let Some(reply) = self.websub.respond(method, host, path, query, body).await {
+                return Some(reply);
+            }
         }
         let online = self.online.as_ref()?;
         if host_name != online::HOST {

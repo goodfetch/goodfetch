@@ -7,16 +7,12 @@
 //! URLs a test names. Foxhound fills these interfaces and no Collie page
 //! does, so only this adapter reaches their call sites in the page crate's
 //! integration tests. Only ever a dev-dependency, never shipped.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a test adapter's records: each lock guards one list for one push or read, never across another lock or an `.await` (ADR 0060)"
-)]
-
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
+use goodfetch_engine::sync::{Mutex, MutexGuard};
 use goodfetch_page::page_value::{
     Admission, DocumentJudgment, DocumentResponse, HandlerPages, Kept, Navigation, NavigationGate,
     ObservedResponse, Observer, PageValue, Permit, Refusal, ResponseObserver, Sending,
@@ -95,9 +91,7 @@ pub struct Observed {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock()
 }
 
 fn first_match<T: Clone>(rules: &[(String, T)], url: &str) -> Option<T> {

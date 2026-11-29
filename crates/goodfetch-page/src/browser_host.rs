@@ -25,7 +25,7 @@
 
 #![expect(
     clippy::disallowed_types,
-    reason = "AtomicI64/AtomicBool/AtomicUsize generate IDs and track single-session/governor state, and std::sync::Mutex protects short non-await tables (ADR 0060)"
+    reason = "AtomicI64/AtomicBool/AtomicUsize generate IDs and track single-session/governor state (ADR 0060)"
 )]
 
 mod negotiation;
@@ -34,7 +34,7 @@ mod personal;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use goodfetch_engine::audit::{AuditLog, Origin};
@@ -93,9 +93,11 @@ use secrecy::ExposeSecret as _;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
+
+use crate::sync::{AsyncMutex, Mutex as StdMutex, MutexGuard};
 
 use crate::sessions::lifecycle::SessionState;
 use offline::{HostBackOutcome, HostKind, OFFLINE_PAUSE_REASON, OfflineSessionTracker};
@@ -399,15 +401,10 @@ impl BrowserHostLink {
         let (reader, writer) = connection.split();
         let (outgoing, outgoing_rx) = mpsc::channel::<Outbound>(OUTGOING_CAPACITY);
 
-        if let Some(previous) = self
-            .transport
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(ActiveTransport {
-                outgoing: outgoing.clone(),
-                transport_shutdown: transport_shutdown.clone(),
-            })
-        {
+        if let Some(previous) = self.transport.lock().replace(ActiveTransport {
+            outgoing: outgoing.clone(),
+            transport_shutdown: transport_shutdown.clone(),
+        }) {
             previous.transport_shutdown.cancel();
         }
 
@@ -438,11 +435,7 @@ impl BrowserHostLink {
     }
 
     fn current_outgoing(&self) -> Option<mpsc::Sender<Outbound>> {
-        self.transport
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(|t| t.outgoing.clone())
+        self.transport.lock().as_ref().map(|t| t.outgoing.clone())
     }
 
     /// Sends the caller's existing `known_certificates` pins to the Browser
@@ -493,12 +486,7 @@ impl BrowserHostLink {
             return;
         }
         // Detach the dead outgoing channel so subsequent calls observe offline.
-        if let Some(previous) = self
-            .transport
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+        if let Some(previous) = self.transport.lock().take() {
             previous.transport_shutdown.cancel();
         }
         if let Ok(effect) = self.tracker.on_link_lost().await {
@@ -514,7 +502,6 @@ impl BrowserHostLink {
             let session = self
                 .session_id
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
                 .map_or_else(|| self.run_id.as_str().to_owned(), |s| s.0.clone());
             let held = self.progress.pause(HumanPause {
@@ -615,7 +602,6 @@ impl BrowserHostLink {
         let shutdown = self
             .transport
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map_or_else(|| self.shutdown.clone(), |t| t.transport_shutdown.clone());
         let link = Arc::clone(self);
@@ -716,18 +702,12 @@ impl BrowserHostLink {
 
     fn store_page_permit(&self, page_id: PageId, permit: Option<Permit>) {
         if let Some(permit) = permit {
-            self.page_permits
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(page_id, permit);
+            self.page_permits.lock().insert(page_id, permit);
         }
     }
 
     fn release_page_permit(&self, page_id: &PageId) {
-        self.page_permits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(page_id);
+        self.page_permits.lock().remove(page_id);
     }
 
     /// Synchronously assigns an ID, attaches `_meta` Trace context, and queues
@@ -924,10 +904,7 @@ impl BrowserHostLink {
     /// Browser host wipes its profile and exits.
     pub(crate) async fn finish_and_close(&self) {
         self.tracker.set_lifecycle(SessionState::Closed).await;
-        self.page_permits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.page_permits.lock().clear();
         let _ = self
             .call_raw(
                 RUN_FINISH.name,
@@ -941,12 +918,7 @@ impl BrowserHostLink {
 
     async fn shutdown(&self) {
         self.shutdown.cancel();
-        if let Some(t) = self
-            .transport
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+        if let Some(t) = self.transport.lock().take() {
             t.transport_shutdown.cancel();
         }
         self.owner.stop().await;
@@ -1372,8 +1344,8 @@ struct RemoteState {
 }
 
 impl RemoteSessions {
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, RemoteState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_state(&self) -> MutexGuard<'_, RemoteState> {
+        self.state.lock()
     }
 
     pub(crate) fn register_page(&self, page_id: PageId, link: Arc<BrowserHostLink>) {
@@ -1434,10 +1406,7 @@ impl RemoteSessions {
             let mut state = self.lock_state();
             if let Some(sid) = result.get("session_id").and_then(Value::as_str) {
                 let session_id = SessionId(sid.to_owned());
-                *link
-                    .session_id
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(session_id.clone());
+                *link.session_id.lock() = Some(session_id.clone());
                 state.sessions.insert(session_id, Arc::clone(link));
             }
             if let Some(pid) = result.get("page_id").and_then(Value::as_str) {
@@ -1959,7 +1928,7 @@ async fn resolve_token(run: &RunParts, config: &BrowserHostSetting) -> Result<St
                 },
             )
             .await
-            .map_err(|error| goodfetch_engine::run::secret_error(&error))?;
+            .map_err(|error| goodfetch_engine::secrets::secret_error(&error))?;
         return Ok(resolved.expose_secret().to_owned());
     }
     Err(unreachable_error(
@@ -2081,7 +2050,7 @@ pub(crate) fn single_session_guard() -> Guard {
             .ok()
             .and_then(|v| v.get("run_id").and_then(Value::as_str).map(str::to_owned))
             .and_then(|s| RunId::parse(&s).ok())?;
-        let mut guard = default_run.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = default_run.lock();
         match &*guard {
             Some(existing) if existing == &run_id => None,
             Some(_) => Some(Box::pin(async {

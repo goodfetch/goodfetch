@@ -7,7 +7,6 @@
 //! the rustdoc line, are the generated member's own.
 
 use std::collections::BTreeSet;
-use std::sync::PoisonError;
 
 use goodfetch_protocol::catalog::Stability;
 use goodfetch_protocol::entries::MODULES;
@@ -81,10 +80,7 @@ pub(crate) fn warn_setting(key: &'static str, text: &str) {
 
 /// Whether this is the first warning of `marker` for `name`.
 fn first(marker: Marker, name: &'static str) -> bool {
-    WARNED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert((marker, name))
+    WARNED.lock().insert((marker, name))
 }
 
 #[cfg(test)]

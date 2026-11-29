@@ -143,6 +143,7 @@ fn secret_settings() -> Settings {
             source: PlaceholderSource::Reference {
                 reference: SecretReference::parse("env:GF_J053_PASSWORD").unwrap(),
                 totp: false,
+                form_field: None,
             },
             domains: vec!["login.test".to_owned()],
         },
@@ -153,6 +154,7 @@ fn secret_settings() -> Settings {
             source: PlaceholderSource::Reference {
                 reference: SecretReference::parse("env:GF_J053_MISSING_VAR").unwrap(),
                 totp: false,
+                form_field: None,
             },
             domains: vec!["login.test".to_owned()],
         },

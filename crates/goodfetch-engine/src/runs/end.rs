@@ -13,6 +13,19 @@ use tokio::sync::{mpsc, watch};
 
 use super::{Command, End, Ending, RunSendWindow};
 
+/// Which phase of a safe-point stop a live Run has reached (#3537).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum StopPhase {
+    /// The Run has not reached its safe point for a stop yet.
+    #[default]
+    Running,
+    /// The Run reached its safe point and is waiting for running Effect bodies
+    /// to close (bounded by `timeout.close` inside `settle_run`).
+    SettlingEffects,
+    /// Effect settlement finished and the Run is committing its end.
+    Closing,
+}
+
 /// The end of a live Run, which a function takes in place of the Run's
 /// handle to end it, to wait until it is let finish or to learn whether
 /// its end is decided (ADR 0145).
@@ -27,6 +40,9 @@ pub struct RunEnd {
     decided: Arc<OnceLock<()>>,
     /// Its send window, whose declared Effects a stop waits for.
     send_window: RunSendWindow,
+    /// The safe-point stop phase, so `run.stop` does not time out while
+    /// `settle_run` is legitimately settling Effects (#3537).
+    phase: Arc<watch::Sender<StopPhase>>,
 }
 
 impl std::fmt::Debug for RunEnd {
@@ -54,7 +70,13 @@ impl RunEnd {
             finish,
             decided: Arc::default(),
             send_window,
+            phase: Arc::new(watch::Sender::new(StopPhase::Running)),
         }
+    }
+
+    /// Watches this Run's safe-point stop phase (#3537).
+    pub(crate) fn stop_phase(&self) -> watch::Receiver<StopPhase> {
+        self.phase.subscribe()
     }
 
     /// Whether the Run's end is decided: from the step of the registry's
@@ -105,7 +127,9 @@ impl RunEnd {
             Ending::Finished(reasons) => End::Finished(reasons),
             Ending::Failed(error) => End::Failed(error),
             Ending::Stopped(reason) => {
+                let _ = self.phase.send(StopPhase::SettlingEffects);
                 self.send_window.settle(None).await;
+                let _ = self.phase.send(StopPhase::Closing);
                 End::Stopped(reason)
             }
         };

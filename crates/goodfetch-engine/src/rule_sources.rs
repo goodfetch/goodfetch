@@ -86,7 +86,38 @@ pub async fn get(
     fetching: &Fetching,
     limit: usize,
 ) -> Result<Fetched, SourceFailure> {
-    get_inner(url, headers, fetching, None, false, limit).await
+    get_inner(
+        url,
+        ConfiguredKind::CleanUpRulesSource,
+        headers,
+        fetching,
+        None,
+        false,
+        limit,
+    )
+    .await
+}
+
+/// GETs `url` as a configured endpoint of `kind` (such as
+/// [`ConfiguredKind::CleanUpRulesSource`] or [`ConfiguredKind::PluginIndex`])
+/// under `fetching`, following HTTPS redirects up to [`MAX_REDIRECTS`] and
+/// reading the body up to `limit` bytes.
+///
+/// # Errors
+///
+/// As [`SourceFailure`] says.
+///
+/// # Cancel safety
+///
+/// Dropping the future closes the connection.
+pub async fn get_for(
+    url: &str,
+    kind: ConfiguredKind,
+    headers: &[(&str, String)],
+    fetching: &Fetching,
+    limit: usize,
+) -> Result<Fetched, SourceFailure> {
+    get_inner(url, kind, headers, fetching, None, false, limit).await
 }
 
 /// GETs a `filter_lists.extra` URL (`http` or `https`) under `fetching`
@@ -107,11 +138,21 @@ pub async fn get_extra(
     page_policy: Option<&Policy>,
     limit: usize,
 ) -> Result<Fetched, SourceFailure> {
-    get_inner(url, &[], fetching, page_policy, true, limit).await
+    get_inner(
+        url,
+        ConfiguredKind::CleanUpRulesSource,
+        &[],
+        fetching,
+        page_policy,
+        true,
+        limit,
+    )
+    .await
 }
 
 async fn get_inner(
     url: &str,
+    kind: ConfiguredKind,
     headers: &[(&str, String)],
     fetching: &Fetching,
     page_policy: Option<&Policy>,
@@ -127,6 +168,7 @@ async fn get_inner(
         let own_host = uri.host() == first.host();
         let mut response = send(
             &uri,
+            kind,
             if own_host { headers } else { &[] },
             fetching,
             page_policy,
@@ -197,9 +239,10 @@ fn joined(base: &Uri, location: &str) -> String {
     format!("{scheme}://{authority}{folder}/{location}")
 }
 
-/// Sends one GET of `uri` with `headers`.
+/// Sends one GET of `uri` with `headers` for configured endpoint `kind`.
 async fn send(
     uri: &Uri,
+    kind: ConfiguredKind,
     headers: &[(&str, String)],
     fetching: &Fetching,
     page_policy: Option<&Policy>,
@@ -217,7 +260,7 @@ async fn send(
         request = request.header(*name, value.as_str());
     }
     let request = request.body(Empty::<Bytes>::new()).map_err(|_| failed())?;
-    let endpoint = fetching.endpoint(ConfiguredKind::CleanUpRulesSource);
+    let endpoint = fetching.endpoint(kind);
     let gate = match page_policy {
         Some(policy) => Gate::Session {
             policy,

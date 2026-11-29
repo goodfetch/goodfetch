@@ -9,7 +9,9 @@ use goodfetch_engine::runs::PauseHeld;
 use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::page::BROWSER_HOST_UNREACHABLE;
 use serde_json::json;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
+
+use crate::sync::AsyncMutex as Mutex;
 
 use crate::sessions::lifecycle::{
     Attributes, Owner, SessionEffect, SessionEvent, SessionState, Source, session as step_session,

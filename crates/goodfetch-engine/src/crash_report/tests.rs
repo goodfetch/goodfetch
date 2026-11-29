@@ -152,3 +152,51 @@ fn a_crash_report_holds_no_value_a_run_resolved() {
         Some("message: the proxy refused %proxy.password%")
     );
 }
+
+/// A crash report written after an earlier panic interrupted a change of the
+/// engine's masks withholds its text rather than masking from the list as the
+/// panic left it, and the panic hook does not abort (ADR 0148, #2430).
+#[test]
+fn a_crash_report_after_interrupted_masks_withholds_its_text_and_does_not_abort() {
+    let env = TestEnv::new();
+    let folder = env.home().join("crashes");
+    let masks = Masks::new();
+    let mask = masks.for_run(Redaction::Off);
+    mask.join(
+        "proxy.password",
+        &SecretString::from("pa ss\"w/rd>?9~"),
+        Reach::Value,
+    );
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        masks.write_for_test(|| panic!("interrupted mid-change"));
+    }));
+    assert!(interrupted.is_err());
+
+    goodfetch_test_support::runtime()
+        .block_on(async {
+            record_panics(
+                folder.clone(),
+                "goodfetch-collie 0.1.0".to_owned(),
+                Clock::paused(SystemTime::UNIX_EPOCH),
+                masks,
+            );
+            std::panic::catch_unwind(|| panic!("later panic with pa ss\"w/rd>?9~"))
+        })
+        .unwrap_err();
+    let _ = std::panic::take_hook();
+
+    let report = std::fs::read_dir(&folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let text = std::fs::read_to_string(report).unwrap();
+    assert!(
+        text.contains("(withheld:")
+            && !text.contains("later panic")
+            && !text.contains("pa ss\"w/rd>?9~")
+            && !text.contains("%proxy.password%"),
+        "expected withheld crash report after interrupted masks, got:\n{text}"
+    );
+}

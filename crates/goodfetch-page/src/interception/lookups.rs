@@ -10,7 +10,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
@@ -147,12 +149,7 @@ impl Lookups {
     pub(crate) async fn lookup(&self, host: &str, port: u16) -> Result<Arc<[SocketAddr]>, Failure> {
         let key = (host.to_ascii_lowercase(), port);
         let now = self.clock.now();
-        if let Some(cached) = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key, now)
-        {
+        if let Some(cached) = self.cache.lock().get(&key, now) {
             return Ok(cached);
         }
         let resolved: Arc<[SocketAddr]> =
@@ -160,7 +157,6 @@ impl Lookups {
         let expires_at = self.clock.now() + CACHE_TTL;
         self.cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, Arc::clone(&resolved), expires_at);
         Ok(resolved)
     }

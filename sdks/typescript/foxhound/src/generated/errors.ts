@@ -2,7 +2,8 @@
 
 import { PageError, ProgramError, RefusedError, UnavailableError, detailsOf, isCollieError, isGoodfetchError, retryAfterOf } from "@goodfetch/collie-client/generated";
 import type { CollieError, ErrorClass, ErrorFields } from "@goodfetch/collie-client/generated";
-import type { BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, HandlerFailedDetails, HookDuplicateDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
+import type { RunDetails } from "@goodfetch/collie-client/generated/types";
+import type { BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
 import { foxhoundWire } from "./wire.ts";
 
 /**
@@ -138,22 +139,6 @@ export class HandlerLostError extends UnavailableError<"handler_lost"> {
 }
 
 /**
- * The crawl declares a second Hook of a name one of its Hooks already carries, so the declaration failed at once, with no I/O: a name identifies one Hook, in `hook_failed`, in the Run trace and for a test's `runHook`. The details name the Hook and its stage. Give each Hook its own `name`.
- */
-export class HookDuplicateError extends ProgramError<"hook_duplicate"> {
-  /**
-   * The code's details, typed; `undefined` when they lack a field the type
-   * requires, as those of an error a program builds without details do.
-   */
-  readonly typedDetails: Readonly<HookDuplicateDetails> | undefined;
-
-  constructor(message: string, fields: ErrorFields = {}) {
-    super(message, { ...fields, name: "HookDuplicateError", code: "hook_duplicate", group: "program", retryable: false });
-    this.typedDetails = detailsOf<HookDuplicateDetails>(fields.details, ["hook", "stage"]);
-  }
-}
-
-/**
  * A Hook can never run, so nothing was done: its `labels` or `datasets` list is empty, which fails at once with no I/O, or, when the Run starts, it is a navigation Hook all of whose Labels force a tier that does not navigate (`http`, `discovered_api` or `browser_fetch`) through `fetch.tier`, so the Run was not started. The details name the Hook and its stage. Scope it to a Label or Dataset it can see, or let one of its Labels navigate.
  */
 export class HookIneffectiveError extends ProgramError<"hook_ineffective"> {
@@ -170,7 +155,7 @@ export class HookIneffectiveError extends ProgramError<"hook_ineffective"> {
 }
 
 /**
- * `run.resume` or `run.retry_failed` would reopen a Run whose crawl declared Hooks in code, which run in its program and which no start under its ID declared again, so the Run was not reopened and nothing was done: its Hooks would be skipped. The details name the Run and the Hooks its run file records. Resume the Run with `crawl.start` and its Run ID from the program that declares them; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`. `crawl.start` takes no Checkpoint yet, so a Checkpoint of such a Run cannot be resumed.
+ * `run.resume` or `run.retry_failed` would reopen a Run whose crawl declared Hooks in code, which run in its program and which no start under its ID declared again, so the Run was not reopened and nothing was done: its Hooks would be skipped. The details name the Run and the Hooks its run file records. Resume the Run with `crawl.start` and its Run ID (passing `checkpoint` to resume from a Checkpoint) from the program that declares them; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`.
  */
 export class HookUndeclaredError extends ProgramError<"hook_undeclared"> {
   /**
@@ -241,6 +226,24 @@ export class LabelUnknownError extends ProgramError<"label_unknown"> {
 export class LeaseLostError extends UnavailableError<"lease_lost"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "LeaseLostError", code: "lease_lost", group: "unavailable", retryable: true });
+  }
+}
+
+/**
+ * The requested Partition count exceeds the number of eligible Group members that can run this crawl. Lower `partitions`, use `auto`, or add eligible Group members.
+ */
+export class PartitionsExceedGroupMembersError extends RefusedError<"partitions_exceed_group_members"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PartitionsExceedGroupMembersError", code: "partitions_exceed_group_members", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * A Partitioned crawl of more than one Partition needs a Daemon group: on a standalone Daemon or an Attached engine, `partitions` can only be 1.
+ */
+export class PartitionsNeedGroupError extends RefusedError<"partitions_need_group"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PartitionsNeedGroupError", code: "partitions_need_group", group: "refused", retryable: false });
   }
 }
 
@@ -392,6 +395,22 @@ export class RetryRequestedError extends PageError<"retry_requested"> {
 }
 
 /**
+ * The Run is not a Continuous crawl, so `run.report_so_far` does not apply to it; call `run.report` once it ends. The details name the Run.
+ */
+export class RunNotContinuousError extends ProgramError<"run_not_continuous"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<RunDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "RunNotContinuousError", code: "run_not_continuous", group: "program", retryable: false });
+    this.typedDetails = detailsOf<RunDetails>(fields.details, []);
+  }
+}
+
+/**
  * The sample crawl refused its pages.
  */
 export class SampleCrawlRefusedError extends RefusedError<"sample_crawl_refused"> {
@@ -448,6 +467,15 @@ export class StagingFullError extends ProgramError<"staging_full"> {
   }
 }
 
+/**
+ * A Continuous crawl was started with `crawl.syndication.websub.mode: on` and no public HTTP listener address (`http_listener.public_url`) configured.
+ */
+export class WebsubListenerRequiredError extends ProgramError<"websub_listener_required"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "WebsubListenerRequiredError", code: "websub_listener_required", group: "program", retryable: false });
+  }
+}
+
 /** The error class of each of Foxhound's Error codes. */
 export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   attempt_ended: AttemptEndedError,
@@ -460,7 +488,6 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   effect_staging_refused: EffectStagingRefusedError,
   handler_failed: HandlerFailedError,
   handler_lost: HandlerLostError,
-  hook_duplicate: HookDuplicateError,
   hook_ineffective: HookIneffectiveError,
   hook_undeclared: HookUndeclaredError,
   hook_unknown: HookUnknownError,
@@ -468,6 +495,8 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   label_unhandled: LabelUnhandledError,
   label_unknown: LabelUnknownError,
   lease_lost: LeaseLostError,
+  partitions_exceed_group_members: PartitionsExceedGroupMembersError,
+  partitions_need_group: PartitionsNeedGroupError,
   payload_invalid: PayloadInvalidError,
   payload_schema_changed: PayloadSchemaChangedError,
   query_failed: QueryFailedError,
@@ -478,10 +507,12 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   response_not_ok: ResponseNotOKError,
   response_unavailable: ResponseUnavailableError,
   retry_requested: RetryRequestedError,
+  run_not_continuous: RunNotContinuousError,
   sample_crawl_refused: SampleCrawlRefusedError,
   sheet_capacity_exceeded: SheetCapacityExceededError,
   sink_guarantee_unmet: SinkGuaranteeUnmetError,
   staging_full: StagingFullError,
+  websub_listener_required: WebsubListenerRequiredError,
 };
 
 /** Foxhound's own Error codes. */
@@ -496,7 +527,6 @@ export type FoxhoundErrorCode =
   | "effect_staging_refused"
   | "handler_failed"
   | "handler_lost"
-  | "hook_duplicate"
   | "hook_ineffective"
   | "hook_undeclared"
   | "hook_unknown"
@@ -504,6 +534,8 @@ export type FoxhoundErrorCode =
   | "label_unhandled"
   | "label_unknown"
   | "lease_lost"
+  | "partitions_exceed_group_members"
+  | "partitions_need_group"
   | "payload_invalid"
   | "payload_schema_changed"
   | "query_failed"
@@ -514,12 +546,14 @@ export type FoxhoundErrorCode =
   | "response_not_ok"
   | "response_unavailable"
   | "retry_requested"
+  | "run_not_continuous"
   | "sample_crawl_refused"
   | "sheet_capacity_exceeded"
   | "sink_guarantee_unmet"
-  | "staging_full";
+  | "staging_full"
+  | "websub_listener_required";
 
-const foxhoundErrorCodes: ReadonlySet<string> = new Set<FoxhoundErrorCode>(["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "handler_failed", "handler_lost", "hook_duplicate", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "retry_requested", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "staging_full"]);
+const foxhoundErrorCodes: ReadonlySet<string> = new Set<FoxhoundErrorCode>(["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "handler_failed", "handler_lost", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "partitions_exceed_group_members", "partitions_need_group", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "retry_requested", "run_not_continuous", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "staging_full", "websub_listener_required"]);
 
 /** An error with one of the Error codes Foxhound raises, which its `code` narrows to the code's class. */
 export type FoxhoundError =
@@ -534,7 +568,6 @@ export type FoxhoundError =
   | EffectStagingRefusedError
   | HandlerFailedError
   | HandlerLostError
-  | HookDuplicateError
   | HookIneffectiveError
   | HookUndeclaredError
   | HookUnknownError
@@ -542,6 +575,8 @@ export type FoxhoundError =
   | LabelUnhandledError
   | LabelUnknownError
   | LeaseLostError
+  | PartitionsExceedGroupMembersError
+  | PartitionsNeedGroupError
   | PayloadInvalidError
   | PayloadSchemaChangedError
   | QueryFailedError
@@ -552,10 +587,12 @@ export type FoxhoundError =
   | ResponseNotOKError
   | ResponseUnavailableError
   | RetryRequestedError
+  | RunNotContinuousError
   | SampleCrawlRefusedError
   | SheetCapacityExceededError
   | SinkGuaranteeUnmetError
-  | StagingFullError;
+  | StagingFullError
+  | WebsubListenerRequiredError;
 
 /** Whether `value` is an error with one of the Error codes Foxhound raises, from any copy of the package. */
 export function isFoxhoundError(value: unknown): value is FoxhoundError {

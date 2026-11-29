@@ -18,12 +18,12 @@
 //!   these approvals, which wait under `timeout.human_pause`.
 #![expect(
     clippy::disallowed_types,
-    reason = "approval table and source-domain set locks are held only for brief map/set operations, never across an `.await` or another lock, so there is no lock order to test under loom (ADR 0060)"
+    reason = "AtomicU64 generates approval IDs outside loom tests (ADR 0060)"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use goodfetch_engine::audit::Origin;
@@ -51,6 +51,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::browser_run::BrowserRun;
 use crate::errors::cancelled;
+use crate::sync::Mutex;
 
 /// The registrable domains a Session source binds top-level navigation to
 /// (ADRs 0056 and 0117; ticket #745), parsed once when the Session opens.
@@ -126,7 +127,7 @@ impl SourceDomains {
             Some(url::Host::Ipv6(address)) => address.to_string(),
             None => return Ok(()),
         };
-        let allowed = self.allowed.lock().unwrap_or_else(PoisonError::into_inner);
+        let allowed = self.allowed.lock();
         if allowed.contains(&domain) {
             Ok(())
         } else {
@@ -145,7 +146,7 @@ impl SourceDomains {
         let Some(normalized) = normalize_domain(trimmed) else {
             return Err(trimmed.to_owned());
         };
-        let allowed = self.allowed.lock().unwrap_or_else(PoisonError::into_inner);
+        let allowed = self.allowed.lock();
         if allowed.contains(&normalized) {
             Ok(())
         } else {
@@ -156,21 +157,13 @@ impl SourceDomains {
     /// Adds a person-approved registrable domain to this live Session's bounds.
     pub(crate) fn allow_domain(&self, domain: &str) {
         if let Some(normalized) = normalize_domain(domain) {
-            self.allowed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(normalized);
+            self.allowed.lock().insert(normalized);
         }
     }
 
     /// Snapshot of currently allowed registrable domains, sorted.
     pub(crate) fn allowed_list(&self) -> Vec<String> {
-        self.allowed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .cloned()
-            .collect()
+        self.allowed.lock().iter().cloned().collect()
     }
 
     /// Builds the `domain_not_allowed` refusal for the person's own code.
@@ -475,11 +468,7 @@ impl Approvals {
 
         let (tx, rx) = oneshot::channel();
         {
-            let mut pending = self
-                .0
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut pending = self.0.pending.lock();
             pending.insert(
                 id.clone(),
                 PendingApproval {
@@ -558,11 +547,7 @@ impl Approvals {
         note: Option<String>,
     ) -> ApprovalAnswered {
         let entry = {
-            let mut pending = self
-                .0
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut pending = self.0.pending.lock();
             pending.remove(id)
         };
         let Some(mut entry) = entry else {
@@ -608,11 +593,7 @@ impl Approvals {
         note: Option<String>,
     ) -> Option<PagePauseAnswered> {
         let id = {
-            let pending = self
-                .0
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let pending = self.0.pending.lock();
             pending
                 .iter()
                 .find(|(_, entry)| entry.page_id.as_ref() == Some(page_id) && entry.tx.is_some())
@@ -639,11 +620,7 @@ struct ApprovalGuard {
 impl Drop for ApprovalGuard {
     fn drop(&mut self) {
         let removed = {
-            let mut pending = self
-                .shared
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut pending = self.shared.pending.lock();
             pending.remove(&self.id).is_some()
         };
         if removed {
@@ -664,11 +641,7 @@ impl Primitives for ApprovalNeedsYou {
         _context: &'a SourceContext,
     ) -> Answering<'a, Result<Vec<NeedsYouItem>, goodfetch_engine::needs_you::SourceError>> {
         let items = {
-            let pending = self
-                .0
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let pending = self.0.pending.lock();
             pending
                 .values()
                 .map(|entry| entry.item.clone())

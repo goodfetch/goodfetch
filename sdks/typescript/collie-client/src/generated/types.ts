@@ -170,7 +170,14 @@ export type ArtifactDownloadFailedDetails = {
  * via the `definition` "ArtifactKind".
  */
 export type ArtifactKind =
-  "browser" | "driver" | "executable_copy" | "engine_executable" | "clean_up_rules" | "mouse_movements";
+  | "browser"
+  | "driver"
+  | "executable_copy"
+  | "engine_executable"
+  | "clean_up_rules"
+  | "mouse_movements"
+  | "plugin"
+  | "plugin_runtime";
 /**
  * What pins an artifact, as an error's details name it, by its `kind`: a
  * Product version, or an installed Plugin that uses a Plugin runtime (ADRs
@@ -225,13 +232,22 @@ export type ProductVersion = string;
  */
 export type Asked = true;
 /**
+ * Why a Plugin artifact's provenance attestation was refused (ADR 0033,
+ * issue 916).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AttestationFailureReason".
+ */
+export type AttestationFailureReason =
+  "missing" | "bad_signature" | "signer_mismatch" | "digest_mismatch" | "malformed";
+/**
  * The layers settings resolve through, lowest first (ADRs 0028 and 0083).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SettingsLayer".
  */
 export type SettingsLayer =
-  "default" | "operator_policy" | "user_configuration" | "project_configuration" | "recipe" | "run";
+  "default" | "operator_policy" | "user_configuration" | "group_member" | "project_configuration" | "recipe" | "run";
 /**
  * A Run ID (ADR 0036): lowercase letters, digits, `.`, `_` and `-`, starting and ending with a letter or a digit, never a name Windows reserves for a device.
  *
@@ -312,15 +328,16 @@ export type MissingBrowser =
  */
 export type ChromeChannel = "stable" | "beta" | "dev" | "canary";
 /**
- * What refuses the user namespace Chromium's sandbox starts in, on a host
- * where a fix exists or the probe does not recognise the refusal (ADR
- * 0049).
+ * What refuses the user namespace Chromium's sandbox starts in, and a
+ * process Plugin's confinement, on a host where a fix exists or the probe
+ * does not recognise the refusal (ADRs 0033 and 0049): the engine's one
+ * startup probe names it for both.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SandboxEnvironment".
  */
 export type SandboxEnvironment =
-  "docker_default_seccomp" | "kubernetes_runtime_default" | "apparmor_userns" | "unknown";
+  "wsl1" | "docker_default_seccomp" | "kubernetes_runtime_default" | "apparmor_userns" | "unknown";
 /**
  * What `cache.verify` found wrong with a body file.
  *
@@ -890,6 +907,7 @@ export type Enqueued =
  * - `max_path_segments`: Its URL's path has more segments than `crawl.max_path_segments`.
  * - `max_segment_repeats`: A segment of its URL's path repeats more than `crawl.max_segment_repeats`.
  * - `max_sitemap_nesting`: A sitemap nested more levels under its sitemap seed than `crawl.max_sitemap_nesting` (ADR 0093).
+ * - `max_entry_age`: A dated sitemap or syndication entry older than `crawl.continuous.max_entry_age` in a Continuous crawl (ADR 0139).
  * - `path_budget`: The first entry of `crawl.path_budgets` whose pattern its URL's path and query match already counted that entry's `max_requests`.
  * - `trap_path`: Its URL's path falls under a trap the Frontier learned and closed (ADR 0005): a path pattern whose pages brought no new page and no URL outside it, which leaves a finished Run `unverified`.
  * - `no_rule`: A sitemap entry no rule of its sitemap seed matches (ADR 0093).
@@ -911,6 +929,7 @@ export type NotAddedReason =
   | "max_path_segments"
   | "max_segment_repeats"
   | "max_sitemap_nesting"
+  | "max_entry_age"
   | "path_budget"
   | "trap_path"
   | "no_rule"
@@ -1109,6 +1128,15 @@ export type WaitUntil = "commit" | "domcontentloaded" | "load";
  * via the `definition` "GovernorLevel".
  */
 export type GovernorLevel = "normal" | "pressure" | "critical";
+/**
+ * A Daemon group's lead epoch (ADRs 0003 and 0055): each Lead Daemon
+ * promoted takes a higher one, and a Group member refuses a peer message
+ * carrying a lower epoch than the highest it has recorded.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LeadEpoch".
+ */
+export type LeadEpoch = number;
 /**
  * A character no header value may hold.
  *
@@ -1333,6 +1361,62 @@ export type SessionSource =
  */
 export type StateFileFormat = "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export";
 /**
+ * A Plugin kind's `snake_case` name: one of Collie's, or another Product's or a newer engine's, which a reader keeps as received.
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `hook`: A Hook, run at a fixed stage of a navigation, a page or a Run.
+ * - `browser`: A Browser backend, which supplies a Session's browser.
+ * - `extract`: An Extractor, which turns a page into its main content.
+ * - `model`: A Model provider, which answers model calls.
+ * - `decision`: A Decision provider, which picks one of several options.
+ * - `secret`: A Secret provider, which resolves the references of its scheme.
+ * - `challenge`: A Challenge solver.
+ * - `proxy`: A Proxy provider.
+ * - `search`: A Search provider.
+ * - `code`: A Code source, which reads a one-time code for a login.
+ * - `notification`: A Notification channel.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginKindName".
+ */
+export type PluginKindName =
+  | "hook"
+  | "browser"
+  | "extract"
+  | "model"
+  | "decision"
+  | "secret"
+  | "challenge"
+  | "proxy"
+  | "search"
+  | "code"
+  | "notification"
+  | (string & {});
+/**
+ * Where a Plugin comes from, which sets whether it loads by default (ADRs
+ * 0033 and 0035).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Origin".
+ */
+export type Origin = "first_party" | "third_party" | "private";
+/**
+ * Why a Plugin index was refused or blocked third-party loading.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "IndexRefusalReason".
+ */
+export type IndexRefusalReason = "bad_signature" | "untrusted_signer" | "stale" | "expired";
+/**
+ * What a process Plugin may reach on the network (ADR 0033), derived from
+ * its kinds rather than chosen: see [`NetworkLevel::allowed_for`].
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NetworkLevel".
+ */
+export type NetworkLevel = "none" | "proxy_tcp" | "direct";
+/**
  * What judged a page: the Session's own Page check, or the built-in
  * detector of a Session that declares none (ADR 0006).
  *
@@ -1501,6 +1585,13 @@ export type NeedsYouChange =
  * via the `definition` "NeedsYouRemoval".
  */
 export type NeedsYouRemoval = "resolved" | "dismissed";
+/**
+ * Why `plugin_not_allowed` refused a Plugin.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NotAllowedReason".
+ */
+export type NotAllowedReason = "not_allowed" | "denied" | "digest";
 /**
  * Whether a Run's own checks prove what it committed (ADR 0029).
  *
@@ -1796,12 +1887,147 @@ export type PathHazard =
  */
 export type PatternConstruct = "look_around" | "backreference" | "nested_braces" | "unmatched_brace" | "other";
 /**
+ * One permission a Plugin's manifest asks for, which the Operator policy
+ * approves on its own.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Permission".
+ */
+export type Permission =
+  | {
+      /**
+       * The domain.
+       */
+      domain: string;
+      permission: "effects";
+    }
+  | {
+      /**
+       * The domain.
+       */
+      domain: string;
+      permission: "page_script";
+    }
+  | {
+      /**
+       * The domain.
+       */
+      domain: string;
+      permission: "session_credentials";
+    }
+  | {
+      permission: "secret";
+      /**
+       * The Secret reference, such as `env:TOKEN`.
+       */
+      reference: string;
+    }
+  | {
+      permission: "secret_value";
+      /**
+       * The Secret reference.
+       */
+      reference: string;
+    }
+  | {
+      /**
+       * The download's digest, `sha256:<hex>`.
+       */
+      digest: string;
+      /**
+       * The browser's name.
+       */
+      name: string;
+      permission: "browser";
+      /**
+       * The platform, such as `linux-x64`.
+       */
+      platform: string;
+    }
+  | {
+      permission: "direct";
+    };
+/**
  * What became of a Run's new Plan versions (ADR 0091).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PlanStatus".
  */
 export type PlanStatus = "unchanged" | "promoted" | "pending_review" | "frozen";
+/**
+ * Where a person's approval of a Plugin went.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginApproval".
+ */
+export type PluginApproval =
+  | {
+      outcome: "written";
+      /**
+       * The Operator policy file.
+       */
+      policy: string;
+    }
+  | {
+      /**
+       * The policy's `plugins.<name>` entry, as TOML.
+       */
+      entry: string;
+      outcome: "managed";
+    };
+/**
+ * What happened to the Plugin's approvals in the Operator policy on removal.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginApprovalsRemoval".
+ */
+export type PluginApprovalsRemoval =
+  | {
+      outcome: "removed";
+      /**
+       * The Operator policy file.
+       */
+      policy: string;
+    }
+  | {
+      outcome: "absent";
+    }
+  | {
+      /**
+       * The Operator policy key to remove there (`plugins.<name>`).
+       */
+      key: string;
+      outcome: "managed";
+    };
+/**
+ * How a Plugin that ran in a Run was confined (ADRs 0016 and 0033).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginConfinement".
+ */
+export type PluginConfinement = "full" | "reduced" | "unconfined" | "script_sandbox";
+/**
+ * The form an implementation of a Plugin kind ran in (ADRs 0033 and 0104).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginForm".
+ */
+export type PluginForm = "process" | "sdk_handler" | "rust_trait" | "script_hook";
+/**
+ * Which resource limit a process Plugin exceeded (ADR 0033).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginResourceLimit".
+ */
+export type PluginResourceLimit = "memory" | "cpu_time" | "processes" | "open_files";
+/**
+ * Which platform confinement helper `plugin.setup` verifies and installs
+ * (ADRs 0033 and 0039; issues 884 and 879).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginSetupComponent".
+ */
+export type PluginSetupComponent = "sandbox_helper" | "filter_broker";
 /**
  * Whether the state a Run index row points at is there (ADRs 0031 and
  * 0036).
@@ -1927,6 +2153,9 @@ export type RunOwner =
     }
   | {
       attached: PrivateEndpoint;
+    }
+  | {
+      groupMember: string;
     };
 /**
  * Why a Run stopped (ADRs 0029, 0080 and 0102).
@@ -1965,6 +2194,9 @@ export type StopReason =
   | (NotUnderstoodLimit & {
       kind: "limit_not_understood";
     })
+  | {
+      kind: "lead_unreachable";
+    }
   | {
       kind: "engine_lost";
     }
@@ -2183,13 +2415,13 @@ export type SecretFailure =
  */
 export type SecretInputRefusedReason = "invalid_certificate_exception" | "other_code_may_read";
 /**
- * What a crawl starts from (ADR 0093): a request, or a sitemap seed, which
- * seeds the entries of a site's sitemaps.
+ * What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
+ * syndication seed, which seeds the entries of an RSS or Atom feed.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Seed".
  */
-export type Seed = RequestSeed | SitemapSeed;
+export type Seed = RequestSeed | SitemapSeed | SyndicationSeed;
 /**
  * A Session's event a program listens to.
  *
@@ -2455,6 +2687,44 @@ export interface ApprovalAnswered {
    * Why the answer was not accepted, when `accepted` is false.
    */
   reason?: string | null;
+}
+/**
+ * The permissions the Operator policy approved for one Plugin,
+ * `plugins.<name>.approved`: each domain, Secret reference and digest on
+ * its own.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Approvals".
+ */
+export interface Approvals {
+  /**
+   * The digests of the browser downloads it may add.
+   */
+  browsers?: string[];
+  /**
+   * Whether it may reach the network directly.
+   */
+  direct?: boolean;
+  /**
+   * The domains it may cause Effects on.
+   */
+  effects?: string[];
+  /**
+   * The domains whose pages it may run script in.
+   */
+  pageScript?: string[];
+  /**
+   * The Secret references whose value it may receive.
+   */
+  secretValues?: string[];
+  /**
+   * The Secret references it may use.
+   */
+  secrets?: string[];
+  /**
+   * The domains whose logged-in Session's credentials it may use.
+   */
+  sessionCredentials?: string[];
 }
 /**
  * Which Pinned artifact: its kind, its name and its build.
@@ -3045,6 +3315,10 @@ export interface CatalogRunStartParams {
    * `run.stop` stops it.
    */
   detached?: boolean;
+  /**
+   * Optional Group member pin in a Daemon group (ADR 0055).
+   */
+  groupMember?: string | null;
   /**
    * The Run's own Limits, as `run.start`'s.
    */
@@ -3739,6 +4013,55 @@ export interface Chunk {
   offset: number;
 }
 /**
+ * What a Run's report records of the Clean-up rules it held to (ADRs 0047
+ * and 0139): the digest and publication date of the current version, and
+ * each switch adopted at a Safe point under `clean_up.follow_latest`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CleanUpRulesReport".
+ */
+export interface CleanUpRulesReport {
+  /**
+   * When that version was published, in RFC 3339.
+   */
+  publishedAt: PointInTime;
+  /**
+   * Every switch to a newer Clean-up rules version adopted at a Safe point
+   * under `clean_up.follow_latest`, in order; absent when none occurred.
+   */
+  switches?: CleanUpRulesSwitch[];
+  /**
+   * The digest, `sha256:<hex>`, of the Clean-up rules version the Run held
+   * to (the latest version adopted when `clean_up.follow_latest` switched).
+   */
+  version: string;
+}
+/**
+ * One switch to a newer Clean-up rules version adopted at a Safe point
+ * under `clean_up.follow_latest` (ADR 0139).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CleanUpRulesSwitch".
+ */
+export interface CleanUpRulesSwitch {
+  /**
+   * The digest, `sha256:<hex>`, the Run held before the switch.
+   */
+  fromVersion: string;
+  /**
+   * When the adopted version was published, in RFC 3339.
+   */
+  publishedAt: PointInTime;
+  /**
+   * When the Run adopted the new version at its Safe point, in RFC 3339.
+   */
+  switchedAt: PointInTime;
+  /**
+   * The digest, `sha256:<hex>`, the Run adopted at the switch.
+   */
+  toVersion: string;
+}
+/**
  * What `session.clear_cookies` takes: the Session and optional exact-match
  * filters (`name`, `domain`, `path`).
  *
@@ -3882,6 +4205,40 @@ export interface ConfigExplainParams {
   settings?: {
     [k: string]: unknown;
   };
+}
+/**
+ * What `confinement_unavailable` details, where the engine's startup
+ * probe found the host cannot confine a Plugin (ADRs 0033 and 0049).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ConfinementUnavailableDetails".
+ */
+export interface ConfinementUnavailableDetails {
+  /**
+   * What keeps the host from confining it: the same environment that
+   * explains the browser's sandbox.
+   */
+  environment: SandboxEnvironment;
+}
+/**
+ * One conformance suite outcome recorded for a Plugin in the index.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ConformanceResult".
+ */
+export interface ConformanceResult {
+  /**
+   * The engine version the suite ran against.
+   */
+  engineVersion: string;
+  /**
+   * Whether the Plugin passed the suite.
+   */
+  passed: boolean;
+  /**
+   * The conformance suite name, such as `extract`.
+   */
+  suite: string;
 }
 /**
  * What `connection_overloaded` names: the Connection's own bound the call
@@ -4750,6 +5107,22 @@ export interface DomainCookieExpiry {
   earliestExpiry: PointInTime;
 }
 /**
+ * A download the engine checks against its digest.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Download".
+ */
+export interface Download {
+  /**
+   * Its digest, `sha256:<hex>`.
+   */
+  digest: string;
+  /**
+   * Its HTTPS URL.
+   */
+  url: string;
+}
+/**
  * What `browser_cache.download_progress` reports.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -5189,6 +5562,12 @@ export interface EventsSubscribeParams {
    */
   after?: LastRead | null;
   /**
+   * The Run whose events are subscribed to in a Daemon group (ADR 0055):
+   * when another Group member owns it, the stream redirects to its
+   * `daemon.advertise_url` when set or forwards over the peer link.
+   */
+  runId?: RunId | null;
+  /**
    * Whether it also takes `engine.system_info`, the Resource governor's
    * periodic readings; false by default, so a subscription that reads
    * only what changes sees no periodic event.
@@ -5266,6 +5645,12 @@ export interface ExplainedSetting {
    * another value (ADRs 0102 and 0120).
    */
   fixedForRun?: boolean;
+  /**
+   * For `sinks`, the names of inherited Sinks that are inactive for this
+   * Run because none of their Datasets are declared by the crawl (or the
+   * Run is a Collie Run), in name order (ADR 0103).
+   */
+  inactive?: string[];
   /**
    * Its key.
    */
@@ -5380,6 +5765,12 @@ export interface SettingLimit {
  */
 export interface ExtractContentParams {
   /**
+   * The registered SDK handler's name when the engine routes
+   * `extract.content` to a Client's SDK handler; absent for a process
+   * Plugin.
+   */
+  handler?: string | null;
+  /**
    * The page's document, serialized as HTML.
    */
   html: string;
@@ -5424,9 +5815,28 @@ export interface ExtractContentResult {
  */
 export interface ExtractHandlerFailedDetails {
   /**
+   * The exception's message when an SDK handler raised.
+   */
+  exceptionMessage?: string | null;
+  /**
+   * The frames of the program's code when an SDK handler raised; empty
+   * from Rust.
+   */
+  exceptionStack?: string | null;
+  /**
+   * The exception's type name when an SDK handler raised; `BoxError` or
+   * `panic` from Rust (ADR 0109).
+   */
+  exceptionType?: string | null;
+  /**
    * The Extractor, as `content.extractor` names it.
    */
   extractor: string;
+  /**
+   * The SDK handler's name when an SDK handler failed; absent for a
+   * process Plugin.
+   */
+  handler?: string | null;
 }
 /**
  * What `extractor_unavailable` details.
@@ -5687,6 +6097,230 @@ export interface GotoParams {
   waitUntil?: WaitUntil | null;
 }
 /**
+ * What `group.init` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupFormed".
+ */
+export interface GroupFormed {
+  /**
+   * The SHA-256 of the group's certificate authority's public key, as
+   * `sha256/` and its standard base64.
+   */
+  authorityKey: string;
+  /**
+   * The group's lead epoch: 1, the first.
+   */
+  leadEpoch: LeadEpoch;
+  /**
+   * The `host:port` the peer listener took, which `group join` dials.
+   */
+  peerAddress: string;
+}
+/**
+ * What `group.init` takes: the Lead Daemon's Group member name and where
+ * its peer listener listens.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupInitParams".
+ */
+export interface GroupInitParams {
+  /**
+   * The Lead Daemon's Group member name: one lowercase DNS label, such
+   * as its host's or pod's name.
+   */
+  name: string;
+  /**
+   * The `host:port` its peer listener takes, which the Group members
+   * dial; port 0 takes a free one, which the answer names.
+   */
+  peerAddress: string;
+}
+/**
+ * What `group.join` takes.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupJoinParams".
+ */
+export interface GroupJoinParams {
+  /**
+   * The SHA-256 of the group's certificate authority's public key, as
+   * `group token` answered it: `sha256/` and its standard base64.
+   */
+  authorityKey: string;
+  /**
+   * The `host:port` of the Lead Daemon's peer listener.
+   */
+  lead: string;
+  /**
+   * The Group member name this Daemon takes: one lowercase DNS label,
+   * such as its host's or pod's name.
+   */
+  name: string;
+  /**
+   * The `host:port` its own peer listener takes, which the other Group
+   * members dial; port 0 takes a free one, which the answer names.
+   */
+  peerAddress: string;
+  /**
+   * The join token `group token` minted on the Lead Daemon.
+   */
+  token: string;
+}
+/**
+ * What `group.join` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupJoined".
+ */
+export interface GroupJoined {
+  /**
+   * When the Group member certificate the Lead Daemon signed stops
+   * being valid, in RFC 3339, UTC; the Daemon renews it before.
+   */
+  certificateExpiresAt: PointInTime;
+  /**
+   * The group's lead epoch.
+   */
+  leadEpoch: LeadEpoch;
+  /**
+   * The `host:port` the peer listener took.
+   */
+  peerAddress: string;
+}
+/**
+ * What `group.lead` takes.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupLeadParams".
+ */
+export interface GroupLeadParams {
+  /**
+   * Confirms this Lead Daemon's lead epoch by hand when no majority of its
+   * last-known Group members can be reached.
+   */
+  confirm?: boolean;
+}
+/**
+ * Payload of `group.lead_reachability_changed` (ADR 0055).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupLeadReachabilityChanged".
+ */
+export interface GroupLeadReachabilityChanged {
+  /**
+   * The Lead Daemon's Group member name.
+   */
+  leadName: string;
+  /**
+   * Whether the Lead Daemon is reachable now.
+   */
+  reachable: boolean;
+  /**
+   * Why the Lead Daemon became unreachable, when `reachable` is `false`.
+   */
+  reason?: string | null;
+}
+/**
+ * What `group.lead` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupLeadStatus".
+ */
+export interface GroupLeadStatus {
+  /**
+   * Whether this Lead Daemon has confirmed its lead epoch and may act.
+   */
+  confirmed: boolean;
+  /**
+   * Whether an operator confirmed it with `--confirm` rather than a
+   * majority of its last-known Group members.
+   */
+  confirmedByOperator: boolean;
+  /**
+   * The lead epoch this Lead Daemon leads at.
+   */
+  leadEpoch: LeadEpoch;
+  /**
+   * The Lead Daemon's Group member name.
+   */
+  name: string;
+  /**
+   * The warning ADR 0055 requires after hand confirmation.
+   */
+  warning?: string | null;
+}
+/**
+ * What `group.leave` takes: nothing.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupLeaveParams".
+ */
+export interface GroupLeaveParams {}
+/**
+ * What `group.leave` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupLeft".
+ */
+export interface GroupLeft {
+  /**
+   * Run IDs whose Checkpoints were handed off to another Group member during
+   * the removal drain (ADR 0055).
+   */
+  handedOff?: string[];
+  /**
+   * Run IDs left checkpointed and still assigned to this Group member
+   * because the drain grace expired before handoff completed; `runs adopt`
+   * brings them into another Group member (ADR 0055).
+   */
+  leftCheckpointed?: string[];
+  /**
+   * Run IDs bound to this machine (ADR 0056) that stayed checkpointed and
+   * assigned to this Group member.
+   */
+  machineBound?: string[];
+  /**
+   * The Group member name this Daemon had.
+   */
+  name: string;
+}
+/**
+ * What `group.revoke` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupMemberRevoked".
+ */
+export interface GroupMemberRevoked {
+  /**
+   * The Group member name removed.
+   */
+  name: string;
+  /**
+   * The number of the revocation list that revokes its certificates.
+   */
+  revocationList: number;
+}
+/**
+ * What `group.revoke` takes.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupRevokeParams".
+ */
+export interface GroupRevokeParams {
+  /**
+   * The Group member name to remove.
+   */
+  name: string;
+}
+/**
+ * What `group.token` takes: nothing.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupTokenParams".
+ */
+export interface GroupTokenParams {}
+/**
  * What `header_forbidden` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -5860,6 +6494,22 @@ export interface PrivateEndpoint {
    * The path of the file holding its token.
    */
   tokenFile: string;
+}
+/**
+ * What `hook_duplicate` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HookDuplicateDetails".
+ */
+export interface HookDuplicateDetails {
+  /**
+   * The name both Hooks carry.
+   */
+  hook: string;
+  /**
+   * The stage of the second Hook, the one refused.
+   */
+  stage: string;
 }
 /**
  * What `hook_failed` details: the Hook, and the exception as
@@ -6259,12 +6909,154 @@ export interface Image {
   url?: string | null;
 }
 /**
+ * One Plugin listed in the Plugin index (ADR 0033).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "IndexEntry".
+ */
+export interface IndexEntry {
+  /**
+   * The conformance suite results CI recorded for this release.
+   */
+  conformance?: ConformanceResult[];
+  /**
+   * The digest of its latest multi-platform OCI image index,
+   * `sha256:<hex>`.
+   */
+  digest: string;
+  /**
+   * The Plugin kinds it implements.
+   */
+  kinds: PluginKindName[];
+  /**
+   * The Plugin's name.
+   */
+  name: string;
+  /**
+   * Whether it is first-party, third-party or a Private component.
+   */
+  origin?: Origin & string;
+  /**
+   * Its OCI reference without digest, such as
+   * `ghcr.io/goodfetch/plugins/kettle`.
+   */
+  reference: string;
+  /**
+   * The repository and CI workflow identity expected to sign its
+   * provenance attestation.
+   */
+  signer: SignerIdentity;
+}
+/**
+ * The repository and workflow identity that signed a Plugin artifact or
+ * index (ADR 0033).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SignerIdentity".
+ */
+export interface SignerIdentity {
+  /**
+   * The OIDC issuer that minted the signing identity, such as
+   * `https://token.actions.githubusercontent.com`.
+   */
+  issuer: string;
+  /**
+   * The source repository that owns the workflow, such as
+   * `github.com/goodfetch/goodfetch`.
+   */
+  repository: string;
+  /**
+   * The CI workflow reference that signed the artifact or index.
+   */
+  workflow: string;
+}
+/**
  * What an init script's subscription answers when its page closes.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "InitScriptEnded".
  */
 export interface InitScriptEnded {}
+/**
+ * The Operator policy approval state recorded for an installed Plugin.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "InstalledPluginApprovals".
+ */
+export interface InstalledPluginApprovals {
+  /**
+   * Whether Operator policy allows (`true`) or denies (`false`) loading it.
+   */
+  allow?: boolean | null;
+  /**
+   * The permissions approved in Operator policy.
+   */
+  approved?: Approvals;
+  /**
+   * The digest pinned in Operator policy, when set.
+   */
+  digest?: string | null;
+}
+/**
+ * One installed Plugin in the shared Plugin store (ADRs 0033 and 0098;
+ * issue 928).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "InstalledPluginInfo".
+ */
+export interface InstalledPluginInfo {
+  /**
+   * The Operator policy approval state for this Plugin, when any policy
+   * fields are set.
+   */
+  approvals?: InstalledPluginApprovals | null;
+  /**
+   * Whether at least one of the Plugin's kinds is carried by the running
+   * Product (`false` marks e.g. a Sink or Fetch backend Plugin on Collie).
+   */
+  availableInProduct: boolean;
+  /**
+   * Conformance suite results recorded in the cached Plugin index for this
+   * Plugin, when listed.
+   */
+  conformance?: ConformanceResult[];
+  /**
+   * The image index digest recorded beside its bundle, when known.
+   */
+  digest?: string | null;
+  /**
+   * The Plugin kinds its manifest declares.
+   */
+  kinds: PluginKindName[];
+  /**
+   * The Plugin's name.
+   */
+  name: string;
+  /**
+   * What its manifest lets it reach on the network.
+   */
+  networkLevel: NetworkLevel;
+  /**
+   * The JSON Schema of the Plugin's settings from its manifest, so a
+   * surface can render its fields (ADR 0033).
+   */
+  settingsSchema?: {
+    [k: string]: unknown;
+  };
+  /**
+   * The signer identity recorded in the lockfile or Plugin index, when
+   * known.
+   */
+  signer?: string | null;
+  /**
+   * Kinds declared by the Plugin that the running Product does not carry.
+   */
+  unsupportedKinds?: PluginKindName[];
+  /**
+   * Its installed version, from its manifest.
+   */
+  version: string;
+}
 /**
  * What `internal` details: the object whose table refused the event, its
  * state and the event, as the engine names them.
@@ -6285,6 +7077,27 @@ export interface InternalDetails {
    * Its state.
    */
   state: string;
+}
+/**
+ * What `group.token` answers: the join token, the one place it shows.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "JoinTokenMinted".
+ */
+export interface JoinTokenMinted {
+  /**
+   * The SHA-256 of the group's certificate authority's public key, as
+   * `sha256/` and its standard base64, which the Daemon that joins pins.
+   */
+  authorityKey: string;
+  /**
+   * When it stops being valid, in RFC 3339, UTC.
+   */
+  expiresAt: PointInTime;
+  /**
+   * The token, in lowercase hex.
+   */
+  token: string;
 }
 /**
  * A string of a JSON body that holds a Secret placeholder's value
@@ -6613,6 +7426,22 @@ export interface KindUsage {
    * The Usage kind, a value of a type both Products share.
    */
   usageKind: string;
+}
+/**
+ * What `lead_epoch_stale` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LeadEpochStaleDetails".
+ */
+export interface LeadEpochStaleDetails {
+  /**
+   * The highest lead epoch the receiver has recorded.
+   */
+  highestLeadEpoch: LeadEpoch;
+  /**
+   * The lead epoch the refused message carried.
+   */
+  leadEpoch: LeadEpoch;
 }
 /**
  * One Limit of the Usage ledger: a generic row, which a newer engine may
@@ -7088,6 +7917,25 @@ export interface RecoveryStepRecord {
    * Which step of the ladder.
    */
   step: RecoveryStep;
+}
+/**
+ * A browser a Plugin adds (ADR 0033), which the engine downloads, checks
+ * and launches itself.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ManifestBrowser".
+ */
+export interface ManifestBrowser {
+  /**
+   * Its name.
+   */
+  name: string;
+  /**
+   * Its download for each platform, such as `linux-x64`.
+   */
+  platforms: {
+    [k: string]: Download;
+  };
 }
 /**
  * A media source of the page: a `<video src>`, an `<audio src>` or a
@@ -7945,13 +8793,16 @@ export interface NotInProductDetails {
    */
   handover?: boolean;
   /**
-   * The command that installs the Product `needs` from the engine's own
-   * channel, which `fix` names; none behind Goodfetch Cloud's gateway,
-   * where an install would not help (ADR 0096).
+   * The command that installs, from the engine's own channel, the
+   * Product `fix` names: `needs`, or for a Group member the group's
+   * Product, `product`; none behind Goodfetch Cloud's gateway, where an
+   * install would not help (ADR 0096).
    */
   install?: string | null;
   /**
-   * The Product that carries what was asked.
+   * The Product that carries what was asked; for a Group member's
+   * `hello` on the peer link, the Product that Group member runs (ADR
+   * 0095).
    */
   needs: Product;
   /**
@@ -8051,6 +8902,18 @@ export interface SeedsKept {
   reason: string;
 }
 /**
+ * What `notification_channel_unavailable` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NotificationChannelUnavailableDetails".
+ */
+export interface NotificationChannelUnavailableDetails {
+  /**
+   * The channel's name in `notifications.channels.<name>`.
+   */
+  channel: string;
+}
+/**
  * A thin Notification: its IDs and link only, which an Integration reads
  * the rest from.
  *
@@ -8075,6 +8938,22 @@ export interface ThinNotification {
    * The Schedule it concerns, if any.
    */
   scheduleId?: ScheduleId | null;
+}
+/**
+ * What `notification_handler_failed` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NotificationHandlerFailedDetails".
+ */
+export interface NotificationHandlerFailedDetails {
+  /**
+   * The channel's name in `notifications.channels.<name>`.
+   */
+  channel: string;
+  /**
+   * The event ID of the Notification that was being sent.
+   */
+  eventId: string;
 }
 /**
  * A `webhook` channel's delivery: the Standard Webhooks envelope around
@@ -8103,6 +8982,47 @@ export interface NotificationPayload {
    * `notification.run_failed`.
    */
   type: string;
+}
+/**
+ * What `notification.send` hands a Notification channel Plugin or SDK
+ * handler: the event's idempotency key, event name, English text and
+ * optional link. Fields a newer engine adds are ignored by the receiver
+ * (ADRs 0077 and 0082).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NotificationSendParams".
+ */
+export interface NotificationSendParams {
+  /**
+   * The Notification event's `snake_case` name, such as `run_failed`.
+   */
+  event: NotificationEvent;
+  /**
+   * The event ID, the channel's idempotency key.
+   */
+  eventId: string;
+  /**
+   * Where the Run or Schedule is shown, if anywhere.
+   */
+  link?: string | null;
+  /**
+   * The Notification's text, in English.
+   */
+  text: string;
+}
+/**
+ * What a Notification channel Plugin or SDK handler answers to
+ * `notification.send`: whether the Notification was delivered, and no other
+ * field.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NotificationSendResult".
+ */
+export interface NotificationSendResult {
+  /**
+   * Whether the channel delivered the Notification.
+   */
+  delivered: boolean;
 }
 /**
  * What `notification.subscribe` takes (ADR 0027; spec #608, issue 1403):
@@ -9023,6 +9943,85 @@ export interface PatternUnsupportedDetails {
   pattern: string;
 }
 /**
+ * The diff of permissions between an installed Plugin manifest and a target
+ * release manifest (ADR 0033, issue 924).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PermissionDiff".
+ */
+export interface PermissionDiff {
+  /**
+   * Permissions declared by the new release that were not in the installed
+   * manifest.
+   */
+  added?: StatedPermission[];
+  /**
+   * Permissions declared by the installed manifest that are no longer
+   * requested by the new release.
+   */
+  removed?: StatedPermission[];
+  /**
+   * Whether this diff adds or widens any permission and therefore requires
+   * explicit person approval before applying.
+   */
+  requiresApproval: boolean;
+  /**
+   * Permissions or capabilities that became wider in the new release (for
+   * example a higher `network_level`, a broader wildcard domain, a Secret
+   * escalated from injected reference to raw `secret_value`, or a changed
+   * browser download digest).
+   */
+  widened?: WidenedPermission[];
+}
+/**
+ * A permission with what it lets the Plugin do and what the engine cannot
+ * check, in plain words, as an approval states them.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "StatedPermission".
+ */
+export interface StatedPermission {
+  /**
+   * What the engine cannot check once it is approved.
+   */
+  cannotCheck: string;
+  /**
+   * What it lets the Plugin do.
+   */
+  lets: string;
+  /**
+   * The permission.
+   */
+  permission: Permission;
+}
+/**
+ * A permission or capability that widened between the installed manifest and
+ * the target release (ADR 0033, issue 924).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "WidenedPermission".
+ */
+export interface WidenedPermission {
+  /**
+   * The previous narrower value.
+   */
+  from: string;
+  /**
+   * What widened (`network_level`, `effects`, `page_script`,
+   * `session_credentials`, `secret_value`, or `browser`).
+   */
+  kind: string;
+  /**
+   * Plain-word statement of the widened permission when it maps to a
+   * [`Permission`].
+   */
+  statement?: StatedPermission | null;
+  /**
+   * The new wider value.
+   */
+  to: string;
+}
+/**
  * What `person_required` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -9054,25 +10053,919 @@ export interface PlanReport {
   version?: number | null;
 }
 /**
- * A Plugin that ran in a Run (ADRs 0016 and 0033).
+ * What `plugin.add` takes.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginAddParams".
+ */
+export interface PluginAddParams {
+  /**
+   * Whether the person approved the Plugin and each permission its
+   * manifest declares, as they were shown before the call (ADR 0033):
+   * the engine then allows it, pins it to its digest and approves those
+   * permissions in the Operator policy, or answers the entry to put in
+   * a policy managed elsewhere.
+   */
+  approve?: boolean;
+  /**
+   * The project configuration the Client found, layer 3 (ADR 0083): the
+   * lockfile goes beside it, else in the Goodfetch home's configuration
+   * folder.
+   */
+  project?: ProjectSettings | null;
+  /**
+   * The Plugin's OCI reference,
+   * `<registry>/<repository>@sha256:<hex>` (where the repository's last
+   * segment is `goodfetch-plugin-<name>` and the digest is its image
+   * index's), or a Plugin name listed in the Plugin index (which resolves
+   * to its pinned digest; a look-alike or ambiguous name without an exact
+   * digest is refused with `plugin_name_ambiguous`). No tag names one,
+   * since a tag moves.
+   */
+  reference: string;
+}
+/**
+ * What `plugin.add` answers once the Plugin is installed and pinned.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginAdded".
+ */
+export interface PluginAdded {
+  /**
+   * Where the person's approval went, when they gave one.
+   */
+  approval?: PluginApproval | null;
+  /**
+   * The browsers its manifest adds, each with its downloads per
+   * platform.
+   */
+  browsers?: ManifestBrowser[];
+  /**
+   * The digest of its multi-platform image index, `sha256:<hex>`, which
+   * the lockfile pins.
+   */
+  digest: string;
+  /**
+   * The environment variables its manifest names, each by the setting
+   * that values it.
+   */
+  env?: {
+    [k: string]: string;
+  };
+  /**
+   * The paths outside its bundle its manifest declares it may read.
+   */
+  files?: string[];
+  /**
+   * The Plugin kinds its manifest declares.
+   */
+  kinds?: PluginKindName[];
+  /**
+   * The lockfile that pins it.
+   */
+  lockfile: string;
+  /**
+   * The Plugin's name.
+   */
+  name: string;
+  /**
+   * What its manifest lets it reach on the network.
+   */
+  networkLevel?: NetworkLevel & string;
+  /**
+   * Each permission its manifest declares, with what it lets the Plugin
+   * do and what the engine cannot check.
+   */
+  permissions?: StatedPermission[];
+  /**
+   * The executables its manifest declares it may start.
+   */
+  processes?: string[];
+  /**
+   * The verified signer identity recorded from the artifact's provenance
+   * attestation, when verified.
+   */
+  signer?: SignerIdentity | null;
+  /**
+   * The spend units its manifest declares outside the engine, each with
+   * its maximum per call and optional price (ADR 0033).
+   */
+  spend?: {
+    [k: string]: Spend;
+  };
+  /**
+   * Its version, as its manifest names it.
+   */
+  version: string;
+}
+/**
+ * A unit of a Plugin's spend outside the engine (ADR 0033).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Spend".
+ */
+export interface Spend {
+  /**
+   * The most of the unit one call spends, which the engine reserves
+   * before the call.
+   */
+  maxPerCall: number;
+  /**
+   * Its price, such as `0.002 USD`; without one, a currency Limit treats
+   * the unit as unbounded and refuses the call.
+   */
+  price?: string | null;
+}
+/**
+ * What `plugin_attestation_invalid` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginAttestationInvalidDetails".
+ */
+export interface PluginAttestationInvalidDetails {
+  /**
+   * The artifact's image index digest, `sha256:<hex>`.
+   */
+  digest: string;
+  /**
+   * The signer identity recorded in the Plugin index, when listed.
+   */
+  expectedSigner?: SignerIdentity | null;
+  /**
+   * The signer identity carried by the attestation, when readable.
+   */
+  foundSigner?: SignerIdentity | null;
+  /**
+   * The Plugin's name.
+   */
+  name: string;
+  /**
+   * Why verification failed.
+   */
+  reason: AttestationFailureReason;
+}
+/**
+ * What `plugin_changed` details (ADR 0033).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginChangedDetails".
+ */
+export interface PluginChangedDetails {
+  /**
+   * The digest currently installed in the Plugin store, or absent when
+   * the Plugin is no longer installed or carries no recorded digest.
+   */
+  currentDigest?: string | null;
+  /**
+   * The third-party Plugin's name.
+   */
+  plugin: string;
+  /**
+   * The multi-platform image index digest recorded when the Run used it.
+   */
+  recordedDigest: string;
+}
+/**
+ * What `plugin_digest_mismatch` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginDigestMismatchDetails".
+ */
+export interface PluginDigestMismatchDetails {
+  /**
+   * The digest the reference gives.
+   */
+  found: string;
+  /**
+   * The digest the lockfile pins.
+   */
+  locked: string;
+  /**
+   * The lockfile.
+   */
+  lockfile: string;
+  /**
+   * The Plugin's name.
+   */
+  name: string;
+}
+/**
+ * The Plugin index document (`plugin-index/index.json`, ADRs 0033, 0052
+ * and 0066): no `major.minor` format version, carrying only its monotonic
+ * freshness `version`, signing and expiry timestamps, listed Plugins and
+ * revocation list.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginIndex".
+ */
+export interface PluginIndex {
+  /**
+   * When this index expires (14 days after signing), in RFC 3339.
+   */
+  expiresAt: string;
+  /**
+   * The Plugins currently listed in the index. Delisting removes an entry
+   * here without adding it to `revocations`.
+   */
+  plugins?: IndexEntry[];
+  /**
+   * Revoked digests and signer identities.
+   */
+  revocations?: Revocation[];
+  /**
+   * When CI signed this index, in RFC 3339.
+   */
+  signedAt: string;
+  /**
+   * Monotonic freshness version: an index with an older version than the
+   * last seen is refused as stale.
+   */
+  version: number;
+}
+/**
+ * One entry of the Plugin index's revocation list (ADR 0033): revokes a
+ * specific artifact digest, a signer identity, or both.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Revocation".
+ */
+export interface Revocation {
+  /**
+   * The revoked multi-platform OCI image index digest, `sha256:<hex>`.
+   */
+  digest?: string | null;
+  /**
+   * Why the digest or signer was revoked.
+   */
+  reason: string;
+  /**
+   * When the revocation was issued, in RFC 3339.
+   */
+  revokedAt: string;
+  /**
+   * A revoked signer identity: revokes every Plugin attested by it.
+   */
+  signer?: SignerIdentity | null;
+}
+/**
+ * What `plugin.index_import` takes (ADR 0033, issue 919).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginIndexImportParams".
+ */
+export interface PluginIndexImportParams {
+  /**
+   * The signed Plugin index bundle to verify offline against the release's
+   * trust root and persist in the Goodfetch home.
+   */
+  bundle: SignedBundle;
+}
+/**
+ * A signed, versioned, expiring set together with its [`SignatureBundle`]
+ * (ADRs 0033 and 0047).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SignedBundle".
+ */
+export interface SignedBundle {
+  /**
+   * The signature bundle verifying `payload`.
+   */
+  bundle: SignatureBundle;
+  /**
+   * The signed document.
+   */
+  payload: PluginIndex;
+}
+/**
+ * The signature bundle carried alongside a signed set (Plugin index or
+ * Clean-up rules set, ADRs 0033 and 0047).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SignatureBundle".
+ */
+export interface SignatureBundle {
+  /**
+   * OIDC issuer bound into the signature.
+   */
+  issuer: string;
+  /**
+   * Identifier of the verifying key in the trust root.
+   */
+  keyId: string;
+  /**
+   * Base64-encoded Ed25519 signature over the domain-separated canonical
+   * JSON payload and signer claims.
+   */
+  signature: string;
+  /**
+   * Repository workflow reference bound into the signature.
+   */
+  workflow: string;
+}
+/**
+ * What `plugin.index_import` answers once the signed Plugin index is
+ * verified offline, persisted and recorded in the Audit log (ADR 0033,
+ * issue 919).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginIndexImported".
+ */
+export interface PluginIndexImported {
+  /**
+   * When the index expires, in RFC 3339.
+   */
+  expiresAt: string;
+  /**
+   * Number of Plugins listed in the imported index.
+   */
+  plugins: number;
+  /**
+   * Number of revocation entries in the imported index.
+   */
+  revocations: number;
+  /**
+   * When CI signed the index, in RFC 3339.
+   */
+  signedAt: string;
+  /**
+   * The accepted index's monotonic freshness version.
+   */
+  version: number;
+}
+/**
+ * What `plugin_index_stale` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginIndexStaleDetails".
+ */
+export interface PluginIndexStaleDetails {
+  /**
+   * The index's `expires_at` timestamp in RFC 3339, when known.
+   */
+  expiresAt?: string | null;
+  /**
+   * The last freshness `version` previously seen, when known.
+   */
+  lastSeen?: number | null;
+  /**
+   * Why the index was refused.
+   */
+  reason: IndexRefusalReason;
+  /**
+   * The index's `version`, when known.
+   */
+  version?: number | null;
+}
+/**
+ * What `plugin_limit_exceeded` details (ADR 0033).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginLimitExceededDetails".
+ */
+export interface PluginLimitExceededDetails {
+  /**
+   * The enforced limit value (bytes for `memory`, seconds for `cpu_time`,
+   * count for `processes` and `open_files`).
+   */
+  limit: number;
+  /**
+   * The Plugin's name.
+   */
+  plugin: string;
+  /**
+   * Which resource limit was exceeded.
+   */
+  resource: PluginResourceLimit;
+}
+/**
+ * What `plugin.list` takes (ADR 0098, issue 928).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginListParams".
+ */
+export interface PluginListParams {
+  /**
+   * The project configuration the Client found, layer 3 (ADR 0083): used
+   * to read the project's lockfile and settings when present.
+   */
+  project?: ProjectSettings | null;
+}
+/**
+ * What `plugin.list` answers (ADR 0098, issue 928).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginListResult".
+ */
+export interface PluginListResult {
+  /**
+   * Every installed Plugin in the shared Plugin store, sorted by name.
+   */
+  plugins?: InstalledPluginInfo[];
+  /**
+   * The Product that answered the list (`collie` or `foxhound`).
+   */
+  product: Product;
+}
+/**
+ * What `plugin_name_ambiguous` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginNameAmbiguousDetails".
+ */
+export interface PluginNameAmbiguousDetails {
+  /**
+   * The Plugin name that was requested.
+   */
+  name: string;
+  /**
+   * The index entry name(s) that match or closely resemble `name`.
+   */
+  similar: string[];
+}
+/**
+ * What `plugin_not_allowed` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginNotAllowedDetails".
+ */
+export interface PluginNotAllowedDetails {
+  /**
+   * The digest installed, for a pin, when the store records one.
+   */
+  found?: string | null;
+  /**
+   * The digest the Operator policy pins it to, for a pin.
+   */
+  pinned?: string | null;
+  /**
+   * The Plugin's name.
+   */
+  plugin: string;
+  /**
+   * Why it is refused.
+   */
+  reason: NotAllowedReason;
+}
+/**
+ * What `plugin_permission_denied` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginPermissionDeniedDetails".
+ */
+export interface PluginPermissionDeniedDetails {
+  /**
+   * The permission it needs.
+   */
+  permission: Permission;
+  /**
+   * The Plugin's name.
+   */
+  plugin: string;
+}
+/**
+ * Details carried by `plugin_price_unknown`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginPriceUnknownDetails".
+ */
+export interface PluginPriceUnknownDetails {
+  /**
+   * The Plugin's name.
+   */
+  plugin: string;
+  /**
+   * The declared spend unit that has no price.
+   */
+  unit: string;
+}
+/**
+ * What `plugin.remove` takes (ADR 0033, issue 928).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginRemoveParams".
+ */
+export interface PluginRemoveParams {
+  /**
+   * The name of the Plugin to remove.
+   */
+  name: string;
+  /**
+   * The project configuration the Client found, layer 3 (ADR 0083): the
+   * lockfile beside it is updated, else the one in the Goodfetch home's
+   * configuration folder.
+   */
+  project?: ProjectSettings | null;
+}
+/**
+ * What `plugin.remove` answers once the Plugin is removed (ADR 0033,
+ * issue 928).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginRemoved".
+ */
+export interface PluginRemoved {
+  /**
+   * What happened to its Operator policy approvals.
+   */
+  approvals: PluginApprovalsRemoval;
+  /**
+   * The removed Plugin's name.
+   */
+  name: string;
+  /**
+   * Whether an entry was removed from the Plugin lockfile.
+   */
+  removedFromLockfile: boolean;
+  /**
+   * Whether an unpacked bundle was deleted from the Plugin store.
+   */
+  removedFromStore: boolean;
+}
+/**
+ * What `plugin_revoked` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginRevokedDetails".
+ */
+export interface PluginRevokedDetails {
+  /**
+   * The revoked digest, when known.
+   */
+  digest?: string | null;
+  /**
+   * The Plugin's name.
+   */
+  plugin: string;
+  /**
+   * Why the index revoked it.
+   */
+  reason: string;
+}
+/**
+ * A Plugin or SDK handler that ran in a Run (ADRs 0016, 0033 and 0104).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginRun".
  */
 export interface PluginRun {
   /**
+   * How it was confined (`full`, `reduced`, `script_sandbox` or
+   * `unconfined`).
+   */
+  confinement?: PluginConfinement & string;
+  /**
    * The parts of its confinement the host could not give, under a
    * reduced confinement the Operator policy allowed.
    */
   confinementMissing?: string[];
   /**
+   * The Plugin's digest (`sha256:<hex>`), when it ran from an installed
+   * bundle; absent for SDK handlers and Rust traits.
+   */
+  digest?: string | null;
+  /**
+   * The form it ran in (`process`, `sdk_handler`, `rust_trait` or
+   * `script_hook`).
+   */
+  form?: PluginForm & string;
+  /**
+   * The Plugin kind for an SDK handler (`extract`, `notification`, `secret`,
+   * etc.), so resuming a Run checks registration under the recorded kind;
+   * absent for process Plugins.
+   */
+  kind?: string | null;
+  /**
    * Its name.
    */
   name: string;
   /**
-   * The network level it ran at.
+   * The network level it ran at (`none`, `proxy_tcp`, `direct`, or
+   * `unconfined` for an SDK handler or Rust trait).
    */
   networkLevel: string;
+  /**
+   * Where a process Plugin came from (`first_party`, `third_party` or
+   * `private`); absent for the user's own code (`sdk_handler`,
+   * `rust_trait`).
+   */
+  origin?: Origin | null;
+}
+/**
+ * What `plugin.search` takes (ADR 0033, issue 919).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginSearchParams".
+ */
+export interface PluginSearchParams {
+  /**
+   * Optional filter restricting results to Plugins implementing this kind.
+   */
+  kind?: PluginKindName | null;
+  /**
+   * Optional case-insensitive text query matching a Plugin's name, kinds
+   * or signer identity; omitted lists every Plugin in the index.
+   */
+  query?: string | null;
+}
+/**
+ * What `plugin.search` answers (ADR 0033, issue 919).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginSearchResult".
+ */
+export interface PluginSearchResult {
+  /**
+   * Whether the cached Plugin index is past its expiry at the query
+   * instant.
+   */
+  expired?: boolean;
+  /**
+   * RFC 3339 expiry timestamp of the cached Plugin index, when present.
+   */
+  expiresAt?: string | null;
+  /**
+   * Freshness version of the cached Plugin index, when one has been
+   * loaded or imported.
+   */
+  indexVersion?: number | null;
+  /**
+   * Matching Plugins from the index, each carrying its kinds, signer
+   * identity and conformance results.
+   */
+  plugins?: IndexEntry[];
+}
+/**
+ * An installed Plugin's settings schema, as `config.explain` answers it:
+ * what its entry's `settings` in `plugins` takes (ADR 0033).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginSettingsSchema".
+ */
+export interface PluginSettingsSchema {
+  /**
+   * The Plugin's name, its key in `plugins`.
+   */
+  name: string;
+  /**
+   * Its manifest's `settings_schema`, a JSON Schema, in which a field
+   * marked `"secret": true` takes only a Secret reference.
+   */
+  schema: {
+    [k: string]: unknown;
+  };
+  /**
+   * The version installed.
+   */
+  version: string;
+}
+/**
+ * What `plugin.setup` takes (ADRs 0033 and 0039; issues 884 and 879).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginSetupParams".
+ */
+export interface PluginSetupParams {
+  /**
+   * Path to the Sigstore provenance attestation JSON for `helper`.
+   */
+  attestation: string;
+  /**
+   * Which confinement helper to verify and install; defaults to
+   * `filter_broker` on Windows and `sandbox_helper` on Linux.
+   */
+  component?: PluginSetupComponent | null;
+  /**
+   * Path to the `goodfetch-sandbox` helper or `goodfetch-filter-broker.exe`
+   * executable to verify and install.
+   */
+  helper: string;
+  /**
+   * Optional path to a Linux AppArmor profile file to verify and install.
+   * When omitted on Linux, `plugin.setup` writes the standard AppArmor
+   * profile granting `userns` exclusively to the installed helper path.
+   */
+  profile?: string | null;
+  /**
+   * Path to the Sigstore provenance attestation JSON for `profile`;
+   * required whenever `profile` is provided.
+   */
+  profileAttestation?: string | null;
+}
+/**
+ * What `plugin.setup` answers once the helper or Windows filter broker is
+ * verified and installed (ADRs 0033 and 0039; issues 884 and 879).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginSetupResult".
+ */
+export interface PluginSetupResult {
+  /**
+   * Which component was verified and installed.
+   */
+  component: PluginSetupComponent;
+  /**
+   * The SHA-256 digest (`sha256:<hex>`) of the verified binary bytes.
+   */
+  helperDigest: string;
+  /**
+   * Where the verified `goodfetch-sandbox` helper or
+   * `goodfetch-filter-broker.exe` binary was installed.
+   */
+  helperPath: string;
+  /**
+   * Whether `apparmor_parser --replace` loaded the Linux profile into the
+   * kernel.
+   */
+  profileLoaded: boolean;
+  /**
+   * Where the Linux AppArmor profile was installed (empty for Windows
+   * `filter_broker`).
+   */
+  profilePath: string;
+  /**
+   * Whether the Windows filter broker service was registered and started.
+   */
+  serviceInstalled?: boolean;
+  /**
+   * Windows Service Control Manager name registered for `filter_broker`, if
+   * applicable.
+   */
+  serviceName?: string | null;
+  /**
+   * The verified signer identity carried by the attestation.
+   */
+  signer: SignerIdentity;
+}
+/**
+ * What `plugin_signer_changed` details (ADR 0033, issue 924).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginSignerChangedDetails".
+ */
+export interface PluginSignerChangedDetails {
+  /**
+   * The target release's image index digest, `sha256:<hex>`.
+   */
+  digest: string;
+  /**
+   * The verified signer identity of the target release.
+   */
+  foundSigner: SignerIdentity;
+  /**
+   * The Plugin's name.
+   */
+  name: string;
+  /**
+   * The signer identity previously recorded for the installed Plugin.
+   */
+  previousSigner: string;
+}
+/**
+ * Opaque stream traffic a Run's Plugins exchanged with one destination
+ * (`host:port`) over `net.connect` or `proxy_tcp` (ADR 0033, issue 833).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginStreamUsage".
+ */
+export interface PluginStreamUsage {
+  /**
+   * The bytes sent and received over streams to this destination.
+   */
+  bytes: number;
+  /**
+   * The destination, formatted as `host:port`.
+   */
+  destination: string;
+  /**
+   * The total time streams to this destination stayed open, in milliseconds.
+   */
+  time: number;
+}
+/**
+ * What a Run used of one spend unit a Plugin reported, and its price when
+ * priced (ADR 0033).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginUnitUsage".
+ */
+export interface PluginUnitUsage {
+  /**
+   * Marks that this figure came from a Plugin rather than engine
+   * measurement (ADRs 0016 and 0033).
+   */
+  fromPlugin?: boolean;
+  /**
+   * The Plugin's name.
+   */
+  plugin: string;
+  /**
+   * The price of those units, when priced, in millionths of its currency.
+   */
+  price?: UsageAmount | null;
+  /**
+   * The raw quantity reported, recorded in full.
+   */
+  quantity: number;
+  /**
+   * The spend unit's name, as declared in the manifest's `spend` table.
+   */
+  unit: string;
+}
+/**
+ * What `plugin.update` takes (ADR 0033, issue 924).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginUpdateParams".
+ */
+export interface PluginUpdateParams {
+  /**
+   * Whether the person approved any added or widened permissions shown in
+   * the diff (writes the updated Operator policy entry).
+   */
+  approve?: boolean;
+  /**
+   * Whether the person explicitly approved a changed signer identity when
+   * the new release's verified signer differs from the previously recorded
+   * signer.
+   */
+  approveSignerChange?: boolean;
+  /**
+   * When `true`, inspect the target release and return its new digest,
+   * signer identity and permission diff without modifying the Plugin store,
+   * lockfile or Operator policy.
+   */
+  preview?: boolean;
+  /**
+   * The project configuration the Client found, layer 3 (ADR 0083): the
+   * lockfile beside it is updated, else the Goodfetch home's lockfile.
+   */
+  project?: ProjectSettings | null;
+  /**
+   * The target release: either a digest-pinned OCI reference
+   * `<registry>/<repository>@sha256:<hex>`, or a Plugin name listed in the
+   * cached Plugin index (which resolves to its pinned digest).
+   */
+  reference: string;
+}
+/**
+ * What `plugin.update` answers (ADR 0033, issue 924).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginUpdated".
+ */
+export interface PluginUpdated {
+  /**
+   * Whether the update was applied to the Plugin store and lockfile
+   * (`false` on a `preview` call).
+   */
+  applied: boolean;
+  /**
+   * Where the person's updated approval went, when written or managed.
+   */
+  approval?: PluginApproval | null;
+  /**
+   * The added, widened and removed permissions between the installed
+   * release and the target release.
+   */
+  diff: PermissionDiff;
+  /**
+   * The target release's image index digest, `sha256:<hex>`.
+   */
+  digest: string;
+  /**
+   * The lockfile that pins this Plugin.
+   */
+  lockfile: string;
+  /**
+   * The Plugin's name.
+   */
+  name: string;
+  /**
+   * The previously installed image index digest, when recorded.
+   */
+  previousDigest?: string | null;
+  /**
+   * The signer identity previously recorded in the lockfile, when any.
+   */
+  previousSigner?: string | null;
+  /**
+   * The previously installed version.
+   */
+  previousVersion: string;
+  /**
+   * The verified signer identity of the target release, when attested.
+   */
+  signer?: SignerIdentity | null;
+  /**
+   * Whether the target release's signer differs from the previously
+   * recorded signer.
+   */
+  signerChanged: boolean;
+  /**
+   * The target release's version.
+   */
+  version: string;
 }
 /**
  * What a Run's calls into one implementation of a Plugin kind used: its
@@ -9202,6 +11095,38 @@ export interface SettingDiff {
    * configuration.
    */
   table?: PolicyTable | null;
+}
+/**
+ * Payload of `politeness.store_degraded` (ADRs 0024 and 0053): emitted on
+ * each affected Run's event stream when the Politeness store becomes
+ * unreachable, when degraded admission stops at `politeness.degraded_max`,
+ * and when the store reconnects.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PolitenessStoreDegraded".
+ */
+export interface PolitenessStoreDegraded {
+  /**
+   * Whether `politeness.degraded_max` has elapsed and admission to shared
+   * keys is stopped until the store reconnects.
+   */
+  admissionStopped: boolean;
+  /**
+   * Whether the Politeness store is currently unreachable (degraded).
+   */
+  degraded: boolean;
+  /**
+   * The configured `politeness.degraded_max` window in milliseconds.
+   */
+  degradedMaxMs: number;
+  /**
+   * Why the Politeness store became unreachable, when `degraded` is `true`.
+   */
+  reason?: string | null;
+  /**
+   * The affected Run's ID.
+   */
+  runId: RunId;
 }
 /**
  * What `locator.press` takes: the locator whose element gets the key, and
@@ -9440,6 +11365,10 @@ export interface RecipeStartParams {
    */
   detached?: boolean;
   /**
+   * Optional Group member pin in a Daemon group (ADR 0055).
+   */
+  groupMember?: string | null;
+  /**
    * The Run's own Limits, as `run.start`'s.
    */
   limits?: RunLimit[];
@@ -9624,6 +11553,24 @@ export interface RecordingSaved {
    * the SDK writes the path.
    */
   written: boolean;
+}
+/**
+ * How much work a resumed Run redid after its prior run epoch stopped on a
+ * failed write or crash (ADRs 0122 and 0142).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RedoneReport".
+ */
+export interface RedoneReport {
+  /**
+   * In-flight attempts recovered and redone on resume.
+   */
+  attempts: number;
+  /**
+   * Uncommitted writes from a rolled-back Run-state batch that had to be
+   * redone on resume (`0` at `full` or after a clean stop).
+   */
+  batchWrites: number;
 }
 /**
  * What `needs_you.remove_refetch_domain` answers.
@@ -10143,10 +12090,11 @@ export interface RunBorrowParams {
  */
 export interface RunCheckpointParams {
   /**
-   * Where to write the Checkpoint, a path on the engine's machine; by
-   * default where the engine keeps the Run's Checkpoints, its own folder.
-   * The catalog's caller alone gives it, such as Goodfetch Cloud: an
-   * SDK's `checkpoint()` takes no path, which would break on a Daemon or
+   * Where to write the Checkpoint, a path on the engine's machine or an
+   * object-storage URL (`s3://`, `gs://`, `az://`); by default where the
+   * engine keeps the Run's Checkpoints, its own folder. The catalog's
+   * caller alone gives it, such as Goodfetch Cloud: an SDK's
+   * `checkpoint()` takes no path, which would break on a Daemon or
    * Goodfetch Cloud (ADR 0102).
    */
   location?: string | null;
@@ -10455,8 +12403,8 @@ export interface TimeRange {
 export interface RunMigrateParams {
   /**
    * Where to write the Checkpoint the Run is resumed from, a path on the
-   * engine's machine; by default where the engine keeps the Run's
-   * Checkpoints, its own folder.
+   * engine's machine or an object-storage URL (`s3://`, `gs://`, `az://`);
+   * by default where the engine keeps the Run's Checkpoints, its own folder.
    */
   location?: string | null;
   /**
@@ -10608,6 +12556,12 @@ export interface RunReport {
    */
   checkpoint?: Checkpoint | null;
   /**
+   * The Clean-up rules version and publication date the Run held to, and
+   * any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
+   * 0139).
+   */
+  cleanUpRules?: CleanUpRulesReport | null;
+  /**
    * Whether its results cover its scope.
    */
   completeness: Completeness;
@@ -10650,6 +12604,12 @@ export interface RunReport {
    * What it did with the Response recording its start named (ADR 0105).
    */
   recording?: RecordingReport | null;
+  /**
+   * How much work a resumed Run redid after its prior epoch stopped with
+   * uncommitted Run-state batch writes or in-flight attempts (ADRs 0122
+   * and 0142). Absent when nothing was redone.
+   */
+  redone?: RedoneReport | null;
   /**
    * The Run's ID.
    */
@@ -10739,6 +12699,16 @@ export interface RunUsage {
    * Its paid solves, by currency (ADR 0035).
    */
   paidSolves?: UsageAmount[];
+  /**
+   * Its Plugins' opaque `net.connect` and `proxy_tcp` streams, by
+   * destination (`host:port`), in destination order (ADR 0033).
+   */
+  pluginStreams?: PluginStreamUsage[];
+  /**
+   * Its Plugins' reported raw spend units, by Plugin and unit, with each
+   * unit's price when priced (ADR 0033), in Plugin then unit order.
+   */
+  pluginUnits?: PluginUnitUsage[];
   /**
    * Its calls into Plugin kinds' implementations, of every form, and the
    * time they took, by implementation (ADR 0033), in name order.
@@ -10834,11 +12804,16 @@ export interface WeakenedSetting {
  */
 export interface RunResumeParams {
   /**
-   * A Checkpoint to resume from, a path on the engine's machine, which
-   * becomes the Run's state in this engine's run folder; by default the
-   * Run resumes from its run file on this machine.
+   * A Checkpoint to resume from, a path on the engine's machine or an
+   * object-storage URL (`s3://`, `gs://`, `az://`), which becomes the
+   * Run's state in this engine's run folder; by default the Run resumes
+   * from its run file on this machine.
    */
   checkpoint?: string | null;
+  /**
+   * Optional Group member pin in a Daemon group (ADR 0055).
+   */
+  groupMember?: string | null;
   /**
    * The project configuration the Client found, layer 3 (ADR 0083).
    */
@@ -10892,6 +12867,11 @@ export interface RunStartParams {
    * the resume.
    */
   acceptPluginChange?: string[];
+  /**
+   * Optional Group member pin in a Daemon group (ADR 0055): the Lead Daemon
+   * places the Run on this named Group member when eligible.
+   */
+  groupMember?: string | null;
   /**
    * The Run's own Limits (ADRs 0041 and 0080): at most one per Usage
    * kind and currency. A start that names the Run again lowers them and
@@ -10963,7 +12943,7 @@ export interface RunStarted {
    */
   needs: Product;
   /**
-   * The Run's ID.
+   * The Run's ID (or the Partitioned crawl ID for a Partitioned crawl).
    */
   runId: RunId;
   /**
@@ -11693,6 +13673,34 @@ export interface SecretInputRefusedDetails {
   reference: string;
 }
 /**
+ * What `secret.resolve` asks a Secret provider Plugin for: the Secret
+ * reference to resolve, under the scheme its manifest declares.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SecretResolveParams".
+ */
+export interface SecretResolveParams {
+  /**
+   * The Secret reference to resolve (`plugin:<scheme>:<rest>`).
+   */
+  reference: string;
+}
+/**
+ * What a Secret provider Plugin answers to `secret.resolve`: the secret's
+ * value, and no other field. Its `Debug` hides the value so a decoded answer
+ * never reaches a log or panic message.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SecretResolveResult".
+ */
+export interface SecretResolveResult {
+  /**
+   * The resolved secret value, immediately wrapped in a zeroizing
+   * `SecretString` by the engine's driver.
+   */
+  value: string;
+}
+/**
  * What `resolveSecret` answers: the value. Its `Debug` leaves it out.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -11809,6 +13817,30 @@ export interface SitemapRule {
    * The URL pattern.
    */
   pattern: string;
+}
+/**
+ * A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
+ * RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
+ * running, through the domain policy, Politeness and robots.txt, running no
+ * handler; each entry's link is checked as an enqueue is, at depth 0, with
+ * the Label of the first rule whose pattern matches its URL and no Payload,
+ * and one no rule matches is not added, with `no_rule`, while one outside the
+ * scope is not added, with `out_of_scope`. The seed widens the crawl's scope
+ * by the host of the URL it names. In a batch crawl it is read once.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SyndicationSeed".
+ */
+export interface SyndicationSeed {
+  /**
+   * The rules that give each entry its Label, in order: the first whose
+   * pattern matches the entry's URL wins.
+   */
+  rules: SitemapRule[];
+  /**
+   * The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed.
+   */
+  syndication: string;
 }
 /**
  * What `$/seeds` carries: the next seeds a Client streams to a
@@ -12150,6 +14182,12 @@ export interface SettingsExplanation {
    */
   files: SettingsFile[];
   /**
+   * Each installed Plugin whose manifest declares a `settings_schema`,
+   * by name, with that schema: what `plugins.<name>.settings` takes
+   * (ADR 0033). Explaining keys that leave `plugins` out lists none.
+   */
+  plugins?: PluginSettingsSchema[];
+  /**
    * The Operator policy's version, `sha256:` and the first 16 hex digits
    * of its file's digest, which the run report names; `None` without a
    * policy.
@@ -12299,13 +14337,37 @@ export interface SitePreferencesRefusedDetails {
   reason: SitePreference;
 }
 /**
+ * Where a Client reconnects to receive a Run's event stream directly from its
+ * owning Group member (ADR 0055).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "StreamRedirect".
+ */
+export interface StreamRedirect {
+  /**
+   * The owning Group member's name.
+   */
+  owner: string;
+  /**
+   * The owning Group member's `daemon.advertise_url`.
+   */
+  url: string;
+}
+/**
  * What `events.subscribe` answers when its subscription ends without the
- * Client cancelling it: the engine stopped.
+ * Client cancelling it: the engine stopped, or the subscription redirected to
+ * the Run's owning Group member (ADR 0055).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SubscriptionEnded".
  */
-export interface SubscriptionEnded {}
+export interface SubscriptionEnded {
+  /**
+   * Set when the Run is owned by another Group member advertising a
+   * reachable `daemon.advertise_url` (ADR 0055).
+   */
+  redirect?: StreamRedirect | null;
+}
 /**
  * What the governor read and decided at one sample: the payload of
  * `engine.system_info`.

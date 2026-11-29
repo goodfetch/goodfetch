@@ -11,14 +11,12 @@
     unsafe_code,
     reason = "DuckDB's table functions hand their extra info as a raw pointer and their BIGINT columns as raw storage (STYLE.md, `unsafe`)"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "DuckDB calls the table functions on its own threads, outside the engine's tasks, so their state is guarded by std's Mutex, which no loom model reaches (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use duckdb::Connection as Duckdb;
 use duckdb::core::{DataChunkHandle, Inserter as _, LogicalTypeHandle, LogicalTypeId};
@@ -68,14 +66,11 @@ impl Registered {
 
     /// What a table function refused in the last query, taken.
     pub(crate) fn refusal(&self) -> Option<Refusal> {
-        self.refusal
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        self.refusal.lock().take()
     }
 
     fn refuse(&self, refusal: Refusal) {
-        *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) = Some(refusal);
+        *self.refusal.lock() = Some(refusal);
     }
 }
 
@@ -175,7 +170,7 @@ impl VTab for RunTableFunction {
     ) -> Result<(), Box<dyn Error>> {
         let bound = function.get_bind_data();
         let scan = function.get_init_data();
-        let mut cursor = scan.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cursor = scan.cursor.lock();
         if matches!(*cursor, Cursor::Unopened) {
             *cursor = match (bound.open)()? {
                 Some(connection) if bound.table.held_by(&connection)? => {

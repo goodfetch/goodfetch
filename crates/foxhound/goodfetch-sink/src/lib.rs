@@ -39,9 +39,9 @@ pub use contract::{
 pub use driver::{DeliverySideEffects, Driver, RedeliverOutcome, RetryOutcome, Status};
 pub use duckdb_sink::{DEFAULT_DUCKDB_TARGET, DuckDbError, DuckDbSink, map_duckdb_error};
 pub use files::{
-    DEFAULT_MAX_AGE, DEFAULT_MAX_BYTES, DEFAULT_MAX_RECORDS, FileDestination, FileProbe,
-    FilesConfig, FilesError, FilesSink, ParsedPartKey, PutOutcome, format_part_key, parse_part_key,
-    part_extension,
+    CONTINUOUS_DEFAULT_ROTATE_AFTER, CONTINUOUS_DEFAULT_ROTATE_SIZE, DEFAULT_MAX_AGE,
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_RECORDS, FileDestination, FileProbe, FilesConfig, FilesError,
+    FilesSink, ParsedPartKey, PutOutcome, format_part_key, parse_part_key, part_extension,
 };
 pub use ftp::{FtpDestination, FtpSinkError, map_ftp_error};
 pub use guarantee::{meets, require};
@@ -49,7 +49,7 @@ pub use mysql::{DEFAULT_MYSQL_TARGET, MySqlError, MySqlSink, map_mysql_error};
 pub use object_store_sink::{ObjectStoreBackend, ObjectStoreDestination, ObjectStoreError};
 pub use postgres::{DEFAULT_POSTGRES_TARGET, PostgresError, PostgresSink, map_postgres_error};
 pub use report::{SinkReportPart, SinkStateRow};
-pub use run::{Delivery, Sinks, contribution};
+pub use run::{Delivery, DeliveryHost, Sinks, contribution};
 pub use schedule::{
     PAUSE_AFTER, PauseReason, RetryDecision, RetryState, SCHEDULE, SinkNotification,
     SinkNotificationEvent, next_retry,

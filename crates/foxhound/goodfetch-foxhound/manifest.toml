@@ -326,6 +326,16 @@ form = "read"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "StartCrawl"
+member = "checkpoint"
+entry = "none"
+reason = "The Checkpoint path the crawl resumes from, sent with `crawl.start`, with no round trip of its own (ADRs 0002 and 0104)."
+only = "TypeScript's `startCrawl` takes it as its options' `checkpoint`."
+words = ["checkpoint"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "StartCrawl"
 member = "tags"
 entry = "none"
 reason = "Tags the Run, in place of any tags given before, as `Start::tags` does (ADR 0036)."
@@ -523,6 +533,26 @@ entry = "none"
 reason = "A sitemap seed of `url` whose rules name their Labels by name, as a code-free crawl's sitemap seeds do (ADR 0093)."
 only = "TypeScript and Python write a sitemap seed as data, whose rules carry their Labels' names."
 words = ["named", "sitemap"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Seed"
+member = "syndication"
+entry = "none"
+reason = "A syndication seed of `url` (RSS 2.0, RSS 1.0 or Atom 1.0), whose rules give each entry the Label of the first that matches it, built with no round trip (ADRs 0093 and 0139)."
+only = "TypeScript and Python build a syndication seed with their module's `syndication` function."
+words = ["syndication"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Seed"
+member = "named_syndication"
+entry = "none"
+reason = "A syndication seed of `url` whose rules name their Labels by name, as a code-free crawl's syndication seeds do (ADRs 0093 and 0139)."
+only = "TypeScript and Python write a syndication seed as data, whose rules carry their Labels' names."
+words = ["named", "syndication"]
 form = "read"
 
 [[member]]
@@ -1143,6 +1173,14 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "CrawlRun"
+member = "report_so_far"
+entry = "run.report_so_far"
+words = ["report", "so", "far"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRun"
 member = "progress"
 entry = "run.progress"
 words = ["progress"]
@@ -1711,6 +1749,16 @@ entry = "none"
 reason = "The Run ID the crawl starts under, sent with `crawl.start`, with no round trip of its own."
 only = "TypeScript's `startCrawl` takes it as its options' `runId`."
 words = ["run", "id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::StartCrawl"
+member = "checkpoint"
+entry = "none"
+reason = "The Checkpoint path the crawl resumes from, as `crate::StartCrawl::checkpoint` does (ADRs 0002 and 0104)."
+only = "TypeScript's `startCrawl` takes it as its options' `checkpoint`."
+words = ["checkpoint"]
 form = "read"
 
 [[member]]
@@ -2337,6 +2385,14 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "blocking::CrawlRun"
+member = "report_so_far"
+entry = "run.report_so_far"
+words = ["report", "so", "far"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRun"
 member = "progress"
 entry = "run.progress"
 words = ["progress"]
@@ -2720,6 +2776,339 @@ reason = "The `paid_fetch` Usage kind a Limit caps, which only Foxhound counts (
 only = "TypeScript names the Usage kind as the `paidFetches` key of its `Limits` object, plain data, where Rust's `Limits` takes a `UsageKind` value (ADR 0080)."
 words = ["paid", "fetches"]
 form = "constant"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Foxhound"
+member = "open_crawl_run"
+entry = "none"
+reason = "Opens a read-only `CrawlRunView` of a crawl Run another program started, by its Run ID, with no round trip and no writer lock (ADRs 0102 and 0103)."
+words = ["open", "crawl", "run"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Foxhound"
+member = "open_crawl_run"
+entry = "none"
+reason = "Opens a blocking read-only `CrawlRunView` of a crawl Run another program started, by its Run ID, with no round trip and no writer lock (ADRs 0081, 0102 and 0103)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["open", "crawl", "run"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRun"
+member = "records_after"
+entry = "none"
+reason = "Shorthand for `records(dataset).after(after)` (spec 611)."
+only = "TypeScript and Python take `after` as an option on `records`."
+words = ["records", "after"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRun"
+member = "rejected_records_after"
+entry = "none"
+reason = "Shorthand for `rejected_records(dataset).after(after)` (spec 611)."
+only = "TypeScript and Python take `after` as an option on `rejected_records`."
+words = ["rejected", "records", "after"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRun"
+member = "records_after"
+entry = "none"
+reason = "Blocking shorthand for `records(dataset).after(after)` (spec 611)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["records", "after"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRun"
+member = "rejected_records_after"
+entry = "none"
+reason = "Blocking shorthand for `rejected_records(dataset).after(after)` (spec 611)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["rejected", "records", "after"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "(crate)"
+member = "CrawlRunView"
+entry = "none"
+reason = "Read-only view of a crawl Run opened by `Foxhound::open_crawl_run` (ADRs 0102 and 0103)."
+words = ["crawl", "run", "view"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "id"
+entry = "none"
+reason = "The Run ID the view was opened with, read without a round trip (ADR 0102)."
+only = "TypeScript and Python inherit `id` from `RunView`; Rust delegates it on `CrawlRunView`."
+words = ["id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "progress"
+entry = "run.progress"
+words = ["progress"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "report"
+entry = "run.report"
+words = ["report"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "trace"
+entry = "run.trace"
+only = "TypeScript and Python inherit `trace` from `RunView`; Rust delegates it on `CrawlRunView`."
+words = ["trace"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "key_value_store"
+entry = "none"
+reason = "Read-only view of the Run's Key-value store (ADRs 0102 and 0103)."
+only = "TypeScript and Python inherit `key_value_store` from `RunView`; Rust delegates it on `CrawlRunView`."
+words = ["key", "value", "store"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "save_recording"
+entry = "recording.save_as"
+only = "TypeScript and Python inherit `save_recording` from `RunView`; Rust delegates it on `CrawlRunView`."
+words = ["save", "recording"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "records"
+entry = "run.records"
+words = ["records"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "records_after"
+entry = "none"
+reason = "Shorthand for `records(dataset).after(after)` (spec 611)."
+only = "TypeScript and Python take `after` as an option on `records`."
+words = ["records", "after"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "rejected_records"
+entry = "run.rejected_records"
+words = ["rejected", "records"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "rejected_records_after"
+entry = "none"
+reason = "Shorthand for `rejected_records(dataset).after(after)` (spec 611)."
+only = "TypeScript and Python take `after` as an option on `rejected_records`."
+words = ["rejected", "records", "after"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "export"
+entry = "run.export"
+words = ["export"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "outcomes"
+entry = "run.outcomes"
+words = ["outcomes"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "failed_requests"
+entry = "run.failed_requests"
+words = ["failed", "requests"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlRunView"
+member = "close"
+entry = "none"
+reason = "Frees only the view (ADR 0102): the Run goes on."
+only = "TypeScript and Python inherit `close` from `RunView`; Rust delegates it on `CrawlRunView`."
+words = ["close"]
+form = "closer"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking"
+member = "CrawlRunView"
+entry = "none"
+reason = "Blocking read-only view of a crawl Run opened by `blocking::Foxhound::open_crawl_run` (ADRs 0081, 0102 and 0103)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["crawl", "run", "view"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "id"
+entry = "none"
+reason = "The Run ID the view was opened with, read without a round trip (ADR 0102)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "progress"
+entry = "run.progress"
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["progress"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "report"
+entry = "run.report"
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["report"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "trace"
+entry = "run.trace"
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["trace"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "key_value_store"
+entry = "none"
+reason = "Read-only view of the Run's Key-value store (ADRs 0102 and 0103)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["key", "value", "store"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "save_recording"
+entry = "recording.save_as"
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["save", "recording"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "records"
+entry = "run.records"
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["records"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "records_after"
+entry = "none"
+reason = "Blocking shorthand for `records(dataset).after(after)` (spec 611)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["records", "after"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "rejected_records"
+entry = "run.rejected_records"
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["rejected", "records"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "rejected_records_after"
+entry = "none"
+reason = "Blocking shorthand for `rejected_records(dataset).after(after)` (spec 611)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["rejected", "records", "after"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "export"
+entry = "run.export"
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["export"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "outcomes"
+entry = "run.outcomes"
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["outcomes"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "failed_requests"
+entry = "run.failed_requests"
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["failed", "requests"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlRunView"
+member = "close"
+entry = "none"
+reason = "Frees only the view (ADR 0102): the Run goes on."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["close"]
+form = "closer"
 
 [[unreached]]
 entries = ["sample.crawl"]

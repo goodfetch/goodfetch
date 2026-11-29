@@ -27,16 +27,20 @@ mod domain_key;
 mod forms;
 mod identity;
 mod invariants;
+pub mod lastmod_trust;
 mod learn;
 pub mod payload;
 mod politeness;
 mod queues;
+pub mod revisit;
 mod robots_txt;
 mod rules;
 mod scope;
 pub mod seeds;
 pub mod sitemap;
 mod staged;
+mod sync;
+pub mod syndication;
 pub mod trap_links;
 mod unwritten;
 mod url;
@@ -56,8 +60,9 @@ pub use bounds::{Bounds, TABLES as BOUNDS_TABLES, completeness_reasons};
 pub use domain_key::{DomainKeys, host_of};
 pub use identity::{
     Declared, Hop, PendingVisit, Reached, TABLES as VISITED_TABLES, admit_hop, admit_reached,
-    fuzz_url_key, hold_reached, read_lookup, redirect_hop, redirect_reached, rewrite, url_key,
-    visit_pending,
+    canonical_identity, declared_key_of, ensure_forget_indexes, forget_stale, fuzz_url_key,
+    hold_reached, read_lookup, redirect_hop, redirect_reached, rewrite, stamp_unseen_visited,
+    touch_visited, url_key, visit_pending,
 };
 pub use invariants::Invariants;
 pub use learn::{
@@ -69,9 +74,9 @@ pub use politeness::{
     refuse_second_copies, settled_at_send, start_after, start_after_robots_txt, started_again,
     started_at_send,
 };
-pub use queues::DomainQueues;
+pub use queues::{DomainQueues, LANE_FIRST_VISIT, LANE_REVISIT, LANE_SOURCE};
 pub use robots_txt::{SharedRobotsTxt, TABLES as ROBOTS_TXT_TABLES};
-pub use rules::{TABLES as RULES_TABLES, learned_rules};
+pub use rules::{TABLES as RULES_TABLES, learned_rules, learned_rules_with_totals};
 pub use scope::{Narrowing, Patterns, Scope, Strategy as ScopeStrategy, TABLES as SCOPE_TABLES};
 pub use staged::{Admitting, Refused, Staged};
 pub use unwritten::{Lookup, SharedBudget, UnwrittenVisits, hash_table_bytes};
@@ -99,12 +104,15 @@ pub fn contribution() -> Contribution {
         .with_run_state_tables(queues::TABLES)
         .with_run_state_tables(seeds::TABLES)
         .with_run_state_tables(sitemap::TABLES)
+        .with_run_state_tables(syndication::TABLES)
         .with_run_state_tables(trap_links::TABLES)
         .with_run_state_tables(identity::TABLES)
         .with_run_state_tables(scope::TABLES)
         .with_run_state_tables(bounds::TABLES)
         .with_run_state_tables(rules::TABLES)
         .with_run_state_tables(payload::TABLES)
+        .with_run_state_tables(revisit::TABLES)
+        .with_run_state_tables(lastmod_trust::TABLES)
         .with_politeness_tables(politeness::TABLES)
         .with_politeness_tables(robots_txt::TABLES)
         .with_admission_gates(Arc::new(queues::DomainGates))
@@ -165,6 +173,7 @@ pub fn admission_statements(invariants: &Invariants) -> Vec<&'static str> {
         ])
         .chain(trap_links::SEEN_AGAIN)
         .chain(sitemap::READ)
+        .chain(syndication::READ)
         .chain([
             rules::HOLDING,
             rules::HELD,

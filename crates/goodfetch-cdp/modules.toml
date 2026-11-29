@@ -1,6 +1,7 @@
 # Which of goodfetch-cdp's top-level modules may import which (ADR 0126).
 [modules]
-connection = ["failure", "framing"]
+connection = ["failure", "framing", "sync"]
 failure = []
 framing = []
 generated = []
+sync = []

@@ -45,9 +45,11 @@ use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::{Provider, SecretReference};
 use goodfetch_protocol::secrets::placeholders::{BoundPlaceholder, SECRETS_PLACEHOLDERS};
 use goodfetch_protocol::secrets::{
-    KEY_REFERENCE_IN_FILE, KEY_REFERENCE_IN_KEYCHAIN, RUN_STATE_KEY_REFERENCE, SECRETS_RESOLVE,
-    SECRETS_RESOLVE_EACH_USE, SecretFailure, SecretInputRefusedReason, SecretResolved,
-    SecretsResolveParams, TIMEOUT_SECRET,
+    KEY_REFERENCE_IN_FILE, KEY_REFERENCE_IN_KEYCHAIN, RUN_STATE_KEY_REFERENCE,
+    SECRET_DOMAIN_NOT_ALLOWED, SECRET_INPUT_REFUSED, SECRET_UNAVAILABLE, SECRET_UNBOUND,
+    SECRETS_RESOLVE, SECRETS_RESOLVE_EACH_USE, SecretDomainNotAllowedDetails, SecretFailure,
+    SecretInputRefusedDetails, SecretInputRefusedReason, SecretResolved, SecretUnavailableDetails,
+    SecretUnboundDetails, SecretsResolveParams, TIMEOUT_SECRET,
 };
 use goodfetch_protocol::security::SECURITY_REDACTION;
 use goodfetch_protocol::settings::SettingsLayer;
@@ -59,6 +61,7 @@ use subtle::ConstantTimeEq as _;
 pub use keychain::Keychain;
 
 use crate::audit::{AuditError, AuditLog, Origin};
+use crate::call_error::CallError;
 use crate::client::{Client, ClientRequestError};
 use crate::clock::Clock;
 use crate::entropy::Entropy;
@@ -344,6 +347,73 @@ pub enum SecretError {
     },
 }
 
+/// The failure a call answers with for a Secret reference that gave no
+/// value: each names the placeholder and the reference, never a value
+/// (ADR 0092).
+pub fn secret_error(error: &SecretError) -> CallError {
+    let message = error.to_string();
+    match error {
+        SecretError::Unbound { placeholder, bound } => CallError::new(
+            &SECRET_UNBOUND,
+            message,
+            &SecretUnboundDetails {
+                placeholder: placeholder.clone(),
+                bound: bound.clone(),
+            },
+        ),
+        SecretError::Unavailable {
+            placeholder,
+            reference,
+            failure,
+            fix,
+        } => CallError::new(
+            &SECRET_UNAVAILABLE,
+            message,
+            &SecretUnavailableDetails {
+                placeholder: placeholder.clone(),
+                reference: reference.to_string(),
+                provider: reference.provider().as_str().to_owned(),
+                failure: *failure,
+                fix: fix.clone(),
+            },
+        ),
+        SecretError::DomainNotAllowed {
+            placeholder,
+            reference,
+            domain,
+            domains,
+        } => CallError::new(
+            &SECRET_DOMAIN_NOT_ALLOWED,
+            message,
+            &SecretDomainNotAllowedDetails {
+                placeholder: placeholder.clone(),
+                reference: reference.to_string(),
+                domain: domain.clone(),
+                domains: domains.clone(),
+            },
+        ),
+        SecretError::InputRefused {
+            placeholder,
+            reference,
+            domain,
+            reason,
+        } => CallError::new(
+            &SECRET_INPUT_REFUSED,
+            message,
+            &SecretInputRefusedDetails {
+                placeholder: placeholder.clone(),
+                reference: reference.to_string(),
+                domain: domain.clone(),
+                reason: *reason,
+            },
+        ),
+        SecretError::Unrecorded { .. } => {
+            tracing::error!("{error}");
+            CallError::protocol(ProtocolFailure::InternalError, message)
+        }
+    }
+}
+
 /// A provider as the driver holds it.
 #[derive(Clone)]
 struct Implementation(Arc<dyn SecretProvider>);
@@ -379,7 +449,7 @@ struct Shared {
     /// Every live Run's resolved values, which each Run's own join.
     masks: Masks,
     /// Where the waits before a busy provider is asked again draw from.
-    entropy: Arc<tokio::sync::Mutex<Entropy>>,
+    entropy: Arc<crate::sync::AsyncMutex<Entropy>>,
 }
 
 impl std::fmt::Debug for Secrets {
@@ -463,6 +533,7 @@ impl Secrets {
                 Arc::clone(&owner),
             ))),
         );
+        let state_owner = owner.state_owner();
         Self(Arc::new(Shared {
             providers,
             configured: BTreeMap::new(),
@@ -475,7 +546,7 @@ impl Secrets {
             key_lock,
             made: Arc::default(),
             masks: Masks::new(),
-            entropy: Arc::new(tokio::sync::Mutex::new(carried.entropy)),
+            entropy: Arc::new(crate::sync::AsyncMutex::owned(carried.entropy, state_owner)),
         }))
     }
 
@@ -721,15 +792,19 @@ impl Secrets {
         redaction: Redaction,
         each_use: BTreeSet<String>,
     ) -> RunSecrets {
+        let owner = crate::sync::OwnerSlot::new();
+        let state_owner = owner.state_owner();
         RunSecrets(Arc::new(ForRun {
             secrets: self.clone(),
             timeout,
-            held: tokio::sync::Mutex::new(Vec::new()),
-            exception_hosts: ExceptionHosts::default(),
+            held: crate::sync::AsyncMutex::owned(Vec::new(), state_owner.clone()),
+            exception_hosts: ExceptionHosts::owned(state_owner.clone()),
             mask: self.0.masks.for_run(redaction),
-            values: tokio::sync::Mutex::default(),
+            values: crate::sync::AsyncMutex::owned(BTreeMap::new(), state_owner),
             each_use,
+            plugin_provider: std::sync::OnceLock::new(),
             caller: std::sync::OnceLock::new(),
+            owner,
         }))
     }
 }
@@ -742,9 +817,28 @@ impl Secrets {
 /// whatever its case, IDNA spelling and trailing dot.
 /// Clones share it.
 #[derive(Clone, Debug, Default)]
-pub struct ExceptionHosts(Arc<tokio::sync::Mutex<BTreeMap<String, (KeyHash, ExceptionKind)>>>);
+pub struct ExceptionHosts {
+    hosts: Arc<crate::sync::AsyncMutex<BTreeMap<String, (KeyHash, ExceptionKind)>>>,
+    owner: Option<crate::sync::StateOwner>,
+}
 
 impl ExceptionHosts {
+    /// An empty set whose lock notifies `owner` on panic (ADR 0148).
+    pub(crate) fn owned(owner: crate::sync::StateOwner) -> Self {
+        Self {
+            hosts: Arc::new(crate::sync::AsyncMutex::owned(
+                BTreeMap::new(),
+                owner.clone(),
+            )),
+            owner: Some(owner),
+        }
+    }
+
+    /// The owner bound to these exception hosts, if any.
+    pub(crate) fn state_owner(&self) -> Option<crate::sync::StateOwner> {
+        self.owner.clone()
+    }
+
     /// The key `host` presented, when the Run reached it through an
     /// exception.
     ///
@@ -752,7 +846,7 @@ impl ExceptionHosts {
     ///
     /// Dropping the future loses only the answer.
     pub async fn reached(&self, host: &str) -> Option<KeyHash> {
-        self.0
+        self.hosts
             .lock()
             .await
             .get(&host_name::lookup_key(host))
@@ -765,7 +859,7 @@ impl ExceptionHosts {
     ///
     /// Dropping the future may leave the host out.
     pub(crate) async fn add(&self, host: &str, key: KeyHash, kind: ExceptionKind) {
-        self.0
+        self.hosts
             .lock()
             .await
             .insert(host_name::lookup_key(host), (key, kind));
@@ -778,7 +872,7 @@ impl ExceptionHosts {
     ///
     /// Dropping the future loses only the answer.
     pub(crate) async fn used(&self) -> Vec<(String, KeyHash, ExceptionKind)> {
-        self.0
+        self.hosts
             .lock()
             .await
             .iter()
@@ -801,7 +895,7 @@ pub struct RunSecrets(Arc<ForRun>);
 struct ForRun {
     secrets: Secrets,
     timeout: Duration,
-    held: tokio::sync::Mutex<Vec<Held>>,
+    held: crate::sync::AsyncMutex<Vec<Held>>,
     /// The hosts the Run reached through an invalid-certificate exception,
     /// which get no value.
     exception_hosts: ExceptionHosts,
@@ -810,14 +904,20 @@ struct ForRun {
     /// The value resolved for each reference and placeholder, reused for
     /// the rest of the Run; a resolution in flight is waited for, so
     /// resolutions of one reference at once make one call.
-    values: tokio::sync::Mutex<BTreeMap<(String, String), Reused>>,
+    values: crate::sync::AsyncMutex<BTreeMap<(String, String), Reused>>,
     /// The references resolved again at each use, its
     /// `secrets.resolve_each_use`.
     each_use: BTreeSet<String>,
+    /// The Run's process-Plugin Secret provider (`plugin:<scheme>:<rest>`),
+    /// set once when the Run opens (ADR 0033).
+    plugin_provider: std::sync::OnceLock<Arc<dyn SecretProvider>>,
     /// The Run and the Client of the Connection that opened it, which
     /// alone answers its `caller:` references (ADR 0092); none until it is
     /// opened from one.
     caller: std::sync::OnceLock<(RunId, Client)>,
+    /// The Run's owner, notified if a panic interrupts its lock-guarded state
+    /// (ADR 0148).
+    owner: crate::sync::OwnerSlot,
 }
 
 /// A value a Run resolved once for a reference and placeholder, or the
@@ -847,6 +947,11 @@ impl std::fmt::Debug for RunSecrets {
 }
 
 impl RunSecrets {
+    /// Binds this Run's owner to its lock-guarded state (ADR 0148).
+    pub(crate) fn bind_owner(&self, owner: crate::sync::StateOwner) {
+        self.0.owner.bind(owner);
+    }
+
     /// The owner whose blocking work runs the Secrets' reads and writes,
     /// on which the files the Run's settings name beside a Secret
     /// reference, such as a client certificate's, are read too
@@ -865,6 +970,33 @@ impl RunSecrets {
     /// placeholder, or the setting's key where none names it.
     pub fn mask(&self) -> &Mask {
         &self.0.mask
+    }
+
+    /// Attaches the Run's process-Plugin Secret provider
+    /// (`plugin:<scheme>:<rest>`), set once when the Run opens (ADR 0033).
+    pub(crate) fn set_plugin_provider(&self, provider: Arc<dyn SecretProvider>) {
+        let _ = self.0.plugin_provider.set(provider);
+    }
+
+    /// A view of this Run's Secrets sharing its mask, exception hosts and
+    /// built-in providers, without the process-Plugin Secret provider, used
+    /// when resolving a Secret provider Plugin's own environment so it cannot
+    /// recurse into `plugin:` references.
+    pub(crate) fn without_plugin_provider(&self) -> Self {
+        let owner = self.0.owner.clone();
+        let state_owner = owner.state_owner();
+        Self(Arc::new(ForRun {
+            secrets: self.0.secrets.clone(),
+            timeout: self.0.timeout,
+            held: crate::sync::AsyncMutex::owned(Vec::new(), state_owner.clone()),
+            exception_hosts: self.0.exception_hosts.clone(),
+            mask: self.0.mask.clone(),
+            values: crate::sync::AsyncMutex::owned(BTreeMap::new(), state_owner),
+            each_use: self.0.each_use.clone(),
+            plugin_provider: std::sync::OnceLock::new(),
+            caller: std::sync::OnceLock::new(),
+            owner,
+        }))
     }
 
     /// Makes `client`, of the Connection that opened the Run `run_id`, the
@@ -978,12 +1110,26 @@ impl RunSecrets {
                 .map_err(|fix| unavailable(SecretFailure::ResolverFailed, fix));
         }
         let scheme = reference.provider().as_str();
-        let Some(Implementation(provider)) = self.0.secrets.0.providers.get(&reference.provider())
-        else {
-            return Err(unavailable(
-                SecretFailure::NotConfigured,
-                format!("This engine has no `{scheme}` provider; use another reference."),
-            ));
+        let provider: Arc<dyn SecretProvider> = if reference.provider() == Provider::Plugin {
+            match self.0.plugin_provider.get() {
+                Some(provider) => Arc::clone(provider),
+                None => {
+                    return Err(unavailable(
+                        SecretFailure::NotConfigured,
+                        "No process-Plugin Secret provider is available in this scope; use a built-in provider reference.".to_owned(),
+                    ));
+                }
+            }
+        } else {
+            let Some(Implementation(provider)) =
+                self.0.secrets.0.providers.get(&reference.provider())
+            else {
+                return Err(unavailable(
+                    SecretFailure::NotConfigured,
+                    format!("This engine has no `{scheme}` provider; use another reference."),
+                ));
+            };
+            Arc::clone(provider)
         };
         if let Err(problem) = provider.check_config() {
             return Err(unavailable(SecretFailure::NotConfigured, problem.fix));

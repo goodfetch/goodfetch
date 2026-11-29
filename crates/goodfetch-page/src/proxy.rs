@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use data_encoding::BASE64;
 
-use tokio::sync::Mutex;
+use crate::sync::AsyncMutex as Mutex;
 use tokio::time::Instant;
 
 use goodfetch_engine::clock::Clock;
@@ -44,10 +44,9 @@ use goodfetch_engine::http_client;
 use goodfetch_engine::ledger::RunCharging;
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::politeness::RunPoliteness;
-use goodfetch_engine::run::secret_error;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::ReportWarnings;
-use goodfetch_engine::secrets::{Purpose, RunSecrets};
+use goodfetch_engine::secrets::{Purpose, RunSecrets, secret_error};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallError, named};
 use goodfetch_protocol::catalog::Setting;

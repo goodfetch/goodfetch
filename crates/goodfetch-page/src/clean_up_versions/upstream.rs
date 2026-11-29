@@ -12,7 +12,9 @@
 //! last version fetched.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_clean_up_rules::rules::EMBEDDED_MANIFEST;

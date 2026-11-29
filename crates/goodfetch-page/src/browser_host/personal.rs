@@ -7,14 +7,10 @@
 //! (`Surface::BrowserHost`), and authenticates with that token, the listener
 //! replies with the settled lower minor and hands the live connection to the
 //! Session (or wakes an `Offline` Session on reconnect).
-#![expect(
-    clippy::disallowed_types,
-    reason = "the personal host waiter map is locked only for insert/lookup/remove, never across `.await` (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use goodfetch_engine::framing::{MAX_MESSAGE_BYTES, decode};
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
@@ -32,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::negotiation::NegotiatedProtocol;
 use super::unreachable_error;
+use crate::sync::{Mutex, MutexGuard};
 
 /// One authenticated outbound `browser-host --connect` connection after its
 /// `hello` exchange succeeded.
@@ -79,8 +76,8 @@ struct RegistryState {
 }
 
 impl PersonalHostRegistry {
-    fn lock(&self) -> std::sync::MutexGuard<'_, RegistryState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, RegistryState> {
+        self.state.lock()
     }
 
     /// Registers `token` on `addr`, starting a loopback listener on `addr` if
@@ -100,14 +97,11 @@ impl PersonalHostRegistry {
             if let Some(waiters) = state.listeners.get(&addr).map(|e| Arc::clone(&e.waiters)) {
                 state.next_id = state.next_id.saturating_add(1);
                 let id = state.next_id;
-                waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(RegisteredWaiter {
-                        id,
-                        token: token.clone(),
-                        tx: tx.clone(),
-                    });
+                waiters.lock().push(RegisteredWaiter {
+                    id,
+                    token: token.clone(),
+                    tx: tx.clone(),
+                });
                 Some(id)
             } else {
                 None
@@ -145,7 +139,6 @@ impl PersonalHostRegistry {
                 existing
                     .waiters
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
                     .push(RegisteredWaiter { id, token, tx });
                 return Ok((
                     rx,
@@ -156,10 +149,7 @@ impl PersonalHostRegistry {
                     },
                 ));
             }
-            waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(RegisteredWaiter { id, token, tx });
+            waiters.lock().push(RegisteredWaiter { id, token, tx });
             state.listeners.insert(
                 addr,
                 ListenerEntry {
@@ -185,7 +175,7 @@ impl PersonalHostRegistry {
     fn unregister(&self, addr: SocketAddr, waiter_id: u64) {
         let mut state = self.lock();
         let should_remove = if let Some(entry) = state.listeners.get(&addr) {
-            let mut waiters = entry.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut waiters = entry.waiters.lock();
             waiters.retain(|w| w.id != waiter_id);
             waiters.is_empty()
         } else {
@@ -341,7 +331,7 @@ async fn verify_hello(
 ) -> Result<(mpsc::Sender<AcceptedPersonalHost>, NegotiatedProtocol), ()> {
     let presented = params.token.as_deref().unwrap_or_default();
     let matched_tx = {
-        let guard = waiters.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = waiters.lock();
         guard
             .iter()
             .find(|w| constant_time_eq(w.token.as_bytes(), presented.as_bytes()))

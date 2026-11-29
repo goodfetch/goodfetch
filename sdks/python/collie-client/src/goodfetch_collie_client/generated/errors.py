@@ -11,7 +11,7 @@ from typing import Final, Literal, Unpack
 
 from goodfetch_collie_client.caller import details_of
 from goodfetch_collie_client.goodfetch_error import ErrorClass, ErrorFields, GoodfetchError, retry_after_duration_of, retry_after_of
-from .models import AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateInvalidDetails, CheckpointBehindDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookFailedDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails
+from .models import AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateInvalidDetails, CheckpointBehindDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails
 
 ErrorGroup = Literal["program", "refused", "page", "model", "deadline_exceeded", "unavailable", "internal"]
 """The seven groups of Error codes, named for their remedy."""
@@ -81,6 +81,14 @@ class ArtifactUnavailableOfflineError(RefusedError):
         self.typed_details = details_of(ArtifactUnavailableOfflineDetails, self.details)
 
 
+class AuthorityKeyMismatchError(RefusedError):
+    """The Daemon at the Lead Daemon's address presented no certificate authority whose public key has the SHA-256 that `group join` pins, so the Daemon sent it nothing: the address leads elsewhere, or the key was copied wrong. Take the key `group token` answers on the Lead Daemon."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="authority_key_mismatch", group="refused", retryable=False, **fields)
+
+
 class BlockedError(PageError):
     """The site refused the document a navigation reached with a Block cause the engine cannot get past, such as a rate limit, an IP block or a challenge: raised by the call that waited for that navigation, or else by the page's next call. The Session stays open with its cookies, never replaced, and nothing waits on the site's `Retry-After`: the program decides whether to wait, open another Session or pause for a person. The details name the cause, the URL, the status and `retry_after`, the time the site asked for or `null`."""
 
@@ -134,7 +142,7 @@ class BorrowRequiresCDPError(ProgramError):
 
 
 class BrowserBorrowedError(RefusedError):
-    """The browser is already borrowed by another live Run; wait for that Run to finish or import cookies via `installed_browser` or `state_file` (ADR 0056)."""
+    """A Borrowed browser serves one Run at a time and cannot be shared across a second Run or across multiple Partitions of a Partitioned crawl."""
 
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
@@ -194,7 +202,7 @@ class BrowserNotInstalledError(UnavailableError):
 
 
 class BrowserSandboxUnavailableError(UnavailableError):
-    """Chromium's sandbox cannot start on this host, so the engine launches no browser. `environment` names what refuses it (Docker's or containerd's default seccomp profile, Kubernetes' `RuntimeDefault`, Ubuntu's AppArmor restriction on unprivileged user namespaces, or `unknown` for a refusal the probe does not recognise, which the message names), and `fix` the fix; an Operator policy may instead switch `security.browser_sandbox` off, which the run reports."""
+    """Chromium's sandbox cannot start on this host, so the engine launches no browser. `environment` names what refuses it (WSL1, Docker's or containerd's default seccomp profile, Kubernetes' `RuntimeDefault`, Ubuntu's AppArmor restriction on unprivileged user namespaces, or `unknown` for a refusal the probe does not recognise, which the message names), and `fix` the fix; an Operator policy may instead switch `security.browser_sandbox` off, which the run reports."""
 
     typed_details: BrowserSandboxUnavailableDetails | None
     """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
@@ -344,9 +352,13 @@ class ClosedError(ProgramError):
 class ConfinementUnavailableError(RefusedError):
     """The host cannot confine the Plugin as it must run: it has no seccomp at all (WSL1), or neither user namespaces nor Landlock ABI 6 (a container under Docker's default seccomp profile on a kernel before 6.12), or it cannot provide the network level the Plugin's manifest declares, which is never silently weakened. A third-party Plugin is always refused; a first-party one, shipped in the engine's own release, too, unless the Operator policy's `plugins.<name>.reduced_confinement` lets it run with the confinement the host offers. A Bridge Sink is refused with it under a container runtime that runs as root."""
 
+    typed_details: ConfinementUnavailableDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="confinement_unavailable", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(ConfinementUnavailableDetails, self.details)
 
 
 class ConnectionForkedError(ProgramError):
@@ -554,7 +566,7 @@ class ExecutableBlockedBySmartAppControlError(RefusedError):
 
 
 class ExtractHandlerFailedError(ProgramError):
-    """The Extractor `content.extractor` names answered `extract.content` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ title, text, markdown, metadata }`, or an Error code the catalog does not know. Its text is logged, never returned. The details name the Extractor and the page's URL. Fix the Extractor, or set `content.extractor` to a built-in one."""
+    """The Extractor `content.extractor` names raised an exception or answered `extract.content` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ title, text, markdown, metadata }`, or an Error code the catalog does not know. For a process Plugin, its text is logged, never returned. The details name the Extractor and the page's URL, and for an SDK handler its `handler` and the exception's type, message and stack. Fix the Extractor, or set `content.extractor` to a built-in one."""
 
     typed_details: ExtractHandlerFailedDetails | None
     """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
@@ -601,6 +613,46 @@ class FormatVersionUnsupportedError(UnavailableError):
         self.typed_details = details_of(FormatVersionUnsupportedDetails, self.details)
 
 
+class GroupExistsError(RefusedError):
+    """This Daemon belongs to a Daemon group already, so `group init` forms no other: a Daemon forms or joins one group, and stays in it until it leaves."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="group_exists", group="refused", retryable=False, **fields)
+
+
+class GroupLeadUnreachableError(UnavailableError):
+    """Nothing answered at the Lead Daemon's peer address, or the peer link closed before its answer: check the address and that the Lead Daemon runs, then try again."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="group_lead_unreachable", group="unavailable", retryable=True, **fields)
+
+
+class GroupMemberExistsError(RefusedError):
+    """The Daemon group has a Group member of this name already, so the Daemon joins under another. The join token stays valid for it."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="group_member_exists", group="refused", retryable=False, **fields)
+
+
+class GroupMemberUnknownError(RefusedError):
+    """The Daemon group has no Group member of this name, so nothing was revoked: it left already, was revoked, or never joined."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="group_member_unknown", group="refused", retryable=False, **fields)
+
+
+class GroupPolitenessUnsharedError(RefusedError):
+    """A Daemon group of more than one Group member requires a shared Politeness store (`politeness.store`), or `politeness.sharing: per_daemon` in its Operator policy to keep Politeness per Daemon."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="group_politeness_unshared", group="refused", retryable=False, **fields)
+
+
 class HeaderForbiddenError(ProgramError):
     """A seed, enqueue or Hook tried to set a header the engine owns (`Host`, `Cookie`, `Authorization`, `Proxy-*`, or a method-override header), so nothing was added or changed. The details name the forbidden header. Remove the header, or use the engine's own session, proxy or method APIs instead."""
 
@@ -625,6 +677,18 @@ class HeaderValueInvalidError(ProgramError):
         self.typed_details = details_of(HeaderValueInvalidDetails, self.details)
 
 
+class HookDuplicateError(ProgramError):
+    """A scope's `hooks` setting or a crawl declares a second Hook of a name one of its Hooks already carries, so opening the scope or declaring the Hook failed at once, with no I/O: a name identifies one Hook, in `hook_failed`, in the Run trace and for a test's `runHook`. The details name the Hook and its stage. Give each Hook its own `name`."""
+
+    typed_details: HookDuplicateDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="hook_duplicate", group="program", retryable=False, **fields)
+        self.typed_details = details_of(HookDuplicateDetails, self.details)
+
+
 class HookFailedError(ProgramError):
     """A Hook raised, so its work failed: an attempt commits nothing, and one that failed at the Record stage commits none of what it staged. The message always names the exception. The details name the stage, the Hook, the request's Label (`null` at a lifecycle stage or outside a crawl), the exception's type, message and stack, and the Goodfetch code raised inside (`null` for the program's own exception). A wrapped code is retried when its own retryable flag says so; in a crawl, the program's own exception only when `crawl.retry.handler_failed` is on, since a bug fails the same way every time, and either retry draws on `crawl.retry.max`."""
 
@@ -643,6 +707,50 @@ class HumanPauseDeclinedError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="human_pause_declined", group="refused", retryable=False, **fields)
+
+
+class JoinTokenRefusedError(RefusedError):
+    """The Lead Daemon refused the join token: it minted no such token, or the token was used or is past its 30 minutes. Mint another with `group token` on the Lead Daemon and run `group join` with it."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="join_token_refused", group="refused", retryable=False, **fields)
+
+
+class LeadCannotLeaveError(RefusedError):
+    """The Lead Daemon cannot leave its Daemon group, nor be revoked from it, while it is the Lead Daemon: promote another Group member first, then remove this one."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="lead_cannot_leave", group="refused", retryable=False, **fields)
+
+
+class LeadEpochStaleError(RefusedError):
+    """A Group member received a peer message carrying a lower lead epoch than the highest it has recorded, so the sender is a former Lead Daemon, or a Group member that has not yet learnt of the current one, and the message is refused. The sender records the higher epoch from the details and acts as an ordinary Group member."""
+
+    typed_details: LeadEpochStaleDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="lead_epoch_stale", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(LeadEpochStaleDetails, self.details)
+
+
+class LeadUnconfirmedError(UnavailableError):
+    """The Lead Daemon has not yet confirmed its lead epoch with a majority of its last-known Group members: wait for a majority to come within reach, or confirm by hand with `group lead --confirm` once you have verified no other Lead Daemon runs."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="lead_unconfirmed", group="unavailable", retryable=True, **fields)
+
+
+class LeadUnreachableError(UnavailableError):
+    """The Daemon group's Lead Daemon, or the local Group member named by this machine's group redirect row, cannot be reached to check or grant a Usage ledger Slice or verify a sign-in: live Runs continue spending held Slices until they need a new one, and new Runs needing a Slice or sign-in wait until the Lead Daemon or Group member returns (or `group leave` removes the redirect row)."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="lead_unreachable", group="unavailable", retryable=True, **fields)
 
 
 class LimitNotUnderstoodError(RefusedError):
@@ -813,6 +921,14 @@ class NotADaemonError(ProgramError):
         self.typed_details = details_of(NotADaemonDetails, self.details)
 
 
+class NotInAGroupError(RefusedError):
+    """This Daemon belongs to no Daemon group, so it has none to leave: form one with `group init`, or join one with `group join`."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="not_in_a_group", group="refused", retryable=False, **fields)
+
+
 class NotInProductError(UnavailableError):
     """The running engine's Product does not carry what was asked: a Client that needs Foxhound reached a Collie engine, or a call, a setting or a value only Foxhound carries reached one. Run it with Foxhound, which contains everything Collie does, or connect to a Foxhound engine."""
 
@@ -825,6 +941,14 @@ class NotInProductError(UnavailableError):
         self.typed_details = details_of(NotInProductDetails, self.details)
 
 
+class NotLeadDaemonError(RefusedError):
+    """Only a Daemon group's Lead Daemon mints join tokens, and this Daemon is not one: run `group token` on the Lead Daemon, or `group init` to form a group with this Daemon as its Lead Daemon."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="not_lead_daemon", group="refused", retryable=False, **fields)
+
+
 class NotVerifiedError(PageError):
     """The program asked AI work for its output only if verified, and its Verdict is not `verified`, so no output is returned. The details hold the Verdict, the reasons it is not `verified` and the model's claim, which is never proof; the result itself still holds how the work ended."""
 
@@ -835,6 +959,30 @@ class NotVerifiedError(PageError):
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="not_verified", group="page", retryable=False, **fields)
         self.typed_details = details_of(NotVerifiedDetails, self.details)
+
+
+class NotificationChannelUnavailableError(UnavailableError):
+    """No one answers for the Notification channel `notifications.channels.<name>` names: no built-in has its type and no installed Plugin of the Notification channel kind does, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the channel. Install the Plugin or name another channel, or retry once the program reads its Notification channel's calls again."""
+
+    typed_details: NotificationChannelUnavailableDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="notification_channel_unavailable", group="unavailable", retryable=True, **fields)
+        self.typed_details = details_of(NotificationChannelUnavailableDetails, self.details)
+
+
+class NotificationHandlerFailedError(ProgramError):
+    """The Notification channel `notifications.channels.<name>` names answered `notification.send` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ delivered }`, `delivered: false`, or an Error code the catalog does not know. Its text is logged, never returned. The details name the channel and the event ID. Fix the channel Plugin or SDK handler, or choose another channel."""
+
+    typed_details: NotificationHandlerFailedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="notification_handler_failed", group="program", retryable=False, **fields)
+        self.typed_details = details_of(NotificationHandlerFailedDetails, self.details)
 
 
 class PageCheckFailedError(PageError):
@@ -977,6 +1125,46 @@ class PersonRequiredError(RefusedError):
         self.typed_details = details_of(PersonRequiredDetails, self.details)
 
 
+class PluginArtifactRefusedError(RefusedError):
+    """The Plugin's registry served an artifact the engine refuses to install: an image index or manifest it does not read, no artifact for the host's platform, or a bundle with an entry whose path leaves it, a link whose target leaves it, a device file, or more entries or bytes than a bundle may hold. The message names the reason; nothing is left in the Plugin store."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_artifact_refused", group="refused", retryable=False, **fields)
+
+
+class PluginAttestationInvalidError(RefusedError):
+    """A third-party Plugin's OCI artifact carried no valid provenance attestation matching the signer identity recorded in the Plugin index, so nothing was installed. Allow its exact digest in Operator policy (`plugins.<name>.allow = true` and `plugins.<name>.digest`) only if you trust that exact artifact without an index-matched attestation."""
+
+    typed_details: PluginAttestationInvalidDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_attestation_invalid", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(PluginAttestationInvalidDetails, self.details)
+
+
+class PluginCallBackRefusedError(RefusedError):
+    """The engine refused a Plugin's call back: it came while the Plugin served no call the engine made to it, it named another call's `call_id`, or it asked for what the Plugin may not do, such as a `net.fetch` other than `GET` or `HEAD` toward a destination checked as a page's, which is an Effect, or a request that sets a header the engine sets itself. Call back only while serving a call, with that call's `call_id`."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_call_back_refused", group="refused", retryable=False, **fields)
+
+
+class PluginChangedError(RefusedError):
+    """A third-party Plugin recorded in the Run's state now has a different digest in the Plugin store than when the Run used it, so the resume was refused rather than switching third-party code silently. Pass `--accept-plugin-change <name>` (`accept_plugin_change`) to accept the change and record it in run state and the Audit log, or restore the previous Plugin digest."""
+
+    typed_details: PluginChangedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_changed", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(PluginChangedDetails, self.details)
+
+
 class PluginCrashedError(UnavailableError):
     """The process Plugin crashed while it held the call, and restarts with backoff. A read or an idempotent write fails with it and is retried under its lease; an Effect with no check is never retried blindly, but reported uncertain for Reconciliation instead. Repeated crashes quarantine the Plugin."""
 
@@ -985,12 +1173,120 @@ class PluginCrashedError(UnavailableError):
         super().__init__(message, code="plugin_crashed", group="unavailable", retryable=True, **fields)
 
 
+class PluginDigestMismatchError(RefusedError):
+    """The Plugin lockfile pins the Plugin's name to another image index digest than the one its reference gives, so nothing is installed and the lockfile is left as it was. Give the reference with the pinned digest, or remove the Plugin's entry from the lockfile to accept the new one."""
+
+    typed_details: PluginDigestMismatchDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_digest_mismatch", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(PluginDigestMismatchDetails, self.details)
+
+
+class PluginFetchFailedError(UnavailableError):
+    """The engine sent a Plugin's `net.fetch` and got no response: its host had no address, no connection to it could be opened, or the connection broke before the whole response arrived. Nothing about the destination's egress check failed; ask again later, or check that the host is up and reachable from the engine's machine."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_fetch_failed", group="unavailable", retryable=True, **fields)
+
+
+class PluginIndexStaleError(RefusedError):
+    """The Plugin index failed signature verification, carried an older freshness `version` than the last one seen, or passed its 14-day expiry. An expired index blocks loading third-party Plugins because revocation can no longer be checked; first-party Plugins still load. Refresh the index or import a fresh signed one with `goodfetch plugin index import <file>`."""
+
+    typed_details: PluginIndexStaleDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_index_stale", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(PluginIndexStaleDetails, self.details)
+
+
+class PluginInstalledError(RefusedError):
+    """The Plugin store holds a version of the Plugin already, and the Plugin lockfile does not pin its name to the reference's digest, so nothing is pulled and the lockfile is left as it was. `plugin update` replaces an installed Plugin."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_installed", group="refused", retryable=False, **fields)
+
+
+class PluginLimitExceededError(UnavailableError):
+    """The process Plugin exceeded its memory, CPU time, process count or open-file limit and was killed under the crash rules. Not retryable; raise the Plugin's limit in its manifest and Operator policy, or fix the Plugin."""
+
+    typed_details: PluginLimitExceededDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_limit_exceeded", group="unavailable", retryable=False, **fields)
+        self.typed_details = details_of(PluginLimitExceededDetails, self.details)
+
+
+class PluginLockfileInvalidError(RefusedError):
+    """The Plugin lockfile, `goodfetch-plugins.lock`, is not TOML, holds a field a lockfile has not, or pins one Plugin name twice, so the engine leaves it as it is and installs nothing. The message names the fault; correct the file, or restore it from version control. A lockfile of a version this engine does not read fails with `format_version_unsupported` instead."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_lockfile_invalid", group="refused", retryable=False, **fields)
+
+
 class PluginManifestMismatchError(UnavailableError):
     """The Plugin's answer to `hello` differs from its approved manifest in its kinds, its Hook stages, its plugin protocol range or its network level, so the engine stops the instance before any call. Approve the Plugin's current manifest again, or install the version that was approved."""
 
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_manifest_mismatch", group="unavailable", retryable=False, **fields)
+
+
+class PluginNameAmbiguousError(ProgramError):
+    """The Plugin name is ambiguous or closely resembles an entry in the Plugin index (typosquatting protection) and was given without an exact `@sha256:<hex>` digest, so nothing was installed. Use the exact index entry name or pass the full OCI reference pinned by its `@sha256:<hex>` digest."""
+
+    typed_details: PluginNameAmbiguousDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_name_ambiguous", group="program", retryable=False, **fields)
+        self.typed_details = details_of(PluginNameAmbiguousDetails, self.details)
+
+
+class PluginNotAllowedError(RefusedError):
+    """The Operator policy does not let the Plugin load: it is not first-party and `plugins.<name>.allow` is not `true`, `plugins.<name>.allow` is `false`, or `plugins.<name>.digest` pins it to another digest than the one installed. A Private component is never first-party. The details name the Plugin, the reason and, for a pin, both digests; the `fix` names the Operator policy entry to set, or `goodfetch plugin add <reference>`, which writes it after a person approves it."""
+
+    typed_details: PluginNotAllowedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_not_allowed", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(PluginNotAllowedDetails, self.details)
+
+
+class PluginPermissionDeniedError(RefusedError):
+    """The Plugin needs a permission the Operator policy has not approved for it: `effects`, `page_script` or `session_credentials` for a domain, a Secret reference, a Secret reference's value, a browser's digest, or `direct`. Each is approved on its own, under `plugins.<name>.approved`. The details name the Plugin and the permission; the `fix` names the Operator policy entry to set, or `goodfetch plugin add <reference>`, which writes it after a person approves it."""
+
+    typed_details: PluginPermissionDeniedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_permission_denied", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(PluginPermissionDeniedDetails, self.details)
+
+
+class PluginPriceUnknownError(RefusedError):
+    """A Plugin call cannot run under a currency Limit because the Plugin declares a spend unit with no price, which a currency Limit treats as unbounded. Set a price for the unit in Operator policy (`plugins.<name>.spend.<unit>.price`), or remove the currency Limit."""
+
+    typed_details: PluginPriceUnknownDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_price_unknown", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(PluginPriceUnknownDetails, self.details)
 
 
 class PluginProtocolUnsupportedError(UnavailableError):
@@ -1007,6 +1303,30 @@ class PluginQuarantinedError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="plugin_quarantined", group="unavailable", retryable=False, **fields)
+
+
+class PluginRevokedError(RefusedError):
+    """The Plugin's digest or signer is on the Plugin index's revocation list: running instances are stopped at once, new starts are refused, and the revocation is recorded in the Audit log."""
+
+    typed_details: PluginRevokedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_revoked", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(PluginRevokedDetails, self.details)
+
+
+class PluginSignerChangedError(RefusedError):
+    """The target Plugin release was signed by a different signer identity than the previously installed release, so nothing was updated. Review the previous and new signer identities and re-run `plugin update` interactively to approve the signer change."""
+
+    typed_details: PluginSignerChangedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="plugin_signer_changed", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(PluginSignerChangedDetails, self.details)
 
 
 class PolicyConflictError(RefusedError):
@@ -1307,6 +1627,14 @@ class RunLiveError(ProgramError):
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_live", group="program", retryable=False, **fields)
         self.typed_details = details_of(RunDetails, self.details)
+
+
+class RunMovedError(UnavailableError):
+    """The Run moved to another Group member, so this Group member no longer owns it: the receiving Group member refreshes its cached group Run index and retries once, and a Client that followed a redirect reconnects through any Group member and retries once."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="run_moved", group="unavailable", retryable=True, **fields)
 
 
 class RunNotFoundError(ProgramError):
@@ -1733,6 +2061,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "address_family_unavailable": AddressFamilyUnavailableError,
     "artifact_download_failed": ArtifactDownloadFailedError,
     "artifact_unavailable_offline": ArtifactUnavailableOfflineError,
+    "authority_key_mismatch": AuthorityKeyMismatchError,
     "blocked": BlockedError,
     "body_not_found": BodyNotFoundError,
     "body_unavailable": BodyUnavailableError,
@@ -1781,10 +2110,21 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "extractor_unavailable": ExtractorUnavailableError,
     "file_write_failed": FileWriteFailedError,
     "format_version_unsupported": FormatVersionUnsupportedError,
+    "group_exists": GroupExistsError,
+    "group_lead_unreachable": GroupLeadUnreachableError,
+    "group_member_exists": GroupMemberExistsError,
+    "group_member_unknown": GroupMemberUnknownError,
+    "group_politeness_unshared": GroupPolitenessUnsharedError,
     "header_forbidden": HeaderForbiddenError,
     "header_value_invalid": HeaderValueInvalidError,
+    "hook_duplicate": HookDuplicateError,
     "hook_failed": HookFailedError,
     "human_pause_declined": HumanPauseDeclinedError,
+    "join_token_refused": JoinTokenRefusedError,
+    "lead_cannot_leave": LeadCannotLeaveError,
+    "lead_epoch_stale": LeadEpochStaleError,
+    "lead_unconfirmed": LeadUnconfirmedError,
+    "lead_unreachable": LeadUnreachableError,
     "limit_not_understood": LimitNotUnderstoodError,
     "limit_raise_refused": LimitRaiseRefusedError,
     "limit_reached": LimitReachedError,
@@ -1799,8 +2139,12 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "navigation_failed": NavigationFailedError,
     "navigation_interrupted": NavigationInterruptedError,
     "not_a_daemon": NotADaemonError,
+    "not_in_a_group": NotInAGroupError,
     "not_in_product": NotInProductError,
+    "not_lead_daemon": NotLeadDaemonError,
     "not_verified": NotVerifiedError,
+    "notification_channel_unavailable": NotificationChannelUnavailableError,
+    "notification_handler_failed": NotificationHandlerFailedError,
     "page_check_failed": PageCheckFailedError,
     "page_crashed": PageCrashedError,
     "page_events_lost": PageEventsLostError,
@@ -1813,10 +2157,26 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "path_unsafe": PathUnsafeError,
     "pattern_unsupported": PatternUnsupportedError,
     "person_required": PersonRequiredError,
+    "plugin_artifact_refused": PluginArtifactRefusedError,
+    "plugin_attestation_invalid": PluginAttestationInvalidError,
+    "plugin_call_back_refused": PluginCallBackRefusedError,
+    "plugin_changed": PluginChangedError,
     "plugin_crashed": PluginCrashedError,
+    "plugin_digest_mismatch": PluginDigestMismatchError,
+    "plugin_fetch_failed": PluginFetchFailedError,
+    "plugin_index_stale": PluginIndexStaleError,
+    "plugin_installed": PluginInstalledError,
+    "plugin_limit_exceeded": PluginLimitExceededError,
+    "plugin_lockfile_invalid": PluginLockfileInvalidError,
     "plugin_manifest_mismatch": PluginManifestMismatchError,
+    "plugin_name_ambiguous": PluginNameAmbiguousError,
+    "plugin_not_allowed": PluginNotAllowedError,
+    "plugin_permission_denied": PluginPermissionDeniedError,
+    "plugin_price_unknown": PluginPriceUnknownError,
     "plugin_protocol_unsupported": PluginProtocolUnsupportedError,
     "plugin_quarantined": PluginQuarantinedError,
+    "plugin_revoked": PluginRevokedError,
+    "plugin_signer_changed": PluginSignerChangedError,
     "policy_conflict": PolicyConflictError,
     "profile_directory_browser_mismatch": ProfileDirectoryBrowserMismatchError,
     "profile_directory_in_use": ProfileDirectoryInUseError,
@@ -1844,6 +2204,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "run_interrupted": RunInterruptedError,
     "run_key_mismatch": RunKeyMismatchError,
     "run_live": RunLiveError,
+    "run_moved": RunMovedError,
     "run_not_found": RunNotFoundError,
     "run_not_owned": RunNotOwnedError,
     "run_state_filesystem_unsupported": RunStateFilesystemUnsupportedError,

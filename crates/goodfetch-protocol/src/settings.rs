@@ -64,6 +64,10 @@ pub enum SettingsLayer {
     OperatorPolicy,
     /// User configuration.
     UserConfiguration,
+    /// A Group member's own scope for machine-specific settings (ADRs 0028
+    /// and 0055): local addresses, TLS files and browser paths, applied only
+    /// on the named Group member.
+    GroupMember,
     /// Project configuration.
     ProjectConfiguration,
     /// A Recipe.
@@ -75,10 +79,11 @@ pub enum SettingsLayer {
 
 impl SettingsLayer {
     /// Every value, in declaration order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Default,
         Self::OperatorPolicy,
         Self::UserConfiguration,
+        Self::GroupMember,
         Self::ProjectConfiguration,
         Self::Recipe,
         Self::Run,
@@ -89,12 +94,15 @@ impl SettingsLayer {
         crate::wire_name::of(&self)
     }
 
-    /// Whether it is one of the configuration layers: Operator policy, user
-    /// or project configuration (ADR 0028).
+    /// Whether it is one of the configuration layers: Operator policy, user,
+    /// group-member or project configuration (ADRs 0028 and 0055).
     pub fn is_configuration(self) -> bool {
         matches!(
             self,
-            Self::OperatorPolicy | Self::UserConfiguration | Self::ProjectConfiguration
+            Self::OperatorPolicy
+                | Self::UserConfiguration
+                | Self::GroupMember
+                | Self::ProjectConfiguration
         )
     }
 }
@@ -420,6 +428,12 @@ pub struct ExplainedSetting {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub yields_to: Option<SettingLimit>,
+    /// For `sinks`, the names of inherited Sinks that are inactive for this
+    /// Run because none of their Datasets are declared by the crawl (or the
+    /// Run is a Collie Run), in name order (ADR 0103).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub inactive: Vec<String>,
 }
 
 /// What `config.explain` answers and `config explain --json` prints:
@@ -439,6 +453,29 @@ pub struct SettingsExplanation {
     /// Each setting, by key.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub settings: Vec<ExplainedSetting>,
+    /// Each installed Plugin whose manifest declares a `settings_schema`,
+    /// by name, with that schema: what `plugins.<name>.settings` takes
+    /// (ADR 0033). Explaining keys that leave `plugins` out lists none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub plugins: Vec<PluginSettingsSchema>,
+}
+
+/// An installed Plugin's settings schema, as `config.explain` answers it:
+/// what its entry's `settings` in `plugins` takes (ADR 0033).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSettingsSchema {
+    /// The Plugin's name, its key in `plugins`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub name: String,
+    /// The version installed.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub version: String,
+    /// Its manifest's `settings_schema`, a JSON Schema, in which a field
+    /// marked `"secret": true` takes only a Secret reference.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub schema: Value,
 }
 
 /// A project configuration's file, found in a folder or above it (ADR
@@ -886,6 +923,21 @@ pub const CLEAN_UP_FETCH_TIMEOUT: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `clean_up.follow_latest` (ADRs 0047 and 0139).
+pub const CLEAN_UP_FOLLOW_LATEST: Setting = Setting {
+    name: "clean_up.follow_latest",
+    description: "Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.",
+    kind: ValueKind::Boolean,
+    default: null,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// The Filter lists' authors' own URLs, by list, which `clean_up.lists`
 /// holds by default.
 pub const UPSTREAM_LISTS: [(&str, &str); 4] = [
@@ -1158,7 +1210,7 @@ pub const TIMEOUT_CONNECT: Setting = Setting {
 /// `timeout.close` (ADRs 0080 and 0083).
 pub const TIMEOUT_CLOSE: Setting = Setting {
     name: "timeout.close",
-    description: "One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.",
+    description: "How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.",
     kind: ValueKind::Duration,
     default: thirty_seconds,
     clearable: false,
@@ -1322,8 +1374,7 @@ pub const TIMEOUT_AI: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// `timeout.model` (ADRs 0080 and 0101), refused away from its default until its phase is
-/// built.
+/// `timeout.model` (ADRs 0080 and 0101).
 pub const TIMEOUT_MODEL: Setting = Setting {
     name: "timeout.model",
     description: "How long one attempt of one model request may take before it is retried within the call that made it: 60 s.",
@@ -1333,7 +1384,7 @@ pub const TIMEOUT_MODEL: Setting = Setting {
     authority: Authority::Every,
     weakens: None,
     fixed_for_run: false,
-    unbuilt: Some("model_calls"),
+    unbuilt: None,
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };
@@ -1405,6 +1456,7 @@ pub const ENTRIES: Entries = Entries {
         CLEAN_UP_CHANNEL,
         CLEAN_UP_LISTS,
         CLEAN_UP_FETCH_TIMEOUT,
+        CLEAN_UP_FOLLOW_LATEST,
         SESSION_SOURCE,
         SESSION_PAGE_CHECK,
         SESSION_HTTP_CREDENTIALS,

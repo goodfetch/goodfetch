@@ -33,17 +33,15 @@
 //! Size: one concern, a Run's browsers and the seats its Sessions hold in
 //! them, kept whole so seating, recycling, moving and closing run through
 //! one seat actor in arrival order.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the pool's lock guards its browsers for one change at a time, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 mod rules;
 
 use std::collections::BTreeMap;
 use std::pin::pin;
-use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+
+use crate::sync::{Mutex as SyncMutex, MutexGuard};
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CALLER;
@@ -289,9 +287,9 @@ fn application_settings_of(pins: &Pins) -> ApplicationSettings {
     }
 }
 
-/// Locks `browsers`, whose state no panic leaves half-written.
+/// Locks `mutex`, ending its Run if an earlier panic interrupted it (ADR 0148).
 fn lock<T>(mutex: &SyncMutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl Pool {
@@ -313,6 +311,7 @@ impl Pool {
             .settings()
             .and_then(|settings| Rotation::of(settings.resolved()))
             .map(Arc::new);
+        let browsers = SyncMutex::owned(Browsers::default(), run.identity.owner().state_owner());
         let pool = Self {
             shared: Arc::new(Shared {
                 run,
@@ -325,7 +324,7 @@ impl Pool {
                 trust: OnceCell::new(),
                 rotation,
                 dns: OnceCell::new(),
-                browsers: SyncMutex::default(),
+                browsers,
                 losses,
             }),
         };
@@ -376,7 +375,7 @@ impl Pool {
             };
             drop(browser);
             // A panicked browser's loss is its panic watch's to tell.
-            if !behind.has_panicked() {
+            if !behind.tasks().has_panicked() {
                 pool.lost(LostAt::Browser(number), lost).await;
             }
         });
@@ -401,7 +400,7 @@ impl Pool {
             };
             drop(browser);
             // A panicked browser's loss is its panic watch's to tell.
-            if !behind.has_panicked() {
+            if !behind.tasks().has_panicked() {
                 pool.lost(LostAt::Borrowed { seat }, lost).await;
             }
         });
@@ -425,10 +424,13 @@ impl Pool {
             tokio::select! {
                 biased;
                 () = stopping.cancelled() => return,
-                () = browser.panicked() => {}
+                () = browser.tasks().panicked() => {}
                 () = closed.cancelled() => return,
             }
-            let error = browser_panicked(run.identity.metrics(), browser.panicked_crash_report());
+            let error = browser_panicked(
+                run.identity.metrics(),
+                browser.tasks().panicked_crash_report(),
+            );
             tracing::error!(
                 ?at,
                 %error,
@@ -581,6 +583,7 @@ impl Pool {
             }
         };
         let clock = shared.run.identity.clock();
+        let state_owner = shared.run.identity.owner().state_owner();
         let dns = shared
             .dns
             .get_or_init(|| async {
@@ -590,7 +593,9 @@ impl Pool {
                     .owner()
                     .blocking(ResolverConfiguration::system)
                     .await
-                    .map(|configuration| Dns::new(HostMapping::default(), configuration, clock))
+                    .map(|configuration| {
+                        Dns::owned(HostMapping::default(), configuration, clock, state_owner)
+                    })
                     .map_err(|unreadable| unreadable.to_string())
             })
             .await
@@ -956,7 +961,9 @@ impl Pool {
 
     /// A page of the seat `seat` in the browser `number` closed.
     fn page_closed(&self, number: u64, seat: u64) {
-        let mut browsers = lock(&self.shared.browsers);
+        let Some(mut browsers) = self.shared.browsers.lock_on_drop() else {
+            return;
+        };
         if let Some(pooled) = browsers.list.get_mut(&number)
             && let Some(open) = pooled.open.get_mut(&seat)
         {
@@ -1204,7 +1211,9 @@ struct Opening {
 
 impl Drop for Opening {
     fn drop(&mut self) {
-        let mut browsers = lock(&self.pool.shared.browsers);
+        let Some(mut browsers) = self.pool.shared.browsers.lock_on_drop() else {
+            return;
+        };
         if let Some(pooled) = browsers.list.get_mut(&self.number) {
             pooled.opening -= 1;
         }
@@ -1221,7 +1230,9 @@ pub(crate) struct Hold {
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        let mut browsers = lock(&self.pool.shared.browsers);
+        let Some(mut browsers) = self.pool.shared.browsers.lock_on_drop() else {
+            return;
+        };
         if let Some(pooled) = browsers.list.get_mut(&self.number) {
             pooled.held -= 1;
             if self.by == PageHold::Person {
@@ -1602,10 +1613,7 @@ impl SeatShared {
     /// Reads the events of `page`, one of its Session's pages, taking its
     /// documents' origins as its own, until they end or its Session ends.
     fn read(&self, page: &PageDriver) {
-        let (reading, ended) = (
-            page.reading(Some(self.origins.clone().watcher())),
-            self.tasks.child_token(),
-        );
+        let (reading, ended) = (page.reading(Some(&self.origins)), self.tasks.child_token());
         self.spawn(async move {
             tokio::select! {
                 () = reading => {}

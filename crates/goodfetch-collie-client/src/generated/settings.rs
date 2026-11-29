@@ -14,6 +14,31 @@ pub const CODE_SOURCES: crate::settings::Setting<
     ],
 );
 
+/// Hooks named in settings: each entry names `{ name, stage, plugin | script, permissions? }`. Layers append in order from Operator policy to the run layer, never removing an earlier layer's Hooks; a lock on `hooks` in Operator policy forbids adding more, and a repeated `name` fails with `hook_duplicate`.
+///
+/// `hooks`.
+pub const HOOKS: crate::settings::Setting<Vec<::goodfetch_protocol::plugin::hook::HookEntry>> =
+    crate::settings::Setting::new(
+        "hooks",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
+/// Each Plugin's settings, by its name, as `plugins.<name>.settings`: the fields its manifest's `settings_schema` declares, which the engine checks as it starts the Plugin, a value the schema refuses being `setting_invalid` naming its key, as `plugins.<name>.settings.<field>`, and a field left out taking the schema's `default`. A field the schema marks `"secret": true` takes only a Secret reference, such as `env:NAME`, a value given in its place being refused with `setting_invalid`; the engine resolves it, and passes it into the Plugin's environment only for a Plugin whose manifest's `permissions.grants` holds `secret_value`. The nearest layer's entry for a Plugin wins, and a Plugin it leaves out keeps the entry beneath. The engine reads a Plugin's settings from the Run's settings as the first call naming the Plugin starts it, and they hold for the rest of the Run: the setting is fixed for the Run's life, a start under the Run's ID that changes it being refused, and a page's value changes nothing. None by default. `config explain` returns each installed Plugin's schema. An Operator policy's entry also says whether the Plugin loads, as `plugins.<name>.allow` and `plugins.<name>.digest`, and approves each permission its manifest asks for on its own, as `plugins.<name>.approved`: a Plugin that is not first-party loads only when `allow` is `true`, `false` refuses any Plugin, and a pin refuses another digest, each with `plugin_not_allowed`; a call that needs a permission not approved fails with `plugin_permission_denied`. Those three fields are set in an Operator policy only, a lower layer that sets them being refused with `setting_not_applicable`, and a lower layer's entry for the Plugin keeps them. `goodfetch plugin add` writes them after a person approves the Plugin.
+///
+/// `plugins`.
+pub const PLUGINS: crate::settings::Setting<
+    ::std::collections::BTreeMap<String, ::goodfetch_protocol::plugin::settings::PluginEntry>,
+> = crate::settings::Setting::new(
+    "plugins",
+    &[
+        ::goodfetch_protocol::catalog::SettingScope::Connection,
+        ::goodfetch_protocol::catalog::SettingScope::Run,
+    ],
+);
+
 /// The `admission.*` settings.
 pub mod admission {
 
@@ -470,6 +495,154 @@ pub mod checkpoint {
                 ::goodfetch_protocol::catalog::SettingScope::Run,
             ],
         );
+
+    /// The `checkpoint.object_storage.*` settings.
+    pub mod object_storage {
+
+        /// The `checkpoint.object_storage.az.*` settings.
+        pub mod az {
+
+            /// Azure Storage account name used for `az://` Checkpoints.
+            ///
+            /// `checkpoint.object_storage.az.account`. `None` clears it.
+            pub const ACCOUNT: crate::settings::Setting<Option<String>> =
+                crate::settings::Setting::new(
+                    "checkpoint.object_storage.az.account",
+                    &[
+                        ::goodfetch_protocol::catalog::SettingScope::Connection,
+                        ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ],
+                );
+
+            /// Secret reference for the Base64-encoded Azure Storage `SharedKey` used for `az://` Checkpoints.
+            ///
+            /// `checkpoint.object_storage.az.account_key`. `None` clears it.
+            pub const ACCOUNT_KEY: crate::settings::Setting<Option<String>> =
+                crate::settings::Setting::new(
+                    "checkpoint.object_storage.az.account_key",
+                    &[
+                        ::goodfetch_protocol::catalog::SettingScope::Connection,
+                        ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ],
+                );
+
+            /// Endpoint URL for `az://` Checkpoints, such as an Azurite emulator URL; defaults to `https://<account>.blob.core.windows.net`.
+            ///
+            /// `checkpoint.object_storage.az.endpoint`. `None` clears it.
+            pub const ENDPOINT: crate::settings::Setting<Option<String>> =
+                crate::settings::Setting::new(
+                    "checkpoint.object_storage.az.endpoint",
+                    &[
+                        ::goodfetch_protocol::catalog::SettingScope::Connection,
+                        ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ],
+                );
+
+            /// Secret reference for the Azure Storage SAS query token used for `az://` Checkpoints when `account_key` is not set.
+            ///
+            /// `checkpoint.object_storage.az.sas_token`. `None` clears it.
+            pub const SAS_TOKEN: crate::settings::Setting<Option<String>> =
+                crate::settings::Setting::new(
+                    "checkpoint.object_storage.az.sas_token",
+                    &[
+                        ::goodfetch_protocol::catalog::SettingScope::Connection,
+                        ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ],
+                );
+        }
+
+        /// The `checkpoint.object_storage.gs.*` settings.
+        pub mod gs {
+
+            /// Secret reference for the `OAuth2` bearer access token used for `gs://` Checkpoints.
+            ///
+            /// `checkpoint.object_storage.gs.access_token`. `None` clears it.
+            pub const ACCESS_TOKEN: crate::settings::Setting<Option<String>> =
+                crate::settings::Setting::new(
+                    "checkpoint.object_storage.gs.access_token",
+                    &[
+                        ::goodfetch_protocol::catalog::SettingScope::Connection,
+                        ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ],
+                );
+
+            /// Endpoint URL for `gs://` Checkpoints; defaults to `https://storage.googleapis.com`.
+            ///
+            /// `checkpoint.object_storage.gs.endpoint`. `None` clears it.
+            pub const ENDPOINT: crate::settings::Setting<Option<String>> =
+                crate::settings::Setting::new(
+                    "checkpoint.object_storage.gs.endpoint",
+                    &[
+                        ::goodfetch_protocol::catalog::SettingScope::Connection,
+                        ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ],
+                );
+        }
+
+        /// The `checkpoint.object_storage.s3.*` settings.
+        pub mod s3 {
+
+            /// Secret reference for the AWS access key ID used for `s3://` Checkpoints.
+            ///
+            /// `checkpoint.object_storage.s3.access_key_id`. `None` clears it.
+            pub const ACCESS_KEY_ID: crate::settings::Setting<Option<String>> =
+                crate::settings::Setting::new(
+                    "checkpoint.object_storage.s3.access_key_id",
+                    &[
+                        ::goodfetch_protocol::catalog::SettingScope::Connection,
+                        ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ],
+                );
+
+            /// Endpoint URL for `s3://` Checkpoints, for S3-compatible stores such as R2 or `RustFS`; defaults to AWS S3 for the configured region.
+            ///
+            /// `checkpoint.object_storage.s3.endpoint`. `None` clears it.
+            pub const ENDPOINT: crate::settings::Setting<Option<String>> =
+                crate::settings::Setting::new(
+                    "checkpoint.object_storage.s3.endpoint",
+                    &[
+                        ::goodfetch_protocol::catalog::SettingScope::Connection,
+                        ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ],
+                );
+
+            /// Signing region for `s3://` Checkpoints; defaults to `us-east-1`.
+            ///
+            /// `checkpoint.object_storage.s3.region`. `None` clears it.
+            pub const REGION: crate::settings::Setting<Option<String>> =
+                crate::settings::Setting::new(
+                    "checkpoint.object_storage.s3.region",
+                    &[
+                        ::goodfetch_protocol::catalog::SettingScope::Connection,
+                        ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ],
+                );
+
+            /// Secret reference for the AWS secret access key used for `s3://` Checkpoints.
+            ///
+            /// `checkpoint.object_storage.s3.secret_access_key`. `None` clears it.
+            pub const SECRET_ACCESS_KEY: crate::settings::Setting<Option<String>> =
+                crate::settings::Setting::new(
+                    "checkpoint.object_storage.s3.secret_access_key",
+                    &[
+                        ::goodfetch_protocol::catalog::SettingScope::Connection,
+                        ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ],
+                );
+
+            /// Optional Secret reference for the AWS session token used for temporary credentials on `s3://` Checkpoints.
+            ///
+            /// `checkpoint.object_storage.s3.session_token`. `None` clears it.
+            pub const SESSION_TOKEN: crate::settings::Setting<Option<String>> =
+                crate::settings::Setting::new(
+                    "checkpoint.object_storage.s3.session_token",
+                    &[
+                        ::goodfetch_protocol::catalog::SettingScope::Connection,
+                        ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ],
+                );
+        }
+    }
 }
 
 /// The `clean_up.*` settings.
@@ -486,6 +659,17 @@ pub mod clean_up {
                 ::goodfetch_protocol::catalog::SettingScope::Run,
             ],
         );
+
+    /// Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.
+    ///
+    /// `clean_up.follow_latest`. `None` clears it.
+    pub const FOLLOW_LATEST: crate::settings::Setting<Option<bool>> = crate::settings::Setting::new(
+        "clean_up.follow_latest",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
 
     /// Where a new Run's Clean-up rules come from: `release` (the default), the set this release pins, with the embedded part as fallback; `daily`, the opt-in daily channel, whose registry it makes a configured destination, refused with `capability_unavailable` until the engine checks the channel's signature; `upstream`, the Filter lists from their authors' URLs, which it makes configured destinations. A Run holds to the version it starts with for its whole life, a resume included; `egress.offline` turns the fetching off. Operator policy can lock it.
     ///
@@ -1710,7 +1894,7 @@ pub mod schedule {
 /// The `secrets.*` settings.
 pub mod secrets {
 
-    /// Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+    /// Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
     ///
     /// `secrets.placeholders`.
     pub const PLACEHOLDERS: crate::settings::Setting<
@@ -2151,7 +2335,7 @@ pub mod timeout {
         ],
     );
 
-    /// One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.
+    /// How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
     ///
     /// `timeout.close`.
     pub const CLOSE: crate::settings::Setting<::std::time::Duration> =

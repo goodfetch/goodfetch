@@ -141,6 +141,7 @@ pub(crate) struct KeyPress(Vec<goodfetch_cdp::generated::input::DispatchKeyEvent
 /// before it leaves (ADR 0087).
 pub(crate) const CREATE_TARGET: &str = goodfetch_cdp::generated::target::CreateTargetParams::METHOD;
 
+pub(crate) use self::carried::ConsentAcceptedItems;
 pub(crate) use self::children::{AttachedChild, ChildEvent, ChildEvents, ChildKind};
 pub(crate) use self::consent::{ConsentEvent, ConsentEvents};
 pub(crate) use self::dialogs::{DialogEvent, DialogEvents, OpenedDialog};

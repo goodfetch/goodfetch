@@ -55,6 +55,7 @@ fn tables() -> Vec<RunStateTables> {
         goodfetch_frontier::payload::TABLES,
         crate::invariants::fixture::PAGE_DECLARED,
         goodfetch_frontier::sitemap::TABLES,
+        goodfetch_frontier::syndication::TABLES,
         goodfetch_frontier::trap_links::TABLES,
         goodfetch_frontier::RULES_TABLES,
     ]
@@ -191,6 +192,10 @@ fn committing(
     Outcome {
         scored: goodfetch_session_pool::Changes::default(),
         chosen: None,
+        revisit: None,
+        touch_visited: false,
+        claim_judgement: None,
+        discovered_feeds: None,
         ending: Ending::Commit {
             commit: lease
                 .committing(state, &Masks::new(), records, ended_at())
@@ -286,6 +291,10 @@ fn a_failed_attempt_still_commits_what_it_learned() {
         let outcome = Outcome {
             scored: goodfetch_session_pool::Changes::default(),
             chosen: None,
+            revisit: None,
+            touch_visited: false,
+            claim_judgement: None,
+            discovered_feeds: None,
             ending: Ending::End {
                 work_item: leased.crawl_request.id.clone(),
                 lease_epoch: leased.lease_epoch,

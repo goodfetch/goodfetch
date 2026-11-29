@@ -3,17 +3,15 @@
 //! Kept in a leaf module so [`crate::browser_run::BrowserRun`] can own
 //! [`RunWalls`] without introducing a module dependency cycle with
 //! [`crate::walls`].
-#![expect(
-    clippy::disallowed_types,
-    reason = "RunWalls locks a small in-memory table for single set lookups/inserts, never held across `.await` or another lock (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use goodfetch_clean_up_rules::walls::WallRules;
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::wall::WallKind;
+
+use crate::sync::Mutex;
 
 /// Pending `wall.on_wall: ask` Human pause left by Wall detection for the page
 /// call to raise (ADR 0052; ticket #757).
@@ -31,15 +29,15 @@ pub(crate) struct WallAskSlot(Arc<Mutex<Option<WallAsk>>>);
 
 impl WallAskSlot {
     pub(crate) fn put(&self, ask: WallAsk) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(ask);
+        *self.0.lock() = Some(ask);
     }
 
     pub(crate) fn take(&self) -> Option<WallAsk> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+        self.0.lock().take()
     }
 
     pub(crate) fn clear(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.0.lock() = None;
     }
 }
 
@@ -130,7 +128,7 @@ impl RunWalls {
         if !eligibility.exit_kept {
             return Err(RefetchSkipReason::ExitNotKept);
         }
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.state.lock();
         if guard.stopped_domains.contains(domain) {
             return Err(RefetchSkipReason::StoppedForDomain);
         }
@@ -147,13 +145,13 @@ impl RunWalls {
 
     /// Marks `domain` as stopped for refetching for the rest of this Run.
     pub(crate) fn mark_stopped(&self, domain: &str) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.state.lock();
         guard.stopped_domains.insert(domain.to_owned());
     }
 
     /// Whether `domain` is already stopped for refetching in this Run.
     pub(crate) fn is_stopped(&self, domain: &str) -> bool {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.state.lock();
         guard.stopped_domains.contains(domain)
     }
 
@@ -161,7 +159,7 @@ impl RunWalls {
     /// (ADR 0052: a later Challenge, Block cause, or login page on that site
     /// also stops refetching).
     pub(crate) fn session_cleared(&self, session: &SessionId, domain: &str) -> bool {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.state.lock();
         guard
             .cleared_sessions
             .get(session)
@@ -171,7 +169,7 @@ impl RunWalls {
     /// Marks `domain` as audited for this Run; returns `true` only on the
     /// first use so the Audit log gets one entry per `(run, domain)` (ADR 0052).
     pub(crate) fn mark_audited(&self, domain: &str) -> bool {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.state.lock();
         guard.audited_domains.insert(domain.to_owned())
     }
 }

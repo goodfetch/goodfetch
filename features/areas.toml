@@ -96,10 +96,95 @@ number = 3
 kind = "error"
 prefix = "executable_blocked_by_smart_app_control"
 
+# Partitioned crawls and borrowed-browser refusal (#248, ADRs 0054 and 0056).
+[[area]]
+number = 3
+kind = "error"
+prefix = "browser_borrowed"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "partitions_need_group"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "partitions_exceed_group_members"
+
 [[area]]
 number = 3
 kind = "format"
 prefix = "protocol"
+
+# The Daemon group's peer link (spec #213, #242): its peer protocol and the
+# lead epoch's refusal.
+[[area]]
+number = 3
+kind = "format"
+prefix = "peer-protocol"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "lead_epoch"
+
+# Forming a Daemon group (spec #213, #242): `group.*` operations, commands and
+# their refusals.
+[[area]]
+number = 3
+kind = "operation"
+prefix = "group."
+
+[[area]]
+number = 3
+kind = "command"
+prefix = "group."
+
+[[area]]
+number = 3
+kind = "event"
+prefix = "group."
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "group_"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "authority_key_mismatch"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "join_token_refused"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "lead_cannot_leave"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "lead_unconfirmed"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "lead_unreachable"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "not_in_a_group"
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "not_lead_daemon"
 
 # Area 3's Runs (spec #213, #215): the run operations, a crawl's start, their
 # Error codes, run state's location and the run-state and Run index formats.
@@ -246,6 +331,36 @@ number = 7
 kind = "error"
 prefix = "confinement_unavailable"
 
+# Each Plugin's settings, by its name (ADR 0033, issue 861), the Plugin index
+# setting (`plugin.index.url`, issue 916), and settings-named Hooks (`hooks`,
+# ADR 0104, issue 954).
+[[area]]
+number = 7
+kind = "setting"
+prefix = "plugins"
+
+[[area]]
+number = 7
+kind = "setting"
+prefix = "plugin."
+
+[[area]]
+number = 7
+kind = "setting"
+prefix = "hooks"
+
+# `goodfetch plugin add`, its command and the operation it calls (ADR 0033,
+# issue 889).
+[[area]]
+number = 7
+kind = "command"
+prefix = "plugin."
+
+[[area]]
+number = 7
+kind = "operation"
+prefix = "plugin."
+
 # The plugin protocol and the Plugin manifest (ADRs 0033 and 0066, spec #596).
 [[area]]
 number = 7
@@ -263,6 +378,18 @@ prefix = "extract_handler_failed"
 number = 7
 kind = "error"
 prefix = "extractor_unavailable"
+
+# A Notification channel's answer the engine cannot take, and a Notification
+# channel no one answers for (ADRs 0027, 0104 and 0127, issue 1023).
+[[area]]
+number = 7
+kind = "error"
+prefix = "notification_handler_failed"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "notification_channel_unavailable"
 
 [[area]]
 number = 3
@@ -462,6 +589,16 @@ prefix = "politeness-file"
 
 [[area]]
 number = 3
+kind = "format"
+prefix = "politeness-store"
+
+[[area]]
+number = 3
+kind = "event"
+prefix = "politeness."
+
+[[area]]
+number = 3
 kind = "command"
 prefix = "daemon."
 
@@ -598,6 +735,36 @@ prefix = "crawl.domain_order"
 number = 3
 kind = "setting"
 prefix = "crawl.keep_alive"
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "crawl.continuous"
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "crawl.revisit."
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "crawl.sitemap."
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "crawl.syndication."
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "websub_"
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "revisit."
 
 [[area]]
 number = 3
@@ -1337,11 +1504,6 @@ number = 5
 kind = "error"
 prefix = "running_browser_unsupported"
 
-[[area]]
-number = 5
-kind = "error"
-prefix = "browser_borrowed"
-
 # Source domain bounds (#745, ADR 0056); `needs_you.answer_approval` is covered by `needs_you.`.
 [[area]]
 number = 5
@@ -1544,6 +1706,11 @@ prefix = "webhook."
 number = 6
 kind = "setting"
 prefix = "sinks"
+
+[[area]]
+number = 6
+kind = "setting"
+prefix = "sink."
 
 [[area]]
 number = 6
@@ -2275,6 +2442,16 @@ prefix = "sample_"
 number = 7
 kind = "plugin-kind"
 prefix = "extract"
+
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "secret"
+
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "notification"
 
 # Area 6, Collection (spec #582): every built-in Sink.
 [[area]]

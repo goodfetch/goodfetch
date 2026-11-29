@@ -52,7 +52,6 @@ id = "collie-mcp"
 product = "collie"
 minutes = 4
 journeys = { surfaces = ["mcp-stdio", "mcp-http"] }
-awaiting = 1452
 
 [[check]]
 id = "collie-sdk-typescript-stdio"

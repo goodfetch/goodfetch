@@ -31,7 +31,7 @@ pub use journal::{Report, TABLES};
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::audit::Actor;
@@ -45,7 +45,7 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{CrawlRequestRef, RUN_NOT_FOUND, RunDetails, RunId, UncertainEffect};
 use goodfetch_protocol::settings::TIMEOUT_CLOSE;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, MutexGuard, Notify};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use self::journal::{
@@ -67,7 +67,9 @@ use crate::runs::{
 };
 use crate::settings::{RunSettings, get_or_default};
 use crate::staging::{AttemptWrites, Unstaged};
-use crate::sync::AtomicU64;
+use crate::sync::{
+    AsyncMutex as Mutex, AsyncMutexGuard as MutexGuard, AtomicU64, Mutex as SyncMutex,
+};
 
 /// How often a declaration that waits for another attempt's body checks
 /// whether that attempt still holds.
@@ -76,14 +78,23 @@ const HOLD_CHECK: Duration = Duration::from_secs(1);
 /// The bodies of declared Effects that run, by Run, and the answers each
 /// attempt or Connection got: one per engine, shared by the operations
 /// and the window that marks what is sent.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Effects {
+    owner: crate::sync::OwnerSlot,
     shelves: Arc<Mutex<HashMap<RunId, Arc<Shelf>>>>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "locks only to look up or insert a Weak<AtomicU64> per RunId, never across an `.await` or under another lock, so there is no lock order to test under loom (ADR 0060)"
-    )]
-    active: Arc<std::sync::Mutex<HashMap<RunId, Weak<AtomicU64>>>>,
+    active: Arc<SyncMutex<HashMap<RunId, Weak<AtomicU64>>>>,
+}
+
+impl Default for Effects {
+    fn default() -> Self {
+        let owner = crate::sync::OwnerSlot::new();
+        let state_owner = owner.state_owner();
+        Self {
+            shelves: Arc::new(Mutex::owned(HashMap::new(), state_owner.clone())),
+            active: Arc::new(SyncMutex::owned(HashMap::new(), state_owner)),
+            owner,
+        }
+    }
 }
 
 /// One Run's bodies and answers, and the signal that a body was judged.
@@ -94,9 +105,9 @@ struct Shelf {
 }
 
 impl Shelf {
-    fn new(active: ActiveEffects) -> Self {
+    fn new(active: ActiveEffects, owner: crate::sync::StateOwner) -> Self {
         Self {
-            book: Mutex::new(Book::new(active)),
+            book: Mutex::owned(Book::new(active), owner),
             judged: Notify::new(),
             external_drivers: ExternalDrivers::default(),
         }
@@ -385,7 +396,7 @@ impl Effects {
     /// The in-memory active-body counter for `run_id`, created on first ask
     /// and shared between the Run's [`RunSendWindow`] and its [`Shelf`].
     fn active_counter(&self, run_id: &RunId) -> ActiveEffects {
-        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut active = self.active.lock();
         active.retain(|kept, weak| kept == run_id || weak.strong_count() > 0);
         if let Some(counter) = active.get(run_id).and_then(ActiveEffects::upgrade) {
             return counter;
@@ -397,17 +408,22 @@ impl Effects {
 
     /// The shelf of the Run `run_id`, made when it has none; shelves no
     /// live caller needs are dropped.
-    async fn shelf(&self, run_id: &RunId) -> Arc<Shelf> {
+    async fn shelf(
+        &self,
+        run_id: &RunId,
+        run_owner: Option<crate::sync::StateOwner>,
+    ) -> Arc<Shelf> {
         let mut shelves = self.shelves.lock().await;
         shelves.retain(|kept, shelf| {
             kept == run_id
                 || shelf.external_drivers.active_command().is_some()
-                || !shelf.book.try_lock().is_ok_and(|book| book.idle())
+                || !shelf.book.try_lock().is_some_and(|book| book.idle())
         });
+        let owner = run_owner.unwrap_or_else(|| self.owner.state_owner());
         Arc::clone(
             shelves
                 .entry(run_id.clone())
-                .or_insert_with(|| Arc::new(Shelf::new(self.active_counter(run_id)))),
+                .or_insert_with(|| Arc::new(Shelf::new(self.active_counter(run_id), owner))),
         )
     }
 
@@ -451,7 +467,10 @@ impl Effects {
             .attempt
             .as_ref()
             .map_or("", |attempt| attempt.id.crawl_request_id.as_str());
-        let run_shelf = self.shelf(&run_id).await;
+        self.owner.bind(context.engine().owner().state_owner());
+        let run_shelf = self
+            .shelf(&run_id, Some(run.identity.owner().state_owner()))
+            .await;
         let identity = &run.identity;
         let mut book = run_shelf
             .free_key(identity, requested_namespace, &key, &owner, context)
@@ -550,7 +569,10 @@ impl Effects {
         };
         let run = live(&run_id, context).await?;
         let (identity, state) = (&run.identity, &run.state);
-        let run_shelf = self.shelf(&run_id).await;
+        self.owner.bind(context.engine().owner().state_owner());
+        let run_shelf = self
+            .shelf(&run_id, Some(run.identity.owner().state_owner()))
+            .await;
         let mut book = run_shelf.book.lock().await;
         let Some(at) = book.running(number) else {
             drop(book);
@@ -722,7 +744,8 @@ impl Effects {
         let Ok(number) = entry.parse::<i64>() else {
             return Ok(Reconciled::NotUncertain);
         };
-        let run_shelf = self.shelf(run.id()).await;
+        self.owner.bind(context.engine().owner().state_owner());
+        let run_shelf = self.shelf(run.id(), Some(run.owner().state_owner())).await;
         let book = run_shelf.book.lock().await;
         if book.has_entry(number) {
             return Ok(Reconciled::NotUncertain);
@@ -805,7 +828,7 @@ impl SendWindow for Effects {
         command: &'static str,
     ) -> Pin<Box<dyn Future<Output = Result<ExternalDriverGuard, CallError>> + Send + 'a>> {
         Box::pin(async move {
-            let run_shelf = self.shelf(run.id()).await;
+            let run_shelf = self.shelf(run.id(), Some(run.owner().state_owner())).await;
             let guard = run_shelf.external_drivers.push(command);
             let mut book = run_shelf.book.lock().await;
             let unsent = book.unsent_all();

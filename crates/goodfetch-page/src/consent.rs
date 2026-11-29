@@ -66,7 +66,9 @@ use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::settings::{CONSENT_DOMAINS, CONSENT_ON_WALL};
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::OnceCell;
+
+use crate::sync::AsyncMutex as Mutex;
 
 use self::frames::{Frame, Frames};
 use self::messages::{ANSWER, Action, BINDING, DETECTING, Message, Outcome, RESTART, START};
@@ -175,6 +177,7 @@ impl Consent {
         let cdp = CdpPage::of(driver);
         let session = driver.session().clone();
         let events = cdp.consent_events(&session);
+        let state_owner = run.identity.owner().state_owner();
         let shared = Arc::new(Shared {
             driver: driver.clone(),
             cdp,
@@ -187,10 +190,10 @@ impl Consent {
             accepted_consent: run.accepted_consent,
             pending_accept_snapshot: Mutex::new(None),
             runner: Arc::clone(runner),
-            frames: Mutex::new(Frames::new(
-                driver.session().clone(),
-                driver.main_frame().clone(),
-            )),
+            frames: Mutex::owned(
+                Frames::new(driver.session().clone(), driver.main_frame().clone()),
+                state_owner,
+            ),
             sheets: Arc::clone(sheets),
             page_id: page_id.clone(),
             answering,

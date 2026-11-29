@@ -73,6 +73,15 @@ fn crawl_start(arguments: &[&str]) -> (Map<String, Value>, Flags) {
         "extraction": { "formats": { "markdown": true } },
     }))
 )]
+#[case::crawl_start_with_checkpoint(
+    &["crawl", "start", "https://example.test/", "--run-id", "r1", "--checkpoint", "/tmp/cp.sqlite"],
+    ("crawl.start", json!({
+        "run_id": "r1",
+        "checkpoint": "/tmp/cp.sqlite",
+        "seeds": [{ "url": "https://example.test/", "label": "page" }],
+        "extraction": { "formats": { "markdown": true } },
+    }))
+)]
 fn foxhounds_executable_carries_the_crawl_commands_and_collies_does_not(
     #[case] arguments: &[&str],
     #[case] expected: (&str, Value),

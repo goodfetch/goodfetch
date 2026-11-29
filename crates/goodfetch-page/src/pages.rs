@@ -141,6 +141,7 @@ mod borrow;
 mod cdp_session;
 mod clean_up;
 mod discovery;
+mod hooks;
 mod identity;
 mod input;
 mod lend;
@@ -1738,6 +1739,20 @@ impl Pages {
             settle_request(&page, request_reservation, true).await;
             return Err(error);
         }
+        let run_hooks = hooks::has_any(page.run.identity.settings().map(RunSettings::resolved));
+        if run_hooks {
+            let target = match destination {
+                Destination::Url(url) => Some(url),
+                Destination::Reload | Destination::Back | Destination::Forward => None,
+            };
+            hooks::dispatch(
+                page_id,
+                &page,
+                goodfetch_protocol::plugin::HookStageName::BEFORE_NAVIGATION,
+                target,
+            )
+            .await?;
+        }
         let navigated = page
             .life
             .call(
@@ -1766,6 +1781,44 @@ impl Pages {
         let Some(response) = arrival::arrived(page_id, navigated?, events).await else {
             return Ok(Navigated { response: None });
         };
+        Box::pin(self.finish_navigation(
+            page_id,
+            &page,
+            (destination, wait_until, timeout),
+            (response, blocked_before, run_hooks, applied_scriptlets),
+            events,
+            context,
+        ))
+        .await
+    }
+
+    #[expect(
+        clippy::option_option,
+        reason = "the param's three states as the protocol carries them (ADR 0080): absent, `null` or a duration"
+    )]
+    async fn finish_navigation(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        (destination, wait_until, timeout): (Destination<'_>, WaitUntil, Option<Option<u64>>),
+        (response, blocked_before, run_hooks, applied_scriptlets): (
+            PageResponse,
+            u64,
+            bool,
+            Option<crate::interception::AppliedScriptlets>,
+        ),
+        events: &goodfetch_engine::events::Events,
+        context: &CallContext,
+    ) -> Result<Navigated, CallError> {
+        if run_hooks {
+            hooks::dispatch(
+                page_id,
+                page,
+                goodfetch_protocol::plugin::HookStageName::AFTER_NAVIGATION,
+                Some(response.url.as_str()),
+            )
+            .await?;
+        }
         // Every document a Session's navigation reached is judged: its Block
         // cause first, which raises `blocked` (ADRs 0088 and 0092), unless
         // it checks the browser and the Filter lists touched its
@@ -1788,14 +1841,14 @@ impl Pages {
         .await?;
         let touched = page.owner.interception().lists_blocked() > blocked_before;
         if let Some(block) = &block {
-            stop_wall_refetch_on_block(&page, page_id, &response.url, block.cause.as_str()).await;
+            stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
             if !(touched && block.checks_the_browser()) {
                 page.owner.interception().discard_cached_navigation();
                 return Err(blocked::blocked(block.clone(), &response, received));
             }
         }
         let judged = recovery::judge(
-            &arrival::judging(&page, page_id, destination, self.blocks.as_ref()),
+            &arrival::judging(page, page_id, destination, self.blocks.as_ref()),
             &response,
         )
         .await;
@@ -1808,8 +1861,46 @@ impl Pages {
             block,
             touched,
         };
+        let navigated = self
+            .settle_navigation(
+                page_id,
+                page,
+                first,
+                (blocked_before, applied_scriptlets),
+                events,
+                context,
+            )
+            .await?;
+        if run_hooks {
+            hooks::dispatch(
+                page_id,
+                page,
+                goodfetch_protocol::plugin::HookStageName::PAGE_READY,
+                navigated.response.as_ref().map(|resp| resp.url.as_str()),
+            )
+            .await?;
+        }
+        Ok(navigated)
+    }
+
+    /// Finishes the post-load checks of a navigation (blocking-off retry,
+    /// Page check, consent wall verdict and wall ask verdict), committing or
+    /// discarding any held main-frame Response cache entry accordingly
+    /// (ADR 0046).
+    async fn settle_navigation(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        first: blocking_off::FirstLoad<'_>,
+        (blocked_before, applied_scriptlets): (u64, Option<crate::interception::AppliedScriptlets>),
+        events: &goodfetch_engine::events::Events,
+        context: &CallContext,
+    ) -> Result<Navigated, CallError> {
+        let destination = first.destination;
+        let wait_until = first.wait_until;
+        let timeout = first.timeout;
         let navigated = match self
-            .unless_blocking_broke_it(page_id, &page, first, events)
+            .unless_blocking_broke_it(page_id, page, first, events)
             .await
         {
             Ok(navigated) => navigated,
@@ -1817,7 +1908,7 @@ impl Pages {
                 page.owner.interception().discard_cached_navigation();
                 Box::pin(self.recover_logged_out(
                     page_id,
-                    &page,
+                    page,
                     destination,
                     wait_until,
                     page.driver.navigation_deadline(timeout)?,
@@ -1831,23 +1922,23 @@ impl Pages {
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
         if let Err(error) = self
-            .consent_verdict(page_id, &page, true, Some(context))
+            .consent_verdict(page_id, page, true, Some(context))
             .await
         {
             page.owner.interception().discard_cached_navigation();
             return Err(error);
         }
-        self.wall_ask_verdict(page_id, &page, Some(context)).await?;
+        self.wall_ask_verdict(page_id, page, Some(context)).await?;
         page.owner.interception().commit_cached_navigation().await;
         record_navigation_provenance(
             page_id,
-            &page,
+            page,
             &navigated,
             blocked_before,
             applied_scriptlets,
         )
         .await;
-        self.sessions.persist_page_state(&page).await;
+        self.sessions.persist_page_state(page).await;
         Ok(navigated)
     }
 
@@ -2453,34 +2544,37 @@ impl Pages {
     /// committed last, unless a call judged it already, as every page of a
     /// Session is judged (ADRs 0006 and 0092): its Block cause first, then
     /// its Page check (with lost-login recovery ladder on `logged_out`).
-    async fn judge_unjudged(
-        &self,
-        page: &OpenPage,
-        page_id: &PageId,
+    fn judge_unjudged<'a>(
+        &'a self,
+        page: &'a OpenPage,
+        page_id: &'a PageId,
         waiting: Option<&'static str>,
-        context: Option<&CallContext>,
-    ) -> Result<(), CallError> {
-        match self.judge_unjudged_once(page, page_id, waiting).await {
-            Ok(()) => Ok(()),
-            Err((error, Some(requested))) => {
-                let events = context.map(CallContext::events);
-                let deadline = page.driver.navigation_deadline(None)?;
-                Box::pin(self.recover_logged_out(
-                    page_id,
-                    page,
-                    Destination::Url(&requested),
-                    WaitUntil::Load,
-                    deadline,
-                    error,
-                    events,
-                    context,
-                ))
-                .await?;
-                page.owner.interception().commit_cached_navigation().await;
-                Ok(())
+        context: Option<&'a CallContext>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CallError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            match self.judge_unjudged_once(page, page_id, waiting).await {
+                Ok(()) => Ok(()),
+                Err((error, Some(requested))) => {
+                    let events = context.map(CallContext::events);
+                    let deadline = page.driver.navigation_deadline(None)?;
+                    self.recover_logged_out(
+                        page_id,
+                        page,
+                        Destination::Url(&requested),
+                        WaitUntil::Load,
+                        deadline,
+                        error,
+                        events,
+                        context,
+                    )
+                    .await?;
+                    page.owner.interception().commit_cached_navigation().await;
+                    Ok(())
+                }
+                Err((error, None)) => Err(error),
             }
-            Err((error, None)) => Err(error),
-        }
+        })
     }
 
     /// Judges, for a wait such as `page.wait_for_url` that waited for the

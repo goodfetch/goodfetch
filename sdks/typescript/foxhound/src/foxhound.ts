@@ -40,6 +40,7 @@ import {
 } from "@goodfetch/collie-client/runtime";
 import { checkCrawlStartable, checkSeedPayloads, Crawl, crawlDeclaration } from "./crawl.ts";
 import { attachWorkers, CrawlRun, handleRequest, type CrawlHost } from "./crawl-run.ts";
+import { CrawlRunView } from "./crawl-run-view.ts";
 import { CrawlNotImportableError } from "./generated/errors.ts";
 import {
   FoxhoundOperations,
@@ -110,6 +111,8 @@ export interface StartCrawlOptions {
   readonly seeds: readonly [Seed, ...Seed[]];
   /** Names the Run for good: a start with an existing Run ID resumes the Run if it was interrupted, or returns it as it ended (`startedAs()` says which); the engine generates one when it is left out (ADR 0102). */
   readonly runId?: string | undefined;
+  /** A Checkpoint path on the engine's machine to resume from while declaring this crawl's Hooks in code again (ADRs 0002 and 0104). Requires `runId`. */
+  readonly checkpoint?: string | undefined;
   /** Its tags: at most 16, each at most 64 characters (ADR 0036). */
   readonly tags?: readonly string[] | undefined;
   /** Its own Limits (ADR 0080), Foxhound's Paid fetches included. */
@@ -296,6 +299,19 @@ export class Foxhound implements Connection {
   }
 
   /**
+   * Opens a read-only view of the crawl Run `runId` names, one another
+   * program started, with no round trip (ADRs 0102 and 0103). The view takes
+   * no writer lock and never resumes the Run; closing it frees only the view.
+   * Fails with `closed` once the Connection is closed.
+   */
+  openCrawlRun(runId: string): Promise<CrawlRunView> {
+    return this.#connection.openRunWith(
+      "openCrawlRun",
+      (host) => new CrawlRunView(host, runId, this.#crawlHost),
+    );
+  }
+
+  /**
    * Starts a crawl from its seeds, and answers once its Run is started. The
    * engine then leases each work item to the program's handler as a
    * `crawl_request.handle` request, and the crawl's Run finishes once every
@@ -382,6 +398,7 @@ export class Foxhound implements Connection {
       ...crawlShape(target),
       seeds: [...options.seeds],
       ...(options.runId === undefined ? {} : { runId: options.runId }),
+      ...(options.checkpoint === undefined ? {} : { checkpoint: options.checkpoint }),
       ...(options.tags === undefined ? {} : { tags: [...options.tags] }),
       ...(limits.length === 0 ? {} : { limits }),
       ...(settings === undefined ? {} : { settings }),

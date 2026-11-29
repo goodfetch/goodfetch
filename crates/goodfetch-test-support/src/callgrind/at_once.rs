@@ -1,6 +1,10 @@
 //! How many Callgrind children one process runs at once: half the
 //! machine's cores, at least one and at most [`MOST_AT_ONCE`], or fewer
 //! when a cap says so; and the bound that holds the others back.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test-only support fixture: a panicking test leaves harness state inspectable for other tests"
+)]
 
 use std::num::NonZeroUsize;
 

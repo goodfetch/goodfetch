@@ -18,15 +18,12 @@
 //! HTTP, the Live view, raw CDP, the peer link) are wrapped with this
 //! module by their own tickets.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "each listener's minute of refusals is read or changed in one step, never across an `.await` or under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::sync::Mutex;
 
 use goodfetch_protocol::audit::{
     AUDIT_REFUSALS_PER_MINUTE, Actor, ENDPOINT_AUTHENTICATION_FAILED, ENDPOINT_REFUSALS_FOLDED,
@@ -156,6 +153,54 @@ impl Authorities {
         origin
             .strip_prefix(self.origin_scheme)
             .is_some_and(|authority| self.admits_host(authority))
+    }
+
+    /// An external authority (`host:port` or `host`) for building URLs that
+    /// remote callers fetch (such as thin webhook `fetch_url`, ADR 0027):
+    /// prefers an explicit non-loopback hostname, then a non-loopback IP, and
+    /// avoids unspecified wildcard bind addresses (`0.0.0.0`, `[::]`).
+    pub(crate) fn advertised(&self, bound: SocketAddr) -> String {
+        fn host_part(name: &str) -> &str {
+            if let Some(rest) = name.strip_prefix('[') {
+                rest.split(']').next().unwrap_or(name)
+            } else {
+                name.split(':').next().unwrap_or(name)
+            }
+        }
+        let is_unspecified = |name: &str| {
+            name == "0.0.0.0"
+                || name.starts_with("0.0.0.0:")
+                || name == "[::]"
+                || name.starts_with("[::]:")
+                || name == "::"
+        };
+        let is_loopback_name = |name: &str| {
+            name.starts_with("127.")
+                || name.starts_with("[::1]")
+                || name == "localhost"
+                || name.starts_with("localhost:")
+        };
+        if let Some(hostname) = self.names.iter().find(|name| {
+            !is_unspecified(name)
+                && !is_loopback_name(name)
+                && host_part(name).parse::<IpAddr>().is_err()
+        }) {
+            return hostname.clone();
+        }
+        if let Some(public_ip) = self
+            .names
+            .iter()
+            .find(|name| !is_unspecified(name) && !is_loopback_name(name))
+        {
+            return public_ip.clone();
+        }
+        if !bound.ip().is_unspecified() {
+            return bound.to_string();
+        }
+        if let Some(non_wild) = self.names.iter().find(|name| !is_unspecified(name)) {
+            return non_wild.clone();
+        }
+        format!("localhost:{}", bound.port())
     }
 }
 
@@ -395,8 +440,8 @@ impl Refusals {
             clock,
             limited_under: None,
             folding: Arc::new(Folding {
+                minutes: Mutex::owned(Vec::new(), owner.state_owner()),
                 owner,
-                minutes: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -458,11 +503,7 @@ impl Refusals {
     /// recorded.
     fn keep(&self, listener: Listener, per_minute: u64) -> Kept {
         let now = self.clock.now();
-        let mut minutes = self
-            .folding
-            .minutes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut minutes = self.folding.minutes.lock();
         let at = minutes
             .iter()
             .position(|minute| minute.listener == listener)
@@ -506,11 +547,7 @@ impl Refusals {
     /// How many refusals of `listener` its minute folded, from now counted
     /// as recorded.
     fn take_folded(&self, listener: Listener) -> u64 {
-        let mut minutes = self
-            .folding
-            .minutes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut minutes = self.folding.minutes.lock();
         minutes
             .iter_mut()
             .find(|minute| minute.listener == listener)

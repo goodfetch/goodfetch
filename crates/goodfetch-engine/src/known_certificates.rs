@@ -238,7 +238,7 @@ pub enum KnownCertificatesError {
 #[derive(Clone, Debug)]
 pub struct KnownCertificates {
     store: Arc<KeptStore<CertificatesFile>>,
-    mirror: Arc<tokio::sync::RwLock<Option<tokio::sync::mpsc::Sender<wire::Line>>>>,
+    mirror: Arc<crate::sync::Mutex<Option<tokio::sync::mpsc::Sender<wire::Line>>>>,
 }
 
 /// The store's file and the VFS it opens through.
@@ -349,7 +349,7 @@ impl KnownCertificates {
         };
         Self {
             store: Arc::new(KeptStore::of(file, "known-certificates-writer", owner)),
-            mirror: Arc::new(tokio::sync::RwLock::new(None)),
+            mirror: Arc::new(crate::sync::Mutex::new(None)),
         }
     }
 
@@ -357,12 +357,12 @@ impl KnownCertificates {
     /// keys are reported back to the driving engine before the RPC reply
     /// (ADR 0042; ticket #754).
     pub(crate) async fn attach_mirror(&self, outgoing: tokio::sync::mpsc::Sender<wire::Line>) {
-        *self.mirror.write().await = Some(outgoing);
+        *self.mirror.lock() = Some(outgoing);
     }
 
     /// Detaches the Browser host outgoing mirror when its connection ends.
     pub(crate) async fn detach_mirror(&self) {
-        *self.mirror.write().await = None;
+        *self.mirror.lock() = None;
     }
 
     /// Seeds a pin synced from the driving engine into this Browser host's
@@ -430,9 +430,10 @@ impl KnownCertificates {
         now: Timestamp,
     ) -> Result<Pinned, KnownCertificatesError> {
         let outcome = self.seed_pin(person, host, key, run_id, now).await?;
-        if outcome == Pinned::First
-            && let Some(sender) = self.mirror.read().await.clone()
-        {
+        let sender = (outcome == Pinned::First)
+            .then(|| self.mirror.lock().clone())
+            .flatten();
+        if let Some(sender) = sender {
             let payload = serde_json::json!({
                 "person": person,
                 "host": host,
@@ -482,7 +483,8 @@ impl KnownCertificates {
                 .map(drop)
         })
         .await?;
-        if let Some(sender) = self.mirror.read().await.clone() {
+        let sender = self.mirror.lock().clone();
+        if let Some(sender) = sender {
             let payload = serde_json::json!({
                 "person": person,
                 "host": host,

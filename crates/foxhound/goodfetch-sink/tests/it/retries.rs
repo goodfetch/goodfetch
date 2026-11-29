@@ -186,11 +186,12 @@ fn retryable_http_statuses_follow_standard_webhooks_schedule_and_pause_after_thr
         }
         assert_eq!(observed_waits, SCHEDULE.to_vec());
 
-        // Three days of failure queued a `sink_paused` Notification.
+        // Falling behind queued `sink_behind` once; three days of failure queued `sink_paused`.
         let notes = driver.drain_side_effects().notifications;
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, SinkNotificationEvent::Paused);
-        assert_eq!(notes[0].sink, "webhook");
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].event, SinkNotificationEvent::Behind);
+        assert_eq!(notes[1].event, SinkNotificationEvent::Paused);
+        assert_eq!(notes[1].sink, "webhook");
 
         // Exercise resume after a 3-day pause -> queues `sink_recovered`.
         let mut driver2 = Driver::new(
@@ -227,9 +228,10 @@ fn retryable_http_statuses_follow_standard_webhooks_schedule_and_pause_after_thr
                 ..
             }
         ));
+        let pause_notes = driver2.drain_side_effects().notifications;
         assert_eq!(
-            driver2.drain_side_effects().notifications[0].event,
-            SinkNotificationEvent::Paused
+            pause_notes.iter().map(|n| n.event).collect::<Vec<_>>(),
+            vec![SinkNotificationEvent::Behind, SinkNotificationEvent::Paused]
         );
         driver2.resume();
         assert_eq!(driver2.deliver(&run).unwrap(), Status::Complete);

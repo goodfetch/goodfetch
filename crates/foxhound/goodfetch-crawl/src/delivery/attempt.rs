@@ -104,14 +104,15 @@ use goodfetch_fetch_tier::{
     RobotsTxtCopies, RunHandOver, SitePreferences, Stop, TierChoice, Unfollowed, infer_plan,
     light_browser_unsent, tier_provenance, tier_serves,
 };
-use goodfetch_frontier::{DomainKeys, sitemap};
+use goodfetch_frontier::DomainKeys;
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::block::BlockCause;
+use goodfetch_protocol::foxhound::continuous::{RevisitChangeCheck, RevisitOnUnchanged};
 use goodfetch_protocol::foxhound::crawl::{
     ATTEMPT_ENDED, CRAWL_REQUEST_HANDLE, CrawlRequestHandleParams, CrawlRequestHandled,
-    HANDLER_FAILED, LEASE_LOST, WORK_ITEM_LEASED,
+    HANDLER_FAILED, LEASE_LOST, RESPONSE_NOT_OK, WORK_ITEM_LEASED,
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::hook::CrawlHookStage;
@@ -131,7 +132,9 @@ use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_session_pool::escalation::{self, Action, Met};
 use goodfetch_session_pool::{Effect, PoolKey, PoolSettings, SendsFrom};
 use serde_json::{Map, Value};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
+
+use crate::sync::AsyncMutex as Mutex;
 
 use super::document_answer::{self, Document};
 use super::failure::{AttemptFailure, Why};
@@ -205,9 +208,17 @@ pub(super) enum Answer {
     /// The same of a redirect hop on another domain key than the request's:
     /// counted alike, but it says nothing of the request's own domain.
     HopsRobotsTxtUnreachable(String),
-    /// A sitemap's fetch read what its sitemap lists (ADR 0093): no
-    /// handler ran.
-    SitemapRead(sitemap::Document),
+    /// A sitemap or syndication feed's fetch read its entries (ADRs 0093 and
+    /// 0139): no handler ran.
+    SourceRead(Box<crate::attempt_outcome::SourceDocument>),
+    /// A Continuous crawl revisit found the page unchanged (304 or matching
+    /// Page signature) under `revisit.on_unchanged: skip`: no handler ran and
+    /// no Record was pushed (ADR 0139).
+    Unchanged,
+    /// A Continuous crawl revisit answered 404 or 410 on `revisit.gone_after`
+    /// revisits in a row: no handler ran, no Record was pushed, and the URL
+    /// will not be revisited (ADR 0139).
+    Gone,
     /// The lease ended with no answer.
     LeaseEnded,
     /// The program's Connection ended.
@@ -229,6 +240,61 @@ impl Answer {
     pub(super) fn unanswered(&self) -> bool {
         matches!(self, Self::LeaseEnded | Self::ClientGone | Self::Released)
     }
+}
+
+/// Continuous crawl revisit settings and previous state carried into an
+/// attempt (ADR 0139).
+#[derive(Clone, Debug, Default)]
+pub(super) struct RevisitPlan {
+    pub(super) continuous: bool,
+    pub(super) change_check: RevisitChangeCheck,
+    pub(super) on_unchanged: RevisitOnUnchanged,
+    pub(super) gone_after: u32,
+    pub(super) previous_consecutive_gone: u32,
+    pub(super) previous_signature: Option<String>,
+}
+
+/// Validators, Page signature, gone streak, and tier captured by a Continuous
+/// crawl attempt to persist in the `revisits` table (ADR 0139).
+#[derive(Clone, Debug, Default)]
+pub(super) struct RevisitMeta {
+    pub(super) etag: Option<String>,
+    pub(super) last_modified: Option<String>,
+    pub(super) cache_control: Option<String>,
+    pub(super) expires: Option<String>,
+    pub(super) retry_after: Option<String>,
+    pub(super) date: Option<String>,
+    pub(super) signature: Option<String>,
+    pub(super) tier: Option<FetchTier>,
+    pub(super) unchanged: bool,
+    pub(super) consecutive_gone: u32,
+    pub(super) gone_status: bool,
+}
+
+fn hex_signature(bytes: [u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn header_from_pairs(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
+}
+
+fn header_from_map(
+    headers: &std::collections::BTreeMap<String, String>,
+    name: &str,
+) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
 }
 
 /// What an attempt is handled with beside its tier: what it hands over
@@ -266,6 +332,8 @@ pub(super) struct Tiering {
     /// before-request Hooks returned, when its crawl takes each Permit
     /// then (#2905); none when it was taken as the request was leased.
     permit: Option<Permitting>,
+    /// Continuous crawl revisit plan for this attempt (ADR 0139).
+    revisit: RevisitPlan,
 }
 
 /// What an attempt whose Session sends from its own transport asks the
@@ -312,7 +380,14 @@ impl Tiering {
             site_files: None,
             escalating: None,
             permit: None,
+            revisit: RevisitPlan::default(),
         }
+    }
+
+    /// Attaches the Continuous crawl [`RevisitPlan`] to this attempt.
+    pub(super) fn revisiting(mut self, revisit: RevisitPlan) -> Self {
+        self.revisit = revisit;
+        self
     }
 
     /// The same, asking through `permit` for its request's Permit once its
@@ -352,7 +427,7 @@ impl Tiering {
     /// The tier the attempt starts on, if any.
     pub(super) fn tier(&self) -> Option<FetchTier> {
         match &self.plan {
-            AttemptPlan::Sitemap => None,
+            AttemptPlan::Sitemap | AttemptPlan::Syndication => None,
             AttemptPlan::On(choice) => Some(choice.tier),
             AttemptPlan::Replayed(_) => Some(FetchTier::DiscoveredApi),
             AttemptPlan::Sample(_) | AttemptPlan::Race(_) => Some(FetchTier::Http),
@@ -573,6 +648,12 @@ pub(super) struct Attempt {
     /// sent on the tier its Label's comparison chose, which drops that
     /// choice and retries the request as a sample (`escalation`, #2419).
     pub(super) refused: bool,
+    /// Validators, Page signature, and tier captured for a Continuous crawl
+    /// revisit (ADR 0139).
+    pub(super) revisit_meta: Option<RevisitMeta>,
+    /// RSS/Atom feed URLs discovered via `<link rel="alternate">` during the
+    /// untouched Page analysis stage (`crawl.syndication.discover`, ADR 0139).
+    pub(super) discovered_feeds: Vec<String>,
 }
 
 /// The answer of an attempt that needs the crawl's HTTP tier, which could
@@ -631,12 +712,19 @@ pub(super) async fn attempt(
     (tiering, (hand_over, code_free, hooks)): (Tiering, Handling),
     (in_flight, lessons): (SharedInFlight, &Lessons),
 ) -> Attempt {
-    let (document, sent_at) = (Mutex::new(None), Mutex::new(None));
+    let (document, sent_at, revisit_meta, discovered_feeds) = (
+        Mutex::new(None),
+        Mutex::new(None),
+        Mutex::new(None),
+        Mutex::new(Vec::new()),
+    );
     let before_request = Mutex::new(None);
-    let (moved, refused) = (OnceLock::new(), OnceLock::new());
-    let escalated = OnceLock::new();
+    let (moved, refused, escalated) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
     let on = On {
         permit: tiering.permit.as_ref(),
+        revisit: &tiering.revisit,
+        revisit_meta: &revisit_meta,
+        discovered_feeds: &discovered_feeds,
         document: &document,
         before_request: &before_request,
         escalated_to: &escalated,
@@ -662,40 +750,7 @@ pub(super) async fn attempt(
     // while it runs.
     let ran = watch
         .ended(Box::pin(async {
-            let mut sampled = None;
-            // Its race's latency, and whether a transport's first request answered.
-            let mut raced = (None, false);
-            let answer = match (&tiering.plan, &tiering.http) {
-                (AttemptPlan::Sitemap, Some(http)) => on.sitemap(http).await,
-                (AttemptPlan::Sitemap, None) => without_http_tier("sitemap"),
-                (AttemptPlan::On(choice), _) if choice.tier == FetchTier::Browser => {
-                    on.browser(&tiering.tiers, choice, Chosen::AsChosen).await
-                }
-                (AttemptPlan::On(choice), Some(http)) => {
-                    on.http(&tiering, http, served_as(choice), None).await
-                }
-                (AttemptPlan::Replayed(replay), Some(http)) => {
-                    on.http(&tiering, http, &REPLAYED, Some(&replay.plan)).await
-                }
-                (AttemptPlan::Sample(sample), Some(http)) => {
-                    let (answer, weighed) =
-                        Box::pin(on.sample(&tiering, http, sample.browser_fetch)).await;
-                    sampled = weighed.map(|weighed| (sample.clone(), weighed));
-                    answer
-                }
-                (AttemptPlan::Race(race), Some(http)) => {
-                    let (answer, ran) = on.race(&tiering, http, race).await;
-                    raced = ran;
-                    answer
-                }
-                (
-                    AttemptPlan::On(_)
-                    | AttemptPlan::Replayed(_)
-                    | AttemptPlan::Sample(_)
-                    | AttemptPlan::Race(_),
-                    None,
-                ) => without_http_tier("request"),
-            };
+            let (answer, sampled, raced) = on.dispatch(&tiering).await;
             (record_stage_once(&on, answer).await, sampled, raced)
         }))
         .await;
@@ -717,6 +772,12 @@ pub(super) async fn attempt(
         handed_at: sent_at.into_inner().filter(|_| ran),
         moved: ran && moved.into_inner().is_some(),
         refused: ran && refused.into_inner().is_some(),
+        revisit_meta: revisit_meta.into_inner().filter(|_| ran),
+        discovered_feeds: if ran {
+            discovered_feeds.into_inner()
+        } else {
+            Vec::new()
+        },
         server,
         leased,
         _counted: counted,
@@ -888,6 +949,11 @@ struct On<'a> {
     /// Where it asks for its request's Permit once its before-request
     /// Hooks returned, when its crawl takes each Permit then (#2905).
     permit: Option<&'a Permitting>,
+    /// Continuous crawl revisit plan for this attempt (ADR 0139).
+    revisit: &'a RevisitPlan,
+    /// Validators, Page signature, and tier captured by this attempt.
+    revisit_meta: &'a Mutex<Option<RevisitMeta>>,
+    discovered_feeds: &'a Mutex<Vec<String>>,
 }
 
 impl On<'_> {
@@ -1493,8 +1559,8 @@ impl On<'_> {
             .document(tiering, http, choice, hand_over)
             .await
             .map_err(|Unserved { answer, redirects }| {
-                // A sample's runs teach nothing, as [`Self::learn`] says.
-                if !matches!(how, Chosen::Sample(_)) {
+                // A sample's runs and revisits teach nothing (ADR 0005, ADR 0139).
+                if !matches!(how, Chosen::Sample(_)) && !self.leased.is_revisit {
                     self.lessons.skipped(&redirects);
                 }
                 answer
@@ -1536,6 +1602,10 @@ impl On<'_> {
         {
             return ended;
         }
+        if let Some(ended) = self.http_revisit_ending(&facts, choice.tier, how).await {
+            let _ = served.close();
+            return Err(ended);
+        }
         tiers.commit_cached(&page_id).await;
         self.learn(tiers, &page_id, how).await;
         self.in_flight
@@ -1565,11 +1635,12 @@ impl On<'_> {
 
     /// Notes what the run `how` names, its page `page_id` served and past
     /// its Page check, teaches the Frontier ([`Lessons::learn`]). Only a
-    /// run that may commit teaches: a sample's runs on a cheaper tier are
-    /// discarded for the browser's, whatever they find, so they teach
-    /// nothing (ADR 0020's #768 note).
+    /// first visit that may commit teaches: a sample's runs on a cheaper tier
+    /// are discarded for the browser's, whatever they find, so they teach
+    /// nothing (ADR 0020's #768 note), and revisits never teach Learned rules
+    /// or trap paths (ADR 0005, ADR 0139).
     async fn learn(&self, tiers: &FetchTiers, page_id: &PageId, how: Chosen) {
-        if !matches!(how, Chosen::Sample(_)) {
+        if !matches!(how, Chosen::Sample(_)) && !self.leased.is_revisit {
             self.lessons
                 .learn(tiers, page_id, &self.leased.crawl_request)
                 .await;
@@ -1777,26 +1848,7 @@ impl On<'_> {
                         .serve(http, &run.browser, &request, &requester, choice, &hand_over)
                         .await
                 };
-                served.map_err(|Unfollowed { stop, redirects }| match stop {
-                    Stop::Failed(failure) => fetch_failed(&failure).into(),
-                    Stop::RobotsTxtUnreachable {
-                        message,
-                        on_own_domain: true,
-                    } => Answer::RobotsTxtUnreachable(message).into(),
-                    Stop::RobotsTxtUnreachable {
-                        message,
-                        on_own_domain: false,
-                    } => Answer::HopsRobotsTxtUnreachable(message).into(),
-                    // A failed chain's hops are followed again by its
-                    // retry; a skipped request's are noted now (ADR 0120).
-                    Stop::Skipped(skip) => {
-                        tracing::debug!(run_id = %run.identity.id(), work_item = %leased.crawl_request.id, reason = ?skip.reason, message = skip.message, "a redirect hop ended its request skipped");
-                        Unserved {
-                            answer: Answer::Refused(skip.reason),
-                            redirects,
-                        }
-                    }
-                })
+                served.map_err(|unfollowed| self.unfollowed_to_unserved(unfollowed, choice.tier))
             } => document,
             _ = lease.ended() => Err(Answer::LeaseEnded.into()),
         };
@@ -1807,10 +1859,120 @@ impl On<'_> {
         let facts = tiers
             .facts(served.page_id())
             .expect("invariant: a served page is open while it is held");
+        self.record_discovered_feeds(&facts).await;
         if let Some(refused) = self.document_refusal(&facts.use_signals).await {
             return Err(refused.into());
         }
         Ok((served, facts))
+    }
+
+    fn unfollowed_to_unserved(&self, unfollowed: Unfollowed, tier: FetchTier) -> Unserved {
+        let Unfollowed { stop, redirects } = unfollowed;
+        match stop {
+            Stop::Failed(failure) => fetch_failed(&failure).into(),
+            Stop::RobotsTxtUnreachable {
+                message,
+                on_own_domain: true,
+            } => Answer::RobotsTxtUnreachable(message).into(),
+            Stop::RobotsTxtUnreachable {
+                message,
+                on_own_domain: false,
+            } => Answer::HopsRobotsTxtUnreachable(message).into(),
+            // A failed chain's hops are followed again by its
+            // retry; a skipped request's are noted now (ADR 0120).
+            Stop::Skipped(skip) => {
+                tracing::debug!(
+                    run_id = %self.run.identity.id(),
+                    work_item = %self.leased.crawl_request.id,
+                    reason = ?skip.reason,
+                    message = skip.message,
+                    "a redirect hop ended its request skipped"
+                );
+                Unserved {
+                    answer: Answer::Refused(skip.reason),
+                    redirects,
+                }
+            }
+            Stop::NotModified { headers } => {
+                let meta = RevisitMeta {
+                    etag: header_from_pairs(&headers, "etag"),
+                    last_modified: header_from_pairs(&headers, "last-modified"),
+                    cache_control: header_from_pairs(&headers, "cache-control"),
+                    expires: header_from_pairs(&headers, "expires"),
+                    retry_after: header_from_pairs(&headers, "retry-after"),
+                    date: header_from_pairs(&headers, "date"),
+                    signature: None,
+                    tier: Some(tier),
+                    unchanged: true,
+                    consecutive_gone: 0,
+                    gone_status: false,
+                };
+                if let Some(mut guard) = self.revisit_meta.try_lock() {
+                    *guard = Some(meta);
+                }
+                Unserved {
+                    answer: Answer::Unchanged,
+                    redirects,
+                }
+            }
+        }
+    }
+
+    async fn dispatch(
+        &self,
+        tiering: &Tiering,
+    ) -> (
+        Answer,
+        Option<(Sampled, Weighed)>,
+        (Option<(Raced, Duration)>, bool),
+    ) {
+        let mut sampled = None;
+        let mut raced = (None, false);
+        let answer = match (&tiering.plan, &tiering.http) {
+            (AttemptPlan::Sitemap, Some(http)) => self.sitemap(http).await,
+            (AttemptPlan::Sitemap, None) => without_http_tier("sitemap"),
+            (AttemptPlan::Syndication, Some(http)) => self.syndication(http).await,
+            (AttemptPlan::Syndication, None) => without_http_tier("syndication"),
+            (AttemptPlan::On(choice), _) if choice.tier == FetchTier::Browser => {
+                self.browser(&tiering.tiers, choice, Chosen::AsChosen).await
+            }
+            (AttemptPlan::On(choice), Some(http)) => {
+                self.http(tiering, http, served_as(choice), None).await
+            }
+            (AttemptPlan::Replayed(replay), Some(http)) => {
+                self.http(tiering, http, &REPLAYED, Some(&replay.plan))
+                    .await
+            }
+            (AttemptPlan::Sample(sample), Some(http)) => {
+                let (answer, weighed) =
+                    Box::pin(self.sample(tiering, http, sample.browser_fetch)).await;
+                sampled = weighed.map(|weighed| (sample.clone(), weighed));
+                answer
+            }
+            (AttemptPlan::Race(race), Some(http)) => {
+                let (answer, ran) = self.race(tiering, http, race).await;
+                raced = ran;
+                answer
+            }
+            (
+                AttemptPlan::On(_)
+                | AttemptPlan::Replayed(_)
+                | AttemptPlan::Sample(_)
+                | AttemptPlan::Race(_),
+                None,
+            ) => without_http_tier("request"),
+        };
+        (answer, sampled, raced)
+    }
+
+    async fn record_discovered_feeds(&self, facts: &PageFacts) {
+        if !facts.discovered_feeds.is_empty() {
+            *self.discovered_feeds.lock().await = facts
+                .discovered_feeds
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+        }
     }
 
     /// The handler request of the attempt on `tier`, given the page
@@ -2002,16 +2164,9 @@ impl On<'_> {
             None,
         )
         .await;
-        self.in_flight
-            .lock()
-            .await
-            .went_on(run, &leased.crawl_request.id, InFlightPhase::Handling);
-        let params = self.params(
-            Some(FetchTier::Browser),
-            Some(page_id.clone()),
-            navigated.response,
-        );
-        let answer = self.page_ready(&params).await;
+        let answer = self
+            .browser_revisit_or_handle(tiers, &page_id, navigated.response, how)
+            .await;
         drop(handed_over);
         let ended_at = tiers.browser_ended_at(&page_id);
         tiers.close_browser(&page_id).await;
@@ -2020,6 +2175,169 @@ impl On<'_> {
             encoding: encoding.map(|encoding| encoding.encoding),
             ended_at,
         }
+    }
+
+    /// Records Continuous crawl revisit metadata on a document tier and
+    /// returns an early [`Answer`] when the revisit ends `gone`, fails below
+    /// `revisit.gone_after`, or skips an unchanged page (ADR 0139).
+    async fn http_revisit_ending(
+        &self,
+        facts: &PageFacts,
+        tier: FetchTier,
+        how: Chosen,
+    ) -> Option<Answer> {
+        if let Some(ended) = self
+            .revisit_gone(facts.response.as_ref().map(|r| r.status), tier, how)
+            .await
+        {
+            return Some(ended);
+        }
+        if !self.revisit.continuous || matches!(how, Chosen::Sample(_)) {
+            return None;
+        }
+        let resp_header = |name: &str| {
+            facts
+                .response
+                .as_ref()
+                .and_then(|response| header_from_map(&response.headers, name))
+        };
+        let signature = facts.signature.map(hex_signature);
+        let unchanged = self.leased.is_revisit_attempt()
+            && self.revisit.change_check.uses_signature()
+            && signature.is_some()
+            && signature == self.revisit.previous_signature;
+        *self.revisit_meta.lock().await = Some(RevisitMeta {
+            etag: resp_header("etag"),
+            last_modified: resp_header("last-modified"),
+            cache_control: resp_header("cache-control"),
+            expires: resp_header("expires"),
+            retry_after: resp_header("retry-after"),
+            date: resp_header("date"),
+            signature,
+            tier: Some(tier),
+            unchanged,
+            consecutive_gone: 0,
+            gone_status: false,
+        });
+        (unchanged && self.revisit.on_unchanged == RevisitOnUnchanged::Skip)
+            .then_some(Answer::Unchanged)
+    }
+
+    /// Runs Continuous crawl gone/unchanged checks on a browser page or hands
+    /// the page to the handler (ADR 0139).
+    async fn browser_revisit_or_handle(
+        &self,
+        tiers: &FetchTiers,
+        page_id: &PageId,
+        response: Option<PageResponse>,
+        how: Chosen,
+    ) -> Answer {
+        if let Some(ended) = self
+            .revisit_gone(response.as_ref().map(|r| r.status), FetchTier::Browser, how)
+            .await
+        {
+            return ended;
+        }
+        if self
+            .browser_revisit_unchanged(tiers, page_id, response.as_ref(), how)
+            .await
+        {
+            return Answer::Unchanged;
+        }
+        self.in_flight.lock().await.went_on(
+            self.run,
+            &self.leased.crawl_request.id,
+            InFlightPhase::Handling,
+        );
+        let params = self.params(Some(FetchTier::Browser), Some(page_id.clone()), response);
+        self.page_ready(&params).await
+    }
+
+    /// Checks whether a Continuous crawl revisit answered 404 or 410 (ADR 0139).
+    /// Returns [`Answer::Gone`] once `revisit.gone_after` consecutive 404/410
+    /// revisits have been observed, or a non-retryable `response_not_ok`
+    /// failure (which `planned_revisit` reschedules after `revisit.on_error`
+    /// with the incremented `consecutive_gone` count) when below the threshold.
+    async fn revisit_gone(
+        &self,
+        status: Option<u16>,
+        tier: FetchTier,
+        how: Chosen,
+    ) -> Option<Answer> {
+        if !self.revisit.continuous
+            || !self.leased.is_revisit_attempt()
+            || matches!(how, Chosen::Sample(_))
+        {
+            return None;
+        }
+        let status = status.filter(|&code| code == 404 || code == 410)?;
+        let next_gone = self.revisit.previous_consecutive_gone.saturating_add(1);
+        *self.revisit_meta.lock().await = Some(RevisitMeta {
+            tier: Some(tier),
+            consecutive_gone: next_gone,
+            gone_status: true,
+            ..RevisitMeta::default()
+        });
+        let threshold = self.revisit.gone_after.max(1);
+        if next_gone >= threshold {
+            Some(Answer::Gone)
+        } else {
+            let mut details = serde_json::Map::new();
+            details.insert(
+                "url".to_owned(),
+                serde_json::Value::from(self.leased.crawl_request.url.as_str()),
+            );
+            details.insert("status".to_owned(), serde_json::Value::from(status));
+            Some(Answer::failed(AttemptFailure::entered(
+                RESPONSE_NOT_OK.name.to_owned(),
+                false,
+                format!(
+                    "{} answered {status} on revisit ({next_gone} of {threshold} before `gone`).",
+                    self.leased.crawl_request.url
+                ),
+                details,
+            )))
+        }
+    }
+
+    /// Computes and records a browser-tier Page signature for Continuous crawl
+    /// revisits, returning `true` when the revisit is unchanged and should skip
+    /// its handler (ADR 0139).
+    async fn browser_revisit_unchanged(
+        &self,
+        tiers: &FetchTiers,
+        page_id: &PageId,
+        response: Option<&PageResponse>,
+        how: Chosen,
+    ) -> bool {
+        if !self.revisit.continuous || matches!(how, Chosen::Sample(_)) {
+            return false;
+        }
+        let page_url = response.map_or(self.leased.crawl_request.url.as_str(), |r| r.url.as_str());
+        let signature = tiers
+            .browser_signature(
+                &self.run.identity,
+                page_id,
+                page_url,
+                self.hand_over.extractor,
+            )
+            .await
+            .map(hex_signature);
+        let unchanged = self.leased.is_revisit_attempt()
+            && signature.is_some()
+            && signature == self.revisit.previous_signature;
+        let resp_header = |name: &str| response.and_then(|r| header_from_map(&r.headers, name));
+        *self.revisit_meta.lock().await = Some(RevisitMeta {
+            cache_control: resp_header("cache-control"),
+            expires: resp_header("expires"),
+            retry_after: resp_header("retry-after"),
+            date: resp_header("date"),
+            signature,
+            tier: Some(FetchTier::Browser),
+            unchanged,
+            ..RevisitMeta::default()
+        });
+        unchanged && self.revisit.on_unchanged == RevisitOnUnchanged::Skip
     }
 }
 
@@ -2405,7 +2723,9 @@ async fn late(run: Arc<CrawlRun>, lease: WorkItemLease, mut sent: Sent<CrawlRequ
 /// nothing of it.
 pub(super) fn effect(answer: &Answer) -> Effect {
     match answer {
-        Answer::Handled(CrawlRequestHandled { skipped: None, .. }) => Effect::Success,
+        Answer::Handled(CrawlRequestHandled { skipped: None, .. })
+        | Answer::Unchanged
+        | Answer::Gone => Effect::Success,
         Answer::Failed(failure) => match failure.why() {
             Why::Blocked(cause) => Effect::Blocked(cause.clone()),
             Why::PageCheckFailed { .. } => Effect::PageCheckFailed,
@@ -2417,7 +2737,7 @@ pub(super) fn effect(answer: &Answer) -> Effect {
         | Answer::Refused(_)
         | Answer::RobotsTxtUnreachable(_)
         | Answer::HopsRobotsTxtUnreachable(_)
-        | Answer::SitemapRead(_)
+        | Answer::SourceRead(_)
         | Answer::LeaseEnded
         | Answer::ClientGone
         | Answer::Released => Effect::Neutral,

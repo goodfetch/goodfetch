@@ -30,7 +30,9 @@ use goodfetch_engine::robots_txt;
 use goodfetch_protocol::site_preferences::PURPOSE_VALUES;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::OnceCell;
+
+use crate::sync::AsyncMutex as Mutex;
 use url::Url;
 
 /// The path of `TDMRep`'s well-known file on an origin.

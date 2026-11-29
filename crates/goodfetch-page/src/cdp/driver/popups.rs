@@ -12,15 +12,13 @@
 //! a browser context no Session follows, and, on a Borrowed browser, whose
 //! context the person's own windows share, any page target no page of the
 //! Session opened (ADR 0056).
-#![expect(
-    clippy::disallowed_types,
-    reason = "each context's handler is set once and read by the browser's one event reader, each lock held for one map operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_cdp::SessionId as TargetSession;
 use goodfetch_cdp::generated::{browser, runtime, target};
@@ -120,7 +118,7 @@ struct Own {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl Popups {

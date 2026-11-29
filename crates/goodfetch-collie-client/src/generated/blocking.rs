@@ -191,7 +191,7 @@ impl Run {
         )
     }
 
-    /// Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. The wait is bounded by `timeout.close`, or the call's `timeout`: past it, the call fails with `deadline_exceeded` and the Run still stops at its next safe point. A Run that ended `failed` fails the call as `run.finish` does.
+    /// Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
@@ -394,14 +394,14 @@ impl Session {
     /// # Errors
     ///
     /// Its stream hands `closed` when its handle or the Connection is closed, the engine's error, and `internal` for an event that does not fit its type.
-    pub fn events<E: crate::events::SessionEvent>(
+    pub fn events<E: crate::blocking::events::SessionEvent>(
         &self,
         event: E,
     ) -> crate::blocking::EventIter<E::BlockingData> {
         crate::blocking::EventIter::new(
             self.inner
                 .events(event)
-                .map(<E as crate::events::sealed::SessionEvent>::blocking),
+                .map(<E as crate::blocking::events::sealed::SessionEvent>::blocking),
             self.inner.host.runtime(),
         )
     }
@@ -1076,15 +1076,15 @@ impl Page {
     /// # Errors
     ///
     /// Its stream hands `closed` when its handle or the Connection is closed, the engine's error, such as `page_events_lost`, and `internal` for an event that does not fit its type.
-    pub fn events<E: crate::events::PageEvent>(
+    pub fn events<E: crate::blocking::events::PageEvent>(
         &self,
         event: E,
     ) -> crate::blocking::EventIter<E::BlockingData> {
         let runtime = self.inner.host.runtime();
         crate::blocking::EventIter::new(
-            self.inner
-                .events(event)
-                .map(move |data| <E as crate::events::sealed::PageEvent>::blocking(data, &runtime)),
+            self.inner.events(event).map(move |data| {
+                <E as crate::blocking::events::sealed::PageEvent>::blocking(data, &runtime)
+            }),
             self.inner.host.runtime(),
         )
     }
@@ -1414,8 +1414,8 @@ impl CdpSession {
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::checkpoint::RunMigrateParams> {
     /// Where to write the Checkpoint the Run is resumed from, a path on the
-    /// engine's machine; by default where the engine keeps the Run's
-    /// Checkpoints, its own folder.
+    /// engine's machine or an object-storage URL (`s3://`, `gs://`, `az://`);
+    /// by default where the engine keeps the Run's Checkpoints, its own folder.
     pub fn location(self, location: impl Into<String>) -> Self {
         self.edit(move |request| request.location = Some(location.into()))
     }
@@ -1791,5 +1791,247 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::run::RunAbortParams> {
     /// `run_not_owned` instead of taking its writer role.
     pub fn forwarded(self, forwarded: bool) -> Self {
         self.edit(move |request| request.forwarded = forwarded)
+    }
+}
+
+/// Blocking faces of the event markers in [`crate::events`], implemented
+/// only for this crate's markers.
+#[expect(
+    private_interfaces,
+    reason = "sealed blocking event traits live in a pub(super) module; BlockingRuntime stays crate-internal"
+)]
+pub mod events {
+    pub(super) mod sealed {
+        /// Blocking twin conversion for a `SessionEvent`.
+        pub trait SessionEvent: crate::events::SessionEvent {
+            /// What a blocking iterator hands of it.
+            type BlockingBuilt: Send + 'static;
+
+            /// The blocking twin of what a stream hands.
+            fn blocking(data: Self::Data) -> Self::BlockingBuilt;
+        }
+
+        /// Blocking twin conversion for a `PageEvent`.
+        pub trait PageEvent: crate::events::PageEvent {
+            /// What a blocking iterator hands of it.
+            type BlockingBuilt: Send + 'static;
+
+            /// The blocking twin of what a stream hands, whose own events are
+            /// read on `runtime`.
+            fn blocking(
+                data: Self::Data,
+                runtime: &crate::connection::BlockingRuntime,
+            ) -> Self::BlockingBuilt;
+        }
+    }
+
+    /// Blocking face of [`crate::events::SessionEvent`]; only this crate's
+    /// markers implement it.
+    pub trait SessionEvent:
+        crate::events::SessionEvent + sealed::SessionEvent<BlockingBuilt = Self::BlockingData>
+    {
+        /// What a blocking iterator hands of the event.
+        type BlockingData: Send + 'static;
+    }
+
+    impl SessionEvent for crate::events::Page {
+        type BlockingData = crate::blocking::Page;
+    }
+
+    impl sealed::SessionEvent for crate::events::Page {
+        type BlockingBuilt = crate::blocking::Page;
+
+        fn blocking(data: crate::Page) -> crate::blocking::Page {
+            crate::blocking::Page { inner: data }
+        }
+    }
+
+    /// Blocking face of [`crate::events::PageEvent`]; only this crate's
+    /// markers implement it.
+    pub trait PageEvent:
+        crate::events::PageEvent + sealed::PageEvent<BlockingBuilt = Self::BlockingData>
+    {
+        /// What a blocking iterator hands of the event.
+        type BlockingData: Send + 'static;
+    }
+
+    impl PageEvent for crate::events::Console {
+        type BlockingData = ::goodfetch_protocol::page::events::ConsoleMessage;
+    }
+
+    impl sealed::PageEvent for crate::events::Console {
+        type BlockingBuilt = ::goodfetch_protocol::page::events::ConsoleMessage;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::events::ConsoleMessage,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::events::ConsoleMessage {
+            data
+        }
+    }
+
+    impl PageEvent for crate::events::WebError {
+        type BlockingData = ::goodfetch_protocol::page::events::WebError;
+    }
+
+    impl sealed::PageEvent for crate::events::WebError {
+        type BlockingBuilt = ::goodfetch_protocol::page::events::WebError;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::events::WebError,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::events::WebError {
+            data
+        }
+    }
+
+    impl PageEvent for crate::events::Request {
+        type BlockingData = ::goodfetch_protocol::page::events::PageRequest;
+    }
+
+    impl sealed::PageEvent for crate::events::Request {
+        type BlockingBuilt = ::goodfetch_protocol::page::events::PageRequest;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::events::PageRequest,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::events::PageRequest {
+            data
+        }
+    }
+
+    impl PageEvent for crate::events::RequestFinished {
+        type BlockingData = ::goodfetch_protocol::page::events::PageRequest;
+    }
+
+    impl sealed::PageEvent for crate::events::RequestFinished {
+        type BlockingBuilt = ::goodfetch_protocol::page::events::PageRequest;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::events::PageRequest,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::events::PageRequest {
+            data
+        }
+    }
+
+    impl PageEvent for crate::events::RequestFailed {
+        type BlockingData = ::goodfetch_protocol::page::events::PageRequest;
+    }
+
+    impl sealed::PageEvent for crate::events::RequestFailed {
+        type BlockingBuilt = ::goodfetch_protocol::page::events::PageRequest;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::events::PageRequest,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::events::PageRequest {
+            data
+        }
+    }
+
+    impl PageEvent for crate::events::Response {
+        type BlockingData = ::goodfetch_protocol::page::events::PageExchange;
+    }
+
+    impl sealed::PageEvent for crate::events::Response {
+        type BlockingBuilt = ::goodfetch_protocol::page::events::PageExchange;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::events::PageExchange,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::events::PageExchange {
+            data
+        }
+    }
+
+    impl PageEvent for crate::events::WebSocket {
+        type BlockingData = crate::blocking::WebSocket;
+    }
+
+    impl sealed::PageEvent for crate::events::WebSocket {
+        type BlockingBuilt = crate::blocking::WebSocket;
+
+        fn blocking(
+            data: crate::WebSocket,
+            runtime: &crate::connection::BlockingRuntime,
+        ) -> crate::blocking::WebSocket {
+            crate::blocking::WebSocket::new(data, runtime)
+        }
+    }
+
+    impl PageEvent for crate::events::Load {
+        type BlockingData = ::goodfetch_protocol::page::events::PageFired;
+    }
+
+    impl sealed::PageEvent for crate::events::Load {
+        type BlockingBuilt = ::goodfetch_protocol::page::events::PageFired;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::events::PageFired,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::events::PageFired {
+            data
+        }
+    }
+
+    impl PageEvent for crate::events::DomContentLoaded {
+        type BlockingData = ::goodfetch_protocol::page::events::PageFired;
+    }
+
+    impl sealed::PageEvent for crate::events::DomContentLoaded {
+        type BlockingBuilt = ::goodfetch_protocol::page::events::PageFired;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::events::PageFired,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::events::PageFired {
+            data
+        }
+    }
+
+    impl PageEvent for crate::events::Crash {
+        type BlockingData = ::goodfetch_protocol::page::events::PageFired;
+    }
+
+    impl sealed::PageEvent for crate::events::Crash {
+        type BlockingBuilt = ::goodfetch_protocol::page::events::PageFired;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::events::PageFired,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::events::PageFired {
+            data
+        }
+    }
+
+    impl PageEvent for crate::events::Close {
+        type BlockingData = ::goodfetch_protocol::page::events::PageFired;
+    }
+
+    impl sealed::PageEvent for crate::events::Close {
+        type BlockingBuilt = ::goodfetch_protocol::page::events::PageFired;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::events::PageFired,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::events::PageFired {
+            data
+        }
+    }
+
+    impl PageEvent for crate::events::Popup {
+        type BlockingData = ::goodfetch_protocol::page::session_pages::PagePopup;
+    }
+
+    impl sealed::PageEvent for crate::events::Popup {
+        type BlockingBuilt = ::goodfetch_protocol::page::session_pages::PagePopup;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::session_pages::PagePopup,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::session_pages::PagePopup {
+            data
+        }
     }
 }

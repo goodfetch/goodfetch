@@ -18,6 +18,17 @@ use crate::catalog::{
 use crate::run::RunId;
 use crate::settings::session_source::SessionSource;
 
+/// Refusal when a second Run, or a multi-Partition crawl, tries to share a
+/// Borrowed browser (ADRs 0054, 0056 and 0089).
+pub const BROWSER_BORROWED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "browser_borrowed",
+    description: "A Borrowed browser serves one Run at a time and cannot be shared across a second Run or across multiple Partitions of a Partitioned crawl.",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// What `run.new_session` takes: the Run whose Session it opens, the
 /// Session's own source and its own settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -344,16 +355,6 @@ pub struct BrowserBorrowedDetails {
     #[schemars(extend("arrived_in" = "0.1"))]
     pub fix: String,
 }
-
-/// `browser_borrowed`.
-pub const BROWSER_BORROWED: ErrorCodeDefinition = ErrorCodeDefinition {
-    name: "browser_borrowed",
-    description: "The browser is already borrowed by another live Run; wait for that Run to finish or import cookies via `installed_browser` or `state_file` (ADR 0056).",
-    group: ErrorGroup::Refused,
-    retryable: false,
-    exit_code: None,
-    arrived_in: ARRIVED_IN,
-};
 
 /// What `domain_not_allowed` details (ADRs 0056 and 0092; tickets #745 and #746).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

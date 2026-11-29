@@ -5,6 +5,9 @@
 //! request, the positive control, so a listener that refuses everything,
 //! or a wrong address, fails instead of passing every row. No row is ever
 //! skipped: a row whose attempt cannot be built fails.
+//!
+//! Size: one concern, `EndpointRunner` executing every row of the committed
+//! endpoint table and checking each protocol answer and Audit refusal.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -108,6 +111,18 @@ pub enum Endpoint {
         /// The `Goodfetch-Product` header value (`"collie"` or `"foxhound"`).
         product: String,
     },
+    /// A `GET` route on the Daemon's HTTP listener (such as
+    /// `GET /v1/runs/<run>/datasets/<dataset>/records?from=1&to=10`, ADR 0027).
+    HttpGet {
+        /// Where it listens.
+        address: SocketAddr,
+        /// The target path and query string.
+        path: String,
+        /// The `Goodfetch-Protocol` header value (such as `"0.1"`).
+        protocol: String,
+        /// The `Goodfetch-Product` header value (`"collie"` or `"foxhound"`).
+        product: String,
+    },
     /// A WebSocket listener on loopback TCP, whose valid handshake names
     /// `address` as its `Host` and `http://<address>` as its `Origin`, or
     /// over TLS its server name and port and `https://` with them, and
@@ -141,6 +156,14 @@ pub enum Endpoint {
         /// The `open` it accepts.
         open: Open,
     },
+    /// A Daemon group's peer link on TCP (ADR 0055): mutual TLS 1.3 carrying
+    /// newline-delimited JSON-RPC opened with `hello`.
+    PeerLink {
+        /// Where it listens.
+        address: SocketAddr,
+        /// The `hello` params it accepts (no token; authenticated by mTLS).
+        hello: Map<String, Value>,
+    },
     /// The MCP server's Streamable HTTP listener (`POST /mcp`, ADRs 0017 and
     /// 0070).
     McpHttp {
@@ -165,6 +188,9 @@ pub struct Listener {
     token: String,
     /// The token each row that presents a token of its own presents.
     given: BTreeMap<Rule, String>,
+    /// The client certificate and PKCS #8 key (DER) each mutual-TLS
+    /// certificate rule presents.
+    given_certificates: BTreeMap<Rule, (Vec<u8>, Vec<u8>)>,
     /// The TLS the listener terminates, if any, which every attempt but
     /// the `plain_where_tls_configured` row's opens.
     tls: Option<ListenerTls>,
@@ -178,6 +204,7 @@ impl Listener {
             endpoint,
             token: token.into(),
             given: BTreeMap::new(),
+            given_certificates: BTreeMap::new(),
             tls: None,
         }
     }
@@ -218,8 +245,52 @@ impl Listener {
         self.giving(Rule::TokenScopedElsewhere, token)
     }
 
+    /// A certificate signed by another group's authority, which the
+    /// `certificate_unknown_authority` row presents.
+    #[must_use]
+    pub fn with_unknown_authority_certificate(
+        self,
+        certificate: impl Into<Vec<u8>>,
+        key: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.giving_certificate(Rule::CertificateUnknownAuthority, certificate, key)
+    }
+
+    /// A revoked Group member certificate, which the `certificate_revoked`
+    /// row presents.
+    #[must_use]
+    pub fn with_revoked_certificate(
+        self,
+        certificate: impl Into<Vec<u8>>,
+        key: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.giving_certificate(Rule::CertificateRevoked, certificate, key)
+    }
+
+    /// An expired Group member certificate, which the `certificate_expired`
+    /// row presents.
+    #[must_use]
+    pub fn with_expired_certificate(
+        self,
+        certificate: impl Into<Vec<u8>>,
+        key: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.giving_certificate(Rule::CertificateExpired, certificate, key)
+    }
+
     fn giving(mut self, rule: Rule, token: impl Into<String>) -> Self {
         self.given.insert(rule, token.into());
+        self
+    }
+
+    fn giving_certificate(
+        mut self,
+        rule: Rule,
+        certificate: impl Into<Vec<u8>>,
+        key: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.given_certificates
+            .insert(rule, (certificate.into(), key.into()));
         self
     }
 }
@@ -335,6 +406,9 @@ pub enum Failure {
     /// The row connects in plain where the listener terminates TLS, which
     /// the listener's description does not say it does.
     TlsNotGiven,
+    /// The row presents a client certificate of its own, which the listener's
+    /// description lacks.
+    CertificateNotGiven,
 }
 
 /// A row the listener failed.
@@ -448,6 +522,20 @@ impl<A: AuditVerifier> EndpointRunner<A> {
                 protocol,
                 product,
             },
+            (
+                Endpoint::HttpGet {
+                    address,
+                    path,
+                    protocol,
+                    product,
+                },
+                Transport::HttpRpc { .. },
+            ) => Reach::HttpGet {
+                address: *address,
+                path,
+                protocol,
+                product,
+            },
             (Endpoint::WebSocket { address, hello }, Transport::WebSocket) => Reach::WebSocket {
                 address: *address,
                 hello,
@@ -475,6 +563,10 @@ impl<A: AuditVerifier> EndpointRunner<A> {
                 address: *address,
                 path,
                 open,
+            },
+            (Endpoint::PeerLink { address, hello }, Transport::PeerMutualTls) => Reach::PeerLink {
+                address: *address,
+                hello,
             },
             (Endpoint::McpHttp { address }, Transport::McpHttp { path }) => Reach::McpHttp {
                 address: *address,
@@ -560,6 +652,18 @@ fn apply(
             }
             reach.attempt(token, Attempt::Valid, None)
         }
+        Rule::CertificateUnknownAuthority | Rule::CertificateRevoked | Rule::CertificateExpired => {
+            let Some(base_tls) = tls else {
+                return Some(Failure::TlsNotGiven);
+            };
+            let Some((cert, key)) = listener.given_certificates.get(&rule) else {
+                return Some(Failure::CertificateNotGiven);
+            };
+            let presented = base_tls
+                .clone()
+                .with_client_certificate(cert.clone(), key.clone());
+            reach.attempt(token, Attempt::Valid, Some(&presented))
+        }
         Rule::ProbesAnswerStatusOnly => {
             return PROBES
                 .iter()
@@ -629,6 +733,12 @@ enum Reach<'a> {
         protocol: &'a str,
         product: &'a str,
     },
+    HttpGet {
+        address: SocketAddr,
+        path: &'a str,
+        protocol: &'a str,
+        product: &'a str,
+    },
     WebSocket {
         address: SocketAddr,
         hello: &'a Hello,
@@ -638,6 +748,10 @@ enum Reach<'a> {
         address: SocketAddr,
         path: &'a str,
         open: &'a Open,
+    },
+    PeerLink {
+        address: SocketAddr,
+        hello: &'a Map<String, Value>,
     },
     McpHttp {
         address: SocketAddr,
@@ -665,19 +779,7 @@ impl Reach<'_> {
     fn attempt(&self, token: &str, attempt: Attempt<'_>, tls: Option<&ListenerTls>) -> Observed {
         match self {
             Self::JsonRpc { address, hello } => {
-                let message = match attempt {
-                    Attempt::Token(token) => hello.message("hello", token),
-                    Attempt::Given(token) => hello.message("hello", Some(token)),
-                    Attempt::NotHello => hello.message(NOT_HELLO, Some(token)),
-                    Attempt::Valid
-                    | Attempt::TokenInQuery
-                    | Attempt::ForeignHost
-                    | Attempt::ForeignOrigin
-                    | Attempt::NoOrigin
-                    | Attempt::Probe(_)
-                    | Attempt::TokenInCookie => hello.message("hello", Some(token)),
-                };
-                json_rpc::attempt(address, tls, &message)
+                json_rpc_attempt(address, hello, token, attempt, tls)
             }
             Self::WebSocket { address, hello } => websocket_attempt(
                 (*address, tls),
@@ -701,6 +803,7 @@ impl Reach<'_> {
                 &open.message(NOT_OPEN, Some(token)),
                 |answer| answer.get("kind").and_then(Value::as_str) == Some("opened"),
             ),
+            Self::PeerLink { address, hello } => peer_link_attempt(*address, hello, attempt, tls),
             Self::HttpProxy(reach) => reach.attempt(token, attempt, tls),
             Self::Http {
                 address,
@@ -732,6 +835,24 @@ impl Reach<'_> {
                 token,
                 attempt,
             ),
+            Self::HttpGet {
+                address,
+                path,
+                protocol,
+                product,
+            } => http_attempt(
+                (*address, tls),
+                "GET",
+                path,
+                &[
+                    ("Goodfetch-Protocol", protocol),
+                    ("Goodfetch-Product", product),
+                    ("Goodfetch-Form", "catalog"),
+                ],
+                None,
+                token,
+                attempt,
+            ),
             Self::McpHttp { address, path } => http_attempt(
                 (*address, tls),
                 "POST",
@@ -748,6 +869,47 @@ impl Reach<'_> {
             }
         }
     }
+}
+
+fn json_rpc_attempt(
+    address: &ListenerAddress,
+    hello: &Hello,
+    token: &str,
+    attempt: Attempt<'_>,
+    tls: Option<&ListenerTls>,
+) -> Observed {
+    let message = match attempt {
+        Attempt::Token(token) => hello.message("hello", token),
+        Attempt::Given(token) => hello.message("hello", Some(token)),
+        Attempt::NotHello => hello.message(NOT_HELLO, Some(token)),
+        Attempt::Valid
+        | Attempt::TokenInQuery
+        | Attempt::ForeignHost
+        | Attempt::ForeignOrigin
+        | Attempt::NoOrigin
+        | Attempt::Probe(_)
+        | Attempt::TokenInCookie => hello.message("hello", Some(token)),
+    };
+    json_rpc::attempt(address, tls, &message)
+}
+
+fn peer_link_attempt(
+    address: SocketAddr,
+    hello: &Map<String, Value>,
+    attempt: Attempt<'_>,
+    tls: Option<&ListenerTls>,
+) -> Observed {
+    let method = match attempt {
+        Attempt::NotHello => NOT_HELLO,
+        _ => "hello",
+    };
+    let message = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": hello,
+    });
+    json_rpc::attempt(&ListenerAddress::Tcp(address), tls, &message)
 }
 
 fn http_attempt(
@@ -780,7 +942,15 @@ fn http_attempt(
         Attempt::Token(token) => request.bearer = token,
         Attempt::Given(token) => request.bearer = Some(token),
         Attempt::TokenInQuery => {
-            request.target = format!("{protected_path}?access_token={}", percent_encoded(token));
+            let sep = if protected_path.contains('?') {
+                '&'
+            } else {
+                '?'
+            };
+            request.target = format!(
+                "{protected_path}{sep}access_token={}",
+                percent_encoded(token)
+            );
             request.bearer = None;
         }
         Attempt::ForeignHost => request.host = FOREIGN_HOST,

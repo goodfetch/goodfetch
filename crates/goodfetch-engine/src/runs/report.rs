@@ -8,22 +8,30 @@
 //! is the one answered. A live Run's owners record its warnings and why it
 //! did nothing through [`ReportWarnings`], the value a function takes in
 //! place of the Run's handle (ADR 0145).
+//!
+//! Size: one concern, Run report assembly, live report snapshots, warnings,
+//! and redone/usage/masking helpers reading the Run's tables on one connection.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use futures_util::future::BoxFuture;
 use goodfetch_protocol::page::proxy::ProxyKind;
+use goodfetch_protocol::plugin::approvals::Origin;
 use goodfetch_protocol::run::completeness::{FAILED, STOPPED};
+use goodfetch_protocol::run::warning::{NO_TRACE, PLUGIN_FIGURES};
 use goodfetch_protocol::run::{
     AppliedLimit, AxisReason, Checkpoint, Completeness, EndingError, KindUsage, Lifecycle,
-    NothingDone, PluginUsage, ProxyKindBytes, RunId, RunReport, RunUsage, RunWarning, StopReason,
-    UNCERTAIN_EFFECTS, UsageAmount, Verdict,
+    NothingDone, PluginConfinement, PluginForm, PluginRun, PluginStreamUsage, PluginUnitUsage,
+    PluginUsage, ProxyKindBytes, RedoneReport, RunId, RunKind, RunReport, RunUsage, RunWarning,
+    StopReason, UNCERTAIN_EFFECTS, UsageAmount, Verdict,
 };
 use goodfetch_protocol::settings::{ExplainedSetting, WeakenedSetting};
 use goodfetch_protocol::usage::{
-    BROWSER_TIME, CACHE_HITS, MODEL_CALLS, MODEL_TOKENS, PAID_SOLVES, PLUGIN_CALLS, PLUGIN_TIME,
-    PROXY_BYTES, REQUESTS,
+    BROWSER_TIME, CACHE_HITS, MODEL_CALLS, MODEL_TOKENS, PAID_SOLVES, PLUGIN_CALLS,
+    PLUGIN_STREAM_BYTES, PLUGIN_STREAM_TIME, PLUGIN_TIME, PLUGIN_UNITS, PROXY_BYTES, REQUESTS,
 };
 use rusqlite::{Connection, OptionalExtension as _};
 
@@ -34,6 +42,11 @@ use crate::run_state::{RunState, RunStateError, Syncing};
 /// The Usage kind of Paid fetches, which only Foxhound charges (ADR 0045),
 /// named here since every Run's report carries them (ADR 0101).
 const PAID_FETCH: &str = "paid_fetch";
+
+/// The Verdict reason code when a Run's end could not be written to its run
+/// state (for a non-storage error), so state-dependent checks were not read
+/// (ADR 0029, issue 2549).
+pub(super) const END_NOT_WRITTEN: &str = "end_not_written";
 
 /// What an area adds to a Run's report when the Run ends (ADR 0102), such
 /// as a crawl's `requests` and `records`, the Plan's report or the Plugins
@@ -49,11 +62,35 @@ pub trait ReportPart: Send + Sync {
     /// When the Run's state cannot be read: the report then goes without
     /// this part, and the failure is logged.
     fn fill(&self, connection: &Connection, report: &mut RunReport) -> rusqlite::Result<()>;
+
+    /// Applies any Verdict rule that depends only on the end facts (such as
+    /// `weakened`) when the Run's end could not be written and its state was
+    /// not read (ADR 0029, issue 2549).
+    fn fill_without_state(&self, _kind: RunKind, _report: &mut RunReport) {}
+}
+
+/// What an area adds to `config.explain` for a live Run (ADR 0103), such
+/// as marking inherited Sinks that are inactive for the Run: given through
+/// its composition value, it reads the Run's committed state on
+/// `connection` and updates `explanation`.
+pub trait ExplainPart: Send + Sync {
+    /// Updates `explanation` from the live Run's `connection`.
+    ///
+    /// # Errors
+    ///
+    /// When the Run's state cannot be read: the explanation then goes
+    /// without this part, and the failure is logged.
+    fn fill(
+        &self,
+        connection: &Connection,
+        explanation: &mut goodfetch_protocol::settings::SettingsExplanation,
+    ) -> rusqlite::Result<()>;
 }
 
 /// What the engine knows of a Run's end beside its state.
 pub(super) struct EndFacts {
     pub(super) run_id: RunId,
+    pub(super) kind: RunKind,
     pub(super) lifecycle: Lifecycle,
     pub(super) stop_reason: Option<StopReason>,
     pub(super) started_at: SystemTime,
@@ -67,9 +104,33 @@ pub(super) struct EndFacts {
     /// Why a `finished` Run's driver found its results short of its scope,
     /// if it did (ADRs 0093, 0118 and 0120).
     pub(super) finished: Vec<CompletenessReason>,
+    /// The trace folder if the Run's trace stopped for `critical` storage
+    /// (ADRs 0031 and 0122), guaranteeing the `"no_trace"` warning is present
+    /// even if the background warning task raced with the Run's end.
+    pub(super) no_trace_folder: Option<String>,
     /// Set to `Some("replay")` when the Run used `cache.mode: replay`
     /// (ADR 0046); `None` otherwise.
     pub(super) cache_mode: Option<String>,
+}
+
+/// The report answered when a Run's end could not be written to its run state
+/// for a non-storage reason (ADR 0029, issue 2549): runs each part's fact-only
+/// Verdict rules without reading run state, and never claims `verified`
+/// because state-dependent Verdict checks (such as uncertain Effects) were
+/// not read.
+pub(super) fn unwritten(facts: &EndFacts, parts: &[Arc<dyn ReportPart>]) -> RunReport {
+    let mut report = facts.bare();
+    for part in parts {
+        part.fill_without_state(facts.kind, &mut report);
+    }
+    report.needs_review(AxisReason {
+        code: END_NOT_WRITTEN.to_owned(),
+        message: "The Run's end was not written to its run state, so its state was not read to verify the Verdict."
+            .to_owned(),
+        count: None,
+        call_id: None,
+    });
+    report
 }
 
 /// The report of a Run that ended as `ended` says, from its state on
@@ -87,7 +148,37 @@ pub(super) fn assemble(
     let mut report = facts.bare();
     report.usage = usage;
     report.warnings = warnings(connection)?;
+    if let Some(folder) = &facts.no_trace_folder
+        && !report.warnings.iter().any(|warning| {
+            warning.code == NO_TRACE && warning.folder.as_deref() == Some(folder.as_str())
+        })
+    {
+        report.warnings.push(RunWarning {
+            code: NO_TRACE.to_owned(),
+            message: format!(
+                "The Run trace in `{folder}` stopped at the `critical` storage level (no trace)."
+            ),
+            sessions: Vec::new(),
+            folder: Some(folder.clone()),
+        });
+    }
     report.nothing_done = nothing_done(connection)?;
+    report.redone = redone(connection)?;
+    report.clean_up_rules = crate::run_state::run_row::clean_up_rules_report(connection)?;
+    report.plugins = run_plugins(connection)?;
+    if !report.usage.plugin_units.is_empty()
+        && !report
+            .warnings
+            .iter()
+            .any(|warning| warning.code == PLUGIN_FIGURES)
+    {
+        report.warnings.push(RunWarning {
+            code: PLUGIN_FIGURES.to_owned(),
+            message: "Usage figures come from a Plugin.".to_owned(),
+            sessions: Vec::new(),
+            folder: None,
+        });
+    }
     for part in parts {
         if let Err(error) = part.fill(connection, &mut report) {
             tracing::warn!(%error, run_id = %report.run_id, "a part of the Run's report could not be read; the report goes without it");
@@ -105,6 +196,105 @@ pub(super) fn assemble(
         });
     }
     Ok(report)
+}
+
+/// Reads a snapshot of a Run's report from its committed state without ending
+/// it, or returns its stored report if it already ended (ADR 0139).
+///
+/// # Errors
+///
+/// When the Run's state cannot be read or decoded.
+pub(super) fn snapshot(
+    connection: &Connection,
+    run_id: RunId,
+    now: SystemTime,
+    checkpoint: Option<Checkpoint>,
+    limits: Vec<AppliedLimit>,
+    parts: &[Arc<dyn ReportPart>],
+    masks: &Masks,
+) -> rusqlite::Result<Option<RunReport>> {
+    let row = connection
+        .prepare_cached(
+            "SELECT kind, lifecycle, stop_reason, started_at, policy_version, weakened, report FROM run",
+        )?
+        .query_row([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, crate::StoredTime>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })
+        .optional()?;
+    let Some((
+        kind_raw,
+        lifecycle_raw,
+        stop_reason_raw,
+        crate::StoredTime(started_at),
+        policy_version,
+        weakened_raw,
+        stored_report,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    if let Some(stored) = stored_report {
+        let report: RunReport = serde_json::from_str(&stored).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        return Ok(Some(report));
+    }
+    let kind: RunKind = serde_json::from_str(&format!("\"{kind_raw}\"")).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let lifecycle: Lifecycle =
+        serde_json::from_str(&format!("\"{lifecycle_raw}\"")).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+    let stop_reason: Option<StopReason> = stop_reason_raw
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+    let weakened: Vec<WeakenedSetting> = serde_json::from_str(&weakened_raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let facts = EndFacts {
+        run_id,
+        kind,
+        lifecycle,
+        stop_reason,
+        started_at,
+        ended_at: now,
+        policy_version,
+        weakened,
+        settings: None,
+        checkpoint,
+        limits,
+        error: None,
+        finished: Vec::new(),
+        no_trace_folder: None,
+        cache_mode: None,
+    };
+    let report = assemble(connection, &facts, parts)?;
+    Ok(masked_if_live(report, masks))
 }
 
 impl EndFacts {
@@ -134,11 +324,13 @@ impl EndFacts {
             plugins: None,
             warnings: Vec::new(),
             recording: None,
+            clean_up_rules: None,
             cache_mode: self.cache_mode.clone(),
             checkpoint: self.checkpoint.clone(),
             nothing_done: None,
             uncertain_effects: None,
             error: self.error.clone(),
+            redone: None,
             kind_parts: serde_json::Map::new(),
         }
     }
@@ -222,6 +414,9 @@ fn stopped_for(reason: &StopReason) -> String {
             "a Limit on {} {} this engine cannot evaluate covered it",
             limit.scope.kind, limit.usage_kind
         ),
+        StopReason::LeadUnreachable => {
+            "the Daemon group's Lead Daemon could not be reached for a new Slice".to_owned()
+        }
         StopReason::EngineLost => "its engine was lost".to_owned(),
         StopReason::EnginePanicked => "its engine stopped on a bug".to_owned(),
         StopReason::Resources { resource, .. } => match resource {
@@ -259,6 +454,8 @@ pub(super) fn usage(
             .and_then(|mut cached| cached.query_row([], |row| row.get(0)))?,
         proxy_bytes_by_kind: proxy_bytes_by_kind(connection)?,
         plugins: plugins(connection)?,
+        plugin_units: plugin_units(connection)?,
+        plugin_streams: plugin_streams(connection)?,
         ..RunUsage::default()
     };
     let mut statement = connection.prepare_cached(
@@ -288,8 +485,9 @@ pub(super) fn usage(
             (CACHE_HITS, None) => usage.cache_hits = amount,
             (PAID_SOLVES, currency) => usage.paid_solves.push(UsageAmount { currency, amount }),
             (PAID_FETCH, currency) => usage.paid_fetches.push(UsageAmount { currency, amount }),
-            // `plugins` holds them, by implementation.
-            (PLUGIN_CALLS | PLUGIN_TIME, None) => {}
+            // `plugins`, `plugin_units` and `plugin_streams` hold them.
+            (PLUGIN_CALLS | PLUGIN_TIME | PLUGIN_STREAM_BYTES | PLUGIN_STREAM_TIME, None)
+            | (PLUGIN_UNITS, _) => {}
             (_, currency) => usage.other.push(KindUsage {
                 usage_kind,
                 currency,
@@ -365,6 +563,94 @@ fn plugins(connection: &Connection) -> rusqlite::Result<Vec<PluginUsage>> {
     Ok(plugins)
 }
 
+/// Opaque stream bytes and duration per destination (`host:port`), in
+/// destination order: the parts of `plugin_stream_bytes` and
+/// `plugin_stream_time` (ADR 0033, issue 833).
+fn plugin_streams(connection: &Connection) -> rusqlite::Result<Vec<PluginStreamUsage>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT part, usage_kind, amount FROM usage_parts WHERE usage_kind IN (?1, ?2) ORDER BY part",
+    )?;
+    let parts = statement.query_map([PLUGIN_STREAM_BYTES, PLUGIN_STREAM_TIME], |row| {
+        let amount: i64 = row.get(2)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            u64::try_from(amount).unwrap_or(0),
+        ))
+    })?;
+    let mut streams: Vec<PluginStreamUsage> = Vec::new();
+    for part in parts {
+        let (destination, usage_kind, amount) = part?;
+        if streams
+            .last()
+            .is_none_or(|last| last.destination != destination)
+        {
+            streams.push(PluginStreamUsage {
+                destination,
+                bytes: 0,
+                time: 0,
+            });
+        }
+        let usage = streams
+            .last_mut()
+            .expect("invariant: the destination's entry is the last");
+        if usage_kind == PLUGIN_STREAM_BYTES {
+            usage.bytes = amount;
+        } else {
+            usage.time = amount;
+        }
+    }
+    Ok(streams)
+}
+
+/// What the Run used of each Plugin's declared spend units, in Plugin then
+/// unit order: the parts of `plugin_units`.
+fn plugin_units(connection: &Connection) -> rusqlite::Result<Vec<PluginUnitUsage>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT part, amount FROM usage_parts WHERE usage_kind = ?1 ORDER BY part",
+    )?;
+    let rows = statement.query_map([PLUGIN_UNITS], |row| {
+        let amount: i64 = row.get(1)?;
+        Ok((row.get::<_, String>(0)?, u64::try_from(amount).unwrap_or(0)))
+    })?;
+    let mut by_key: BTreeMap<(String, String), (u64, Option<UsageAmount>)> = BTreeMap::new();
+    for row in rows {
+        let (part, amount) = row?;
+        if let Some(rest) = part.strip_prefix("qty:")
+            && let Some((plugin, unit)) = rest.split_once(':')
+        {
+            let entry = by_key
+                .entry((plugin.to_owned(), unit.to_owned()))
+                .or_insert((0, None));
+            entry.0 = entry.0.saturating_add(amount);
+        } else if let Some(rest) = part.strip_prefix("price:")
+            && let Some((plugin, rest)) = rest.split_once(':')
+            && let Some((currency, unit)) = rest.split_once(':')
+        {
+            let entry = by_key
+                .entry((plugin.to_owned(), unit.to_owned()))
+                .or_insert((0, None));
+            entry.1 = Some(UsageAmount {
+                currency: Some(currency.to_owned()),
+                amount,
+            });
+        }
+    }
+    Ok(by_key
+        .into_iter()
+        .filter(|(_, (quantity, price))| {
+            *quantity > 0 || price.as_ref().is_some_and(|priced| priced.amount > 0)
+        })
+        .map(|((plugin, unit), (quantity, price))| PluginUnitUsage {
+            plugin,
+            unit,
+            quantity,
+            price,
+            from_plugin: true,
+        })
+        .collect())
+}
+
 /// Adds `delta` to what the Run used of `part` of `usage_kind`.
 ///
 /// # Errors
@@ -405,26 +691,31 @@ pub(super) fn count(
     Ok(())
 }
 
-/// `report` with every value a Run resolved masked, as what the engine
-/// keeps: its error, its warnings and every other text of it. A report
-/// whose masked form no longer reads as one, which no value of a Run
-/// should cause, keeps its texts but its error's and warnings'.
-pub(super) fn masked(report: RunReport, masks: &Masks) -> RunReport {
+/// As [`masked`], returning `None` without panicking if an earlier panic
+/// interrupted `masks` (ADR 0148), so engine shutdown never emits an unmasked
+/// report or panics while stopping Runs.
+pub(super) fn masked_if_live(report: RunReport, masks: &Masks) -> Option<RunReport> {
     let Ok(mut value) = serde_json::to_value(&report) else {
-        return report;
+        return (!masks.is_interrupted()).then_some(report);
     };
     let unmasked = value.clone();
-    masks.apply_value(&mut value, Scope::Kept);
-    if value == unmasked {
-        return report;
+    if !masks.apply_value_if_live(&mut value, Scope::Kept) {
+        return None;
     }
-    serde_json::from_value(value).unwrap_or_else(|_| {
+    if value == unmasked {
+        return Some(report);
+    }
+    if let Ok(masked) = serde_json::from_value(value) {
+        Some(masked)
+    } else {
         let mut report = report;
         for warning in &mut report.warnings {
-            warning.message = masks.apply(&warning.message, Scope::Kept).into_owned();
+            warning.message = masks
+                .apply_if_live(&warning.message, Scope::Kept)?
+                .into_owned();
         }
-        report
-    })
+        Some(report)
+    }
 }
 
 /// A live Run's warnings for its report, and the record of why it did
@@ -504,6 +795,34 @@ impl ReportWarnings {
             .await
     }
 
+    /// Hands `warning` over as [`ReportWarnings::warn_once`] does, skipping
+    /// the write without panicking if the engine's masks were interrupted
+    /// (ADR 0148). Used when the engine's registry stops live Runs on a shared
+    /// part's panic.
+    pub(super) async fn warn_once_if_masks_live(
+        &self,
+        mut warning: RunWarning,
+    ) -> Result<(), RunStateError> {
+        let Some(masked) = self
+            .mask
+            .masks()
+            .apply_if_live(&warning.message, Scope::Kept)
+        else {
+            return Ok(());
+        };
+        if let Cow::Owned(message) = masked {
+            warning.message = message;
+        }
+        self.state
+            .write_with(Syncing::Required, move |connection| {
+                if warned(connection, &warning.code, warning.folder.as_deref())? {
+                    return Ok(());
+                }
+                warn(connection, &warning)
+            })
+            .await
+    }
+
     async fn warn_once_with(
         &self,
         syncing: Syncing,
@@ -534,6 +853,25 @@ impl ReportWarnings {
     pub async fn nothing_done(&self, nothing_done: NothingDone) -> Result<(), RunStateError> {
         self.state
             .write(move |connection| record_nothing_done(connection, &nothing_done))
+            .await
+    }
+
+    /// Adds `more` to how much work this resumed Run redid (ADRs 0122 and
+    /// 0142), persisted in run state so its final report states the total.
+    ///
+    /// # Errors
+    ///
+    /// When its run state cannot be written.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after the write was queued still writes it.
+    pub async fn record_redone(&self, more: RedoneReport) -> Result<(), RunStateError> {
+        if more.is_empty() {
+            return Ok(());
+        }
+        self.state
+            .write(move |connection| add_redone(connection, more))
             .await
     }
 }
@@ -608,4 +946,193 @@ fn nothing_done(connection: &Connection) -> rusqlite::Result<Option<NothingDone>
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
     })
     .transpose()
+}
+
+pub(super) fn add_redone(connection: &Connection, more: RedoneReport) -> rusqlite::Result<()> {
+    if more.is_empty() {
+        return Ok(());
+    }
+    let existing = redone(connection)?.unwrap_or_default();
+    let combined = RedoneReport {
+        attempts: existing.attempts.saturating_add(more.attempts),
+        batch_writes: existing.batch_writes.saturating_add(more.batch_writes),
+    };
+    let text = serde_json::to_string(&combined).expect("invariant: `redone` encodes");
+    connection
+        .prepare_cached("UPDATE run SET redone = ?1")
+        .and_then(|mut cached| cached.execute([text]))?;
+    Ok(())
+}
+
+fn redone(connection: &Connection) -> rusqlite::Result<Option<RedoneReport>> {
+    let text: Option<String> = connection
+        .prepare_cached("SELECT redone FROM run")
+        .and_then(|mut cached| cached.query_row([], |row| row.get(0)))
+        .optional()?
+        .flatten();
+    text.map(|text| {
+        serde_json::from_str::<RedoneReport>(&text)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+    })
+    .transpose()
+    .map(|opt| opt.filter(|r| !r.is_empty()))
+}
+
+/// Records a Plugin or SDK handler that ran in the Run's `run_plugins` table
+/// (ADRs 0016, 0033 and 0104).
+fn record_plugin(connection: &Connection, plugin: &PluginRun) -> rusqlite::Result<()> {
+    let missing = serde_json::to_string(&plugin.confinement_missing)
+        .expect("invariant: confinement_missing encodes");
+    let origin = plugin.origin.map(Origin::as_str);
+    connection
+        .prepare_cached(
+            "INSERT OR REPLACE INTO run_plugins \
+             (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .and_then(|mut cached| {
+            cached.execute((
+                &plugin.name,
+                plugin.form.as_str(),
+                &plugin.kind,
+                origin,
+                &plugin.digest,
+                &plugin.network_level,
+                plugin.confinement.as_str(),
+                missing,
+            ))
+        })?;
+    Ok(())
+}
+
+/// Every Plugin recorded in the Run's `run_plugins` table, in name order;
+/// `None` when none ran.
+pub(super) fn run_plugins(connection: &Connection) -> rusqlite::Result<Option<Vec<PluginRun>>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT name, form, kind, origin, digest, network_level, confinement, confinement_missing \
+         FROM run_plugins ORDER BY name",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            let form: String = row.get(1)?;
+            let kind: Option<String> = row.get(2)?;
+            let origin: Option<String> = row.get(3)?;
+            let confinement: String = row.get(6)?;
+            let missing: String = row.get(7)?;
+            Ok(PluginRun {
+                name: row.get(0)?,
+                form: PluginForm::from_stored(&form),
+                kind,
+                origin: origin.as_deref().and_then(Origin::from_stored),
+                digest: row.get(4)?,
+                network_level: row.get(5)?,
+                confinement: PluginConfinement::from_stored(&confinement),
+                confinement_missing: serde_json::from_str(&missing)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((!rows.is_empty()).then_some(rows))
+}
+
+/// Records an accepted third-party Plugin digest change in the Run's state
+/// and updates `run_plugins` to the accepted digest (ADR 0033).
+pub(super) fn record_plugin_change_acceptance(
+    connection: &Connection,
+    run_epoch: u64,
+    plugin: &str,
+    previous_digest: &str,
+    new_digest: Option<&str>,
+    accepted_at: &str,
+) -> rusqlite::Result<()> {
+    let epoch = i64::try_from(run_epoch).unwrap_or(i64::MAX);
+    connection
+        .prepare_cached(
+            "INSERT OR REPLACE INTO plugin_change_acceptances \
+             (run_epoch, plugin, previous_digest, new_digest, accepted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .and_then(|mut cached| {
+            cached.execute((epoch, plugin, previous_digest, new_digest, accepted_at))
+        })?;
+    connection
+        .prepare_cached("UPDATE run_plugins SET digest = ?1 WHERE name = ?2")
+        .and_then(|mut cached| cached.execute((new_digest, plugin)))?;
+    Ok(())
+}
+
+/// Persists started Plugins into a live Run's [`RunState`] so
+/// `RunReport::plugins` lists them when the Run ends (ADRs 0016 and 0033).
+pub(super) struct RunPluginRecorder {
+    state: RunState,
+}
+
+impl RunPluginRecorder {
+    /// A recorder writing to `state`.
+    pub(super) fn new(state: RunState) -> Arc<Self> {
+        Arc::new(Self { state })
+    }
+}
+
+impl crate::plugin_kinds::run_plugins::PluginRunRecorder for RunPluginRecorder {
+    fn record(&self, plugin: PluginRun) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Err(error) = self
+                .state
+                .write(move |connection| record_plugin(connection, &plugin))
+                .await
+            {
+                tracing::warn!(%error, "could not record started Plugin in run state");
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::plugin::approvals::Origin;
+    use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginRun};
+
+    use super::{record_plugin, run_plugins};
+
+    /// Recording a Plugin at `direct` in `run_plugins` populates
+    /// `RunReport::plugins` in name order when the Run report is assembled.
+    ///
+    /// Covers: story:7-56, story:7-25
+    #[test]
+    fn recorded_direct_plugin_appears_in_run_report_plugins() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE run_plugins (
+                    name TEXT NOT NULL PRIMARY KEY,
+                    form TEXT NOT NULL DEFAULT 'process',
+                    kind TEXT,
+                    origin TEXT,
+                    digest TEXT,
+                    network_level TEXT NOT NULL,
+                    confinement TEXT NOT NULL DEFAULT 'full',
+                    confinement_missing TEXT NOT NULL DEFAULT '[]'
+                ) STRICT",
+            )
+            .unwrap();
+        assert_eq!(run_plugins(&connection).unwrap(), None);
+
+        let direct = PluginRun {
+            name: "pager".to_owned(),
+            form: PluginForm::Process,
+            kind: None,
+            origin: Some(Origin::ThirdParty),
+            digest: Some(
+                "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+                    .to_owned(),
+            ),
+            network_level: "direct".to_owned(),
+            confinement: PluginConfinement::Full,
+            confinement_missing: Vec::new(),
+        };
+        record_plugin(&connection, &direct).unwrap();
+
+        assert_eq!(run_plugins(&connection).unwrap(), Some(vec![direct]));
+    }
 }

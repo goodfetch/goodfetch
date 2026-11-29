@@ -2,13 +2,11 @@
 //! name the call, a streaming call's sends under the credits its Client
 //! grants, and the input a call takes, bounded by the room its handler
 //! declares.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a poll cannot await: one Mutex guards a call's input receiver, held only while one poll of it runs, with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
-)]
 
-use std::io::Read as _;
-use std::sync::{Mutex, PoisonError};
+use std::io::{Read as _, Write as _};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, RequestId};
 use goodfetch_protocol::page::{CHUNK, CHUNK_BYTES, Chunk};
@@ -21,19 +19,121 @@ use crate::events::Credits;
 use crate::tasks::TaskOwner;
 use crate::wire::{Line, Received, notification_line};
 
+/// Buffers a single HTTP `GET /v1/runs/<run>/datasets/<dataset>/records`
+/// response straight into JSON bytes as `run.records` emits each Record once
+/// (ADR 0140's E1: one encode per Record, zero intermediate `Value` copies).
+#[derive(Clone)]
+pub(crate) struct RecordsCollector {
+    inner: Arc<Mutex<RecordsBuffer>>,
+}
+
+struct RecordsBuffer {
+    bytes: Vec<u8>,
+    from: u64,
+    count: u64,
+    last: u64,
+    max_records: u64,
+    next: Option<u64>,
+    error: Option<String>,
+}
+
+impl RecordsCollector {
+    /// Starts a JSON object `{"dataset":…,"from":…,"records":[` ready for up to
+    /// `max_records` Records.
+    pub(crate) fn new(dataset: &str, from: u64, max_records: u64) -> Self {
+        let mut bytes = Vec::with_capacity(256);
+        bytes.extend_from_slice(b"{\"dataset\":");
+        let _ = serde_json::to_writer(&mut bytes, dataset);
+        let _ = write!(bytes, ",\"from\":{from},\"records\":[");
+        Self {
+            inner: Arc::new(Mutex::new(RecordsBuffer {
+                bytes,
+                from,
+                count: 0,
+                last: 0,
+                max_records,
+                next: None,
+                error: None,
+            })),
+        }
+    }
+
+    /// Encodes `record` (numbered `number`) once straight into the JSON array
+    /// bytes; once `max_records` have been written, records `number` as `next`
+    /// without encoding it and returns `false` so `run.records` stops reading.
+    fn push(&self, number: u64, record: &impl Serialize) -> bool {
+        let mut guard = self.inner.lock();
+        if guard.count >= guard.max_records {
+            guard.next = Some(number);
+            return false;
+        }
+        if guard.count > 0 {
+            guard.bytes.push(b',');
+        }
+        if let Err(error) = serde_json::to_writer(&mut guard.bytes, record) {
+            guard.error = Some(error.to_string());
+            return false;
+        }
+        guard.count += 1;
+        guard.last = number;
+        true
+    }
+
+    /// Closes the JSON response object with `"to"` and `"next"`, returning the
+    /// encoded bytes.
+    pub(crate) fn finish(self, requested_to: Option<u64>) -> Result<Vec<u8>, String> {
+        let mut guard = self.inner.lock();
+        if let Some(error) = guard.error.take() {
+            return Err(error);
+        }
+        let to = if guard.count > 0 {
+            guard.last
+        } else {
+            requested_to.unwrap_or_else(|| guard.from.saturating_sub(1))
+        };
+        let next = guard.next;
+        let _ = write!(guard.bytes, "],\"to\":{to},\"next\":");
+        match next {
+            Some(next) => {
+                let _ = write!(guard.bytes, "{next}}}");
+            }
+            None => guard.bytes.extend_from_slice(b"null}"),
+        }
+        Ok(std::mem::take(&mut guard.bytes))
+    }
+}
+
+#[derive(Clone)]
+enum NotifierSink {
+    Lines(mpsc::Sender<Line>),
+    Records(RecordsCollector),
+}
+
 /// The way back to a call's Client: the notifications that name the call,
 /// written as lines on its Connection's writer, each encoded once.
 #[derive(Clone)]
 pub(crate) struct CallNotifier {
     id: RequestId,
-    outgoing: mpsc::Sender<Line>,
+    sink: NotifierSink,
 }
 
 impl CallNotifier {
     /// The notifier of the call `id`, on the Connection's writer
     /// `outgoing`.
     pub(crate) fn new(id: RequestId, outgoing: mpsc::Sender<Line>) -> Self {
-        Self { id, outgoing }
+        Self {
+            id,
+            sink: NotifierSink::Lines(outgoing),
+        }
+    }
+
+    /// A notifier that encodes streamed Records directly into an HTTP Records
+    /// response buffer (ADR 0027; ADR 0140's E1).
+    pub(crate) fn for_records(id: RequestId, collector: RecordsCollector) -> Self {
+        Self {
+            id,
+            sink: NotifierSink::Records(collector),
+        }
     }
 
     /// The notification `method` with `params` to the Client; `false` once
@@ -46,8 +146,17 @@ impl CallNotifier {
 
     /// `line` to the Client; `false` once the Connection's writer is gone.
     async fn send(&self, line: Line) -> bool {
-        self.outgoing.send(line).await.is_ok()
+        match &self.sink {
+            NotifierSink::Lines(outgoing) => outgoing.send(line).await.is_ok(),
+            NotifierSink::Records(_) => false,
+        }
     }
+}
+
+#[derive(Serialize)]
+struct RecordEnvelope<'a, R: Serialize + ?Sized> {
+    id: &'a RequestId,
+    record: &'a R,
 }
 
 /// What a streaming call sends its notifications with: the credits its
@@ -92,6 +201,37 @@ impl CallStream {
     /// the line.
     pub async fn notify(&self, method: &str, params: &impl Serialize) -> bool {
         self.notifier.notify(method, params).await
+    }
+
+    /// Sends one committed Record numbered `number` over `method` (such as
+    /// `$/record`), either as a JSON-RPC notification on a streaming Connection
+    /// or encoded once straight into an HTTP Records response buffer (ADR 0027;
+    /// ADR 0140's E1). Returns `false` once the consumer stops taking Records.
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`CallStream::notify`]'s.
+    pub async fn notify_record<R: Serialize>(&self, method: &str, number: u64, record: &R) -> bool {
+        match &self.notifier.sink {
+            NotifierSink::Lines(outgoing) => outgoing
+                .send(Line::from(notification_line(
+                    method,
+                    &RecordEnvelope {
+                        id: &self.notifier.id,
+                        record,
+                    },
+                )))
+                .await
+                .is_ok(),
+            NotifierSink::Records(collector) => collector.push(number, record),
+        }
+    }
+
+    /// Whether this stream answers a single-shot HTTP snapshot rather than
+    /// following a live Run for future commits.
+    #[must_use]
+    pub fn is_snapshot(&self) -> bool {
+        matches!(self.notifier.sink, NotifierSink::Records(_))
     }
 
     /// As [`CallStream::notify`], for `params` that carry events, each
@@ -279,13 +419,7 @@ impl CallInput {
         if self.overflowed.is_cancelled() {
             return Err(self.overflow());
         }
-        let next = std::future::poll_fn(|context| {
-            self.incoming
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .poll_recv(context)
-        })
-        .await;
+        let next = std::future::poll_fn(|context| self.incoming.lock().poll_recv(context)).await;
         match next {
             Some(params) => Ok(Some(params)),
             None if self.overflowed.is_cancelled() => Err(self.overflow()),

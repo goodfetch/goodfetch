@@ -273,7 +273,7 @@ impl Run {
         )
     }
 
-    /// Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. The wait is bounded by `timeout.close`, or the call's `timeout`: past it, the call fails with `deadline_exceeded` and the Run still stops at its next safe point. A Run that ended `failed` fails the call as `run.finish` does.
+    /// Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
@@ -1967,8 +1967,8 @@ impl CdpSession {
 
 impl<T> crate::Call<T, ::goodfetch_protocol::checkpoint::RunMigrateParams> {
     /// Where to write the Checkpoint the Run is resumed from, a path on the
-    /// engine's machine; by default where the engine keeps the Run's
-    /// Checkpoints, its own folder.
+    /// engine's machine or an object-storage URL (`s3://`, `gs://`, `az://`);
+    /// by default where the engine keeps the Run's Checkpoints, its own folder.
     pub fn location(self, location: impl Into<String>) -> Self {
         self.edit(move |request| request.location = Some(location.into()))
     }

@@ -11,7 +11,7 @@ import {
   type ErrorIdentity,
   type ErrorLimit,
 } from "../goodfetch-error.ts";
-import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateInvalidDetails, CheckpointBehindDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookFailedDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
+import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateInvalidDetails, CheckpointBehindDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
 import { collieWire } from "./wire.ts";
 
 export {
@@ -208,6 +208,15 @@ export class ArtifactUnavailableOfflineError extends RefusedError<"artifact_unav
 }
 
 /**
+ * The Daemon at the Lead Daemon's address presented no certificate authority whose public key has the SHA-256 that `group join` pins, so the Daemon sent it nothing: the address leads elsewhere, or the key was copied wrong. Take the key `group token` answers on the Lead Daemon.
+ */
+export class AuthorityKeyMismatchError extends RefusedError<"authority_key_mismatch"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "AuthorityKeyMismatchError", code: "authority_key_mismatch", group: "refused", retryable: false });
+  }
+}
+
+/**
  * The site refused the document a navigation reached with a Block cause the engine cannot get past, such as a rate limit, an IP block or a challenge: raised by the call that waited for that navigation, or else by the page's next call. The Session stays open with its cookies, never replaced, and nothing waits on the site's `Retry-After`: the program decides whether to wait, open another Session or pause for a person. The details name the cause, the URL, the status and `retry_after`, the time the site asked for or `null`.
  */
 export class BlockedError extends PageError<"blocked"> {
@@ -280,7 +289,7 @@ export class BorrowRequiresCDPError extends ProgramError<"borrow_requires_cdp"> 
 }
 
 /**
- * The browser is already borrowed by another live Run; wait for that Run to finish or import cookies via `installed_browser` or `state_file` (ADR 0056).
+ * A Borrowed browser serves one Run at a time and cannot be shared across a second Run or across multiple Partitions of a Partitioned crawl.
  */
 export class BrowserBorrowedError extends RefusedError<"browser_borrowed"> {
   constructor(message: string, fields: ErrorFields = {}) {
@@ -355,7 +364,7 @@ export class BrowserNotInstalledError extends UnavailableError<"browser_not_inst
 }
 
 /**
- * Chromium's sandbox cannot start on this host, so the engine launches no browser. `environment` names what refuses it (Docker's or containerd's default seccomp profile, Kubernetes' `RuntimeDefault`, Ubuntu's AppArmor restriction on unprivileged user namespaces, or `unknown` for a refusal the probe does not recognise, which the message names), and `fix` the fix; an Operator policy may instead switch `security.browser_sandbox` off, which the run reports.
+ * Chromium's sandbox cannot start on this host, so the engine launches no browser. `environment` names what refuses it (WSL1, Docker's or containerd's default seccomp profile, Kubernetes' `RuntimeDefault`, Ubuntu's AppArmor restriction on unprivileged user namespaces, or `unknown` for a refusal the probe does not recognise, which the message names), and `fix` the fix; an Operator policy may instead switch `security.browser_sandbox` off, which the run reports.
  */
 export class BrowserSandboxUnavailableError extends UnavailableError<"browser_sandbox_unavailable"> {
   /**
@@ -552,8 +561,15 @@ export class ClosedError extends ProgramError<"closed"> {
  * The host cannot confine the Plugin as it must run: it has no seccomp at all (WSL1), or neither user namespaces nor Landlock ABI 6 (a container under Docker's default seccomp profile on a kernel before 6.12), or it cannot provide the network level the Plugin's manifest declares, which is never silently weakened. A third-party Plugin is always refused; a first-party one, shipped in the engine's own release, too, unless the Operator policy's `plugins.<name>.reduced_confinement` lets it run with the confinement the host offers. A Bridge Sink is refused with it under a container runtime that runs as root.
  */
 export class ConfinementUnavailableError extends RefusedError<"confinement_unavailable"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<ConfinementUnavailableDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ConfinementUnavailableError", code: "confinement_unavailable", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<ConfinementUnavailableDetails>(fields.details, ["environment"]);
   }
 }
 
@@ -815,7 +831,7 @@ export class ExecutableBlockedBySmartAppControlError extends RefusedError<"execu
 }
 
 /**
- * The Extractor `content.extractor` names answered `extract.content` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ title, text, markdown, metadata }`, or an Error code the catalog does not know. Its text is logged, never returned. The details name the Extractor and the page's URL. Fix the Extractor, or set `content.extractor` to a built-in one.
+ * The Extractor `content.extractor` names raised an exception or answered `extract.content` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ title, text, markdown, metadata }`, or an Error code the catalog does not know. For a process Plugin, its text is logged, never returned. The details name the Extractor and the page's URL, and for an SDK handler its `handler` and the exception's type, message and stack. Fix the Extractor, or set `content.extractor` to a built-in one.
  */
 export class ExtractHandlerFailedError extends ProgramError<"extract_handler_failed"> {
   /**
@@ -826,7 +842,7 @@ export class ExtractHandlerFailedError extends ProgramError<"extract_handler_fai
 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ExtractHandlerFailedError", code: "extract_handler_failed", group: "program", retryable: false });
-    this.typedDetails = detailsOf<ExtractHandlerFailedDetails>(fields.details, ["extractor"]);
+    this.typedDetails = detailsOf<ExtractHandlerFailedDetails>(fields.details, ["extractor"], { path: { type: "ExtractHandlerFailedDetails" }, types: collieWire.types });
   }
 }
 
@@ -879,6 +895,51 @@ export class FormatVersionUnsupportedError extends UnavailableError<"format_vers
 }
 
 /**
+ * This Daemon belongs to a Daemon group already, so `group init` forms no other: a Daemon forms or joins one group, and stays in it until it leaves.
+ */
+export class GroupExistsError extends RefusedError<"group_exists"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "GroupExistsError", code: "group_exists", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * Nothing answered at the Lead Daemon's peer address, or the peer link closed before its answer: check the address and that the Lead Daemon runs, then try again.
+ */
+export class GroupLeadUnreachableError extends UnavailableError<"group_lead_unreachable"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "GroupLeadUnreachableError", code: "group_lead_unreachable", group: "unavailable", retryable: true });
+  }
+}
+
+/**
+ * The Daemon group has a Group member of this name already, so the Daemon joins under another. The join token stays valid for it.
+ */
+export class GroupMemberExistsError extends RefusedError<"group_member_exists"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "GroupMemberExistsError", code: "group_member_exists", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * The Daemon group has no Group member of this name, so nothing was revoked: it left already, was revoked, or never joined.
+ */
+export class GroupMemberUnknownError extends RefusedError<"group_member_unknown"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "GroupMemberUnknownError", code: "group_member_unknown", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * A Daemon group of more than one Group member requires a shared Politeness store (`politeness.store`), or `politeness.sharing: per_daemon` in its Operator policy to keep Politeness per Daemon.
+ */
+export class GroupPolitenessUnsharedError extends RefusedError<"group_politeness_unshared"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "GroupPolitenessUnsharedError", code: "group_politeness_unshared", group: "refused", retryable: false });
+  }
+}
+
+/**
  * A seed, enqueue or Hook tried to set a header the engine owns (`Host`, `Cookie`, `Authorization`, `Proxy-*`, or a method-override header), so nothing was added or changed. The details name the forbidden header. Remove the header, or use the engine's own session, proxy or method APIs instead.
  */
 export class HeaderForbiddenError extends ProgramError<"header_forbidden"> {
@@ -911,6 +972,22 @@ export class HeaderValueInvalidError extends ProgramError<"header_value_invalid"
 }
 
 /**
+ * A scope's `hooks` setting or a crawl declares a second Hook of a name one of its Hooks already carries, so opening the scope or declaring the Hook failed at once, with no I/O: a name identifies one Hook, in `hook_failed`, in the Run trace and for a test's `runHook`. The details name the Hook and its stage. Give each Hook its own `name`.
+ */
+export class HookDuplicateError extends ProgramError<"hook_duplicate"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<HookDuplicateDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "HookDuplicateError", code: "hook_duplicate", group: "program", retryable: false });
+    this.typedDetails = detailsOf<HookDuplicateDetails>(fields.details, ["hook", "stage"]);
+  }
+}
+
+/**
  * A Hook raised, so its work failed: an attempt commits nothing, and one that failed at the Record stage commits none of what it staged. The message always names the exception. The details name the stage, the Hook, the request's Label (`null` at a lifecycle stage or outside a crawl), the exception's type, message and stack, and the Goodfetch code raised inside (`null` for the program's own exception). A wrapped code is retried when its own retryable flag says so; in a crawl, the program's own exception only when `crawl.retry.handler_failed` is on, since a bug fails the same way every time, and either retry draws on `crawl.retry.max`.
  */
 export class HookFailedError extends ProgramError<"hook_failed"> {
@@ -932,6 +1009,58 @@ export class HookFailedError extends ProgramError<"hook_failed"> {
 export class HumanPauseDeclinedError extends RefusedError<"human_pause_declined"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "HumanPauseDeclinedError", code: "human_pause_declined", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * The Lead Daemon refused the join token: it minted no such token, or the token was used or is past its 30 minutes. Mint another with `group token` on the Lead Daemon and run `group join` with it.
+ */
+export class JoinTokenRefusedError extends RefusedError<"join_token_refused"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "JoinTokenRefusedError", code: "join_token_refused", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * The Lead Daemon cannot leave its Daemon group, nor be revoked from it, while it is the Lead Daemon: promote another Group member first, then remove this one.
+ */
+export class LeadCannotLeaveError extends RefusedError<"lead_cannot_leave"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "LeadCannotLeaveError", code: "lead_cannot_leave", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * A Group member received a peer message carrying a lower lead epoch than the highest it has recorded, so the sender is a former Lead Daemon, or a Group member that has not yet learnt of the current one, and the message is refused. The sender records the higher epoch from the details and acts as an ordinary Group member.
+ */
+export class LeadEpochStaleError extends RefusedError<"lead_epoch_stale"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<LeadEpochStaleDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "LeadEpochStaleError", code: "lead_epoch_stale", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<LeadEpochStaleDetails>(fields.details, ["leadEpoch", "highestLeadEpoch"], { path: { type: "LeadEpochStaleDetails" }, types: collieWire.types });
+  }
+}
+
+/**
+ * The Lead Daemon has not yet confirmed its lead epoch with a majority of its last-known Group members: wait for a majority to come within reach, or confirm by hand with `group lead --confirm` once you have verified no other Lead Daemon runs.
+ */
+export class LeadUnconfirmedError extends UnavailableError<"lead_unconfirmed"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "LeadUnconfirmedError", code: "lead_unconfirmed", group: "unavailable", retryable: true });
+  }
+}
+
+/**
+ * The Daemon group's Lead Daemon, or the local Group member named by this machine's group redirect row, cannot be reached to check or grant a Usage ledger Slice or verify a sign-in: live Runs continue spending held Slices until they need a new one, and new Runs needing a Slice or sign-in wait until the Lead Daemon or Group member returns (or `group leave` removes the redirect row).
+ */
+export class LeadUnreachableError extends UnavailableError<"lead_unreachable"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "LeadUnreachableError", code: "lead_unreachable", group: "unavailable", retryable: true });
   }
 }
 
@@ -1161,6 +1290,15 @@ export class NotADaemonError extends ProgramError<"not_a_daemon"> {
 }
 
 /**
+ * This Daemon belongs to no Daemon group, so it has none to leave: form one with `group init`, or join one with `group join`.
+ */
+export class NotInAGroupError extends RefusedError<"not_in_a_group"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "NotInAGroupError", code: "not_in_a_group", group: "refused", retryable: false });
+  }
+}
+
+/**
  * The running engine's Product does not carry what was asked: a Client that needs Foxhound reached a Collie engine, or a call, a setting or a value only Foxhound carries reached one. Run it with Foxhound, which contains everything Collie does, or connect to a Foxhound engine.
  */
 export class NotInProductError extends UnavailableError<"not_in_product"> {
@@ -1177,6 +1315,15 @@ export class NotInProductError extends UnavailableError<"not_in_product"> {
 }
 
 /**
+ * Only a Daemon group's Lead Daemon mints join tokens, and this Daemon is not one: run `group token` on the Lead Daemon, or `group init` to form a group with this Daemon as its Lead Daemon.
+ */
+export class NotLeadDaemonError extends RefusedError<"not_lead_daemon"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "NotLeadDaemonError", code: "not_lead_daemon", group: "refused", retryable: false });
+  }
+}
+
+/**
  * The program asked AI work for its output only if verified, and its Verdict is not `verified`, so no output is returned. The details hold the Verdict, the reasons it is not `verified` and the model's claim, which is never proof; the result itself still holds how the work ended.
  */
 export class NotVerifiedError extends PageError<"not_verified"> {
@@ -1189,6 +1336,38 @@ export class NotVerifiedError extends PageError<"not_verified"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "NotVerifiedError", code: "not_verified", group: "page", retryable: false });
     this.typedDetails = detailsOf<NotVerifiedDetails>(fields.details, ["verdict", "reasons"], { path: { type: "NotVerifiedDetails" }, types: collieWire.types });
+  }
+}
+
+/**
+ * No one answers for the Notification channel `notifications.channels.<name>` names: no built-in has its type and no installed Plugin of the Notification channel kind does, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the channel. Install the Plugin or name another channel, or retry once the program reads its Notification channel's calls again.
+ */
+export class NotificationChannelUnavailableError extends UnavailableError<"notification_channel_unavailable"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<NotificationChannelUnavailableDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "NotificationChannelUnavailableError", code: "notification_channel_unavailable", group: "unavailable", retryable: true });
+    this.typedDetails = detailsOf<NotificationChannelUnavailableDetails>(fields.details, ["channel"]);
+  }
+}
+
+/**
+ * The Notification channel `notifications.channels.<name>` names answered `notification.send` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ delivered }`, `delivered: false`, or an Error code the catalog does not know. Its text is logged, never returned. The details name the channel and the event ID. Fix the channel Plugin or SDK handler, or choose another channel.
+ */
+export class NotificationHandlerFailedError extends ProgramError<"notification_handler_failed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<NotificationHandlerFailedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "NotificationHandlerFailedError", code: "notification_handler_failed", group: "program", retryable: false });
+    this.typedDetails = detailsOf<NotificationHandlerFailedDetails>(fields.details, ["channel", "eventId"], { path: { type: "NotificationHandlerFailedDetails" }, types: collieWire.types });
   }
 }
 
@@ -1378,6 +1557,56 @@ export class PersonRequiredError extends RefusedError<"person_required"> {
 }
 
 /**
+ * The Plugin's registry served an artifact the engine refuses to install: an image index or manifest it does not read, no artifact for the host's platform, or a bundle with an entry whose path leaves it, a link whose target leaves it, a device file, or more entries or bytes than a bundle may hold. The message names the reason; nothing is left in the Plugin store.
+ */
+export class PluginArtifactRefusedError extends RefusedError<"plugin_artifact_refused"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginArtifactRefusedError", code: "plugin_artifact_refused", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * A third-party Plugin's OCI artifact carried no valid provenance attestation matching the signer identity recorded in the Plugin index, so nothing was installed. Allow its exact digest in Operator policy (`plugins.<name>.allow = true` and `plugins.<name>.digest`) only if you trust that exact artifact without an index-matched attestation.
+ */
+export class PluginAttestationInvalidError extends RefusedError<"plugin_attestation_invalid"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginAttestationInvalidDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginAttestationInvalidError", code: "plugin_attestation_invalid", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<PluginAttestationInvalidDetails>(fields.details, ["name", "digest", "reason"], { path: { type: "PluginAttestationInvalidDetails" }, types: collieWire.types });
+  }
+}
+
+/**
+ * The engine refused a Plugin's call back: it came while the Plugin served no call the engine made to it, it named another call's `call_id`, or it asked for what the Plugin may not do, such as a `net.fetch` other than `GET` or `HEAD` toward a destination checked as a page's, which is an Effect, or a request that sets a header the engine sets itself. Call back only while serving a call, with that call's `call_id`.
+ */
+export class PluginCallBackRefusedError extends RefusedError<"plugin_call_back_refused"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginCallBackRefusedError", code: "plugin_call_back_refused", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * A third-party Plugin recorded in the Run's state now has a different digest in the Plugin store than when the Run used it, so the resume was refused rather than switching third-party code silently. Pass `--accept-plugin-change <name>` (`accept_plugin_change`) to accept the change and record it in run state and the Audit log, or restore the previous Plugin digest.
+ */
+export class PluginChangedError extends RefusedError<"plugin_changed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginChangedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginChangedError", code: "plugin_changed", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<PluginChangedDetails>(fields.details, ["plugin", "recordedDigest"], { path: { type: "PluginChangedDetails" }, types: collieWire.types });
+  }
+}
+
+/**
  * The process Plugin crashed while it held the call, and restarts with backoff. A read or an idempotent write fails with it and is retried under its lease; an Effect with no check is never retried blindly, but reported uncertain for Reconciliation instead. Repeated crashes quarantine the Plugin.
  */
 export class PluginCrashedError extends UnavailableError<"plugin_crashed"> {
@@ -1387,11 +1616,150 @@ export class PluginCrashedError extends UnavailableError<"plugin_crashed"> {
 }
 
 /**
+ * The Plugin lockfile pins the Plugin's name to another image index digest than the one its reference gives, so nothing is installed and the lockfile is left as it was. Give the reference with the pinned digest, or remove the Plugin's entry from the lockfile to accept the new one.
+ */
+export class PluginDigestMismatchError extends RefusedError<"plugin_digest_mismatch"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginDigestMismatchDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginDigestMismatchError", code: "plugin_digest_mismatch", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<PluginDigestMismatchDetails>(fields.details, ["name", "locked", "found", "lockfile"]);
+  }
+}
+
+/**
+ * The engine sent a Plugin's `net.fetch` and got no response: its host had no address, no connection to it could be opened, or the connection broke before the whole response arrived. Nothing about the destination's egress check failed; ask again later, or check that the host is up and reachable from the engine's machine.
+ */
+export class PluginFetchFailedError extends UnavailableError<"plugin_fetch_failed"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginFetchFailedError", code: "plugin_fetch_failed", group: "unavailable", retryable: true });
+  }
+}
+
+/**
+ * The Plugin index failed signature verification, carried an older freshness `version` than the last one seen, or passed its 14-day expiry. An expired index blocks loading third-party Plugins because revocation can no longer be checked; first-party Plugins still load. Refresh the index or import a fresh signed one with `goodfetch plugin index import <file>`.
+ */
+export class PluginIndexStaleError extends RefusedError<"plugin_index_stale"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginIndexStaleDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginIndexStaleError", code: "plugin_index_stale", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<PluginIndexStaleDetails>(fields.details, ["reason"], { path: { type: "PluginIndexStaleDetails" }, types: collieWire.types });
+  }
+}
+
+/**
+ * The Plugin store holds a version of the Plugin already, and the Plugin lockfile does not pin its name to the reference's digest, so nothing is pulled and the lockfile is left as it was. `plugin update` replaces an installed Plugin.
+ */
+export class PluginInstalledError extends RefusedError<"plugin_installed"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginInstalledError", code: "plugin_installed", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * The process Plugin exceeded its memory, CPU time, process count or open-file limit and was killed under the crash rules. Not retryable; raise the Plugin's limit in its manifest and Operator policy, or fix the Plugin.
+ */
+export class PluginLimitExceededError extends UnavailableError<"plugin_limit_exceeded"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginLimitExceededDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginLimitExceededError", code: "plugin_limit_exceeded", group: "unavailable", retryable: false });
+    this.typedDetails = detailsOf<PluginLimitExceededDetails>(fields.details, ["plugin", "resource", "limit"]);
+  }
+}
+
+/**
+ * The Plugin lockfile, `goodfetch-plugins.lock`, is not TOML, holds a field a lockfile has not, or pins one Plugin name twice, so the engine leaves it as it is and installs nothing. The message names the fault; correct the file, or restore it from version control. A lockfile of a version this engine does not read fails with `format_version_unsupported` instead.
+ */
+export class PluginLockfileInvalidError extends RefusedError<"plugin_lockfile_invalid"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginLockfileInvalidError", code: "plugin_lockfile_invalid", group: "refused", retryable: false });
+  }
+}
+
+/**
  * The Plugin's answer to `hello` differs from its approved manifest in its kinds, its Hook stages, its plugin protocol range or its network level, so the engine stops the instance before any call. Approve the Plugin's current manifest again, or install the version that was approved.
  */
 export class PluginManifestMismatchError extends UnavailableError<"plugin_manifest_mismatch"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PluginManifestMismatchError", code: "plugin_manifest_mismatch", group: "unavailable", retryable: false });
+  }
+}
+
+/**
+ * The Plugin name is ambiguous or closely resembles an entry in the Plugin index (typosquatting protection) and was given without an exact `@sha256:<hex>` digest, so nothing was installed. Use the exact index entry name or pass the full OCI reference pinned by its `@sha256:<hex>` digest.
+ */
+export class PluginNameAmbiguousError extends ProgramError<"plugin_name_ambiguous"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginNameAmbiguousDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginNameAmbiguousError", code: "plugin_name_ambiguous", group: "program", retryable: false });
+    this.typedDetails = detailsOf<PluginNameAmbiguousDetails>(fields.details, ["name", "similar"]);
+  }
+}
+
+/**
+ * The Operator policy does not let the Plugin load: it is not first-party and `plugins.<name>.allow` is not `true`, `plugins.<name>.allow` is `false`, or `plugins.<name>.digest` pins it to another digest than the one installed. A Private component is never first-party. The details name the Plugin, the reason and, for a pin, both digests; the `fix` names the Operator policy entry to set, or `goodfetch plugin add <reference>`, which writes it after a person approves it.
+ */
+export class PluginNotAllowedError extends RefusedError<"plugin_not_allowed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginNotAllowedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginNotAllowedError", code: "plugin_not_allowed", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<PluginNotAllowedDetails>(fields.details, ["plugin", "reason"]);
+  }
+}
+
+/**
+ * The Plugin needs a permission the Operator policy has not approved for it: `effects`, `page_script` or `session_credentials` for a domain, a Secret reference, a Secret reference's value, a browser's digest, or `direct`. Each is approved on its own, under `plugins.<name>.approved`. The details name the Plugin and the permission; the `fix` names the Operator policy entry to set, or `goodfetch plugin add <reference>`, which writes it after a person approves it.
+ */
+export class PluginPermissionDeniedError extends RefusedError<"plugin_permission_denied"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginPermissionDeniedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginPermissionDeniedError", code: "plugin_permission_denied", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<PluginPermissionDeniedDetails>(fields.details, ["plugin", "permission"]);
+  }
+}
+
+/**
+ * A Plugin call cannot run under a currency Limit because the Plugin declares a spend unit with no price, which a currency Limit treats as unbounded. Set a price for the unit in Operator policy (`plugins.<name>.spend.<unit>.price`), or remove the currency Limit.
+ */
+export class PluginPriceUnknownError extends RefusedError<"plugin_price_unknown"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginPriceUnknownDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginPriceUnknownError", code: "plugin_price_unknown", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<PluginPriceUnknownDetails>(fields.details, ["plugin", "unit"]);
   }
 }
 
@@ -1410,6 +1778,38 @@ export class PluginProtocolUnsupportedError extends UnavailableError<"plugin_pro
 export class PluginQuarantinedError extends UnavailableError<"plugin_quarantined"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PluginQuarantinedError", code: "plugin_quarantined", group: "unavailable", retryable: false });
+  }
+}
+
+/**
+ * The Plugin's digest or signer is on the Plugin index's revocation list: running instances are stopped at once, new starts are refused, and the revocation is recorded in the Audit log.
+ */
+export class PluginRevokedError extends RefusedError<"plugin_revoked"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginRevokedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginRevokedError", code: "plugin_revoked", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<PluginRevokedDetails>(fields.details, ["plugin", "reason"]);
+  }
+}
+
+/**
+ * The target Plugin release was signed by a different signer identity than the previously installed release, so nothing was updated. Review the previous and new signer identities and re-run `plugin update` interactively to approve the signer change.
+ */
+export class PluginSignerChangedError extends RefusedError<"plugin_signer_changed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginSignerChangedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PluginSignerChangedError", code: "plugin_signer_changed", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<PluginSignerChangedDetails>(fields.details, ["name", "previousSigner", "foundSigner", "digest"], { path: { type: "PluginSignerChangedDetails" }, types: collieWire.types });
   }
 }
 
@@ -1800,6 +2200,15 @@ export class RunLiveError extends ProgramError<"run_live"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "RunLiveError", code: "run_live", group: "program", retryable: false });
     this.typedDetails = detailsOf<RunDetails>(fields.details, []);
+  }
+}
+
+/**
+ * The Run moved to another Group member, so this Group member no longer owns it: the receiving Group member refreshes its cached group Run index and retries once, and a Client that followed a redirect reconnects through any Group member and retries once.
+ */
+export class RunMovedError extends UnavailableError<"run_moved"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "RunMovedError", code: "run_moved", group: "unavailable", retryable: true });
   }
 }
 
@@ -2317,6 +2726,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   address_family_unavailable: AddressFamilyUnavailableError,
   artifact_download_failed: ArtifactDownloadFailedError,
   artifact_unavailable_offline: ArtifactUnavailableOfflineError,
+  authority_key_mismatch: AuthorityKeyMismatchError,
   blocked: BlockedError,
   body_not_found: BodyNotFoundError,
   body_unavailable: BodyUnavailableError,
@@ -2365,10 +2775,21 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   extractor_unavailable: ExtractorUnavailableError,
   file_write_failed: FileWriteFailedError,
   format_version_unsupported: FormatVersionUnsupportedError,
+  group_exists: GroupExistsError,
+  group_lead_unreachable: GroupLeadUnreachableError,
+  group_member_exists: GroupMemberExistsError,
+  group_member_unknown: GroupMemberUnknownError,
+  group_politeness_unshared: GroupPolitenessUnsharedError,
   header_forbidden: HeaderForbiddenError,
   header_value_invalid: HeaderValueInvalidError,
+  hook_duplicate: HookDuplicateError,
   hook_failed: HookFailedError,
   human_pause_declined: HumanPauseDeclinedError,
+  join_token_refused: JoinTokenRefusedError,
+  lead_cannot_leave: LeadCannotLeaveError,
+  lead_epoch_stale: LeadEpochStaleError,
+  lead_unconfirmed: LeadUnconfirmedError,
+  lead_unreachable: LeadUnreachableError,
   limit_not_understood: LimitNotUnderstoodError,
   limit_raise_refused: LimitRaiseRefusedError,
   limit_reached: LimitReachedError,
@@ -2383,8 +2804,12 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   navigation_failed: NavigationFailedError,
   navigation_interrupted: NavigationInterruptedError,
   not_a_daemon: NotADaemonError,
+  not_in_a_group: NotInAGroupError,
   not_in_product: NotInProductError,
+  not_lead_daemon: NotLeadDaemonError,
   not_verified: NotVerifiedError,
+  notification_channel_unavailable: NotificationChannelUnavailableError,
+  notification_handler_failed: NotificationHandlerFailedError,
   page_check_failed: PageCheckFailedError,
   page_crashed: PageCrashedError,
   page_events_lost: PageEventsLostError,
@@ -2397,10 +2822,26 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   path_unsafe: PathUnsafeError,
   pattern_unsupported: PatternUnsupportedError,
   person_required: PersonRequiredError,
+  plugin_artifact_refused: PluginArtifactRefusedError,
+  plugin_attestation_invalid: PluginAttestationInvalidError,
+  plugin_call_back_refused: PluginCallBackRefusedError,
+  plugin_changed: PluginChangedError,
   plugin_crashed: PluginCrashedError,
+  plugin_digest_mismatch: PluginDigestMismatchError,
+  plugin_fetch_failed: PluginFetchFailedError,
+  plugin_index_stale: PluginIndexStaleError,
+  plugin_installed: PluginInstalledError,
+  plugin_limit_exceeded: PluginLimitExceededError,
+  plugin_lockfile_invalid: PluginLockfileInvalidError,
   plugin_manifest_mismatch: PluginManifestMismatchError,
+  plugin_name_ambiguous: PluginNameAmbiguousError,
+  plugin_not_allowed: PluginNotAllowedError,
+  plugin_permission_denied: PluginPermissionDeniedError,
+  plugin_price_unknown: PluginPriceUnknownError,
   plugin_protocol_unsupported: PluginProtocolUnsupportedError,
   plugin_quarantined: PluginQuarantinedError,
+  plugin_revoked: PluginRevokedError,
+  plugin_signer_changed: PluginSignerChangedError,
   policy_conflict: PolicyConflictError,
   profile_directory_browser_mismatch: ProfileDirectoryBrowserMismatchError,
   profile_directory_in_use: ProfileDirectoryInUseError,
@@ -2428,6 +2869,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   run_interrupted: RunInterruptedError,
   run_key_mismatch: RunKeyMismatchError,
   run_live: RunLiveError,
+  run_moved: RunMovedError,
   run_not_found: RunNotFoundError,
   run_not_owned: RunNotOwnedError,
   run_state_filesystem_unsupported: RunStateFilesystemUnsupportedError,
@@ -2469,6 +2911,7 @@ export type CollieErrorCode =
   | "address_family_unavailable"
   | "artifact_download_failed"
   | "artifact_unavailable_offline"
+  | "authority_key_mismatch"
   | "blocked"
   | "body_not_found"
   | "body_unavailable"
@@ -2518,11 +2961,22 @@ export type CollieErrorCode =
   | "extractor_unavailable"
   | "file_write_failed"
   | "format_version_unsupported"
+  | "group_exists"
+  | "group_lead_unreachable"
+  | "group_member_exists"
+  | "group_member_unknown"
+  | "group_politeness_unshared"
   | "header_forbidden"
   | "header_value_invalid"
+  | "hook_duplicate"
   | "hook_failed"
   | "human_pause_declined"
   | "internal"
+  | "join_token_refused"
+  | "lead_cannot_leave"
+  | "lead_epoch_stale"
+  | "lead_unconfirmed"
+  | "lead_unreachable"
   | "limit_not_understood"
   | "limit_raise_refused"
   | "limit_reached"
@@ -2537,8 +2991,12 @@ export type CollieErrorCode =
   | "navigation_failed"
   | "navigation_interrupted"
   | "not_a_daemon"
+  | "not_in_a_group"
   | "not_in_product"
+  | "not_lead_daemon"
   | "not_verified"
+  | "notification_channel_unavailable"
+  | "notification_handler_failed"
   | "page_check_failed"
   | "page_crashed"
   | "page_events_lost"
@@ -2551,10 +3009,26 @@ export type CollieErrorCode =
   | "path_unsafe"
   | "pattern_unsupported"
   | "person_required"
+  | "plugin_artifact_refused"
+  | "plugin_attestation_invalid"
+  | "plugin_call_back_refused"
+  | "plugin_changed"
   | "plugin_crashed"
+  | "plugin_digest_mismatch"
+  | "plugin_fetch_failed"
+  | "plugin_index_stale"
+  | "plugin_installed"
+  | "plugin_limit_exceeded"
+  | "plugin_lockfile_invalid"
   | "plugin_manifest_mismatch"
+  | "plugin_name_ambiguous"
+  | "plugin_not_allowed"
+  | "plugin_permission_denied"
+  | "plugin_price_unknown"
   | "plugin_protocol_unsupported"
   | "plugin_quarantined"
+  | "plugin_revoked"
+  | "plugin_signer_changed"
   | "policy_conflict"
   | "profile_directory_browser_mismatch"
   | "profile_directory_in_use"
@@ -2582,6 +3056,7 @@ export type CollieErrorCode =
   | "run_interrupted"
   | "run_key_mismatch"
   | "run_live"
+  | "run_moved"
   | "run_not_found"
   | "run_not_owned"
   | "run_state_filesystem_unsupported"
@@ -2617,13 +3092,14 @@ export type CollieErrorCode =
   | "value_invalid"
   | "webhook_invalid";
 
-const collieErrorCodes: ReadonlySet<string> = new Set<CollieErrorCode>(["address_family_unavailable", "artifact_download_failed", "artifact_unavailable_offline", "blocked", "body_not_found", "body_unavailable", "borrow_requires_cdp", "browser_borrowed", "browser_host_outdated", "browser_host_unreachable", "browser_launch_failed", "browser_needs_gui_session", "browser_not_installed", "browser_sandbox_unavailable", "call_cancelled", "capability_unavailable", "cdp_command_refused", "cdp_url_not_allowed", "cdp_url_not_browser", "cdp_url_unauthorized", "cdp_url_unreachable", "certificate_changed", "certificate_invalid", "challenge_unsolved", "checkpoint_behind", "closed", "confinement_unavailable", "connection_forked", "connection_lost", "connection_overloaded", "daemon_draining", "daemon_unreachable", "deadline_exceeded", "detach_unsupported", "dialog_already_handled", "domain_not_allowed", "edge_handlers_unsupported", "effect_key_invalid", "effect_key_reused", "effect_output_invalid", "effect_uncertain", "egress_refused", "engine_exited", "engine_not_found", "engine_output_invalid", "engine_panicked", "event_loop_mismatch", "executable_blocked_by_smart_app_control", "extract_handler_failed", "extractor_unavailable", "file_write_failed", "format_version_unsupported", "header_forbidden", "header_value_invalid", "hook_failed", "human_pause_declined", "internal", "limit_not_understood", "limit_raise_refused", "limit_reached", "listener_events_lost", "listener_failed", "live_view_viewer_limit", "local_address_unavailable", "logged_out", "model_unavailable", "name_lookup_failed", "name_not_resolved", "navigation_failed", "navigation_interrupted", "not_a_daemon", "not_in_product", "not_verified", "page_check_failed", "page_crashed", "page_events_lost", "page_function_failed", "page_handler_failed", "page_memory_exceeded", "page_navigated_during_call", "page_value_invalid", "path_not_writable", "path_unsafe", "pattern_unsupported", "person_required", "plugin_crashed", "plugin_manifest_mismatch", "plugin_protocol_unsupported", "plugin_quarantined", "policy_conflict", "profile_directory_browser_mismatch", "profile_directory_in_use", "profile_directory_newer_than_browser", "protocol_version_unsupported", "proxy_auth_failed", "proxy_provider_unavailable", "proxy_relay_unavailable", "proxy_unavailable", "recipe_invalid", "recording_invalid", "remote_debugging_disabled_by_policy", "replay_not_allowed", "resources_exhausted", "response_limit_exceeded", "response_not_json", "response_not_recorded", "response_truncated", "route_already_handled", "run_busy", "run_conflict", "run_ended", "run_id_invalid", "run_in_use", "run_interrupted", "run_key_mismatch", "run_live", "run_not_found", "run_not_owned", "run_state_filesystem_unsupported", "run_state_unavailable", "run_target_unbuilt", "running_browser_unsupported", "sample_refused", "saved_identity_mismatch", "saved_identity_not_found", "schedule_cap_exceeded", "schedule_exists", "schedule_not_found", "schedule_trigger_invalid", "schema_validator_failed", "secret_domain_not_allowed", "secret_input_refused", "secret_unavailable", "secret_unbound", "session_bound_to_machine", "session_export_open_failed", "session_not_savable", "session_reserved", "setting_invalid", "setting_locked", "setting_not_applicable", "setting_unknown", "site_preferences_refused", "skill_install_refused", "target_not_unique", "too_many_calls", "too_many_redirects", "upgrade_source_unsupported", "value_invalid", "webhook_invalid"]);
+const collieErrorCodes: ReadonlySet<string> = new Set<CollieErrorCode>(["address_family_unavailable", "artifact_download_failed", "artifact_unavailable_offline", "authority_key_mismatch", "blocked", "body_not_found", "body_unavailable", "borrow_requires_cdp", "browser_borrowed", "browser_host_outdated", "browser_host_unreachable", "browser_launch_failed", "browser_needs_gui_session", "browser_not_installed", "browser_sandbox_unavailable", "call_cancelled", "capability_unavailable", "cdp_command_refused", "cdp_url_not_allowed", "cdp_url_not_browser", "cdp_url_unauthorized", "cdp_url_unreachable", "certificate_changed", "certificate_invalid", "challenge_unsolved", "checkpoint_behind", "closed", "confinement_unavailable", "connection_forked", "connection_lost", "connection_overloaded", "daemon_draining", "daemon_unreachable", "deadline_exceeded", "detach_unsupported", "dialog_already_handled", "domain_not_allowed", "edge_handlers_unsupported", "effect_key_invalid", "effect_key_reused", "effect_output_invalid", "effect_uncertain", "egress_refused", "engine_exited", "engine_not_found", "engine_output_invalid", "engine_panicked", "event_loop_mismatch", "executable_blocked_by_smart_app_control", "extract_handler_failed", "extractor_unavailable", "file_write_failed", "format_version_unsupported", "group_exists", "group_lead_unreachable", "group_member_exists", "group_member_unknown", "group_politeness_unshared", "header_forbidden", "header_value_invalid", "hook_duplicate", "hook_failed", "human_pause_declined", "internal", "join_token_refused", "lead_cannot_leave", "lead_epoch_stale", "lead_unconfirmed", "lead_unreachable", "limit_not_understood", "limit_raise_refused", "limit_reached", "listener_events_lost", "listener_failed", "live_view_viewer_limit", "local_address_unavailable", "logged_out", "model_unavailable", "name_lookup_failed", "name_not_resolved", "navigation_failed", "navigation_interrupted", "not_a_daemon", "not_in_a_group", "not_in_product", "not_lead_daemon", "not_verified", "notification_channel_unavailable", "notification_handler_failed", "page_check_failed", "page_crashed", "page_events_lost", "page_function_failed", "page_handler_failed", "page_memory_exceeded", "page_navigated_during_call", "page_value_invalid", "path_not_writable", "path_unsafe", "pattern_unsupported", "person_required", "plugin_artifact_refused", "plugin_attestation_invalid", "plugin_call_back_refused", "plugin_changed", "plugin_crashed", "plugin_digest_mismatch", "plugin_fetch_failed", "plugin_index_stale", "plugin_installed", "plugin_limit_exceeded", "plugin_lockfile_invalid", "plugin_manifest_mismatch", "plugin_name_ambiguous", "plugin_not_allowed", "plugin_permission_denied", "plugin_price_unknown", "plugin_protocol_unsupported", "plugin_quarantined", "plugin_revoked", "plugin_signer_changed", "policy_conflict", "profile_directory_browser_mismatch", "profile_directory_in_use", "profile_directory_newer_than_browser", "protocol_version_unsupported", "proxy_auth_failed", "proxy_provider_unavailable", "proxy_relay_unavailable", "proxy_unavailable", "recipe_invalid", "recording_invalid", "remote_debugging_disabled_by_policy", "replay_not_allowed", "resources_exhausted", "response_limit_exceeded", "response_not_json", "response_not_recorded", "response_truncated", "route_already_handled", "run_busy", "run_conflict", "run_ended", "run_id_invalid", "run_in_use", "run_interrupted", "run_key_mismatch", "run_live", "run_moved", "run_not_found", "run_not_owned", "run_state_filesystem_unsupported", "run_state_unavailable", "run_target_unbuilt", "running_browser_unsupported", "sample_refused", "saved_identity_mismatch", "saved_identity_not_found", "schedule_cap_exceeded", "schedule_exists", "schedule_not_found", "schedule_trigger_invalid", "schema_validator_failed", "secret_domain_not_allowed", "secret_input_refused", "secret_unavailable", "secret_unbound", "session_bound_to_machine", "session_export_open_failed", "session_not_savable", "session_reserved", "setting_invalid", "setting_locked", "setting_not_applicable", "setting_unknown", "site_preferences_refused", "skill_install_refused", "target_not_unique", "too_many_calls", "too_many_redirects", "upgrade_source_unsupported", "value_invalid", "webhook_invalid"]);
 
 /** An error with one of the Error codes Collie raises, which its `code` narrows to the code's class. */
 export type CollieError =
   | AddressFamilyUnavailableError
   | ArtifactDownloadFailedError
   | ArtifactUnavailableOfflineError
+  | AuthorityKeyMismatchError
   | BlockedError
   | BodyNotFoundError
   | BodyUnavailableError
@@ -2673,11 +3149,22 @@ export type CollieError =
   | ExtractorUnavailableError
   | FileWriteFailedError
   | FormatVersionUnsupportedError
+  | GroupExistsError
+  | GroupLeadUnreachableError
+  | GroupMemberExistsError
+  | GroupMemberUnknownError
+  | GroupPolitenessUnsharedError
   | HeaderForbiddenError
   | HeaderValueInvalidError
+  | HookDuplicateError
   | HookFailedError
   | HumanPauseDeclinedError
   | InternalError<"internal">
+  | JoinTokenRefusedError
+  | LeadCannotLeaveError
+  | LeadEpochStaleError
+  | LeadUnconfirmedError
+  | LeadUnreachableError
   | LimitNotUnderstoodError
   | LimitRaiseRefusedError
   | LimitReachedError
@@ -2692,8 +3179,12 @@ export type CollieError =
   | NavigationFailedError
   | NavigationInterruptedError
   | NotADaemonError
+  | NotInAGroupError
   | NotInProductError
+  | NotLeadDaemonError
   | NotVerifiedError
+  | NotificationChannelUnavailableError
+  | NotificationHandlerFailedError
   | PageCheckFailedError
   | PageCrashedError
   | PageEventsLostError
@@ -2706,10 +3197,26 @@ export type CollieError =
   | PathUnsafeError
   | PatternUnsupportedError
   | PersonRequiredError
+  | PluginArtifactRefusedError
+  | PluginAttestationInvalidError
+  | PluginCallBackRefusedError
+  | PluginChangedError
   | PluginCrashedError
+  | PluginDigestMismatchError
+  | PluginFetchFailedError
+  | PluginIndexStaleError
+  | PluginInstalledError
+  | PluginLimitExceededError
+  | PluginLockfileInvalidError
   | PluginManifestMismatchError
+  | PluginNameAmbiguousError
+  | PluginNotAllowedError
+  | PluginPermissionDeniedError
+  | PluginPriceUnknownError
   | PluginProtocolUnsupportedError
   | PluginQuarantinedError
+  | PluginRevokedError
+  | PluginSignerChangedError
   | PolicyConflictError
   | ProfileDirectoryBrowserMismatchError
   | ProfileDirectoryInUseError
@@ -2737,6 +3244,7 @@ export type CollieError =
   | RunInterruptedError
   | RunKeyMismatchError
   | RunLiveError
+  | RunMovedError
   | RunNotFoundError
   | RunNotOwnedError
   | RunStateFilesystemUnsupportedError

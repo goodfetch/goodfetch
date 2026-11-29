@@ -66,7 +66,18 @@ mod message_scenario;
 mod name_server;
 mod nothing_leaves;
 mod operator_endpoints;
-#[cfg(target_os = "linux")]
+mod plugin_add;
+mod plugin_host;
+mod plugin_index;
+mod plugin_install;
+mod plugin_provenance;
+mod plugin_runtime;
+mod plugin_secrets;
+mod plugin_setup;
+mod plugin_shim;
+mod plugin_traffic;
+mod plugin_update;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod politeness_store;
 mod resolver_cache;
 // The Simulation's scenarios (ADR 0060), built only under `--cfg

@@ -9,15 +9,15 @@ use crate::catalog::{
 };
 use crate::{
     accounts, audit, block, browser_cache, checkpoint, connection, daemon, dns, download, effect,
-    egress, engine, events, executables, foxhound, governor, hook, hostile_input, http_listener,
-    key_value_store, live_view, log, mcp, model, needs_you, notifications, ops, page, plugin,
-    politeness, recipe, response_cache, response_limits, run, run_trace, sample, schedule,
-    schema_validator, secrets, security, settings, site_preferences, skills, storage, tls, usage,
-    versions,
+    egress, engine, events, executables, foxhound, governor, group, hook, hostile_input,
+    http_listener, key_value_store, live_view, log, mcp, model, needs_you, notifications, ops,
+    page, plugin, politeness, recipe, response_cache, response_limits, run, run_trace, sample,
+    schedule, schema_validator, secrets, security, settings, site_preferences, skills, storage,
+    tls, usage, versions,
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 75] = [
+pub const MODULES: [&Entries; 88] = [
     &connection::ENTRIES,
     &log::ENTRIES,
     &mcp::ENTRIES,
@@ -71,9 +71,22 @@ pub const MODULES: [&Entries; 75] = [
     &block::ENTRIES,
     &hook::ENTRIES,
     &plugin::ENTRIES,
+    &plugin::add::ENTRIES,
+    &plugin::approvals::ENTRIES,
     &plugin::extractor::ENTRIES,
+    &group::ENTRIES,
+    &plugin::hook::ENTRIES,
+    &plugin::index::ENTRIES,
+    &plugin::manage::ENTRIES,
+    &plugin::net::ENTRIES,
+    &plugin::notification::ENTRIES,
+    &plugin::secret::ENTRIES,
+    &plugin::setup::ENTRIES,
+    &plugin::spend::ENTRIES,
+    &plugin::update::ENTRIES,
     &recipe::ENTRIES,
     &foxhound::ENTRIES,
+    &foxhound::continuous::ENTRIES,
     &foxhound::crawl::ENTRIES,
     &foxhound::fetch::ENTRIES,
     &foxhound::frontier::ENTRIES,
@@ -101,7 +114,39 @@ pub const KIND_PARTS: [&KindPart; 1] = [&foxhound::progress::CRAWL_RUN_PROGRESS]
 
 /// Every setting value that yields to another setting, which
 /// `config explain` names in its `yields_to` (#2418).
-pub const YIELDING: [&Yielding; 13] = [
+pub const YIELDING: [&Yielding; 45] = [
+    &foxhound::continuous::SINK_REPROBE_INTERVAL_YIELDS_TO_BATCH,
+    &foxhound::continuous::SINK_FILES_ROTATE_SIZE_YIELDS_TO_BATCH,
+    &foxhound::continuous::SINK_FILES_ROTATE_AFTER_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_CONTINUOUS_PRESET_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_SYNDICATION_WEBSUB_MODE_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_SYNDICATION_WEBSUB_POLL_FACTOR_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_POLICY_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_CHANGE_CHECK_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_ON_UNCHANGED_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_ON_ERROR_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_GONE_AFTER_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_SITE_HINTS_CACHE_CONTROL_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_SITE_HINTS_EXPIRES_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_SITE_HINTS_RETRY_AFTER_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_SITE_HINTS_CHANGEFREQ_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_SITE_HINTS_PRIORITY_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_SITE_HINTS_LASTMOD_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_SITE_HINTS_TTL_YIELDS_TO_BATCH,
+    &foxhound::continuous::REVISIT_SITE_HINTS_SY_UPDATE_PERIOD_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_SITEMAP_LASTMOD_TRUST_MIN_CLAIMS_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_SITEMAP_LASTMOD_TRUST_MIN_PRECISION_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_SITEMAP_LASTMOD_TRUST_WINDOW_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_SITEMAP_NEWS_REVISIT_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_SITEMAP_REVISIT_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_SYNDICATION_REVISIT_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_CONTINUOUS_MAX_ENTRY_AGE_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_CONTINUOUS_RETENTION_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_CONTINUOUS_MERGED_KEPT_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_CONTINUOUS_FORGET_AFTER_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_REVISIT_ORDER_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_REVISIT_DOMAIN_SHARE_YIELDS_TO_BATCH,
+    &foxhound::continuous::KEEP_ALIVE_YIELDS_TO_CONTINUOUS,
     &foxhound::fetch::HTTP_FROM_YIELDS_TO_A_LOGIN,
     &page::access_mode::ITEMS_YIELD_TO_THE_ACCESS_MODE[0],
     &page::access_mode::ITEMS_YIELD_TO_THE_ACCESS_MODE[1],
@@ -115,6 +160,31 @@ pub const YIELDING: [&Yielding; 13] = [
     &page::access_mode::SIGNING_YIELDS_TO_THE_ACCESS_MODE[1],
     &page::emulation::LOCALE_YIELDS_TO_AN_IMPORT,
     &page::emulation::TIMEZONE_YIELDS_TO_AN_IMPORT,
+];
+
+/// A setting whose value unfolds into a named overlay of default values on
+/// other settings (ADR 0028, ADR 0139, ADR 0142).
+#[derive(Clone, Copy)]
+pub struct PresetSource {
+    /// The setting that selects the preset.
+    pub setting: &'static Setting,
+    /// Returns the preset values for a given value of `setting`.
+    pub values: fn(&str) -> &'static [run::durability::PresetValue],
+}
+
+use crate::run::RUN_STATE_DURABILITY;
+
+/// Every preset-selecting setting across Products, resolved before the keys
+/// its presets unfold into (ADR 0139, ADR 0142).
+pub const PRESET_SOURCES: [PresetSource; 2] = [
+    PresetSource {
+        setting: &RUN_STATE_DURABILITY,
+        values: run::durability::durability_preset,
+    },
+    PresetSource {
+        setting: &foxhound::continuous::CRAWL_CONTINUOUS_PRESET,
+        values: foxhound::continuous::continuous_preset,
+    },
 ];
 
 /// The operations of `product`'s catalog: Collie's own for Collie, every
@@ -159,6 +229,9 @@ pub struct OthersPart {
 /// names. A name neither Product knows is kept, as a newer engine's (ADR
 /// 0079).
 pub fn others_part(setting: &Setting, value: &Value, engine: Product) -> Option<OthersPart> {
+    if setting.name == plugin::hook::HOOKS.name {
+        return hook_others_part(value, engine);
+    }
     if setting.name != notifications::NOTIFICATIONS_CHANNELS.name {
         return None;
     }
@@ -190,6 +263,41 @@ pub fn others_part(setting: &Setting, value: &Value, engine: Product) -> Option<
         theirs: Value::Object(theirs),
         first,
         needs,
+    })
+}
+
+/// Foxhound-only fields (`labels`, `datasets`) on `hooks` entries when read on
+/// a Collie engine (ADRs 0088 and 0095; issue 954).
+fn hook_others_part(value: &Value, engine: Product) -> Option<OthersPart> {
+    if engine.contains(Product::Foxhound) {
+        return None;
+    }
+    let mut kept = value.clone();
+    let mut theirs = Vec::new();
+    let mut first = None;
+    for entry in kept.as_array_mut().into_iter().flatten() {
+        let Some(fields) = entry.as_object_mut() else {
+            continue;
+        };
+        let mut aside = Map::new();
+        for field in plugin::hook::HookEntry::FOXHOUND_FIELDS {
+            if let Some(removed) = fields.remove(field) {
+                first.get_or_insert_with(|| field.to_owned());
+                aside.insert(field.to_owned(), removed);
+            }
+        }
+        if !aside.is_empty() {
+            if let Some(name) = fields.get("name").cloned() {
+                aside.insert("name".to_owned(), name);
+            }
+            theirs.push(Value::Object(aside));
+        }
+    }
+    first.map(|first| OthersPart {
+        kept,
+        theirs: Value::Array(theirs),
+        first,
+        needs: Product::Foxhound,
     })
 }
 
@@ -386,7 +494,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 146] = [
+    const COLLIE: [&str; 159] = [
         "connection.set_log_level",
         "daemon.status",
         "daemon.stop",
@@ -533,6 +641,19 @@ mod tests {
         "usage.list",
         "usage.set",
         "usage.raise",
+        "plugin.add",
+        "group.init",
+        "group.token",
+        "group.join",
+        "group.leave",
+        "group.revoke",
+        "group.lead",
+        "plugin.search",
+        "plugin.index_import",
+        "plugin.list",
+        "plugin.remove",
+        "plugin.setup",
+        "plugin.update",
     ];
 
     #[test]
@@ -567,6 +688,7 @@ mod tests {
                     "run.failed_requests",
                     "run.retry_failed",
                     "run.rejected_records",
+                    "run.report_so_far",
                     "sink.probe",
                     "sink.list",
                     "sink.deliver",

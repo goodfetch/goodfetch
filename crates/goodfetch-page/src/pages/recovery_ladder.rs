@@ -15,13 +15,9 @@
 //! Run trace and the page's Provenance with the recovering step, never raised;
 //! an exhausted ladder raises one typed `logged_out` listing every step and
 //! chaining `login_error`.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the login handler, recovery count and re-entrancy tables are locked only for brief map/set operations, never across an `.await` or another lock (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::client::{Client, ClientRequestError};
@@ -51,6 +47,7 @@ use crate::cdp::driver::Arrived;
 use crate::page_navigation::{self, Destination};
 use crate::recovery;
 use crate::sessions::{EngineWork, OpenPage, PageEvent};
+use crate::sync::Mutex;
 use crate::trace;
 
 /// Maximum recovery attempts per page (ADR 0006; ticket #747).
@@ -76,7 +73,6 @@ impl RecoveryLadder {
     fn arm(&self, session_id: SessionId, call_id: RequestId, client: Client) -> LoginHandlerGuard {
         self.handlers
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .insert(session_id.clone(), LoginHandler { call_id, client });
         LoginHandlerGuard {
             handlers: Arc::clone(&self.handlers),
@@ -85,11 +81,7 @@ impl RecoveryLadder {
     }
 
     fn handler(&self, session_id: &SessionId) -> Option<LoginHandler> {
-        self.handlers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(session_id)
-            .cloned()
+        self.handlers.lock().get(session_id).cloned()
     }
 }
 
@@ -100,10 +92,7 @@ struct LoginHandlerGuard {
 
 impl Drop for LoginHandlerGuard {
     fn drop(&mut self) {
-        self.handlers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.session_id);
+        self.handlers.lock().remove(&self.session_id);
     }
 }
 

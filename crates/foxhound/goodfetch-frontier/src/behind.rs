@@ -10,13 +10,10 @@
 //! with `duplicate`, one batch late. A batch end that fails loses what it
 //! would have taught, as a page's lesson that failed did before.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "the evidence noted, guarded for one push, one drop or one swap, never held with another lock, across an await or while the run file is read, so there is no lock order to test under loom"
-)]
-
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::run_state::WriteWatch;
@@ -79,10 +76,16 @@ impl Lesson {
         connection: &Connection,
         pending: &mut dyn EndMerged,
         work: &CountedWork,
+        merged_kept: Option<usize>,
     ) -> rusqlite::Result<()> {
         for (from, to) in &self.hops {
             let change = rules::learn_redirect(connection, from, to, work)?;
-            learn::apply(connection, change.into_iter().collect(), pending)?;
+            learn::apply(
+                connection,
+                change.into_iter().collect(),
+                pending,
+                merged_kept,
+            )?;
         }
         if let Some(page) = &self.page {
             let changes = rules::learn(
@@ -95,7 +98,7 @@ impl Lesson {
                 },
                 work,
             )?;
-            learn::apply(connection, changes, pending)?;
+            learn::apply(connection, changes, pending, merged_kept)?;
         }
         Ok(())
     }
@@ -125,8 +128,8 @@ struct Noted {
 pub(crate) struct Behind(Mutex<Noted>);
 
 impl Behind {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Noted> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Noted> {
+        self.0.lock()
     }
 
     /// Notes `lesson`, a page's, which no job of the writer takes back.
@@ -160,6 +163,7 @@ impl Behind {
         connection: &Connection,
         pending: &mut dyn EndMerged,
         work: &CountedWork,
+        merged_kept: Option<usize>,
     ) -> rusqlite::Result<()> {
         let entries = std::mem::take(&mut self.lock().entries);
         for (_, evidence) in entries {
@@ -167,7 +171,9 @@ impl Behind {
                 Evidence::Admitted { key, from } => {
                     rules::admitted(connection, &key, from.as_ref(), Some(work))?;
                 }
-                Evidence::Lesson(lesson) => lesson.teach(connection, pending, work)?,
+                Evidence::Lesson(lesson) => {
+                    lesson.teach(connection, pending, work, merged_kept)?;
+                }
             }
         }
         Ok(())

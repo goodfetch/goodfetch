@@ -81,6 +81,44 @@
         "commands": [
           {
             "commands": [],
+            "name": "search"
+          },
+          {
+            "commands": [],
+            "name": "list"
+          },
+          {
+            "commands": [],
+            "name": "add"
+          },
+          {
+            "commands": [
+              {
+                "commands": [],
+                "name": "import"
+              }
+            ],
+            "name": "index"
+          },
+          {
+            "commands": [],
+            "name": "remove"
+          },
+          {
+            "commands": [],
+            "name": "update"
+          },
+          {
+            "commands": [],
+            "name": "setup"
+          }
+        ],
+        "name": "plugin"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
             "name": "explain"
           }
         ],
@@ -182,6 +220,10 @@
           {
             "commands": [],
             "name": "reindex"
+          },
+          {
+            "commands": [],
+            "name": "adopt"
           }
         ],
         "name": "runs"
@@ -549,6 +591,35 @@
           }
         ],
         "name": "schedule"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "init"
+          },
+          {
+            "commands": [],
+            "name": "token"
+          },
+          {
+            "commands": [],
+            "name": "join"
+          },
+          {
+            "commands": [],
+            "name": "leave"
+          },
+          {
+            "commands": [],
+            "name": "revoke"
+          },
+          {
+            "commands": [],
+            "name": "lead"
+          }
+        ],
+        "name": "group"
       }
     ],
     "name": "goodfetch-collie"
@@ -630,6 +701,44 @@
           }
         ],
         "name": "identity"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "search"
+          },
+          {
+            "commands": [],
+            "name": "list"
+          },
+          {
+            "commands": [],
+            "name": "add"
+          },
+          {
+            "commands": [
+              {
+                "commands": [],
+                "name": "import"
+              }
+            ],
+            "name": "index"
+          },
+          {
+            "commands": [],
+            "name": "remove"
+          },
+          {
+            "commands": [],
+            "name": "update"
+          },
+          {
+            "commands": [],
+            "name": "setup"
+          }
+        ],
+        "name": "plugin"
       },
       {
         "commands": [
@@ -736,6 +845,10 @@
           {
             "commands": [],
             "name": "reindex"
+          },
+          {
+            "commands": [],
+            "name": "adopt"
           }
         ],
         "name": "runs"
@@ -911,6 +1024,10 @@
           {
             "commands": [],
             "name": "rejected-records"
+          },
+          {
+            "commands": [],
+            "name": "report-so-far"
           },
           {
             "commands": [],
@@ -1147,6 +1264,35 @@
           }
         ],
         "name": "schedule"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "init"
+          },
+          {
+            "commands": [],
+            "name": "token"
+          },
+          {
+            "commands": [],
+            "name": "join"
+          },
+          {
+            "commands": [],
+            "name": "leave"
+          },
+          {
+            "commands": [],
+            "name": "revoke"
+          },
+          {
+            "commands": [],
+            "name": "lead"
+          }
+        ],
+        "name": "group"
       },
       {
         "commands": [

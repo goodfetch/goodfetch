@@ -4,7 +4,7 @@
 //! in, if any. Nothing is marked or waited for when it passes in none.
 
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use goodfetch_protocol::run::RunId;
 use tokio::time::Instant;
@@ -14,25 +14,19 @@ use crate::lease::LeaseCheck;
 use crate::run_identity::RunIdentity;
 use crate::run_state::RunState;
 pub use crate::sync::ActiveEffects;
+use crate::sync::Mutex;
 
 /// Shared list of currently active external browser drivers on a Run
 /// (`page.lend`, `page.new_cdp_session`, `run.borrow`, shared Borrowed
 /// Sessions; ADRs 0056, 0089 and 0106).
 #[derive(Clone, Default)]
 pub(crate) struct ExternalDrivers {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "locks only for a tiny Vec push/pop/peek, never across an `.await` or under another lock"
-    )]
-    commands: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    commands: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl ExternalDrivers {
     pub(crate) fn push(&self, command: &'static str) -> ExternalDriverGuard {
-        self.commands
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(command);
+        self.commands.lock().push(command);
         ExternalDriverGuard {
             drivers: Some(self.clone()),
             command,
@@ -40,15 +34,11 @@ impl ExternalDrivers {
     }
 
     pub(crate) fn active_command(&self) -> Option<&'static str> {
-        self.commands
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .first()
-            .copied()
+        self.commands.lock().first().copied()
     }
 
     fn remove(&self, command: &'static str) {
-        let mut commands = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut commands = self.commands.lock();
         if let Some(index) = commands.iter().position(|&c| c == command) {
             commands.swap_remove(index);
         }

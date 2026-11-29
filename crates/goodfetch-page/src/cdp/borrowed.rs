@@ -169,11 +169,14 @@ pub(crate) async fn connect(
         })?;
     let (engine, bridge_end) = tokio::io::duplex(BUFFER);
     let (reader, writer) = tokio::io::split(engine);
-    let (connection, driver) = Connection::new(
+    let owner = on.owner().state_owner();
+    let hook: goodfetch_cdp::OwnerHook = std::sync::Arc::new(move || owner.interrupted());
+    let (connection, driver) = Connection::new_owned(
         reader,
         writer,
         run.identity.metrics().counted_work().clone(),
         log,
+        hook,
     );
     on.spawn(async move {
         let ended = driver.run().await;

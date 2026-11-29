@@ -3,21 +3,28 @@
 //! messages each side sends built from the protocol's own types, written
 //! into the folder given as the only argument as `engine.jsonl` and
 //! `plugin.jsonl`, one message per line. The engine opens with `hello`,
-//! pings, makes a call the Plugin answers, one it does not have, and one it
-//! stops with `$/cancel` past its deadline, whose late result the Plugin
-//! still sends. `xtask compat write` runs it.
+//! pings, makes a call the Plugin answers after a `net.fetch` call back
+//! within it, one it does not have, and one it stops with `$/cancel` past
+//! its deadline, whose late result the Plugin still sends. `xtask compat
+//! write` runs it.
 #![expect(
     clippy::disallowed_methods,
     reason = "a synchronous corpus writer that writes files (ADR 0066)"
 )]
 
+#[path = "support/transcript.rs"]
+mod transcript;
+
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::jsonrpc::{
-    ErrorData, ErrorObject, ErrorResponse, META, Message, Notification, ProtocolFailure, Request,
-    RequestId, RequestMeta, Response, Version,
+    ErrorData, ErrorObject, ErrorResponse, Message, Notification, ProtocolFailure, Request,
+    RequestId, Version,
+};
+use goodfetch_protocol::plugin::net::{
+    NET_FETCH, NetFetchBody, NetFetchHeader, NetFetchParams, NetFetchResult, NetFetchSecret,
 };
 use goodfetch_protocol::plugin::{
     CANCEL, DeclaredKind, HELLO, NetworkLevel, PING, PLUGIN_PROTOCOL, PLUGIN_PROTOCOL_VERSION,
@@ -25,8 +32,8 @@ use goodfetch_protocol::plugin::{
     PluginPingResult,
 };
 use goodfetch_protocol::run::RunId;
-use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, json};
+use transcript::{call, result, to_value, write};
 
 /// The conformance harness's sample kind, which the toy Plugin implements.
 const SAMPLE_STORE: PluginKindName = PluginKindName::from_static("sample_store");
@@ -37,9 +44,6 @@ const PUT: &str = "sample_store.put";
 /// A method of the sample kind the Plugin does not have.
 const DELETE: &str = "sample_store.delete";
 
-/// The Trace context of the engine's span, which every call carries.
-const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
-
 fn main() {
     let output = PathBuf::from(
         std::env::args_os()
@@ -47,6 +51,7 @@ fn main() {
             .expect("invariant: xtask compat passes the output folder"),
     );
     let late = RequestId::Text("put-late".to_owned());
+    let fetch = RequestId::Text("fetch-0".to_owned());
     let engine = [
         call(
             RequestId::Number(0),
@@ -65,6 +70,14 @@ fn main() {
             RequestId::Number(2),
             PUT,
             &json!({ "key": "title", "value": "Dune" }),
+        ),
+        result(
+            fetch.clone(),
+            &NetFetchResult {
+                status: 200,
+                headers: vec![json_content()],
+                body: NetFetchBody::new(br#"{"stored":true}"#.to_vec()),
+            },
         ),
         call(RequestId::Number(3), DELETE, &json!({ "key": "title" })),
         call(
@@ -97,6 +110,7 @@ fn main() {
             },
         ),
         result(RequestId::Number(1), &PluginPingResult {}),
+        net_fetch(fetch, RequestId::Number(2)),
         result(RequestId::Number(2), &json!({ "replaced": false })),
         Message::Error(ErrorResponse {
             jsonrpc: Version,
@@ -116,47 +130,33 @@ fn main() {
     write(&output.join("engine.jsonl"), &engine);
     write(&output.join("plugin.jsonl"), &plugin);
 }
-
-/// `value` as JSON.
-fn to_value(value: &impl Serialize) -> Value {
-    serde_json::to_value(value).expect("invariant: the protocol's types serialize")
-}
-
-/// The engine's call of `method` with `params`, which carries the engine's
-/// Trace context in its `_meta` (ADR 0132).
-fn call(id: RequestId, method: &str, params: &impl Serialize) -> Message {
-    let mut params = to_value(params);
-    let meta = to_value(&RequestMeta {
-        traceparent: Some(TRACEPARENT.to_owned()),
-        ..RequestMeta::default()
-    });
-    params
-        .as_object_mut()
-        .expect("invariant: every call's params are an object")
-        .insert(META.to_owned(), meta);
+/// The Plugin's `net.fetch` call back `id`, within the engine's call
+/// `call_id`: a `PUT` of a JSON body to its store, authorized by a Secret
+/// the engine inserts.
+fn net_fetch(id: RequestId, call_id: RequestId) -> Message {
     Message::Request(Request {
         jsonrpc: Version,
         id,
-        method: method.to_owned(),
-        params: Some(params),
+        method: NET_FETCH.to_owned(),
+        params: Some(to_value(&NetFetchParams {
+            call_id,
+            method: "PUT".to_owned(),
+            url: "https://store.example/titles".to_owned(),
+            headers: vec![json_content()],
+            body: Some(NetFetchBody::new(br#"{"title":"Dune"}"#.to_vec())),
+            secrets: vec![NetFetchSecret::Header {
+                name: "authorization".to_owned(),
+                reference: "env:STORE_TOKEN".to_owned(),
+                template: Some("Bearer {}".to_owned()),
+            }],
+        })),
     })
 }
 
-/// The Plugin's success reply to the call `id`.
-fn result(id: RequestId, result: &impl Serialize) -> Message {
-    Message::Response(Response {
-        jsonrpc: Version,
-        id,
-        result: to_value(result),
-    })
-}
-
-/// Writes `messages` to `path`, one per line.
-fn write(path: &Path, messages: &[Message]) {
-    let mut text = String::new();
-    for message in messages {
-        text.push_str(&serde_json::to_string(message).expect("invariant: a message serializes"));
-        text.push('\n');
+/// The `content-type` header of a JSON body.
+fn json_content() -> NetFetchHeader {
+    NetFetchHeader {
+        name: "content-type".to_owned(),
+        value: "application/json".to_owned(),
     }
-    std::fs::write(path, text).expect("invariant: the output folder is writable");
 }

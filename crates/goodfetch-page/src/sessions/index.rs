@@ -25,11 +25,7 @@ use crate::cdp::live_view::WatchedTabs;
 /// handle. Clones share them.
 #[derive(Clone, Default)]
 pub(super) struct Index {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "two maps read and changed for one operation, never across another lock or an `.await`; the Sessions table's lock may be held around it, and is never taken under it, so there is no lock order to test under loom (ADR 0060)"
-    )]
-    entries: Arc<std::sync::Mutex<Entries>>,
+    entries: Arc<crate::sync::Mutex<Entries>>,
     /// Each open Session's tabs, as the Live view watches them, changed
     /// with the entries, once their lock is released.
     watched: WatchedTabs,
@@ -47,12 +43,16 @@ struct Entries {
 }
 
 impl Index {
+    /// An empty index whose lock notifies `owner` on panic (ADR 0148).
+    pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
+        Self {
+            entries: Arc::new(crate::sync::Mutex::owned(Entries::default(), owner)),
+            watched: WatchedTabs::default(),
+        }
+    }
     /// The entries, for one operation.
-    fn entries(&self) -> std::sync::MutexGuard<'_, Entries> {
-        // A panic under the lock leaves two maps that each stay whole.
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn entries(&self) -> crate::sync::MutexGuard<'_, Entries> {
+        self.entries.lock()
     }
 
     /// The open Session `session`.
@@ -221,11 +221,7 @@ impl Index {
 /// The pages a Session holds, by ID, until it ends.
 #[derive(Default)]
 pub(super) struct HeldPages {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "one map read and changed for one operation, never across another lock or an `.await`; the Sessions table's lock may be held around it, and is never taken under it, so there is no lock order to test under loom (ADR 0060)"
-    )]
-    held: std::sync::Mutex<Held>,
+    held: crate::sync::Mutex<Held>,
     /// Whether this Session holds a login for ADR 0006's built-in detector
     /// (ticket #2447), shared by every page of the Session.
     login: Arc<crate::recovery::LoginState>,
@@ -239,6 +235,15 @@ struct Held {
 }
 
 impl HeldPages {
+    /// An empty table of a Session's pages whose lock notifies `owner` on
+    /// panic (ADR 0148).
+    pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
+        Self {
+            held: crate::sync::Mutex::owned(Held::default(), owner),
+            login: Arc::default(),
+        }
+    }
+
     /// Marks that the Session holds a login, for ADR 0006's built-in
     /// detector.
     pub(super) fn mark_login_held(&self) {
@@ -255,11 +260,8 @@ impl HeldPages {
     }
 
     /// The pages, for one operation.
-    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
-        // A panic under the lock leaves a map that stays whole.
-        self.held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn held(&self) -> crate::sync::MutexGuard<'_, Held> {
+        self.held.lock()
     }
 
     /// Whether the Session has not ended yet.

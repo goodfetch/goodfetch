@@ -6,14 +6,13 @@
 //! 0146), so they sit apart from the runner, which acts on the page through
 //! the guard and its owner. A domain's approval and the waits are tested
 //! without a browser.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a page's walls' one lock guards one read or write, never held across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::cdp::ConsentAcceptedItems;
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::needs_you::consent::ConsentDomains;
@@ -167,33 +166,8 @@ impl Walls {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Page> {
-        self.0.page.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Specific cookies and `localStorage` entries created or changed by a consent
-/// acceptance, so `session.save_identity` can drop only consent state for
-/// unapproved domains while keeping login cookies and other session state
-/// (ADR 0048; ticket #2380).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ConsentAcceptedItems {
-    /// `(normalized_domain, path, name)` of cookies set during acceptance.
-    pub(crate) cookies: BTreeSet<(String, String, String)>,
-    /// `(origin, key)` of `localStorage` items set during acceptance.
-    pub(crate) storage: BTreeSet<(String, String)>,
-}
-
-impl ConsentAcceptedItems {
-    /// Whether no cookies or `localStorage` entries were recorded.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.cookies.is_empty() && self.storage.is_empty()
-    }
-
-    /// Merges `other`'s consent-set items into `self`.
-    pub(crate) fn extend(&mut self, other: Self) {
-        self.cookies.extend(other.cookies);
-        self.storage.extend(other.storage);
+    fn lock(&self) -> MutexGuard<'_, Page> {
+        self.0.page.lock()
     }
 }
 

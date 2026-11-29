@@ -9,14 +9,11 @@
 //! admission with no narrowing writes it in the same transaction, and a
 //! check looks it up there by a URL's measures.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "the sitemap rules a running crawl's seeds add, guarded for one lookup or insert inside a writer job, never held with another lock or across an await, so there is no lock order to test under loom"
-)]
-
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::metrics::Metrics;
@@ -43,6 +40,9 @@ pub struct Invariants {
     /// Each sitemap seed's rules, compiled, by their JSON as the run file
     /// keeps them with the seed's sitemaps.
     sitemap_rules: Mutex<HashMap<String, Arc<Rules>>>,
+    /// The Run's owner, notified if a panic interrupts lock-guarded state
+    /// (ADR 0148).
+    owner: goodfetch_engine::sync::OwnerSlot,
     /// The visits a batching writer has not committed, held once the Run
     /// batches its writes (#2168).
     unwritten: OnceLock<UnwrittenVisits>,
@@ -52,6 +52,12 @@ pub struct Invariants {
     /// Learning's evidence, noted until a batch's end teaches it, once the
     /// Run learns behind (#2169).
     behind: OnceLock<Arc<Behind>>,
+    /// Continuous crawl's cap on merged URLs kept per Learned rule
+    /// (`crawl.continuous.merged_kept`, ADR 0139); unset on batch crawls.
+    merged_kept: OnceLock<usize>,
+    /// Continuous crawl's `crawl.continuous.forget_after` in milliseconds
+    /// (ADR 0139); unset when identities are never forgotten.
+    forget_after_ms: OnceLock<u64>,
 }
 
 impl fmt::Debug for Invariants {
@@ -78,15 +84,24 @@ impl Invariants {
             .iter()
             .map(|budget| UrlPattern::glob(&budget.pattern))
             .collect::<Result<_, _>>()?;
+        let owner = goodfetch_engine::sync::OwnerSlot::new();
         Ok(Self {
             scope,
             bounds,
             budgets,
-            sitemap_rules: Mutex::new(HashMap::new()),
+            sitemap_rules: Mutex::owned(HashMap::new(), owner.state_owner()),
+            owner,
             unwritten: OnceLock::new(),
             work: OnceLock::new(),
             behind: OnceLock::new(),
+            merged_kept: OnceLock::new(),
+            forget_after_ms: OnceLock::new(),
         })
+    }
+
+    /// Binds this Run's owner to the invariants' lock-guarded state (ADR 0148).
+    pub fn bind_owner(&self, owner: goodfetch_engine::sync::StateOwner) {
+        self.owner.bind(owner);
     }
 
     /// The invariants the run file `connection` holds, as a Run resumes:
@@ -135,8 +150,9 @@ impl Invariants {
         committed: impl Fn() -> u64 + Send + Sync + 'static,
         metrics: &Metrics,
     ) -> &UnwrittenVisits {
-        self.unwritten
-            .get_or_init(|| UnwrittenVisits::new(budget, committed, metrics))
+        self.unwritten.get_or_init(|| {
+            UnwrittenVisits::owned(budget, committed, metrics, self.owner.state_owner())
+        })
     }
 
     /// Counts, from now on, the evidence the Run's admissions read and
@@ -195,9 +211,33 @@ impl Invariants {
         pending: &mut dyn EndMerged,
         work: &CountedWork,
     ) -> rusqlite::Result<()> {
-        self.behind
-            .get()
-            .map_or(Ok(()), |behind| behind.teach(connection, pending, work))
+        let merged_kept = self.merged_kept();
+        self.behind.get().map_or(Ok(()), |behind| {
+            behind.teach(connection, pending, work, merged_kept)
+        })
+    }
+
+    /// Sets the per-rule merged URL cap for a Continuous crawl
+    /// (`crawl.continuous.merged_kept`, ADR 0139).
+    pub fn cap_merged(&self, cap: usize) {
+        let _ = self.merged_kept.set(cap);
+    }
+
+    /// The per-rule merged URL cap, if set (`None` on batch crawls).
+    #[must_use]
+    pub(crate) fn merged_kept(&self) -> Option<usize> {
+        self.merged_kept.get().copied()
+    }
+
+    /// Sets `crawl.continuous.forget_after` in milliseconds (ADR 0139).
+    pub fn set_forget_after_ms(&self, ms: u64) {
+        let _ = self.forget_after_ms.set(ms);
+    }
+
+    /// `crawl.continuous.forget_after` in milliseconds, if set.
+    #[must_use]
+    pub fn forget_after_ms(&self) -> Option<u64> {
+        self.forget_after_ms.get().copied()
     }
 
     /// The watch the run-state writer tells as each of its jobs begins and
@@ -265,6 +305,42 @@ impl Invariants {
         self.unwritten().map_or(Ok(()), |unwritten| {
             unwritten.read(connection, self.scope.strategy().seed_keys())
         })
+    }
+
+    /// Inserts transferred `identities` (seen fingerprints from a Partition
+    /// handoff or `runs adopt`, ADR 0054) into both SQLite `visited` and the
+    /// Frontier's in-memory [`UnwrittenVisits`].
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be written.
+    pub fn install_transferred_visits(
+        &self,
+        connection: &Connection,
+        identities: &[String],
+    ) -> rusqlite::Result<()> {
+        if identities.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = connection.prepare_cached(
+            "INSERT OR IGNORE INTO visited (identity, crawl_request) VALUES (?1, 'handoff')",
+        )?;
+        for identity in identities {
+            stmt.execute([identity.as_str()])?;
+        }
+        if let Some(unwritten) = self.unwritten() {
+            unwritten.note_transferred_visits(identities);
+        }
+        Ok(())
+    }
+
+    /// Evicts deleted pending `identities` from the Frontier's in-memory
+    /// [`UnwrittenVisits`] after a Partition handoff removes their domain's
+    /// pending rows from SQLite (ADR 0054).
+    pub fn forget_visited(&self, identities: &[String]) {
+        if let Some(unwritten) = self.unwritten() {
+            unwritten.forget_visited(identities);
+        }
     }
 
     /// The first path budget whose pattern the path and query of `url`
@@ -335,10 +411,8 @@ impl Invariants {
         Ok(compiled)
     }
 
-    fn known(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Rules>>> {
-        self.sitemap_rules
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn known(&self) -> MutexGuard<'_, HashMap<String, Arc<Rules>>> {
+        self.sitemap_rules.lock()
     }
 }
 

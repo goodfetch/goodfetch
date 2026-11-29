@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use data_encoding::{BASE64, BASE64URL_NOPAD};
@@ -22,8 +22,8 @@ use goodfetch_counted_work::Row;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::egress::{EndpointPolicy, classify_socket};
 use goodfetch_engine::hostile_input::check_headers;
-use goodfetch_engine::run::secret_error;
 use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::secrets::{Purpose, RunSecrets};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tls::Trust;
@@ -104,29 +104,25 @@ pub(crate) struct CodeSources(Arc<CodeSourcesInner>);
 
 #[expect(
     clippy::disallowed_types,
-    reason = "ADR 0060: short-lived in-memory tables never held across `.await`"
+    reason = "ADR 0060: AtomicU64 sequences daemon webhook arrivals outside loom tests"
 )]
 #[derive(Default)]
 struct CodeSourcesInner {
-    used: std::sync::Mutex<UsedIds>,
-    webhooks: std::sync::Mutex<BTreeMap<String, Arc<WebhookInbox>>>,
-    daemon_webhooks: std::sync::Mutex<BTreeMap<String, Arc<WebhookInbox>>>,
+    used: crate::sync::Mutex<UsedIds>,
+    webhooks: crate::sync::Mutex<BTreeMap<String, Arc<WebhookInbox>>>,
+    daemon_webhooks: crate::sync::Mutex<BTreeMap<String, Arc<WebhookInbox>>>,
     next_daemon_seq: std::sync::atomic::AtomicU64,
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "ADR 0060: short-lived in-memory webhook inbox never held across `.await`"
-)]
 #[derive(Default)]
 struct WebhookInbox {
-    messages: std::sync::Mutex<VecDeque<WebhookMessage>>,
+    messages: crate::sync::Mutex<VecDeque<WebhookMessage>>,
     notify: Notify,
 }
 
 impl WebhookInbox {
     fn push(&self, message: WebhookMessage) {
-        let mut guard = self.messages.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.messages.lock();
         guard.push_back(message);
         while guard.len() > MAX_WEBHOOK_MESSAGES {
             guard.pop_front();
@@ -199,11 +195,7 @@ impl CodeSources {
     /// listener and installs the delivery callback on `engine`.
     fn ensure_daemon_webhook(&self, engine: &EngineContext, path: &str) -> Arc<WebhookInbox> {
         let inbox = {
-            let mut map = self
-                .0
-                .daemon_webhooks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut map = self.0.daemon_webhooks.lock();
             let entry = map
                 .entry(path.to_owned())
                 .or_insert_with(|| Arc::new(WebhookInbox::default()));
@@ -212,13 +204,7 @@ impl CodeSources {
         let inner = Arc::clone(&self.0);
         let clock = engine.clock();
         engine.set_code_source_webhook(Arc::new(move |req_path, header_from, header_id, body| {
-            let Some(target) = inner
-                .daemon_webhooks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(req_path)
-                .cloned()
-            else {
+            let Some(target) = inner.daemon_webhooks.lock().get(req_path).cloned() else {
                 return false;
             };
             let seq = inner
@@ -486,7 +472,7 @@ impl CodeSources {
         let earliest = attempt_started.checked_sub(window_span).ok();
         let latest = attempt_started.checked_add(window_span).ok();
 
-        let mut used = self.0.used.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut used = self.0.used.lock();
         for candidate in candidates {
             if let Some(received_at) = candidate.received_at {
                 if let Some(earliest) = earliest
@@ -533,25 +519,14 @@ impl CodeSources {
         addr: &str,
     ) -> Result<Arc<WebhookInbox>, String> {
         ensure_loopback_addr(addr)?;
-        if let Some(existing) = self
-            .0
-            .webhooks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(addr)
-            .cloned()
-        {
+        if let Some(existing) = self.0.webhooks.lock().get(addr).cloned() {
             return Ok(existing);
         }
 
         let listener = bind_loopback_listener(addr).await?;
         let inbox = Arc::new(WebhookInbox::default());
         {
-            let mut map = self
-                .0
-                .webhooks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut map = self.0.webhooks.lock();
             if let Some(existing) = map.get(addr).cloned() {
                 return Ok(existing);
             }
@@ -594,11 +569,7 @@ impl CodeSources {
                     }
                 }
             }
-            inner
-                .webhooks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&addr_owned);
+            inner.webhooks.lock().remove(&addr_owned);
         });
         Ok(inbox)
     }
@@ -695,10 +666,7 @@ fn read_webhook_inbox(webhook_inbox: Option<&WebhookInbox>, path: &str) -> Vec<C
     let Some(inbox) = webhook_inbox else {
         return Vec::new();
     };
-    let messages = inbox
-        .messages
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let messages = inbox.messages.lock();
     messages
         .iter()
         .filter(|msg| msg.path == path)

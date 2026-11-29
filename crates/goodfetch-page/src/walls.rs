@@ -30,18 +30,22 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::blocks::BlockClassifier;
+use crate::blocks::{Block, BlockClassifier};
 use crate::browser_run::BrowserRun;
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
 use crate::interception::domain_key;
 use crate::page_owner::PageOwner;
 use crate::page_reads::Reads;
-use crate::pages::blocked;
+use crate::proxy;
 use crate::trace;
 pub(crate) use crate::wall_state::{RefetchEligibility, WallAsk};
 #[cfg(test)]
 pub(crate) use crate::wall_state::{RefetchSkipReason, RunWalls};
+
+/// Marker-matching script shared with `pages::blocked` for classifying a
+/// reloaded page after a Wall refetch without creating a module cycle.
+const BLOCK_MARKERS_READ: &str = include_str!("pages/blocked/markers.js");
 
 /// Isolated-world snippet that hides a matched covering overlay and lifts any
 /// `overflow: hidden` scroll lock the Wall left (ADR 0052).
@@ -198,12 +202,16 @@ pub(crate) struct WallContext<'a> {
 }
 
 /// Applies the Wall allowance after `recovery`'s composed read detects a Wall.
-pub(crate) async fn handle_detected_wall(
-    ctx: &WallContext<'_>,
+pub(crate) async fn handle_detected_wall<'a, F, Fut>(
+    ctx: &WallContext<'a>,
     response: &PageResponse,
     observation: &WallObservation,
     eligibility: RefetchEligibility,
-) {
+    is_login_page: F,
+) where
+    F: FnOnce(PageResponse) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let Some(kind) = observation.wall_kind() else {
         return;
     };
@@ -304,16 +312,20 @@ pub(crate) async fn handle_detected_wall(
     {
         return;
     }
-    attempt_refetch(ctx, response, &domain, kind, eligibility).await;
+    attempt_refetch(ctx, response, &domain, kind, eligibility, is_login_page).await;
 }
 
-async fn attempt_refetch(
+async fn attempt_refetch<F, Fut>(
     ctx: &WallContext<'_>,
     response: &PageResponse,
     domain: &str,
     kind: WallKind,
     eligibility: RefetchEligibility,
-) {
+    is_login_page: F,
+) where
+    F: FnOnce(PageResponse) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     if let Err(reason) =
         ctx.run
             .walls
@@ -359,8 +371,8 @@ async fn attempt_refetch(
                 return;
             }
             let work = ctx.run.identity.metrics().counted_work();
-            if let Ok(Some(block)) =
-                blocked::block_of(ctx.driver, work, ctx.blocks, &reloaded, None).await
+            if let Some(block) =
+                classify_reloaded_block(ctx.driver, work, ctx.blocks, &reloaded).await
             {
                 ctx.owner.interception().discard_cached_navigation();
                 record_refetch_stop(
@@ -374,14 +386,7 @@ async fn attempt_refetch(
                 .await;
                 return;
             }
-            if crate::recovery::is_login_page_for_refetch(
-                ctx.driver,
-                &reloaded,
-                &response.url,
-                work,
-            )
-            .await
-            {
+            if is_login_page(reloaded).await {
                 ctx.owner.interception().discard_cached_navigation();
                 record_refetch_stop(
                     ctx.run,
@@ -434,6 +439,44 @@ async fn attempt_refetch(
             .await;
         }
     }
+}
+
+/// Classifies a reloaded Wall-refetch document for a Block or Challenge cause
+/// using the same marker-read rules as `pages::blocked::block_of`.
+async fn classify_reloaded_block(
+    driver: &PageDriver,
+    work: &goodfetch_counted_work::CountedWork,
+    blocks: &dyn BlockClassifier,
+    response: &PageResponse,
+) -> Option<Block> {
+    let party = driver.proxy().map_or(proxy::Party::Site, |proxy| {
+        let proxy_status = response
+            .headers
+            .get(proxy::PROXY_STATUS)
+            .map(String::as_str);
+        proxy::party(proxy.response(&response.url, proxy_status))
+    });
+    let markers = match party {
+        proxy::Party::Proxy => Vec::new(),
+        proxy::Party::Site => blocks.markers(response.status),
+    };
+    let holding: Vec<String> = if markers.is_empty() {
+        Vec::new()
+    } else {
+        work.count(goodfetch_counted_work::Row::NavigationDetectionReads);
+        Reads::of(CdpPage::of(driver))
+            .in_page(
+                BLOCK_MARKERS_READ,
+                json!({ "markers": markers }),
+                "wall.refetch_block_check",
+            )
+            .await
+            .ok()
+            .flatten()
+            .and_then(|found| serde_json::from_value(found).ok())
+            .unwrap_or_default()
+    };
+    blocks.classify(response, party, &holding.join("\n"))
 }
 
 /// Records a stopped refetch in `RunWalls`, Provenance, and `RunIndex` so

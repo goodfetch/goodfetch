@@ -15,7 +15,10 @@
 //! table of rows.
 
 mod compiled;
+mod html;
 mod sync;
+
+pub use html::MAX_HTML_NESTING_DEPTH;
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -220,6 +223,10 @@ rows! {
     /// state runs to lease a work item or find the pending ones, at a
     /// Durability level that batches attempts (#2169).
     LeaseReads => "F3.lease_reads", "frontier_lease", "reads";
+    /// `F3.revisits_due_window_reads`: a read of the run file's `revisits`
+    /// table to fill a domain's due revisit queue in a Continuous crawl
+    /// (ADR 0139, ADR 0140).
+    RevisitsDueWindowReads => "F3.revisits_due_window_reads", "frontier_revisit", "due_window_reads";
     /// `F3.state_reads`: a read of the run file an admission makes for the
     /// Frontier's state, the Scope's seeds, the learned rules and
     /// identities, the visited set, the Bounds' counts or the trap marks,
@@ -554,15 +561,12 @@ impl CountedWork {
     }
 
     /// `html` parsed into a tree, counted on `row`: the one function an HTML
-    /// parse goes through (ADR 0140).
+    /// parse goes through (ADR 0140). Element nesting depth is capped at
+    /// [`MAX_HTML_NESTING_DEPTH`] at parse time (#3614).
     #[must_use]
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the one counted function of an HTML parse (ADR 0140)"
-    )]
     pub fn parse_html(&self, row: Row, html: &str) -> ParsedHtml {
         self.count(row);
-        dom_query::Document::from(html)
+        html::parse_html(html)
     }
 
     /// A copy of the tree `tree`, counted on `row`: the one function a parsed

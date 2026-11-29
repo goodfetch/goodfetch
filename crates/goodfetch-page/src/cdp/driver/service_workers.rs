@@ -28,15 +28,13 @@
 //! A worker of a context whose Session's Fingerprint method shows other
 //! values than the machine's then takes those a worker reads (`masking`),
 //! still before it runs.
-#![expect(
-    clippy::disallowed_types,
-    reason = "each context's choice is set once and read by the browser's one event reader, each lock held for one map operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_cdp::generated::{browser, emulation, fetch, network, runtime, target};
 use goodfetch_cdp::{Failure, RawEvent, SessionId as TargetSession, Subscription, SubscriptionEnd};
@@ -96,7 +94,7 @@ pub(super) struct ServiceWorkerChoices {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl ServiceWorkerChoices {

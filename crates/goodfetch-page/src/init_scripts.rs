@@ -4,13 +4,11 @@
 //! part, which it belongs to, is replaced. A navigation or a Gesture sent
 //! after an init script's call waits until the script is registered, or
 //! removed once its call was cancelled ([`InitScripts::settling`]).
-#![expect(
-    clippy::disallowed_types,
-    reason = "the lock guards one page's live scripts and is never held across an `.await`, so a replacement of the page's request part takes its scripts out at once; the Page ID it reads under it is the only other lock it is held with, and that Page ID's writer never holds it, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use futures_util::future::join_all;
 use goodfetch_engine::CallError;
@@ -23,9 +21,10 @@ use tokio_util::sync::CancellationToken;
 use crate::cdp::{CdpPage, InitScriptId};
 use crate::page_children::{Child, ChildKind, OnChild};
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 /// One page's init scripts, as its calls add and remove them, its
@@ -80,13 +79,14 @@ impl InitScripts {
     /// whose Page ID `page_id` holds, none yet, added and removed by tasks
     /// of `run`.
     pub(crate) fn new(cdp: CdpPage, run: RunIdentity, page_id: watch::Receiver<PageId>) -> Self {
+        let state_owner = run.owner().state_owner();
         Self {
             shared: Arc::new(Shared {
                 cdp,
                 run,
                 pending: watch::Sender::new(0),
                 page_id,
-                frames: Mutex::default(),
+                frames: Mutex::owned(Frames::default(), state_owner),
             }),
         }
     }
@@ -345,9 +345,13 @@ impl Drop for Registered {
         let Some(key) = self.key.take() else {
             return;
         };
-        let Some(live) = lock(&self.scripts.shared.frames).live.remove(&key) else {
+        let Some(mut frames) = self.scripts.shared.frames.lock_on_drop() else {
             return;
         };
+        let Some(live) = frames.live.remove(&key) else {
+            return;
+        };
+        drop(frames);
         let leaving = self.scripts.begin();
         let scripts = self.scripts.clone();
         self.scripts.shared.run.spawn(async move {

@@ -82,6 +82,7 @@ mod tap;
 mod task;
 mod totp;
 mod version;
+mod websub;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;

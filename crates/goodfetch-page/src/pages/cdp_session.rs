@@ -6,18 +6,13 @@
 //! area 3's pool, and binding frames to the page's lease check.
 
 use std::collections::BTreeMap;
-#[expect(
-    clippy::disallowed_types,
-    reason = "short-lived CDP session table lock and runtime flag outside loom tests"
-)]
-use std::sync::Mutex;
+use std::sync::Arc;
 #[expect(
     clippy::disallowed_types,
     reason = "single-flag Runtime.enable tracker outside loom tests"
 )]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
 
 use goodfetch_engine::events::{Envelope, EventData};
 use goodfetch_engine::governor::PageHold;
@@ -44,6 +39,7 @@ use crate::errors::Call;
 use crate::lending::{self, CommandDecision};
 use crate::pool::Hold;
 use crate::sessions::OpenPage;
+use crate::sync::Mutex;
 use crate::trace;
 
 /// The Provenance action recorded when a raw CDP session attaches.
@@ -55,10 +51,6 @@ const BATCH_LIMIT: usize = 64;
 /// Active raw CDP sessions across all open pages.
 #[derive(Clone, Default)]
 pub(super) struct CdpSessions {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "short-lived CDP session table lock outside loom tests"
-    )]
     inner: Arc<Mutex<CdpSessionsState>>,
 }
 
@@ -103,7 +95,7 @@ impl CdpSessions {
         let other_code = page.driver.attach_other_code();
         let pool_hold = page.hold(PageHold::Held);
         let (closed, _) = watch::channel(false);
-        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.inner.lock();
         state.next_id += 1;
         let id = CdpSessionId(format!("{}.cdp-{}", page_id.0, state.next_id));
         let open = Arc::new(OpenCdpSession {
@@ -125,13 +117,13 @@ impl CdpSessions {
     }
 
     fn get(&self, id: &CdpSessionId) -> Option<Arc<OpenCdpSession>> {
-        let state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.inner.lock();
         state.sessions.get(id).cloned()
     }
 
     fn remove(&self, id: &CdpSessionId) -> Option<Arc<OpenCdpSession>> {
         let removed = {
-            let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.inner.lock();
             state.sessions.remove(id)
         };
         if let Some(open) = &removed {

@@ -12,7 +12,8 @@ from typing import Final, Unpack
 from goodfetch_collie_client.generated.errors import PageError, ProgramError, RefusedError, UnavailableError
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError, ErrorClass, ErrorFields, retry_after_of
 from goodfetch_collie_client.caller import details_of
-from .models import BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, HandlerFailedDetails, HookDuplicateDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
+from goodfetch_collie_client.generated.models import RunDetails
+from .models import BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
 
 
 class AttemptEndedError(BaseGoodfetchError):
@@ -122,18 +123,6 @@ class HandlerLostError(UnavailableError):
         super().__init__(message, code="handler_lost", group="unavailable", retryable=True, **fields)
 
 
-class HookDuplicateError(ProgramError):
-    """The crawl declares a second Hook of a name one of its Hooks already carries, so the declaration failed at once, with no I/O: a name identifies one Hook, in `hook_failed`, in the Run trace and for a test's `runHook`. The details name the Hook and its stage. Give each Hook its own `name`."""
-
-    typed_details: HookDuplicateDetails | None
-    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
-
-    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
-        """Takes the message the engine rendered, and what it carries."""
-        super().__init__(message, code="hook_duplicate", group="program", retryable=False, **fields)
-        self.typed_details = details_of(HookDuplicateDetails, self.details)
-
-
 class HookIneffectiveError(ProgramError):
     """A Hook can never run, so nothing was done: its `labels` or `datasets` list is empty, which fails at once with no I/O, or, when the Run starts, it is a navigation Hook all of whose Labels force a tier that does not navigate (`http`, `discovered_api` or `browser_fetch`) through `fetch.tier`, so the Run was not started. The details name the Hook and its stage. Scope it to a Label or Dataset it can see, or let one of its Labels navigate."""
 
@@ -147,7 +136,7 @@ class HookIneffectiveError(ProgramError):
 
 
 class HookUndeclaredError(ProgramError):
-    """`run.resume` or `run.retry_failed` would reopen a Run whose crawl declared Hooks in code, which run in its program and which no start under its ID declared again, so the Run was not reopened and nothing was done: its Hooks would be skipped. The details name the Run and the Hooks its run file records. Resume the Run with `crawl.start` and its Run ID from the program that declares them; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`. `crawl.start` takes no Checkpoint yet, so a Checkpoint of such a Run cannot be resumed."""
+    """`run.resume` or `run.retry_failed` would reopen a Run whose crawl declared Hooks in code, which run in its program and which no start under its ID declared again, so the Run was not reopened and nothing was done: its Hooks would be skipped. The details name the Run and the Hooks its run file records. Resume the Run with `crawl.start` and its Run ID (passing `checkpoint` to resume from a Checkpoint) from the program that declares them; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`."""
 
     typed_details: HookUndeclaredDetails | None
     """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
@@ -204,6 +193,22 @@ class LeaseLostError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="lease_lost", group="unavailable", retryable=True, **fields)
+
+
+class PartitionsExceedGroupMembersError(RefusedError):
+    """The requested Partition count exceeds the number of eligible Group members that can run this crawl. Lower `partitions`, use `auto`, or add eligible Group members."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="partitions_exceed_group_members", group="refused", retryable=False, **fields)
+
+
+class PartitionsNeedGroupError(RefusedError):
+    """A Partitioned crawl of more than one Partition needs a Daemon group: on a standalone Daemon or an Attached engine, `partitions` can only be 1."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="partitions_need_group", group="refused", retryable=False, **fields)
 
 
 class PayloadInvalidError(ProgramError):
@@ -318,6 +323,18 @@ class RetryRequestedError(PageError):
         super().__init__(message, code="retry_requested", group="page", retryable=True, **fields)
 
 
+class RunNotContinuousError(ProgramError):
+    """The Run is not a Continuous crawl, so `run.report_so_far` does not apply to it; call `run.report` once it ends. The details name the Run."""
+
+    typed_details: RunDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="run_not_continuous", group="program", retryable=False, **fields)
+        self.typed_details = details_of(RunDetails, self.details)
+
+
 class SampleCrawlRefusedError(RefusedError):
     """The sample crawl refused its pages."""
 
@@ -362,6 +379,14 @@ class StagingFullError(ProgramError):
         self.typed_details = details_of(StagingFullDetails, self.details)
 
 
+class WebsubListenerRequiredError(ProgramError):
+    """A Continuous crawl was started with `crawl.syndication.websub.mode: on` and no public HTTP listener address (`http_listener.public_url`) configured."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="websub_listener_required", group="program", retryable=False, **fields)
+
+
 ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "attempt_ended": AttemptEndedError,
     "browser_required": BrowserRequiredError,
@@ -373,7 +398,6 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "effect_staging_refused": EffectStagingRefusedError,
     "handler_failed": HandlerFailedError,
     "handler_lost": HandlerLostError,
-    "hook_duplicate": HookDuplicateError,
     "hook_ineffective": HookIneffectiveError,
     "hook_undeclared": HookUndeclaredError,
     "hook_unknown": HookUnknownError,
@@ -381,6 +405,8 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "label_unhandled": LabelUnhandledError,
     "label_unknown": LabelUnknownError,
     "lease_lost": LeaseLostError,
+    "partitions_exceed_group_members": PartitionsExceedGroupMembersError,
+    "partitions_need_group": PartitionsNeedGroupError,
     "payload_invalid": PayloadInvalidError,
     "payload_schema_changed": PayloadSchemaChangedError,
     "query_failed": QueryFailedError,
@@ -391,9 +417,11 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "response_not_ok": ResponseNotOKError,
     "response_unavailable": ResponseUnavailableError,
     "retry_requested": RetryRequestedError,
+    "run_not_continuous": RunNotContinuousError,
     "sample_crawl_refused": SampleCrawlRefusedError,
     "sheet_capacity_exceeded": SheetCapacityExceededError,
     "sink_guarantee_unmet": SinkGuaranteeUnmetError,
     "staging_full": StagingFullError,
+    "websub_listener_required": WebsubListenerRequiredError,
 }
 """The exception class of each Error code."""

@@ -11,7 +11,8 @@
             "collie-sdk-typescript",
             "collie-sdk-python",
             "collie-sdk-rust",
-            "collie-cli"
+            "collie-cli",
+            "collie-mcp"
           ],
           "executable": "goodfetch-collie",
           "stdio": false,
@@ -25,20 +26,11 @@
             "--surface",
             "sdk-rust",
             "--surface",
-            "cli"
-          ]
-        },
-        {
-          "checks": [
-            "collie-sdk-typescript-stdio"
-          ],
-          "executable": "goodfetch-collie",
-          "stdio": true,
-          "journeys": [
-            "--product",
-            "collie",
+            "cli",
             "--surface",
-            "sdk-typescript"
+            "mcp-stdio",
+            "--surface",
+            "mcp-http"
           ]
         }
       ]
@@ -51,6 +43,7 @@
       "steps": [
         {
           "checks": [
+            "collie-sdk-typescript-stdio",
             "collie-sdk-python-stdio",
             "collie-sdk-rust-stdio"
           ],
@@ -59,6 +52,8 @@
           "journeys": [
             "--product",
             "collie",
+            "--surface",
+            "sdk-typescript",
             "--surface",
             "sdk-python",
             "--surface",
@@ -79,12 +74,6 @@
             "--surface",
             "foxhound-cli"
           ]
-        },
-        {
-          "checks": [
-            "older-engine-current-browser-host"
-          ],
-          "browser_host_skew": "older_engine"
         }
       ]
     },
@@ -92,8 +81,14 @@
       "name": "current-3",
       "version": null,
       "tag": null,
-      "minutes": 35,
+      "minutes": 39,
       "steps": [
+        {
+          "checks": [
+            "older-engine-current-browser-host"
+          ],
+          "browser_host_skew": "older_engine"
+        },
         {
           "checks": [
             "current-engine-older-browser-host"
@@ -116,10 +111,6 @@
     }
   ],
   "awaiting": [
-    {
-      "check": "collie-mcp",
-      "issue": 1452
-    },
     {
       "check": "foxhound-sdk-typescript",
       "issue": 1509

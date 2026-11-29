@@ -116,6 +116,9 @@ const config: ViteUserConfig = defineConfig({
             exclude: [...outside, "**/generated/**"],
           },
         }),
+    // Bound per-run worker fan-out on shared multi-slot hosts (defaults to
+    // availableParallelism() - 1 = 31 Node workers on a 32-thread host).
+    maxWorkers: process.env["CI"] ? 8 : 4,
     // Every project extends this, so none collects a file outside the
     // sources, such as another checkout's tests under `.claude/worktrees/`.
     exclude: outside,

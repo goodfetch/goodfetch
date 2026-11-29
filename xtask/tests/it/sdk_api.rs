@@ -8,7 +8,7 @@
 //! member. The tests run the repository's installed TypeScript, API
 //! Extractor and Griffe on a workspace holding Collie's packages alone,
 //! which the check reads as the SDKs whose other packages have no API yet.
-//! Covers: story:1-30
+//! Covers: story:1-30, story:11-175
 
 use crate::workspace::{Workspace, finding};
 

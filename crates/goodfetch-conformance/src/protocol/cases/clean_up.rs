@@ -16,6 +16,10 @@
 //! by the Errors the engine answers, by the Run report and by the Run
 //! trace the engine writes, its Provenance log included. The retries with
 //! blocking off (ticket #716) are `blocking_off`'s.
+//!
+//! Size: one concern — the Clean-up conformance suite's cases and shared
+//! Proving-ground assertions (blocking, hiding, extraction removal, and
+//! paywall rules).
 
 use std::time::Duration;
 

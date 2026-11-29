@@ -26,6 +26,10 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail, ensure};
 use goodfetch_protocol::catalog::{ValueKind, ValueShape};
 use goodfetch_protocol::egress::LOCAL_ADDRESSES_SHAPE;
+use goodfetch_protocol::foxhound::continuous::{
+    LASTMOD_TRUST_MIN_PRECISION_SHAPE, REVISIT_DOMAIN_SHARE_SHAPE, REVISIT_ORDER_SHAPE,
+    REVISIT_POLICY_SHAPE,
+};
 use goodfetch_protocol::foxhound::dataset::DATASET_SETTINGS_SHAPE;
 use goodfetch_protocol::foxhound::fetch::SAMPLE_REFRESH_SHAPE;
 use goodfetch_protocol::foxhound::frontier::PATH_BUDGET_SHAPE;
@@ -35,6 +39,8 @@ use goodfetch_protocol::page::browser_host::BROWSER_HOST_SHAPE;
 use goodfetch_protocol::page::emulation::{
     DEVICE_SCALE_FACTOR_SHAPE, GEOLOCATION_SHAPE, NETWORK_THROTTLE_SHAPE, VIEWPORT_SHAPE,
 };
+use goodfetch_protocol::plugin::hook::HOOK_ENTRY_SHAPE;
+use goodfetch_protocol::plugin::settings::PLUGIN_ENTRY_SHAPE;
 use goodfetch_protocol::run::durability::BATCH_THRESHOLD_SHAPE;
 use goodfetch_protocol::schedule::{SCHEDULE_CATCH_UP_SHAPE, SCHEDULE_PAUSE_TIMEOUT_SHAPE};
 use goodfetch_protocol::secrets::code_sources::CODE_SOURCE_SHAPE;
@@ -57,7 +63,7 @@ use super::{HEADER, Setter, comment};
 /// `ValueKind::Shape`), by the shape: rustc checks the path when the crate
 /// builds, and the shape's own `check` reads that type. A new shape a key
 /// takes fails the generation until it is listed here.
-const SHAPES: [(&ValueShape, &str); 21] = [
+const SHAPES: [(&ValueShape, &str); 27] = [
     (
         &BROWSER_HOST_SHAPE,
         "::goodfetch_protocol::page::browser_host::BrowserHostSetting",
@@ -95,6 +101,22 @@ const SHAPES: [(&ValueShape, &str); 21] = [
         "::goodfetch_protocol::foxhound::fetch::SampleRefresh",
     ),
     (
+        &REVISIT_POLICY_SHAPE,
+        "::goodfetch_protocol::foxhound::continuous::RevisitPolicy",
+    ),
+    (
+        &REVISIT_ORDER_SHAPE,
+        "::goodfetch_protocol::foxhound::continuous::RevisitOrder",
+    ),
+    (
+        &REVISIT_DOMAIN_SHARE_SHAPE,
+        "::goodfetch_protocol::foxhound::continuous::RevisitDomainShare",
+    ),
+    (
+        &LASTMOD_TRUST_MIN_PRECISION_SHAPE,
+        "::goodfetch_protocol::foxhound::continuous::LastmodTrustMinPrecision",
+    ),
+    (
         &BATCH_THRESHOLD_SHAPE,
         "::goodfetch_protocol::run::durability::BatchThreshold",
     ),
@@ -111,12 +133,12 @@ const SHAPES: [(&ValueShape, &str); 21] = [
         "::goodfetch_protocol::settings::session_source::SessionSource",
     ),
     (
-        &DATASET_SETTINGS_SHAPE,
-        "::goodfetch_protocol::foxhound::dataset::DatasetSettings",
-    ),
-    (
         &SINK_SHAPE,
         "::goodfetch_protocol::foxhound::sink::SinkSettings",
+    ),
+    (
+        &DATASET_SETTINGS_SHAPE,
+        "::goodfetch_protocol::foxhound::dataset::DatasetSettings",
     ),
     (
         &CLIENT_CERTIFICATE_SHAPE,
@@ -133,6 +155,14 @@ const SHAPES: [(&ValueShape, &str); 21] = [
     (
         &HTTP_CREDENTIALS_SHAPE,
         "Vec<::goodfetch_protocol::settings::http_credentials::HttpCredential>",
+    ),
+    (
+        &PLUGIN_ENTRY_SHAPE,
+        "::goodfetch_protocol::plugin::settings::PluginEntry",
+    ),
+    (
+        &HOOK_ENTRY_SHAPE,
+        "::goodfetch_protocol::plugin::hook::HookEntry",
     ),
     (
         &SCHEDULE_CATCH_UP_SHAPE,
@@ -514,7 +544,7 @@ impl Enums {
         let mut body = String::new();
         let mut arms = String::new();
         for word in words {
-            let variant = rust_type(&word.replace('-', "_"))
+            let variant = rust_type(&word.replace(['-', '+'], "_"))
                 .filter(|variant| {
                     variant
                         .chars()

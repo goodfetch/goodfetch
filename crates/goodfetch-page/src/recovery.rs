@@ -311,7 +311,17 @@ async fn by_page_check(
             owner: judging.owner,
             blocks: judging.blocks,
         };
-        walls::handle_detected_wall(&ctx, response, wall, judging.refetch_eligibility).await;
+        let work = judging.run.identity.metrics().counted_work();
+        walls::handle_detected_wall(
+            &ctx,
+            response,
+            wall,
+            judging.refetch_eligibility,
+            |reloaded| async move {
+                is_login_page_for_refetch(judging.driver, &reloaded, &response.url, work).await
+            },
+        )
+        .await;
     }
     Ok(())
 }
@@ -362,7 +372,17 @@ async fn by_built_in(judging: &Judging<'_>, response: &PageResponse) -> Result<(
             owner: judging.owner,
             blocks: judging.blocks,
         };
-        walls::handle_detected_wall(&ctx, response, wall, judging.refetch_eligibility).await;
+        let work = judging.run.identity.metrics().counted_work();
+        walls::handle_detected_wall(
+            &ctx,
+            response,
+            wall,
+            judging.refetch_eligibility,
+            |reloaded| async move {
+                is_login_page_for_refetch(judging.driver, &reloaded, &response.url, work).await
+            },
+        )
+        .await;
     }
     Ok(())
 }

@@ -136,6 +136,7 @@ impl Subject {
                     goodfetch_frontier::RULES_TABLES,
                     goodfetch_frontier::payload::TABLES,
                     goodfetch_frontier::sitemap::TABLES,
+                    goodfetch_frontier::syndication::TABLES,
                     goodfetch_frontier::trap_links::TABLES,
                 ],
                 1,
@@ -233,6 +234,7 @@ impl Subject {
                             priority,
                             forefront,
                             depth: 0,
+                            initial_interval_ms: None,
                         },
                     )
                 },
@@ -393,15 +395,22 @@ fn sitemap_read() -> SitemapRead {
         let seeded = seeded.with_sitemaps(connection)?;
         let leased = super::lease(connection, std::slice::from_ref(&fetch))?;
         let mut read = Changed::default();
-        let keyed = super::read_sitemap(
+        let (keyed, _outcome) = super::read_sitemap(
             connection,
             &invariants,
             &policy,
             (&fetch, leased[0].lease_epoch),
-            &Document::Entries(vec![
-                "https://shop.test/a".to_owned(),
-                "https://shop.test/b".to_owned(),
-            ]),
+            &Document::Entries {
+                entries: vec![
+                    goodfetch_frontier::sitemap::SitemapEntry::loc("https://shop.test/a"),
+                    goodfetch_frontier::sitemap::SitemapEntry::loc("https://shop.test/b"),
+                ],
+                is_news: false,
+            },
+            (
+                goodfetch_frontier::sitemap::ReadOptions::default(),
+                &super::SitemapHintPolicy::default(),
+            ),
             (&keys, &CountedWork::default(), &mut read),
         )?
         .expect("the fetch's lease holds");
@@ -465,6 +474,7 @@ fn a_sitemap_seeds_admission_and_its_sitemaps_read_answer_what_they_changed() {
                 added: 2,
                 fetches_ended: 1,
                 sitemaps: Some(vec![report(1, 2)]),
+                sources: Some(Vec::new()),
                 ..Changed::default()
             },
         )
@@ -532,4 +542,318 @@ proptest! {
             .collect();
         prop_assert_eq!(admitted, expected);
     }
+}
+
+/// Regression for `#249` (`P20`):
+/// 1. `remove_domain_pending_and_counts` decodes `o.outcome` JSON and decrements
+///    only the handed-off domain's exact `(kind, name)` row in `request_counts`,
+///    leaving other domains' `skipped`/`blocked` counts untouched.
+/// 2. `export_and_remove_domains` evicts deleted pending identities from
+///    in-memory `UnwrittenVisits`.
+/// 3. `install_domain_handoff` computes canonical `visited.identity` (POST body
+///    SHA-256 and declared `key:`) via `Key::of` + `Fixed::of`.
+///
+/// Covers: story:3-118
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end handoff unit test covering request_counts, UnwrittenVisits eviction, and canonical identities in one scenario"
+)]
+fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visits() {
+    use goodfetch_frontier::canonical_identity;
+    use goodfetch_protocol::foxhound::block::BlockCause;
+    use goodfetch_protocol::foxhound::frontier::HttpBody;
+    use goodfetch_protocol::foxhound::outcomes::SkipReason;
+
+    let conn = Connection::open_in_memory().unwrap();
+    for tables in [
+        TABLES,
+        VISITED_TABLES,
+        SCOPE_TABLES,
+        BOUNDS_TABLES,
+        goodfetch_frontier::sitemap::TABLES,
+        goodfetch_frontier::syndication::TABLES,
+        goodfetch_frontier::trap_links::TABLES,
+        goodfetch_frontier::payload::TABLES,
+    ] {
+        for stmt in tables.statements {
+            conn.execute_batch(stmt).unwrap();
+        }
+    }
+
+    let frontier =
+        goodfetch_frontier::Invariants::new(Scope::default(), Bounds::default()).unwrap();
+    let metrics = goodfetch_engine::metrics::Metrics::none();
+    let _unwritten = frontier.hold_unwritten(
+        goodfetch_frontier::SharedBudget::new(1024 * 1024),
+        || 0,
+        &metrics,
+    );
+    let invariants = crate::invariants::Invariants::new(
+        frontier,
+        goodfetch_frontier::payload::PayloadRules::read(&conn).unwrap(),
+        crate::labels::Fragments::default(),
+    );
+
+    let mut positions = super::Positions::of(&conn).unwrap();
+    let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let mut changed = Changed::default();
+
+    // Add 1 skipped (`duplicate`) on moving.test, 1 skipped (`handler`) on
+    // kept.test, and 1 blocked (`challenge`) on kept.test.
+    let moving_skip_url = goodfetch_frontier::Url::parse("https://moving.test/dup").unwrap();
+    let moving_skip_id = super::add(
+        &conn,
+        &mut positions,
+        &moving_skip_url,
+        Adding {
+            method: &HttpMethod::get(),
+            headers: None,
+            body: None,
+            label: "page",
+            payload: None,
+            priority: 0,
+            forefront: false,
+            depth: 0,
+            initial_interval_ms: None,
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_items SET domain_key = 'moving.test', status = 'leased', lease_epoch = 1 WHERE id = ?1",
+        [moving_skip_id.as_str()],
+    )
+    .unwrap();
+    super::end(
+        &conn,
+        &moving_skip_id,
+        1,
+        Unsuccessful::Skipped {
+            reason: SkipReason::Duplicate,
+            message: None,
+        },
+        now,
+        &mut changed,
+    )
+    .unwrap();
+
+    let kept_skip_url = goodfetch_frontier::Url::parse("https://kept.test/skip").unwrap();
+    let kept_skip_id = super::add(
+        &conn,
+        &mut positions,
+        &kept_skip_url,
+        Adding {
+            method: &HttpMethod::get(),
+            headers: None,
+            body: None,
+            label: "page",
+            payload: None,
+            priority: 0,
+            forefront: false,
+            depth: 0,
+            initial_interval_ms: None,
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_items SET domain_key = 'kept.test', status = 'leased', lease_epoch = 1 WHERE id = ?1",
+        [kept_skip_id.as_str()],
+    )
+    .unwrap();
+    super::end(
+        &conn,
+        &kept_skip_id,
+        1,
+        Unsuccessful::Skipped {
+            reason: SkipReason::Handler,
+            message: Some("keep".to_owned()),
+        },
+        now,
+        &mut changed,
+    )
+    .unwrap();
+
+    let kept_block_url = goodfetch_frontier::Url::parse("https://kept.test/wall").unwrap();
+    let kept_block_id = super::add(
+        &conn,
+        &mut positions,
+        &kept_block_url,
+        Adding {
+            method: &HttpMethod::get(),
+            headers: None,
+            body: None,
+            label: "page",
+            payload: None,
+            priority: 0,
+            forefront: false,
+            depth: 0,
+            initial_interval_ms: None,
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_items SET domain_key = 'kept.test', status = 'leased', lease_epoch = 1 WHERE id = ?1",
+        [kept_block_id.as_str()],
+    )
+    .unwrap();
+    super::end(
+        &conn,
+        &kept_block_id,
+        1,
+        Unsuccessful::Blocked(BlockCause::Challenge),
+        now,
+        &mut changed,
+    )
+    .unwrap();
+
+    // Add a pending POST request with body + a pending request with declared key
+    // on `moving.test`, and note them in `UnwrittenVisits`.
+    let post_url = goodfetch_frontier::Url::parse("https://moving.test/submit#frag").unwrap();
+    let post_body = HttpBody::new(b"hello=world".to_vec());
+    let post_method = HttpMethod::parse("POST").unwrap();
+    let post_id = super::add(
+        &conn,
+        &mut positions,
+        &post_url,
+        Adding {
+            method: &post_method,
+            headers: None,
+            body: Some(&post_body),
+            label: "page",
+            payload: None,
+            priority: 0,
+            forefront: false,
+            depth: 0,
+            initial_interval_ms: None,
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_items SET domain_key = 'moving.test' WHERE id = ?1",
+        [post_id.as_str()],
+    )
+    .unwrap();
+    let expected_post_identity = canonical_identity(
+        &post_url,
+        Declared {
+            method: &post_method,
+            body: Some(post_body.bytes()),
+            key: None,
+            keeps_fragment: false,
+        },
+    );
+    conn.execute(
+        "INSERT INTO visited (identity, crawl_request) VALUES (?1, ?2)",
+        (expected_post_identity.as_str(), post_id.as_str()),
+    )
+    .unwrap();
+
+    let keyed_url = goodfetch_frontier::Url::parse("https://moving.test/custom").unwrap();
+    let keyed_id = super::add(
+        &conn,
+        &mut positions,
+        &keyed_url,
+        Adding {
+            method: &HttpMethod::get(),
+            headers: None,
+            body: None,
+            label: "page",
+            payload: None,
+            priority: 0,
+            forefront: false,
+            depth: 0,
+            initial_interval_ms: None,
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_items SET domain_key = 'moving.test' WHERE id = ?1",
+        [keyed_id.as_str()],
+    )
+    .unwrap();
+    let expected_declared_identity = canonical_identity(
+        &keyed_url,
+        Declared {
+            method: &HttpMethod::get(),
+            body: None,
+            key: Some("custom-k1"),
+            keeps_fragment: false,
+        },
+    );
+    conn.execute(
+        "INSERT INTO visited (identity, crawl_request) VALUES (?1, ?2)",
+        (expected_declared_identity.as_str(), keyed_id.as_str()),
+    )
+    .unwrap();
+    invariants
+        .frontier()
+        .unwritten()
+        .unwrap()
+        .note_transferred_visits(&[
+            expected_post_identity.clone(),
+            expected_declared_identity.clone(),
+        ]);
+
+    // Export & remove `moving.test`:
+    let snapshots =
+        super::export_and_remove_domains(&conn, &invariants, &["moving.test".to_owned()]).unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].pending.len(), 2);
+    assert_eq!(snapshots[0].pending[1].key.as_deref(), Some("custom-k1"));
+
+    // 1. Exact request_counts preserved for `kept.test`, decremented for `moving.test`.
+    let counts: BTreeMap<(String, String), i64> = conn
+        .prepare("SELECT kind, name, count FROM request_counts")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(
+        !counts.contains_key(&("skipped".to_owned(), "duplicate".to_owned())),
+        "{counts:?}"
+    );
+    assert_eq!(
+        counts.get(&("skipped".to_owned(), "handler".to_owned())),
+        Some(&1),
+        "{counts:?}"
+    );
+    assert_eq!(
+        counts.get(&("blocked".to_owned(), "challenge".to_owned())),
+        Some(&1),
+        "{counts:?}"
+    );
+
+    // 2. Deleted pending visits were evicted from `UnwrittenVisits`, so re-installing
+    //    `moving.test` back onto the same Partition succeeds with canonical identities!
+    let mut dst_positions =
+        super::Positions::committing(&conn, Some(Keys::new(|_| "moving.test".to_owned()))).unwrap();
+    let (added, _) =
+        super::install_domain_handoff(&conn, &mut dst_positions, &invariants, &snapshots[0])
+            .unwrap();
+    assert_eq!(
+        added.len(),
+        2,
+        "both pending items must install with canonical identities"
+    );
+    let visited: std::collections::BTreeSet<String> = conn
+        .prepare("SELECT identity FROM visited")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(
+        visited.contains(&expected_post_identity),
+        "POST body SHA-256 identity missing: {visited:?}"
+    );
+    assert!(
+        visited.contains(&expected_declared_identity),
+        "declared key: identity missing: {visited:?}"
+    );
 }

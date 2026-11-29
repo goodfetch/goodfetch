@@ -170,7 +170,18 @@ pub(super) fn settings_module(settings: &[Setting]) -> Result<String> {
 /// The settings module of Foxhound's package: its Connection's, a crawl's
 /// and a Label's types, and [`DEPRECATED_SETTINGS`].
 pub(super) fn foxhound_settings_module(settings: &[Setting]) -> Result<String> {
-    module(settings, &FOXHOUND_SCOPES)
+    let mut text = module(settings, &FOXHOUND_SCOPES)?;
+    if settings.iter().any(|setting| setting.name == "sinks") {
+        text.push_str(
+            "\n\nSinkSettings = SinksEntry\n\"\"\"One Sink's entry in `sinks.<name>.*` (ADRs 0026 and 0103).\"\"\"\n",
+        );
+    }
+    if settings.iter().any(|setting| setting.name == "datasets") {
+        text.push_str(
+            "\n\nDatasetSettings = DatasetsEntry\n\"\"\"One Dataset's entry in `datasets.<name>.*` (ADR 0016).\"\"\"\n",
+        );
+    }
+    Ok(text)
 }
 
 /// A settings module: each of `scopes`' types, and [`DEPRECATED_SETTINGS`].

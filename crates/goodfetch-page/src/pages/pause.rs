@@ -8,13 +8,9 @@
 //! the page/browser/Run ends, records how it ended in `trace/pauses.jsonl`
 //! and (for a person's answer or a browser close) in the Audit log, and runs
 //! the deferred Page check on the page left when the pause ends.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the active pauses map is locked only for one insert, lookup or removal, never across an `.await` or another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::audit::Origin;
@@ -48,6 +44,7 @@ use crate::guard::{self, Awaited, Wait, Window};
 use crate::page_functions::{self, Returned};
 use crate::page_reads;
 use crate::sessions::{OpenPage, PageEvent};
+use crate::sync::{Mutex, MutexGuard};
 use crate::url_pattern::UrlPattern;
 
 /// One person's answer sent to a waiting Human pause.
@@ -65,8 +62,8 @@ struct AnswerRequest {
 pub(super) struct ActivePauses(Arc<Mutex<BTreeMap<PageId, mpsc::Sender<AnswerRequest>>>>);
 
 impl ActivePauses {
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<PageId, mpsc::Sender<AnswerRequest>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<PageId, mpsc::Sender<AnswerRequest>>> {
+        self.0.lock()
     }
 
     /// Registers a waiting pause for `page_id` until the returned guard drops.

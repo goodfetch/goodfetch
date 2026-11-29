@@ -2,12 +2,7 @@
 //! 0089 and 0099; ticket #749).
 
 use std::collections::BTreeMap;
-#[expect(
-    clippy::disallowed_types,
-    reason = "short-lived active lend table lock outside loom tests"
-)]
-use std::sync::Mutex;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use goodfetch_engine::governor::PageHold;
 use goodfetch_engine::runs::ExternalDriverGuard;
@@ -26,15 +21,12 @@ use crate::cdp::driver::OtherCodeGuard;
 use crate::lending::{self, LendEndpoint, LendStart};
 use crate::pool::Hold;
 use crate::sessions::OpenPage;
+use crate::sync::Mutex;
 use crate::trace;
 
 /// Active lending endpoints across open pages.
 #[derive(Clone, Default)]
 pub(super) struct ActiveLends {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "short-lived active lend table lock outside loom tests"
-    )]
     inner: Arc<Mutex<LendsState>>,
 }
 
@@ -62,18 +54,18 @@ struct OpenLend {
 
 impl ActiveLends {
     fn next_id(&self, page_id: &PageId) -> CdpEndpointId {
-        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.inner.lock();
         state.next_id += 1;
         CdpEndpointId(format!("{}.lend-{}", page_id.0, state.next_id))
     }
 
     fn insert(&self, open: Arc<OpenLend>) {
-        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.inner.lock();
         state.lends.insert(open.id.clone(), open);
     }
 
     fn remove(&self, id: &CdpEndpointId) -> Option<Arc<OpenLend>> {
-        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.inner.lock();
         state.lends.remove(id)
     }
 }

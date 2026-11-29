@@ -45,6 +45,31 @@ impl fmt::Debug for Carried {
     }
 }
 
+/// Specific cookies and `localStorage` entries created or changed by a consent
+/// acceptance, so `session.save_identity` can drop only consent state for
+/// unapproved domains while keeping login cookies and other session state
+/// (ADR 0048; ticket #2380).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ConsentAcceptedItems {
+    /// `(normalized_domain, path, name)` of cookies set during acceptance.
+    pub(crate) cookies: std::collections::BTreeSet<(String, String, String)>,
+    /// `(origin, key)` of `localStorage` items set during acceptance.
+    pub(crate) storage: std::collections::BTreeSet<(String, String)>,
+}
+
+impl ConsentAcceptedItems {
+    /// Whether no cookies or `localStorage` entries were recorded.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cookies.is_empty() && self.storage.is_empty()
+    }
+
+    /// Merges `other`'s consent-set items into `self`.
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.cookies.extend(other.cookies);
+        self.storage.extend(other.storage);
+    }
+}
+
 impl Carried {
     /// Builds [`Carried`] from cookies and `localStorage` captured from a live
     /// browser context.
@@ -258,11 +283,8 @@ impl Carried {
     /// changed between `before` and `after` a consent-wall acceptance
     /// (ADR 0048; ticket #2380). Pre-existing login cookies and storage items
     /// whose values did not change are excluded.
-    pub(crate) fn diff_consent_items(
-        before: &Self,
-        after: &Self,
-    ) -> crate::consent_walls::ConsentAcceptedItems {
-        let mut items = crate::consent_walls::ConsentAcceptedItems::default();
+    pub(crate) fn diff_consent_items(before: &Self, after: &Self) -> ConsentAcceptedItems {
+        let mut items = ConsentAcceptedItems::default();
         let before_cookies: BTreeMap<(String, String, String), &str> = before
             .cookies
             .iter()
@@ -293,10 +315,7 @@ impl Carried {
     /// Drops only the specific cookies and `localStorage` entries recorded in
     /// `items`, leaving login cookies, other storage keys, IndexedDB, and OPFS
     /// intact (ADR 0048; ticket #2380).
-    pub(crate) fn drop_consent_items(
-        &mut self,
-        items: &crate::consent_walls::ConsentAcceptedItems,
-    ) {
+    pub(crate) fn drop_consent_items(&mut self, items: &ConsentAcceptedItems) {
         if items.is_empty() {
             return;
         }

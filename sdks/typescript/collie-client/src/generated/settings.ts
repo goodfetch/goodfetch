@@ -151,6 +151,80 @@ export interface Settings {
      * `checkpoint.interval`.
      */
     readonly interval?: number | null;
+    readonly objectStorage?: {
+      readonly az?: {
+        /**
+         * Azure Storage account name used for `az://` Checkpoints.
+         *
+         * `checkpoint.object_storage.az.account`.
+         */
+        readonly account?: string | null;
+        /**
+         * Secret reference for the Base64-encoded Azure Storage `SharedKey` used for `az://` Checkpoints.
+         *
+         * `checkpoint.object_storage.az.account_key`.
+         */
+        readonly accountKey?: string | null;
+        /**
+         * Endpoint URL for `az://` Checkpoints, such as an Azurite emulator URL; defaults to `https://<account>.blob.core.windows.net`.
+         *
+         * `checkpoint.object_storage.az.endpoint`.
+         */
+        readonly endpoint?: string | null;
+        /**
+         * Secret reference for the Azure Storage SAS query token used for `az://` Checkpoints when `account_key` is not set.
+         *
+         * `checkpoint.object_storage.az.sas_token`.
+         */
+        readonly sasToken?: string | null;
+      };
+      readonly gs?: {
+        /**
+         * Secret reference for the `OAuth2` bearer access token used for `gs://` Checkpoints.
+         *
+         * `checkpoint.object_storage.gs.access_token`.
+         */
+        readonly accessToken?: string | null;
+        /**
+         * Endpoint URL for `gs://` Checkpoints; defaults to `https://storage.googleapis.com`.
+         *
+         * `checkpoint.object_storage.gs.endpoint`.
+         */
+        readonly endpoint?: string | null;
+      };
+      readonly s3?: {
+        /**
+         * Secret reference for the AWS access key ID used for `s3://` Checkpoints.
+         *
+         * `checkpoint.object_storage.s3.access_key_id`.
+         */
+        readonly accessKeyId?: string | null;
+        /**
+         * Endpoint URL for `s3://` Checkpoints, for S3-compatible stores such as R2 or `RustFS`; defaults to AWS S3 for the configured region.
+         *
+         * `checkpoint.object_storage.s3.endpoint`.
+         */
+        readonly endpoint?: string | null;
+        /**
+         * Signing region for `s3://` Checkpoints; defaults to `us-east-1`.
+         *
+         * `checkpoint.object_storage.s3.region`.
+         */
+        readonly region?: string | null;
+        /**
+         * Secret reference for the AWS secret access key used for `s3://` Checkpoints.
+         *
+         * `checkpoint.object_storage.s3.secret_access_key`.
+         */
+        readonly secretAccessKey?: string | null;
+        /**
+         * Optional Secret reference for the AWS session token used for temporary credentials on `s3://` Checkpoints.
+         *
+         * `checkpoint.object_storage.s3.session_token`.
+         */
+        readonly sessionToken?: string | null;
+      };
+    };
   };
   readonly cleanUp?: {
     /**
@@ -159,6 +233,12 @@ export interface Settings {
      * `clean_up.fetch_timeout`.
      */
     readonly fetchTimeout?: number;
+    /**
+     * Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.
+     *
+     * `clean_up.follow_latest`.
+     */
+    readonly followLatest?: boolean | null;
     /**
      * Where a new Run's Clean-up rules come from: `release` (the default), the set this release pins, with the embedded part as fallback; `daily`, the opt-in daily channel, whose registry it makes a configured destination, refused with `capability_unavailable` until the engine checks the channel's signature; `upstream`, the Filter lists from their authors' URLs, which it makes configured destinations. A Run holds to the version it starts with for its whole life, a resume included; `egress.offline` turns the fetching off. Operator policy can lock it.
      *
@@ -386,6 +466,12 @@ export interface Settings {
      */
     readonly runShare?: number;
   };
+  /**
+   * Hooks named in settings: each entry names `{ name, stage, plugin | script, permissions? }`. Layers append in order from Operator policy to the run layer, never removing an earlier layer's Hooks; a lock on `hooks` in Operator policy forbids adding more, and a repeated `name` fails with `hook_duplicate`.
+   *
+   * `hooks`.
+   */
+  readonly hooks?: readonly ({ readonly datasets?: readonly string[]; readonly labels?: readonly string[]; readonly name: string; readonly permissions?: { readonly domains?: readonly string[]; readonly grants?: readonly ("secret_value" | "effects" | "page_script" | "session_credentials")[]; readonly secrets?: readonly string[] }; readonly plugin?: string; readonly script?: string; readonly stage: "before_navigation" | "after_navigation" | "page_ready" | "run_started" | "checkpoint_taken" | "run_migrated" | "limit_reached" | "run_ended" | string })[];
   readonly identified?: {
     /**
      * Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
@@ -440,6 +526,12 @@ export interface Settings {
      */
     readonly throttle?: { readonly downloadBytesPerSecond?: number | null; readonly latency?: number; readonly offline?: boolean; readonly uploadBytesPerSecond?: number | null } | null;
   };
+  /**
+   * Each Plugin's settings, by its name, as `plugins.<name>.settings`: the fields its manifest's `settings_schema` declares, which the engine checks as it starts the Plugin, a value the schema refuses being `setting_invalid` naming its key, as `plugins.<name>.settings.<field>`, and a field left out taking the schema's `default`. A field the schema marks `"secret": true` takes only a Secret reference, such as `env:NAME`, a value given in its place being refused with `setting_invalid`; the engine resolves it, and passes it into the Plugin's environment only for a Plugin whose manifest's `permissions.grants` holds `secret_value`. The nearest layer's entry for a Plugin wins, and a Plugin it leaves out keeps the entry beneath. The engine reads a Plugin's settings from the Run's settings as the first call naming the Plugin starts it, and they hold for the rest of the Run: the setting is fixed for the Run's life, a start under the Run's ID that changes it being refused, and a page's value changes nothing. None by default. `config explain` returns each installed Plugin's schema. An Operator policy's entry also says whether the Plugin loads, as `plugins.<name>.allow` and `plugins.<name>.digest`, and approves each permission its manifest asks for on its own, as `plugins.<name>.approved`: a Plugin that is not first-party loads only when `allow` is `true`, `false` refuses any Plugin, and a pin refuses another digest, each with `plugin_not_allowed`; a call that needs a permission not approved fails with `plugin_permission_denied`. Those three fields are set in an Operator policy only, a lower layer that sets them being refused with `setting_not_applicable`, and a lower layer's entry for the Plugin keeps them. `goodfetch plugin add` writes them after a person approves the Plugin.
+   *
+   * `plugins`.
+   */
+  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[] }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
   readonly politeness?: {
     /**
      * Whether a Run sharing Politeness takes each key's Delegation: while no other engine of the user uses a key, its engine keeps the key's Permits and state in memory, each Permit with no transaction on the Politeness file, and writes to the file at once what a site asked (a 429, a `Retry-After`, a backoff, a halved ceiling, a new Crawl-delay). Another engine that needs the key recalls it, and one whose holder is gone reclaims it, its delay counted from the reclaim. `false` takes and gives back each Permit in transactions of the file, unless the Run's engine already holds the key's Delegation for another Run: the Permit then comes from memory too, so the key's limits hold across both Runs. Ignored at `politeness.sharing: run`.
@@ -664,11 +756,11 @@ export interface Settings {
   };
   readonly secrets?: {
     /**
-     * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+     * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
      *
      * `secrets.placeholders`.
      */
-    readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
+    readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly formField?: string; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
     /**
      * The Secret references a Run resolves again at each use, such as a rotating token's. Any other reference is resolved once for each placeholder it fills and its value reused for the rest of the Run, its domain binding checked at each use; none by default.
      *
@@ -846,7 +938,7 @@ export interface Settings {
      */
     readonly ai?: number;
     /**
-     * One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.
+     * How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
      *
      * `timeout.close`.
      */
@@ -1097,6 +1189,80 @@ export interface RunSettings {
      * `checkpoint.interval`.
      */
     readonly interval?: number | null;
+    readonly objectStorage?: {
+      readonly az?: {
+        /**
+         * Azure Storage account name used for `az://` Checkpoints.
+         *
+         * `checkpoint.object_storage.az.account`.
+         */
+        readonly account?: string | null;
+        /**
+         * Secret reference for the Base64-encoded Azure Storage `SharedKey` used for `az://` Checkpoints.
+         *
+         * `checkpoint.object_storage.az.account_key`.
+         */
+        readonly accountKey?: string | null;
+        /**
+         * Endpoint URL for `az://` Checkpoints, such as an Azurite emulator URL; defaults to `https://<account>.blob.core.windows.net`.
+         *
+         * `checkpoint.object_storage.az.endpoint`.
+         */
+        readonly endpoint?: string | null;
+        /**
+         * Secret reference for the Azure Storage SAS query token used for `az://` Checkpoints when `account_key` is not set.
+         *
+         * `checkpoint.object_storage.az.sas_token`.
+         */
+        readonly sasToken?: string | null;
+      };
+      readonly gs?: {
+        /**
+         * Secret reference for the `OAuth2` bearer access token used for `gs://` Checkpoints.
+         *
+         * `checkpoint.object_storage.gs.access_token`.
+         */
+        readonly accessToken?: string | null;
+        /**
+         * Endpoint URL for `gs://` Checkpoints; defaults to `https://storage.googleapis.com`.
+         *
+         * `checkpoint.object_storage.gs.endpoint`.
+         */
+        readonly endpoint?: string | null;
+      };
+      readonly s3?: {
+        /**
+         * Secret reference for the AWS access key ID used for `s3://` Checkpoints.
+         *
+         * `checkpoint.object_storage.s3.access_key_id`.
+         */
+        readonly accessKeyId?: string | null;
+        /**
+         * Endpoint URL for `s3://` Checkpoints, for S3-compatible stores such as R2 or `RustFS`; defaults to AWS S3 for the configured region.
+         *
+         * `checkpoint.object_storage.s3.endpoint`.
+         */
+        readonly endpoint?: string | null;
+        /**
+         * Signing region for `s3://` Checkpoints; defaults to `us-east-1`.
+         *
+         * `checkpoint.object_storage.s3.region`.
+         */
+        readonly region?: string | null;
+        /**
+         * Secret reference for the AWS secret access key used for `s3://` Checkpoints.
+         *
+         * `checkpoint.object_storage.s3.secret_access_key`.
+         */
+        readonly secretAccessKey?: string | null;
+        /**
+         * Optional Secret reference for the AWS session token used for temporary credentials on `s3://` Checkpoints.
+         *
+         * `checkpoint.object_storage.s3.session_token`.
+         */
+        readonly sessionToken?: string | null;
+      };
+    };
   };
   readonly cleanUp?: {
     /**
@@ -1105,6 +1271,12 @@ export interface RunSettings {
      * `clean_up.fetch_timeout`.
      */
     readonly fetchTimeout?: number;
+    /**
+     * Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.
+     *
+     * `clean_up.follow_latest`.
+     */
+    readonly followLatest?: boolean | null;
     /**
      * Where a new Run's Clean-up rules come from: `release` (the default), the set this release pins, with the embedded part as fallback; `daily`, the opt-in daily channel, whose registry it makes a configured destination, refused with `capability_unavailable` until the engine checks the channel's signature; `upstream`, the Filter lists from their authors' URLs, which it makes configured destinations. A Run holds to the version it starts with for its whole life, a resume included; `egress.offline` turns the fetching off. Operator policy can lock it.
      *
@@ -1312,6 +1484,12 @@ export interface RunSettings {
      */
     readonly runShare?: number;
   };
+  /**
+   * Hooks named in settings: each entry names `{ name, stage, plugin | script, permissions? }`. Layers append in order from Operator policy to the run layer, never removing an earlier layer's Hooks; a lock on `hooks` in Operator policy forbids adding more, and a repeated `name` fails with `hook_duplicate`.
+   *
+   * `hooks`.
+   */
+  readonly hooks?: readonly ({ readonly datasets?: readonly string[]; readonly labels?: readonly string[]; readonly name: string; readonly permissions?: { readonly domains?: readonly string[]; readonly grants?: readonly ("secret_value" | "effects" | "page_script" | "session_credentials")[]; readonly secrets?: readonly string[] }; readonly plugin?: string; readonly script?: string; readonly stage: "before_navigation" | "after_navigation" | "page_ready" | "run_started" | "checkpoint_taken" | "run_migrated" | "limit_reached" | "run_ended" | string })[];
   readonly identified?: {
     /**
      * Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
@@ -1366,6 +1544,12 @@ export interface RunSettings {
      */
     readonly throttle?: { readonly downloadBytesPerSecond?: number | null; readonly latency?: number; readonly offline?: boolean; readonly uploadBytesPerSecond?: number | null } | null;
   };
+  /**
+   * Each Plugin's settings, by its name, as `plugins.<name>.settings`: the fields its manifest's `settings_schema` declares, which the engine checks as it starts the Plugin, a value the schema refuses being `setting_invalid` naming its key, as `plugins.<name>.settings.<field>`, and a field left out taking the schema's `default`. A field the schema marks `"secret": true` takes only a Secret reference, such as `env:NAME`, a value given in its place being refused with `setting_invalid`; the engine resolves it, and passes it into the Plugin's environment only for a Plugin whose manifest's `permissions.grants` holds `secret_value`. The nearest layer's entry for a Plugin wins, and a Plugin it leaves out keeps the entry beneath. The engine reads a Plugin's settings from the Run's settings as the first call naming the Plugin starts it, and they hold for the rest of the Run: the setting is fixed for the Run's life, a start under the Run's ID that changes it being refused, and a page's value changes nothing. None by default. `config explain` returns each installed Plugin's schema. An Operator policy's entry also says whether the Plugin loads, as `plugins.<name>.allow` and `plugins.<name>.digest`, and approves each permission its manifest asks for on its own, as `plugins.<name>.approved`: a Plugin that is not first-party loads only when `allow` is `true`, `false` refuses any Plugin, and a pin refuses another digest, each with `plugin_not_allowed`; a call that needs a permission not approved fails with `plugin_permission_denied`. Those three fields are set in an Operator policy only, a lower layer that sets them being refused with `setting_not_applicable`, and a lower layer's entry for the Plugin keeps them. `goodfetch plugin add` writes them after a person approves the Plugin.
+   *
+   * `plugins`.
+   */
+  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[] }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
   readonly politeness?: {
     /**
      * Whether a Run sharing Politeness takes each key's Delegation: while no other engine of the user uses a key, its engine keeps the key's Permits and state in memory, each Permit with no transaction on the Politeness file, and writes to the file at once what a site asked (a 429, a `Retry-After`, a backoff, a halved ceiling, a new Crawl-delay). Another engine that needs the key recalls it, and one whose holder is gone reclaims it, its delay counted from the reclaim. `false` takes and gives back each Permit in transactions of the file, unless the Run's engine already holds the key's Delegation for another Run: the Permit then comes from memory too, so the key's limits hold across both Runs. Ignored at `politeness.sharing: run`.
@@ -1590,11 +1774,11 @@ export interface RunSettings {
   };
   readonly secrets?: {
     /**
-     * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+     * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
      *
      * `secrets.placeholders`.
      */
-    readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
+    readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly formField?: string; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
     /**
      * The Secret references a Run resolves again at each use, such as a rotating token's. Any other reference is resolved once for each placeholder it fills and its value reused for the rest of the Run, its domain binding checked at each use; none by default.
      *
@@ -1772,7 +1956,7 @@ export interface RunSettings {
      */
     readonly ai?: number;
     /**
-     * One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.
+     * How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
      *
      * `timeout.close`.
      */
@@ -2106,11 +2290,11 @@ export interface SessionSettings {
   };
   readonly secrets?: {
     /**
-     * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+     * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
      *
      * `secrets.placeholders`.
      */
-    readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
+    readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly formField?: string; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
   };
   readonly session?: {
     /**
@@ -2240,6 +2424,7 @@ const SPELLING: Spelling = {
     cdpCommandLog: "cdp_command_log",
     colorScheme: "color_scheme",
     deviceScaleFactor: "device_scale_factor",
+    executablePath: "executable_path",
     geolocation: "geolocation",
     hasTouch: "has_touch",
     headless: "headless",
@@ -2265,10 +2450,30 @@ const SPELLING: Spelling = {
   }],
   checkpoint: ["checkpoint", {
     interval: "interval",
+    objectStorage: ["object_storage", {
+      az: ["az", {
+        account: "account",
+        accountKey: "account_key",
+        endpoint: "endpoint",
+        sasToken: "sas_token",
+      }],
+      gs: ["gs", {
+        accessToken: "access_token",
+        endpoint: "endpoint",
+      }],
+      s3: ["s3", {
+        accessKeyId: "access_key_id",
+        endpoint: "endpoint",
+        region: "region",
+        secretAccessKey: "secret_access_key",
+        sessionToken: "session_token",
+      }],
+    }],
   }],
   cleanUp: ["clean_up", {
     channel: "channel",
     fetchTimeout: "fetch_timeout",
+    followLatest: "follow_latest",
     lists: "lists",
     update: "update",
     version: "version",
@@ -2290,6 +2495,7 @@ const SPELLING: Spelling = {
   }],
   daemon: ["daemon", {
     address: "address",
+    advertiseURL: "advertise_url",
     drainGrace: "drain_grace",
     idleTimeout: "idle_timeout",
     tls: ["tls", {
@@ -2361,10 +2567,12 @@ const SPELLING: Spelling = {
     sampleInterval: "sample_interval",
     workerThreads: "worker_threads",
   }],
+  hooks: "hooks",
   httpListener: ["http_listener", {
     address: "address",
     enabled: "enabled",
     port: "port",
+    publicURL: "public_url",
   }],
   identified: ["identified", {
     signatureAgent: "signature_agent",
@@ -2412,6 +2620,12 @@ const SPELLING: Spelling = {
     metricsEndpoint: "metrics_endpoint",
     tracesEndpoint: "traces_endpoint",
   }],
+  plugin: ["plugin", {
+    index: ["index", {
+      url: "url",
+    }],
+  }],
+  plugins: { setting: "plugins", value: { values: { fields: { "approved": ["approved", { fields: { "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials" } }], "reduced_confinement": "reducedConfinement" } } } },
   politeness: ["politeness", {
     degradedMax: "degraded_max",
     delegation: "delegation",
@@ -2504,7 +2718,7 @@ const SPELLING: Spelling = {
   }],
   secrets: ["secrets", {
     byReference: "by_reference",
-    placeholders: { setting: "placeholders", value: { values: { fields: { "code_source": "codeSource" } } } },
+    placeholders: { setting: "placeholders", value: { values: { fields: { "code_source": "codeSource", "form_field": "formField" } } } },
     resolveEachUse: "resolve_each_use",
   }],
   security: ["security", {
@@ -2574,6 +2788,7 @@ const SPELLING: Spelling = {
   }],
   usage: ["usage", {
     ledgerReadInterval: "ledger_read_interval",
+    thresholds: "thresholds",
   }],
   version: ["version", {
     ageNotice: "age_notice",

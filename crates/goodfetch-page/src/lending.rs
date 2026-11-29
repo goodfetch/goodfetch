@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -276,12 +276,8 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             }
             let auth_check = authorities.clone();
             let expected = token.clone();
-            #[expect(
-                clippy::disallowed_types,
-                reason = "single-threaded handshake callback records one RefusalReason with no contention"
-            )]
-            let refusal_reason: Arc<std::sync::Mutex<Option<RefusalReason>>> =
-                Arc::new(std::sync::Mutex::new(None));
+            let refusal_reason: Arc<crate::sync::Mutex<Option<RefusalReason>>> =
+                Arc::new(crate::sync::Mutex::new(None));
             let callback_reason = Arc::clone(&refusal_reason);
             #[expect(
                 clippy::result_large_err,
@@ -303,9 +299,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                 if let Err((status, message, reason)) =
                     validate_handshake(host, origin, auth, &auth_check, &expected)
                 {
-                    *callback_reason
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(reason);
+                    *callback_reason.lock() = Some(reason);
                     let mut reply = ErrorResponse::new(Some(message.to_owned()));
                     *reply.status_mut() = status;
                     reply
@@ -337,10 +331,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             let ws = match upgraded {
                 Ok(ws) => ws,
                 Err(error) => {
-                    let recorded = refusal_reason
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take();
+                    let recorded = refusal_reason.lock().take();
                     if let Some(reason) = recorded {
                         page.run
                             .engine

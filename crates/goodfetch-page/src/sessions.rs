@@ -66,12 +66,13 @@ use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::local_addresses::Unavailable;
 use goodfetch_engine::request_signing::{KeyError, RequestSigner};
 use goodfetch_engine::response_cache::Caching;
-use goodfetch_engine::run::{secret_error, settings_error};
+use goodfetch_engine::run::settings_error;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_key::Sealed;
 use goodfetch_engine::run_state::{RunStateError, RunStateTables, SecretColumn, run_row};
 use goodfetch_engine::runs::{self, RunError, RunKeyError};
 use goodfetch_engine::secrets::Purpose;
+use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{
     RunSettings, SettingsError, Values, check_session_source, setting, value_as,
 };
@@ -100,7 +101,9 @@ use goodfetch_protocol::settings::{
 };
 use goodfetch_protocol::usage::PROXY_BYTES;
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::OnceCell;
+
+use crate::sync::AsyncMutex as Mutex;
 
 use self::index::{HeldPages, Index};
 use self::life::{Ending, PageLife, SessionLife, session_closed};
@@ -180,6 +183,7 @@ const SESSION_MARK: &str = ".session-";
 /// Connection shares. Clones share them.
 #[derive(Clone)]
 pub(crate) struct Sessions {
+    owner: goodfetch_engine::sync::OwnerSlot,
     /// Each live Run's table of its Sessions, and the pages that ended.
     state: Arc<Mutex<State>>,
     /// The open Sessions and their pages, by ID, to their Session's handle.
@@ -750,9 +754,12 @@ impl Sessions {
         approvals: Approvals,
         handler_pages: Arc<dyn HandlerPages>,
     ) -> Self {
+        let owner = goodfetch_engine::sync::OwnerSlot::new();
+        let state_owner = owner.state_owner();
         Self {
-            state: Arc::new(Mutex::new(State::default())),
-            index: Index::default(),
+            owner,
+            state: Arc::new(Mutex::owned(State::default(), state_owner.clone())),
+            index: Index::owned(state_owner.clone()),
             pins,
             launcher,
             interception,
@@ -760,7 +767,7 @@ impl Sessions {
             dialogs,
             approvals,
             handler_pages,
-            page_owners: PageOwners::default(),
+            page_owners: PageOwners::owned(state_owner),
         }
     }
 
@@ -806,6 +813,7 @@ impl Sessions {
         mut params: NewSessionParams,
         context: &CallContext,
     ) -> Result<SessionOpened, CallError> {
+        self.owner.bind(context.engine().owner().state_owner());
         let run = live(&params.run_id, context).await?;
         let named = checked_new_source(&run, &mut params, context)?;
         let settings = self
@@ -943,8 +951,8 @@ impl Sessions {
                 }))
             });
             let open = Arc::new(Session {
+                pages: HeldPages::owned(owner.state_owner()),
                 owner,
-                pages: HeldPages::default(),
                 run: Arc::clone(&run),
                 position,
                 seat,
@@ -1306,8 +1314,8 @@ impl Sessions {
             }
         };
         let held = Arc::new(Session {
+            pages: HeldPages::owned(owner.state_owner()),
             owner,
-            pages: HeldPages::default(),
             run: Arc::clone(run),
             position,
             seat,
@@ -2959,7 +2967,7 @@ async fn extractor_installed(
                 key: CONTENT_EXTRACTOR.name.to_owned(),
                 layer: Some(SettingsLayer::Run),
                 reason: format!(
-                    "{error}: name a built-in, {}, or an installed Extractor Plugin",
+                    "{error}: name a built-in ({}), install an Extractor Plugin, or register an SDK handler",
                     CONTENT_EXTRACTORS.join(", ")
                 ),
             },
@@ -3055,7 +3063,7 @@ async fn open_proxy(
 /// Run's state as unavailable.
 fn no_source(run: &Arc<BrowserRun>, error: RunKeyError, context: &CallContext) -> CallError {
     match error {
-        RunKeyError::Secret(error) => goodfetch_engine::run::secret_error(&error),
+        RunKeyError::Secret(error) => secret_error(&error),
         error => unavailable(run, &error, context),
     }
 }
@@ -3399,8 +3407,8 @@ async fn reopened_session(
         });
     warn_gpc(run, &session, gpc).await;
     Ok(Session {
+        pages: HeldPages::owned(owner.state_owner()),
         owner,
-        pages: HeldPages::default(),
         run: Arc::clone(run),
         position,
         seat,

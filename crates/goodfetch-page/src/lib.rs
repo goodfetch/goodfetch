@@ -65,6 +65,7 @@ pub mod robots_txt;
 mod saved_identity;
 mod sessions;
 mod state_import;
+mod sync;
 mod trace;
 pub mod turns;
 pub mod url_pattern;

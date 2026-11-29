@@ -76,6 +76,7 @@ mod head_order;
 mod ignored_sources;
 mod image_pins;
 mod ingest;
+mod interrupted_locks;
 mod journey_selection;
 mod journey_variants;
 mod journeys;
@@ -94,6 +95,8 @@ mod minute_ceiling;
 mod mocking_lockfile;
 mod models;
 mod modules;
+#[cfg(unix)]
+mod mutants;
 mod mutants_typescript;
 mod no_retry;
 mod notices;

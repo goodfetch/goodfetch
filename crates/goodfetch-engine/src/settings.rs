@@ -27,6 +27,7 @@ mod scopes;
 mod tests;
 mod values;
 
+use std::io;
 use std::sync::Arc;
 
 use goodfetch_counted_work::{CountedWork, Row};
@@ -42,7 +43,7 @@ pub(crate) use files::json_of_table;
 pub use files::{
     LOWEST_MINOR_KEY, MachineLayers, SettingsFiles, configuration, find_project,
     fuzz_settings_file, operator_policy, policy_version, project_settings, rewrite, set,
-    user_configuration,
+    user_configuration, user_configuration_with_members,
 };
 pub use hosts::HostEntry;
 pub(crate) use keys::fixed_keys;
@@ -50,7 +51,10 @@ pub use resolve::{
     Effective, HostDefaults, Layers, Policy, Recipe, Resolved, SettingValue, Unapplied,
     catalog_default, catalog_value, check_recipe_may_set, get_or_default, resolve, value_as,
 };
-pub use scopes::{beneath_connection, check_client_bounds, check_scope};
+pub use scopes::{
+    InheritedUnapplied, beneath_connection, beneath_connection_for_run, check_client_bounds,
+    check_scope,
+};
 pub use values::{Values, check_session_source};
 
 use crate::tasks::TaskOwner;
@@ -76,6 +80,8 @@ struct Inner {
     owner: TaskOwner,
     work: CountedWork,
     host: Host,
+    group_member: crate::sync::Mutex<Option<String>>,
+    changes: tokio::sync::broadcast::Sender<()>,
     snapshot: Snapshot,
 }
 
@@ -251,6 +257,8 @@ impl Settings {
                 search,
                 found: tokio::sync::OnceCell::new(),
             },
+            group_member: crate::sync::Mutex::new(None),
+            changes: tokio::sync::broadcast::Sender::new(32),
             snapshot: Snapshot {
                 first: tokio::sync::OnceCell::new(),
                 kept: tokio::sync::watch::Sender::new(Kept::default()),
@@ -266,6 +274,123 @@ impl Settings {
     /// The Product whose keys it applies.
     pub fn product(&self) -> Product {
         self.0.product
+    }
+
+    /// Sets this engine's Group member name so `[group_member.<name>]`
+    /// machine-specific settings apply on this member alone (ADRs 0028 and
+    /// 0055).
+    pub fn set_group_member(&self, member: Option<String>) {
+        *self.0.group_member.lock() = member;
+    }
+
+    /// This engine's Group member name, if it belongs to a Daemon group.
+    pub fn group_member(&self) -> Option<String> {
+        self.0.group_member.lock().clone()
+    }
+
+    /// Subscribes to notifications sent whenever this engine writes its
+    /// Operator policy or user configuration files (used by a Lead Daemon to
+    /// push versioned updates to Group members, ADR 0055).
+    pub fn subscribe_changes(&self) -> tokio::sync::broadcast::Receiver<()> {
+        self.0.changes.subscribe()
+    }
+
+    /// Notifies subscribers that one of this engine's settings files changed.
+    pub fn notify_written(&self) {
+        let _ = self.0.changes.send(());
+    }
+
+    /// Reads the raw TOML text of `layer`'s file (`OperatorPolicy` or
+    /// `UserConfiguration`), returning `Ok(None)` when the file is absent.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error other than `NotFound`, or `InvalidInput` for another
+    /// layer.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs a read-only file read on the blocking pool.
+    pub async fn read_file_text(&self, layer: SettingsLayer) -> io::Result<Option<String>> {
+        let path = match layer {
+            SettingsLayer::OperatorPolicy => self.0.files.operator_policy().to_owned(),
+            SettingsLayer::UserConfiguration => self.0.files.user_configuration().to_owned(),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("`{other:?}` has no machine settings file"),
+                ));
+            }
+        };
+        self.0
+            .owner
+            .blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "reads a settings file on Settings' blocking TaskOwner"
+                )]
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => Ok(Some(text)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })
+            .await
+    }
+
+    /// Atomically writes (or removes when `content` is `None`) the cached
+    /// TOML file for `layer` (`OperatorPolicy` or `UserConfiguration`) on a
+    /// Group member and refreshes this engine's settings snapshot without
+    /// firing `changes` (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// Any filesystem error while writing or removing the file, or
+    /// `InvalidInput` for another layer.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for completion; the blocking atomic
+    /// file write and snapshot refresh may still finish in the background.
+    pub async fn write_cached_file(
+        &self,
+        layer: SettingsLayer,
+        content: Option<String>,
+    ) -> io::Result<()> {
+        let path = match layer {
+            SettingsLayer::OperatorPolicy => self.0.files.operator_policy().to_owned(),
+            SettingsLayer::UserConfiguration => self.0.files.user_configuration().to_owned(),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("`{other:?}` has no machine settings file"),
+                ));
+            }
+        };
+        let settings = self.clone();
+        self.0
+            .owner
+            .blocking(move || {
+                if let Some(text) = content {
+                    if let Some(parent) = path.parent() {
+                        crate::durable::create_folder(parent)?;
+                    }
+                    crate::durable::replace(&path, text.as_bytes())?;
+                } else {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "removes a cached settings file on Settings' blocking TaskOwner"
+                    )]
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                settings.read_blocking();
+                Ok(())
+            })
+            .await
     }
 
     /// Reads the machine's layers now, and keeps them as the engine's
@@ -359,10 +484,12 @@ impl Settings {
             kept.begun += 1;
             ticket = kept.begun;
         });
-        let machine = Arc::new(MachineSettings::of(
-            self.0.files.load(self.0.product),
-            self.0.product,
-        ));
+        let member = self.group_member();
+        let loaded = match member.as_deref() {
+            Some(member) => self.0.files.load_for(self.0.product, Some(member)),
+            None => self.0.files.load(self.0.product),
+        };
+        let machine = Arc::new(MachineSettings::of(loaded, self.0.product));
         kept.send_if_modified(|kept| {
             let later = ticket > kept.read;
             if later {
@@ -481,10 +608,12 @@ impl Settings {
         if opening.exposed {
             project = project.with_run_authority();
         }
+        let group_member = machine.group_member_values();
         let layers = Layers {
             host: machine.defaults_under(host),
             operator_policy: machine.operator_policy.clone(),
             user_configuration: machine.user_configuration.clone(),
+            group_member,
             project_configuration: project,
             recipe,
             registered,
@@ -521,6 +650,23 @@ impl RunSettings {
         &self.resolved
     }
 
+    /// Records a setting inherited from a higher scope (such as a Connection's
+    /// `sinks` on a Collie Run) as unapplied so `config.explain` shows it
+    /// inactive (ADR 0103).
+    pub(crate) fn with_unapplied(mut self, entries: Vec<(&'static str, Value, Product)>) -> Self {
+        for (key, value, product) in entries {
+            self.resolved.add_unapplied(
+                key,
+                Unapplied {
+                    value,
+                    layer: SettingsLayer::Run,
+                    product,
+                },
+            );
+        }
+        self
+    }
+
     /// The path of the project configuration the Run opened with, when it
     /// sets `key`, nested as its file nests it.
     pub fn project_setting(&self, key: &str) -> Option<&str> {
@@ -533,6 +679,11 @@ impl RunSettings {
 /// values or a request; code that knows its key names the constant.
 pub fn setting(name: &str) -> Option<&'static goodfetch_protocol::catalog::Setting> {
     keys::find(name).map(|found| found.setting)
+}
+
+/// The smallest Product that honours the setting named `name`.
+fn setting_product(name: &str) -> Product {
+    keys::find(name).map_or(Product::Collie, |found| found.product)
 }
 
 /// The protocol version that added the setting `key`, when one has it.

@@ -202,18 +202,40 @@ pub(super) fn file_of(
     })
 }
 
+/// How a [`Masked`] writer formats its withheld placeholder when the engine's
+/// masks were interrupted (ADR 0148).
+#[derive(Clone, Copy)]
+enum LineFormat {
+    Text,
+    Json,
+}
+
 /// A subscriber's writer whose every writer passes its lines through the
 /// engine's masks as a kept output (spec #564): no value a Run resolved
 /// reaches a log, unless its Run's `security.redaction` is off.
 pub(super) struct Masked<M> {
     masks: Masks,
     inner: M,
+    format: LineFormat,
 }
 
 impl<M> Masked<M> {
-    /// `inner`'s writers, each masking with `masks`.
+    /// `inner`'s writers, each masking plain-text lines with `masks`.
     pub(super) fn new(masks: Masks, inner: M) -> Self {
-        Self { masks, inner }
+        Self {
+            masks,
+            inner,
+            format: LineFormat::Text,
+        }
+    }
+
+    /// `inner`'s writers, each masking JSON lines with `masks`.
+    pub(super) fn json(masks: Masks, inner: M) -> Self {
+        Self {
+            masks,
+            inner,
+            format: LineFormat::Json,
+        }
     }
 }
 
@@ -224,6 +246,7 @@ impl<'a, M: MakeWriter<'a>> MakeWriter<'a> for Masked<M> {
         MaskedLine {
             masks: self.masks.clone(),
             inner: self.inner.make_writer(),
+            format: self.format,
             buffers: LINE_BUFFERS.try_with(Cell::take).unwrap_or_default(),
         }
     }
@@ -264,10 +287,25 @@ thread_local! {
 pub(super) struct MaskedLine<W: Write> {
     masks: Masks,
     inner: W,
+    format: LineFormat,
     buffers: LineBuffers,
 }
 
 impl<W: Write> MaskedLine<W> {
+    fn write_withheld(format: LineFormat, out: &mut Vec<u8>) {
+        match format {
+            LineFormat::Text => {
+                out.extend_from_slice(b"(withheld: the engine's masks were interrupted)\n");
+            }
+            LineFormat::Json => {
+                out.extend_from_slice(
+                    br#"{"level":"WARN","fields":{"message":"(withheld: the engine's masks were interrupted)"}}"#,
+                );
+                out.push(b'\n');
+            }
+        }
+    }
+
     /// Hands the line held so far, masked, to `inner` in one write.
     fn hand_over(&mut self) -> std::io::Result<()> {
         let LineBuffers { held, masked } = &mut self.buffers;
@@ -275,7 +313,12 @@ impl<W: Write> MaskedLine<W> {
             return Ok(());
         }
         masked.clear();
-        self.masks.apply_bytes_into(held, Scope::KeptOutput, masked);
+        if !self
+            .masks
+            .apply_bytes_if_live_into(held, Scope::KeptOutput, masked)
+        {
+            Self::write_withheld(self.format, masked);
+        }
         held.as_mut_slice().zeroize();
         held.clear();
         self.inner.write_all(masked)
@@ -400,7 +443,7 @@ pub(super) fn install(logs: Logs<'_>) -> Installed {
                     .json()
                     .with_timer(timer)
                     .with_span_events(FmtSpan::CLOSE)
-                    .with_writer(Masked::new(logs.masks.clone(), writer))
+                    .with_writer(Masked::json(logs.masks.clone(), writer))
                     .with_filter(filter()),
             ),
         )
@@ -422,7 +465,7 @@ pub(super) fn install(logs: Logs<'_>) -> Installed {
             .json()
             .with_timer(timer)
             .with_span_events(FmtSpan::CLOSE)
-            .with_writer(Masked::new(logs.masks.clone(), file))
+            .with_writer(Masked::json(logs.masks.clone(), file))
             .with_filter(filter())
     });
     let endpoint = logs.settings.and_then(|settings| {
@@ -501,4 +544,31 @@ fn export(
         None => provider,
     }
     .build())
+}
+
+#[cfg(test)]
+mod withheld_tests {
+    use super::{LineFormat, MaskedLine};
+
+    #[test]
+    fn json_withheld_line_is_valid_json_lines_and_text_is_plain() {
+        let mut json_line = Vec::new();
+        MaskedLine::<Vec<u8>>::write_withheld(LineFormat::Json, &mut json_line);
+        assert!(json_line.ends_with(b"\n"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&json_line).expect("withheld JSON log line must parse as JSON");
+        assert_eq!(parsed["level"], "WARN");
+        assert!(
+            parsed["fields"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("withheld"))
+        );
+
+        let mut text_line = Vec::new();
+        MaskedLine::<Vec<u8>>::write_withheld(LineFormat::Text, &mut text_line);
+        assert_eq!(
+            text_line,
+            b"(withheld: the engine's masks were interrupted)\n"
+        );
+    }
 }

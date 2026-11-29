@@ -11,14 +11,12 @@
 //! and answers the same held request on the same page; the steps' pure
 //! judgement, the routes, the answers and the pending navigations are in
 //! their own modules.
-#![expect(
-    clippy::disallowed_types,
-    reason = "routes are armed and answers delivered as their call arrives, before any `.await`: each lock guards one table or map for one operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+
+use crate::sync::Mutex;
 
 use data_encoding::BASE64;
 use futures_util::StreamExt as _;
@@ -236,6 +234,7 @@ impl PageContext {
         refusals: Refusals,
         run: RunPowers,
     ) -> Self {
+        let owner = run.identity().owner().state_owner();
         Self {
             cdp: CdpPage::of(&driver),
             driver,
@@ -245,15 +244,15 @@ impl PageContext {
             policy,
             blocking,
             refusals,
-            responses: Mutex::new(BTreeMap::new()),
-            storing: Mutex::new(BTreeMap::new()),
-            recorded_responses: Mutex::new(BTreeMap::new()),
-            carried: Mutex::new(BTreeMap::new()),
-            document: Mutex::new(Arc::from("")),
-            authenticated: Mutex::new(Authenticated::default()),
-            secret_headers: Mutex::new(BTreeMap::new()),
-            permit: Mutex::new(None),
-            proxy_permit: Mutex::new(None),
+            responses: Mutex::owned(BTreeMap::new(), owner.clone()),
+            storing: Mutex::owned(BTreeMap::new(), owner.clone()),
+            recorded_responses: Mutex::owned(BTreeMap::new(), owner.clone()),
+            carried: Mutex::owned(BTreeMap::new(), owner.clone()),
+            document: Mutex::owned(Arc::from(""), owner.clone()),
+            authenticated: Mutex::owned(Authenticated::default(), owner.clone()),
+            secret_headers: Mutex::owned(BTreeMap::new(), owner.clone()),
+            permit: Mutex::owned(None, owner.clone()),
+            proxy_permit: Mutex::owned(None, owner),
             lookups: None,
             source_domains: None,
             approvals: None,
@@ -266,8 +265,9 @@ impl PageContext {
     /// named `url` when it attached it: the source the Filter lists judge
     /// its requests without a `Referer` by.
     pub(super) fn with_document(self, url: &str) -> Self {
+        let owner = self.run.identity().owner().state_owner();
         Self {
-            document: Mutex::new(Arc::from(url)),
+            document: Mutex::owned(Arc::from(url), owner),
             ..self
         }
     }
@@ -978,19 +978,23 @@ impl PageContext {
     /// failed carrying the refusal, and the navigation waiting on it raises
     /// it, or else the Run trace records it; for a `fetch`, `closed` when
     /// the request went before it was sent on.
-    async fn send_on(&self, held: &Held, fetch: bool) -> Result<(), CallError> {
-        let id = held.paused.id();
-        // Borrowed from the request where it can be, so no request
-        // allocates its source.
-        let document;
-        let source: &str = if held.navigation {
+    fn source_url<'a>(&self, held: &'a Held, document: &'a mut Option<Arc<str>>) -> &'a str {
+        if held.navigation {
             held.url()
         } else if let Some(referer) = held.paused.headers().get("referer") {
             referer
         } else {
-            document = Arc::clone(&*lock(&self.document));
-            &document
-        };
+            document.insert(Arc::clone(&*lock(&self.document)))
+        }
+    }
+
+    async fn send_on(&self, held: &Held, fetch: bool) -> Result<(), CallError> {
+        if !held.navigation && self.state.blocked_by_hook(held.url()) {
+            return Err(self.blocked(held).await);
+        }
+        let id = held.paused.id();
+        let mut document = None;
+        let source = self.source_url(held, &mut document);
         let paused = steps::Paused {
             id,
             url: held.url(),

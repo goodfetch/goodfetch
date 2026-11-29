@@ -95,7 +95,7 @@ use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::home::{OPERATOR_POLICY_FILE, RUN_FILE, RUNS, per_major};
-use goodfetch_protocol::run::{NothingDone, RunId, RunKind, RunWarning, Tags};
+use goodfetch_protocol::run::{NothingDone, RedoneReport, RunId, RunKind, RunWarning, Tags};
 use goodfetch_test_client::Hello;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -399,6 +399,30 @@ async fn effects(params: Value, context: CallContext) -> Result<Value, CallError
                  VALUES ('evt_compat_1', 'ops-webhook', 'waiting', 1, 1, 1767603605000, 'timeout')",
                 [],
             )?;
+            connection.execute(
+                "INSERT OR REPLACE INTO run_plugins \
+                 (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+                 VALUES ('pager', 'process', NULL, 'third_party', \
+                 'sha256:0000000000000000000000000000000000000000000000000000000000000001', \
+                 'direct', 'full', '[]')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT OR REPLACE INTO run_plugins \
+                 (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+                 VALUES ('inline-extract', 'sdk_handler', 'extract', NULL, NULL, \
+                 'unconfined', 'unconfined', '[]')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT OR REPLACE INTO plugin_change_acceptances \
+                 (run_epoch, plugin, previous_digest, new_digest, accepted_at) \
+                 VALUES (2, 'pager', \
+                 'sha256:0000000000000000000000000000000000000000000000000000000000000000', \
+                 'sha256:0000000000000000000000000000000000000000000000000000000000000001', \
+                 '2026-01-05T09:00:04Z')",
+                [],
+            )?;
             Ok(())
         })
         .await
@@ -503,6 +527,7 @@ async fn learned(params: Value, context: CallContext) -> Result<Value, CallError
             );
             link_cursors(connection, &invariants, &policy)?;
             read_sitemap(connection)?;
+            read_syndication(connection)?;
             record_dead_letter(connection)
         })
         .await
@@ -545,7 +570,7 @@ fn record_dead_letter(connection: &rusqlite::Connection) -> rusqlite::Result<()>
             undeclared_datasets: Vec::new(),
         },
     )?;
-    goodfetch_sink::report::record_notification(
+    let _ = goodfetch_sink::report::record_notification(
         connection,
         &goodfetch_sink::SinkNotification {
             sink: "warehouse".to_owned(),
@@ -555,7 +580,8 @@ fn record_dead_letter(connection: &rusqlite::Connection) -> rusqlite::Result<()>
             occurred_at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_767_603_601),
         },
         &masks,
-    )
+    )?;
+    Ok(())
 }
 
 /// Hands the Frontier the guide of `list.test`: it redirects to its slashed
@@ -679,10 +705,23 @@ fn read_sitemap(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
         &invariants,
         &policy,
         &id,
-        &sitemap::Document::Entries(vec!["/about".to_owned(), "/books/1".to_owned()]),
+        &sitemap::Document::Entries {
+            entries: vec![
+                sitemap::SitemapEntry::loc("/about"),
+                sitemap::SitemapEntry::loc("/books/1"),
+            ],
+            is_news: true,
+        },
+        sitemap::ReadOptions::default(),
         &goodfetch_counted_work::CountedWork::default(),
         |_, _| Err(rusqlite::Error::InvalidQuery),
     )?;
+    connection.execute(
+        "UPDATE work_items SET initial_interval_ms = 3600000 WHERE id = ?1",
+        [&id],
+    )?;
+    goodfetch_dataset::acknowledge_sink(connection, "books", "warehouse", 1)?;
+    goodfetch_frontier::stamp_unseen_visited(connection, 1_767_603_600_000)?;
     let missing = SitemapSeed {
         sitemap: "https://maps.test/missing.xml".to_owned(),
         rules: seed.rules.clone(),
@@ -702,6 +741,76 @@ fn read_sitemap(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
                     "The sitemap {} answered 404, not a sitemap.",
                     missing.sitemap
                 ),
+                details,
+            },
+        },
+    )
+}
+
+/// Admits one readable and one missing syndication seed so `syndication_sources`,
+/// `syndication_entries` and `syndication_failures` carry scenario values.
+fn read_syndication(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+    use goodfetch_frontier::syndication::{self, FeedDocument};
+    use goodfetch_protocol::foxhound::crawl::{SitemapRule, SyndicationSeed};
+    use goodfetch_protocol::foxhound::frontier::Enqueued;
+    use goodfetch_protocol::foxhound::outcomes::{AttemptError, Ending};
+
+    let policy = goodfetch_engine::egress::Policy::new(&["*"], &[] as &[&str])
+        .expect("every host is a policy");
+    let invariants = goodfetch_frontier::Invariants::read(connection)?;
+    let rules = vec![SitemapRule {
+        pattern: "**/articles/*".to_owned(),
+        label: "home".to_owned(),
+    }];
+    let good = SyndicationSeed {
+        syndication: "https://feeds.test/atom.xml".to_owned(),
+        rules: rules.clone(),
+    };
+    let Enqueued::Added { id: good_id, .. } =
+        syndication::admit_seed(connection, &invariants, &policy, &good, |url| {
+            work_item(connection, url, "succeeded")
+        })?
+    else {
+        panic!("syndication seed must be admitted");
+    };
+    syndication::read(
+        connection,
+        &invariants,
+        &policy,
+        &good_id,
+        (
+            &FeedDocument {
+                entries: vec![syndication::FeedEntry::link("/about")],
+                ..FeedDocument::default()
+            },
+            goodfetch_frontier::sitemap::ReadOptions::default(),
+        ),
+        &goodfetch_counted_work::CountedWork::default(),
+        |_, _| Err(rusqlite::Error::InvalidQuery),
+    )?;
+    let bad = SyndicationSeed {
+        syndication: "https://feeds.test/missing.xml".to_owned(),
+        rules,
+    };
+    let Enqueued::Added { id: bad_id, .. } =
+        syndication::admit_seed(connection, &invariants, &policy, &bad, |url| {
+            work_item(connection, url, "failed")
+        })?
+    else {
+        panic!("missing syndication seed must be admitted");
+    };
+    let details = serde_json::Map::from_iter([
+        ("url".to_owned(), json!(bad.syndication)),
+        ("status".to_owned(), json!(404)),
+    ]);
+    syndication::ended(
+        connection,
+        &bad_id,
+        &Ending::Failed {
+            error: AttemptError {
+                attempt: 1,
+                code: "response_not_ok".to_owned(),
+                message: format!("The syndication feed {} answered 404.", bad.syndication),
                 details,
             },
         },
@@ -815,6 +924,34 @@ fn seed_paused_rows(
         None,
         "2",
         goodfetch_frontier::trap_links::Mark::Hidden,
+    )?;
+    // A scheduled revisit row for a Continuous crawl (#1839), plus sample
+    // `<lastmod>` trust and open-claim rows (#1855).
+    goodfetch_frontier::revisit::upsert(connection, &sample_revisit())?;
+    goodfetch_frontier::lastmod_trust::open_claim(
+        connection,
+        "1",
+        "shop.test",
+        "shop.test",
+        goodfetch_frontier::lastmod_trust::ClaimKind::Lastmod,
+        1_790_000_010_000,
+    )?;
+    goodfetch_frontier::lastmod_trust::judge_visit(
+        connection,
+        "1",
+        "shop.test",
+        "shop.test",
+        true,
+        true,
+        goodfetch_frontier::lastmod_trust::TrustThresholds::default(),
+    )?;
+    goodfetch_frontier::lastmod_trust::open_claim(
+        connection,
+        "2",
+        "shop.test",
+        "shop.test",
+        goodfetch_frontier::lastmod_trust::ClaimKind::Lastmod,
+        1_790_000_020_000,
     )
 }
 
@@ -857,35 +994,24 @@ async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
             .nothing_done(NothingDone::NothingPending)
             .await
             .expect("`nothingDone` is kept");
+        warnings
+            .record_redone(RedoneReport {
+                attempts: 1,
+                batch_writes: 2,
+            })
+            .await
+            .expect("`redone` is kept");
         run.charging
             .charge_part("proxy_bytes", "datacenter", 4_096, None)
             .await
             .expect("the proxy bytes are counted");
-        // Its program's own navigation read two origins' robots.txt
-        // into the Run's own copies (ADR 0098): one the site
-        // answered, one it never did.
-        for (location, answer) in [
-            (
-                "https://shop.test/robots.txt",
-                Answer::Response {
-                    status: 200,
-                    body: b"User-agent: *\nDisallow: /cart/\n".to_vec(),
-                },
-            ),
-            (
-                "https://down.test/robots.txt",
-                Answer::Unreachable(
-                    "the navigation to https://down.test/robots.txt failed: net::ERR_CONNECTION_REFUSED"
-                        .to_owned(),
-                ),
-            ),
-        ] {
-            let location = url::Url::parse(location).expect("a robots.txt URL");
-            run.own_robots_txt
-                .copy_or_fetch(&location, async { Ok(answer) })
-                .await
-                .expect("the copy is read");
-        }
+        write_partitioned_crawl_membership(&run.state).await;
+        write_paused_clean_up_switch(
+            &run.state,
+            std::time::SystemTime::from(context.engine().clock().timestamp()),
+        )
+        .await;
+        write_paused_robots_txt(&run.own_robots_txt).await;
         run.files
             .keep_file(
                 FileKind::Download,
@@ -901,7 +1027,9 @@ async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
         run.state
             .write(move |connection| seed_paused_rows(connection, &sealed_source, &sealed_state))
             .await
-            .expect("the Sessions, a tier choice and a suspected trap link are kept");
+            .expect(
+                "the Sessions, a tier choice, a suspected trap link and a revisit row are kept",
+            );
     }
     Ok(json!({ "run_id": "paused" }))
 }
@@ -913,6 +1041,108 @@ fn sealed_fixture(payload: u8, multiplier: u8) -> Vec<u8> {
     std::iter::once(1_u8)
         .chain((0..24 + payload + 16).map(|byte| byte.wrapping_mul(multiplier)))
         .collect()
+}
+
+/// Records a `partitioned_crawl_membership` row and a `partition_domain_state`
+/// row so the run-state and checkpoint compatibility corpora cover both
+/// (ADRs 0054 and 0066).
+async fn write_partitioned_crawl_membership(state: &RunState) {
+    state
+        .write(|connection| {
+            let crawl_id = RunId::parse("partitioned-1").expect("valid RunId");
+            let map = goodfetch_partitioned_crawl::rendezvous::PartitionMap::new(
+                1,
+                vec![goodfetch_partitioned_crawl::rendezvous::PartitionSlot {
+                    partition: 0,
+                    member: "member-a".to_owned(),
+                    run_id: RunId::parse("paused").expect("valid RunId"),
+                    peer_address: "127.0.0.1:9443".to_owned(),
+                }],
+            );
+            goodfetch_partitioned_crawl::store::write_partition_membership(
+                connection, &crawl_id, 0, &map,
+            )?;
+            goodfetch_partitioned_crawl::handoff::attach_domain_state(
+                connection,
+                "shop.test",
+                "wall_allowance",
+                &json!({ "refetch_stopped": true }),
+            )
+        })
+        .await
+        .expect("partitioned_crawl_membership and partition_domain_state are recorded");
+}
+
+/// Records a Clean-up rules switch on the paused Run (ADR 0139).
+async fn write_paused_clean_up_switch(state: &RunState, switched_at: std::time::SystemTime) {
+    let published_at = switched_at - Duration::from_hours(1);
+    state
+        .write(move |connection| {
+            let switch = goodfetch_protocol::clean_up_rules::CleanUpRulesSwitch {
+                from_version:
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_owned(),
+                to_version: CLEAN_UP_DIGEST.to_owned(),
+                published_at,
+                switched_at,
+            };
+            goodfetch_engine::run_state::run_row::set_clean_up_version(
+                connection,
+                &switch.to_version,
+                switch.published_at,
+            )?;
+            goodfetch_engine::run_state::run_row::record_clean_up_switch(connection, &switch)
+        })
+        .await
+        .expect("the clean-up rules switch is kept");
+}
+
+/// Records two origins' robots.txt copies in the paused Run (ADR 0098):
+/// one answered by the site and one unreachable.
+async fn write_paused_robots_txt(own_robots_txt: &goodfetch_engine::robots_txt::OwnCopies) {
+    for (location, answer) in [
+        (
+            "https://shop.test/robots.txt",
+            Answer::Response {
+                status: 200,
+                body: b"User-agent: *\nDisallow: /cart/\n".to_vec(),
+            },
+        ),
+        (
+            "https://down.test/robots.txt",
+            Answer::Unreachable(
+                "the navigation to https://down.test/robots.txt failed: net::ERR_CONNECTION_REFUSED"
+                    .to_owned(),
+            ),
+        ),
+    ] {
+        let location = url::Url::parse(location).expect("a robots.txt URL");
+        own_robots_txt
+            .copy_or_fetch(&location, async { Ok(answer) })
+            .await
+            .expect("the copy is read");
+    }
+}
+
+fn sample_revisit() -> goodfetch_frontier::revisit::RevisitRow {
+    goodfetch_frontier::revisit::RevisitRow {
+        work_item: "1".to_owned(),
+        identity: "https://shop.test/".to_owned(),
+        domain_key: "shop.test".to_owned(),
+        next_visit_at: Some(1_790_000_060_000),
+        interval_ms: Some(60_000),
+        last_fetched_at: Some(1_790_000_000_000),
+        last_changed_at: Some(1_790_000_000_000),
+        signature: Some("sha256:0000".to_owned()),
+        etag: Some("\"v1\"".to_owned()),
+        last_modified: Some("Mon, 05 Jan 2026 09:00:00 GMT".to_owned()),
+        visits: 1,
+        changes: 1,
+        consecutive_gone: 0,
+        last_tier: Some("http".to_owned()),
+        at_min_floor: false,
+        floor_at_ms: Some(1_790_000_030_000),
+    }
 }
 
 /// The handler's enqueue, from the home page's attempt, of a request that

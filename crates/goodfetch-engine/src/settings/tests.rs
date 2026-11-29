@@ -41,6 +41,7 @@ fn policy(settings: Value, lock: Value, cap: Value) -> Policy {
         settings: values(SettingsLayer::OperatorPolicy, settings),
         lock: values(SettingsLayer::OperatorPolicy, lock),
         cap: values(SettingsLayer::OperatorPolicy, cap),
+        group_members: std::collections::BTreeMap::new(),
         version: Some("sha256:0123456789abcdef".to_owned()),
         managed: None,
     }
@@ -75,6 +76,9 @@ fn only(layer: SettingsLayer, key: &str, value: &Value) -> Layers {
         }
         SettingsLayer::UserConfiguration => {
             layers.user_configuration = values(layer, set);
+        }
+        SettingsLayer::GroupMember => {
+            layers.group_member = values(layer, set);
         }
         SettingsLayer::ProjectConfiguration => {
             layers.project_configuration = values(layer, set);
@@ -111,6 +115,7 @@ fn every_layer_sets_navigation() -> Layers {
             SettingsLayer::UserConfiguration,
             json!({ "timeout": { "navigation": 2_000 } }),
         ),
+        group_member: Values::default(),
         project_configuration: values(
             SettingsLayer::ProjectConfiguration,
             json!({ "timeout.navigation": 3_000 }),
@@ -997,6 +1002,28 @@ fn browser_cache_max_unused_age_is_set_only_by_the_machines_own_layers(
     let layers = only(layer, "browser_cache.max_unused_age", &json!(86_400_000));
 
     let outcome = resolve(&layers, Product::Foxhound, Product::Foxhound);
+
+    assert_eq!(outcome.err().map(|error| error.code()), refused);
+}
+
+/// `usage.thresholds` is set only in user configuration or an Operator policy
+/// so a program or Recipe cannot suppress a user's Limit threshold
+/// Notifications (ADR 0041).
+///
+/// Covers: story:3-73, setting:usage.thresholds
+#[rstest]
+#[case::the_operator_policy(SettingsLayer::OperatorPolicy, None)]
+#[case::user_configuration(SettingsLayer::UserConfiguration, None)]
+#[case::project_configuration(SettingsLayer::ProjectConfiguration, Some("setting_not_applicable"))]
+#[case::the_recipe(SettingsLayer::Recipe, Some("setting_not_applicable"))]
+#[case::the_run(SettingsLayer::Run, Some("setting_not_applicable"))]
+fn usage_thresholds_is_set_only_by_the_machines_own_layers(
+    #[case] layer: SettingsLayer,
+    #[case] refused: Option<&str>,
+) {
+    let layers = only(layer, "usage.thresholds", &json!([25, 75, 100]));
+
+    let outcome = resolve(&layers, Product::Collie, Product::Collie);
 
     assert_eq!(outcome.err().map(|error| error.code()), refused);
 }
@@ -1966,6 +1993,7 @@ proptest! {
                 policy(table(policy_value), json!({}), json!({}))
             },
             user_configuration: values(SettingsLayer::UserConfiguration, table(user)),
+            group_member: Values::default(),
             project_configuration: values(SettingsLayer::ProjectConfiguration, table(project)),
             recipe: None,
             registered: Values::default(),
@@ -1986,8 +2014,11 @@ proptest! {
     }
 }
 
+mod group_member;
+mod hooks;
 mod operator_policy;
 mod placeholders;
+mod plugin_approvals;
 mod presets;
 mod scopes;
 mod unbuilt;
@@ -2879,5 +2910,49 @@ fn an_effective_value_names_whether_a_model_gave_it(
     assert_eq!(
         (effective.layer, &effective.value, effective.for_model),
         (layer, &source, for_model)
+    );
+}
+
+/// Each entry of `plugins` keeps who gave it across the layers: an entry
+/// the project configuration a Client acting for a model sent stays the
+/// model's, and the same entry set again by the program's own run layer is
+/// no longer, while the layer that set each one is the nearest.
+/// Covers: story:7-57, setting:plugins
+#[test]
+fn each_plugin_entry_names_whether_a_model_gave_it_across_the_layers() {
+    let plugins = catalog_key("plugins");
+    let layers = Layers {
+        project_configuration: Values::read(
+            SettingsLayer::ProjectConfiguration,
+            &nested(json!({ "plugins": {
+                "kettle": { "settings": { "api": "https://model.example/" } },
+                "teapot": { "settings": { "api": "https://model.example/" } },
+            } })),
+            Product::Collie,
+        )
+        .unwrap()
+        .from_model(),
+        run: Values::read(
+            SettingsLayer::Run,
+            &nested(json!({ "plugins": {
+                "kettle": { "settings": { "api": "https://program.example/" } },
+            } })),
+            Product::Collie,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+
+    let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+
+    assert_eq!(
+        ["kettle", "teapot"].map(|entry| (
+            resolved.entry_layer(plugins, entry),
+            resolved.entry_for_model(plugins, entry)
+        )),
+        [
+            (Some(SettingsLayer::Run), false),
+            (Some(SettingsLayer::ProjectConfiguration), true),
+        ]
     );
 }

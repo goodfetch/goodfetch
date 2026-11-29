@@ -73,6 +73,13 @@ const RECONCILE: Operation = Operation {
     ..SEND
 };
 
+/// Starts a driven Run whose safe point arrives after `safe_point_ms`.
+const DRIVE: Operation = Operation {
+    name: "test.effect_drive",
+    description: "Starts a driven Run that reaches its safe point after a delay.",
+    ..SEND
+};
+
 fn failed(error: impl std::fmt::Display) -> CallError {
     CallError::protocol(ProtocolFailure::InternalError, error.to_string())
 }
@@ -124,6 +131,56 @@ fn window(effects: &Effects) -> Contribution {
                         Reconciled::NotUncertain => json!({ "answered": null }),
                     })
                 }
+            },
+        ))
+        .with_handler(Handler::new(
+            &DRIVE,
+            |params: Value, context: CallContext| async move {
+                use crate::runs::{EndedBy, Ending, Start, Started};
+                use goodfetch_protocol::run::{RunKind, Tags};
+                use std::collections::BTreeMap;
+                let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                let safe_point = Duration::from_millis(params["safe_point_ms"].as_u64().unwrap());
+                let started = context
+                    .runs()
+                    .start(Start {
+                        run_id: Some(run_id),
+                        tags: Tags::default(),
+                        kind: RunKind::Collie,
+                        needs: Product::Collie,
+                        inputs: BTreeMap::new(),
+                        ended_by: EndedBy::Driver,
+                        initialize: None,
+                        policy_version: None,
+                        weakened: Vec::new(),
+                        binding: None,
+                        clean_up_digest: None,
+                        checkpoint_interval: None,
+                        timeout: None,
+                        settings: None,
+                        detached: false,
+                    })
+                    .await
+                    .map_err(crate::run::start_error)?;
+                let Started::New(run) = started else {
+                    panic!("the Run began before");
+                };
+                let driver = run.clone();
+                let identity = run.identity.clone();
+                run.identity.spawn(async move {
+                    let stopping = async {
+                        let reason = identity.stopping().await;
+                        if !safe_point.is_zero() {
+                            identity.clock().sleep(safe_point).await;
+                        }
+                        driver.end.end(Ending::Stopped(reason)).await;
+                    };
+                    tokio::select! {
+                        () = identity.owner().cancelled() => {}
+                        () = stopping => {}
+                    }
+                });
+                Ok::<Value, CallError>(json!({ "run_id": run.identity.id() }))
             },
         ))
 }
@@ -1130,5 +1187,184 @@ fn a_crawl_attempts_uncertain_effect_keeps_its_request_reference_across_restarts
         ),
         (&expected, &expected, &expected, &expected),
         "{closed} {again} {finished} {report}"
+    );
+}
+
+/// A Run with an Effect body that outlives its safe point stops cleanly under
+/// `run.stop` without returning `deadline_exceeded` when both phases stay
+/// within `timeout.close` (#3537).
+/// Covers: story:3-52, operation:run.stop, setting:timeout.close
+#[test]
+fn run_stop_waits_for_an_effect_body_that_outlives_the_safe_point() {
+    let env = TestEnv::new();
+
+    let (stopped, closed) = attached_with(
+        &collie(),
+        || dependencies(&env),
+        |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await.unwrap();
+            let mut calls = Calls { client, next: 0 };
+            let driven = calls
+                .call(
+                    "test.effect_drive",
+                    json!({ "run_id": "outlived", "safe_point_ms": 20_000 }),
+                )
+                .await;
+            assert!(driven.get("result").is_some(), "{driven}");
+            let opened = calls.open("outlived", "ship").await;
+            calls.send("outlived", "page.goto").await;
+
+            // Ask `run.stop` without waiting yet; the safe point arrives at 20 s
+            // (< 30 s) and the Effect body closes at 40 s (20 s after the safe
+            // point, < 30 s, though 40 s > 30 s total).
+            calls
+                .client
+                .send(&[json!({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "run.stop",
+                    "params": { "run_id": "outlived" },
+                })])
+                .await;
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            calls
+                .client
+                .send(&[json!({
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "effect.close",
+                    "params": {
+                        "run_id": "outlived",
+                        "entry": opened["result"]["entry"],
+                        "outcome": { "ended": "returned", "output": 1 },
+                    },
+                })])
+                .await;
+            let first = calls.client.next().await.unwrap();
+            let second = calls.client.next().await.unwrap();
+            if first["id"] == json!(100) {
+                (first, second)
+            } else {
+                (second, first)
+            }
+        },
+    );
+
+    assert_eq!(
+        (
+            &closed["result"]["judged"],
+            &stopped["result"]["lifecycle"],
+            &stopped["result"]["completeness"],
+            &stopped["result"]["stop_reason"],
+            &stopped["result"]["uncertain_effects"],
+        ),
+        (
+            &json!("done"),
+            &json!("stopped"),
+            &json!("incomplete"),
+            &json!({ "kind": "abort", "by": "program" }),
+            &Value::Null,
+        ),
+        "stopped={stopped} closed={closed}"
+    );
+}
+
+/// When an Effect body never closes after the safe point, `settle_run` cuts it
+/// short after `timeout.close` and `run.stop` answers the Run report (with the
+/// Effect marked uncertain) rather than falsely answering `deadline_exceeded`
+/// (#3537).
+/// Covers: story:3-52, operation:run.stop, setting:timeout.close, error:effect_uncertain
+#[test]
+fn run_stop_cuts_short_an_unclosed_effect_without_deadline_exceeded() {
+    let env = TestEnv::new();
+
+    let stopped = attached_with(
+        &collie(),
+        || dependencies(&env),
+        |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await.unwrap();
+            let mut calls = Calls { client, next: 0 };
+            let driven = calls
+                .call(
+                    "test.effect_drive",
+                    json!({ "run_id": "unclosed", "safe_point_ms": 10_000 }),
+                )
+                .await;
+            assert!(driven.get("result").is_some(), "{driven}");
+            calls.open("unclosed", "ship").await;
+            calls.send("unclosed", "page.goto").await;
+            calls
+                .call("run.stop", json!({ "run_id": "unclosed" }))
+                .await
+        },
+    );
+
+    let report = &stopped["result"];
+    assert_eq!(
+        (
+            &report["lifecycle"],
+            &report["stop_reason"],
+            &report["uncertain_effects"][0]["key"],
+            &report["uncertain_effects"][0]["reason"],
+        ),
+        (
+            &json!("stopped"),
+            &json!({ "kind": "abort", "by": "program" }),
+            &json!("ship"),
+            &json!("interrupted"),
+        ),
+        "{stopped}"
+    );
+}
+
+/// An explicit shorter `timeout` on `run.stop` still bounds the whole stop
+/// (safe point plus Effect settlement) and returns `deadline_exceeded` while
+/// the Run continues stopping (#3537).
+/// Covers: story:3-52, operation:run.stop, setting:timeout.close, error:deadline_exceeded
+#[test]
+fn run_stop_with_explicit_short_timeout_fails_with_deadline_exceeded_while_effect_settles() {
+    let env = TestEnv::new();
+
+    let (stopped, closed, finished) =
+        started(&env, "short-stop", json!({}), |mut calls| async move {
+            let opened = calls.open("short-stop", "ship").await;
+            calls.send("short-stop", "page.goto").await;
+            let stopped = calls
+                .call(
+                    "run.stop",
+                    json!({ "run_id": "short-stop", "timeout": 1_000 }),
+                )
+                .await;
+            let closed = calls
+                .close(
+                    "short-stop",
+                    &opened,
+                    json!({ "ended": "returned", "output": 1 }),
+                )
+                .await;
+            let finished = calls
+                .call("run.finish", json!({ "run_id": "short-stop" }))
+                .await;
+            (stopped, closed, finished)
+        });
+
+    assert_eq!(
+        (
+            code(&stopped),
+            &stopped["error"]["data"]["limit"],
+            &closed["result"]["judged"],
+            &finished["result"]["lifecycle"],
+            &finished["result"]["stop_reason"],
+        ),
+        (
+            &json!("deadline_exceeded"),
+            &json!({ "key": "timeout.close", "value": 1_000, "layer": "run", "origin": "argument" }),
+            &json!("done"),
+            &json!("stopped"),
+            &json!({ "kind": "abort", "by": "program" }),
+        ),
+        "stopped={stopped} closed={closed} finished={finished}"
     );
 }

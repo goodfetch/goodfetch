@@ -46,6 +46,8 @@ mod certificate_exceptions;
 mod certs;
 #[cfg(target_os = "macos")]
 mod checkpoint;
+#[cfg(target_os = "linux")]
+mod checkpoint_object_storage;
 mod clean_up_rules;
 mod client_conformance;
 mod command_line;
@@ -72,7 +74,11 @@ mod extra_loopback;
 mod extractor_suite;
 #[cfg(target_os = "linux")]
 mod governor;
+mod group;
+mod group_limits;
 mod help;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod hooks;
 mod http_listener;
 #[cfg(all(
     target_os = "linux",
@@ -113,6 +119,7 @@ mod needs_you;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod no_console;
+mod notification_suite;
 mod operations_guide;
 mod ops;
 mod other_product;
@@ -122,12 +129,15 @@ mod page_ends;
 mod page_events;
 mod parent_death;
 mod plugin;
+mod plugin_approval;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod plugin_extractor;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod plugin_host;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod plugin_kinds;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod plugin_shim;
 mod private_endpoint;
 mod private_ranges;
 #[cfg(unix)]
@@ -150,6 +160,8 @@ mod rust_client;
 mod saved_identities;
 mod schedules;
 mod sdk;
+mod sdk_handlers;
+mod secret_suite;
 mod secrets;
 mod security_controls;
 mod service_manager;

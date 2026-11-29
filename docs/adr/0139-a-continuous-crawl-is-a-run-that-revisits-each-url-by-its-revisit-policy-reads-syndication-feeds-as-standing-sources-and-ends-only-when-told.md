@@ -140,3 +140,4 @@ How others do it, checked against their sources (`sources.md`, `sources-round3.m
   - "recrawl" and "refetch" are _Avoid_ terms for Revisit.
   - Run, Run report and Frontier say what a Continuous crawl changes in them.
 - **Decided by [the spec, #1836](https://github.com/goodfetch/goodfetch/issues/1836):** the `<lastmod>` trust thresholds and the Error codes `run_not_continuous` and `websub_listener_required`, beside `continuous_not_schedulable`. Its tickets carry the milestone as metadata (ADR 0136).
+- **Note (implementation, 2026-11-28, spec #1836):** three setting keys took final names that avoid TOML leaf/table and map-key collisions: `crawl.continuous.enabled` (beside `crawl.continuous.*`), `crawl.syndication.websub.mode` (beside `crawl.syndication.websub.poll_factor`), and `sink.reprobe_interval` (beside `sink.files.*`, avoiding collision with the `sinks.<name>` map).

@@ -241,15 +241,29 @@ fn nothing_a_user_or_a_plugin_sets_names_a_way_out_of_confinement() {
     let read = |file: &str| -> Value {
         serde_json::from_str(&fs::read_to_string(generated.join(file)).unwrap()).unwrap()
     };
+    let mut settings_names = Vec::new();
     let mut found = Vec::new();
     let catalog = read("catalog.json");
-    names(&catalog["settings"], &mut found);
+    names(&catalog["settings"], &mut settings_names);
     names(&catalog["operations"], &mut found);
-    assert!(found.len() > 100, "the catalog's settings and operations");
+    assert!(
+        settings_names.len() + found.len() > 100,
+        "the catalog's settings and operations"
+    );
     names(&read("plugin-manifest.schema.json"), &mut found);
     names(&read("plugin-protocol.schema.json"), &mut found);
     let policy = Host::new().policy(json!({})).unwrap();
     names(&serde_json::to_value(&policy).unwrap(), &mut found);
+
+    // `plugins.<name>.reduced_confinement` is an Operator-policy-only escape
+    // hatch for first-party Plugins on hosts lacking full confinement (ADR
+    // 0033): it is never settable by a user or a Plugin, never disables
+    // confinement, and must appear nowhere outside `catalog["settings"]`.
+    found.extend(
+        settings_names
+            .into_iter()
+            .filter(|name| name != "reduced_confinement"),
+    );
 
     let ways_out: Vec<&String> = found
         .iter()
@@ -268,4 +282,52 @@ fn nothing_a_user_or_a_plugin_sets_names_a_way_out_of_confinement() {
         })
         .collect();
     assert_eq!(ways_out, Vec::<&String>::new());
+}
+
+#[test]
+fn debug_formatting_redacts_proxy_passwords_and_policy_env_values() {
+    use crate::launch::{ProxyLoopback, ProxyRelay};
+
+    let relay = ProxyRelay {
+        control_fd: 3,
+        username: "user-1".to_owned(),
+        password: "secret-relay-password".to_owned(),
+    };
+    let relay_dbg = format!("{relay:?}");
+    assert!(relay_dbg.contains("[REDACTED]"), "{relay_dbg}");
+    assert!(!relay_dbg.contains("secret-relay-password"), "{relay_dbg}");
+
+    let loopback = ProxyLoopback {
+        port: 43123,
+        username: "user-2".to_owned(),
+        password: "secret-loopback-password".to_owned(),
+    };
+    let loopback_dbg = format!("{loopback:?}");
+    assert!(loopback_dbg.contains("[REDACTED]"), "{loopback_dbg}");
+    assert!(
+        !loopback_dbg.contains("secret-loopback-password"),
+        "{loopback_dbg}"
+    );
+
+    let instance = Instance {
+        bundle: PathBuf::from("/bundle"),
+        runtime: None,
+        folders: Vec::new(),
+        env: BTreeMap::from([("API_TOKEN".to_owned(), "secret-env-value".to_owned())]),
+    };
+    let instance_dbg = format!("{instance:?}");
+    assert!(instance_dbg.contains("API_TOKEN"), "{instance_dbg}");
+    assert!(!instance_dbg.contains("secret-env-value"), "{instance_dbg}");
+
+    let policy = Policy {
+        network_level: NetworkLevel::None,
+        reads: Vec::new(),
+        writes: Vec::new(),
+        executables: Vec::new(),
+        env: BTreeMap::from([("API_TOKEN".to_owned(), "secret-policy-value".to_owned())]),
+        limits: Limits::default(),
+    };
+    let policy_dbg = format!("{policy:?}");
+    assert!(policy_dbg.contains("API_TOKEN"), "{policy_dbg}");
+    assert!(!policy_dbg.contains("secret-policy-value"), "{policy_dbg}");
 }

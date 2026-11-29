@@ -43,15 +43,13 @@
 //! holds the rest: its gate, its rate cap and the Permits of the
 //! Politeness it shares, read together because each admission takes all
 //! three in one step and each Permit's take and give-back pass one state.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the rate cap is read and changed in one step, never across an `.await` or under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::Row;
 use goodfetch_protocol::settings::ADMISSION_MAX_REQUESTS_PER_MINUTE;
@@ -87,6 +85,9 @@ pub struct Waiting {
     /// Whether it goes ahead of every request of its key waiting when it
     /// came, whatever their priority: of two such, the later goes first.
     pub forefront: bool,
+    /// Gate-defined lane within its key (`0` by default), such as separating
+    /// sources, first visits and revisits in a Continuous crawl.
+    pub lane: u8,
 }
 
 /// A request a gate admitted.
@@ -275,6 +276,37 @@ pub trait Gate: Send {
         let _ = (key, id);
     }
 
+    /// Fences `key` so no waiting request of `key` is admitted until
+    /// [`Gate::unfence_key`] is called (used during Partition handoff, ADR 0054).
+    /// Nothing by default.
+    fn fence_key(&mut self, key: &str) {
+        let _ = key;
+    }
+
+    /// Lifts a fence placed by [`Gate::fence_key`] on `key`, making its queued
+    /// requests eligible for admission again. Nothing by default.
+    fn unfence_key(&mut self, key: &str) {
+        let _ = key;
+    }
+
+    /// Removes all queued waiting requests for `key` from the gate (used when
+    /// `key` has been handed off to another Partition, ADR 0054). Nothing by default.
+    fn remove_key(&mut self, key: &str) {
+        let _ = key;
+    }
+
+    /// Number of currently in-flight admitted requests for `key`. Zero by default.
+    fn in_flight(&self, key: &str) -> usize {
+        let _ = key;
+        0
+    }
+
+    /// Every domain key currently known to this gate (waiting, in-flight, or
+    /// fenced). Empty by default.
+    fn known_keys(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// What changed since its last journal, to write into the run file, its
     /// moments as wall time read at `wall` when the monotonic clock read
     /// `now`.
@@ -322,9 +354,9 @@ pub struct Admission {
 /// A Run's rate cap, which its admission and its second copies share.
 type SharedRate = Arc<Mutex<Option<RateCap>>>;
 
-/// Locks `rate`, whose holders never panic while they hold it.
+/// Locks `rate`, ending its owner if an earlier panic interrupted it.
 fn lock(rate: &SharedRate) -> MutexGuard<'_, Option<RateCap>> {
-    rate.lock().unwrap_or_else(PoisonError::into_inner)
+    rate.lock()
 }
 
 /// The Politeness a Run shares, and the Permits its requests in flight
@@ -488,10 +520,28 @@ impl Wakes {
 
 impl Admission {
     /// Admission through `gate` under the rate cap `settings` give.
+    #[cfg(test)]
     pub(crate) fn new(gate: Box<dyn Gate>, settings: &Resolved) -> Self {
         Self {
             gate,
             rate: Arc::new(Mutex::new(rate_cap_of(settings).map(RateCap::per_minute))),
+            shared: None,
+            refused: BTreeMap::new(),
+        }
+    }
+
+    /// As [`Self::new`], binding the rate-cap state to `owner` (ADR 0148).
+    pub(crate) fn owned(
+        gate: Box<dyn Gate>,
+        settings: &Resolved,
+        owner: crate::sync::StateOwner,
+    ) -> Self {
+        Self {
+            gate,
+            rate: Arc::new(Mutex::owned(
+                rate_cap_of(settings).map(RateCap::per_minute),
+                owner,
+            )),
             shared: None,
             refused: BTreeMap::new(),
         }
@@ -611,6 +661,37 @@ impl Admission {
     /// admitted (see [`Gate::withdraw`]).
     pub fn withdraw(&mut self, key: &str, id: &str) {
         self.gate.withdraw(key, id);
+    }
+
+    /// Fences `key` so no waiting request of `key` is admitted until
+    /// [`Admission::unfence_key`] is called (ADR 0054).
+    pub fn fence_key(&mut self, key: &str) {
+        self.gate.fence_key(key);
+    }
+
+    /// Lifts the fence on `key` so its queued requests may be admitted again
+    /// (ADR 0054).
+    pub fn unfence_key(&mut self, key: &str) {
+        self.gate.unfence_key(key);
+    }
+
+    /// Removes all waiting requests of `key` from the gate after `key` has been
+    /// handed off to another Partition (ADR 0054).
+    pub fn remove_key(&mut self, key: &str) {
+        self.gate.remove_key(key);
+    }
+
+    /// Number of currently in-flight requests for `key` tracked by the gate.
+    #[must_use]
+    pub fn in_flight(&self, key: &str) -> usize {
+        self.gate.in_flight(key)
+    }
+
+    /// Every domain key currently known to the gate (waiting, in-flight, or
+    /// fenced).
+    #[must_use]
+    pub fn known_keys(&self) -> Vec<String> {
+        self.gate.known_keys()
     }
 
     /// Whether its rate cap holds at `now` the requests its gate would

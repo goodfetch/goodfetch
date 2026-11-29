@@ -11,14 +11,12 @@
 //! browser context and its pages (carry-over capture/restore plus the
 //! SDK-only cookie and `localStorage`/`sessionStorage` operations of ADR
 //! 0092).
-#![expect(
-    clippy::disallowed_types,
-    reason = "a Session's origins are added and listed one at a time, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use data_encoding::BASE64;
 use goodfetch_cdp::generated::{browser, fetch, network, page, storage, target, web_authn};
@@ -51,7 +49,7 @@ struct Watched {
 /// a capture's ask with once it read every event the connection handed it
 /// (`page_reader`): a page's origins watcher.
 #[derive(Debug)]
-pub(crate) struct Watcher {
+pub(super) struct Watcher {
     origins: Origins,
     asked: mpsc::Receiver<oneshot::Sender<()>>,
 }
@@ -83,6 +81,15 @@ impl Watcher {
             None => std::future::pending().await,
         }
     }
+
+    /// Closes and drains any capture ask whose send already reserved a permit
+    /// before the page's reader ended (issue 2594).
+    pub(crate) async fn close(&mut self) {
+        self.asked.close();
+        while let Some(answer) = self.asked.recv().await {
+            let _ = answer.send(());
+        }
+    }
 }
 
 /// How many asks a watcher holds unread: its Session captures one at a time.
@@ -90,7 +97,7 @@ const WATCHER_ASKS: usize = 1;
 
 impl Origins {
     fn watched(&self) -> MutexGuard<'_, Watched> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 
     fn list(&self) -> Vec<String> {
@@ -113,7 +120,7 @@ impl Origins {
     /// handed it so far, so an origin the browser reported before an answer
     /// the caller already holds is listed, however far the reader's task
     /// lagged. A watcher that went has nothing more to add.
-    async fn caught_up(&self) {
+    pub(crate) async fn caught_up(&self) {
         let watchers = self.watched().watchers.clone();
         for watcher in watchers {
             let (answer, answered) = oneshot::channel();
@@ -127,7 +134,7 @@ impl Origins {
     /// page's session with, until it ends: its main frame's and its
     /// frames'. A capture waits for it from now on, whether or not its
     /// reader started reading.
-    pub(crate) fn watcher(self) -> Watcher {
+    pub(super) fn watcher(self) -> Watcher {
         let (asks, asked) = mpsc::channel(WATCHER_ASKS);
         {
             let mut watched = self.watched();

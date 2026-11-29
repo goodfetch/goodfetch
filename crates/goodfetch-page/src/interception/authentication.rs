@@ -12,7 +12,7 @@
 //!   credentials.
 
 use goodfetch_engine::CallError;
-use goodfetch_engine::run::secret_error;
+use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::secrets::{self, Purpose};
 use goodfetch_protocol::secrets::SecretInputRefusedReason;
 use goodfetch_protocol::settings::SESSION_HTTP_CREDENTIALS;

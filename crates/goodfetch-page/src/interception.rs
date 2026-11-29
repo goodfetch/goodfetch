@@ -95,7 +95,9 @@ pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Weak};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use data_encoding::BASE64;
 use goodfetch_clean_up_rules::matching::{Choices, ResourceKind};
@@ -267,9 +269,9 @@ struct Shared {
     /// held until the Run ends: a Run whose pages a fetch tier serves may
     /// hold no Session that keeps its Filter lists loaded, and without
     /// this each served document would compile them again.
-    served: Mutex<BTreeMap<RunId, ServedCosmetic>>,
+    served: Arc<Mutex<BTreeMap<RunId, ServedCosmetic>>>,
     /// The host cache each live Run's pages share, held until it ends.
-    hosts: HostCaches,
+    hosts: Arc<HostCaches>,
     /// The Product's Block classifier, which keeps blocked pages out of the
     /// Response cache (ADR 0046).
     blocks: Arc<dyn BlockClassifier>,
@@ -277,12 +279,20 @@ struct Shared {
 
 impl Default for Shared {
     fn default() -> Self {
+        let served: Arc<Mutex<BTreeMap<RunId, ServedCosmetic>>> = Arc::default();
+        let hosts = Arc::new(HostCaches::default());
+        let served_for_switch = Arc::clone(&served);
+        let hosts_for_switch = Arc::clone(&hosts);
+        let clean_up = CleanUp::with_on_switch(Arc::new(move |run_id| {
+            hosts_for_switch.clear_run(run_id);
+            lock(&served_for_switch).remove(run_id);
+        }));
         Self {
             answers: Answers::default(),
-            clean_up: CleanUp::default(),
+            clean_up,
             learned: Mutex::default(),
-            served: Mutex::default(),
-            hosts: HostCaches::default(),
+            served,
+            hosts,
             blocks: Arc::new(NoBlocks),
         }
     }
@@ -550,6 +560,12 @@ pub(super) struct PageState {
     lists_blocked: AtomicU64,
     /// The domains its Run learned blocking off for.
     learned: Arc<Learned>,
+    /// URL patterns blocked on this page by a Hook (`page.block_url`, ADR 0088,
+    /// issue 954). Checked only when `has_hook_blocks` is true, so empty `hooks`
+    /// pays one relaxed atomic load and zero allocations.
+    hook_blocked: Mutex<Vec<UrlPattern>>,
+    /// Lock-free fast-path flag for `hook_blocked`.
+    has_hook_blocks: AtomicBool,
     /// What it does with each document its main frame receives, when a
     /// program opened it; none for a service worker's own.
     on_document: Option<Arc<dyn OnDocument>>,
@@ -756,6 +772,17 @@ struct OwnSent {
 }
 
 impl PageState {
+    /// Whether `url` matches a subresource block pattern added by a Hook on
+    /// this page.
+    pub(super) fn blocked_by_hook(&self, url: &str) -> bool {
+        if !self.has_hook_blocks.load(Ordering::Relaxed) {
+            return false;
+        }
+        lock(&self.hook_blocked)
+            .iter()
+            .any(|pattern| pattern.matches(url))
+    }
+
     /// The overrides of the crawl request's own document fetch for the
     /// main-frame request to `url` that no redirect sent, when the
     /// navigation call going on fetches that document.
@@ -1175,11 +1202,10 @@ impl Drop for ListsOff {
     }
 }
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl Interception {
@@ -1350,8 +1376,9 @@ impl Interception {
         ),
         (cosmetic, on_document): (Option<Cosmetic>, Option<Arc<dyn OnDocument>>),
     ) -> (Arc<PageState>, Option<Arc<Lookups>>) {
+        let owner = run.identity().owner().state_owner();
         let state = Arc::new(PageState {
-            routes: Arc::default(),
+            routes: Arc::new(RouteTable::owned(owner.clone())),
             session: Arc::clone(&session.routes),
             own_settings: session.own_settings.clone(),
             pending: Arc::clone(&session.pending),
@@ -1359,8 +1386,8 @@ impl Interception {
             navigating: Some(navigating),
             failure: LeftFailure::default(),
             session_failure: Arc::clone(&session.failure),
-            files: Mutex::new(None),
-            own: Mutex::new(None),
+            files: Mutex::owned(None, owner.clone()),
+            own: Mutex::owned(None, owner.clone()),
             lists_on: blocking.lists.is_some(),
             lists_version,
             scriptlets,
@@ -1376,12 +1403,14 @@ impl Interception {
                 caching: session.caching.clone(),
                 trace: Some(run.lists.trace.clone()),
             },
+            hook_blocked: Mutex::new(Vec::new()),
+            has_hook_blocks: AtomicBool::new(false),
             on_document,
-            discovery: Mutex::new(None),
+            discovery: Mutex::owned(None, owner.clone()),
             caching: session.caching.clone(),
-            pending_cache: Mutex::new(None),
-            wall_refetch_domain: Mutex::new(None),
-            set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+            pending_cache: Mutex::owned(None, owner.clone()),
+            wall_refetch_domain: Mutex::owned(None, owner.clone()),
+            set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner),
             blocks: self.shared.blocks(),
             navigation_cache_hit: AtomicBool::new(false),
         });
@@ -1507,8 +1536,9 @@ impl Interception {
                         tracing::warn!(%error, ?worker, "a worker's requests could not be paused, so it does not run");
                         return false;
                     }
+                    let owner = run.identity().owner().state_owner();
                     let state = Arc::new(PageState {
-                        routes: Arc::default(),
+                        routes: Arc::new(RouteTable::owned(owner.clone())),
                         session: Arc::clone(&session.routes),
                         own_settings: session.own_settings.clone(),
                         pending: Arc::clone(&session.pending),
@@ -1518,8 +1548,8 @@ impl Interception {
                         // wait on its Session.
                         failure: Arc::clone(&session.failure),
                         session_failure: Arc::clone(&session.failure),
-                        files: Mutex::new(None),
-                        own: Mutex::new(None),
+                        files: Mutex::owned(None, owner.clone()),
+                        own: Mutex::owned(None, owner.clone()),
                         lists_on: blocking.lists.is_some(),
                         lists_version: None,
                         scriptlets: None,
@@ -1535,12 +1565,14 @@ impl Interception {
                             caching: session.caching.clone(),
                             trace: Some(run.lists.trace.clone()),
                         },
+                        hook_blocked: Mutex::new(Vec::new()),
+                        has_hook_blocks: AtomicBool::new(false),
                         on_document: None,
-                        discovery: Mutex::new(None),
+                        discovery: Mutex::owned(None, owner.clone()),
                         caching: session.caching.clone(),
-                        pending_cache: Mutex::new(None),
-                        wall_refetch_domain: Mutex::new(None),
-                        set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+                        pending_cache: Mutex::owned(None, owner.clone()),
+                        wall_refetch_domain: Mutex::owned(None, owner.clone()),
+                        set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner),
                         blocks: shared.blocks(),
                         navigation_cache_hit: AtomicBool::new(false),
                     });
@@ -1953,6 +1985,21 @@ impl PageInterception {
         OwnFetchSent(state)
     }
 
+    /// Registers a glob URL pattern blocked by a Hook on this page (ADR 0088,
+    /// issue 954). Matching non-navigation requests fail as `BlockedByClient`.
+    ///
+    /// # Errors
+    ///
+    /// `pattern_unsupported` if `glob` is not a valid URL pattern, or `closed`
+    /// if the page has closed.
+    pub(crate) fn block_url(&self, glob: &str) -> Result<(), CallError> {
+        let pattern = UrlPattern::glob(glob)?;
+        let state = self.held().ok_or_else(|| closed(Scope::Page(self)))?;
+        lock(&state.hook_blocked).push(pattern);
+        state.has_hook_blocks.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Judges whether the `javascript:` URL `url` may run in its page's
     /// main frame, whose document is at `document_url`: only where the
     /// page's domain policy allows that document's origin (ADR 0014).
@@ -2053,8 +2100,10 @@ pub(crate) struct FilesAllowed(Option<Arc<PageState>>);
 
 impl Drop for FilesAllowed {
     fn drop(&mut self) {
-        if let Some(state) = &self.0 {
-            *lock(&state.files) = None;
+        if let Some(state) = &self.0
+            && let Some(mut files) = state.files.lock_on_drop()
+        {
+            *files = None;
         }
     }
 }
@@ -2065,8 +2114,10 @@ pub(crate) struct OwnFetchSent(Option<Arc<PageState>>);
 
 impl Drop for OwnFetchSent {
     fn drop(&mut self) {
-        if let Some(state) = &self.0 {
-            *lock(&state.own) = None;
+        if let Some(state) = &self.0
+            && let Some(mut own) = state.own.lock_on_drop()
+        {
+            *own = None;
         }
     }
 }
@@ -2076,8 +2127,10 @@ pub(crate) struct DiscoveryArmed(Option<Arc<PageState>>);
 
 impl Drop for DiscoveryArmed {
     fn drop(&mut self) {
-        if let Some(state) = &self.0 {
-            *lock(&state.discovery) = None;
+        if let Some(state) = &self.0
+            && let Some(mut discovery) = state.discovery.lock_on_drop()
+        {
+            *discovery = None;
         }
     }
 }

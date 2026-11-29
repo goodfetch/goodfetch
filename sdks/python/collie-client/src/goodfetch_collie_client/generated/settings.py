@@ -201,6 +201,94 @@ class ConnectionCacheSettings(TypedDict):
     """
 
 
+class ConnectionCheckpointObjectStorageAzSettings(TypedDict):
+    """The `checkpoint.object_storage.az` settings of `Settings`."""
+
+    account: NotRequired[str | None]
+    """Azure Storage account name used for `az://` Checkpoints.
+
+    `checkpoint.object_storage.az.account`.
+    """
+
+    account_key: NotRequired[str | None]
+    """Secret reference for the Base64-encoded Azure Storage `SharedKey` used for `az://` Checkpoints.
+
+    `checkpoint.object_storage.az.account_key`.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Endpoint URL for `az://` Checkpoints, such as an Azurite emulator URL; defaults to `https://<account>.blob.core.windows.net`.
+
+    `checkpoint.object_storage.az.endpoint`.
+    """
+
+    sas_token: NotRequired[str | None]
+    """Secret reference for the Azure Storage SAS query token used for `az://` Checkpoints when `account_key` is not set.
+
+    `checkpoint.object_storage.az.sas_token`.
+    """
+
+
+class ConnectionCheckpointObjectStorageGsSettings(TypedDict):
+    """The `checkpoint.object_storage.gs` settings of `Settings`."""
+
+    access_token: NotRequired[str | None]
+    """Secret reference for the `OAuth2` bearer access token used for `gs://` Checkpoints.
+
+    `checkpoint.object_storage.gs.access_token`.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Endpoint URL for `gs://` Checkpoints; defaults to `https://storage.googleapis.com`.
+
+    `checkpoint.object_storage.gs.endpoint`.
+    """
+
+
+class ConnectionCheckpointObjectStorageS3Settings(TypedDict):
+    """The `checkpoint.object_storage.s3` settings of `Settings`."""
+
+    access_key_id: NotRequired[str | None]
+    """Secret reference for the AWS access key ID used for `s3://` Checkpoints.
+
+    `checkpoint.object_storage.s3.access_key_id`.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Endpoint URL for `s3://` Checkpoints, for S3-compatible stores such as R2 or `RustFS`; defaults to AWS S3 for the configured region.
+
+    `checkpoint.object_storage.s3.endpoint`.
+    """
+
+    region: NotRequired[str | None]
+    """Signing region for `s3://` Checkpoints; defaults to `us-east-1`.
+
+    `checkpoint.object_storage.s3.region`.
+    """
+
+    secret_access_key: NotRequired[str | None]
+    """Secret reference for the AWS secret access key used for `s3://` Checkpoints.
+
+    `checkpoint.object_storage.s3.secret_access_key`.
+    """
+
+    session_token: NotRequired[str | None]
+    """Optional Secret reference for the AWS session token used for temporary credentials on `s3://` Checkpoints.
+
+    `checkpoint.object_storage.s3.session_token`.
+    """
+
+
+class ConnectionCheckpointObjectStorageSettings(TypedDict):
+    """The `checkpoint.object_storage` settings of `Settings`."""
+
+    az: NotRequired[ConnectionCheckpointObjectStorageAzSettings]
+
+    gs: NotRequired[ConnectionCheckpointObjectStorageGsSettings]
+
+    s3: NotRequired[ConnectionCheckpointObjectStorageS3Settings]
+
+
 class ConnectionCheckpointSettings(TypedDict):
     """The `checkpoint` settings of `Settings`."""
 
@@ -210,6 +298,8 @@ class ConnectionCheckpointSettings(TypedDict):
     `checkpoint.interval`.
     """
 
+    object_storage: NotRequired[ConnectionCheckpointObjectStorageSettings]
+
 
 class ConnectionCleanUpSettings(TypedDict):
     """The `clean_up` settings of `Settings`."""
@@ -218,6 +308,12 @@ class ConnectionCleanUpSettings(TypedDict):
     """How long fetching a version of the Clean-up rules from its sources may take at a Run's start or resume: past it, a Run holds to the newest version this machine has, and a `clean_up.version` it cannot fetch refuses the start. 30 s.
 
     `clean_up.fetch_timeout`.
+    """
+
+    follow_latest: NotRequired[bool | None]
+    """Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.
+
+    `clean_up.follow_latest`.
     """
 
     update: NotRequired[Literal["release", "daily", "upstream"]]
@@ -595,6 +691,41 @@ class ConnectionGovernorSettings(TypedDict):
     """
 
 
+class HooksItemPermissions(TypedDict):
+    """Permissions declared for a Script Hook."""
+
+    domains: NotRequired[list[str]]
+
+    grants: NotRequired[list[Literal["secret_value", "effects", "page_script", "session_credentials"]]]
+
+    secrets: NotRequired[list[str]]
+
+
+class HooksItem(TypedDict):
+    """A value of `HooksItem`."""
+
+    datasets: NotRequired[list[str]]
+    """Foxhound only: crawl Datasets this Hook is scoped to."""
+
+    labels: NotRequired[list[str]]
+    """Foxhound only: crawl Labels this Hook is scoped to."""
+
+    name: str
+    """The Hook's unique name across every layer of the scope."""
+
+    permissions: NotRequired[HooksItemPermissions]
+    """Permissions declared for a Script Hook."""
+
+    plugin: NotRequired[str]
+    """The installed Hook Plugin name (mutually exclusive with `script`)."""
+
+    script: NotRequired[str]
+    """An inline Script Hook (mutually exclusive with `plugin`)."""
+
+    stage: Literal["before_navigation", "after_navigation", "page_ready", "run_started", "checkpoint_taken", "run_migrated", "limit_reached", "run_ended"] | str
+    """The Hook stage, by its single catalog `snake_case` name."""
+
+
 class ConnectionIdentifiedSettings(TypedDict):
     """The `identified` settings of `Settings`."""
 
@@ -671,6 +802,60 @@ class ConnectionNetworkSettings(TypedDict):
 
     `network.throttle`.
     """
+
+
+class PluginsEntryApproved(TypedDict):
+    """The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it."""
+
+    browsers: NotRequired[list[str]]
+    """The digests of the browser downloads it may add."""
+
+    direct: NotRequired[bool]
+    """Whether it may reach the network directly."""
+
+    effects: NotRequired[list[str]]
+    """The domains it may cause Effects on."""
+
+    page_script: NotRequired[list[str]]
+    """The domains whose pages it may run script in."""
+
+    secret_values: NotRequired[list[str]]
+    """The Secret references whose value it may receive."""
+
+    secrets: NotRequired[list[str]]
+    """The Secret references it may use."""
+
+    session_credentials: NotRequired[list[str]]
+    """The domains whose logged-in Session's credentials it may use."""
+
+
+class PluginsEntrySpendEntry(TypedDict):
+    """A value of `PluginsEntrySpendEntry`."""
+
+    price: NotRequired[str]
+    """Price per unit, such as `0.005 USD`, replacing the manifest's declared price."""
+
+
+class PluginsEntry(TypedDict):
+    """A value of `PluginsEntry`."""
+
+    allow: NotRequired[bool]
+    """Whether the Operator policy allows the Plugin to load (`true`) or denies it (`false`); left out, only a first-party Plugin loads. Only an Operator policy sets it."""
+
+    approved: NotRequired[PluginsEntryApproved]
+    """The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it."""
+
+    digest: NotRequired[str]
+    """The digest the Operator policy pins the Plugin to, `sha256:<hex>`: a Plugin of another digest is refused. Only an Operator policy sets it."""
+
+    reduced_confinement: NotRequired[bool]
+    """Whether a first-party Plugin may run with the confinement the host offers when full confinement is unavailable (ADR 0033). Ignored for third-party and Private Plugins. Only an Operator policy sets it."""
+
+    settings: NotRequired[Mapping[str, object]]
+    """The Plugin's settings, which its manifest's `settings_schema` validates."""
+
+    spend: NotRequired[Mapping[str, PluginsEntrySpendEntry]]
+    """Operator price overrides for the Plugin's declared spend units, by unit name (`plugins.<name>.spend.<unit>.price`). Only an Operator policy sets it."""
 
 
 class ConnectionPolitenessProxySettings(TypedDict):
@@ -933,6 +1118,9 @@ class SecretsPlaceholdersEntry1(TypedDict):
     domains: list[str]
     """The registrable domains, each with its subdomains, its value may go to; `*` for every domain, only when written."""
 
+    form_field: NotRequired[str]
+    """The form field a Plugin's `net.fetch` may insert the value in; never beside `totp`."""
+
     reference: str
     """The Secret reference its value comes from, such as `env:GITHUB_PASSWORD`."""
 
@@ -954,7 +1142,7 @@ class ConnectionSecretsSettings(TypedDict):
     """The `secrets` settings of `Settings`."""
 
     placeholders: NotRequired[Mapping[str, SecretsPlaceholdersEntry1 | SecretsPlaceholdersEntry2]]
-    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
 
     `secrets.placeholders`.
     """
@@ -1368,7 +1556,7 @@ class ConnectionTimeoutSettings(TypedDict):
     """
 
     close: NotRequired[timedelta]
-    """One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.
+    """How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
 
     `timeout.close`.
     """
@@ -1529,11 +1717,23 @@ class Settings(TypedDict):
 
     governor: NotRequired[ConnectionGovernorSettings]
 
+    hooks: NotRequired[list[HooksItem]]
+    """Hooks named in settings: each entry names `{ name, stage, plugin | script, permissions? }`. Layers append in order from Operator policy to the run layer, never removing an earlier layer's Hooks; a lock on `hooks` in Operator policy forbids adding more, and a repeated `name` fails with `hook_duplicate`.
+
+    `hooks`.
+    """
+
     identified: NotRequired[ConnectionIdentifiedSettings]
 
     live_view: NotRequired[ConnectionLiveViewSettings]
 
     network: NotRequired[ConnectionNetworkSettings]
+
+    plugins: NotRequired[Mapping[str, PluginsEntry]]
+    """Each Plugin's settings, by its name, as `plugins.<name>.settings`: the fields its manifest's `settings_schema` declares, which the engine checks as it starts the Plugin, a value the schema refuses being `setting_invalid` naming its key, as `plugins.<name>.settings.<field>`, and a field left out taking the schema's `default`. A field the schema marks `"secret": true` takes only a Secret reference, such as `env:NAME`, a value given in its place being refused with `setting_invalid`; the engine resolves it, and passes it into the Plugin's environment only for a Plugin whose manifest's `permissions.grants` holds `secret_value`. The nearest layer's entry for a Plugin wins, and a Plugin it leaves out keeps the entry beneath. The engine reads a Plugin's settings from the Run's settings as the first call naming the Plugin starts it, and they hold for the rest of the Run: the setting is fixed for the Run's life, a start under the Run's ID that changes it being refused, and a page's value changes nothing. None by default. `config explain` returns each installed Plugin's schema. An Operator policy's entry also says whether the Plugin loads, as `plugins.<name>.allow` and `plugins.<name>.digest`, and approves each permission its manifest asks for on its own, as `plugins.<name>.approved`: a Plugin that is not first-party loads only when `allow` is `true`, `false` refuses any Plugin, and a pin refuses another digest, each with `plugin_not_allowed`; a call that needs a permission not approved fails with `plugin_permission_denied`. Those three fields are set in an Operator policy only, a lower layer that sets them being refused with `setting_not_applicable`, and a lower layer's entry for the Plugin keeps them. `goodfetch plugin add` writes them after a person approves the Plugin.
+
+    `plugins`.
+    """
 
     politeness: NotRequired[ConnectionPolitenessSettings]
 
@@ -1700,6 +1900,94 @@ class RunCacheSettings(TypedDict):
     """
 
 
+class RunCheckpointObjectStorageAzSettings(TypedDict):
+    """The `checkpoint.object_storage.az` settings of `RunSettings`."""
+
+    account: NotRequired[str | None]
+    """Azure Storage account name used for `az://` Checkpoints.
+
+    `checkpoint.object_storage.az.account`.
+    """
+
+    account_key: NotRequired[str | None]
+    """Secret reference for the Base64-encoded Azure Storage `SharedKey` used for `az://` Checkpoints.
+
+    `checkpoint.object_storage.az.account_key`.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Endpoint URL for `az://` Checkpoints, such as an Azurite emulator URL; defaults to `https://<account>.blob.core.windows.net`.
+
+    `checkpoint.object_storage.az.endpoint`.
+    """
+
+    sas_token: NotRequired[str | None]
+    """Secret reference for the Azure Storage SAS query token used for `az://` Checkpoints when `account_key` is not set.
+
+    `checkpoint.object_storage.az.sas_token`.
+    """
+
+
+class RunCheckpointObjectStorageGsSettings(TypedDict):
+    """The `checkpoint.object_storage.gs` settings of `RunSettings`."""
+
+    access_token: NotRequired[str | None]
+    """Secret reference for the `OAuth2` bearer access token used for `gs://` Checkpoints.
+
+    `checkpoint.object_storage.gs.access_token`.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Endpoint URL for `gs://` Checkpoints; defaults to `https://storage.googleapis.com`.
+
+    `checkpoint.object_storage.gs.endpoint`.
+    """
+
+
+class RunCheckpointObjectStorageS3Settings(TypedDict):
+    """The `checkpoint.object_storage.s3` settings of `RunSettings`."""
+
+    access_key_id: NotRequired[str | None]
+    """Secret reference for the AWS access key ID used for `s3://` Checkpoints.
+
+    `checkpoint.object_storage.s3.access_key_id`.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Endpoint URL for `s3://` Checkpoints, for S3-compatible stores such as R2 or `RustFS`; defaults to AWS S3 for the configured region.
+
+    `checkpoint.object_storage.s3.endpoint`.
+    """
+
+    region: NotRequired[str | None]
+    """Signing region for `s3://` Checkpoints; defaults to `us-east-1`.
+
+    `checkpoint.object_storage.s3.region`.
+    """
+
+    secret_access_key: NotRequired[str | None]
+    """Secret reference for the AWS secret access key used for `s3://` Checkpoints.
+
+    `checkpoint.object_storage.s3.secret_access_key`.
+    """
+
+    session_token: NotRequired[str | None]
+    """Optional Secret reference for the AWS session token used for temporary credentials on `s3://` Checkpoints.
+
+    `checkpoint.object_storage.s3.session_token`.
+    """
+
+
+class RunCheckpointObjectStorageSettings(TypedDict):
+    """The `checkpoint.object_storage` settings of `RunSettings`."""
+
+    az: NotRequired[RunCheckpointObjectStorageAzSettings]
+
+    gs: NotRequired[RunCheckpointObjectStorageGsSettings]
+
+    s3: NotRequired[RunCheckpointObjectStorageS3Settings]
+
+
 class RunCheckpointSettings(TypedDict):
     """The `checkpoint` settings of `RunSettings`."""
 
@@ -1709,6 +1997,8 @@ class RunCheckpointSettings(TypedDict):
     `checkpoint.interval`.
     """
 
+    object_storage: NotRequired[RunCheckpointObjectStorageSettings]
+
 
 class RunCleanUpSettings(TypedDict):
     """The `clean_up` settings of `RunSettings`."""
@@ -1717,6 +2007,12 @@ class RunCleanUpSettings(TypedDict):
     """How long fetching a version of the Clean-up rules from its sources may take at a Run's start or resume: past it, a Run holds to the newest version this machine has, and a `clean_up.version` it cannot fetch refuses the start. 30 s.
 
     `clean_up.fetch_timeout`.
+    """
+
+    follow_latest: NotRequired[bool | None]
+    """Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.
+
+    `clean_up.follow_latest`.
     """
 
     update: NotRequired[Literal["release", "daily", "upstream"]]
@@ -2264,7 +2560,7 @@ class RunSecretsSettings(TypedDict):
     """The `secrets` settings of `RunSettings`."""
 
     placeholders: NotRequired[Mapping[str, SecretsPlaceholdersEntry1 | SecretsPlaceholdersEntry2]]
-    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
 
     `secrets.placeholders`.
     """
@@ -2464,7 +2760,7 @@ class RunTimeoutSettings(TypedDict):
     """
 
     close: NotRequired[timedelta]
-    """One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.
+    """How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
 
     `timeout.close`.
     """
@@ -2607,11 +2903,23 @@ class RunSettings(TypedDict):
 
     governor: NotRequired[RunGovernorSettings]
 
+    hooks: NotRequired[list[HooksItem]]
+    """Hooks named in settings: each entry names `{ name, stage, plugin | script, permissions? }`. Layers append in order from Operator policy to the run layer, never removing an earlier layer's Hooks; a lock on `hooks` in Operator policy forbids adding more, and a repeated `name` fails with `hook_duplicate`.
+
+    `hooks`.
+    """
+
     identified: NotRequired[RunIdentifiedSettings]
 
     live_view: NotRequired[RunLiveViewSettings]
 
     network: NotRequired[RunNetworkSettings]
+
+    plugins: NotRequired[Mapping[str, PluginsEntry]]
+    """Each Plugin's settings, by its name, as `plugins.<name>.settings`: the fields its manifest's `settings_schema` declares, which the engine checks as it starts the Plugin, a value the schema refuses being `setting_invalid` naming its key, as `plugins.<name>.settings.<field>`, and a field left out taking the schema's `default`. A field the schema marks `"secret": true` takes only a Secret reference, such as `env:NAME`, a value given in its place being refused with `setting_invalid`; the engine resolves it, and passes it into the Plugin's environment only for a Plugin whose manifest's `permissions.grants` holds `secret_value`. The nearest layer's entry for a Plugin wins, and a Plugin it leaves out keeps the entry beneath. The engine reads a Plugin's settings from the Run's settings as the first call naming the Plugin starts it, and they hold for the rest of the Run: the setting is fixed for the Run's life, a start under the Run's ID that changes it being refused, and a page's value changes nothing. None by default. `config explain` returns each installed Plugin's schema. An Operator policy's entry also says whether the Plugin loads, as `plugins.<name>.allow` and `plugins.<name>.digest`, and approves each permission its manifest asks for on its own, as `plugins.<name>.approved`: a Plugin that is not first-party loads only when `allow` is `true`, `false` refuses any Plugin, and a pin refuses another digest, each with `plugin_not_allowed`; a call that needs a permission not approved fails with `plugin_permission_denied`. Those three fields are set in an Operator policy only, a lower layer that sets them being refused with `setting_not_applicable`, and a lower layer's entry for the Plugin keeps them. `goodfetch plugin add` writes them after a person approves the Plugin.
+
+    `plugins`.
+    """
 
     politeness: NotRequired[RunPolitenessSettings]
 
@@ -2880,7 +3188,7 @@ class SessionSecretsSettings(TypedDict):
     """The `secrets` settings of `SessionSettings`."""
 
     placeholders: NotRequired[Mapping[str, SecretsPlaceholdersEntry1 | SecretsPlaceholdersEntry2]]
-    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
 
     `secrets.placeholders`.
     """

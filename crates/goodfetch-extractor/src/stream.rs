@@ -22,13 +22,10 @@
 //! A pass reads a document whole ([`Streaming::read`]) or in the chunks
 //! of its text as they are decoded ([`Streaming::start`]), with the same
 //! answer however the chunks cut it (issue 2188).
-#![expect(
-    clippy::disallowed_types,
-    reason = "a pass's handlers share its state through one `std` mutex, each locking it alone for one step and never under another lock, so there is no lock order to test under loom (ADR 0060); lol-html's `Send` rewriter needs its handlers `Send`"
-)]
-
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use lol_html::html_content::{TextChunk, TextType};
@@ -235,8 +232,7 @@ impl Pass {
         let ended = rewriter.end();
         let state = Arc::into_inner(self.state)
             .expect("invariant: the handlers holding the state ended with the rewriter")
-            .into_inner()
-            .ok()?;
+            .into_inner_if_live()?;
         ended.ok()?;
         state.finished(self.end_tags.count)
     }
@@ -250,8 +246,8 @@ fn locked(
     state: &Mutex<State>,
 ) -> Result<MutexGuard<'_, State>, Box<dyn std::error::Error + Send + Sync>> {
     state
-        .lock()
-        .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> { Box::new(Refused) })
+        .lock_if_live()
+        .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> { Box::new(Refused) })
 }
 
 /// How far a document's text starts with [`DOCTYPE`], after HTML's ASCII

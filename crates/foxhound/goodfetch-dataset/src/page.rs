@@ -58,7 +58,7 @@ async fn page(params: DatasetPageParams, context: CallContext) -> Result<Dataset
     let mut reader = open_dataset(&context, params.run_id.clone(), &params.dataset).await?;
     let (dataset, after, through, sort) =
         (params.dataset, params.after, params.through, params.sort);
-    let (through, mut records) = reader
+    let (through, (mut records, has_more)) = reader
         .read(move |connection| {
             let through = match through {
                 Some(through) => through,
@@ -81,8 +81,10 @@ async fn page(params: DatasetPageParams, context: CallContext) -> Result<Dataset
             keep_columns(record, columns);
         }
     }
-    let full = records.len() == usize::try_from(limit).unwrap_or(usize::MAX);
-    let next = records.last().filter(|_| full).map(|record| record.number);
+    let next = records
+        .last()
+        .filter(|_| has_more)
+        .map(|record| record.number);
     Ok(DatasetPage {
         records,
         through,
@@ -121,10 +123,14 @@ fn field_path(field: &str) -> Option<String> {
     (!field.contains('"')).then(|| format!("$.\"{field}\""))
 }
 
-/// The page `paging` names, in its order. The sort key of the previous
+/// The page `paging` names, in its order, paired with whether at least one more
+/// matching Record follows it within `through`. The sort key of the previous
 /// page's last Record is read from that Record, so the page goes on from
 /// it by key; Records that lack the sort's field come last, then by number.
-fn read_page(connection: &Connection, paging: Paging<'_>) -> rusqlite::Result<Vec<DatasetRecord>> {
+fn read_page(
+    connection: &Connection,
+    paging: Paging<'_>,
+) -> rusqlite::Result<(Vec<DatasetRecord>, bool)> {
     let number = |value: u64| Sql::Integer(i64::try_from(value).unwrap_or(i64::MAX));
     let path = |field: &str| Sql::Text(field_path(field).unwrap_or_default());
     let mut bound = vec![Sql::Text(paging.dataset.to_owned()), number(paging.through)];
@@ -184,13 +190,20 @@ fn read_page(connection: &Connection, paging: Paging<'_>) -> rusqlite::Result<Ve
             format!("({key} IS NULL), {key} {direction}, number")
         }
     };
-    bound.push(Sql::Integer(i64::from(paging.limit)));
+    let lookahead = i64::from(paging.limit).saturating_add(1);
+    bound.push(Sql::Integer(lookahead));
     write!(sql, " ORDER BY {order} LIMIT ?{}", bound.len())
         .expect("invariant: a String takes any text");
-    connection
+    let mut records: Vec<DatasetRecord> = connection
         .prepare_cached(&sql)?
         .query_map(rusqlite::params_from_iter(bound), dataset_record)?
-        .collect()
+        .collect::<rusqlite::Result<_>>()?;
+    let limit = usize::try_from(paging.limit).unwrap_or(usize::MAX);
+    let has_more = records.len() > limit;
+    if has_more {
+        records.truncate(limit);
+    }
+    Ok((records, has_more))
 }
 
 #[cfg(test)]
@@ -241,11 +254,8 @@ mod tests {
             sort: None,
             limit: 10,
         };
-        read_page(&run_file(), paging)
-            .unwrap()
-            .iter()
-            .map(|record| record.number)
-            .collect()
+        let (records, _) = read_page(&run_file(), paging).unwrap();
+        records.iter().map(|record| record.number).collect()
     }
 
     /// The `wall` filter takes only the Records whose Provenance carries
@@ -262,5 +272,45 @@ mod tests {
             ),
             (vec![2], vec![1, 3], vec![1, 2, 3])
         );
+    }
+
+    /// Lookahead (`limit + 1`) reports `has_more = false` when the page hits
+    /// the exact end of the Dataset and `has_more = true` when another Record
+    /// remains within `through`.
+    ///
+    /// Covers: story:12-205
+    #[test]
+    fn lookahead_distinguishes_exact_limit_boundary_from_more_records() {
+        let conn = run_file();
+        let filter = RecordFilter::default();
+        let (exact_records, exact_more) = read_page(
+            &conn,
+            Paging {
+                dataset: "pages",
+                after: None,
+                through: 3,
+                filter: &filter,
+                sort: None,
+                limit: 3,
+            },
+        )
+        .unwrap();
+        assert_eq!(exact_records.len(), 3);
+        assert!(!exact_more);
+
+        let (partial_records, partial_more) = read_page(
+            &conn,
+            Paging {
+                dataset: "pages",
+                after: None,
+                through: 3,
+                filter: &filter,
+                sort: None,
+                limit: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(partial_records.len(), 2);
+        assert!(partial_more);
     }
 }

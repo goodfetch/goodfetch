@@ -76,6 +76,8 @@ use goodfetch_protocol::live_view::{CHANNEL_PATH, LiveViewEngineMessage, LiveVie
 use goodfetch_protocol::log::LogEvent;
 use goodfetch_protocol::model::{ModelRequest, ModelResponsePart};
 use goodfetch_protocol::page::Chunk;
+use goodfetch_protocol::plugin::net::{NetFetchParams, NetFetchResult};
+use goodfetch_protocol::plugin::spend::{UsageReportParams, UsageReportResult};
 use goodfetch_protocol::plugin::{
     PluginCancelParams, PluginHelloParams, PluginHelloResult, PluginManifest, PluginPingParams,
     PluginPingResult,
@@ -83,7 +85,7 @@ use goodfetch_protocol::plugin::{
 use goodfetch_protocol::recipe::RecipeDigestOutput;
 use goodfetch_protocol::releases::ReleasesFile;
 use goodfetch_protocol::result_document::ResultDocument;
-use goodfetch_protocol::run::RunsReindexOutput;
+use goodfetch_protocol::run::{RunsAdoptOutput, RunsReindexOutput};
 use goodfetch_protocol::setting_scopes;
 use goodfetch_protocol::settings::SettingsExplanation;
 use goodfetch_protocol::skills::SkillsInstalled;
@@ -129,18 +131,7 @@ pub(super) fn emit() -> Emitted {
         "record": { "params": generator.subschema_for::<RecordRead>() },
         "meta": generator.subschema_for::<RequestMeta>(),
     });
-    let plugin = json!({
-        "hello": {
-            "params": generator.subschema_for::<PluginHelloParams>(),
-            "result": generator.subschema_for::<PluginHelloResult>(),
-        },
-        "cancel": { "params": generator.subschema_for::<PluginCancelParams>() },
-        "ping": {
-            "params": generator.subschema_for::<PluginPingParams>(),
-            "result": generator.subschema_for::<PluginPingResult>(),
-        },
-        "manifest": generator.subschema_for::<PluginManifest>(),
-    });
+    let plugin = plugin_protocol(&mut generator);
     let outputs = outputs(&mut generator);
     let command_failed = generator.subschema_for::<CommandFailed>();
     let shared_types = json!({ "block_cause": generator.subschema_for::<BlockCause>() });
@@ -196,6 +187,31 @@ pub(super) fn emit() -> Emitted {
     }
 }
 
+/// The Plugin protocol's calls (ADR 0033): each call's params and result,
+/// and the Plugin's manifest.
+fn plugin_protocol(generator: &mut SchemaGenerator) -> Value {
+    json!({
+        "hello": {
+            "params": generator.subschema_for::<PluginHelloParams>(),
+            "result": generator.subschema_for::<PluginHelloResult>(),
+        },
+        "cancel": { "params": generator.subschema_for::<PluginCancelParams>() },
+        "ping": {
+            "params": generator.subschema_for::<PluginPingParams>(),
+            "result": generator.subschema_for::<PluginPingResult>(),
+        },
+        "net_fetch": {
+            "params": generator.subschema_for::<NetFetchParams>(),
+            "result": generator.subschema_for::<NetFetchResult>(),
+        },
+        "usage_report": {
+            "params": generator.subschema_for::<UsageReportParams>(),
+            "result": generator.subschema_for::<UsageReportResult>(),
+        },
+        "manifest": generator.subschema_for::<PluginManifest>(),
+    })
+}
+
 /// Each registered format's name, version, storage, rule and schema.
 fn formats(generator: &mut SchemaGenerator) -> Vec<Value> {
     FORMATS
@@ -233,6 +249,7 @@ fn outputs(generator: &mut SchemaGenerator) -> Value {
         "init": generator.subschema_for::<InitResult>(),
         "init.deploy": generator.subschema_for::<InitDeployResult>(),
         "recipe.digest": generator.subschema_for::<RecipeDigestOutput>(),
+        "runs.adopt": generator.subschema_for::<RunsAdoptOutput>(),
         "runs.reindex": generator.subschema_for::<RunsReindexOutput>(),
         "skill.install": generator.subschema_for::<SkillsInstalled>(),
         "upgrade-files": generator.subschema_for::<FilesUpgraded>(),

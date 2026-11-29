@@ -27,7 +27,9 @@ use goodfetch_protocol::foxhound::crawl::CRAWL_MAX_STAGED_ENQUEUES;
 use goodfetch_protocol::foxhound::search::DATASET_SEARCH_INDEX;
 use goodfetch_protocol::foxhound::settings::DATASET_RECORDS;
 use goodfetch_protocol::run::RunId;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::sync::AsyncMutex as Mutex;
 
 use crate::crawl_run::CrawlRun;
 use crate::intake::Intake;

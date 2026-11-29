@@ -55,13 +55,10 @@
 //! file loads and saves them, and the steps that change them, which read
 //! side by side so the rule and the state it reads change together.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "the rule runs inside the Politeness file's transaction, a blocking call that may run inline on a runtime thread: one Mutex guards a gate's Entropy for one draw, never held with another lock or across an await, so there is no lock order to test under loom"
-)]
-
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Weak};
+
+use crate::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::CallError;
@@ -1168,7 +1165,7 @@ impl PermitRule for DomainRule {
     ) -> (Option<SystemTime>, Wrote) {
         let now = milliseconds(now);
         state.limits = {
-            let mut entropy = self.entropy.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut entropy = self.entropy.lock();
             state
                 .limits
                 .ended(in_flight, ending, now, &self.waits, &mut entropy)

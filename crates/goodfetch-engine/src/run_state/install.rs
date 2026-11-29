@@ -21,16 +21,14 @@
 //! database itself opens through the VFS the run state's options name, the
 //! crash VFS in tests (ADR 0060). Locks and shared memory live in this
 //! process, the one writer's.
-#![expect(
-    clippy::disallowed_types,
-    reason = "SQLite calls a VFS from any connection's thread: one Mutex guards one install database for the length of one VFS call, and one the registry, never both at once, so there is no lock order to test under loom"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
+
+use crate::sync::{Mutex, MutexGuard, StaticMutex};
 
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::formats::RUN_STATE;
@@ -116,7 +114,7 @@ impl InstallDatabase {
                 unsynced: false,
             }),
         });
-        let mut installs = lock(installs());
+        let mut installs = installs().lock();
         if installs.contains_key(runs) {
             return Err(RunStateError::Sqlite {
                 path: path.to_owned(),
@@ -250,7 +248,9 @@ impl InstallDatabase {
 
 impl Drop for InstallDatabase {
     fn drop(&mut self) {
-        let mut installs = lock(installs());
+        let Some(mut installs) = installs().lock_if_live() else {
+            return;
+        };
         if installs
             .get(&self.runs)
             .is_some_and(|install| Arc::ptr_eq(install, &self.install))
@@ -316,13 +316,14 @@ fn registered() -> Result<(), i32> {
 
 /// The install databases open in this process, by the folder of run
 /// folders each serves.
-fn installs() -> &'static Mutex<BTreeMap<PathBuf, Arc<Install>>> {
-    static INSTALLS: Mutex<BTreeMap<PathBuf, Arc<Install>>> = Mutex::new(BTreeMap::new());
+fn installs() -> &'static StaticMutex<BTreeMap<PathBuf, Arc<Install>>> {
+    static INSTALLS: StaticMutex<BTreeMap<PathBuf, Arc<Install>>> =
+        StaticMutex::new(BTreeMap::new());
     &INSTALLS
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 /// The install database `path` is under, and the file's name in it: its
@@ -330,7 +331,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// database of this process serves it.
 fn find(path: &str) -> Option<(Arc<Install>, String)> {
     let path = Path::new(path);
-    let installs = lock(installs());
+    let installs = installs().lock();
     installs.iter().find_map(|(runs, install)| {
         let below = path.strip_prefix(runs).ok()?;
         let parts: Option<Vec<&str>> = below

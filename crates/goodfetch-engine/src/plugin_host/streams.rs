@@ -12,8 +12,8 @@
 )]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::plugin::net::{
@@ -30,6 +30,7 @@ use crate::clock::Clock;
 use crate::plugin_gate::proxy::{
     StreamAccountant, StreamRecord, StreamTransport, format_destination,
 };
+use crate::sync::Mutex;
 use crate::tasks::TaskOwner;
 use crate::wire;
 
@@ -154,7 +155,7 @@ impl StreamRegistry {
         let stream_id = format!("s-{}", self.next_id);
         let destination = format_destination(host, port);
         let cancel = lease_token.child_token();
-        let write_buf = Arc::new(Mutex::new(Vec::new()));
+        let write_buf = Arc::new(Mutex::owned(Vec::new(), owner.state_owner()));
         let write_notify = Arc::new(Notify::new());
         let pending_return_credits = Arc::new(AtomicU64::new(0));
         let close_sent = Arc::new(AtomicBool::new(false));
@@ -247,10 +248,7 @@ impl StreamRegistry {
         }
         stream.plugin_send_credits -= len;
         {
-            let mut guard = stream
-                .write_buf
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = stream.write_buf.lock();
             guard.extend_from_slice(&bytes);
         }
         stream.write_notify.notify_one();
@@ -310,9 +308,7 @@ async fn run_writer(
 ) {
     loop {
         let chunk = {
-            let mut guard = write_buf
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = write_buf.lock();
             if guard.is_empty() {
                 None
             } else {

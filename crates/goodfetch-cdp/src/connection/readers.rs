@@ -10,19 +10,15 @@
 //! read as it started, so one that started before the driver took an event
 //! in gets it, through a handout too, and one that started after does not,
 //! though the reader handing it on had not reached it yet.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a joining list is shared by every handle and its driver or handing reader, each lock held for one list operation, never across an `.await`, and never inside another lock, so there is no lock order to test under loom; a subscriber's count of the bytes it holds is one counter, which orders no other memory (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Event, SessionId};
+use crate::sync::{AtomicUsize, Mutex, MutexGuard, Ordering};
 
 /// How many events wait for a subscriber before the driver ends its
 /// subscription: one that falls this far behind is no longer read, and the
@@ -213,10 +209,10 @@ pub(super) struct Joining {
 /// reader.
 pub(super) type Shared = Arc<Mutex<Joining>>;
 
-/// The joining subscriptions, a panic in another holder notwithstanding:
-/// each change is one list operation, so none leaves the list half changed.
+/// The joining subscriptions; never reads past a lock a panic interrupted
+/// (ADR 0148).
 pub(super) fn lock(joining: &Shared) -> MutexGuard<'_, Joining> {
-    joining.lock().unwrap_or_else(PoisonError::into_inner)
+    joining.lock()
 }
 
 /// A subscription that joins `joining` for the events of `session`, those
@@ -391,16 +387,24 @@ impl Readers {
     }
 
     /// Ends every reader, saying `why`, and the joining list `joining`, so a
-    /// subscription that joins after ends at once.
-    pub(super) fn end(self, why: SubscriptionEnd, joining: &Shared) {
-        let joined = {
+    /// subscription that joins after ends at once. During an unwind (such as
+    /// `DriverCleanup::drop` or `Handing::drop`), skips reading `joining` if
+    /// an earlier panic interrupted it so clean-up neither reads interrupted
+    /// state nor double-panics (ADR 0148).
+    pub(super) fn end(&mut self, why: SubscriptionEnd, joining: &Shared) {
+        let joined = if std::thread::panicking() {
+            joining.lock_if_live().map_or_else(Vec::new, |mut joining| {
+                joining.ended = Some(why);
+                std::mem::take(&mut joining.list)
+            })
+        } else {
             let mut joining = lock(joining);
             joining.ended = Some(why);
             std::mem::take(&mut joining.list)
         };
         for reader in joined
             .into_iter()
-            .chain(self.by_session.into_values().flatten())
+            .chain(std::mem::take(&mut self.by_session).into_values().flatten())
         {
             reader.end(why);
         }
@@ -413,7 +417,7 @@ impl Readers {
 /// subscribed. Any task may clone it.
 #[derive(Clone, Debug)]
 pub struct Handout {
-    joining: Shared,
+    pub(super) joining: Shared,
     /// The connection's joining list, which numbers its events.
     numbered: Shared,
 }
@@ -435,13 +439,19 @@ impl Handout {
 pub struct Handing {
     readers: Readers,
     joining: Shared,
+    /// Whether [`Handing::end`] already ran, so dropping it does not overwrite
+    /// the reason it gave.
+    ended: bool,
 }
 
 impl Handing {
     /// The handing of the events the connection whose joining list is
     /// `numbered` numbers, and its handout.
     pub(super) fn new(numbered: &Shared) -> (Handout, Self) {
-        let joining = Shared::default();
+        let joining = match numbered.owner_hook() {
+            Some(owner) => Arc::new(Mutex::owned(Joining::default(), owner)),
+            None => Shared::default(),
+        };
         (
             Handout {
                 joining: Arc::clone(&joining),
@@ -450,6 +460,7 @@ impl Handing {
             Self {
                 readers: Readers::new(EVENT_BYTES),
                 joining,
+                ended: false,
             },
         )
     }
@@ -470,7 +481,17 @@ impl Handing {
 
     /// Ends every subscription it hands to, saying `why`, as the reader
     /// ended; one that subscribes after ends at once, saying the same.
-    pub fn end(self, why: SubscriptionEnd) {
+    pub fn end(mut self, why: SubscriptionEnd) {
+        self.ended = true;
         self.readers.end(why, &self.joining);
+    }
+}
+
+impl Drop for Handing {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.readers
+                .end(SubscriptionEnd::Disconnected, &self.joining);
+        }
     }
 }

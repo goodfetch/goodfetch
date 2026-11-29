@@ -39,6 +39,7 @@ mod scope;
 pub mod seeds;
 pub mod sitemap;
 mod staged;
+mod sync;
 pub mod syndication;
 pub mod trap_links;
 mod unwritten;

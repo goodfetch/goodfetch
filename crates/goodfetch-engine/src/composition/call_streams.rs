@@ -2,13 +2,11 @@
 //! name the call, a streaming call's sends under the credits its Client
 //! grants, and the input a call takes, bounded by the room its handler
 //! declares.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a poll cannot await: one Mutex guards a call's input receiver, held only while one poll of it runs, with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::io::{Read as _, Write as _};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, RequestId};
 use goodfetch_protocol::page::{CHUNK, CHUNK_BYTES, Chunk};
@@ -64,7 +62,7 @@ impl RecordsCollector {
     /// bytes; once `max_records` have been written, records `number` as `next`
     /// without encoding it and returns `false` so `run.records` stops reading.
     fn push(&self, number: u64, record: &impl Serialize) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.inner.lock();
         if guard.count >= guard.max_records {
             guard.next = Some(number);
             return false;
@@ -84,7 +82,7 @@ impl RecordsCollector {
     /// Closes the JSON response object with `"to"` and `"next"`, returning the
     /// encoded bytes.
     pub(crate) fn finish(self, requested_to: Option<u64>) -> Result<Vec<u8>, String> {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.inner.lock();
         if let Some(error) = guard.error.take() {
             return Err(error);
         }
@@ -421,13 +419,7 @@ impl CallInput {
         if self.overflowed.is_cancelled() {
             return Err(self.overflow());
         }
-        let next = std::future::poll_fn(|context| {
-            self.incoming
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .poll_recv(context)
-        })
-        .await;
+        let next = std::future::poll_fn(|context| self.incoming.lock().poll_recv(context)).await;
         match next {
             Some(params) => Ok(Some(params)),
             None if self.overflowed.is_cancelled() => Err(self.overflow()),

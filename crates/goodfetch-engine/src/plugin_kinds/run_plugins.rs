@@ -112,25 +112,27 @@ pub struct RunPlugins {
     clock: Clock,
     /// Shared cache locks held for each started Plugin's runtime until the
     /// Run drops.
-    held_runtimes: tokio::sync::Mutex<Vec<HeldArtifact>>,
+    held_runtimes: crate::sync::AsyncMutex<Vec<HeldArtifact>>,
     /// Running Plugin instances, by name, tracked so revocations stop them
     /// immediately.
-    running: tokio::sync::Mutex<BTreeMap<String, RunningInstance>>,
+    running: crate::sync::AsyncMutex<BTreeMap<String, RunningInstance>>,
     /// The Extractors, by name, each set once its instance started: one
     /// whose start failed stays unset, so a Plugin installed after a failed
     /// start is found on the next call. The lock is held only to find a
     /// name's cell, never across a start.
-    extractors: tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessExtractor>>>>,
+    extractors:
+        crate::sync::AsyncMutex<BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessExtractor>>>>,
     /// The Secret providers, by declared scheme, each set once its instance
     /// started.
-    secret_providers:
-        tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessSecretProvider>>>>,
+    secret_providers: crate::sync::AsyncMutex<
+        BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessSecretProvider>>>,
+    >,
     /// The process-Plugin Hooks, by Plugin name, each set once its instance
     /// started.
-    hooks: tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessHook>>>>,
+    hooks: crate::sync::AsyncMutex<BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessHook>>>>,
     /// The Notification channels, by Plugin name, each set once its instance
     /// started.
-    notification_channels: tokio::sync::Mutex<
+    notification_channels: crate::sync::AsyncMutex<
         BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessNotificationChannel>>>,
     >,
     /// The SDK handlers declared by the Connection that owns this Run (ADR
@@ -138,7 +140,7 @@ pub struct RunPlugins {
     sdk_handlers: Option<SdkHandlers>,
     /// SDK handler `(kind, name)` pairs already recorded via
     /// [`Self::record_sdk_handler`] so each is recorded once per Run.
-    recorded_sdk_handlers: tokio::sync::Mutex<BTreeSet<(String, String)>>,
+    recorded_sdk_handlers: crate::sync::AsyncMutex<BTreeSet<(String, String)>>,
     /// The engine's shared confinement probe, set once when the Run opens.
     sandbox_probe: Option<SandboxProbe>,
 }
@@ -180,18 +182,24 @@ impl RunPlugins {
             product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION"))
                 .expect("invariant: crate version is a valid ProductVersion"),
             run_id,
+            held_runtimes: crate::sync::AsyncMutex::owned(Vec::new(), owner.state_owner()),
+            running: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
+            extractors: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
+            secret_providers: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
+            hooks: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
+            notification_channels: crate::sync::AsyncMutex::owned(
+                BTreeMap::new(),
+                owner.state_owner(),
+            ),
+            recorded_sdk_handlers: crate::sync::AsyncMutex::owned(
+                BTreeSet::new(),
+                owner.state_owner(),
+            ),
             owner,
             shim: PluginShim::CurrentExecutable,
             governor: None,
             clock,
-            held_runtimes: tokio::sync::Mutex::new(Vec::new()),
-            running: tokio::sync::Mutex::new(BTreeMap::new()),
-            extractors: tokio::sync::Mutex::new(BTreeMap::new()),
-            secret_providers: tokio::sync::Mutex::new(BTreeMap::new()),
-            hooks: tokio::sync::Mutex::new(BTreeMap::new()),
-            notification_channels: tokio::sync::Mutex::new(BTreeMap::new()),
             sdk_handlers: None,
-            recorded_sdk_handlers: tokio::sync::Mutex::new(BTreeSet::new()),
             sandbox_probe: None,
         }
     }

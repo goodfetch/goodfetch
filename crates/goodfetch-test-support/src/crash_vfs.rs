@@ -20,6 +20,10 @@
     reason = "SQLite calls a VFS from any connection's thread: one Mutex guards the whole \
               in-memory disk for the length of one VFS call, with no lock order to test under loom"
 )]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test-only support fixture: a panicking test leaves in-memory VFS state inspectable for cleanup"
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;

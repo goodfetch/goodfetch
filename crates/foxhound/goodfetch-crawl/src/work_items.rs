@@ -1984,30 +1984,17 @@ enum CachedDigest {
 /// memory at each Safe point where the Run adopts a new version (ADR 0139).
 /// A clone shares what was read.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CleanUpRules(
-    #[expect(
-        clippy::disallowed_types,
-        reason = "uncontended in-memory cache of the Run's current Clean-up rules digest, never held across `.await` (ADR 0060)"
-    )]
-    Arc<std::sync::Mutex<CachedDigest>>,
-);
+pub(crate) struct CleanUpRules(Arc<crate::sync::Mutex<CachedDigest>>);
 
 impl CleanUpRules {
     /// The digest, read from the run file `connection` holds unless a
     /// commit read it before or a Safe-point switch updated it.
     fn digest(&self, connection: &Connection) -> rusqlite::Result<Option<String>> {
-        if let CachedDigest::Read(read) = &*self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
+        if let CachedDigest::Read(read) = &*self.0.lock() {
             return Ok(read.clone());
         }
         let digest = run_row::clean_up_digest(connection)?;
-        let mut guard = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.0.lock();
         match &*guard {
             CachedDigest::Read(read) => Ok(read.clone()),
             CachedDigest::Unread => {
@@ -2020,10 +2007,7 @@ impl CleanUpRules {
     /// Updates the cached digest after a Safe-point Clean-up rules switch
     /// (ADR 0139), so subsequent Records carry the new version in Provenance.
     pub(crate) fn set(&self, digest: Option<String>) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = CachedDigest::Read(digest);
+        *self.0.lock() = CachedDigest::Read(digest);
     }
 }
 

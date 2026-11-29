@@ -424,7 +424,7 @@ async fn start(
         ),
     )
     .await?;
-    finish_started(
+    Box::pin(finish_started(
         started,
         replayed,
         record_path,
@@ -437,7 +437,7 @@ async fn start(
         egress,
         (opening, declared, serving, crawl, labels, hooks),
         (new_answers, existing_seeds),
-    )
+    ))
     .await
 }
 

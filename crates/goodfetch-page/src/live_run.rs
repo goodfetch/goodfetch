@@ -35,7 +35,9 @@ use goodfetch_protocol::run::{RunKind, Tags};
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::sync::AsyncMutex as Mutex;
 
 use crate::browser_run::BrowserRun;
 use crate::cdp::driver::PageDriver;

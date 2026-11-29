@@ -42,9 +42,11 @@ use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::FromRawHandle as _;
 use std::path::Path;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::sync::Mutex;
 
 use goodfetch_confinement::attestation::{AttestationTrustRoot, release_signer, sha256_digest};
 use goodfetch_confinement::windows::broker::{
@@ -1003,8 +1005,8 @@ pub fn serve_pipe_loop(
     )));
     {
         let mut guard = broker
-            .lock()
-            .map_err(|_| "broker mutex poisoned".to_owned())?;
+            .lock_if_live()
+            .ok_or_else(|| "broker mutex interrupted".to_owned())?;
         guard
             .start_and_reconcile_orphans()
             .map_err(|e| e.to_string())?;
@@ -1089,7 +1091,7 @@ pub fn serve_pipe_loop(
         }
     }
 
-    if let Ok(mut guard) = broker.lock() {
+    if let Some(mut guard) = broker.lock_if_live() {
         let _ = guard.begin_service_stop();
         let _ = guard.finish_service_stop();
     }
@@ -1152,7 +1154,7 @@ fn handle_pipe_client(
                 }
                 let response = match serde_json::from_str::<BrokerRequest>(trimmed) {
                     Ok(request) => {
-                        let Ok(mut guard) = broker.lock() else {
+                        let Some(mut guard) = broker.lock_if_live() else {
                             break;
                         };
                         let resp = guard.handle_request(
@@ -1184,7 +1186,7 @@ fn handle_pipe_client(
     // Engine disconnected or exited: terminate its tracked Job Objects and
     // remove its persistent WFP filters once empty.
     if let Some(engine_id) = authenticated_engine
-        && let Ok(mut guard) = broker.lock()
+        && let Some(mut guard) = broker.lock_if_live()
     {
         let _ = guard.on_engine_exit(&engine_id);
     }
@@ -1356,7 +1358,7 @@ static STATUS_HANDLE: Mutex<usize> = Mutex::new(0);
 ///
 /// Returns an error message if SCM dispatch fails.
 pub fn run_windows_service(user_sid: String) -> Result<(), String> {
-    if let Ok(mut slot) = SERVICE_USER_SID.lock() {
+    if let Some(mut slot) = SERVICE_USER_SID.lock_if_live() {
         *slot = Some(user_sid);
     }
     let mut name = to_wide_nul(BROKER_SERVICE_NAME);
@@ -1399,13 +1401,12 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let handle = unsafe {
         RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(service_ctrl_handler), ptr::null())
     };
-    if let Ok(mut slot) = STATUS_HANDLE.lock() {
+    if let Some(mut slot) = STATUS_HANDLE.lock_if_live() {
         *slot = handle as usize;
     }
     set_scm_state(SERVICE_START_PENDING);
     let user_sid = SERVICE_USER_SID
-        .lock()
-        .ok()
+        .lock_if_live()
         .and_then(|slot| slot.clone())
         .or_else(|| current_user_sid().ok())
         .unwrap_or_default();
@@ -1429,7 +1430,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
 
 fn set_scm_state(state: u32) {
     let handle = STATUS_HANDLE
-        .lock()
+        .lock_if_live()
         .map_or(ptr::null_mut(), |slot| *slot as SERVICE_STATUS_HANDLE);
     if handle.is_null() {
         return;

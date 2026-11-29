@@ -420,7 +420,7 @@ async fn the_copy_follows_the_politeness_files_refusal_cases(
 
 /// How many origins the copy holds a reading in flight for.
 fn origins_held(copies: &SharedRobotsTxt) -> usize {
-    copies.in_flight.lock().unwrap().len()
+    copies.in_flight.lock().len()
 }
 
 /// How many parses `copies` keeps, and what they weigh, once moka has

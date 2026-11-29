@@ -12,7 +12,7 @@ use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use goodfetch_confinement::deny_list::Places;
 use goodfetch_counted_work::CountedWork;
@@ -228,7 +228,7 @@ impl Stores {
                 work,
             )
             .watching(governor.sample(cache_folder), governor.storage()),
-            recordings: Recordings::default(),
+            recordings: Recordings::owned(owner.state_owner()),
             run_index: RunIndex::of(home.run_index(version), version, vfs.clone(), connections),
             ledger: Ledger::at(home.usage_ledger(), vfs),
             owner,
@@ -332,6 +332,7 @@ impl EngineContext {
             plugin_shim,
             masks,
         } = host;
+        let engine_owner = stores.owner.state_owner();
         Self {
             stores: Arc::new(stores),
             home,
@@ -345,7 +346,7 @@ impl EngineContext {
                 person,
                 zone,
                 display,
-                entropy: Mutex::new(entropy),
+                entropy: Mutex::owned(entropy, engine_owner),
                 places: places.map(Arc::new),
                 daemon,
                 websub,
@@ -594,11 +595,7 @@ impl EngineContext {
     /// A draw of 64 random bits from the handlers' own stream of the
     /// engine's entropy (ADR 0059), such as the random part of a ULID.
     pub fn draw_u64(&self) -> u64 {
-        self.held
-            .entropy
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .next_u64()
+        self.held.entropy.lock().next_u64()
     }
 
     /// The user's store `kind`, which a contribution declared with
@@ -624,6 +621,11 @@ impl EngineContext {
     /// minute (`endpoint`).
     pub fn refusals(&self) -> Refusals {
         self.refusals.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn masks(&self) -> &Masks {
+        &self.held.masks
     }
 
     /// Records the Daemon's bound HTTP listener origin (such as

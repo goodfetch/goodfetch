@@ -29,15 +29,12 @@
 //! the prune and read by the verify and the export, so the chain's rules
 //! read side by side.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "the set of unchained Runs is read or changed in one step, never across an `.await` or under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use crate::sync::Mutex;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::audit::{
@@ -259,6 +256,7 @@ impl AuditLog {
     /// The Audit log of `home`, opened through the SQLite VFS named `vfs`
     /// (none in production, ADR 0060), written by an actor of `owner`.
     pub fn of(home: &Home, vfs: Option<String>, owner: Arc<TaskOwner>) -> Self {
+        let unchained = Arc::new(Mutex::owned(BTreeSet::new(), owner.state_owner()));
         Self {
             store: Arc::new(Store {
                 path: home.audit_log(),
@@ -269,7 +267,7 @@ impl AuditLog {
                 work: CountedWork::default(),
             }),
             writer: Arc::new(StateActor::of(WRITER, owner)),
-            unchained: Arc::default(),
+            unchained,
         }
     }
 
@@ -295,29 +293,18 @@ impl AuditLog {
     /// as `always_chained`;
     /// answers whether the Run was chained until now.
     pub fn unchain(&self, run_id: RunId) -> bool {
-        self.unchained
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(run_id)
+        self.unchained.lock().insert(run_id)
     }
 
     /// Chains every later entry of `run_id` again; answers whether it was
     /// unchained.
     pub fn rechain(&self, run_id: &RunId) -> bool {
-        self.unchained
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(run_id)
+        self.unchained.lock().remove(run_id)
     }
 
     /// Whether the entries of `run_id` are written unchained.
     fn is_unchained(&self, run_id: Option<&RunId>) -> bool {
-        run_id.is_some_and(|run_id| {
-            self.unchained
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(run_id)
-        })
+        run_id.is_some_and(|run_id| self.unchained.lock().contains(run_id))
     }
 
     /// The same, each entry it appends also sent to `events`.

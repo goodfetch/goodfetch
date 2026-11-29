@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::Connection;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
+
+use crate::sync::AsyncMutex as Mutex;
 
 use super::{STATEMENTS, SWITCH_TIMEOUT, run_cached};
 use crate::sqlite_store::{Access, File};
@@ -66,13 +68,18 @@ struct Kept {
 impl RunStateReaders {
     /// The readers of the run file at `path`, opened through the VFS `vfs`,
     /// which read on `threads`. None opens before its first read.
-    pub(super) fn new(path: PathBuf, vfs: Option<String>, threads: BlockingThreads) -> Self {
+    pub(super) fn new(
+        path: PathBuf,
+        vfs: Option<String>,
+        threads: BlockingThreads,
+        owner: crate::sync::StateOwner,
+    ) -> Self {
         Self {
             path,
             vfs,
             threads,
             permits: Arc::new(Semaphore::new(READERS)),
-            idle: Mutex::new(Idle::default()),
+            idle: Mutex::owned(Idle::default(), owner),
         }
     }
 
@@ -155,8 +162,8 @@ impl RunStateReaders {
         // across a read, so it frees at once.
         let mut idle = loop {
             match self.idle.try_lock() {
-                Ok(idle) => break idle,
-                Err(_) => std::thread::yield_now(),
+                Some(idle) => break idle,
+                None => std::thread::yield_now(),
             }
         };
         idle.closed = true;

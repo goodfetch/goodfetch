@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
-use tokio::sync::Mutex;
 use tokio::time::Instant;
+
+use crate::sync::AsyncMutex as Mutex;
 
 #[cfg(test)]
 mod tests;

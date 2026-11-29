@@ -8,7 +8,7 @@
 )]
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use tokio::sync::Notify;
 
@@ -46,27 +46,19 @@ impl HeldRead {
 
     /// Lets the held read answer what it read.
     pub(super) fn release(&self) {
-        *self
-            .0
-            .released
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = true;
+        *self.0.released.lock().unwrap() = true;
         self.0.release.notify_all();
     }
 
     /// Called by the read: says it has read, then waits to be released.
     fn wait(&self) {
         self.0.read.notify_one();
-        let released = self
-            .0
-            .released
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let released = self.0.released.lock().unwrap();
         drop(
             self.0
                 .release
                 .wait_while(released, |released| !*released)
-                .unwrap_or_else(PoisonError::into_inner),
+                .unwrap(),
         );
     }
 }
@@ -113,7 +105,7 @@ impl DiskView {
     }
 
     fn filesystems(&self) -> MutexGuard<'_, Vec<ViewFilesystem>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock().unwrap()
     }
 
     /// The filesystem with the longest root above `folder`.

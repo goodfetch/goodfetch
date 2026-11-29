@@ -6,13 +6,11 @@
 //! that origin, answered by the engine itself through `Fetch`, so no request
 //! reaches the site; the script runs in the guard's isolated world, never
 //! through `Runtime.enable` (ADR 0019), and the page closes once done.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a Session's origins are added and listed one at a time, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use data_encoding::BASE64;
 use goodfetch_cdp::generated::{browser, fetch, network, page, storage, target};
@@ -42,7 +40,7 @@ struct Watched {
 /// a capture's ask with once it read every event the connection handed it
 /// (`page_reader`): a page's origins watcher.
 #[derive(Debug)]
-pub(crate) struct Watcher {
+pub(super) struct Watcher {
     origins: Origins,
     asked: mpsc::Receiver<oneshot::Sender<()>>,
 }
@@ -50,7 +48,7 @@ pub(crate) struct Watcher {
 impl Watcher {
     /// Adds the origin of the document `event` shows a frame of the page
     /// navigated to, when it does.
-    pub(crate) fn read(&self, event: &RawEvent) {
+    pub(super) fn read(&self, event: &RawEvent) {
         let Some(navigated) = event.read::<page::FrameNavigatedEvent>() else {
             return;
         };
@@ -66,7 +64,7 @@ impl Watcher {
     /// # Cancel safety
     ///
     /// Dropping the future loses no ask.
-    pub(crate) async fn asked(&mut self) {
+    pub(super) async fn asked(&mut self) {
         match self.asked.recv().await {
             Some(answer) => {
                 let _ = answer.send(());
@@ -81,7 +79,7 @@ const WATCHER_ASKS: usize = 1;
 
 impl Origins {
     fn watched(&self) -> MutexGuard<'_, Watched> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 
     fn list(&self) -> Vec<String> {
@@ -106,7 +104,7 @@ impl Origins {
     /// page's session with, until it ends: its main frame's and its
     /// frames'. A capture waits for it from now on, whether or not its
     /// reader started reading.
-    pub(crate) fn watcher(self) -> Watcher {
+    pub(super) fn watcher(self) -> Watcher {
         let (asks, asked) = mpsc::channel(WATCHER_ASKS);
         {
             let mut watched = self.watched();

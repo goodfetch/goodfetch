@@ -1,0 +1,74 @@
+#:schema ./journey.schema.json
+# Golden scenario 08, area 9's Foxhound spec (#603). The variants it makes
+# proved, and the tickets that make each one proved:
+# - sdk-typescript, sdk-python, sdk-rust: AI extraction on the fetched document
+#   (#1097), learn once per page layout and one Repair on Drift (#1109), and
+#   the crawl's Model allowance (#1115), with area 6's `model_allowance` skip
+#   reason (#1102).
+id = "J-153"
+title = "Extract with AI inside a crawl, learning once per page layout, and stop model use at a set amount"
+goal = """
+A crawl developer extracts structured records from a multi-page catalog with \
+`ctx.page.extract` in a handler, in a Run that names a Plan file and sets a \
+Model allowance. For each page layout, `extract` MUST compile once through the \
+model and replay with no model call on every later page of that layout, \
+concurrent handlers waiting for the first compile; a page whose layout drifted \
+MUST get at most one Repair, and a Drift that remains MUST end only that \
+request `failed` with `plan_drift` while the crawl continues; once a model \
+call's worst case no longer fits the Model allowance, every further model call \
+MUST be refused while learned steps keep replaying; an escaping refusal MUST \
+end its request `skipped` with `model_allowance`, discarding staged Records, \
+and the Run MUST end `finished` and `incomplete`, naming the allowance and the \
+count of skipped requests, with `run.outcomes({ kinds: ["skipped"] })` listing \
+them and Usage equal to the Fake model's own count."""
+area = 9
+product = "foxhound"
+status = "active"
+covers = ["story:9-201", "story:9-205", "story:9-209", "story:9-211", "row:V3-01"]
+
+[proving_ground]
+seed = 153
+tasks = [
+  { id = "catalog/1", digest = "834abc21a2a7b6acbb29801e6559ada5024115c96765ca6f853874d37dda1af9" },
+  { id = "extraction/3", digest = "f078f53fee8b9ae008ad9ec3cfc56889af8e03be0016aa7c8a9d96a15e5ed9b7" },
+  { id = "extraction/4", digest = "97634290b5ba4cd11c17c06e6197b9250677c6b6b37c4c1c77de221b4e5151f3" },
+]
+
+[surfaces]
+sdk-typescript = "M4"
+sdk-python = "M4"
+sdk-rust = "M4"
+
+[[steps]]
+text = "Point the Model provider setting at the Fake model through this variant's surface: the provider's base URL at the Proving ground's `model.test`"
+
+[[steps]]
+text = "Run a crawl of the catalog (`catalog/1`) whose product-page handler calls `ctx.page.extract` with a schema for `id`, `name` and `price`, in a Run naming a Plan file"
+
+[[steps]]
+text = "Run a crawl of the CSS-class-churn catalog (`extraction/3`) with a Plan file whose learned locator drifts on a changed layout, letting one Repair run and continuing on any remaining `plan_drift`"
+
+[[steps]]
+text = "Run a crawl of the layout-variants catalog (`extraction/4`) with a fresh Plan file and a Model allowance (`ai.allowance.calls`) small enough to be reached mid-crawl, letting escaping `ModelAllowanceReachedError` refusals skip their requests while already-learned layouts keep replaying"
+
+[[steps]]
+text = "Read each Run's report, its Usage, its `PlanReport`, `run.outcomes({ kinds: [\"skipped\"] })`, and the Fake model's own call count (`GET /model-calls`)"
+
+[[expect]]
+text = "The oracle verifies the products the catalog crawl extracted"
+task = "catalog/1"
+
+[[expect]]
+text = "On the catalog crawl, `extract` compiled once per page layout and replayed with no model call on every later product page of that layout, with concurrent handlers waiting for the first compile"
+
+[[expect]]
+text = "On the CSS-class-churn crawl (`extraction/3`), a drifted page got at most one Repair, and any Drift that remained ended only that request `failed` with `plan_drift` while the crawl finished"
+
+[[expect]]
+text = "On the allowance-capped crawl (`extraction/4`), the Model allowance cut off further model calls as soon as a call's worst case did not fit (no model call reached the Fake model after the cut-off), while already-learned steps kept replaying"
+
+[[expect]]
+text = "The allowance-capped Run ended `finished` and `incomplete`, naming the allowance and the count of skipped requests, and `run.outcomes({ kinds: [\"skipped\"] })` listed every skipped request with the reason `model_allowance`"
+
+[[expect]]
+text = "Each Run's Usage equals the Fake model's own count of the calls it served during that Run (`GET /model-calls`)"

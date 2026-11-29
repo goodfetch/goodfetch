@@ -693,15 +693,46 @@ fn a_cli_command_racing_a_stopping_daemon_waits_for_it_and_starts_the_next_daemo
         .args(["config", "explain", "daemon", "--daemon", "--json"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    env.user_configuration("daemon.idle_timeout = 60000\nlog.level = \"debug\"\n");
     let mut racing = command.spawn().unwrap();
-    for _ in 0..50 {
-        if racing.try_wait().unwrap().is_some() {
+    let mut stderr = BufReader::new(racing.stderr.take().unwrap());
+    let mut stderr_log = String::new();
+    let mut line = String::new();
+    let mut waited = false;
+    while stderr.read_line(&mut line).unwrap() > 0 {
+        stderr_log.push_str(&line);
+        if line.contains("waiting for the stopping Daemon to release its serving lock") {
+            waited = true;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        line.clear();
     }
+    assert!(
+        waited,
+        "the racing CLI never waited for the stopping Daemon; stderr:\n{stderr_log}"
+    );
+    assert!(
+        racing.try_wait().unwrap().is_none(),
+        "the racing CLI exited before the stopping Daemon was released; stderr:\n{stderr_log}"
+    );
+    assert!(
+        runtime_file(&env).exists()
+            && serving_lock_held(&env)
+            && RuntimeFile::read(&runtime_file(&env))
+                .ok()
+                .map(|found| found.pid)
+                == Some(first.pid),
+        "the stopping Daemon finished before the test released it"
+    );
     drop(stopper);
-    let output = racing.wait_with_output().unwrap();
+    let output = std::thread::scope(|scope| {
+        let drain = scope.spawn(|| {
+            let _ = std::io::Read::read_to_string(&mut stderr, &mut stderr_log);
+        });
+        let output = racing.wait_with_output().unwrap();
+        drain.join().unwrap();
+        output
+    });
     let next_pid = RuntimeFile::read(&runtime_file(&env))
         .ok()
         .map(|found| found.pid);
@@ -712,9 +743,8 @@ fn a_cli_command_racing_a_stopping_daemon_waits_for_it_and_starts_the_next_daemo
             next_pid.is_some_and(|pid| pid != first.pid),
         ),
         (Some(0), true),
-        "stdout: {}\nstderr: {}",
+        "stdout: {}\nstderr: {stderr_log}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
     );
     let explained: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(explained.is_object(), "{explained}");

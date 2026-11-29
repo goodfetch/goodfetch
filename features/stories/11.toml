@@ -2891,3 +2891,11 @@ milestone = "M4 Everything else"
 journey = true
 product = "foxhound"
 status = "active"
+
+[[story]]
+id = 1079
+title = "As a developer, I want `failedRequests({ blocked })` to give exactly what `retryFailed({ blocked })` would re-admit and `retryFailed` to re-admit those requests in the same Run and Datasets with a fresh `crawl.retry.max` and return the count (0 is a count), an ended Run returning to `running`, so that rerunning failures is one call and a no-op is visible (ADRs 0102, 0117; P17)."
+milestone = "M2 Client surfaces"
+journey = true
+product = "foxhound"
+status = "active"

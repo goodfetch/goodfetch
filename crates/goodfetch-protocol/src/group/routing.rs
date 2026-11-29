@@ -604,6 +604,10 @@ pub struct PeerEventsSubscribeParams {
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub system_info: bool,
+    /// Whether the subscribing Client acts for a model (ADR 0092).
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub for_model: bool,
 }
 
 /// What a draining Group member or `runs adopt` sends over `group.run.handoff`

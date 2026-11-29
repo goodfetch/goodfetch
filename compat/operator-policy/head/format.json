@@ -1987,6 +1987,17 @@
                   "stealth"
                 ]
               },
+              "backend": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`)."
+              },
               "block_classification": {
                 "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
                 "type": "boolean"
@@ -2301,6 +2312,23 @@
                   "revalidate",
                   "replay"
                 ]
+              }
+            },
+            "type": "object"
+          },
+          "challenge": {
+            "additionalProperties": false,
+            "properties": {
+              "solver": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default."
               }
             },
             "type": "object"
@@ -3808,6 +3836,28 @@
                 "description": "How long a Daemon with no connected Client waits before it stops: 10 minutes. `daemon start --keep-alive`, a held Schedule and an installed service keep it running. Set in user configuration or an Operator policy only.",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "program_tokens": {
+                "description": "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+                "items": {
+                  "description": "A Secret reference, such as `env:NAME`.",
+                  "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "setup_token": {
+                "anyOf": [
+                  {
+                    "description": "A Secret reference, such as `env:NAME`.",
+                    "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only."
               },
               "tls": {
                 "additionalProperties": false,
@@ -6714,6 +6764,23 @@
                 "description": "Wall-clock advance beyond monotonic time, in milliseconds, that the scheduler treats as a machine wake from sleep: 2 minutes by default. Set only in user configuration or an Operator policy.",
                 "minimum": 0,
                 "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "search": {
+            "additionalProperties": false,
+            "properties": {
+              "provider": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default."
               }
             },
             "type": "object"
@@ -9079,6 +9146,17 @@
                   "stealth"
                 ]
               },
+              "backend": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`)."
+              },
               "block_classification": {
                 "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
                 "type": "boolean"
@@ -9393,6 +9471,23 @@
                   "revalidate",
                   "replay"
                 ]
+              }
+            },
+            "type": "object"
+          },
+          "challenge": {
+            "additionalProperties": false,
+            "properties": {
+              "solver": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default."
               }
             },
             "type": "object"
@@ -10900,6 +10995,28 @@
                 "description": "How long a Daemon with no connected Client waits before it stops: 10 minutes. `daemon start --keep-alive`, a held Schedule and an installed service keep it running. Set in user configuration or an Operator policy only.",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "program_tokens": {
+                "description": "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+                "items": {
+                  "description": "A Secret reference, such as `env:NAME`.",
+                  "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "setup_token": {
+                "anyOf": [
+                  {
+                    "description": "A Secret reference, such as `env:NAME`.",
+                    "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only."
               },
               "tls": {
                 "additionalProperties": false,
@@ -13806,6 +13923,23 @@
                 "description": "Wall-clock advance beyond monotonic time, in milliseconds, that the scheduler treats as a machine wake from sleep: 2 minutes by default. Set only in user configuration or an Operator policy.",
                 "minimum": 0,
                 "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "search": {
+            "additionalProperties": false,
+            "properties": {
+              "provider": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default."
               }
             },
             "type": "object"

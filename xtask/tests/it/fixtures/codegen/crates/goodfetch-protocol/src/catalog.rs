@@ -3,6 +3,11 @@
 //! type, with the markers and versions ADRs 0030, 0038, 0050 and 0095 give
 //! it. Each module that defines entries lists them in one
 //! `Entries` value, which the emitter reads.
+//!
+//! Size: one concern, the catalog schema types (`Entries`, `Operation`,
+//! `Event`, `ErrorCodeDefinition`, `PluginKind`, `HookStage`, `Metric`,
+//! `Setting` metadata and `Product`/`Stability` markers) kept in one module
+//! so every protocol module imports the catalog vocabulary from one path.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -680,7 +685,8 @@ pub struct PluginMethod {
     pub result: SchemaOf,
 }
 
-/// A Plugin kind (ADR 0033), whose SDK handlers get a generated base class.
+/// A Plugin kind (ADRs 0033 and 0104), whose SDK handlers get generated
+/// `connect()` options, handler types and Rust call types.
 pub struct PluginKind {
     /// Its `snake_case` name.
     pub name: &'static str,
@@ -694,6 +700,24 @@ pub struct PluginKind {
     /// value there, with the origin `registered` (ADR 0104). None for a
     /// kind another setting or a reference names, such as a Model provider.
     pub chosen_by: Option<&'static Setting>,
+    /// Optional `snake_case` option name on `connect()` (such as
+    /// `browser_backends` or `proxy_providers`); when `None`, codegen derives
+    /// `<name>s` automatically.
+    pub sdk_option: Option<&'static str>,
+    /// Optional `snake_case` builder method name on Rust `ConnectOptions`
+    /// (such as `browser_backend` or `extractor`); when `None`, codegen uses
+    /// `name`.
+    pub sdk_builder: Option<&'static str>,
+    /// Optional `snake_case` stream method name on Rust connections (such as
+    /// `secret_provider_requests` so it never collides with `secret_requests`);
+    /// when `None`, codegen derives `<name>_requests`.
+    pub sdk_stream: Option<&'static str>,
+    /// The `<kind>_handler_failed` Error code raised when an SDK handler of
+    /// this kind fails with a non-`GoodfetchError` (ADR 0104).
+    pub handler_failed: Option<&'static ErrorCodeDefinition>,
+    /// The unreachable Error code raised when an SDK handler call of this kind
+    /// is dropped unanswered or has no registered handler (ADR 0104).
+    pub unavailable: Option<&'static ErrorCodeDefinition>,
     /// Its semver status.
     pub stability: Stability,
     /// The version that added it.

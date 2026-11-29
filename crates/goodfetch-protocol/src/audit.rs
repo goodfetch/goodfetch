@@ -393,11 +393,14 @@ pub enum RefusalReason {
     /// A peer link presented an expired Group member certificate (ADRs 0055
     /// and 0067).
     CertificateExpired,
+    /// A request reached an Exposed Daemon before its one-time setup code was
+    /// used (ADRs 0049 and 0067).
+    SetupRequired,
 }
 
 impl RefusalReason {
     /// Every value, in declaration order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::HelloNotFirst,
         Self::HelloTimedOut,
         Self::HelloTooLarge,
@@ -411,6 +414,7 @@ impl RefusalReason {
         Self::CertificateUnknownAuthority,
         Self::CertificateRevoked,
         Self::CertificateExpired,
+        Self::SetupRequired,
     ];
 
     /// Its name on the wire.
@@ -520,7 +524,7 @@ pub const TLS_TERMINATED_UPSTREAM: SharedTypeValue = kind(
 /// An Exposed Daemon set up.
 pub const EXPOSED_DAEMON_SET_UP: SharedTypeValue = kind(
     "exposed_daemon_set_up",
-    "An Exposed Daemon's setup completed through its setup link (ADR 0049).",
+    "An Exposed Daemon's setup completed through its one-time setup code (ADR 0049).",
 );
 
 /// A value that presses a site harder than its default.

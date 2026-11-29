@@ -39,6 +39,8 @@ use goodfetch_conformance::{
 };
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
 use goodfetch_protocol::cli::BROWSER_HOST;
+use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::home::{self, RUN_TRACE_PROVENANCE, RUNS};
 use goodfetch_protocol::page::browser_host::BrowserHostReady;
 use goodfetch_protocol::result_document::{CapabilityResult, CaseOutcome, Outcome};
 use goodfetch_test_support::{
@@ -1219,12 +1221,14 @@ fn foxhound_browser_host_announces_foxhound_product_and_serves_session() {
     assert!(host.wait_exit().success());
 }
 
-/// Issue 754 AC1 / D22: a certificate exception pinned on a Browser host
-/// reports its first pin back to the engine (`certs.list`), and a subsequent
-/// fresh Browser host receives that pin from the engine and stops with
-/// `certificate_changed` when the server presents a different key.
+/// Issue 754 AC1 / D22 & Issue 653 AC2: a certificate exception pinned on a
+/// Browser host works through the host's relay, reports the terminated host
+/// in Provenance (`tls_terminated`) and its first pin back to the engine
+/// (`certs.list`), and a subsequent fresh Browser host receives that pin from
+/// the engine and stops with `certificate_changed` when the server presents a
+/// different key.
 ///
-/// Covers: story:5-109, error:certificate_changed, operation:certs.list
+/// Covers: story:4-42, story:5-109, error:certificate_changed, setting:tls.accept_invalid_certs, operation:certs.list
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1334,6 +1338,28 @@ fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
     assert!(
         pins.iter().any(|p| p["host"] == json!(host_name)),
         "expected first pin reported back to engine certs.list: {certs1}"
+    );
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let provenance_path = home::per_major(engine_env.home(), &version)
+        .join(RUNS)
+        .join("pin-host-1")
+        .join(RUN_TRACE_PROVENANCE);
+    let provenance_text = std::fs::read_to_string(&provenance_path).unwrap_or_default();
+    let terminated: Vec<Value> = provenance_text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["action"] == json!("tls_terminated"))
+        .collect();
+    assert!(
+        terminated.iter().any(|entry| {
+            entry["host"] == json!(host_name)
+                && entry["exception"] == json!("trust_on_first_use")
+                && entry["spki_sha256"]
+                    .as_str()
+                    .is_some_and(|key| key.starts_with("sha256/"))
+        }),
+        "expected Browser host Session to report tls_terminated for {host_name} in {}: {terminated:?}",
+        provenance_path.display()
     );
     drop(copy1);
 

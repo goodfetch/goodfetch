@@ -139,6 +139,11 @@ pub const EXTRACTOR: PluginKind = PluginKind {
         result: schema_of::<ExtractContentResult>,
     }],
     chosen_by: Some(&CONTENT_EXTRACTOR),
+    sdk_option: Some("extractors"),
+    sdk_builder: Some("extractor"),
+    sdk_stream: None,
+    handler_failed: Some(&EXTRACT_HANDLER_FAILED),
+    unavailable: Some(&EXTRACTOR_UNAVAILABLE),
     stability: Stability::Experimental,
     arrived_in: ARRIVED_IN,
 };

@@ -51,6 +51,16 @@ export async function startedWithAFoxhoundKey(collie: Collie): Promise<void> {
   await collie.start({ settings: { politeness: { domain: { concurrency: 2 } } } });
 }
 
+export async function startRefusesDetached(collie: Collie): Promise<void> {
+  // @ts-expect-error `detached` is taken only by `startRecipe` and `startCatalogRun`, never `start`
+  await collie.start({ detached: true });
+  await collie.startRecipe("shop-prices", { detached: true });
+  await collie.startCatalogRun(
+    { kind: "plan_replay", plan: "plans/checkout.json" },
+    { detached: true },
+  );
+}
+
 // Opening a Session or a page takes its own scope's settings.
 export const browserSetupSessionSettings: SessionSettings = {
   browser: {

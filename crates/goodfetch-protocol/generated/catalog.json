@@ -113,11 +113,37 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "No one answers for the Browser backend `browser.backend` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/BrowserBackendUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "browser_backend_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Borrowed browser serves one Run at a time and cannot be shared across a second Run or across multiple Partitions of a Partitioned crawl.",
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
       "name": "browser_borrowed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Browser backend SDK handler `browser.backend` names raised an exception or answered `browser.launch` with an invalid shape. Fix the handler, or choose another Browser backend.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "browser_handler_failed",
       "product": "collie",
       "retryable": false
     },
@@ -312,6 +338,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A Session with a certificate exception (`tls.accept_invalid_certs` or `tls.trusted_cas`) cannot open on a third-party CDP browser or a Borrowed browser, because the engine cannot make that browser trust its TLS relay. The exception is never silently ignored: remove it, or open the Session on a browser the engine or a Browser host launches.",
+      "details": {
+        "$ref": "#/$defs/CertificateExceptionUnsupportedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "certificate_exception_unsupported",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A host's certificate failed verification and no exception covers its domain, so nothing was sent to it. The details name the host, the failure (`expired`, `not_yet_valid`, `unknown_issuer`, `name_mismatch`, `self_signed`, `revoked`, or another failure as text) and, in `fix`, the setting that makes an exception for that domain.",
       "details": {
         "$ref": "#/$defs/CertificateInvalidDetails"
@@ -322,6 +361,32 @@
       "name": "certificate_invalid",
       "product": "collie",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Challenge solver SDK handler `challenge.solver` names raised an exception or answered `challenge.solve` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "challenge_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the Challenge solver `challenge.solver` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/ChallengeSolverUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "challenge_solver_unavailable",
+      "product": "collie",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -365,6 +430,32 @@
       "name": "closed",
       "product": "collie",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Code source SDK handler raised an exception or answered `code.read` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "code_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the named Code source: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/CodeSourceUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "code_source_unavailable",
+      "product": "collie",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -505,6 +596,32 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Decision provider SDK handler raised an exception or answered `decision.decide` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "decision_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the named Decision provider: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/DecisionProviderUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "decision_provider_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A `detached` start of a Run that would die with its Connection, so no Run started: an Attached or linked engine ends with its Connection, and a Run whose handler is in the program waits on it. The details name what keeps the Run from detaching, `engine` or the key that gives it a handler in the program, and the fix.",
       "details": {
         "$ref": "#/$defs/DetachUnsupportedDetails"
@@ -532,6 +649,9 @@
     {
       "arrived_in": "0.1",
       "description": "A top-level navigation, new tab, or cookie operation targeted a registrable domain outside the Session source's bound `domains` (ADRs 0056 and 0092).",
+      "details": {
+        "$ref": "#/$defs/DomainNotAllowedDetails"
+      },
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
@@ -932,6 +1052,9 @@
     {
       "arrived_in": "0.1",
       "description": "A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.",
+      "details": {
+        "$ref": "#/$defs/HumanPauseDeclinedDetails"
+      },
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
@@ -1146,6 +1269,19 @@
       "group": "page",
       "json_rpc_class": -32003,
       "name": "logged_out",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Model provider SDK handler raised an exception or answered `model.complete` with an invalid shape. Fix the handler, or choose another model.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "model_handler_failed",
       "product": "collie",
       "retryable": false
     },
@@ -1802,6 +1938,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Proxy provider SDK handler `proxy.provider` names raised an exception or answered `proxy.acquire` with an invalid shape. Fix the handler, or choose another Proxy provider.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "proxy_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Session's Proxy provider answered through its proxy with a failure of its own: its traffic quota or balance is spent (`quota_exhausted`), the Session's sticky exit is gone (`sticky_session_expired`), or a failure Goodfetch does not recognize (`unrecognized`, whose text is logged, never returned). The details name the provider, the proxy and the failure, never the credentials. A provider's refusal of the credentials is `proxy_auth_failed` instead. Retry later, or open a new Session for a new exit.",
       "details": {
         "$ref": "#/$defs/ProxyProviderUnavailableDetails"
@@ -2370,6 +2519,32 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Search provider SDK handler `search.provider` names raised an exception or answered `search.query` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "search_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the Search provider `search.provider` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/SearchProviderUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "search_provider_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Secret placeholder's value would go to a domain outside its binding's `domains`: the field's frame or the request's URL. The details name the placeholder, the reference and the domain, never a value.",
       "details": {
         "$ref": "#/$defs/SecretDomainNotAllowedDetails"
@@ -2378,6 +2553,19 @@
       "group": "refused",
       "json_rpc_class": -32002,
       "name": "secret_domain_not_allowed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A named Secret provider SDK handler raised an exception or answered `secret.resolve` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "secret_handler_failed",
       "product": "collie",
       "retryable": false
     },
@@ -2462,6 +2650,9 @@
     {
       "arrived_in": "0.1",
       "description": "This Session's source cannot be saved as a Saved identity directly (for example, a Profile directory used in place or a Borrowed browser); import via the named alternative instead (ADRs 0056 and 0092).",
+      "details": {
+        "$ref": "#/$defs/SessionNotSavableDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -2531,6 +2722,19 @@
       "group": "program",
       "json_rpc_class": -32001,
       "name": "setting_unknown",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "This Exposed Daemon requires its one-time setup code before taking any other request, or refused the setup code submitted to `daemon.setup` (wrong, expired after 24 hours, or already completed) (ADR 0049).",
+      "details": {
+        "$ref": "#/$defs/SetupRequiredDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "setup_required",
       "product": "collie",
       "retryable": false
     },
@@ -3527,8 +3731,7 @@
             "run_state",
             "run_trace",
             "sink_delivery",
-            "usage_charge",
-            "working_copy_update"
+            "usage_charge"
           ]
         },
         {
@@ -3560,8 +3763,6 @@
             "delegation_transactions",
             "delegations",
             "detection_reads",
-            "document_encodes",
-            "document_loads",
             "document_worlds",
             "due_window_reads",
             "effect_syncs",
@@ -3587,7 +3788,6 @@
             "log_transactions",
             "matches",
             "meminfo_opens",
-            "merge_round_trips",
             "messages_no_hook",
             "opening_commands",
             "opens",
@@ -3602,7 +3802,6 @@
             "plugin_serializations",
             "politeness_read_round_trips",
             "pool_walks",
-            "prepares",
             "press_commands",
             "process_reads",
             "provenance_entries",
@@ -4517,6 +4716,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/DaemonHealth"
+      },
+      "stability": "stable"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Completes a fresh Exposed Daemon's one-time setup with its setup code (from `daemon.setup_token` or printed once at startup), lifting `setup_required` and recording `exposed_daemon_set_up` in the Audit log (ADR 0049).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "daemon.setup",
+      "params": {
+        "$ref": "#/$defs/DaemonSetupParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/DaemonSetupResult"
       },
       "stability": "stable"
     },
@@ -7641,7 +7859,103 @@
   "plugin_kinds": [
     {
       "arrived_in": "0.1",
+      "chosen_by": "browser.backend",
+      "description": "Supplies a Session's browser in place of the built-in browser launcher.",
+      "handler_failed": "browser_handler_failed",
+      "methods": [
+        {
+          "description": "Launches or allocates a browser for a Session and returns its CDP URL.",
+          "name": "launch",
+          "params": {
+            "$ref": "#/$defs/BrowserLaunchParams"
+          },
+          "result": {
+            "$ref": "#/$defs/BrowserLaunchResult"
+          }
+        }
+      ],
+      "name": "browser",
+      "product": "collie",
+      "sdk_builder": "browser_backend",
+      "sdk_option": "browser_backends",
+      "stability": "experimental",
+      "unavailable": "browser_backend_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "challenge.solver",
+      "description": "Solves a page Challenge when `challenge.solver` chooses it.",
+      "handler_failed": "challenge_handler_failed",
+      "methods": [
+        {
+          "description": "Attempts to solve one page Challenge and returns its outcome.",
+          "name": "solve",
+          "params": {
+            "$ref": "#/$defs/ChallengeSolveParams"
+          },
+          "result": {
+            "$ref": "#/$defs/ChallengeSolveResult"
+          }
+        }
+      ],
+      "name": "challenge",
+      "product": "collie",
+      "sdk_builder": "challenge_solver",
+      "sdk_option": "challenge_solvers",
+      "stability": "experimental",
+      "unavailable": "challenge_solver_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.",
+      "handler_failed": "code_handler_failed",
+      "methods": [
+        {
+          "description": "Reads one pending one-time login code.",
+          "name": "read",
+          "params": {
+            "$ref": "#/$defs/CodeReadParams"
+          },
+          "result": {
+            "$ref": "#/$defs/CodeReadResult"
+          }
+        }
+      ],
+      "name": "code",
+      "product": "collie",
+      "sdk_builder": "code_source",
+      "sdk_option": "code_sources",
+      "stability": "experimental",
+      "unavailable": "code_source_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Picks one of several options for a decision step.",
+      "handler_failed": "decision_handler_failed",
+      "methods": [
+        {
+          "description": "Chooses one option from the candidate list.",
+          "name": "decide",
+          "params": {
+            "$ref": "#/$defs/DecisionDecideParams"
+          },
+          "result": {
+            "$ref": "#/$defs/DecisionDecideResult"
+          }
+        }
+      ],
+      "name": "decision",
+      "product": "collie",
+      "sdk_builder": "decision_provider",
+      "sdk_option": "decision_providers",
+      "stability": "experimental",
+      "unavailable": "decision_provider_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "content.extractor",
       "description": "Reads a page's main content in place of the main-content step, on the page Collie is on.",
+      "handler_failed": "extract_handler_failed",
       "methods": [
         {
           "description": "Reads the main content of a page's document.",
@@ -7656,11 +7970,16 @@
       ],
       "name": "extract",
       "product": "collie",
-      "stability": "experimental"
+      "sdk_builder": "extractor",
+      "sdk_option": "extractors",
+      "stability": "experimental",
+      "unavailable": "extractor_unavailable"
     },
     {
       "arrived_in": "0.1",
+      "chosen_by": "fetch.backend",
       "description": "Carries the HTTP tiers' requests of a crawl, each hop checked under the page class and the Run's domain policy before the backend receives it.",
+      "handler_failed": "fetch_handler_failed",
       "methods": [
         {
           "description": "Sends one HTTP hop and answers its status, headers and body, returning 3xx responses unfollowed.",
@@ -7675,11 +7994,39 @@
       ],
       "name": "fetch",
       "product": "foxhound",
-      "stability": "experimental"
+      "sdk_builder": "fetch_backend",
+      "sdk_option": "fetch_backends",
+      "stability": "experimental",
+      "unavailable": "fetch_backend_unavailable"
     },
     {
       "arrived_in": "0.1",
+      "description": "Answers model calls for Model references naming this provider.",
+      "handler_failed": "model_handler_failed",
+      "methods": [
+        {
+          "description": "Runs one model completion request and returns its text and optional token counts.",
+          "name": "complete",
+          "params": {
+            "$ref": "#/$defs/ModelCompleteParams"
+          },
+          "result": {
+            "$ref": "#/$defs/ModelCompleteResult"
+          }
+        }
+      ],
+      "name": "model",
+      "product": "collie",
+      "sdk_builder": "model_provider",
+      "sdk_option": "model_providers",
+      "stability": "experimental",
+      "unavailable": "model_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "notifications.channels",
       "description": "Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.",
+      "handler_failed": "notification_handler_failed",
       "methods": [
         {
           "description": "Delivers one Notification event and answers whether it was delivered.",
@@ -7694,7 +8041,34 @@
       ],
       "name": "notification",
       "product": "collie",
-      "stability": "experimental"
+      "sdk_builder": "notification_channel",
+      "sdk_option": "notification_channels",
+      "stability": "experimental",
+      "unavailable": "notification_channel_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "proxy.provider",
+      "description": "Supplies one proxy per Session when `proxy.provider` chooses it.",
+      "handler_failed": "proxy_handler_failed",
+      "methods": [
+        {
+          "description": "Acquires one proxy server and optional credentials for a Session.",
+          "name": "acquire",
+          "params": {
+            "$ref": "#/$defs/ProxyAcquireParams"
+          },
+          "result": {
+            "$ref": "#/$defs/ProxyAcquireResult"
+          }
+        }
+      ],
+      "name": "proxy",
+      "product": "collie",
+      "sdk_builder": "proxy_provider",
+      "sdk_option": "proxy_providers",
+      "stability": "experimental",
+      "unavailable": "proxy_provider_unavailable"
     },
     {
       "arrived_in": "0.1",
@@ -7736,7 +8110,32 @@
     },
     {
       "arrived_in": "0.1",
+      "chosen_by": "search.provider",
+      "description": "Answers search queries when `search.provider` chooses it.",
+      "handler_failed": "search_handler_failed",
+      "methods": [
+        {
+          "description": "Runs one search query and returns its ranked hits.",
+          "name": "query",
+          "params": {
+            "$ref": "#/$defs/SearchQueryParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SearchQueryResult"
+          }
+        }
+      ],
+      "name": "search",
+      "product": "collie",
+      "sdk_builder": "search_provider",
+      "sdk_option": "search_providers",
+      "stability": "experimental",
+      "unavailable": "search_provider_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.",
+      "handler_failed": "secret_handler_failed",
       "methods": [
         {
           "description": "Resolves one Secret reference and returns its value.",
@@ -7751,11 +8150,17 @@
       ],
       "name": "secret",
       "product": "collie",
-      "stability": "experimental"
+      "sdk_builder": "secret_provider",
+      "sdk_option": "secret_providers",
+      "sdk_stream": "secret_provider_requests",
+      "stability": "experimental",
+      "unavailable": "secret_unavailable"
     },
     {
       "arrived_in": "0.1",
+      "chosen_by": "sinks",
       "description": "Delivers a crawl's committed Records to an outside destination with ADR 0008's delivery ID and run epoch and ADR 0026's Guarantee-class probe.",
+      "handler_failed": "sink_handler_failed",
       "methods": [
         {
           "description": "Probes the destination and reports its Guarantee class and per-Dataset watermarks for the Run copy.",
@@ -7790,7 +8195,10 @@
       ],
       "name": "sink",
       "product": "foxhound",
-      "stability": "experimental"
+      "sdk_builder": "sink",
+      "sdk_option": "sinks",
+      "stability": "experimental",
+      "unavailable": "sink_unavailable"
     }
   ],
   "protocol_failures": [
@@ -7976,6 +8384,30 @@
           "identified",
           "stealth"
         ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).",
+      "fixed_for_run": false,
+      "name": "browser.backend",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
       },
       "weakening": null,
       "weakens": false
@@ -8718,6 +9150,30 @@
           "revalidate",
           "replay"
         ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.",
+      "fixed_for_run": false,
+      "name": "challenge.solver",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
       },
       "weakening": null,
       "weakens": false
@@ -11408,6 +11864,55 @@
         "description": "A duration in milliseconds.",
         "minimum": 0,
         "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
+      "default": [],
+      "deprecated": null,
+      "description": "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "daemon.program_tokens",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "items": {
+          "description": "A Secret reference, such as `env:NAME`.",
+          "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "daemon.setup_token",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A Secret reference, such as `env:NAME`.",
+        "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+        "type": "string"
       },
       "weakening": null,
       "weakens": false
@@ -17229,6 +17734,30 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.",
+      "fixed_for_run": false,
+      "name": "search.provider",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "configuration",
       "clearable": true,
       "default": null,
@@ -21389,7 +21918,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "An Exposed Daemon's setup completed through its setup link (ADR 0049).",
+      "description": "An Exposed Daemon's setup completed through its one-time setup code (ADR 0049).",
       "name": "exposed_daemon_set_up",
       "product": "collie",
       "type": "audit_kind"

@@ -99,8 +99,7 @@ pub(crate) fn text<'a>(nodes: impl IntoIterator<Item = NodeRef<'a>>) -> String {
     for node in nodes {
         blocks.read(&node);
     }
-    blocks.end();
-    blocks.done.join("\n\n")
+    blocks.into_text()
 }
 
 #[derive(Default)]
@@ -149,6 +148,11 @@ impl Blocks {
             self.done.push(block);
         }
         self.current.clear();
+    }
+
+    fn into_text(mut self) -> String {
+        self.end();
+        self.done.join("\n\n")
     }
 }
 

@@ -292,7 +292,7 @@ impl Observe for Told {
         self.met.lock().unwrap().push(met);
     }
 
-    fn unauthenticated(&self, given: bool) {
+    async fn unauthenticated(&self, given: bool) {
         self.unauthenticated.lock().unwrap().push(given);
     }
 
@@ -1625,8 +1625,11 @@ fn terminating_of(host: &str, stores: &super::terminate_tests::Stores) -> Termin
             ExceptionHosts::default(),
         )
         .unwrap(),
-        examiner: Trust::default_roots().examiner(goodfetch_engine::clock::Clock::system()),
+        examiner: std::sync::Arc::new(
+            Trust::default_roots().examiner(goodfetch_engine::clock::Clock::system()),
+        ),
         trust: Trust::default_roots(),
+        client_certificates: goodfetch_engine::tls::ClientCertificates::default(),
         application_settings: std::sync::Arc::default(),
         sessions: std::sync::Arc::default(),
     }
@@ -2038,4 +2041,223 @@ fn an_answer_s_body_ends_as_its_head_says(
         answered.map(|answered| answered.map(|answered| (answered.body, answered.closes))),
         framed.map(Some).ok_or(Unread::Malformed)
     );
+}
+
+/// Test operation that opens an `EgressRelay` on a live Run and runs its
+/// endpoint table column against the Run's Audit log.
+const CHECK_EGRESS_RELAY_TABLE: goodfetch_protocol::catalog::Operation =
+    goodfetch_protocol::catalog::Operation {
+        name: "test.egress_relay_endpoint_table",
+        description: "Opens EgressRelay on a live Run and runs its endpoint table column.",
+        class: goodfetch_protocol::catalog::OperationClass::Read,
+        kind: goodfetch_protocol::catalog::OperationKind::RoundTrip,
+        reach: goodfetch_protocol::catalog::Reach::AllSurfaces,
+        params: goodfetch_protocol::catalog::schema_of::<serde_json::Value>,
+        result: goodfetch_protocol::catalog::schema_of::<serde_json::Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: goodfetch_protocol::catalog::Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::ProtocolVersion { major: 0, minor: 1 },
+    };
+
+/// The egress relay's column of the endpoint table (`egress_relay`,
+/// `Endpoint::HttpProxy`, issue #1690; ADRs 0017, 0042, 0044 and 0067):
+/// opened in process on a test Run via `EgressRelay::open`, verified
+/// against the Run's Audit log.
+///
+/// Covers: story:4-10, story:4-11
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_egress_relay_passes_its_column_of_the_endpoint_table() {
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, Network as EngineNetwork};
+    use goodfetch_engine::{
+        Channel, Composition, Contribution, Dependencies, Engine, Handler, Identity,
+    };
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let env = TestEnv::new();
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("1.4.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(Contribution::new("test").with_handler(Handler::new(
+            &CHECK_EGRESS_RELAY_TABLE,
+            run_egress_relay_endpoint_table,
+        )));
+    let engine = Engine::new(identity, &composition).unwrap();
+    let dependencies = Dependencies {
+        environment: BTreeMap::new(),
+        keychain: goodfetch_engine::secrets::Keychain::absent(),
+        home: Home::new(env.home().to_owned()),
+        clock: Clock::system(),
+        entropy: Entropy::seeded(env.seed()),
+        blocking: BlockingPolicy::Threads,
+        run_state_location: RunStateLocation::PerMajor,
+        run_state: RunStateOptions::default(),
+        politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+    };
+
+    let (network, dialer) = transport::in_memory();
+    let client = async {
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut lines = BufReader::new(reader).lines();
+        let mut reply = async |id: i64, method: &str, params: Value| {
+            let mut line = serde_json::to_vec(
+                &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+            )
+            .unwrap();
+            line.push(b'\n');
+            writer.write_all(&line).await.unwrap();
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if message["id"] == json!(id) {
+                    return message;
+                }
+            }
+        };
+        let hello = reply(
+            0,
+            "hello",
+            json!({
+                "protocol_version": "0.1",
+                "surface": "rust",
+                "needs": "collie",
+                "product_version": "1.4.0",
+            }),
+        )
+        .await;
+        assert_eq!(hello["result"]["product"], "collie");
+        let started = reply(
+            1,
+            "run.start",
+            json!({
+                "run_id": "egress-relay-table",
+                "settings": { "egress": { "private_ranges": ["127.0.0.0/8"] } },
+            }),
+        )
+        .await;
+        assert!(started.get("result").is_some(), "{started}");
+        let checked = reply(
+            2,
+            "test.egress_relay_endpoint_table",
+            json!({ "run_id": "egress-relay-table" }),
+        )
+        .await;
+        assert_eq!(checked["result"], json!({ "ok": true }), "{checked}");
+        let _ = reply(3, "run.finish", json!({ "run_id": "egress-relay-table" })).await;
+        drop(reply);
+        writer.shutdown().await.unwrap();
+    };
+    let (served, ()) = tokio::join!(
+        engine.run_attached(EngineNetwork::InMemory(network), dependencies),
+        client
+    );
+    served.unwrap();
+}
+
+async fn run_egress_relay_endpoint_table(
+    params: serde_json::Value,
+    context: goodfetch_engine::CallContext,
+) -> Result<serde_json::Value, goodfetch_engine::CallError> {
+    use std::sync::Arc;
+
+    use goodfetch_engine::audit::AuditLog;
+    use goodfetch_engine::endpoint::new_token;
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_test_support::{Endpoint, EndpointRunner, Listener, ListenerKind, Rule};
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    use super::{EgressRelay, RelayTls, RunPowers};
+    use crate::egress_relay::ApplicationSettings;
+
+    fn refused_tokens(log: &AuditLog) -> usize {
+        log.export().map_or(0, |entries| {
+            entries
+                .iter()
+                .filter(|exported| {
+                    exported.entry.kind == "endpoint_authentication_failed"
+                        && exported.entry.details
+                            == json!({ "listener": "egress_relay", "reason": "token_wrong" })
+                })
+                .count()
+        })
+    }
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let run = context.runs().live(run_id).await.unwrap();
+    let session_owner = run.identity.owner().child();
+    let target_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    session_owner.spawn(async move {
+        while let Ok((stream, _)) = target_listener.accept().await {
+            drop(stream);
+        }
+    });
+    let relay = EgressRelay::open(
+        RunPowers {
+            identity: run.identity.starting_on(&session_owner),
+            trace: run.trace.clone(),
+            refusals: context.engine().refusals(),
+        },
+        None,
+        RelayTls {
+            authority: None,
+            exceptions: CertificateExceptions::default(),
+            trust: Trust::default(),
+            client_certificates: goodfetch_engine::tls::ClientCertificates::default(),
+            application_settings: Arc::new(ApplicationSettings::default()),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let endpoint = relay.endpoint();
+    let described = Listener::new(
+        ListenerKind::EgressRelay,
+        Endpoint::HttpProxy {
+            address: endpoint.address,
+            username: endpoint.username.to_owned(),
+            target: target_addr.to_string(),
+        },
+        endpoint.password.to_owned(),
+    )
+    .with_other_listener_token(new_token().unwrap());
+    let log = context.engine().audit().clone();
+    let ran = session_owner
+        .blocking(move || {
+            let mut seen = 0;
+            EndpointRunner::new(move |_, _: Rule| {
+                let now = refused_tokens(&log);
+                let audited = now > seen;
+                seen = now;
+                Ok(audited)
+            })
+            .run(&described)
+        })
+        .await;
+    assert_eq!(ran, Ok(()));
+    assert_eq!(
+        refused_tokens(context.engine().audit()),
+        2,
+        "expected token_wrong and token_from_another_listener audited, not token_missing"
+    );
+    drop(relay);
+    session_owner.cancel();
+    Ok(json!({ "ok": true }))
 }

@@ -413,6 +413,108 @@ number = 7
 kind = "error"
 prefix = "fetch_backend_unavailable"
 
+# Collie's Plugin kinds, choosing settings and SDK handler Error codes
+# (ADRs 0033, 0104 and 0127, issue 3400).
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "browser"
+
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "challenge"
+
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "code"
+
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "decision"
+
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "model"
+
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "proxy"
+
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "search"
+
+[[area]]
+number = 7
+kind = "setting"
+prefix = "challenge.solver"
+
+[[area]]
+number = 7
+kind = "setting"
+prefix = "search.provider"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "browser_backend_unavailable"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "browser_handler_failed"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "challenge_handler_failed"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "challenge_solver_unavailable"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "code_handler_failed"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "code_source_unavailable"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "decision_handler_failed"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "decision_provider_unavailable"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "model_handler_failed"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "search_handler_failed"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "search_provider_unavailable"
+
 # Foxhound's Sink Plugin kind (spec #597, issue 1129; ADRs 0026, 0033, 0104 and 0127).
 [[area]]
 number = 7
@@ -900,6 +1002,13 @@ prefix = "certificate_"
 number = 4
 kind = "error"
 prefix = "secret_"
+
+# Area 4's Exposed Daemon first-time setup (#668, ADR 0049): the Error code
+# refusing calls until `daemon.setup` completes.
+[[area]]
+number = 4
+kind = "error"
+prefix = "setup_required"
 
 # Area 4's session export bundles (#663): the Error code an import fails
 # with when a bundle does not open, and the format of what one holds.

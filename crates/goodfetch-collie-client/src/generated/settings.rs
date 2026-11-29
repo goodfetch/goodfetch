@@ -70,6 +70,17 @@ pub mod browser {
         ],
     );
 
+    /// The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+    ///
+    /// `browser.backend`. `None` clears it.
+    pub const BACKEND: crate::settings::Setting<Option<String>> = crate::settings::Setting::new(
+        "browser.backend",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
     /// Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
     ///
     /// `browser.block_classification`.
@@ -490,6 +501,21 @@ pub mod cache {
             }
         }
     }
+}
+
+/// The `challenge.*` settings.
+pub mod challenge {
+
+    /// The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+    ///
+    /// `challenge.solver`. `None` clears it.
+    pub const SOLVER: crate::settings::Setting<Option<String>> = crate::settings::Setting::new(
+        "challenge.solver",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
 }
 
 /// The `checkpoint.*` settings.
@@ -1900,6 +1926,21 @@ pub mod schedule {
             ],
         );
     }
+}
+
+/// The `search.*` settings.
+pub mod search {
+
+    /// The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+    ///
+    /// `search.provider`. `None` clears it.
+    pub const PROVIDER: crate::settings::Setting<Option<String>> = crate::settings::Setting::new(
+        "search.provider",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
 }
 
 /// The `secrets.*` settings.

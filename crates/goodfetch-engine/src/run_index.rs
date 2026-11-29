@@ -578,6 +578,10 @@ impl RunIndex {
         ) else {
             return Vec::new();
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Run index store opens a one-off read-only connection during offline runs adopt (ADR 0138)"
+        )]
         let Ok(mut stmt) = connection.prepare(
             "SELECT domain, stopped_at, run_id, cause, project_file
              FROM refetch_stops

@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 90] = [
+pub const MODULES: [&Entries; 91] = [
     &connection::ENTRIES,
     &log::ENTRIES,
     &mcp::ENTRIES,
@@ -78,6 +78,7 @@ pub const MODULES: [&Entries; 90] = [
     &group::ENTRIES,
     &plugin::hook::ENTRIES,
     &plugin::index::ENTRIES,
+    &plugin::kinds::ENTRIES,
     &plugin::manage::ENTRIES,
     &plugin::net::ENTRIES,
     &plugin::notification::ENTRIES,
@@ -524,11 +525,12 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 159] = [
+    const COLLIE: [&str; 160] = [
         "connection.set_log_level",
         "daemon.status",
         "daemon.stop",
         "daemon.health",
+        "daemon.setup",
         "cache.stats",
         "cache.clear",
         "cache.verify",

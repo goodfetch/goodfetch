@@ -464,12 +464,14 @@ pub(crate) trait GroupRouter: Send + Sync {
 
     /// Opens a forwarded event stream over the peer link from `owner` at
     /// `peer_address` for `params`, retrying once after a cache refresh on
-    /// `run_moved`.
+    /// `run_moved`. `for_model` preserves Human-pause model isolation across
+    /// the peer link (ADR 0092).
     fn forward_events(
         &self,
         owner: String,
         peer_address: String,
         params: EventsSubscribeParams,
+        for_model: bool,
     ) -> ForwardedEventsFuture;
 
     /// Resolves how a Live view channel for `session` should be served when

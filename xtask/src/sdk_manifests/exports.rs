@@ -224,60 +224,61 @@ fn carried(
     findings: &mut Vec<Finding>,
 ) {
     for member in members {
-        let Some(operation) = operations.get(member.entry.as_str()) else {
-            continue;
-        };
         let Some(found) = listed_export(member, exported) else {
             continue;
         };
         let subject = super::subject(manifest, member);
         let doc = flattened(&found.doc);
-        let description = flattened(&operation.description);
-        if !doc.contains(&description) {
-            findings.push(Finding::new(
-                "missing-doc",
-                subject.clone(),
-                format!(
-                    "its doc lacks `{}`'s description; copy it in: \"{description}\" (ADR 0099)",
-                    member.entry
-                ),
-            ));
-        }
         let experimental = match language {
             Language::TypeScript => found.markers.iter().any(|tag| tag == EXPERIMENTAL_TAG),
             Language::Rust | Language::Python => doc.contains(codegen::EXPERIMENTAL),
         };
-        if operation.stability.as_deref() == Some(Stability::Experimental.as_str()) && !experimental
-        {
-            let marker = match language {
-                Language::TypeScript => "the TSDoc tag `@experimental`".to_owned(),
-                Language::Rust | Language::Python => {
-                    format!("the line \"{}\"", codegen::EXPERIMENTAL)
-                }
+        for entry in member.entries() {
+            let Some(operation) = operations.get(entry.as_str()) else {
+                continue;
             };
-            findings.push(Finding::new(
-                "missing-marker",
-                subject.clone(),
-                format!(
-                    "`{}` is Experimental; its doc carries {marker} (ADRs 0030, 0099)",
-                    member.entry
-                ),
-            ));
-        }
-        if operation.deprecated.is_some() && !found.markers.iter().any(|tag| tag == DEPRECATED) {
-            let marker = match language {
-                Language::TypeScript => "the TSDoc tag `@deprecated`",
-                Language::Rust => "`#[deprecated]`",
-                Language::Python => "the `@deprecated` decorator",
-            };
-            findings.push(Finding::new(
-                "missing-marker",
-                subject,
-                format!(
-                    "`{}` is deprecated; the member carries {marker} (ADRs 0047, 0099)",
-                    member.entry
-                ),
-            ));
+            let description = flattened(&operation.description);
+            if !doc.contains(&description) {
+                findings.push(Finding::new(
+                    "missing-doc",
+                    subject.clone(),
+                    format!(
+                        "its doc lacks `{entry}`'s description; copy it in: \"{description}\" (ADR 0099)"
+                    ),
+                ));
+            }
+            if operation.stability.as_deref() == Some(Stability::Experimental.as_str())
+                && !experimental
+            {
+                let marker = match language {
+                    Language::TypeScript => "the TSDoc tag `@experimental`".to_owned(),
+                    Language::Rust | Language::Python => {
+                        format!("the line \"{}\"", codegen::EXPERIMENTAL)
+                    }
+                };
+                findings.push(Finding::new(
+                    "missing-marker",
+                    subject.clone(),
+                    format!(
+                        "`{entry}` is Experimental; its doc carries {marker} (ADRs 0030, 0099)"
+                    ),
+                ));
+            }
+            if operation.deprecated.is_some() && !found.markers.iter().any(|tag| tag == DEPRECATED)
+            {
+                let marker = match language {
+                    Language::TypeScript => "the TSDoc tag `@deprecated`",
+                    Language::Rust => "`#[deprecated]`",
+                    Language::Python => "the `@deprecated` decorator",
+                };
+                findings.push(Finding::new(
+                    "missing-marker",
+                    subject.clone(),
+                    format!(
+                        "`{entry}` is deprecated; the member carries {marker} (ADRs 0047, 0099)"
+                    ),
+                ));
+            }
         }
     }
 }
@@ -300,7 +301,12 @@ fn reached(
     };
     let served: BTreeSet<&str> = manifests
         .iter()
-        .flat_map(|(_, manifest)| manifest.members.iter().map(|member| member.entry.as_str()))
+        .flat_map(|(_, manifest)| {
+            manifest
+                .members
+                .iter()
+                .flat_map(|member| member.entries().iter().map(String::as_str))
+        })
         .chain(generated.iter().map(String::as_str))
         .collect();
     let mut unreached = BTreeSet::new();

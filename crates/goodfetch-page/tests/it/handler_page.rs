@@ -319,6 +319,10 @@ impl Program {
         let file = HomeLayout::of(&self.home).run_file(RUN);
         let connection = rusqlite::Connection::open(&file)
             .unwrap_or_else(|error| panic!("the run file {} opens: {error}", file.display()));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+        )]
         let mut statement = connection
             .prepare("SELECT key, state, first_command FROM effect_journal ORDER BY entry")
             .expect("invariant: the Effect journal's table");

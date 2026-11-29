@@ -285,9 +285,9 @@ pub(crate) async fn drive(
         // Every request may take the `http` tier, forced or by the engine's
         // choice: the Run cannot go on.
         Err(error) => {
-            tracing::error!(%error, run_id = %run.identity.id(), "the crawl's HTTP tier could not be built");
-            run.end(failed(&run.identity, &error)).await;
-            crawls.close(run.identity.id()).await;
+            tracing::error!(%error, run_id = %run.browser.identity.id(), "the crawl's HTTP tier could not be built");
+            run.end(failed(&run.browser.identity, &error)).await;
+            crawls.close(run.browser.identity.id()).await;
             return;
         }
     };
@@ -310,7 +310,7 @@ pub(crate) async fn drive(
         light: FetchTiers::light_allowed(settings.resolved()),
         in_flight: std::sync::Arc::new(crate::sync::AsyncMutex::owned(
             InFlight::default(),
-            run.identity.owner().state_owner(),
+            run.browser.identity.owner().state_owner(),
         )),
         untouched,
         code_free: code_free.map(std::sync::Arc::new),
@@ -332,7 +332,10 @@ pub(crate) async fn drive(
     warn_all_switched_off(&run, settings.resolved(), &fetching.labels.settings).await;
     arrivals
         .invariants
-        .prepare((&run.identity, &run.state), &work_items::SITEMAP_READ)
+        .prepare(
+            (&run.browser.identity, &run.browser.state),
+            &work_items::SITEMAP_READ,
+        )
         .await;
     // What every attempt hands over alike, built once (ADR 0138), with
     // how its redirect hops ask the loop (ADR 0142).
@@ -354,7 +357,7 @@ pub(crate) async fn drive(
         fetching,
     ))
     .await;
-    crawls.close(run.identity.id()).await;
+    crawls.close(run.browser.identity.id()).await;
 }
 
 /// Each per-page feature a crawl switches off with its warning (ADR 0138):
@@ -393,8 +396,8 @@ async fn warn_switched_off(run: &CrawlRun, code: &str, message: &str) {
         sessions: Vec::new(),
         folder: None,
     };
-    if let Err(error) = run.warnings.warn_once_deferred(warning).await {
-        tracing::warn!(%error, run_id = %run.identity.id(), code, "the warning of a feature switched off was not kept");
+    if let Err(error) = run.browser.warnings.warn_once_deferred(warning).await {
+        tracing::warn!(%error, run_id = %run.browser.identity.id(), code, "the warning of a feature switched off was not kept");
     }
 }
 
@@ -427,18 +430,18 @@ fn wall_ms(run: &RunIdentity) -> u64 {
 /// Run's `timeout.handler`, resolved once here.
 fn leases_of(run: &CrawlRun, arrivals: &Opened, admission: &Admission) -> Leases {
     let handler_timeout = Deadline::of_resolved(
-        run.identity.settings().map(RunSettings::resolved),
+        run.browser.identity.settings().map(RunSettings::resolved),
         &TIMEOUT_HANDLER,
     );
     Leases::new(
-        run.identity.clock(),
-        run.identity.id().as_str(),
-        run.state.epoch(),
+        run.browser.identity.clock(),
+        run.browser.identity.id().as_str(),
+        run.browser.state.epoch(),
     )
     .handled_under(handler_timeout)
     .staging_in(arrivals.staging.clone())
     .checking_against(arrivals.datasets.clone())
-    .counting_on(run.identity.metrics().counted_work().clone())
+    .counting_on(run.browser.identity.metrics().counted_work().clone())
     .keyed_by(admission.keys())
 }
 
@@ -674,7 +677,7 @@ impl PartitionHandoffs {
                     Err(error) => {
                         tracing::error!(
                             %error,
-                            run_id = %run.identity.id(),
+                            run_id = %run.browser.identity.id(),
                             domains = ?drain.domains,
                             "exporting moving domains during Partition handoff failed"
                         );
@@ -687,7 +690,7 @@ impl PartitionHandoffs {
                 Err(error) => {
                     tracing::error!(
                         %error,
-                        run_id = %run.identity.id(),
+                        run_id = %run.browser.identity.id(),
                         domains = ?drain.domains,
                         "sealing Run state before Partition handoff failed"
                     );
@@ -725,7 +728,7 @@ async fn idled(
             return Idled::Ended;
         }
         Some(Halt::SinkFailed(reason)) => {
-            end(run, admission, failed(&run.identity, &reason)).await;
+            end(run, admission, failed(&run.browser.identity, &reason)).await;
             return Idled::Ended;
         }
         None => {}
@@ -774,8 +777,8 @@ async fn idled(
             )
         }
         Err(error) => {
-            tracing::error!(%error, run_id = %run.identity.id(), "the crawl's work items could not be read");
-            end(run, admission, failed(&run.identity, &error)).await;
+            tracing::error!(%error, run_id = %run.browser.identity.id(), "the crawl's work items could not be read");
+            end(run, admission, failed(&run.browser.identity, &error)).await;
             Idled::Ended
         }
     }
@@ -787,7 +790,8 @@ async fn idled(
 /// holds and from `choices`, and answers what every other task asks of it
 /// Current wall-clock time of `run` in milliseconds since the Unix epoch.
 fn now_ms_of(run: &CrawlRun) -> u64 {
-    run.identity
+    run.browser
+        .identity
         .point_in_time()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -847,6 +851,7 @@ impl ContinuousMaintenance {
     async fn prepare(&self, run: &CrawlRun) {
         if self.forget_after_ms.is_some() {
             let _ = run
+                .browser
                 .state
                 .write(goodfetch_frontier::ensure_forget_indexes)
                 .await;
@@ -854,7 +859,7 @@ impl ContinuousMaintenance {
     }
 
     async fn maybe_run(&mut self, run: &CrawlRun, state: &mut RunState) {
-        let now = run.identity.point_in_time();
+        let now = run.browser.identity.point_in_time();
         let now_ms = now
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -866,6 +871,7 @@ impl ContinuousMaintenance {
             && let Some(cutoff) = now.checked_sub(self.retention)
         {
             let _ = run
+                .browser
                 .state
                 .write(move |connection| goodfetch_dataset::prune_acknowledged(connection, cutoff))
                 .await;
@@ -882,6 +888,7 @@ async fn forget_stale_identities(run: &CrawlRun, state: &mut RunState, forget_af
     let now_ms = now_ms_of(run);
     let cutoff_ms = now_ms.saturating_sub(forget_after_ms);
     let Ok(forgotten) = run
+        .browser
         .state
         .write(move |connection| {
             goodfetch_frontier::stamp_unseen_visited(connection, now_ms)?;
@@ -939,7 +946,7 @@ async fn warn_continuous_no_sink(run: &CrawlRun, resolved: &Resolved) {
         return;
     }
     if let Err(error) = run
-        .warnings
+        .browser.warnings
         .warn_once_deferred(RunWarning {
             code: CONTINUOUS_NO_SINK.to_owned(),
             message: "This Continuous crawl has no Sink configured, so committed Records are kept in the run file and it will keep growing until a Sink acknowledges them or the Run ends.".to_owned(),
@@ -948,7 +955,7 @@ async fn warn_continuous_no_sink(run: &CrawlRun, resolved: &Resolved) {
         })
         .await
     {
-        tracing::warn!(%error, run_id = %run.identity.id(), "the crawl's continuous_no_sink warning could not be recorded");
+        tracing::warn!(%error, run_id = %run.browser.identity.id(), "the crawl's continuous_no_sink warning could not be recorded");
     }
 }
 
@@ -967,8 +974,8 @@ async fn advance_revisits(
     if run.end.is_let_finish() {
         state.drop_unleased_revisits();
     } else if !stopping && let Err(error) = enqueue_due_revisits(run, admission, state).await {
-        tracing::error!(%error, run_id = %run.identity.id(), "the crawl's due revisits could not be read");
-        end(run, admission, failed(&run.identity, &error)).await;
+        tracing::error!(%error, run_id = %run.browser.identity.id(), "the crawl's due revisits could not be read");
+        end(run, admission, failed(&run.browser.identity, &error)).await;
         return false;
     }
     true
@@ -985,7 +992,7 @@ fn next_wake_at(
     if !can_lease {
         return None;
     }
-    let now_instant = run.identity.clock().now();
+    let now_instant = run.browser.identity.clock().now();
     let admission_wake = admission.ready_at(now_instant);
     let revisit_wake = (read.continuous && !run.end.is_let_finish())
         .then(|| {
@@ -1032,8 +1039,8 @@ async fn prepare_and_lease(
         )
         .await
     {
-        tracing::error!(%error, run_id = %run.identity.id(), "the crawl's work items could not be leased");
-        end(run, admission, failed(&run.identity, &error)).await;
+        tracing::error!(%error, run_id = %run.browser.identity.id(), "the crawl's work items could not be leased");
+        end(run, admission, failed(&run.browser.identity, &error)).await;
         return false;
     }
     true
@@ -1065,7 +1072,8 @@ async fn deliver(
     }
     let (in_flight, mut halt) = (
         &fetching.in_flight,
-        run.identity
+        run.browser
+            .identity
             .stop_reason()
             .map(Halt::Stop)
             .or_else(|| run.sink_failure_reason().map(Halt::SinkFailed)),
@@ -1073,8 +1081,8 @@ async fn deliver(
     show_counted(run, &state, in_flight, []).await;
     let run_leases = leases_of(run, arrivals, &admission);
     let mut wakes = admission.wakes();
-    let mut queued = run.identity.metrics().level(&WORK_ITEM_QUEUED);
-    let lessons = Lessons::of(&run.identity, state.stored().frontier());
+    let mut queued = run.browser.identity.metrics().level(&WORK_ITEM_QUEUED);
+    let lessons = Lessons::of(&run.browser.identity, state.stored().frontier());
     let mut pages = Pages::new(run, in_flight, lessons);
     let (taught, mut settling) = (state.stored().taught(), Settlements::new());
     // Resolved once, as the Run opened: no turn reads the settings again
@@ -1102,7 +1110,7 @@ async fn deliver(
         {
             return;
         }
-        let starved = run.governor.share().waits(WorkKind::Http);
+        let starved = run.browser.governor.share().waits(WorkKind::Http);
         pages.dismiss();
         count_queued(&state, servers, &mut queued);
         // A work item leased whose Session waits to be drawn keeps the
@@ -1146,14 +1154,14 @@ async fn deliver(
         let has_websub = websub.is_some();
         tokio::select! {
             biased;
-            () = run.identity.owner().cancelled() => {
+            () = run.browser.identity.owner().cancelled() => {
                 pages.shutdown().await;
                 abandoned(&mut settling).await;
                 admission.close().await;
                 release(run, state.stored()).await;
                 return;
             }
-            reason = run.identity.stopping(), if halt.is_none() => halt = Some(Halt::Stop(reason)),
+            reason = run.browser.identity.stopping(), if halt.is_none() => halt = Some(Halt::Stop(reason)),
             reason = run.sink_failed(), if halt.is_none() => halt = Some(Halt::SinkFailed(reason)),
             Some(event) = next_websub_event(websub.as_deref_mut()), if has_websub => {
                 handle_websub_event(run, &mut state, websub.as_deref_mut(), event).await;
@@ -1177,14 +1185,14 @@ async fn deliver(
                     Box::pin(settled(run, read, state, servers, websub.as_deref(), ended)).await;
                 settling.push(settlement);
             }
-            () = sleep_until(run.identity.clock(), wake), if wake.is_some() => {}
-            () = run.governor.share().turn(WorkKind::Http), if free && starved => {}
+            () = sleep_until(run.browser.identity.clock(), wake), if wake.is_some() => {}
+            () = run.browser.governor.share().turn(WorkKind::Http), if free && starved => {}
             // With no attempt running, nothing else settles a Session of
             // the browser client: a browser-page place given to the Run is
             // what draws the work items that wait. While one runs, a page's
             // own admission may wait for that turn, so the loop leaves it
             // to the page and draws again as an attempt ends (#2178).
-            () = run.governor.share().turn(WorkKind::BrowserPage), if undrawn && pages.idle() => {}
+            () = run.browser.governor.share().turn(WorkKind::BrowserPage), if undrawn && pages.idle() => {}
             key = next_wake(wakes.as_mut()) => admission.wake(key.as_deref()),
         }
     }
@@ -1198,7 +1206,7 @@ fn wake_with_websub(
     let Some(renewal_ms) = websub.and_then(websub::WebSubManager::next_renewal_at_ms) else {
         return wake;
     };
-    let renewal_wake = due_instant(run, run.identity.clock().now(), renewal_ms);
+    let renewal_wake = due_instant(run, run.browser.identity.clock().now(), renewal_ms);
     Some(wake.map_or(renewal_wake, |w| w.min(renewal_wake)))
 }
 
@@ -1251,7 +1259,8 @@ async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work
         Some(row)
     } else {
         let work_item_id = work_item.to_owned();
-        run.state
+        run.browser
+            .state
             .read(move |connection| goodfetch_frontier::revisit::get(connection, &work_item_id))
             .await
             .ok()
@@ -1265,6 +1274,7 @@ async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work
         row.next_visit_at = Some(now_ms);
         let row_for_db = row.clone();
         if run
+            .browser
             .state
             .write(move |connection| goodfetch_frontier::revisit::upsert(connection, &row_for_db))
             .await
@@ -1298,7 +1308,7 @@ async fn show(
 ) {
     let serving = servers.iter_mut().any(Serving::serves);
     let handlers = servers.iter().map(|server| server.in_flight).sum();
-    let now = run.identity.clock().now();
+    let now = run.browser.identity.clock().now();
     let rate = admission.rate_held(now);
     let room = progress::room(stopping || !serving, free, starved, rate);
     let concurrency = policy.handler_concurrency;
@@ -1354,7 +1364,7 @@ async fn answered(
         Message::Question(question) => question,
         Message::Permit(PermitAsk { id, key, answer }) => {
             let permit = admission
-                .permit(&id, &key, run.identity.clock().now())
+                .permit(&id, &key, run.browser.identity.clock().now())
                 .await;
             // The attempt no longer waits for it: its end gives back what
             // was taken.
@@ -1376,6 +1386,7 @@ async fn answered(
     if is_seeding && state.stored().frontier().forget_after_ms().is_some() {
         let now_ms = now_ms_of(run);
         let _ = run
+            .browser
             .state
             .write(move |connection| goodfetch_frontier::stamp_unseen_visited(connection, now_ms))
             .await;
@@ -1520,13 +1531,14 @@ pub(crate) async fn resume(
     (crawls, tiers): (Crawls, FetchTiers),
     hooks: Vec<CrawlHookDeclaration>,
 ) {
+    let browser = &run.browser;
     let policy = CrawlPolicy::of(settings.resolved());
     let retry_max = policy.retry_max;
     let bounds = Bounds::of_settings(settings.resolved());
     let resolved = settings.resolved().clone();
     let lost = Failure::new(HANDLER_LOST.name, HANDLER_LOST.description);
-    let resumed_at = run.identity.point_in_time();
-    let left = run
+    let resumed_at = browser.identity.point_in_time();
+    let left = browser
         .state
         .write(move |connection| {
             bounds.record(connection)?;
@@ -1566,7 +1578,7 @@ pub(crate) async fn resume(
         )| {
             let labels = labels::Declared::of(&declared, fragments, settings.resolved())
                 .unwrap_or_else(|error| {
-                    tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Labels no longer read; its requests take the Run's tier and pool");
+                    tracing::warn!(%error, run_id = %browser.identity.id(), "the resumed crawl's Labels no longer read; its requests take the Run's tier and pool");
                     labels::Declared::none(settings.resolved())
                 });
             let invariants = invariants.with_avoid_trap_links(labels::TrapLinksAvoidance::of(
@@ -1582,35 +1594,19 @@ pub(crate) async fn resume(
     );
     let (labels, choices, (code_free, datasets, invariants)) = match left {
         Err(error) => {
-            tracing::error!(%error, run_id = %run.identity.id(), "the resumed crawl's work items could not be recovered");
-            run.end(failed(&run.identity, &error)).await;
+            tracing::error!(%error, run_id = %browser.identity.id(), "the resumed crawl's work items could not be recovered");
+            run.end(failed(&browser.identity, &error)).await;
             return;
         }
         Ok((left, (recovered_leases, has_scheduled_revisits), parts)) => {
-            if recovered_leases > 0
-                && let Err(error) = run
-                    .warnings
-                    .record_redone(goodfetch_protocol::run::RedoneReport {
-                        attempts: recovered_leases,
-                        batch_writes: 0,
-                    })
-                    .await
-            {
-                tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's redone count was not kept");
-            }
-            if left == 0
-                && !has_scheduled_revisits
-                && let Err(error) = run.warnings.nothing_done(NothingDone::NothingPending).await
-            {
-                tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's `nothingDone` was not kept");
-            }
+            record_resume_warnings(browser, left, recovered_leases, has_scheduled_revisits).await;
             parts
         }
     };
-    let egress = resumed_domain_policy(settings.resolved(), run.identity.id());
-    let invariants = invariants.with_partition_router(crawls.router(run.identity.id()));
+    let egress = resumed_domain_policy(settings.resolved(), browser.identity.id());
+    let invariants = invariants.with_partition_router(crawls.router(browser.identity.id()));
     let opened = crawls.open(&run, egress, invariants, datasets).await;
-    let code_free = CodeFree::of(code_free, &crawls, &tiers, &run.identity);
+    let code_free = CodeFree::of(code_free, &crawls, &tiers, &browser.identity);
     Box::pin(drive(
         run,
         context,
@@ -1620,6 +1616,35 @@ pub(crate) async fn resume(
         (tiers, labels, choices, (code_free, hooks)),
     ))
     .await;
+}
+
+/// Records the redone-lease count and `nothingDone` warning for a resumed crawl.
+async fn record_resume_warnings(
+    browser: &goodfetch_fetch_tier::BrowserRun,
+    left: u64,
+    recovered_leases: u64,
+    has_scheduled_revisits: bool,
+) {
+    if recovered_leases > 0
+        && let Err(error) = browser
+            .warnings
+            .record_redone(goodfetch_protocol::run::RedoneReport {
+                attempts: recovered_leases,
+                batch_writes: 0,
+            })
+            .await
+    {
+        tracing::warn!(%error, run_id = %browser.identity.id(), "the resumed crawl's redone count was not kept");
+    }
+    if left == 0
+        && !has_scheduled_revisits
+        && let Err(error) = browser
+            .warnings
+            .nothing_done(NothingDone::NothingPending)
+            .await
+    {
+        tracing::warn!(%error, run_id = %browser.identity.id(), "the resumed crawl's `nothingDone` was not kept");
+    }
 }
 
 /// The tiers a Run's crawl requests are fetched on: its HTTP tier, and the
@@ -1688,12 +1713,14 @@ impl Untouched {
     /// Label's Page check, else the Run's, and the Page signature while the
     /// Run learns; a program's keep each page's tree for its handler.
     fn of(run: &CrawlRun, labels: &labels::Declared, code_free: Option<&CodeFree>) -> Self {
-        let work = run.identity.metrics().counted_work();
+        let work = run.browser.identity.metrics().counted_work();
         goodfetch_fetch_tier::compile_served_call_selectors(work);
         let demands = code_free.map(CodeFree::untouched).unwrap_or_default();
-        let (continuous, run_change_check, discover_feeds) = run.identity.settings().map_or(
-            (false, RevisitChangeCheck::default(), false),
-            |settings| {
+        let (continuous, run_change_check, discover_feeds) = run
+            .browser
+            .identity
+            .settings()
+            .map_or((false, RevisitChangeCheck::default(), false), |settings| {
                 let resolved = settings.resolved();
                 let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
                 let discover_feeds = resolved
@@ -1705,9 +1732,8 @@ impl Untouched {
                         .unwrap_or_default(),
                     discover_feeds,
                 )
-            },
-        );
-        let learns = attempt::learns(&run.identity);
+            });
+        let learns = attempt::learns(&run.browser.identity);
         let demand =
             |(links, fields): &code_free::Demand, page_check: Option<PageCheck>, signs: bool| {
                 UntouchedDemand {
@@ -1727,7 +1753,7 @@ impl Untouched {
         let readers = |own, page_check, signs| {
             std::sync::Arc::new(UntouchedReaders::of(demand(own, page_check, signs), work))
         };
-        let run_check = attempt::run_page_check(&run.identity);
+        let run_check = attempt::run_page_check(&run.browser.identity);
         let checks: BTreeMap<&str, &PageCheck> = labels.settings.page_checks().collect();
         let own: BTreeSet<&str> = checks
             .keys()
@@ -1989,7 +2015,7 @@ async fn record_in_flight_start(
 ) {
     pooled.fetching.in_flight.lock().await.began(
         run,
-        in_flight_request(leased, fetches, run.identity.point_in_time()),
+        in_flight_request(leased, fetches, run.browser.identity.point_in_time()),
     );
     if let Some(router) = pooled.state.stored().partition_router() {
         router.on_start_fetch(&leased.waiting.key);
@@ -2029,10 +2055,10 @@ async fn lease_to_servers(
         }
         // A Run with no work item ready asks the governor for nothing, and
         // passes any turn it waits for to the Runs that wait.
-        let now = run.identity.clock().now();
+        let now = run.browser.identity.clock().now();
         let undrawn = pooled.state.undrawn();
         if undrawn == 0 && admission.ready_at(now).is_none_or(|ready| ready > now) {
-            run.governor.share().pass(WorkKind::Http);
+            run.browser.governor.share().pass(WorkKind::Http);
             return Ok(());
         }
         let room = policy.handler_concurrency - server.in_flight;
@@ -2047,7 +2073,7 @@ async fn lease_to_servers(
         }
         pooled
             .fetching
-            .retire(&run.identity, pool, &server.context)
+            .retire(&run.browser.identity, pool, &server.context)
             .await;
         for drawn in served {
             let Drawn {
@@ -2086,7 +2112,7 @@ async fn lease_to_servers(
                 .pop()
                 .expect("invariant: one admission per work item admitted");
             let admission = FetchAdmission::holding(permit);
-            let watch = Watch::new(run.identity.metrics());
+            let watch = Watch::new(run.browser.identity.metrics());
             let hand_over = fetching.hand_over(
                 (run, pooled.handing),
                 (&leased, &lease, &watch),
@@ -2100,7 +2126,11 @@ async fn lease_to_servers(
             record_in_flight_start(run, &pooled, &leased, fetches).await;
             pages.start(Box::new(Start {
                 server: (place, server.context.clone()),
-                leased: (leased, (session, in_browser), leased_count(&run.identity)),
+                leased: (
+                    leased,
+                    (session, in_browser),
+                    leased_count(&run.browser.identity),
+                ),
                 lease,
                 watch,
                 fetching: (tiering, fetching.handling(hand_over)),
@@ -2111,7 +2141,7 @@ async fn lease_to_servers(
         // goes back, and the Run's turn to the Runs that wait.
         if !permits.is_empty() {
             drop(permits);
-            run.governor.share().pass(WorkKind::Http);
+            run.browser.governor.share().pass(WorkKind::Http);
             return Ok(());
         }
     }
@@ -2263,29 +2293,29 @@ async fn drained(
         if !counted.is_empty()
             && let Err(error) = state.stored().count(counted).await
         {
-            tracing::warn!(%error, run_id = %run.identity.id(), "the tier choices' counts were not written");
+            tracing::warn!(%error, run_id = %run.browser.identity.id(), "the tier choices' counts were not written");
         }
         // It waits for new work, for as long as none comes: what it did is
         // sealed into the file first, so a reader sees it now rather than
         // once the open batch's interval passed (ADR 0142).
         if let Err(error) = state.seal().await {
-            tracing::warn!(%error, run_id = %run.identity.id(), "the open batch was not sealed");
+            tracing::warn!(%error, run_id = %run.browser.identity.id(), "the open batch was not sealed");
         }
         let next_due = if continuous {
             match state.next_revisit_due_at().await {
                 Ok(Some(due_ms)) => {
-                    let now_ms = wall_ms(&run.identity);
+                    let now_ms = wall_ms(&run.browser.identity);
                     if due_ms <= now_ms {
                         return Waited::Again;
                     }
                     let wall = std::time::UNIX_EPOCH + Duration::from_millis(due_ms);
-                    let instant = due_instant(run, run.identity.clock().now(), due_ms);
+                    let instant = due_instant(run, run.browser.identity.clock().now(), due_ms);
                     Some((wall, instant))
                 }
                 Ok(None) => None,
                 Err(error) => {
-                    tracing::error!(%error, run_id = %run.identity.id(), "the crawl's revisit schedule could not be read");
-                    end(run, admission, failed(&run.identity, &error)).await;
+                    tracing::error!(%error, run_id = %run.browser.identity.id(), "the crawl's revisit schedule could not be read");
+                    end(run, admission, failed(&run.browser.identity, &error)).await;
                     return Waited::Ended;
                 }
             }
@@ -2297,7 +2327,7 @@ async fn drained(
         if let Some(maint) = maintenance {
             let sweep_wake = due_instant(
                 run,
-                run.identity.clock().now(),
+                run.browser.identity.clock().now(),
                 maint.next_idle_sweep_at_ms(),
             );
             wake_at = Some(wake_at.map_or(sweep_wake, |w| w.min(sweep_wake)));
@@ -2306,7 +2336,7 @@ async fn drained(
             run,
             &[],
             resolved,
-            run.identity.clock().now(),
+            run.browser.identity.clock().now(),
             Room::None,
             &[],
             in_flight,
@@ -2331,7 +2361,7 @@ async fn drained(
         details: lost.details,
     };
     let retry_max = CrawlPolicy::of(resolved).retry_max;
-    let ended_at = run.identity.point_in_time();
+    let ended_at = run.browser.identity.point_in_time();
     // Its answer promises nothing outside (#2117): the Run's end, which
     // follows it, syncs, and so does a later call's refusal, as its own
     // write commits after the close.
@@ -2349,13 +2379,13 @@ async fn drained(
                 // next reads must see (ADR 0142), and memory missed it.
                 None => match state.spill().seal().await {
                     Ok(()) => return Waited::Again,
-                    Err(error) => failed(&run.identity, &error),
+                    Err(error) => failed(&run.browser.identity, &error),
                 },
             }
         }
         Err(error) => {
-            tracing::error!(%error, run_id = %run.identity.id(), "the crawl's work items could not be read");
-            failed(&run.identity, &error)
+            tracing::error!(%error, run_id = %run.browser.identity.id(), "the crawl's work items could not be read");
+            failed(&run.browser.identity, &error)
         }
     };
     end(run, admission, ending).await;
@@ -2384,19 +2414,19 @@ async fn waited(
     loop {
         tokio::select! {
             biased;
-            () = run.identity.owner().cancelled() => {
+            () = run.browser.identity.owner().cancelled() => {
                 admission.close().await;
                 release(run, state.stored()).await;
                 return Waited::Ended;
             }
-            reason = run.identity.stopping() => return Waited::Stop(reason),
+            reason = run.browser.identity.stopping() => return Waited::Stop(reason),
             reason = run.sink_failed() => return Waited::SinkFailed(reason),
             Some(event) = next_websub_event(websub.as_deref_mut()), if has_websub => {
                 handle_websub_event(run, state, websub.as_deref_mut(), event).await;
                 return Waited::Again;
             }
             () = run.end.let_finish(), if until_finish => return Waited::Again,
-            () = sleep_until(run.identity.clock(), wake_at), if wake_at.is_some() => return Waited::Again,
+            () = sleep_until(run.browser.identity.clock(), wake_at), if wake_at.is_some() => return Waited::Again,
             Some(server) = arrivals.joined.recv() => {
                 servers.push(Serving::joined(server));
                 return Waited::Again;
@@ -2432,7 +2462,10 @@ async fn when_idle(
     state: &mut RunState,
     continuous: bool,
 ) -> Result<Idle, StateError> {
-    if admission.ready_at(run.identity.clock().now()).is_some() {
+    if admission
+        .ready_at(run.browser.identity.clock().now())
+        .is_some()
+    {
         return Ok(Idle::Wait);
     }
     if key_new(state.stored(), admission, Unkeyed::Running).await? {
@@ -2442,7 +2475,10 @@ async fn when_idle(
     if continuous && !run.end.is_let_finish() {
         enqueue_due_revisits(run, admission, state).await?;
     }
-    if admission.ready_at(run.identity.clock().now()).is_some() {
+    if admission
+        .ready_at(run.browser.identity.clock().now())
+        .is_some()
+    {
         return Ok(Idle::Admit);
     }
     Ok(if state.any_pending().await? {
@@ -2455,7 +2491,7 @@ async fn when_idle(
 /// Converts a wall-clock due timestamp `due_ms` (ms since Unix epoch) into a
 /// monotonic [`Instant`] relative to `now_instant` and `run`'s wall clock.
 fn due_instant(run: &CrawlRun, now_instant: Instant, due_ms: u64) -> Instant {
-    let now_ms = wall_ms(&run.identity);
+    let now_ms = wall_ms(&run.browser.identity);
     now_instant + Duration::from_millis(due_ms.saturating_sub(now_ms))
 }
 
@@ -2467,7 +2503,11 @@ async fn enqueue_due_revisits(
     state: &mut RunState,
 ) -> Result<(), StateError> {
     let due = state
-        .due_revisits(None, wall_ms(&run.identity), revisit::DUE_WINDOW_LIMIT)
+        .due_revisits(
+            None,
+            wall_ms(&run.browser.identity),
+            revisit::DUE_WINDOW_LIMIT,
+        )
         .await?;
     for waiting in due {
         admission.enqueue(waiting);
@@ -2498,8 +2538,8 @@ async fn warn_domains_behind(
                     sessions: Vec::new(),
                     folder: None,
                 };
-                if let Err(error) = run.warnings.warn(warning).await {
-                    tracing::warn!(%error, run_id = %run.identity.id(), domain, "the warning of a domain falling behind its revisit schedule was not kept");
+                if let Err(error) = run.browser.warnings.warn(warning).await {
+                    tracing::warn!(%error, run_id = %run.browser.identity.id(), domain, "the warning of a domain falling behind its revisit schedule was not kept");
                 }
             }
         }
@@ -2557,13 +2597,13 @@ async fn settled(
     for attempt in &attempts {
         fetching
             .retire(
-                &run.identity,
+                &run.browser.identity,
                 state.pool(),
                 &servers[attempt.server].context,
             )
             .await;
     }
-    let now_ms = wall_ms(&run.identity);
+    let now_ms = wall_ms(&run.browser.identity);
     let stored = state.stored().clone();
     if run.has_warc() {
         return warc_settlement(
@@ -3130,7 +3170,7 @@ async fn completed(
     }
     if lastmod_generated {
         let _ = run
-            .warnings
+            .browser.warnings
             .warn_once_deferred(RunWarning {
                 code: LASTMOD_GENERATED.to_owned(),
                 message: "At least one sitemap file carried the same <lastmod> date on 90 % or more of its entries (at least 10 entries), so its dates were ignored as generated at build time.".to_owned(),
@@ -3174,7 +3214,7 @@ fn scored(
     let mut scores = Vec::with_capacity(ended.len());
     for mut attempt in ended {
         let mut chosen = attempt.sampled.take().map(|(sampled, weighed)| {
-            let unit = state.classify(&sampled, weighed, wall_ms(&run.identity));
+            let unit = state.classify(&sampled, weighed, wall_ms(&run.browser.identity));
             (sampled.label, sampled.domain_key, unit)
         });
         // A refusal of the transport drops its Label's choice on the
@@ -3200,15 +3240,15 @@ fn scored(
             .browser
             .engine
             .recordings()
-            .is_replaying(run.identity.id());
+            .is_replaying(run.browser.identity.id());
         let domain = if replaying {
             goodfetch_engine::admission::Ended::Done
         } else {
             domain_ending(
                 &attempt.answer,
                 attempt.document.as_ref(),
-                run.identity.clock().now(),
-                run.identity.clock().wall(),
+                run.browser.identity.clock().now(),
+                run.browser.identity.clock().wall(),
             )
         };
         if attempt.moved {
@@ -3229,7 +3269,7 @@ fn scored(
         // Session of its own, whose attempt's answer is its browser run's,
         // or a race's first request sent from one, unless its answer is
         // the attempt's (#2421).
-        let now = run.identity.clock().wall();
+        let now = run.browser.identity.clock().wall();
         let (changes, escalate_retry) =
             settle_sessions(state, &attempt, &waiting, effect, &read.pool, now);
         let resample_release = if attempt.refused {
@@ -3245,7 +3285,7 @@ fn scored(
                 &attempt.answer,
                 attempt
                     .handed_at
-                    .unwrap_or_else(|| run.identity.clock().wall()),
+                    .unwrap_or_else(|| run.browser.identity.clock().wall()),
                 read.longest_wait,
             )
         };
@@ -3338,7 +3378,7 @@ async fn returned(
             ..
         } = settling;
         if let Some(asked) = held {
-            let clock = run.identity.clock();
+            let clock = run.browser.identity.clock();
             if let Ok(wait) = asked.duration_since(clock.wall()) {
                 admission.refuse(&waiting.key, clock.now() + wait, asked);
             }
@@ -3347,12 +3387,12 @@ async fn returned(
             .ended(
                 &waiting.id,
                 &waiting.key,
-                run.identity.clock().now(),
+                run.browser.identity.clock().now(),
                 domain,
             )
             .await;
         if again == Again::Retried {
-            count_retry(&run.identity);
+            count_retry(&run.browser.identity);
         }
         if again.waits() {
             admission.enqueue(waiting);
@@ -3378,12 +3418,12 @@ async fn opened(
                 choices,
                 opening,
                 stored,
-                run.identity.owner().state_owner(),
+                run.browser.identity.owner().state_owner(),
             ),
         )),
         Err(error) => {
-            tracing::error!(%error, run_id = %run.identity.id(), "the crawl's admission could not open");
-            run.end(failed(&run.identity, &error)).await;
+            tracing::error!(%error, run_id = %run.browser.identity.id(), "the crawl's admission could not open");
+            run.end(failed(&run.browser.identity, &error)).await;
             None
         }
     }
@@ -3413,12 +3453,17 @@ async fn open(
         intake: arrivals.intake.clone(),
     };
     let stored = Stored::new(
-        run.state.clone(),
+        run.browser.state.clone(),
         within,
-        (admission.keys(), run.identity.clock()),
-        run.identity.metrics(),
+        (admission.keys(), run.browser.identity.clock()),
+        run.browser.identity.metrics(),
     )
-    .with_recorder(run.browser.engine.recordings().recorder(run.identity.id()));
+    .with_recorder(
+        run.browser
+            .engine
+            .recordings()
+            .recorder(run.browser.identity.id()),
+    );
     stored
         .fill_memory()
         .await
@@ -3437,7 +3482,7 @@ async fn open(
     }
     let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
     let (pool, opening) = stored
-        .open(run.entropy.fork().await, continuous)
+        .open(run.browser.entropy.fork().await, continuous)
         .await
         .map_err(|error| error.to_string())?;
     let pool = match Rotation::of(resolved) {
@@ -3525,8 +3570,8 @@ async fn warn_rotated(run: &CrawlRun, rotated: Rotated) {
         sessions: vec![rotated.session.0],
         folder: None,
     };
-    if let Err(error) = run.warnings.warn(warning).await {
-        tracing::warn!(%error, run_id = %run.identity.id(), "the warning of a Session rotating within a block was not kept");
+    if let Err(error) = run.browser.warnings.warn(warning).await {
+        tracing::warn!(%error, run_id = %run.browser.identity.id(), "the warning of a Session rotating within a block was not kept");
     }
 }
 
@@ -3619,7 +3664,7 @@ async fn admit(
     room: usize,
     pooled: &mut Pooled<'_>,
 ) -> Result<Vec<Drawn>, StateError> {
-    let now = run.identity.clock().now();
+    let now = run.browser.identity.clock().now();
     let mut ids = Vec::new();
     let mut keys = Vec::new();
     let mut drained = Vec::new();
@@ -3637,6 +3682,7 @@ async fn admit(
             continue;
         }
         match run
+            .browser
             .charging
             .charge_unjournaled(&mut charges, REQUESTS, 1)
             .await
@@ -3660,7 +3706,13 @@ async fn admit(
             .iter()
             .map(|(admitted, _)| admitted.id.clone())
             .collect();
-        let ran = end_unsent(&run.identity, pooled.state.stored(), admission, refused).await?;
+        let ran = end_unsent(
+            &run.browser.identity,
+            pooled.state.stored(),
+            admission,
+            refused,
+        )
+        .await?;
         pooled.state.changed(ran.answer);
         pooled
             .state
@@ -3704,7 +3756,7 @@ async fn leased_and_drawn(
     let drawing = drawing(run, pooled);
     pooled
         .state
-        .lease(&run.charging, charges, asked, &drawing)
+        .lease(&run.browser.charging, charges, asked, &drawing)
         .await
 }
 
@@ -3717,7 +3769,7 @@ fn http_admissions(run: &CrawlRun, room: usize, undrawn: usize) -> Vec<Permit> {
     } else {
         room.min(undrawn)
     };
-    std::iter::from_fn(|| run.governor.share().try_admit(WorkKind::Http))
+    std::iter::from_fn(|| run.browser.governor.share().try_admit(WorkKind::Http))
         .take(room)
         .collect()
 }
@@ -3755,18 +3807,21 @@ fn drawing<'a>(run: &'a CrawlRun, pooled: &Pooled<'a>) -> Drawing<'a> {
                 .handing
                 .site_preferences
                 .reads_robots_txt(goodfetch_fetch_tier::Request::CrawlRequest),
-        wall: (run.identity.clock().wall(), wall_ms(&run.identity)),
-        places: run.governor.share(),
+        wall: (
+            run.browser.identity.clock().wall(),
+            wall_ms(&run.browser.identity),
+        ),
+        places: run.browser.governor.share(),
     }
 }
 
 /// Writes what the gate changed into the run file.
 async fn journal(run: &CrawlRun, stored: &Stored, admission: &mut Admission) {
-    let clock = run.identity.clock();
+    let clock = run.browser.identity.clock();
     if let Some(journal) = admission.journal(clock.wall(), clock.now())
         && let Err(error) = stored.journal(journal).await
     {
-        tracing::warn!(%error, run_id = %run.identity.id(), "the crawl's per-domain queues were not journaled");
+        tracing::warn!(%error, run_id = %run.browser.identity.id(), "the crawl's per-domain queues were not journaled");
     }
 }
 
@@ -3860,7 +3915,7 @@ async fn queue_outcome(
         ..
     } = attempt;
     let (work_item, lease_epoch) = (leased.crawl_request.id.clone(), leased.lease_epoch);
-    let masks = run.keys.secrets().mask().masks().clone();
+    let masks = run.browser.keys.secrets().mask().masks().clone();
     let tries = leased.tries;
     let on = (run, file, policy);
     let failure = move |failure, why: &Why, retryable| {
@@ -3918,10 +3973,10 @@ async fn queue_outcome(
         Answer::Gone => Unsuccessful::Gone,
         Answer::Handled(handled) => {
             match lease.committing(
-                &run.state,
+                &run.browser.state,
                 &masks,
                 handled.records,
-                run.identity.point_in_time(),
+                run.browser.identity.point_in_time(),
             ) {
                 Ok(commit) => {
                     let warc_files =
@@ -3998,7 +4053,7 @@ async fn queue_outcome(
         work_item,
         lease_epoch,
         unsuccessful,
-        ended_at: run.identity.point_in_time(),
+        ended_at: run.browser.identity.point_in_time(),
     };
     queued(
         on,
@@ -4028,7 +4083,7 @@ async fn release_after_warc_failure(
         work_item: leased.crawl_request.id.clone(),
         lease_epoch: leased.lease_epoch,
         unsuccessful: Unsuccessful::Released,
-        ended_at: on.0.identity.point_in_time(),
+        ended_at: on.0.browser.identity.point_in_time(),
     };
     queued(
         on,
@@ -4179,10 +4234,10 @@ impl QueuedOutcome {
                     if let Err(CommitError::RunState(error)) =
                         lease.committed(Err(error.run_file()))
                     {
-                        tracing::warn!(%error, run_id = %run.identity.id(), "an attempt's outcome was not committed");
+                        tracing::warn!(%error, run_id = %run.browser.identity.id(), "an attempt's outcome was not committed");
                     }
                 } else {
-                    tracing::warn!(%error, run_id = %run.identity.id(), "an attempt's outcome was not committed");
+                    tracing::warn!(%error, run_id = %run.browser.identity.id(), "an attempt's outcome was not committed");
                 }
                 let lost = outcome_lost((&run, stored), policy, &leased, &cause).await;
                 lease.release();
@@ -4221,14 +4276,14 @@ impl QueuedOutcome {
                     .expect("invariant: a commit written is committed");
                 lease.release();
                 crate::enqueue::links::mark_suspected(
-                    &run.trace,
+                    &run.browser.trace,
                     &leased.crawl_request.id,
                     &committed.suspected,
                 )
                 .await;
                 goodfetch_engine::key_value_store::forget_files(
-                    &run.identity,
-                    &run.state,
+                    &run.browser.identity,
+                    &run.browser.state,
                     committed.files,
                 )
                 .await;
@@ -4253,12 +4308,12 @@ impl QueuedOutcome {
                 lease.release();
                 if ended {
                     if let Some(code) = recorded {
-                        record_outcome(&run.identity, &code);
+                        record_outcome(&run.browser.identity, &code);
                     }
                     finished.again = again;
                     finished.revisit = revisit;
                 } else {
-                    tracing::debug!(run_id = %run.identity.id(), work_item = %leased.crawl_request.id, "an attempt past its lease commits nothing");
+                    tracing::debug!(run_id = %run.browser.identity.id(), work_item = %leased.crawl_request.id, "an attempt past its lease commits nothing");
                 }
             }
             attempt_outcome::Ended::SitemapRead {
@@ -4282,7 +4337,7 @@ impl QueuedOutcome {
                     finished.lastmod_generated = lastmod_generated;
                     finished.discovered_hub = discovered_hub;
                 } else {
-                    tracing::debug!(run_id = %run.identity.id(), work_item = %leased.crawl_request.id, "a sitemap's fetch past its lease reads nothing");
+                    tracing::debug!(run_id = %run.browser.identity.id(), work_item = %leased.crawl_request.id, "a sitemap's fetch past its lease reads nothing");
                 }
             }
         }
@@ -4304,14 +4359,14 @@ async fn outcome_lost(
 ) -> Ran<(Again, Changed)> {
     let lost = AttemptFailure::outcome_not_written(cause);
     let (why, retryable) = (lost.why().clone(), lost.retryable);
-    let masks = run.keys.secrets().mask().masks().clone();
+    let masks = run.browser.keys.secrets().mask().masks().clone();
     let kept = kept_failure(&masks, lost.code, &lost.message, lost.details);
     let unsuccessful = retried_or_failed(policy, leased.tries, kept, &why, retryable);
     let ended = stored
         .end_lost(
             leased.attempt_key().owned(),
             unsuccessful,
-            run.identity.point_in_time(),
+            run.browser.identity.point_in_time(),
         )
         .await;
     let Ran {
@@ -4320,7 +4375,7 @@ async fn outcome_lost(
     } = match ended {
         Ok(ran) => ran,
         Err(error) => {
-            tracing::warn!(%error, run_id = %run.identity.id(), work_item = %leased.crawl_request.id, "an attempt whose outcome was not committed was not ended: its work item stays leased until the crawl's finish");
+            tracing::warn!(%error, run_id = %run.browser.identity.id(), work_item = %leased.crawl_request.id, "an attempt whose outcome was not committed was not ended: its work item stays leased until the crawl's finish");
             // No job ran: its work item stays leased, out of every read.
             let (answer, commits) = ((Again::Not, Changed::default()), stored.commits());
             return Ran { answer, commits };
@@ -4333,7 +4388,7 @@ async fn outcome_lost(
             again,
         } => {
             if let Some(code) = recorded {
-                record_outcome(&run.identity, &code);
+                record_outcome(&run.browser.identity, &code);
             }
             again
         }
@@ -4372,6 +4427,6 @@ fn refused(reason: SkipReason) -> Unsuccessful {
 /// Returns the leased work items to pending, without counting them.
 async fn release(run: &CrawlRun, stored: &Stored) {
     if let Err(error) = stored.release().await {
-        tracing::warn!(%error, run_id = %run.identity.id(), "the crawl's leases were not released");
+        tracing::warn!(%error, run_id = %run.browser.identity.id(), "the crawl's leases were not released");
     }
 }

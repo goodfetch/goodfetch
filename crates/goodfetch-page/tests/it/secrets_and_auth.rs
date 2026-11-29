@@ -781,7 +781,7 @@ fn http_credentials_answers_basic_and_digest_on_listed_domain_only() {
     });
 }
 
-/// Covers: story:5-86, setting:session.http_credentials, error:setting_locked
+/// Covers: story:4-54, story:5-86, setting:session.http_credentials, error:setting_locked
 #[test]
 fn model_surface_setting_http_credentials_gets_setting_locked() {
     let home = tempfile::tempdir().unwrap();
@@ -1127,5 +1127,498 @@ fn http_credentials_validates_registrable_domains_and_refuses_tls_exception_and_
             );
             ended.unwrap();
         });
+    }
+}
+
+/// Scripted browser for `http_credentials` navigation tests: every
+/// `Page.navigate` raises `Fetch.authRequired`, then either completes the
+/// navigation (echoing `Authorization: Basic <base64>` in the request and
+/// response headers) when `ProvideCredentials` is answered, or aborts with
+/// `Network.loadingFailed` when `CancelAuth` is answered.
+async fn scripted_auth_navigation_browser(
+    mut launched: ScriptedBrowsers,
+    observed: Observed,
+    fetch_auth_enabled: Arc<Mutex<bool>>,
+) {
+    let Some(pipe) = launched.next().await else {
+        return;
+    };
+    let mut wire = Wire::pipe(pipe);
+    let mut page = Page::blank();
+    let mut session_id = String::new();
+    let mut frame_id = String::new();
+    let mut nav_seq: u64 = 0;
+    let mut pending: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+
+    while let Some(text) = wire.next().await {
+        let command: Value = serde_json::from_str(&text).expect("a command is JSON");
+        let method = command["method"].as_str().expect("it names its method");
+        if method == "Fetch.enable"
+            && command["params"]["handleAuthRequests"].as_bool() == Some(true)
+        {
+            *fetch_auth_enabled.lock().unwrap() = true;
+        }
+        if method == "Fetch.continueWithAuth" {
+            observed
+                .auth_answers
+                .lock()
+                .unwrap()
+                .push(command["params"].clone());
+        }
+        let mut answer = match answered(method, &command["params"], &mut page) {
+            Ok((result, _)) => {
+                if method == "Target.attachToTarget"
+                    && let Some(id) = result["sessionId"].as_str()
+                {
+                    id.clone_into(&mut session_id);
+                }
+                if method == "Page.getFrameTree"
+                    && let Some(id) = result["frameTree"]["frame"]["id"].as_str()
+                {
+                    id.clone_into(&mut frame_id);
+                }
+                json!({ "result": result })
+            }
+            Err(error) => json!({ "error": error }),
+        };
+        answer["id"] = command["id"].clone();
+        if let Some(session) = command.get("sessionId") {
+            answer["sessionId"] = session.clone();
+        }
+        if !wire.send(answer.to_string()).await || method == "Browser.close" {
+            return;
+        }
+
+        if method == "Page.navigate"
+            && let Some(url) = command["params"]["url"].as_str()
+            && let Some(session) = command.get("sessionId").and_then(Value::as_str)
+        {
+            nav_seq += 1;
+            let req_id = format!("auth-nav-{nav_seq}");
+            let loader_id = answer["result"]["loaderId"]
+                .as_str()
+                .unwrap_or("auth-loader")
+                .to_owned();
+            let fid = answer["result"]["frameId"]
+                .as_str()
+                .unwrap_or(&frame_id)
+                .to_owned();
+            pending.insert(req_id.clone(), (url.to_owned(), fid.clone(), loader_id));
+            let challenge = json!({
+                "method": "Fetch.authRequired",
+                "sessionId": session,
+                "params": {
+                    "requestId": req_id,
+                    "request": {
+                        "url": url,
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "VeryHigh",
+                        "referrerPolicy": "strict-origin-when-cross-origin",
+                    },
+                    "frameId": fid,
+                    "resourceType": "Document",
+                    "authChallenge": {
+                        "source": "Server",
+                        "origin": url,
+                        "scheme": "Basic",
+                        "realm": "Restricted",
+                    }
+                }
+            });
+            if !wire.send(challenge.to_string()).await {
+                return;
+            }
+        } else if method == "Fetch.continueWithAuth"
+            && let Some(req_id) = command["params"]["requestId"].as_str()
+            && let Some((url, fid, loader_id)) = pending.remove(req_id)
+        {
+            let response = command["params"]["authChallengeResponse"]["response"]
+                .as_str()
+                .unwrap_or("");
+            let session = command
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or(&session_id);
+            if response == "CancelAuth" {
+                let failed = json!({
+                    "method": "Network.loadingFailed",
+                    "sessionId": session,
+                    "params": {
+                        "requestId": loader_id,
+                        "timestamp": 1.0,
+                        "type": "Document",
+                        "errorText": "net::ERR_ABORTED",
+                        "canceled": true,
+                    }
+                });
+                if !wire.send(failed.to_string()).await {
+                    return;
+                }
+            } else {
+                let auth_header = if response == "ProvideCredentials" {
+                    let user = command["params"]["authChallengeResponse"]["username"]
+                        .as_str()
+                        .unwrap_or("");
+                    let pass = command["params"]["authChallengeResponse"]["password"]
+                        .as_str()
+                        .unwrap_or("");
+                    let encoded = data_encoding::BASE64.encode(format!("{user}:{pass}").as_bytes());
+                    Some(format!("Basic {encoded}"))
+                } else {
+                    None
+                };
+                let status = if auth_header.is_some() { 200 } else { 401 };
+                let mut req_headers = serde_json::Map::new();
+                let mut resp_headers = serde_json::Map::new();
+                resp_headers.insert("content-type".to_owned(), json!("text/html"));
+                if let Some(header) = auth_header {
+                    req_headers.insert("Authorization".to_owned(), json!(header));
+                    resp_headers.insert("x-echo-authorization".to_owned(), json!(header));
+                }
+                let events = [
+                    json!({
+                        "method": "Network.requestWillBeSent",
+                        "sessionId": session,
+                        "params": {
+                            "requestId": loader_id,
+                            "loaderId": loader_id,
+                            "documentURL": url,
+                            "request": {
+                                "url": url,
+                                "method": "GET",
+                                "headers": req_headers,
+                                "initialPriority": "VeryHigh",
+                                "referrerPolicy": "strict-origin-when-cross-origin",
+                            },
+                            "timestamp": 0.9,
+                            "wallTime": 0.9,
+                            "initiator": { "type": "other" },
+                            "type": "Document",
+                            "frameId": fid,
+                        }
+                    }),
+                    json!({
+                        "method": "Network.responseReceived",
+                        "sessionId": session,
+                        "params": {
+                            "requestId": loader_id,
+                            "loaderId": loader_id,
+                            "timestamp": 1.0,
+                            "type": "Document",
+                            "hasExtraInfo": false,
+                            "frameId": fid,
+                            "response": {
+                                "url": url,
+                                "status": status,
+                                "statusText": if status == 200 { "OK" } else { "Unauthorized" },
+                                "headers": resp_headers,
+                                "mimeType": "text/html",
+                                "charset": "utf-8",
+                                "connectionReused": false,
+                                "connectionId": 1,
+                                "encodedDataLength": 128,
+                                "securityState": if url.starts_with("https:") { "secure" } else { "insecure" },
+                            }
+                        }
+                    }),
+                    json!({
+                        "method": "Page.frameNavigated",
+                        "sessionId": session,
+                        "params": {
+                            "frame": {
+                                "id": fid,
+                                "loaderId": loader_id,
+                                "url": url,
+                                "domainAndRegistry": "auth.test",
+                                "securityOrigin": url,
+                                "mimeType": "text/html",
+                                "secureContextType": "Secure",
+                                "crossOriginIsolatedContextType": "NotIsolated",
+                                "gatedAPIFeatures": [],
+                            },
+                            "type": "Navigation",
+                        }
+                    }),
+                    json!({
+                        "method": "Page.lifecycleEvent",
+                        "sessionId": session,
+                        "params": {
+                            "frameId": fid,
+                            "loaderId": loader_id,
+                            "name": "load",
+                            "timestamp": 1.1,
+                        }
+                    }),
+                ];
+                for event in events {
+                    if !wire.send(event.to_string()).await {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `session.http_credentials` answers a challenge on a listed HTTPS domain,
+/// refuses a challenge on a listed domain over plain `http:` with
+/// `secret_input_refused` (`reason: "plain_http"`), leaves an unlisted domain
+/// unanswered (`Default`), masks the Basic `Authorization` base64 encoding in
+/// every output (canary in `HttpAuthenticationPassword`), and sends no
+/// `Fetch.enable` when `session.http_credentials` is unset (ADR 0092, issue 657).
+///
+/// Covers: story:4-54, setting:session.http_credentials, error:secret_input_refused
+#[test]
+fn http_credentials_requires_https_masks_basic_header_and_skips_fetch_when_unset() {
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let password = canaries
+        .plant(SecretKind::HttpAuthenticationPassword)
+        .value()
+        .to_owned();
+    let basic_b64 = data_encoding::BASE64.encode(format!("alice:{password}").as_bytes());
+    let (subscriber, captured_logs) = goodfetch_test_support::capturing(&[
+        ("goodfetch_page", tracing::Level::DEBUG),
+        ("goodfetch_engine", tracing::Level::DEBUG),
+    ]);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // 1. Session with `session.http_credentials`: HTTPS loads, plain HTTP fails
+    // with `secret_input_refused` (`plain_http`), unlisted domain gets `Default`,
+    // and Basic base64 is masked in every output.
+    let (https_result, plain_http_error, unlisted_result, answers) = {
+        let (launcher, browsers) = Launcher::scripted(None);
+        let engine = engine(Metrics::none(), launcher);
+        let observed = Observed::default();
+        let fetch_enabled = Arc::new(Mutex::new(false));
+        let password_env = password.clone();
+        runtime().block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut client = RpcClient::connect(&dialer, "rust").await;
+                client
+                    .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                    .await;
+                let session = client
+                    .call(
+                        "run.new_session",
+                        &json!({
+                            "run_id": RUN,
+                            "settings": {
+                                "session.http_credentials": [{
+                                    "username": "alice",
+                                    "password": "env:GF_TEST_HTTP_PW",
+                                    "domains": ["auth.test"],
+                                }]
+                            }
+                        }),
+                    )
+                    .await;
+                let page = client
+                    .call(
+                        "session.new_page",
+                        &json!({ "session_id": session["session_id"] }),
+                    )
+                    .await;
+                let page_id = page["page_id"].as_str().unwrap().to_owned();
+
+                // Positive control: listed HTTPS domain loads.
+                let https_result = client
+                    .call(
+                        "page.goto",
+                        &json!({ "page_id": page_id, "url": "https://auth.test/basic" }),
+                    )
+                    .await;
+
+                // Plain HTTP on listed domain fails with `secret_input_refused` (`plain_http`).
+                let plain_id = client
+                    .start(
+                        "page.goto",
+                        &json!({ "page_id": page_id, "url": "http://auth.test/plain" }),
+                    )
+                    .await;
+                let plain_http_error = client.answer(plain_id).await;
+
+                // Unlisted domain is not answered (`Default`, loads 401).
+                let unlisted_result = client
+                    .call(
+                        "page.goto",
+                        &json!({ "page_id": page_id, "url": "https://unlisted.test/basic" }),
+                    )
+                    .await;
+
+                client.call("run.finish", &json!({ "run_id": RUN })).await;
+                client.close().await;
+                (
+                    https_result,
+                    plain_http_error,
+                    unlisted_result,
+                    observed.auth_answers.lock().unwrap().clone(),
+                )
+            };
+            let mut deps = Dependencies {
+                clock: Clock::paused(SystemTime::UNIX_EPOCH),
+                ..dependencies(env.home())
+            };
+            deps.environment
+                .insert("GF_TEST_HTTP_PW".into(), password_env.into());
+            let (ended, (), out) = tokio::join!(
+                engine.run_attached(transport::Network::InMemory(network), deps),
+                scripted_auth_navigation_browser(browsers, observed.clone(), fetch_enabled),
+                driver,
+            );
+            ended.unwrap();
+            out
+        })
+    };
+
+    assert_eq!(
+        https_result["response"]["status"],
+        json!(200),
+        "{https_result}"
+    );
+    assert_eq!(
+        plain_http_error["error"]["data"]["code"],
+        json!("secret_input_refused"),
+        "{plain_http_error}"
+    );
+    assert_eq!(
+        plain_http_error["error"]["data"]["reason"],
+        json!("plain_http"),
+        "{plain_http_error}"
+    );
+    assert_eq!(
+        plain_http_error["error"]["data"]["placeholder"],
+        json!("session.http_credentials"),
+        "{plain_http_error}"
+    );
+    assert_eq!(
+        plain_http_error["error"]["data"]["domain"],
+        json!("auth.test"),
+        "{plain_http_error}"
+    );
+    assert_eq!(
+        unlisted_result["response"]["status"],
+        json!(401),
+        "{unlisted_result}"
+    );
+    assert_eq!(
+        https_result["response"]["headers"]["x-echo-authorization"],
+        json!("Basic %session.http_credentials%"),
+        "{https_result}"
+    );
+
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(
+        answers[0]["authChallengeResponse"]["response"],
+        json!("ProvideCredentials")
+    );
+    assert_eq!(
+        answers[1]["authChallengeResponse"]["response"],
+        json!("CancelAuth")
+    );
+    assert!(
+        answers[1]["authChallengeResponse"]
+            .get("password")
+            .is_none()
+    );
+    assert_eq!(
+        answers[2]["authChallengeResponse"]["response"],
+        json!("Default")
+    );
+    assert!(
+        answers[2]["authChallengeResponse"]
+            .get("password")
+            .is_none()
+    );
+
+    // Verify Basic header's base64 form and password are masked everywhere.
+    let https_text = https_result.to_string();
+    let plain_text = plain_http_error.to_string();
+    let logs = captured_logs.written();
+    assert!(
+        !https_text.contains(&basic_b64),
+        "Basic base64 leaked in goto result: {https_text}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&logs).contains(&basic_b64),
+        "Basic base64 leaked in logs"
+    );
+    let leaks: Vec<String> = canaries
+        .leaks(&[
+            Output::Path(env.home()),
+            Output::Bytes {
+                name: "https_result",
+                bytes: https_text.as_bytes(),
+            },
+            Output::Bytes {
+                name: "plain_http_error",
+                bytes: plain_text.as_bytes(),
+            },
+            Output::Bytes {
+                name: "logs",
+                bytes: &logs,
+            },
+        ])
+        .unwrap()
+        .into_iter()
+        .map(|hit| format!("{:?} in {}", hit.encoding, hit.output))
+        .collect();
+    assert!(leaks.is_empty(), "HTTP auth canary leaked: {leaks:?}");
+
+    // 2. Shared path C5.fetch_messages_no_rule: Session without
+    // `session.http_credentials` (and no relay/proxy auth) does not enable
+    // `Fetch.enable` auth handling (`handleAuthRequests`).
+    {
+        let home = tempfile::tempdir().unwrap();
+        let (launcher, browsers) = Launcher::scripted(None);
+        let engine = engine(Metrics::none(), launcher);
+        let observed = Observed::default();
+        let fetch_auth_enabled = Arc::new(Mutex::new(false));
+        runtime().block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut client = RpcClient::connect(&dialer, "rust").await;
+                client
+                    .call(
+                        "run.start",
+                        &json!({ "run_id": RUN, "settings": { "security.raw_cdp_egress_proxy": false } }),
+                    )
+                    .await;
+                let session = client
+                    .call(
+                        "run.new_session",
+                        &json!({ "run_id": RUN, "settings": {} }),
+                    )
+                    .await;
+                client
+                    .call(
+                        "session.new_page",
+                        &json!({ "session_id": session["session_id"] }),
+                    )
+                    .await;
+                client.call("run.finish", &json!({ "run_id": RUN })).await;
+                client.close().await;
+            };
+            let deps = Dependencies {
+                clock: Clock::paused(SystemTime::UNIX_EPOCH),
+                ..dependencies(home.path())
+            };
+            let (ended, (), ()) = tokio::join!(
+                engine.run_attached(transport::Network::InMemory(network), deps),
+                scripted_auth_navigation_browser(
+                    browsers,
+                    observed.clone(),
+                    Arc::clone(&fetch_auth_enabled)
+                ),
+                driver,
+            );
+            ended.unwrap();
+        });
+        assert!(
+            !*fetch_auth_enabled.lock().unwrap(),
+            "Session without session.http_credentials must not enable Fetch handleAuthRequests"
+        );
     }
 }

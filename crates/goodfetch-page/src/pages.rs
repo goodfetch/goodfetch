@@ -529,9 +529,10 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             Handler::new(
                 &PAGE_ON,
                 move |params: PageOnParams, context: CallContext| {
+                    let for_model = context.surface().acts_for_model();
                     let listened = listening
                         .events(&params.page_id)
-                        .map(|events| events.listen(params.event));
+                        .map(|events| events.listen(params.event, for_model));
                     async move {
                         listened?.serve(context.stream()).await?;
                         Ok::<PageOnEnded, CallError>(PageOnEnded {})
@@ -543,10 +544,16 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
         .with_handler(Handler::new(
             &PAGE_WAIT_FOR_REQUEST_FINISHED,
             move |params: WaitForRequestFinishedParams, context: CallContext| {
+                let for_model = context.surface().acts_for_model();
                 let armed = waiting.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_request_finished(pattern, context.form(), deadline))
+                    Ok(events.wait_for_request_finished(
+                        pattern,
+                        context.form(),
+                        deadline,
+                        for_model,
+                    ))
                 });
                 let pages = finishing.clone();
                 in_call(
@@ -563,16 +570,23 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                     Ok((events, deadline))
                 });
                 let (form, pages) = (context.form(), reading_pages.clone());
+                let for_model = context.surface().acts_for_model();
                 // A body the engine kept reads from the Run's folder, even on
                 // a crashed page (ADR 0085); any other read is a call on the
                 // page, as its waits are: a page that ends under it raises
-                // what ended it.
+                // what ended it. A Client acting for a model still waits until
+                // any Human pause on the page ends (ADR 0092).
                 async move {
                     let (events, deadline) = read?;
-                    if let Some(kept) = events.kept(&params.request_id) {
+                    if !for_model && let Some(kept) = events.kept(&params.request_id) {
                         return kept;
                     }
-                    let body = Box::pin(events.body(&params.request_id, form, deadline));
+                    let body = Box::pin(async move {
+                        if let Some(kept) = events.kept(&params.request_id) {
+                            return kept;
+                        }
+                        events.body(&params.request_id, form, deadline).await
+                    });
                     pages.waited(&params.page_id, body, &context).await
                 }
             },
@@ -2101,6 +2115,11 @@ impl Pages {
             placeholders: placeholders.as_ref(),
         };
         page.sending(PAGE_REQUEST.name).await?;
+        if context.surface().acts_for_model() {
+            page.life
+                .call(PageEvent::ModelRead, async { Ok(()) })
+                .await?;
+        }
         // A cancelled call closes the engine's page as it drops.
         // A command its lease check withheld ends the page (P31).
         let engine_page = self
@@ -2206,7 +2225,7 @@ impl Pages {
         let returns = page
             .life
             .call(
-                PageEvent::Read,
+                PageEvent::read(context.surface().acts_for_model()),
                 page_reads::evaluate(&CdpPage::of(&page.driver), expression, world, operation),
             )
             .await?;
@@ -2234,7 +2253,13 @@ impl Pages {
         let scripts = page.owner.init_scripts();
         let pending = pending.unwrap_or_else(|| scripts.begin());
         let registering = scripts.register(source, pending, &params.page_id);
-        let registered = page.life.call(PageEvent::Read, registering).await?;
+        let registered = page
+            .life
+            .call(
+                PageEvent::read(context.surface().acts_for_model()),
+                registering,
+            )
+            .await?;
         page.injections
             .mark(
                 &page.run.trace,
@@ -2646,9 +2671,10 @@ impl Pages {
         let (page, _) = self.open(&params.page_id, deadline, context).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let cdp = CdpPage::of(&page.driver);
+        let for_model = context.is_some_and(|ctx| ctx.surface().acts_for_model());
         let document = page
             .life
-            .call(PageEvent::Read, page_reads::document(&cdp))
+            .call(PageEvent::read(for_model), page_reads::document(&cdp))
             .await?;
         let request = params.formats;
         let (_, session) = self.sessions.own_settings(&page.session)?;
@@ -2714,9 +2740,10 @@ impl Pages {
             })?;
         }
         let declared = goodfetch_extractor::fields::Fields::of(&params.fields, work);
+        let read_event = PageEvent::read(context.surface().acts_for_model());
         let reading = page
             .life
-            .call(PageEvent::Read, page.owner.reads(CdpPage::of(&page.driver)))
+            .call(read_event, page.owner.reads(CdpPage::of(&page.driver)))
             .await?
             .counting(Row::PageFieldReadCommands);
         // A document replaced under the read is read once more in the next
@@ -2726,7 +2753,7 @@ impl Pages {
             answer = page
                 .life
                 .call(
-                    PageEvent::Read,
+                    read_event,
                     reading.in_page(
                         fields::READ,
                         fields::argument(&params.fields),

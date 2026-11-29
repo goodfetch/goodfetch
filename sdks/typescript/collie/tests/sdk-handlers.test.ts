@@ -5,11 +5,11 @@
 // stack), cancelling on `$/cancel`, and running under the incoming request's
 // `_meta` Trace context so child spans nest under the engine's.
 import {
-  ExtractHandler,
   SettingInvalidError,
   ValueInvalidError,
-  type ExtractContentParams,
-  type ExtractContentResult,
+  type ExtractHandler,
+  type NotificationHandler,
+  type ProxyHandler,
 } from "@goodfetch/collie";
 import { connectOver } from "@goodfetch/collie/testing";
 import { type Transport } from "@goodfetch/collie-client/runtime";
@@ -111,29 +111,12 @@ function helloResult(): Record<string, unknown> {
   };
 }
 
-class CustomExtractor extends ExtractHandler {
-  readonly #fn: (
-    params: ExtractContentParams,
-    options?: { readonly signal?: AbortSignal },
-  ) => Promise<ExtractContentResult>;
-
-  constructor(
-    fn: (
-      params: ExtractContentParams,
-      options?: { readonly signal?: AbortSignal },
-    ) => Promise<ExtractContentResult>,
-  ) {
-    super();
-    this.#fn = fn;
-  }
-
-  override content(
-    params: ExtractContentParams,
-    options?: { readonly signal?: AbortSignal },
-  ): Promise<ExtractContentResult> {
-    return this.#fn(params, options);
-  }
-}
+const dummyExtractor: ExtractHandler = () => ({
+  title: "",
+  text: "",
+  markdown: "",
+  metadata: {},
+});
 
 beforeAll(() => {
   context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
@@ -154,8 +137,9 @@ describe("SDK handlers in TypeScript", () => {
     }> = [];
     let aborted = false;
     let releaseBlocked: (() => void) | undefined;
+    const programMarker = "visible-in-ts-program";
 
-    const extractor = new CustomExtractor(async (params, options) => {
+    const extractor: ExtractHandler = async (params, options) => {
       const span = trace.getSpanContext(context.active());
       seenTrace.push({
         traceId: span?.traceId,
@@ -171,7 +155,7 @@ describe("SDK handlers in TypeScript", () => {
       if (params.url.includes("slow")) {
         await new Promise<void>((resolve) => {
           releaseBlocked = resolve;
-          options?.signal?.addEventListener(
+          options.signal?.addEventListener(
             "abort",
             () => {
               aborted = true;
@@ -184,23 +168,43 @@ describe("SDK handlers in TypeScript", () => {
       }
       return {
         title: "Article",
-        text: `text:${params.html}`,
+        text: `text:${params.html}:${programMarker}`,
         markdown: `# ${params.html}`,
         metadata: { source_kind: "sdk" },
       };
+    };
+
+    // Sync-returning ProxyHandler and void-returning NotificationHandler run on
+    // the program's event loop and translate camelCase/snake_case on the wire.
+    const proxyProvider: ProxyHandler = (request) => ({
+      server: `http://proxy.test:8080/${request.sessionId}`,
+      username: programMarker,
     });
+    const deliveredEvents: string[] = [];
+    const notificationChannel: NotificationHandler = (request) => {
+      if (request.eventId === "evt-boom") {
+        throw new Error("smtp down");
+      }
+      deliveredEvents.push(`${request.eventId}:${request.text}`);
+    };
 
     const connecting = connectOver(peer.transport, {
       extractors: { custom: extractor },
+      proxyProviders: { corp: proxyProvider },
+      notificationChannels: { ops: notificationChannel },
     });
 
     const hello = await peer.nextFromClient();
     expect(hello.method).toBe("hello");
-    expect(hello.params?.["handlers"]).toEqual({ extract: ["custom"] });
+    expect(hello.params?.["handlers"]).toEqual({
+      extract: ["custom"],
+      notification: ["ops"],
+      proxy: ["corp"],
+    });
     peer.sendFromEngine({ id: hello.id, result: helloResult() });
     const collie = await connecting;
 
-    // 1. Happy path + incoming W3C Trace context (_meta).
+    // 1. Happy path + incoming W3C Trace context (_meta) + program variable visibility.
     peer.sendFromEngine({
       id: 101,
       method: "extract.content",
@@ -218,7 +222,7 @@ describe("SDK handlers in TypeScript", () => {
     expect(okReply.id).toBe(101);
     expect(okReply.result).toEqual({
       title: "Article",
-      text: "text:<p>hello</p>",
+      text: `text:<p>hello</p>:${programMarker}`,
       markdown: "# <p>hello</p>",
       metadata: { source_kind: "sdk" },
     });
@@ -227,6 +231,87 @@ describe("SDK handlers in TypeScript", () => {
       spanId: "00f067aa0ba902b7",
       tracestate: "vendor=ok",
     });
+
+    // 1b. Proxy provider sync-returning handler translates session_id <-> sessionId.
+    peer.sendFromEngine({
+      id: 105,
+      method: "proxy.acquire",
+      params: {
+        session_id: "sess-1",
+        domain: "example.test",
+        handler: "corp",
+      },
+    });
+    const proxyReply = await peer.nextFromClient();
+    expect(proxyReply.id).toBe(105);
+    expect(proxyReply.result).toEqual({
+      server: "http://proxy.test:8080/sess-1",
+      username: programMarker,
+    });
+
+    // 1c. Notification channel returning void replies { delivered: true }.
+    peer.sendFromEngine({
+      id: 106,
+      method: "notification.send",
+      params: {
+        event_id: "evt-1",
+        event: "run_failed",
+        text: "Run stopped",
+        handler: "ops",
+      },
+    });
+    const notifReply = await peer.nextFromClient();
+    expect(notifReply.id).toBe(106);
+    expect(notifReply.result).toEqual({ delivered: true });
+    expect(deliveredEvents).toEqual(["evt-1:Run stopped"]);
+
+    // 1d. Notification handler failure includes required channel & event_id details,
+    // and missing handler emits schema-matching unavailable details.
+    peer.sendFromEngine({
+      id: 107,
+      method: "notification.send",
+      params: {
+        event_id: "evt-boom",
+        event: "run_failed",
+        text: "Run stopped",
+        handler: "ops",
+      },
+    });
+    const notifBoomReply = await peer.nextFromClient();
+    expect(notifBoomReply.id).toBe(107);
+    expect(notifBoomReply.error?.data?.["code"]).toBe("notification_handler_failed");
+    expect(notifBoomReply.error?.data?.["channel"]).toBe("ops");
+    expect(notifBoomReply.error?.data?.["event_id"]).toBe("evt-boom");
+    expect(notifBoomReply.error?.data?.["exception_type"]).toBe("Error");
+
+    peer.sendFromEngine({
+      id: 108,
+      method: "notification.send",
+      params: {
+        event_id: "evt-missing",
+        event: "run_failed",
+        text: "Run stopped",
+        handler: "missing-chan",
+      },
+    });
+    const notifMissingReply = await peer.nextFromClient();
+    expect(notifMissingReply.id).toBe(108);
+    expect(notifMissingReply.error?.data?.["code"]).toBe("notification_channel_unavailable");
+    expect(notifMissingReply.error?.data?.["channel"]).toBe("missing-chan");
+
+    peer.sendFromEngine({
+      id: 109,
+      method: "proxy.acquire",
+      params: {
+        session_id: "sess-missing",
+        handler: "missing-proxy",
+      },
+    });
+    const proxyMissingReply = await peer.nextFromClient();
+    expect(proxyMissingReply.id).toBe(109);
+    expect(proxyMissingReply.error?.data?.["code"]).toBe("proxy_provider_unavailable");
+    expect(proxyMissingReply.error?.data?.["provider"]).toBe("missing-proxy");
+    expect(proxyMissingReply.error?.data?.["failure"]).toBe("unrecognized");
 
     // 2. GoodfetchError keeps its code.
     peer.sendFromEngine({
@@ -287,15 +372,9 @@ describe("SDK handlers in TypeScript", () => {
   // Covers: story:7-72, error:setting_invalid
   test("fails connect() with setting_invalid when the engine refuses ambiguous or clashing handlers", async () => {
     const peer = scriptedTransport();
-    const dummy = new CustomExtractor(async () => ({
-      title: "",
-      text: "",
-      markdown: "",
-      metadata: {},
-    }));
 
     const connecting = connectOver(peer.transport, {
-      extractors: { first: dummy, second: dummy },
+      extractors: { first: dummyExtractor, second: dummyExtractor },
     });
 
     const hello = await peer.nextFromClient();

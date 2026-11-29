@@ -41,6 +41,11 @@ pub struct NotificationSendParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub link: Option<String>,
+    /// The registered SDK handler's name when routed to a Client's SDK
+    /// handler; absent for a process Plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub handler: Option<String>,
 }
 
 /// What a Notification channel Plugin or SDK handler answers to
@@ -63,6 +68,28 @@ pub struct NotificationHandlerFailedDetails {
     /// The event ID of the Notification that was being sent.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub event_id: String,
+    // ADR 0104 gives every `<kind>_handler_failed` details struct flat
+    // `handler` and exception fields alongside its kind-specific keys.
+    // jscpd:ignore-start
+    /// The SDK handler's name when an SDK handler failed; absent for a
+    /// process Plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub handler: Option<String>,
+    /// The exception's type name when an SDK handler raised; `BoxError` or
+    /// `panic` from Rust (ADR 0109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub exception_type: Option<String>,
+    /// The exception's message when an SDK handler raised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub exception_message: Option<String>,
+    /// The stack trace frames in the program's code; empty from Rust.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub exception_stack: Option<String>,
+    // jscpd:ignore-end
 }
 
 /// What `notification_channel_unavailable` details.
@@ -105,6 +132,11 @@ pub const NOTIFICATION_CHANNEL: PluginKind = PluginKind {
         result: schema_of::<NotificationSendResult>,
     }],
     chosen_by: Some(&NOTIFICATIONS_CHANNELS),
+    sdk_option: Some("notification_channels"),
+    sdk_builder: Some("notification_channel"),
+    sdk_stream: None,
+    handler_failed: Some(&NOTIFICATION_HANDLER_FAILED),
+    unavailable: Some(&NOTIFICATION_CHANNEL_UNAVAILABLE),
     stability: Stability::Experimental,
     arrived_in: ARRIVED_IN,
 };

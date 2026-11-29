@@ -5038,6 +5038,13 @@
                   "additionalProperties": false,
                   "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
                   "properties": {
+                    "bridge_sinks": {
+                      "description": "The digest-pinned Bridge Sink container images it may run.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "browsers": {
                       "description": "The digests of the browser downloads it may add.",
                       "items": {
@@ -11570,6 +11577,13 @@
                   "additionalProperties": false,
                   "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
                   "properties": {
+                    "bridge_sinks": {
+                      "description": "The digest-pinned Bridge Sink container images it may run.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "browsers": {
                       "description": "The digests of the browser downloads it may add.",
                       "items": {

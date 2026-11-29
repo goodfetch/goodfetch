@@ -1379,7 +1379,7 @@ impl RunSecrets {
 
     /// Records `kind` by `origin` with `details` in the Audit log every
     /// resolution is recorded in.
-    pub(crate) async fn audit(
+    pub async fn audit(
         &self,
         origin: &Origin,
         kind: &'static SharedTypeValue,

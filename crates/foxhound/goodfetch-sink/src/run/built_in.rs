@@ -22,6 +22,10 @@ use rusqlite::Connection;
 use secrecy::{ExposeSecret as _, SecretString};
 use url::Url;
 
+use crate::bridge::{
+    BridgeSink, BridgeSinkConfig, BridgeSinkError, admit_bridge_sink, is_offline,
+    parse_bridge_image, release_bridge_config,
+};
 use crate::contract::{Batch, Failure, Primitives, Probe, RunCopy, Written};
 use crate::driver::Driver;
 use crate::duckdb_sink::{DEFAULT_DUCKDB_TARGET, DuckDbError, DuckDbSink};
@@ -77,6 +81,7 @@ pub(super) enum BuiltInSink {
     Sftp(FilesSink<SftpDestination>),
     Ftp(FilesSink<FtpDestination>),
     Plugin(PluginSink),
+    Bridge(BridgeSink),
 }
 
 /// Errors from any [`BuiltInSink`].
@@ -91,6 +96,7 @@ pub(super) enum BuiltInError {
     Sftp(FilesError<SftpError>),
     Ftp(FilesError<FtpSinkError>),
     Plugin(PluginSinkError),
+    Bridge(BridgeSinkError),
 }
 
 impl Primitives for BuiltInSink {
@@ -108,6 +114,7 @@ impl Primitives for BuiltInSink {
             Self::Sftp(sink) => sink.probe(run).map_err(BuiltInError::Sftp),
             Self::Ftp(sink) => sink.probe(run).map_err(BuiltInError::Ftp),
             Self::Plugin(sink) => sink.probe(run).map_err(BuiltInError::Plugin),
+            Self::Bridge(sink) => sink.probe(run).map_err(BuiltInError::Bridge),
         }
     }
 
@@ -123,6 +130,7 @@ impl Primitives for BuiltInSink {
             Self::Sftp(sink) => sink.reprobe(run).map_err(BuiltInError::Sftp),
             Self::Ftp(sink) => sink.reprobe(run).map_err(BuiltInError::Ftp),
             Self::Plugin(sink) => sink.reprobe(run).map_err(BuiltInError::Plugin),
+            Self::Bridge(sink) => sink.reprobe(run).map_err(BuiltInError::Bridge),
         }
     }
 
@@ -147,6 +155,7 @@ impl Primitives for BuiltInSink {
             Self::Sftp(sink) => sink.write(batch).map_err(BuiltInError::Sftp),
             Self::Ftp(sink) => sink.write(batch).map_err(BuiltInError::Ftp),
             Self::Plugin(sink) => sink.write(batch).map_err(BuiltInError::Plugin),
+            Self::Bridge(sink) => sink.write(batch).map_err(BuiltInError::Bridge),
         }
     }
 
@@ -186,6 +195,9 @@ impl Primitives for BuiltInSink {
             Self::Plugin(sink) => sink
                 .write_with_timeout(batch, timeout)
                 .map_err(BuiltInError::Plugin),
+            Self::Bridge(sink) => sink
+                .write_with_timeout(batch, timeout)
+                .map_err(BuiltInError::Bridge),
         }
     }
 
@@ -201,6 +213,7 @@ impl Primitives for BuiltInSink {
             Self::Sftp(sink) => sink.finish(run).map_err(BuiltInError::Sftp),
             Self::Ftp(sink) => sink.finish(run).map_err(BuiltInError::Ftp),
             Self::Plugin(sink) => sink.finish(run).map_err(BuiltInError::Plugin),
+            Self::Bridge(sink) => sink.finish(run).map_err(BuiltInError::Bridge),
         }
     }
 
@@ -234,6 +247,7 @@ impl Primitives for BuiltInSink {
             Self::Sftp(sink) => sink.dedup_window(),
             Self::Ftp(sink) => sink.dedup_window(),
             Self::Plugin(sink) => sink.dedup_window(),
+            Self::Bridge(sink) => sink.dedup_window(),
         }
     }
 
@@ -249,6 +263,7 @@ impl Primitives for BuiltInSink {
             (Self::Sftp(sink), BuiltInError::Sftp(err)) => sink.map_failure(err),
             (Self::Ftp(sink), BuiltInError::Ftp(err)) => sink.map_failure(err),
             (Self::Plugin(sink), BuiltInError::Plugin(err)) => sink.map_failure(err),
+            (Self::Bridge(sink), BuiltInError::Bridge(err)) => sink.map_failure(err),
             _ => unreachable!("invariant: error matches its BuiltInSink variant"),
         }
     }
@@ -298,29 +313,34 @@ impl Destination<'_> {
             self.settings.batch.as_ref(),
             self.write_timeout,
         );
-        let built_in = if self.settings.sink_type.is_none() {
-            self.open_plugin_sink(mode, secrets, clock).await?
-        } else {
-            let resolved_dest = self
-                .resolve_secret(
-                    self.settings.destination.as_deref().expect(
-                        "invariant: `read_sink_settings` refuses a typed Sink with no `destination`",
-                    ),
-                    "destination",
+        let built_in = match self.settings.sink_type {
+            None => self.open_plugin_sink(mode, secrets, clock).await?,
+            Some(sink_type @ (SinkType::Airbyte | SinkType::Singer)) => {
+                self.open_bridge_sink(sink_type, mode, secrets, clock)
+                    .await?
+            }
+            Some(_) => {
+                let resolved_dest = self
+                    .resolve_secret(
+                        self.settings.destination.as_deref().expect(
+                            "invariant: `read_sink_settings` refuses a typed Sink with no `destination`",
+                        ),
+                        "destination",
+                        secrets,
+                    )
+                    .await?;
+                self.open_built_in(
+                    resolved_dest,
+                    mode,
                     secrets,
+                    owner,
+                    clock,
+                    &mut run,
+                    &mut throughput,
+                    keep_destination_epoch,
                 )
-                .await?;
-            self.open_built_in(
-                resolved_dest,
-                mode,
-                secrets,
-                owner,
-                clock,
-                &mut run,
-                &mut throughput,
-                keep_destination_epoch,
-            )
-            .await?
+                .await?
+            }
         };
         let driver = Driver::new(self.name, built_in, run, self.settings.datasets.clone())
             .with_clock(clock)
@@ -360,6 +380,63 @@ impl Destination<'_> {
             sink = sink.with_accounts(accounts.clone());
         }
         Ok(BuiltInSink::Plugin(sink))
+    }
+
+    async fn open_bridge_sink(
+        &self,
+        sink_type: SinkType,
+        mode: WriteMode,
+        secrets: &RunSecrets,
+        clock: Clock,
+    ) -> Result<BuiltInSink, OpenError> {
+        let protocol = BridgeSink::protocol_for(sink_type)
+            .expect("invariant: open_bridge_sink only handles Airbyte or Singer");
+        let image =
+            parse_bridge_image(self.name, self.settings, self.layer).map_err(OpenError::Refused)?;
+        let destination_ref =
+            self.settings.destination.as_deref().expect(
+                "invariant: `read_sink_settings` refuses a typed Sink with no `destination`",
+            );
+        admit_bridge_sink(
+            self.name,
+            &image,
+            &[destination_ref.to_owned()],
+            self.resolved_settings,
+        )
+        .map_err(OpenError::Refused)?;
+
+        let config_json =
+            release_bridge_config(self.name, destination_ref, secrets, self.run_id, self.layer)
+                .await
+                .map_err(OpenError::Refused)?;
+
+        let masks = secrets.mask().masks().clone();
+        let runtime = BridgeSink::detect_default_runtime(self.name, &masks)
+            .await
+            .map_err(OpenError::Refused)?;
+
+        let sink = BridgeSink::new(BridgeSinkConfig {
+            name: self.name.to_owned(),
+            protocol,
+            image: image.clone(),
+            runtime,
+            mode,
+            key: self.settings.key.clone(),
+            config_json,
+            masks,
+            clock,
+            write_timeout: self.write_timeout,
+            offline: is_offline(self.resolved_settings),
+            accounts: self.accounts.cloned(),
+            entrypoint: None,
+        })
+        .map_err(OpenError::Failed)?;
+
+        self.plugins
+            .record_bridge_sink(self.name, image.digest(), Some(self.layer))
+            .await;
+
+        Ok(BuiltInSink::Bridge(sink))
     }
 
     #[expect(

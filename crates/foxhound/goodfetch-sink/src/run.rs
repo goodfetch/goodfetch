@@ -124,6 +124,7 @@ impl Sinks {
             }
             deliverable(&name, &sink, layer)?;
             check::webhook(&name, &sink, layer)?;
+            check::bridge_image(&name, &sink, layer)?;
             check::keyed(&name, &sink, layer, declarations)
         })
     }
@@ -1146,6 +1147,8 @@ fn unavailable(sink: &SinkSettings) -> Option<(&'static str, String)> {
             | SinkType::Smtp
             | SinkType::Sftp
             | SinkType::Ftp
+            | SinkType::Airbyte
+            | SinkType::Singer
     ) {
         return Some(("type", wire_name(serde_json::to_value(sink_type))));
     }

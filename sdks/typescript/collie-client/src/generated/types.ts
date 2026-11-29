@@ -1794,6 +1794,13 @@ export type Permission =
     }
   | {
       permission: "unblocker";
+    }
+  | {
+      /**
+       * The digest-pinned image reference (`<image>@sha256:<hex>`).
+       */
+      image: string;
+      permission: "bridge_sink";
     };
 /**
  * What became of a Run's new Plan versions (ADR 0091).
@@ -1853,14 +1860,14 @@ export type PluginApprovalsRemoval =
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginConfinement".
  */
-export type PluginConfinement = "full" | "reduced" | "unconfined" | "script_sandbox";
+export type PluginConfinement = "full" | "reduced" | "unconfined" | "script_sandbox" | "container";
 /**
  * The form an implementation of a Plugin kind ran in (ADRs 0033 and 0104).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginForm".
  */
-export type PluginForm = "process" | "sdk_handler" | "rust_trait" | "script_hook";
+export type PluginForm = "process" | "sdk_handler" | "rust_trait" | "script_hook" | "bridge_sink";
 /**
  * Which resource limit a process Plugin exceeded (ADR 0033).
  *
@@ -2459,6 +2466,10 @@ export interface LimitScope {
  * via the `definition` "Approvals".
  */
 export interface Approvals {
+  /**
+   * The digest-pinned Bridge Sink container images it may run.
+   */
+  bridgeSinks?: string[];
   /**
    * The digests of the browser downloads it may add.
    */

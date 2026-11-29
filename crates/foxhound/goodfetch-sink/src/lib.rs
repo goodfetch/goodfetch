@@ -11,6 +11,7 @@
 //! against its `crawl.min_sink_guarantee`, to deliver to them while it goes
 //! and to finish them at its end; [`contribution`] answers `sink.probe`.
 
+pub mod bridge;
 mod contract;
 pub mod dead_letters;
 mod driver;
@@ -33,6 +34,10 @@ mod sync;
 pub mod throughput;
 pub mod webhook;
 
+pub use bridge::{
+    BridgeSink, BridgeSinkConfig, BridgeSinkError, ImageRef, admit_bridge_sink, parse_bridge_image,
+    release_bridge_config,
+};
 pub use contract::{
     Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
     Written,

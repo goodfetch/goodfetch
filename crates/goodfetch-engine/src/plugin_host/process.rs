@@ -16,7 +16,7 @@ use goodfetch_confinement::launch::{
     UNAVAILABLE_STATUSES, limit_exceeded_of_status,
 };
 use goodfetch_protocol::plugin::PluginResourceLimit;
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 use crate::children::Children;
 use crate::tasks::TaskOwner;
@@ -36,6 +36,16 @@ pub struct PluginProcess {
 pub struct Pipes {
     pub stdin: ChildStdin,
     pub stdout: ChildStdout,
+}
+
+/// Pipes to a started external process that also captures stderr (used by the
+/// Bridge Sink launcher behind `plugin_host`'s start interface; ADRs 0026,
+/// 0033 and 0127).
+#[derive(Debug)]
+pub struct PipedProcess {
+    pub stdin: ChildStdin,
+    pub stdout: ChildStdout,
+    pub stderr: ChildStderr,
 }
 
 impl PluginProcess {
@@ -83,6 +93,63 @@ impl PluginProcess {
             program: launch.program.clone(),
         };
         Ok((process, Pipes { stdin, stdout }))
+    }
+
+    /// Starts an external command (such as a rootless container runtime CLI
+    /// for a Bridge Sink) inside a tracked [`Children`] process group, keeping
+    /// `folder` for cleanup on [`Self::stop`] and returning piped stdin, stdout
+    /// and stderr.
+    ///
+    /// # Errors
+    ///
+    /// When the OS refuses to start the command.
+    pub fn start_command(
+        mut command: Command,
+        folder: PathBuf,
+        program: PathBuf,
+    ) -> io::Result<(Self, PipedProcess)> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut group = Children::new()?;
+        let mut child = group.spawn(command)?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            return Err(io::Error::other("the instance's pipes were not opened"));
+        };
+        let process = Self {
+            child,
+            group,
+            folder,
+            program,
+        };
+        Ok((
+            process,
+            PipedProcess {
+                stdin,
+                stdout,
+                stderr,
+            },
+        ))
+    }
+
+    /// Runs a short-lived external command (such as a container runtime info
+    /// probe) inside a tracked [`Children`] process group and collects its
+    /// stdout, stderr and exit status.
+    ///
+    /// # Errors
+    ///
+    /// When the OS refuses to start or wait for the command.
+    pub async fn run_command(mut command: Command) -> io::Result<std::process::Output> {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut group = Children::new()?;
+        let child = group.spawn(command)?;
+        child.wait_with_output().await
     }
 
     /// Starts the Plugin on Linux as [`Self::start`] does, passing

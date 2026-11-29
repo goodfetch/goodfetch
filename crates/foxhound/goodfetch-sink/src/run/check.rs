@@ -174,6 +174,20 @@ pub(super) fn webhook(
     ))
 }
 
+/// Refuses a Bridge Sink (`airbyte` or `singer`) whose `image` is absent or
+/// not pinned by digest (`<image>@sha256:<64 hex>`) with `setting_invalid`
+/// (ADRs 0026 and 0033; issue 1134).
+pub(super) fn bridge_image(
+    name: &str,
+    sink: &SinkSettings,
+    layer: SettingsLayer,
+) -> Result<(), CallError> {
+    if !matches!(sink.sink_type, Some(SinkType::Airbyte | SinkType::Singer)) {
+        return Ok(());
+    }
+    crate::bridge::parse_bridge_image(name, sink, layer).map(drop)
+}
+
 /// The name in `candidates` closest to `name` by Levenshtein distance when
 /// within a third of `name`'s length (at least two edits).
 fn nearest_name<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {

@@ -3893,6 +3893,7 @@ entries = [
   "cache.verify",
   "certs.list",
   "daemon.health",
+  "daemon.setup",
   "daemon.status",
   "daemon.stop",
   "engine.info",

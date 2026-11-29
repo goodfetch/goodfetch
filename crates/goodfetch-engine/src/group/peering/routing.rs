@@ -1301,9 +1301,10 @@ impl Peering {
         owner: String,
         peer_address: String,
         params: EventsSubscribeParams,
+        for_model: bool,
     ) -> Result<mpsc::Receiver<Vec<ForwardedEvent>>, CallError> {
         match self
-            .open_events_peer_stream(&owner, &peer_address, &params)
+            .open_events_peer_stream(&owner, &peer_address, &params, for_model)
             .await
         {
             Ok(rx) => Ok(rx),
@@ -1314,8 +1315,13 @@ impl Peering {
                 let Some(refreshed) = self.lookup_run_owner(run_id, true).await? else {
                     return Err(error);
                 };
-                self.open_events_peer_stream(&refreshed.member, &refreshed.peer_address, &params)
-                    .await
+                self.open_events_peer_stream(
+                    &refreshed.member,
+                    &refreshed.peer_address,
+                    &params,
+                    for_model,
+                )
+                .await
             }
             Err(error) => Err(error),
         }
@@ -1326,6 +1332,7 @@ impl Peering {
         peer_name: &str,
         peer_address: &str,
         params: &EventsSubscribeParams,
+        for_model: bool,
     ) -> Result<mpsc::Receiver<Vec<ForwardedEvent>>, CallError> {
         let Some((kept, lead_epoch)) = store::identity(&self.store)
             .await
@@ -1344,6 +1351,7 @@ impl Peering {
             after_engine_instance: params.after.as_ref().map(|a| a.engine_instance.clone()),
             after_position: params.after.as_ref().map(|a| a.position.0),
             system_info: params.system_info,
+            for_model,
         };
         let req_line = request_line(&RequestId::Number(1), GROUP_EVENTS_SUBSCRIBE, &wire_params)
             .map_err(|error| internal(&error))?;
@@ -1442,7 +1450,12 @@ impl Peering {
             },
         );
         let Some(mut subscription) = events
-            .subscribe_for_run(after, params.run_id.clone(), params.system_info)
+            .subscribe_for_run(
+                after,
+                params.run_id.clone(),
+                params.system_info,
+                params.for_model,
+            )
             .await
         else {
             let _ = write(

@@ -62,6 +62,14 @@ impl Resolved {
     fn for_some_platforms(&self) -> bool {
         !(self.os.is_empty() && self.cpu.is_empty() && self.libc.is_empty())
     }
+
+    /// Where the package's source lives: its resolved tarball URL, or its
+    /// package page on npmjs.com when the lockfile gives none.
+    fn source_url(resolved: Option<&Self>, name: &str, version: &str) -> String {
+        resolved
+            .and_then(|resolved| resolved.resolution.as_ref()?.tarball.clone())
+            .unwrap_or_else(|| format!("https://www.npmjs.com/package/{name}/v/{version}"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -142,9 +150,7 @@ pub(super) fn entries(root: &Path) -> Result<Vec<Entry>> {
                 }
                 bail!("{name}@{version} is not installed under {STORE}: run `pnpm install`");
             };
-            let source = resolved
-                .and_then(|resolved| resolved.resolution.as_ref()?.tarball.clone())
-                .unwrap_or_else(|| format!("https://www.npmjs.com/package/{name}/v/{version}"));
+            let source = Resolved::source_url(resolved, name, version);
             entries.push(Entry {
                 ecosystem: Ecosystem::Npm,
                 name: name.to_owned(),

@@ -1,11 +1,10 @@
 use super::{check, every_timed_cell, strace_runs_of_other_work_set_aside};
 use crate::compare::auto::Judged;
 use crate::compare::extracted::{Differing, Extracted};
-use crate::compare::matrix::{self, Scenario};
-use crate::compare::trials;
+use crate::compare::matrix::{self, Scenario, size_not_run, size_tools};
 use crate::compare::trials::{
     AutoRun, Comparison, CountedCell, CountedRun, Measured, Redone, SIZE_CONCURRENCIES, SIZES,
-    SizesCell, Tool, Trial, Work, fixture, size_not_run, size_tools,
+    SizesCell, Tool, Trial, Work, fixture,
 };
 
 /// The work of a trial that fetched every page of the site of `pages`
@@ -664,7 +663,7 @@ fn a_timed_trial_and_a_callgrind_run_of_other_work_still_fail_the_check() {
         }
     });
     trials.syscalls = counted(every_timed_cell, |_, _, _| work(0));
-    trials.instructions = counted(trials::instruction_counted, |scenario, cell, number| {
+    trials.instructions = counted(matrix::instruction_counted, |scenario, cell, number| {
         if (scenario, cell, number) == (Scenario::Raw, "spider", 3) {
             short()
         } else {
@@ -696,7 +695,7 @@ fn a_timed_trial_and_a_callgrind_run_of_other_work_still_fail_the_check() {
 #[test]
 fn a_default_cost_cell_short_of_its_runs_or_of_other_work_fails_the_check() {
     let mut trials = comparison(|_, _| work(0));
-    let mut instructions = counted(trials::instruction_counted, |_, cell, number| {
+    let mut instructions = counted(matrix::instruction_counted, |_, cell, number| {
         work(u64::from((cell, number) == ("foxhound learning on", 2)))
     });
     if let CountedCell::Measured { runs, .. } = &mut instructions {

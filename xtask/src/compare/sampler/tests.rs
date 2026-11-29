@@ -210,9 +210,8 @@ fn a_tree_with_no_live_process_gives_no_sample() {
     let mut child = std::process::Command::new("true").spawn().unwrap();
     let pid = child.id();
     child.wait().unwrap();
-    let sampler = Sampler::start(std::time::Instant::now(), false);
+    let sampler = Sampler::for_process(std::time::Instant::now(), pid, false);
 
-    sampler.follow(pid);
     std::thread::sleep(std::time::Duration::from_millis(
         4 * super::INTERVAL_MILLISECONDS,
     ));
@@ -240,9 +239,8 @@ fn an_exited_process_not_yet_waited_for_gives_no_sample() {
     while !std::fs::read_to_string(&gone).is_ok_and(|stat| stat.contains(") Z ")) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let sampler = Sampler::start(std::time::Instant::now(), false);
+    let sampler = Sampler::for_process(std::time::Instant::now(), pid, false);
 
-    sampler.follow(pid);
     std::thread::sleep(std::time::Duration::from_millis(
         4 * super::INTERVAL_MILLISECONDS,
     ));
@@ -250,6 +248,40 @@ fn an_exited_process_not_yet_waited_for_gives_no_sample() {
     child.wait().unwrap();
 
     assert_eq!(taken, Some(0));
+}
+
+/// Following a new process switches the sampler onto it, as a trial does
+/// when a killed tool resumes under a fresh pid.
+#[cfg(target_os = "linux")]
+#[test]
+fn follow_switches_to_a_resumed_process() {
+    let mut exited = std::process::Command::new("true").spawn().unwrap();
+    let gone_pid = exited.id();
+    exited.wait().unwrap();
+
+    let sampler = Sampler::start(std::time::Instant::now(), false);
+    sampler.follow(gone_pid);
+    std::thread::sleep(std::time::Duration::from_millis(
+        2 * super::INTERVAL_MILLISECONDS,
+    ));
+
+    let mut resumed = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    sampler.follow(resumed.id());
+    std::thread::sleep(std::time::Duration::from_millis(
+        4 * super::INTERVAL_MILLISECONDS,
+    ));
+
+    let taken = sampler.finish().unwrap();
+    resumed.kill().unwrap();
+    resumed.wait().unwrap();
+
+    assert!(
+        taken.last().is_some_and(|sample| sample.resident_bytes > 0),
+        "{taken:?}"
+    );
 }
 
 /// A shell that spends a few tenths of a second in a subshell it waits

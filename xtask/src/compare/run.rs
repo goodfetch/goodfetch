@@ -26,7 +26,9 @@ use self::preflight::{Probe, Under};
 use self::redo::{asks, merge, merge_counted, merge_growth, merge_sizes};
 use self::watch::{Retried, Watch, retried, watched};
 use super::auto::Judged;
-use super::matrix::{self, Cell, Config, Scenario, SpiderBuild};
+use super::matrix::{
+    self, Cell, Config, Scenario, SpiderBuild, instruction_counted, size_not_run, size_tools,
+};
 use super::trial::{self, Counted, Outcome, Ruled, callgrind_missing, strace_missing};
 use super::trials::{
     AUTO_RUNS, AutoRun, CONCURRENCY, CRAWLBERG_VERSION, CRAWLEE_RS_COMMIT, CRAWLEE_VERSION,
@@ -34,8 +36,7 @@ use super::trials::{
     GrowthCell, INSTRUCTION_RUNS, Measured, OPENSPIDER_COMMIT, PAGESIFT_VERSION,
     PLAYWRIGHT_VERSION, QUIET_LOAD, RULE_RUNS, Redone, RuledRun, SCRAPY_PLAYWRIGHT_VERSION,
     SCRAPY_VERSION, SITE_PAGES, SIZE_CONCURRENCIES, SIZES, SPIDER_VERSION, STATISTIC,
-    STRACE_QUIET_LOAD, SizesCell, Started, StoppedPoint, StoppedRun, Trial, instruction_counted,
-    size_not_run, size_tools,
+    STRACE_QUIET_LOAD, SizesCell, Started, StoppedPoint, StoppedRun, Trial,
 };
 
 mod collie;

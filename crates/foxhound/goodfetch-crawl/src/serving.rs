@@ -159,7 +159,7 @@ impl Crawls {
         datasets: Datasets,
         initial_held_domains: Vec<String>,
     ) -> Opened {
-        let identity = &run.identity;
+        let identity = &run.browser.identity;
         let datasets = datasets.keeping_records(keeps_records(identity), indexes_records(identity));
         let (joining, joined) = mpsc::channel(JOINING);
         let (asking, asked) = run_state::mailbox(identity.metrics().counted_work().clone());

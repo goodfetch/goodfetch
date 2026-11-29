@@ -57,6 +57,7 @@ export type CollieWireType =
   | "ConsoleMessage"
   | "Cookie"
   | "CpuReading"
+  | "DaemonSetupResult"
   | "DaemonState"
   | "DaemonStopping"
   | "DatasetRecord"
@@ -396,6 +397,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ConsoleMessage": { fields: { "location": ["location", { type: "ConsoleLocation" }], "page_id": "pageId" } },
     "Cookie": { fields: { "expires": ["expires", "time"], "http_only": "httpOnly", "same_site": "sameSite" } },
     "CpuReading": { fields: { "tokio_busy": "tokioBusy" } },
+    "DaemonSetupResult": { fields: { "completed_at": ["completedAt", "time"] } },
     "DaemonState": { fields: { "http_listener": "httpListener", "idle_timeout": "idleTimeout", "kept_alive": "keptAlive", "live_runs": "liveRuns", "live_view": "liveView", "product_version": "productVersion" } },
     "DaemonStopping": { fields: { "live_runs": "liveRuns" } },
     "DatasetRecord": { fields: { "committed_at": ["committedAt", "time"], "provenance": ["provenance", { type: "RecordProvenance" }], "request_id": "requestId" } },
@@ -810,6 +812,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "checkpoint.save_as": { type: "CheckpointSaved" },
     "checkpoint.stream": { type: "CheckpointStreamed" },
     "config.explain": { type: "SettingsExplanation" },
+    "daemon.setup": { type: "DaemonSetupResult" },
     "daemon.status": { type: "DaemonState" },
     "daemon.stop": { type: "DaemonStopping" },
     "effect.close": { type: "EffectClosed" },

@@ -188,7 +188,7 @@ async fn links(
     let (served, base) = served(
         &tiers,
         &params.locator,
-        run.identity.metrics().counted_work(),
+        run.browser.identity.metrics().counted_work(),
     )
     .await?;
     Ok(CrawlRequestLinks {
@@ -260,7 +260,7 @@ async fn enqueue_links_by_clicking_elements(
         return Err(attempt.ended());
     };
     invariants.payloads().declares(&params.label)?;
-    let work = run.identity.metrics().counted_work().clone();
+    let work = run.browser.identity.metrics().counted_work().clone();
     let include = Patterns::cached(&work, Row::BatchCompilations, &params.include)
         .map_err(CallError::from)?;
     let exclude = Patterns::cached(&work, Row::BatchCompilations, &params.exclude)
@@ -406,7 +406,7 @@ async fn prepared(
     // A Label the crawl does not declare adds no link, even from a page
     // with none (ADR 0093).
     invariants.payloads().declares(&params.label)?;
-    let work = run.identity.metrics().counted_work().clone();
+    let work = run.browser.identity.metrics().counted_work().clone();
     // Each glob compiles once for the engine, from its cache (#1896).
     let include = Patterns::cached(&work, Row::BatchCompilations, &params.include)
         .map_err(CallError::from)?;

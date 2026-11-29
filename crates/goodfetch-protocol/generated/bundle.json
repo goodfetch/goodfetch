@@ -2924,6 +2924,32 @@
       ],
       "type": "object"
     },
+    "CertificateExceptionUnsupportedDetails": {
+      "description": "What `certificate_exception_unsupported` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to change so the Session can open.",
+          "type": "string"
+        },
+        "setting": {
+          "arrived_in": "0.1",
+          "description": "The setting that names the certificate exception\n(`tls.accept_invalid_certs` or `tls.trusted_cas`).",
+          "type": "string"
+        },
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The Session source kind that cannot honour the exception\n(`cdp_url`, `running_browser` or `client_browser`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "setting",
+        "source",
+        "fix"
+      ],
+      "type": "object"
+    },
     "CertificateFailure": {
       "anyOf": [
         {
@@ -6461,6 +6487,40 @@
           "arrived_in": "0.1"
         }
       },
+      "type": "object"
+    },
+    "DaemonSetupParams": {
+      "additionalProperties": false,
+      "description": "What `daemon.setup` takes: the Exposed Daemon's one-time setup code.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "code": {
+          "arrived_in": "0.1",
+          "description": "The one-time setup code from `daemon.setup_token` or the Daemon's\nstartup log.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
+    "DaemonSetupResult": {
+      "description": "What `daemon.setup` answers once one-time setup completes.",
+      "properties": {
+        "completed_at": {
+          "arrived_in": "0.1",
+          "description": "When setup completed, in RFC 3339, UTC.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "completed_at"
+      ],
       "type": "object"
     },
     "DaemonState": {
@@ -32586,6 +32646,11 @@
           "const": "other_code_may_read",
           "description": "The browser is shared with other code (a Borrowed browser, a shared\n`cdp_url`, an open raw CDP session, or a Lent page), which could read\nthe typed value or header (ADR 0092).",
           "type": "string"
+        },
+        {
+          "const": "plain_http",
+          "description": "The receiving URL is plain `http:` rather than `https:` (ADR 0092),\nso credentials would cross the network in clear.",
+          "type": "string"
         }
       ]
     },
@@ -33959,6 +34024,45 @@
           "type": "string"
         }
       ]
+    },
+    "SetupRefusal": {
+      "description": "Why a call failed with `setup_required`.",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Setup has not completed yet; only `daemon.setup` is accepted.",
+          "type": "string"
+        },
+        {
+          "const": "code_wrong",
+          "description": "The setup code sent to `daemon.setup` does not match.",
+          "type": "string"
+        },
+        {
+          "const": "code_expired",
+          "description": "The setup code expired after 24 hours.",
+          "type": "string"
+        },
+        {
+          "const": "already_completed",
+          "description": "Setup was already completed; a setup code is one-time only.",
+          "type": "string"
+        }
+      ]
+    },
+    "SetupRequiredDetails": {
+      "description": "What `setup_required` details.",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/SetupRefusal",
+          "arrived_in": "0.1",
+          "description": "Why the request was refused."
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
     },
     "Sha256": {
       "description": "A SHA-256 digest of 64 lowercase hexadecimal digits.",
@@ -42764,6 +42868,28 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "program_tokens": {
+                    "description": "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+                    "items": {
+                      "description": "A Secret reference, such as `env:NAME`.",
+                      "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "setup_token": {
+                    "anyOf": [
+                      {
+                        "description": "A Secret reference, such as `env:NAME`.",
+                        "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only."
+                  },
                   "tls": {
                     "additionalProperties": false,
                     "properties": {
@@ -49896,6 +50022,28 @@
                     "description": "How long a Daemon with no connected Client waits before it stops: 10 minutes. `daemon start --keep-alive`, a held Schedule and an installed service keep it running. Set in user configuration or an Operator policy only.",
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "program_tokens": {
+                    "description": "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+                    "items": {
+                      "description": "A Secret reference, such as `env:NAME`.",
+                      "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "setup_token": {
+                    "anyOf": [
+                      {
+                        "description": "A Secret reference, such as `env:NAME`.",
+                        "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only."
                   },
                   "tls": {
                     "additionalProperties": false,
@@ -57625,6 +57773,28 @@
                     "description": "How long a Daemon with no connected Client waits before it stops: 10 minutes. `daemon start --keep-alive`, a held Schedule and an installed service keep it running. Set in user configuration or an Operator policy only.",
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "program_tokens": {
+                    "description": "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+                    "items": {
+                      "description": "A Secret reference, such as `env:NAME`.",
+                      "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "setup_token": {
+                    "anyOf": [
+                      {
+                        "description": "A Secret reference, such as `env:NAME`.",
+                        "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only."
                   },
                   "tls": {
                     "additionalProperties": false,

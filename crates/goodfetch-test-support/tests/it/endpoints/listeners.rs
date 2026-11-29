@@ -39,6 +39,7 @@ pub(super) enum Reason {
     ForeignOrigin,
     MissingOrigin,
     PlainWhereTls,
+    SetupRequired,
 }
 
 /// A fixture listener's Audit log, read as a product's verifier reads its
@@ -61,6 +62,7 @@ impl AuditLog {
             Rule::OriginMissing => Reason::MissingOrigin,
             Rule::HelloNotFirst => Reason::NotHello,
             Rule::PlainWhereTlsConfigured => Reason::PlainWhereTls,
+            Rule::SetupRequired => Reason::SetupRequired,
             Rule::CertificateUnknownAuthority
             | Rule::CertificateRevoked
             | Rule::CertificateExpired
@@ -199,6 +201,19 @@ fn serve_json_rpc<S: Read + Write>(stream: S, behaviour: Behaviour, audit: &Send
     if reader.get_mut().write_all(reply.as_bytes()).is_err() {
         return;
     }
+    let mut follow_up = String::new();
+    if reader.read_line(&mut follow_up).unwrap_or(0) == 0 {
+        return;
+    }
+    let answer = match behaviour {
+        Behaviour::Strict => {
+            audit.send(Reason::SetupRequired).unwrap();
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"setup required\",\"data\":{\"code\":\"setup_required\",\"retryable\":false,\"reason\":\"pending\"}}}\n"
+        }
+        Behaviour::Permissive => "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n",
+        Behaviour::RefuseAll => return,
+    };
+    let _ = reader.get_mut().write_all(answer.as_bytes());
     let _ = reader.read_to_end(&mut Vec::new());
 }
 
@@ -373,6 +388,19 @@ fn serve_websocket<S: Read + Write>(
     };
     if socket.send(tungstenite::Message::text(reply)).is_err() {
         return;
+    }
+    if matches!(carried, Carried::Protocol)
+        && let Ok(tungstenite::Message::Text(_)) = socket.read()
+    {
+        let answer = match behaviour {
+            Behaviour::Strict => {
+                audit.send(Reason::SetupRequired).unwrap();
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"setup required\",\"data\":{\"code\":\"setup_required\",\"retryable\":false,\"reason\":\"pending\"}}}"
+            }
+            Behaviour::Permissive => "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
+            Behaviour::RefuseAll => return,
+        };
+        let _ = socket.send(tungstenite::Message::text(answer));
     }
     while socket.read().is_ok() {}
 }

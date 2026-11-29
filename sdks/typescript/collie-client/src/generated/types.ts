@@ -2442,7 +2442,7 @@ export type SecretFailure =
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SecretInputRefusedReason".
  */
-export type SecretInputRefusedReason = "invalid_certificate_exception" | "other_code_may_read";
+export type SecretInputRefusedReason = "invalid_certificate_exception" | "other_code_may_read" | "plain_http";
 /**
  * What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
  * syndication seed, which seeds the entries of an RSS or Atom feed.
@@ -2466,6 +2466,13 @@ export type SessionEventName = "page";
  * via the `definition` "SessionExportFailure".
  */
 export type SessionExportFailure = "wrong_key" | "not_an_identity" | "not_a_bundle" | "excessive_work" | "too_large";
+/**
+ * Why a call failed with `setup_required`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SetupRefusal".
+ */
+export type SetupRefusal = "pending" | "code_wrong" | "code_expired" | "already_completed";
 /**
  * Which of a site's preferences refused a navigation (ADR 0086, as ADR
  * 0093 amends it).
@@ -3806,6 +3813,24 @@ export interface CertificateExceptionMark {
   spkiSha256: string;
 }
 /**
+ * What `certificate_exception_unsupported` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CertificateExceptionUnsupportedDetails".
+ */
+export interface CertificateExceptionUnsupportedDetails {
+  /**
+   * The setting that names the certificate exception
+   * (`tls.accept_invalid_certs` or `tls.trusted_cas`).
+   */
+  setting: string;
+  /**
+   * The Session source kind that cannot honour the exception
+   * (`cdp_url`, `running_browser` or `client_browser`).
+   */
+  source: string;
+}
+/**
  * What `certificate_invalid` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -4786,6 +4811,31 @@ export interface DaemonHealth {
  * via the `definition` "DaemonParams".
  */
 export interface DaemonParams {}
+/**
+ * What `daemon.setup` takes: the Exposed Daemon's one-time setup code.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DaemonSetupParams".
+ */
+export interface DaemonSetupParams {
+  /**
+   * The one-time setup code from `daemon.setup_token` or the Daemon's
+   * startup log.
+   */
+  code: string;
+}
+/**
+ * What `daemon.setup` answers once one-time setup completes.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DaemonSetupResult".
+ */
+export interface DaemonSetupResult {
+  /**
+   * When setup completed, in RFC 3339, UTC.
+   */
+  completedAt: Date;
+}
 /**
  * What `daemon.status` answers: the running Daemon's state.
  *
@@ -14742,6 +14792,18 @@ export interface SettingsFile {
    * Its path.
    */
   path: string;
+}
+/**
+ * What `setup_required` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SetupRequiredDetails".
+ */
+export interface SetupRequiredDetails {
+  /**
+   * Why the request was refused.
+   */
+  reason: SetupRefusal;
 }
 /**
  * What `signing_key.create` takes: where the key is kept.

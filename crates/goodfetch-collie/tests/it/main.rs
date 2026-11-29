@@ -110,6 +110,7 @@ mod notification_suite;
 mod operations_guide;
 mod ops;
 mod other_product;
+mod package_consumer;
 mod page;
 #[cfg(unix)]
 mod page_ends;

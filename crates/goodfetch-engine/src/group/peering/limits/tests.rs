@@ -909,3 +909,112 @@ fn erasure_broadcast_clears_caches_across_group_and_tracks_offline_members() {
         lead.owner.stop().await;
     });
 }
+
+/// A Group member that was unreachable during an erasure broadcast pulls,
+/// applies, and acknowledges every pending erasure on rejoin before serving
+/// cached entries (ADRs 0046 and 0055, issue 821).
+///
+/// Covers: story:6-45
+#[test]
+fn rejoining_member_syncs_pending_erasures_before_serving() {
+    let runtime = real_time_runtime();
+    runtime.block_on(async {
+        let clock = clock_at(now());
+        let mut lead = start_lead_node(clock).await;
+        let worker_a = start_worker_node(&mut lead, "worker-a", clock).await;
+        let worker_b = start_worker_node(&mut lead, "worker-b", clock).await;
+
+        let run_id = RunId::parse("run-erased-rejoin-821").unwrap();
+        let req_run = cache_request("/products/rejoin-erased");
+        let alice = Partition {
+            person: "alice".to_owned(),
+            ..Partition::default()
+        };
+
+        for node in [&lead, &worker_a, &worker_b] {
+            assert!(
+                node.response_cache
+                    .store(
+                        &alice,
+                        &req_run,
+                        &fresh_head(),
+                        Bytes::from_static(b"rejoin-secret-body"),
+                        Some(&run_id),
+                        now(),
+                    )
+                    .await
+            );
+        }
+
+        // Take worker-b offline before the erasure broadcast.
+        worker_b.owner.stop().await;
+        let result = lead
+            .peering
+            .broadcast_erasure(ErasureTarget::Run {
+                run_id: run_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.pending, vec!["worker-b".to_owned()]);
+        assert!(matches!(
+            worker_b
+                .response_cache
+                .lookup(&alice, &req_run, now())
+                .await,
+            Lookup::Fresh(_)
+        ));
+
+        // Simulate worker-b rejoining: sync pending erasures synchronously before
+        // serving any entry, without waiting for Lead's retry timer.
+        let rejoined_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let rejoined_cache = ResponseCache::of(
+            worker_b
+                .home
+                .per_major(&identity().product_version)
+                .join("response-cache"),
+            None,
+            Arc::clone(&rejoined_owner),
+            worker_b.work.clone(),
+        );
+        let rejoined_store = UserStore::open(
+            worker_b
+                .home
+                .per_major(&identity().product_version)
+                .join(STORE.file()),
+            &STORE,
+            None,
+            Arc::clone(&rejoined_owner),
+        );
+        let rejoined_peering = Arc::new(
+            Peering::new(
+                identity(),
+                rejoined_store,
+                &worker_b.kept,
+                lead.peering.highest_epoch().await,
+                Vec::new(),
+                clock,
+                PeerServices {
+                    response_cache: Some(rejoined_cache.clone()),
+                    ..PeerServices::default()
+                },
+            )
+            .unwrap(),
+        );
+        rejoined_peering.sync_pending_erasures_once().await.unwrap();
+
+        assert!(matches!(
+            rejoined_cache.lookup(&alice, &req_run, now()).await,
+            Lookup::Miss
+        ));
+        assert_eq!(rejoined_cache.stats("alice").await.unwrap().entries, 0);
+        let remaining = store::load_pending_erasures(&lead.store).await.unwrap();
+        assert!(
+            remaining.is_empty(),
+            "Lead must clear acknowledged pending erasures after rejoin sync: {remaining:?}"
+        );
+
+        rejoined_owner.stop().await;
+        worker_a.owner.stop().await;
+        lead.owner.stop().await;
+    });
+}

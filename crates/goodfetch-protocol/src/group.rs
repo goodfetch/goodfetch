@@ -44,12 +44,13 @@ pub use control_state::{
     PeerControlStateSyncResult, StoredReplicatedStore,
 };
 pub use limits::{
-    ErasureTarget, GROUP_ERASURE, GROUP_LEAD_REACHABILITY_CHANGED, GROUP_LEDGER,
-    GROUP_REDIRECT_FORMAT_VERSION, GROUP_REDIRECT_SCOPE, GROUP_TOKEN_CHECK,
+    ErasureTarget, GROUP_ERASURE, GROUP_ERASURE_SYNC, GROUP_LEAD_REACHABILITY_CHANGED,
+    GROUP_LEDGER, GROUP_REDIRECT_FORMAT_VERSION, GROUP_REDIRECT_SCOPE, GROUP_TOKEN_CHECK,
     GroupLeadReachabilityChanged, GroupRedirectRow, LEAD_UNREACHABLE, PeerErasureParams,
-    PeerErasureResult, PeerLedgerAction, PeerLedgerParams, PeerLedgerReply, PeerLedgerResult,
-    PeerTokenCheckParams, PeerTokenCheckResult, RedirectAction, RedirectConfig, RedirectReply,
-    RedirectRequest, WireHolder, WireSlice, WireSliceSizing, WireStoredLimit,
+    PeerErasureResult, PeerErasureSyncParams, PeerErasureSyncResult, PeerLedgerAction,
+    PeerLedgerParams, PeerLedgerReply, PeerLedgerResult, PeerTokenCheckParams,
+    PeerTokenCheckResult, RedirectAction, RedirectConfig, RedirectReply, RedirectRequest,
+    WireHolder, WireSlice, WireSliceSizing, WireStoredLimit,
 };
 pub use routing::{
     GROUP_EVENTS_SUBSCRIBE, GROUP_HEADROOM_REPORT, GROUP_LIVE_VIEW_MINT, GROUP_LIVE_VIEW_RELAY,

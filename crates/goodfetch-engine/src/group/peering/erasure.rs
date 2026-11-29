@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
-    ErasureTarget, GROUP_ERASURE, PEER_PROTOCOL_VERSION, PeerErasureParams, PeerErasureResult,
+    ErasureTarget, GROUP_ERASURE, GROUP_ERASURE_SYNC, PEER_PROTOCOL_VERSION, PeerErasureParams,
+    PeerErasureResult, PeerErasureSyncParams, PeerErasureSyncResult,
 };
 use rustls::pki_types::CertificateDer;
 
@@ -22,7 +23,7 @@ use crate::sync::AsyncMutex as Mutex;
 use super::{Asked, Peering, ask_lead, ask_peer, presented_name};
 use crate::call_error::CallError;
 use crate::engine_context::ErasureBroadcaster;
-use crate::group::errors::{internal, store_failed};
+use crate::group::errors::{internal, not_lead, store_failed};
 use crate::group::{failure_line, result_line, store};
 use crate::tasks::TaskOwner;
 
@@ -299,12 +300,119 @@ impl Peering {
             pending: Vec::new(),
         })
     }
+
+    /// Answers an incoming `group.erasure.sync` peer RPC from a rejoining
+    /// Group member: marks any applied targets acknowledged and returns the
+    /// remaining pending erasures queued for that member.
+    pub(super) async fn erasure_sync_request(
+        &self,
+        presented: &CertificateDer<'_>,
+        request: Asked<PeerErasureSyncParams>,
+    ) -> Vec<u8> {
+        match self
+            .handle_erasure_sync(presented, request.settled, request.params)
+            .await
+        {
+            Ok(result) => result_line(&request.id, &result),
+            Err(error) => failure_line(Some(request.id), &error),
+        }
+    }
+
+    async fn handle_erasure_sync(
+        &self,
+        presented: &CertificateDer<'_>,
+        settled: ProtocolVersion,
+        params: PeerErasureSyncParams,
+    ) -> Result<PeerErasureSyncResult, CallError> {
+        let _ = self.admit_epoch(params.lead_epoch).await?;
+        let _ = presented_name(presented, &params.member)?;
+        let (kept, _) = store::identity(&self.store)
+            .await
+            .map_err(|error| store_failed(&error))?
+            .ok_or_else(|| internal(&"this Daemon is not in a group"))?;
+        if !kept.is_lead() {
+            return Err(not_lead());
+        }
+        let _ = self.require_confirmed_lead()?;
+        for target in &params.acknowledged {
+            self.pending_erasures
+                .mark_acknowledged(&self.store, &params.member, target)
+                .await;
+        }
+        let pending = self
+            .pending_erasures
+            .snapshot(&self.store)
+            .await
+            .into_iter()
+            .filter(|item| item.member == params.member)
+            .map(|item| item.target)
+            .collect();
+        Ok(PeerErasureSyncResult {
+            protocol_version: settled,
+            lead_epoch: self.highest_epoch().await,
+            pending,
+        })
+    }
+
+    /// Pulls every pending erasure queued for this Group member on the Lead
+    /// Daemon, applies each locally, and acknowledges them before returning.
+    pub(super) async fn sync_pending_erasures_once(&self) -> Result<(), CallError> {
+        let (kept, _) = store::identity(&self.store)
+            .await
+            .map_err(|error| store_failed(&error))?
+            .ok_or_else(|| internal(&"this Daemon is not in a group"))?;
+        if kept.is_lead() {
+            return Ok(());
+        }
+        let mut acknowledged = Vec::new();
+        for _ in 0..64 {
+            let lead_epoch = self.highest_epoch().await;
+            let params = PeerErasureSyncParams {
+                protocol_version: PEER_PROTOCOL_VERSION,
+                product: self.identity.product,
+                product_version: self.identity.product_version.clone(),
+                lead_epoch,
+                member: self.name.clone(),
+                acknowledged: std::mem::take(&mut acknowledged),
+            };
+            let answered =
+                ask_lead::<PeerErasureSyncResult>(&kept, self.clock, GROUP_ERASURE_SYNC, &params)
+                    .await?;
+            if answered.lead_epoch > lead_epoch {
+                let _ = self.admit_epoch(answered.lead_epoch).await;
+            }
+            if answered.pending.is_empty() {
+                return Ok(());
+            }
+            for target in &answered.pending {
+                self.apply_local_erasure(target).await?;
+            }
+            acknowledged = answered.pending;
+        }
+        Err(internal(
+            &"pending group erasures did not converge within 64 sync rounds",
+        ))
+    }
 }
 
 /// Retries pending erasures on the Lead Daemon until every target Group member
 /// acknowledges (or is removed from the group).
 pub(super) async fn retry_pending_erasures(peering: Arc<Peering>, owner: TaskOwner) {
     peering.run_retry_pending_erasures(owner).await;
+}
+
+/// Retries pulling pending erasures on a non-lead Group member when the Lead
+/// Daemon was unreachable during startup.
+pub(super) async fn sync_pending_erasures(peering: Arc<Peering>, owner: TaskOwner) {
+    loop {
+        tokio::select! {
+            () = owner.token().cancelled() => return,
+            () = peering.clock.sleep(ERASURE_RETRY_INTERVAL) => {}
+        }
+        if peering.sync_pending_erasures_once().await.is_ok() {
+            return;
+        }
+    }
 }
 
 impl Peering {

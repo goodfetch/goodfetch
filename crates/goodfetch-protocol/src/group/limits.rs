@@ -29,6 +29,11 @@ pub const GROUP_LEDGER: &str = "group.ledger";
 /// stores, including the Response cache (ADRs 0046 and 0055).
 pub const GROUP_ERASURE: &str = "group.erasure";
 
+/// The method a rejoining Group member sends the Lead Daemon to pull and
+/// acknowledge any pending erasures queued while it was unreachable, before
+/// serving cached responses (ADRs 0046 and 0055).
+pub const GROUP_ERASURE_SYNC: &str = "group.erasure.sync";
+
 /// The method a Group member sends the Lead Daemon to check a named token's
 /// SHA-256 digest (ADR 0055).
 pub const GROUP_TOKEN_CHECK: &str = "group.token.check";
@@ -414,6 +419,46 @@ pub struct PeerErasureResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub pending: Vec<String>,
+}
+
+/// Parameters for `group.erasure.sync` over mutual TLS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PeerErasureSyncParams {
+    /// Peer protocol version.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub protocol_version: ProtocolVersion,
+    /// Calling Group member's Product.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub product: Product,
+    /// Calling Group member's Product version.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub product_version: ProductVersion,
+    /// Highest lead epoch recorded by the caller.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub lead_epoch: LeadEpoch,
+    /// Calling Group member's name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub member: String,
+    /// Pending erasures this Group member has already applied locally and is
+    /// acknowledging to the Lead Daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub acknowledged: Vec<ErasureTarget>,
+}
+
+/// Result of `group.erasure.sync` over mutual TLS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PeerErasureSyncResult {
+    /// Settled peer protocol version.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub protocol_version: ProtocolVersion,
+    /// Highest lead epoch recorded by the responder.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub lead_epoch: LeadEpoch,
+    /// Remaining pending erasures for the calling Group member.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub pending: Vec<ErasureTarget>,
 }
 
 /// Parameters for `group.token.check` over mutual TLS.

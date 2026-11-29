@@ -582,12 +582,61 @@ fn sign_client_cert(
     (cert.der().to_vec(), key.serialize_der())
 }
 
+/// Opens a live mutual-TLS peer link with `cert_der`/`key_der`, completes
+/// `hello`, and returns the open stream so a test can observe it close on
+/// revocation (ADR 0055, issue 670).
+#[expect(
+    clippy::disallowed_types,
+    reason = "test opens a raw TCP link directly to the live peer listener to verify revocation closes existing links"
+)]
+fn open_live_peer_link(
+    address: SocketAddr,
+    lead_name: &str,
+    ca_der: &[u8],
+    cert_der: &[u8],
+    key_der: &[u8],
+    hello: &serde_json::Map<String, Value>,
+) -> BufReader<StreamOwned<ClientConnection, std::net::TcpStream>> {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
+    let config = Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                vec![CertificateDer::from(cert_der.to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec())),
+            )
+            .unwrap(),
+    );
+    let tcp = std::net::TcpStream::connect(address).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let server_name = ServerName::try_from(lead_name.to_owned()).unwrap();
+    let mut tls = StreamOwned::new(ClientConnection::new(config, server_name).unwrap(), tcp);
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "hello",
+        "params": Value::Object(hello.clone()),
+    });
+    writeln!(tls, "{request}").unwrap();
+    tls.flush().unwrap();
+    let mut reader = BufReader::new(tls);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert!(reply.get("result").is_some(), "live peer hello: {reply}");
+    reader
+}
+
 /// The peer link is a column of the endpoint table (ADR 0067): it accepts a
 /// valid Group member certificate and refuses another group's CA, a revoked
 /// Group member, an expired certificate, a plain connection and a non-`hello`
-/// first message, recording every refusal in the Audit log.
+/// first message, recording every refusal in the Audit log; revoking a Group
+/// member closes its existing open link and refuses subsequent connections.
 ///
-/// Covers: story:3-106, story:3-108, story:4-21
+/// Covers: story:3-106, story:3-108, story:4-21, story:4-30
 #[test]
 fn the_peer_link_passes_its_column_of_the_endpoint_table() {
     let (lead, valid, to_revoke) = (home(), home(), home());
@@ -597,13 +646,41 @@ fn the_peer_link_passes_its_column_of_the_endpoint_table() {
     let _ = joined_as(&lead, &formed, &valid, "valid-member", "127.0.0.1:0");
     let _ = joined_as(&lead, &formed, &to_revoke, "revoked-member", "127.0.0.1:0");
 
+    let hello = json!({
+        "protocol_version": PEER_PROTOCOL_VERSION,
+        "product": Product::Collie,
+        "product_version": VERSION,
+        "lead_epoch": 1,
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+
     let (valid_key, valid_cert, ca_cert, lead_name) = stored_peer_identity(&valid);
     let (revoked_key, revoked_cert, _, _) = stored_peer_identity(&to_revoke);
+    let mut open_revoked_link = open_live_peer_link(
+        address,
+        &lead_name,
+        &ca_cert,
+        &revoked_cert,
+        &revoked_key,
+        &hello,
+    );
     let _ = answered(
         &lead,
         &["group", "revoke", "--name", "revoked-member"],
         "GroupMemberRevoked",
     );
+    let mut closed_buf = String::new();
+    match open_revoked_link.read_line(&mut closed_buf) {
+        Ok(0) => {}
+        Err(error)
+            if error.kind() != std::io::ErrorKind::WouldBlock
+                && error.kind() != std::io::ErrorKind::TimedOut => {}
+        other => panic!(
+            "revoking a Group member must close its existing peer link, got {other:?} (buf={closed_buf:?})"
+        ),
+    }
 
     // Expired certificate signed by the group's own authority.
     let (ca_name, ca_key_der) = stored_authority(&lead);
@@ -639,15 +716,6 @@ fn the_peer_link_passes_its_column_of_the_endpoint_table() {
         now + Duration::from_hours(24),
     );
 
-    let hello = json!({
-        "protocol_version": PEER_PROTOCOL_VERSION,
-        "product": Product::Collie,
-        "product_version": VERSION,
-        "lead_epoch": 1,
-    })
-    .as_object()
-    .unwrap()
-    .clone();
     let tls = ListenerTls::new(lead_name, ca_cert).with_client_certificate(valid_cert, valid_key);
     let listener = Listener::new(
         ListenerKind::PeerLink,

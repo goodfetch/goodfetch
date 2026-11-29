@@ -4765,6 +4765,14 @@
           "arrived_in": "0.1",
           "description": "What its kind records, such as a Secret reference and the domain it\nwas sent to, never a secret's value."
         },
+        "group_member": {
+          "arrived_in": "0.1",
+          "description": "The Group member whose event this entry records, in a Daemon group\n(ADR 0055); none on a single machine.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "hash": {
           "arrived_in": "0.1",
           "description": "`SHA-256(previous hash ‖ RFC 8785 canonical JSON of the entry)`, in\nlowercase hex; an anchor's is the last pruned entry's.",
@@ -19111,6 +19119,38 @@
         }
       ]
     },
+    "SecretProviderNotSharedDetails": {
+      "description": "What `secret_provider_not_shared` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What makes the reference work across the group: a shared Secret\nprovider.",
+          "type": "string"
+        },
+        "placeholder": {
+          "arrived_in": "0.1",
+          "description": "The Secret placeholder the value was for, or the setting's key where\nno placeholder names it (such as `run_state.key_reference` or\n`secrets.resolve_each_use`).",
+          "type": "string"
+        },
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The local-only provider, by its scheme (`keychain` or `secretfile`).",
+          "type": "string"
+        },
+        "reference": {
+          "arrived_in": "0.1",
+          "description": "The Secret reference.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "placeholder",
+        "reference",
+        "provider",
+        "fix"
+      ],
+      "type": "object"
+    },
     "SecretResolveParams": {
       "description": "What `secret.resolve` asks a Secret provider Plugin for: the Secret\nreference to resolve, under the scheme its manifest declares.",
       "properties": {
@@ -24887,6 +24927,19 @@
       "group": "refused",
       "json_rpc_class": -32002,
       "name": "secret_input_refused",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Daemon group refused a local-only Secret provider (`keychain:` or `secretfile:`) for `run_state.key_reference` or a rotating credential, because another Group member cannot reach it. The details name the placeholder or setting, the reference, the provider and the fix (a shared Secret provider such as Vault or `OpenBao`, a cloud secrets manager, or a Kubernetes Secret), never a value.",
+      "details": {
+        "$ref": "#/$defs/SecretProviderNotSharedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "secret_provider_not_shared",
       "product": "collie",
       "retryable": false
     },

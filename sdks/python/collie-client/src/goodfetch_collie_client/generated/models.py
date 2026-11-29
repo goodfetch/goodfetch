@@ -6272,6 +6272,24 @@ class SecretInputRefusedReason(StrEnum):
     """
 
 
+class SecretProviderNotSharedDetails(BaseModel):
+    """What `secret_provider_not_shared` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    placeholder: str
+    """
+    The Secret placeholder the value was for, or the setting's key where
+    no placeholder names it (such as `run_state.key_reference` or
+    `secrets.resolve_each_use`).
+    """
+    provider: str
+    """The local-only provider, by its scheme (`keychain` or `secretfile`)."""
+    reference: str
+    """The Secret reference."""
+
+
 class SecretResolveParams(BaseModel):
     """
     What `secret.resolve` asks a Secret provider Plugin for: the Secret
@@ -9394,6 +9412,11 @@ class ExportedAuditEntry(BaseModel):
     """
     What its kind records, such as a Secret reference and the domain it
     was sent to, never a secret's value.
+    """
+    group_member: str | None = None
+    """
+    The Group member whose event this entry records, in a Daemon group
+    (ADR 0055); none on a single machine.
     """
     hash: str
     """

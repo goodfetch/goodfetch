@@ -107,6 +107,11 @@ pub struct AuditEntry {
     #[serde(default = "chained", skip_serializing_if = "is_chained")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub chained: bool,
+    /// The Group member whose event this entry records, in a Daemon group
+    /// (ADR 0055); none on a single machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub group_member: Option<String>,
 }
 
 /// An entry's `chained` when left out.

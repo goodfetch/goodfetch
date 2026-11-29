@@ -186,6 +186,36 @@ pub struct SecretInputRefusedDetails {
     pub reason: SecretInputRefusedReason,
 }
 
+/// A Daemon group refused a local-only Secret provider (ADR 0055).
+pub const SECRET_PROVIDER_NOT_SHARED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "secret_provider_not_shared",
+    description: "A Daemon group refused a local-only Secret provider (`keychain:` or `secretfile:`) for `run_state.key_reference` or a rotating credential, because another Group member cannot reach it. The details name the placeholder or setting, the reference, the provider and the fix (a shared Secret provider such as Vault or `OpenBao`, a cloud secrets manager, or a Kubernetes Secret), never a value.",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `secret_provider_not_shared` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretProviderNotSharedDetails {
+    /// The Secret placeholder the value was for, or the setting's key where
+    /// no placeholder names it (such as `run_state.key_reference` or
+    /// `secrets.resolve_each_use`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub placeholder: String,
+    /// The Secret reference.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reference: String,
+    /// The local-only provider, by its scheme (`keychain` or `secretfile`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub provider: String,
+    /// What makes the reference work across the group: a shared Secret
+    /// provider.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
+
 /// A Run's data key does not open under the key-encryption key a resume
 /// named (ADR 0015).
 pub const RUN_KEY_MISMATCH: ErrorCodeDefinition = ErrorCodeDefinition {
@@ -551,6 +581,7 @@ pub const ENTRIES: Entries = Entries {
         SECRET_UNBOUND,
         SECRET_DOMAIN_NOT_ALLOWED,
         SECRET_INPUT_REFUSED,
+        SECRET_PROVIDER_NOT_SHARED,
         RUN_KEY_MISMATCH,
         SESSION_EXPORT_OPEN_FAILED,
     ],

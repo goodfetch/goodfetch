@@ -35,6 +35,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use goodfetch_protocol::audit::{Actor, SECRET_REFERENCE_USED};
@@ -46,10 +47,11 @@ use goodfetch_protocol::secret_reference::{Provider, SecretReference};
 use goodfetch_protocol::secrets::placeholders::{BoundPlaceholder, SECRETS_PLACEHOLDERS};
 use goodfetch_protocol::secrets::{
     KEY_REFERENCE_IN_FILE, KEY_REFERENCE_IN_KEYCHAIN, RUN_STATE_KEY_REFERENCE,
-    SECRET_DOMAIN_NOT_ALLOWED, SECRET_INPUT_REFUSED, SECRET_UNAVAILABLE, SECRET_UNBOUND,
-    SECRETS_RESOLVE, SECRETS_RESOLVE_EACH_USE, SecretDomainNotAllowedDetails, SecretFailure,
-    SecretInputRefusedDetails, SecretInputRefusedReason, SecretResolved, SecretUnavailableDetails,
-    SecretUnboundDetails, SecretsResolveParams, TIMEOUT_SECRET,
+    SECRET_DOMAIN_NOT_ALLOWED, SECRET_INPUT_REFUSED, SECRET_PROVIDER_NOT_SHARED,
+    SECRET_UNAVAILABLE, SECRET_UNBOUND, SECRETS_RESOLVE, SECRETS_RESOLVE_EACH_USE,
+    SecretDomainNotAllowedDetails, SecretFailure, SecretInputRefusedDetails,
+    SecretInputRefusedReason, SecretProviderNotSharedDetails, SecretResolved,
+    SecretUnavailableDetails, SecretUnboundDetails, SecretsResolveParams, TIMEOUT_SECRET,
 };
 use goodfetch_protocol::security::SECURITY_REDACTION;
 use goodfetch_protocol::settings::SettingsLayer;
@@ -333,6 +335,21 @@ pub enum SecretError {
         /// Why it may not go there.
         reason: SecretInputRefusedReason,
     },
+    /// A Daemon group refused a local-only Secret provider (`keychain:` or
+    /// `secretfile:`) for `run_state.key_reference` or a rotating credential
+    /// (ADR 0055): `secret_provider_not_shared`.
+    #[error(
+        "a Daemon group refuses the local-only `{}` Secret provider (`{reference}`) for `{placeholder}`: {fix}",
+        reference.provider().as_str()
+    )]
+    ProviderNotShared {
+        /// The placeholder or the setting's key.
+        placeholder: String,
+        /// The reference.
+        reference: SecretReference,
+        /// What makes it work across the group: a shared Secret provider.
+        fix: String,
+    },
     /// The resolution could not be recorded in the Audit log, so its value
     /// was dropped unused.
     #[error("the use of `{reference}` for `{placeholder}` cannot be recorded: {source}")]
@@ -407,6 +424,20 @@ pub fn secret_error(error: &SecretError) -> CallError {
                 reason: *reason,
             },
         ),
+        SecretError::ProviderNotShared {
+            placeholder,
+            reference,
+            fix,
+        } => CallError::new(
+            &SECRET_PROVIDER_NOT_SHARED,
+            message,
+            &SecretProviderNotSharedDetails {
+                placeholder: placeholder.clone(),
+                reference: reference.to_string(),
+                provider: reference.provider().as_str().to_owned(),
+                fix: fix.clone(),
+            },
+        ),
         SecretError::Unrecorded { .. } => {
             tracing::error!("{error}");
             CallError::protocol(ProtocolFailure::InternalError, message)
@@ -450,6 +481,10 @@ struct Shared {
     masks: Masks,
     /// Where the waits before a busy provider is asked again draw from.
     entropy: Arc<crate::sync::AsyncMutex<Entropy>>,
+    /// Whether this engine belongs to a Daemon group (ADR 0055), where
+    /// local-only providers (`keychain:` and `secretfile:`) are refused for
+    /// `run_state.key_reference` and rotating credentials.
+    in_group: Arc<crate::sync::AtomicBool>,
 }
 
 impl std::fmt::Debug for Secrets {
@@ -547,7 +582,27 @@ impl Secrets {
             made: Arc::default(),
             masks: Masks::new(),
             entropy: Arc::new(crate::sync::AsyncMutex::owned(carried.entropy, state_owner)),
+            in_group: Arc::new(crate::sync::AtomicBool::new(false)),
         }))
+    }
+
+    /// The same driver, reading whether this engine is in a Daemon group from
+    /// `in_group` (ADR 0055).
+    #[must_use]
+    pub fn with_group_flag(mut self, in_group: Arc<crate::sync::AtomicBool>) -> Self {
+        Arc::make_mut(&mut self.0).in_group = in_group;
+        self
+    }
+
+    /// Sets whether this driver enforces Daemon group shared-provider rules.
+    pub fn set_in_group(&self, in_group: bool) {
+        self.0.in_group.store(in_group, Ordering::Release);
+    }
+
+    /// Whether this driver belongs to a Daemon group (ADR 0055).
+    #[must_use]
+    pub fn in_group(&self) -> bool {
+        self.0.in_group.load(Ordering::Acquire)
     }
 
     /// The same driver, each Run's values joining `masks`, the engine's,
@@ -578,6 +633,9 @@ impl Secrets {
     /// Dropping the future may leave the item made or not; the next call
     /// makes it again where it is missing.
     pub(crate) async fn make_key(&self, reference: &SecretReference) -> Result<(), SecretError> {
+        if self.in_group() && reference.provider().is_local_only() {
+            return Err(provider_not_shared(RUN_STATE_KEY_REFERENCE.name, reference));
+        }
         let unavailable = |failure: ProviderFailure| {
             let (failure, fix) = failure_of(failure, reference);
             SecretError::Unavailable {
@@ -1006,6 +1064,31 @@ impl RunSecrets {
         let _ = self.0.caller.set((run_id, client));
     }
 
+    /// Checks that no rotating credential listed in
+    /// `secrets.resolve_each_use` uses a local-only provider (`keychain:` or
+    /// `secretfile:`) when this engine belongs to a Daemon group (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError::ProviderNotShared`] naming the first local-only
+    /// rotating reference and a shared Secret provider as the fix.
+    pub fn check_rotating_providers(&self) -> Result<(), SecretError> {
+        if !self.0.secrets.in_group() {
+            return Ok(());
+        }
+        for raw in &self.0.each_use {
+            if let Ok(reference) = SecretReference::parse(raw)
+                && reference.provider().is_local_only()
+            {
+                return Err(provider_not_shared(
+                    SECRETS_RESOLVE_EACH_USE.name,
+                    &reference,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The value `reference` points to for `purpose`: refused for a domain
     /// its binding does not allow; the value resolved for its placeholder
     /// earlier in the Run, unless `secrets.resolve_each_use` lists it, or
@@ -1026,6 +1109,13 @@ impl RunSecrets {
         reference: &SecretReference,
         purpose: &Purpose<'_>,
     ) -> Result<SecretString, SecretError> {
+        if self.0.secrets.in_group()
+            && reference.provider().is_local_only()
+            && (purpose.placeholder == RUN_STATE_KEY_REFERENCE.name
+                || self.0.each_use.contains(reference.as_str()))
+        {
+            return Err(provider_not_shared(purpose.placeholder, reference));
+        }
         if let Some(domain) = purpose.domain
             && self.0.exception_hosts.reached(domain).await.is_some()
         {
@@ -1327,6 +1417,26 @@ impl ProviderFailure {
             },
             (failure, _) => failure,
         }
+    }
+}
+
+/// Builds the canonical `secret_provider_not_shared` error for a local-only
+/// Secret provider refused in a Daemon group (ADR 0055).
+fn provider_not_shared(placeholder: &str, reference: &SecretReference) -> SecretError {
+    let scheme = reference.provider().as_str();
+    let fix = if placeholder == RUN_STATE_KEY_REFERENCE.name {
+        format!(
+            "Configure a shared Secret provider that every Group member can reach (such as `vault:`, `aws-sm:`, `gcp-sm:`, `azure-kv:`, or a Kubernetes `Secret` via `env:`) and set `run_state.key_reference` to a reference in it instead of `{scheme}:`."
+        )
+    } else {
+        format!(
+            "Configure a shared Secret provider that every Group member can reach (such as `vault:`, `aws-sm:`, `gcp-sm:`, `azure-kv:`, or a Kubernetes `Secret` via `env:`) and move `{placeholder}` off the local-only `{scheme}:` provider."
+        )
+    };
+    SecretError::ProviderNotShared {
+        placeholder: placeholder.to_owned(),
+        reference: reference.clone(),
+        fix,
     }
 }
 

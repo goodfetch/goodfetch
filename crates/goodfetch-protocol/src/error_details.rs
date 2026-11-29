@@ -244,6 +244,7 @@ details! {
     crate::secrets::RunKeyMismatchDetails => ErrorCode::RUN_KEY_MISMATCH,
     crate::secrets::SecretDomainNotAllowedDetails => ErrorCode::SECRET_DOMAIN_NOT_ALLOWED,
     crate::secrets::SecretInputRefusedDetails => ErrorCode::SECRET_INPUT_REFUSED,
+    crate::secrets::SecretProviderNotSharedDetails => ErrorCode::SECRET_PROVIDER_NOT_SHARED,
     crate::secrets::SecretUnavailableDetails => ErrorCode::SECRET_UNAVAILABLE,
     crate::secrets::SecretUnboundDetails => ErrorCode::SECRET_UNBOUND,
     crate::secrets::SessionExportOpenFailedDetails => ErrorCode::SESSION_EXPORT_OPEN_FAILED,

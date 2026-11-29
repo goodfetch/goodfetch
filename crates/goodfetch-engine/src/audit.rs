@@ -44,10 +44,12 @@ use goodfetch_protocol::audit::{
 use goodfetch_protocol::catalog::{SharedType, SharedTypeValue};
 use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::formats::{AUDIT_LOG, Compatibility};
+use goodfetch_protocol::group::PeerAuditEntry;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::SettingsLayer;
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _};
+use tokio::sync::broadcast;
 
 use crate::sqlite_store::run_cached;
 use serde::{Deserialize, Serialize};
@@ -202,6 +204,42 @@ struct Head {
     hash: String,
 }
 
+/// Bounded capacity of the in-process broadcast channel carrying newly
+/// appended entries to a Group member's peer-link Audit feeder (ADR 0055).
+const APPEND_BROADCAST_CAPACITY: usize = 256;
+
+/// Table created lazily on the Lead Daemon's Audit log on its first
+/// peer-link append to deduplicate each Group member's entries atomically
+/// with the entry write (ADR 0055, issue 671).
+const MEMBER_PROGRESS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS member_progress (
+    member TEXT NOT NULL PRIMARY KEY,
+    last_sequence INTEGER NOT NULL
+) STRICT";
+
+const SELECT_MEMBER_PROGRESS: &str = "SELECT last_sequence FROM member_progress WHERE member = ?1";
+
+const UPSERT_MEMBER_PROGRESS: &str = "INSERT INTO member_progress (member, last_sequence)
+    VALUES (?1, ?2)
+    ON CONFLICT (member) DO UPDATE SET last_sequence = excluded.last_sequence";
+
+/// Outcome of appending one Group member's Audit log entry at the Lead Daemon
+/// (ADR 0055, issue 671).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberAppendOutcome {
+    /// Appended as a new entry tagged with its sending Group member.
+    Appended {
+        /// The entry written to the Lead Daemon's Audit log.
+        entry: AuditEntry,
+        /// The highest member-local sequence now recorded for this member.
+        highest_member_sequence: u64,
+    },
+    /// Already appended earlier (idempotent retry); skipped without duplicating.
+    Duplicate {
+        /// The highest member-local sequence already recorded for this member.
+        highest_member_sequence: u64,
+    },
+}
+
 /// The Audit log of one user: its store, with its writer, and the Runs
 /// whose entries it writes unchained. Clones share both.
 #[derive(Clone, Debug)]
@@ -210,6 +248,10 @@ pub struct AuditLog {
     writer: Arc<StateActor<Held>>,
     /// The Runs whose entries are written unchained, shared by its clones.
     unchained: Arc<Mutex<BTreeSet<RunId>>>,
+    /// This engine's Group member name when in a Daemon group (ADR 0055).
+    group_member: Arc<Mutex<Option<String>>>,
+    /// Broadcasts newly committed local entries to the Daemon group feeder.
+    appended_tx: broadcast::Sender<AuditEntry>,
 }
 
 /// The store of an Audit log: its file, its head file, the VFS it opens
@@ -239,6 +281,7 @@ struct Held {
     connection: Option<Connection>,
     tail: Option<Tail>,
     opened: bool,
+    member_progress_ready: bool,
 }
 
 /// Where the chain ends: the sequence the next entry takes, the hash a
@@ -256,7 +299,10 @@ impl AuditLog {
     /// The Audit log of `home`, opened through the SQLite VFS named `vfs`
     /// (none in production, ADR 0060), written by an actor of `owner`.
     pub fn of(home: &Home, vfs: Option<String>, owner: Arc<TaskOwner>) -> Self {
-        let unchained = Arc::new(Mutex::owned(BTreeSet::new(), owner.state_owner()));
+        let state_owner = owner.state_owner();
+        let unchained = Arc::new(Mutex::owned(BTreeSet::new(), state_owner.clone()));
+        let group_member = Arc::new(Mutex::owned(None, state_owner));
+        let (appended_tx, _) = broadcast::channel(APPEND_BROADCAST_CAPACITY);
         Self {
             store: Arc::new(Store {
                 path: home.audit_log(),
@@ -268,7 +314,29 @@ impl AuditLog {
             }),
             writer: Arc::new(StateActor::of(WRITER, owner)),
             unchained,
+            group_member,
+            appended_tx,
         }
+    }
+
+    /// Sets or clears this engine's Group member name (ADR 0055). When set,
+    /// entries recorded through [`AuditLog::record`] and
+    /// [`AuditLog::record_together`] are tagged with this member.
+    pub fn set_group_member(&self, member: Option<String>) {
+        *self.group_member.lock() = member;
+    }
+
+    /// This engine's Group member name when it belongs to a Daemon group.
+    #[must_use]
+    pub fn group_member(&self) -> Option<String> {
+        self.group_member.lock().clone()
+    }
+
+    /// Subscribes to newly committed local entries so a Group member's peer
+    /// feeder forwards them to the Lead Daemon (ADR 0055).
+    #[must_use]
+    pub fn subscribe_appends(&self) -> broadcast::Receiver<AuditEntry> {
+        self.appended_tx.subscribe()
     }
 
     /// Its store, to configure: the log then writes through a writer of its
@@ -404,7 +472,41 @@ impl AuditLog {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        self.write(move |store, held| store.commit_entries(held, entries, now))
+        let group_member = self.group_member();
+        let appended_tx = self.appended_tx.clone();
+        self.write(move |store, held| {
+            let recorded = store.commit_entries(held, entries, now, group_member.as_deref())?;
+            if appended_tx.receiver_count() > 0 {
+                for entry in &recorded {
+                    if !is_local_maintenance_kind(&entry.kind) {
+                        let _ = appended_tx.send(entry.clone());
+                    }
+                }
+            }
+            Ok(recorded)
+        })
+        .await
+    }
+
+    /// Appends one entry received from Group member `member` over the peer
+    /// link on the Lead Daemon's single writer, one transaction per entry
+    /// (ADRs 0055 and 0140, issue 671). Retries carrying a `member_sequence`
+    /// already recorded for `member` are skipped idempotently.
+    ///
+    /// # Errors
+    ///
+    /// When the store or head file cannot be written, the store is of another
+    /// major, or the writer is not running.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the entry appended.
+    pub async fn record_from_member(
+        &self,
+        member: String,
+        entry: PeerAuditEntry,
+    ) -> Result<MemberAppendOutcome, AuditError> {
+        self.write(move |store, held| store.commit_member_entry(held, &member, entry))
             .await
     }
 
@@ -462,8 +564,11 @@ impl AuditLog {
         layer: Option<SettingsLayer>,
         now: Timestamp,
     ) -> Result<Option<AuditEntry>, AuditError> {
-        self.write(move |store, held| store.prune(held, retention, layer, now))
-            .await
+        let group_member = self.group_member();
+        self.write(move |store, held| {
+            store.prune(held, retention, layer, now, group_member.as_deref())
+        })
+        .await
     }
 
     /// Runs `work` on the writer, starting it at the first write, and
@@ -509,6 +614,17 @@ impl AuditLog {
     pub fn export(&self) -> Result<Vec<ExportedAuditEntry>, AuditError> {
         self.store.export()
     }
+
+    /// Every entry whose sequence is strictly greater than `after`, in
+    /// ascending sequence order, for a Group member's peer feeder catching up
+    /// (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read, or is of another major.
+    pub fn entries_after(&self, after: u64) -> Result<Vec<AuditEntry>, AuditError> {
+        self.store.entries_after(after)
+    }
 }
 
 /// An entry to append: its origin, its kind, its details and whether it is
@@ -525,6 +641,7 @@ impl Store {
         held: &mut Held,
         entries: Vec<Appended>,
         now: Timestamp,
+        group_member: Option<&str>,
     ) -> Result<Vec<AuditEntry>, AuditError> {
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
         let cached = held.tail;
@@ -545,6 +662,7 @@ impl Store {
                     run_id: origin.run_id,
                     details,
                     chained,
+                    group_member: group_member.map(str::to_owned),
                 };
                 let (canonical, hash) = self.append(transaction, &tail.previous, &entry)?;
                 if chained {
@@ -568,6 +686,95 @@ impl Store {
         self.appended(appended)
     }
 
+    /// Appends one Group member's Audit log entry on the Lead Daemon's single
+    /// writer in one transaction, skipping retries whose `member_sequence` was
+    /// already recorded for `member` (ADRs 0055 and 0140, issue 671).
+    fn commit_member_entry(
+        &self,
+        held: &mut Held,
+        member: &str,
+        peer: PeerAuditEntry,
+    ) -> Result<MemberAppendOutcome, AuditError> {
+        let failed = |error: &dyn std::fmt::Display| self.failed(error);
+        if is_local_maintenance_kind(&peer.kind) {
+            return Err(failed(
+                &"local retention audit entries cannot be appended from a Group member",
+            ));
+        }
+        let cached = held.tail;
+        let ensure_table = !held.member_progress_ready;
+        let connection = self.connection(&mut held.connection, &mut held.opened)?;
+        let mut duplicate_highest = None;
+        let committed = self.immediate(connection, |transaction| {
+            if ensure_table {
+                transaction
+                    .prepare_cached(MEMBER_PROGRESS_SCHEMA)
+                    .and_then(|mut statement| statement.execute([]))
+                    .map_err(|error| failed(&error))?;
+            }
+            let last_sequence: u64 = transaction
+                .prepare_cached(SELECT_MEMBER_PROGRESS)
+                .and_then(|mut statement| {
+                    statement
+                        .query_row([member], |row| row.get::<_, i64>(0))
+                        .optional()
+                })
+                .map_err(|error| failed(&error))?
+                .and_then(|value| u64::try_from(value).ok())
+                .unwrap_or(0);
+            if peer.member_sequence <= last_sequence {
+                duplicate_highest = Some(last_sequence);
+                return Ok(None);
+            }
+            let mut tail = self.after_last(transaction, cached)?;
+            let entry = AuditEntry {
+                sequence: tail.next,
+                time: peer.time,
+                kind: peer.kind,
+                actor: peer.actor,
+                surface: peer.surface,
+                layer: peer.layer,
+                run_id: peer.run_id,
+                details: peer.details,
+                chained: peer.chained,
+                group_member: Some(member.to_owned()),
+            };
+            let (canonical, hash) = self.append(transaction, &tail.previous, &entry)?;
+            if entry.chained {
+                tail.previous =
+                    decode(&hash).ok_or_else(|| failed(&"an entry's hash is no SHA-256"))?;
+            }
+            tail.next += 1;
+            transaction
+                .prepare_cached(UPSERT_MEMBER_PROGRESS)
+                .and_then(|mut statement| statement.execute((member, stored(peer.member_sequence))))
+                .map_err(|error| failed(&error))?;
+            Ok(Some((
+                Stored {
+                    entry,
+                    canonical,
+                    hash,
+                },
+                tail,
+            )))
+        })?;
+        held.member_progress_ready = true;
+        let Some((stored_entry, tail)) = committed else {
+            return Ok(MemberAppendOutcome::Duplicate {
+                highest_member_sequence: duplicate_highest.unwrap_or(0),
+            });
+        };
+        held.tail = Some(tail);
+        let entry = self
+            .appended(vec![stored_entry])?
+            .pop()
+            .ok_or_else(|| failed(&"the member append answered no entry"))?;
+        Ok(MemberAppendOutcome::Appended {
+            entry,
+            highest_member_sequence: peer.member_sequence,
+        })
+    }
+
     /// Prunes as [`AuditLog::prune`] says, on the writer's connection,
     /// leaving it the tail its pruning record makes.
     fn prune(
@@ -576,6 +783,7 @@ impl Store {
         retention: Duration,
         layer: Option<SettingsLayer>,
         now: Timestamp,
+        group_member: Option<&str>,
     ) -> Result<Option<AuditEntry>, AuditError> {
         self.work.count(Row::Prunes);
         self.work.count(Row::AuditPrunes);
@@ -625,6 +833,7 @@ impl Store {
                     "retention": u64::try_from(retention.as_millis()).unwrap_or(u64::MAX),
                 }),
                 chained: true,
+                group_member: group_member.map(str::to_owned),
             };
             let (canonical, hash) = self.append(transaction, &tail.previous, &pruned)?;
             Ok(Some((pruned, canonical, hash, tail)))
@@ -916,6 +1125,36 @@ impl Store {
         Ok(exported)
     }
 
+    /// As [`AuditLog::entries_after`], on a connection of its own.
+    fn entries_after(&self, after: u64) -> Result<Vec<AuditEntry>, AuditError> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let failed = |error: &dyn std::fmt::Display| self.failed(error);
+        let connection = self.open(false)?;
+        let mut statement = connection
+            .prepare(
+                "SELECT sequence, entry, hash FROM entries WHERE sequence > ?1 ORDER BY sequence",
+            )
+            .map_err(|error| failed(&error))?;
+        let mut rows = statement
+            .query([stored(after)])
+            .map_err(|error| failed(&error))?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(|error| failed(&error))? {
+            let (sequence, entry, _) = stored_row(row).map_err(|error| failed(&error))?;
+            let entry: AuditEntry = serde_json::from_str(&entry).map_err(|error| {
+                failed(&format!(
+                    "the entry at sequence {sequence} is unreadable: {error}"
+                ))
+            })?;
+            if !is_local_maintenance_kind(&entry.kind) {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+
     /// The head file's content; none when it is missing or unreadable.
     fn read_head(&self) -> Option<Head> {
         #[expect(
@@ -1185,6 +1424,13 @@ impl Walk {
     }
 }
 
+/// Whether `kind` is local retention metadata (`audit.anchor` or
+/// `audit.pruned`) that belongs only to one store's retention history and must
+/// never be forwarded across a Daemon group (ADR 0055).
+pub(crate) fn is_local_maintenance_kind(kind: &str) -> bool {
+    kind == AUDIT_LOG_ANCHOR.name || kind == AUDIT_LOG_PRUNED.name
+}
+
 /// The hash that chains an entry, whose canonical text is `canonical`, to
 /// the entry before it, whose hash is `previous`, in lowercase hex.
 fn chained(previous: &[u8; 32], canonical: &str) -> String {
@@ -1269,6 +1515,7 @@ fn anchor_entry(
         run_id: None,
         details: json!({ "last_pruned_hash": last_pruned_hash }),
         chained: true,
+        group_member: None,
     }
 }
 

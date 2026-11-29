@@ -980,7 +980,8 @@ impl Engine {
             Arc::clone(context.owner()),
             dependencies.clock,
         )
-        .masked_by(self.dispatch.masks.clone());
+        .masked_by(self.dispatch.masks.clone())
+        .with_group_flag(context.in_group_flag());
         let secrets = self
             .secret_providers
             .iter()
@@ -1276,9 +1277,7 @@ async fn sync_group_redirect_config(context: &EngineContext) {
     let Ok(Some(row)) = found else {
         return;
     };
-    context
-        .settings()
-        .set_group_member(Some(row.member_name.clone()));
+    context.set_group_member(Some(row.member_name.clone()));
     let client = crate::ledger::RedirectClient::new(row);
     let fetched = context
         .owner()

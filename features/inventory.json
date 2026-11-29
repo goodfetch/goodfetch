@@ -3806,6 +3806,17 @@
       ]
     },
     {
+      "id": "error:secret_provider_not_shared",
+      "kind": "error",
+      "area": 4,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:secret_unavailable",
       "kind": "error",
       "area": 4,

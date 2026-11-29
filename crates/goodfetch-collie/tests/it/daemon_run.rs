@@ -14,17 +14,15 @@
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-use std::io::{BufRead as _, BufReader};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use goodfetch_protocol::home::{DaemonFile, RUN_FILE};
 use goodfetch_test_client::DaemonClient;
 use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{DaemonEndpoint, Process, RuntimeFile, TestEnv, record_command_in};
+pub(crate) use goodfetch_test_support::Foreground;
+use goodfetch_test_support::{DaemonEndpoint, RuntimeFile, TestEnv};
 use serde_json::{Value, json};
 
 use crate::daemon_hello;
@@ -33,10 +31,6 @@ const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 
 /// This commit's Product version, whose major folder is `0.0`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// How long a test waits for a line the Daemon must log; a failure, never
-/// a measure.
-const LOG_DEADLINE: Duration = Duration::from_secs(60);
 
 /// The `daemon.address` a test configures: loopback on port 0, so the
 /// Daemon takes a free port itself and names it in its log (TESTING.md: no
@@ -55,141 +49,6 @@ pub(crate) fn took_a_free_port(endpoint: &DaemonEndpoint) -> bool {
         if bound.ip() == Ipv4Addr::LOCALHOST
             && bound.port() != 0
             && *bound != default)
-}
-
-/// A foreground Daemon the test started, with its stdout's lines read on a
-/// thread of their own. Once it exits, `daemon run` goes into the test's
-/// command record with its exit code (ADR 0072).
-pub(crate) struct Foreground {
-    /// The test's folder, which holds its command record.
-    folder: PathBuf,
-    pub(crate) process: Process,
-    lines: mpsc::Receiver<String>,
-    /// Every line it wrote to stdout so far.
-    pub(crate) logged: Vec<String>,
-}
-
-impl Foreground {
-    /// Starts `executable daemon run` in `env`, with `variables` added to
-    /// its environment.
-    pub(crate) fn start(env: &TestEnv, executable: &str, variables: &[(&str, &str)]) -> Self {
-        let mut command = env.process_command(executable);
-        command
-            .args(["daemon", "run"])
-            .envs(variables.iter().copied());
-        Self::spawned(env, &mut command)
-    }
-
-    /// Starts `command`, which runs `daemon run`, in `env`.
-    pub(crate) fn spawned(env: &TestEnv, command: &mut std::process::Command) -> Self {
-        let process = env.spawn(command.stderr(Stdio::null())).unwrap();
-        let stdout = process.child().stdout.take().unwrap();
-        let (sent, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { return };
-                if sent.send(line).is_err() {
-                    return;
-                }
-            }
-        });
-        Self {
-            folder: env.folder().to_owned(),
-            process,
-            lines,
-            logged: Vec::new(),
-        }
-    }
-
-    /// Its next line on stdout, which must be one JSON document.
-    pub(crate) fn first_line(&mut self) -> Value {
-        let line = self
-            .lines
-            .recv_timeout(LOG_DEADLINE)
-            .unwrap_or_else(|_| panic!("no line on its stdout: {:#?}", self.logged));
-        self.logged.push(line.clone());
-        serde_json::from_str(&line).unwrap()
-    }
-
-    /// The fields of the first log record from here on whose message is
-    /// `message`.
-    pub(crate) fn record(&mut self, message: &str) -> Value {
-        self.first_record("message", message)
-    }
-
-    /// The fields of the first log record from here on whose field `name`
-    /// is `value`.
-    pub(crate) fn first_record(&mut self, name: &str, value: &str) -> Value {
-        loop {
-            let line = self
-                .lines
-                .recv_timeout(LOG_DEADLINE)
-                .unwrap_or_else(|_| panic!("no `{name}` `{value}` in its log: {:#?}", self.logged));
-            self.logged.push(line.clone());
-            if let Ok(record) = serde_json::from_str::<Value>(&line)
-                && record["fields"][name] == json!(value)
-            {
-                return record["fields"].clone();
-            }
-        }
-    }
-
-    /// The fields of the next refusal of a Connection it logs from here on,
-    /// or `None` when it logs none within the deadline.
-    pub(crate) fn refusal(&mut self) -> Option<Value> {
-        while let Ok(line) = self.lines.recv_timeout(LOG_DEADLINE) {
-            self.logged.push(line.clone());
-            if let Ok(record) = serde_json::from_str::<Value>(&line)
-                && record["target"] == json!("goodfetch::rpc::refusal")
-            {
-                return Some(record["fields"].clone());
-            }
-        }
-        None
-    }
-
-    /// Where it serves, as it logged once it did.
-    pub(crate) fn serving(&mut self) -> DaemonEndpoint {
-        let serves = self.record("the foreground Daemon serves");
-        DaemonEndpoint::Tcp(serves["endpoint"].as_str().unwrap().parse().unwrap())
-    }
-
-    /// The one-time setup code logged once at startup by a fresh Exposed
-    /// Daemon, if any.
-    pub(crate) fn setup_code(&self) -> Option<String> {
-        self.logged.iter().find_map(|line| {
-            let record: Value = serde_json::from_str(line).ok()?;
-            record["fields"]["setup_code"].as_str().map(str::to_owned)
-        })
-    }
-
-    /// Sends it `SIGTERM`, and waits for it to exit, reading the rest of its
-    /// log; whether it exited with 0.
-    pub(crate) fn terminate(&mut self) -> bool {
-        self.signal();
-        self.exited()
-    }
-
-    /// Sends it `SIGTERM`, through `kill -TERM`.
-    pub(crate) fn signal(&self) {
-        let pid = self.process.child().id().to_string();
-        let sent = std::process::Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .unwrap();
-        assert!(sent.success(), "`kill -TERM {pid}` failed");
-    }
-
-    /// Waits for it to exit, reading the rest of its log, and records
-    /// `daemon run` with its exit code; whether it exited with 0.
-    pub(crate) fn exited(&mut self) -> bool {
-        let exited = self.process.child().wait().unwrap();
-        while let Ok(line) = self.lines.recv_timeout(LOG_DEADLINE) {
-            self.logged.push(line);
-        }
-        record_command_in(&self.folder, &["daemon", "run"], exited.code()).unwrap();
-        exited.success()
-    }
 }
 
 /// The persistent token Clients of the foreground Daemon open with.

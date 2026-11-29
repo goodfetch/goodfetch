@@ -13821,6 +13821,11 @@ class RunProgress(BaseModel):
     The worst storage level among the filesystems the Run writes to,
     once one is above `normal` (ADR 0122).
     """
+    warning: RunWarning | None = None
+    """
+    Current non-fatal warning on the Run, such as `lead_unreachable` when a
+    Daemon group's Lead Daemon cannot be reached (ADR 0055).
+    """
     writer: RunWriter
     """Whether an engine works it."""
 

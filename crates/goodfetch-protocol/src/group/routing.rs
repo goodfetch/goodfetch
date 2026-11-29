@@ -93,6 +93,10 @@ pub struct RunMovedDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub owner: Option<String>,
+    /// The `daemon.advertise_url` Clients reach the new owner at, when known (ADR 0055).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub advertise_url: Option<String>,
 }
 
 /// What a Group member can run and how Clients reach it directly (ADR 0055).

@@ -715,6 +715,8 @@ pub use crate::engine_context::{
 };
 pub use crate::run_state::LimitScopeReader;
 
+pub use crate::runs::{SampledFolderResolver, StorageHolds};
+
 /// What one domain crate adds to the engine.
 #[derive(Clone)]
 pub struct Contribution {
@@ -744,6 +746,7 @@ pub struct Contribution {
     attempt_stagings: Vec<Arc<dyn AttemptStaging>>,
     notification_dispatcher: Option<Arc<dyn NotificationDispatcher>>,
     run_end_observers: Vec<RunEndObserver>,
+    sampled_folders: Vec<(StorageHolds, SampledFolderResolver)>,
     http_records_operation: Option<&'static str>,
 }
 
@@ -759,6 +762,7 @@ impl Contribution {
             attempt_stagings: Vec::new(),
             notification_dispatcher: None,
             run_end_observers: Vec::new(),
+            sampled_folders: Vec::new(),
             http_records_operation: None,
             name,
             handlers: Vec::new(),
@@ -1070,6 +1074,19 @@ impl Contribution {
         self
     }
 
+    /// The same, registering a folder resolved from the engine's settings that
+    /// the Resource governor samples and reports in the storage metrics under
+    /// `holds` (ADR 0122).
+    #[must_use]
+    pub fn with_sampled_folder(
+        mut self,
+        holds: StorageHolds,
+        resolver: SampledFolderResolver,
+    ) -> Self {
+        self.sampled_folders.push((holds, resolver));
+        self
+    }
+
     /// Who contributes it.
     pub fn name(&self) -> &'static str {
         self.name
@@ -1247,6 +1264,14 @@ impl Composition {
         self.contributions
             .iter()
             .flat_map(|contribution| contribution.run_end_observers.iter().cloned())
+            .collect()
+    }
+
+    /// Every contribution's extra storage-metric folders, in order.
+    pub(crate) fn sampled_folders(&self) -> Vec<(StorageHolds, SampledFolderResolver)> {
+        self.contributions
+            .iter()
+            .flat_map(|contribution| contribution.sampled_folders.iter().cloned())
             .collect()
     }
 

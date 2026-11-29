@@ -12598,6 +12598,11 @@ export interface RunProgress {
    */
   storage?: RunStorage | null;
   /**
+   * Current non-fatal warning on the Run, such as `lead_unreachable` when a
+   * Daemon group's Lead Daemon cannot be reached (ADR 0055).
+   */
+  warning?: RunWarning | null;
+  /**
    * Whether an engine works it.
    */
   writer: RunWriter;
@@ -12623,6 +12628,31 @@ export interface RunStorage {
    * The level.
    */
   level: StorageLevel;
+}
+/**
+ * What a Run warns of (ADR 0102): a code of the warning table, or of a
+ * newer engine's, kept as it is, with its message and what it concerns.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunWarning".
+ */
+export interface RunWarning {
+  /**
+   * Its code.
+   */
+  code: string;
+  /**
+   * The folder it concerns.
+   */
+  folder?: string | null;
+  /**
+   * What it says, for people.
+   */
+  message: string;
+  /**
+   * The Sessions it concerns.
+   */
+  sessions?: string[];
 }
 /**
  * What `run.progress` takes.
@@ -12841,31 +12871,6 @@ export interface RunUsage {
    * it caps (ADR 0041): *uncapped*.
    */
   uncapped?: boolean;
-}
-/**
- * What a Run warns of (ADR 0102): a code of the warning table, or of a
- * newer engine's, kept as it is, with its message and what it concerns.
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "RunWarning".
- */
-export interface RunWarning {
-  /**
-   * Its code.
-   */
-  code: string;
-  /**
-   * The folder it concerns.
-   */
-  folder?: string | null;
-  /**
-   * What it says, for people.
-   */
-  message: string;
-  /**
-   * The Sessions it concerns.
-   */
-  sessions?: string[];
 }
 /**
  * A setting that weakened a safeguard for a Run (ADR 0028): its key, its

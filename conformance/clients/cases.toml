@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "74"
+version = "75"
 
 [[capability]]
 name = "lifecycle"
@@ -1162,3 +1162,20 @@ covers = [
 ]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-rust = ["daemon"] }
+
+# Daemon groups from the client (ADR 0055; issue 1358):
+# - `groupMember` / `group_member` / `.group_member()` pins a Run start to a
+#   named Group member on the wire.
+# - `run_moved` with `advertise_url` is followed once over WebSocket to the
+#   named Group member; a second `run_moved` redirect raises `run_moved`.
+# - `lead_unreachable` raises as a retryable `UnavailableError` on the call
+#   that needed the lead, and `run.progress` surfaces it in `warning`
+#   (`code == "lead_unreachable"`).
+[[capability]]
+name = "daemon-groups"
+
+[[capability.case]]
+id = "daemon-group-client"
+covers = ["story:11-133", "error:run_moved", "error:lead_unreachable"]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-typescript = ["daemon"], sdk-python = ["daemon"], sdk-rust = ["daemon"] }

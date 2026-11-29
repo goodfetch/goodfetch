@@ -236,7 +236,7 @@ fn run_inner(
             &files,
             configured.drain_grace,
         );
-        run_until_drained(
+        Box::pin(run_until_drained(
             engine,
             listener,
             dependencies,
@@ -244,7 +244,7 @@ fn run_inner(
             signalled,
             asked,
             configured.drain_grace,
-        )
+        ))
         .await
     });
     runtime.shutdown_background();

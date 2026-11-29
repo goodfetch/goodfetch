@@ -73,9 +73,23 @@ case "$mode" in
     exclusions=$(cargo run --quiet --bin xtask -- quarantine exclude)
     skips=$(ci/nextest-skips.sh "$exclusions")
     while IFS= read -r argument; do [[ -z "$argument" ]] || skip+=("$argument"); done <<<"$skips"
+    # A failed test under a mutant is the mutant's verdict, never a folder to
+    # inspect: drop failed test folders on teardown and give the run its own
+    # TMPDIR so anything a killed test leaves is removed however the run ends.
+    mutants_tmp=$(mktemp -d "${TMPDIR:-/tmp}/goodfetch-mutants.XXXXXX")
+    mutants_child=""
+    trap '[[ -z $mutants_child ]] || { kill -TERM "$mutants_child" 2>/dev/null || true; wait "$mutants_child" 2>/dev/null || true; }; rm -rf "$mutants_tmp"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
+    export GOODFETCH_TEST_DROP_KEPT_FOLDER=1
+    export TMPDIR="$mutants_tmp"
     status=0
     cargo mutants --in-diff "$out/change.diff" --test-tool nextest --shard "$shard" \
-      --no-shuffle --in-place --output "$out" -- ${skip[@]+"${skip[@]}"} || status=$?
+      --no-shuffle --in-place --output "$out" -- ${skip[@]+"${skip[@]}"} &
+    mutants_child=$!
+    wait "$mutants_child" || status=$?
+    mutants_child=""
     # 2: a mutant survived; 3: a mutant's tests timed out. Both are listed in
     # the report and fail nothing.
     case "$status" in

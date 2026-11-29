@@ -1450,6 +1450,7 @@ enum Command {
     SafeStop(
         RunId,
         StoppedBy,
+        StopTimeout,
         Option<RawMark>,
         oneshot::Sender<Result<Waiting, RunError>>,
     ),
@@ -1921,6 +1922,18 @@ fn redaction(settings: Option<&RunSettings>) -> Redaction {
     } else {
         Redaction::Off
     }
+}
+
+/// The explicit `timeout` argument on `run.stop`, forwarded to the Run's owner
+/// when another engine writes it (#1656).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopTimeout {
+    /// Absent: use the Run's `timeout.close`.
+    Default,
+    /// `null`: wait with no deadline.
+    None,
+    /// Explicit wait bound in milliseconds.
+    Millis(u64),
 }
 
 impl Runs {
@@ -2705,9 +2718,16 @@ impl Runs {
         &self,
         run_id: RunId,
         by: StoppedBy,
+        timeout: StopTimeout,
     ) -> impl Future<Output = Result<RunReport, RunError>> + Send + use<> {
         let (answer, answered) = oneshot::channel();
-        self.send_now(Command::SafeStop(run_id, by, trace::raw_mark(), answer));
+        self.send_now(Command::SafeStop(
+            run_id,
+            by,
+            timeout,
+            trace::raw_mark(),
+            answer,
+        ));
         async move {
             match answered.await.map_err(|_| RunError::Stopped)?? {
                 Waiting::Report(report) => wait_for(report).await,
@@ -4511,8 +4531,8 @@ impl Registry {
                 self.resume(resume, connection, answer);
             }
             Command::Machine(answer) => self.machine(answer),
-            Command::SafeStop(run_id, by, raw, answer) => {
-                let stopped = self.safe_stop(&run_id, by, raw).await;
+            Command::SafeStop(run_id, by, timeout, raw, answer) => {
+                let stopped = self.safe_stop(&run_id, by, timeout, raw);
                 self.reply(&run_id, stopped, answer);
             }
             Command::Reader(run_id, answer) => _ = answer.send(Ok(self.reader(&run_id))),
@@ -5386,7 +5406,7 @@ impl Registry {
             Command::Finish(_, _, _, answer) | Command::Stop(_, _, _, _, answer) => {
                 _ = answer.send(Err(refused()));
             }
-            Command::Abort(_, _, _, _, answer) | Command::SafeStop(_, _, _, answer) => {
+            Command::Abort(_, _, _, _, answer) | Command::SafeStop(_, _, _, _, answer) => {
                 _ = answer.send(Err(refused()));
             }
             Command::Checkpoint(_, _, answer) => _ = answer.send(Err(refused())),
@@ -6129,7 +6149,7 @@ impl Registry {
         let (Command::Finish(run_id, _, raw, _)
         | Command::Abort(run_id, _, _, raw, _)
         | Command::Stop(run_id, _, _, raw, _)
-        | Command::SafeStop(run_id, _, raw, _)) = command
+        | Command::SafeStop(run_id, _, _, raw, _)) = command
         else {
             return;
         };
@@ -6160,12 +6180,14 @@ impl Registry {
     }
 
     /// Asks a live Run of this engine's to stop at its next safe point as an
-    /// abort by `by`, answers the report of an ended one, and stops one no
-    /// engine of its own runs as an abort does.
-    async fn safe_stop(
+    /// abort by `by`, answers the report of an ended one, forwards `run.stop`
+    /// to the owner of one another engine writes (#1656), and stops one no
+    /// engine runs as an abort does.
+    fn safe_stop(
         &mut self,
         run_id: &RunId,
         by: StoppedBy,
+        timeout: StopTimeout,
         raw: Option<RawMark>,
     ) -> Reply<Result<Waiting, RunError>> {
         if let Some(live) = self.live.get(run_id) {
@@ -6179,8 +6201,72 @@ impl Registry {
                 .ended_report(run_id)
                 .map(|report| report.map(Waiting::Report));
         }
-        self.abort(run_id, Aborter::by(by), Forwarded::No, raw)
-            .await
+        let take_over = self.take_over(run_id, Aborter::by(by));
+        let reached_at = self.setup.reached_at.clone();
+        let (answer, answered) = oneshot::channel();
+        self.ending_owner.spawn(async move {
+            let run_stop = async move {
+                let live_elsewhere = {
+                    let folder = take_over.folder.clone();
+                    take_over
+                        .owner
+                        .blocking(move || test_writer(&folder).ok() == Some(Writer::Live))
+                        .await
+                };
+                if live_elsewhere
+                    && let Some(owner) = take_over
+                        .index
+                        .read(take_over.run_id.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|row| row.owner)
+                        .filter(|owner| Some(owner) != reached_at.as_ref())
+                {
+                    let params = serde_json::to_value(goodfetch_protocol::run::RunStopParams {
+                        run_id: take_over.run_id.clone(),
+                        timeout: match timeout {
+                            StopTimeout::Default => None,
+                            StopTimeout::None => Some(None),
+                            StopTimeout::Millis(millis) => Some(Some(millis)),
+                        },
+                    })
+                    .expect("invariant: `run.stop` params encode");
+                    match take_over
+                        .forwarder
+                        .read(
+                            &owner,
+                            Product::Collie,
+                            goodfetch_protocol::run::RUN_STOP.name,
+                            params,
+                            &take_over.owner,
+                        )
+                        .await
+                    {
+                        Some(Ok(value)) => {
+                            return serde_json::from_value(value).map_err(|error| {
+                                RunError::Internal {
+                                    run_id: take_over.run_id.clone(),
+                                    message: format!(
+                                        "the Run's owner answered `{}` with no Run report: {error}",
+                                        goodfetch_protocol::run::RUN_STOP.name
+                                    ),
+                                }
+                            });
+                        }
+                        Some(Err(failure)) => return Err(RunError::Forwarded(Box::new(failure))),
+                        None => {}
+                    }
+                }
+                Box::pin(take_over.abort()).await
+            };
+            let stopped = match raw {
+                Some(mark) => trace::raw_call(mark, run_stop).await,
+                None => run_stop.await,
+            };
+            let _ = answer.send(stopped);
+        });
+        Reply::Now(Ok(Waiting::TakeOver(answered)))
     }
 
     /// Stops a live Run of this engine's, answers the report of one it
@@ -6205,8 +6291,22 @@ impl Registry {
         if forwarded == Forwarded::Yes {
             return Reply::Now(Err(RunError::NotOwned(run_id.clone())));
         }
+        let take_over = self.take_over(run_id, by);
+        let (answer, answered) = oneshot::channel();
+        self.ending_owner.spawn(async move {
+            let aborted = match raw {
+                Some(mark) => trace::raw_call(mark, Box::pin(take_over.abort())).await,
+                None => Box::pin(take_over.abort()).await,
+            };
+            let _ = answer.send(aborted);
+        });
+        Reply::Now(Ok(Waiting::TakeOver(answered)))
+    }
+
+    /// Builds the [`TakeOver`] for taking the writer role of `run_id` as `by`.
+    fn take_over(&mut self, run_id: &RunId, by: Aborter) -> TakeOver {
         let folder = self.folder(run_id);
-        let take_over = TakeOver {
+        TakeOver {
             run_id: run_id.clone(),
             location: self.location(&folder),
             folder,
@@ -6222,16 +6322,7 @@ impl Registry {
             owner: Arc::new(self.ending_owner.child()),
             parts: self.setup.report_parts.clone(),
             work: self.setup.metrics.counted_work().clone(),
-        };
-        let (answer, answered) = oneshot::channel();
-        self.ending_owner.spawn(async move {
-            let aborted = match raw {
-                Some(mark) => trace::raw_call(mark, Box::pin(take_over.abort())).await,
-                None => Box::pin(take_over.abort()).await,
-            };
-            let _ = answer.send(aborted);
-        });
-        Reply::Now(Ok(Waiting::TakeOver(answered)))
+        }
     }
 
     /// Writes a Checkpoint of `run_id` in a task of its own, which answers

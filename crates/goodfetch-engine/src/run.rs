@@ -77,7 +77,8 @@ use crate::run_identity::RunIdentity;
 use crate::run_state::RunStateError;
 use crate::runs::{
     Aborter, Behind, EndedBy, FixedSettingChanged, Forwarded, FromCheckpoint, ListError, Resume,
-    Resumed, RollbackBy, RunError, Start, StartError, Started, StorageExhausted, UnsupportedFolder,
+    Resumed, RollbackBy, RunError, Start, StartError, Started, StopTimeout, StorageExhausted,
+    UnsupportedFolder,
 };
 use crate::secrets::secret_error;
 use crate::settings::{
@@ -1518,16 +1519,21 @@ async fn finish(params: RunFinishParams, context: CallContext) -> Result<RunRepo
 /// and 0102).
 async fn stop(params: RunStopParams, context: CallContext) -> Result<RunReport, CallError> {
     // A `timeout` of 0 is refused before the stop is asked.
-    let given = match params.timeout {
-        Some(Some(millis)) => Some(Some(Deadline::argument(&TIMEOUT_CLOSE, millis)?)),
-        Some(None) => Some(None),
-        None => None,
+    let (given, forward_timeout) = match params.timeout {
+        Some(Some(millis)) => (
+            Some(Some(Deadline::argument(&TIMEOUT_CLOSE, millis)?)),
+            StopTimeout::Millis(millis),
+        ),
+        Some(None) => (Some(None), StopTimeout::None),
+        None => (None, StopTimeout::Default),
     };
     // The stop is asked before the call's first await, so a call its Client
     // cancels still stops the Run; only the wait ends with it (#1743).
-    let stopping = context
-        .runs()
-        .stop_at_safe_point(params.run_id.clone(), StoppedBy::Program);
+    let stopping = context.runs().stop_at_safe_point(
+        params.run_id.clone(),
+        StoppedBy::Program,
+        forward_timeout,
+    );
     let report = match given {
         Some(Some(deadline)) => {
             deadline
@@ -1704,6 +1710,11 @@ async fn checkpoint(
     params: RunCheckpointParams,
     context: CallContext,
 ) -> Result<Checkpoint, CallError> {
+    if let Some(checkpoint) =
+        through_owner(&context, &RUN_CHECKPOINT, &params.run_id, &params).await?
+    {
+        return Ok(checkpoint);
+    }
     context
         .runs()
         .checkpoint(params.run_id, params.location.map(PathBuf::from))
@@ -1712,6 +1723,9 @@ async fn checkpoint(
 }
 
 async fn pause(params: RunParams, context: CallContext) -> Result<RunReport, CallError> {
+    if let Some(report) = through_owner(&context, &RUN_PAUSE, &params.run_id, &params).await? {
+        return Ok(report);
+    }
     context
         .runs()
         .stop(params.run_id, StopReason::Pause, None)

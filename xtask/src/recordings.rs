@@ -318,6 +318,18 @@ impl DecisionCells {
 }
 
 impl File {
+    /// Checks a committed or freshly scrubbed recording against this file's
+    /// header allowlist and redaction rules.
+    fn check_recording(&self, subject: &str, text: &str) -> Vec<Finding> {
+        recording_findings(subject, text, &self.headers)
+    }
+
+    /// Scrubs a raw recorded exchange in place against this file's header
+    /// allowlist and ID redaction rules.
+    fn scrub_exchange(&self, exchange: &mut Value) {
+        scrub_exchange(exchange, &self.headers);
+    }
+
     /// Every cell, by its table and case.
     fn cells(&self) -> Vec<(&'static str, &'static str, Entry<'_>)> {
         let openai = &self.openai_compatible;
@@ -423,7 +435,7 @@ fn check(root: &Path) -> Result<Checked> {
     for relative in &recordings {
         let text = std::fs::read_to_string(root.join(relative))
             .with_context(|| format!("reading {relative}"))?;
-        findings.extend(recording_findings(relative, &text, &file.headers));
+        findings.extend(file.check_recording(relative, &text));
     }
     let committed: BTreeSet<&str> = recordings.iter().map(String::as_str).collect();
     let mut waiting: BTreeMap<(&str, Reason), Vec<&str>> = BTreeMap::new();
@@ -603,7 +615,7 @@ fn scrub(root: &Path, input: &Path, output: &Path) -> Result<ExitCode> {
     };
 
     for exchange in exchanges {
-        scrub_exchange(exchange, &file.headers);
+        file.scrub_exchange(exchange);
     }
 
     let rendered = format!("{}\n", serde_json::to_string_pretty(&value)?);
@@ -612,7 +624,7 @@ fn scrub(root: &Path, input: &Path, output: &Path) -> Result<ExitCode> {
         .unwrap_or(output)
         .display()
         .to_string();
-    let findings = recording_findings(&subject, &rendered, &file.headers);
+    let findings = file.check_recording(&subject, &rendered);
     if !findings.is_empty() {
         return Ok(check::report(&findings));
     }
@@ -817,12 +829,12 @@ fn record(
             continue;
         }
         let mut exchange = capture_exchange(&agent, gateway_url, &api_key, model, spec)?;
-        scrub_exchange(&mut exchange, &file.headers);
+        file.scrub_exchange(&mut exchange);
         let doc = serde_json::json!({ "exchanges": [exchange] });
         let rendered = format!("{}\n", serde_json::to_string_pretty(&doc)?);
         let rel_out = out_dir.join(spec.filename);
         let rel_str = rel_out.to_string_lossy().replace('\\', "/");
-        let findings = recording_findings(&rel_str, &rendered, &file.headers);
+        let findings = file.check_recording(&rel_str, &rendered);
         if !findings.is_empty() {
             return Ok(check::report(&findings));
         }

@@ -128,6 +128,96 @@ impl<'a> TestsFile<'a> {
         })
     }
 
+    /// Whether `file` still needs to be checked for naming this tests file:
+    /// its crate has not yet been reached and `file` sits outside its own
+    /// `tests/` folder.
+    fn is_pending(&self, file: &RepoPath, reached: &BTreeMap<String, String>) -> bool {
+        !reached.contains_key(self.krate) && !file.is_in(&self.tests_folder)
+    }
+
+    /// Records this file's crate in `reached` when `code`, the non-comment
+    /// lines of `file`, may name this tests file or a folder holding it.
+    fn record_if_named(
+        &self,
+        file: &RepoPath,
+        code: &str,
+        prose: bool,
+        xtasks: bool,
+        reached: &mut BTreeMap<String, String>,
+    ) {
+        let naming = Naming {
+            own: file.is_in(self.folder),
+            prose,
+            xtasks,
+        };
+        if self.named_in(code, naming) {
+            reached
+                .entry(self.krate.to_owned())
+                .or_insert_with(|| format!("{} names {}", file.as_str(), self.path.as_str()));
+        }
+    }
+
+    /// Whether `code`, a file's lines but its comments, may name this file
+    /// or a folder of its `tests/` folder that holds it. Each `tests` that is a
+    /// path segment (after `/`, `\` or `=`, before `/`, or quoted alone; not a
+    /// word of prose such as `the tests'`), followed by nothing more or a path
+    /// holding the file, counts when the piece before it is the crate's folder
+    /// or name; in the crate's own file, unless another folder of the crate is
+    /// that piece (`src/egress/tests`); in another member's file, when a
+    /// computed value is that piece and the file names the crate anywhere, but
+    /// not one of its own location (`LOCATIONS`, and a `CLIMBS` step in an
+    /// expression that starts from one), or when the path starts at `tests` or
+    /// `./tests` on a line that names the crate (`{ crate = "goodfetch-collie",
+    /// test = "tests/it/log.rs" }`). Markdown counts
+    /// only through the crate's folder or name, and xtask's files only on a line
+    /// that climbs out of xtask (`../`).
+    fn named_in(&self, code: &str, naming: Naming) -> bool {
+        let mentioned = names_the_crate(code, &self.names);
+        code.match_indices(TESTS_FOLDER).any(|(start, _)| {
+            let before = &code[..start];
+            let after = &code[start + TESTS_FOLDER.len()..];
+            let previous = before.chars().last();
+            let next = after.chars().next();
+            if previous.is_some_and(in_a_name) || next.is_some_and(in_a_name) {
+                return false;
+            }
+            let quoted = |c: Option<char>| c.is_some_and(|c| QUOTES.contains(&c));
+            let a_segment = matches!(previous, Some('/' | '\\' | '='))
+                || next == Some('/')
+                || (quoted(previous) && quoted(next));
+            if !a_segment || !self.holds(after) {
+                return false;
+            }
+            let line = before.rsplit('\n').next().unwrap_or_default();
+            if naming.xtasks && !naming.own && !line.contains("../") {
+                return false;
+            }
+            let (piece, joined, expression) = preceding(before);
+            if self.names.contains(&piece) {
+                return true;
+            }
+            if naming.prose {
+                return false;
+            }
+            if naming.own {
+                let another_folder = joined == Joined::Slash && !matches!(piece, "" | "." | "..");
+                return !another_folder;
+            }
+            let from_tests = joined == Joined::Start || (joined == Joined::Slash && piece == ".");
+            if from_tests {
+                let line_end = after
+                    .find('\n')
+                    .map_or(code.len(), |end| start + TESTS_FOLDER.len() + end);
+                let whole_line = &code[start - line.len()..line_end];
+                return names_the_crate(whole_line, &self.names);
+            }
+            let last = piece.rsplit('.').next().unwrap_or(piece);
+            let anchored = (LOCATIONS.contains(&last) || CLIMBS.contains(&last))
+                && starts_from_a_location(expression);
+            joined == Joined::Computed && !anchored && mentioned
+        })
+    }
+
     /// Whether `after`, what follows a `tests` segment, leaves the path at
     /// the folder or goes on into this file or a folder holding it.
     fn holds(&self, after: &str) -> bool {
@@ -188,9 +278,7 @@ pub(crate) fn tests_read_elsewhere(
         }
         let pending: Vec<&TestsFile<'_>> = tests
             .iter()
-            .filter(|tests_file| {
-                !reached.contains_key(tests_file.krate) && !file.is_in(&tests_file.tests_folder)
-            })
+            .filter(|tests_file| tests_file.is_pending(&file, &reached))
             .collect();
         if pending.is_empty() {
             continue;
@@ -204,18 +292,7 @@ pub(crate) fn tests_read_elsewhere(
             .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
         let xtasks = members.owner(file.as_str()).as_deref() == Some(XTASK);
         for tests_file in pending {
-            let naming = Naming {
-                own: file.is_in(tests_file.folder),
-                prose,
-                xtasks,
-            };
-            if names_a_tests_file(&code, naming, tests_file) {
-                reached
-                    .entry(tests_file.krate.to_owned())
-                    .or_insert_with(|| {
-                        format!("{} names {}", file.as_str(), tests_file.path.as_str())
-                    });
-            }
+            tests_file.record_if_named(&file, &code, prose, xtasks, &mut reached);
         }
     }
     Ok(reached)
@@ -363,67 +440,6 @@ fn names_the_crate(code: &str, names: &[&str]) -> bool {
                 .is_some_and(in_a_name);
             bounded_before && bounded_after
         })
-    })
-}
-
-/// Whether `code`, a file's lines but its comments, may name `tests_file`
-/// or a folder of its `tests/` folder that holds it. Each `tests` that is a
-/// path segment (after `/`, `\` or `=`, before `/`, or quoted alone; not a
-/// word of prose such as `the tests'`), followed by nothing more or a path
-/// holding the file, counts when the piece before it is the crate's folder
-/// or name; in the crate's own file, unless another folder of the crate is
-/// that piece (`src/egress/tests`); in another member's file, when a
-/// computed value is that piece and the file names the crate anywhere, but
-/// not one of its own location (`LOCATIONS`, and a `CLIMBS` step in an
-/// expression that starts from one), or when the path starts at `tests` or
-/// `./tests` on a line that names the crate (`{ crate = "goodfetch-collie",
-/// test = "tests/it/log.rs" }`). Markdown counts
-/// only through the crate's folder or name, and xtask's files only on a line
-/// that climbs out of xtask (`../`).
-fn names_a_tests_file(code: &str, naming: Naming, tests_file: &TestsFile<'_>) -> bool {
-    let mentioned = names_the_crate(code, &tests_file.names);
-    code.match_indices(TESTS_FOLDER).any(|(start, _)| {
-        let before = &code[..start];
-        let after = &code[start + TESTS_FOLDER.len()..];
-        let previous = before.chars().last();
-        let next = after.chars().next();
-        if previous.is_some_and(in_a_name) || next.is_some_and(in_a_name) {
-            return false;
-        }
-        let quoted = |c: Option<char>| c.is_some_and(|c| QUOTES.contains(&c));
-        let a_segment = matches!(previous, Some('/' | '\\' | '='))
-            || next == Some('/')
-            || (quoted(previous) && quoted(next));
-        if !a_segment || !tests_file.holds(after) {
-            return false;
-        }
-        let line = before.rsplit('\n').next().unwrap_or_default();
-        if naming.xtasks && !naming.own && !line.contains("../") {
-            return false;
-        }
-        let (piece, joined, expression) = preceding(before);
-        if tests_file.names.contains(&piece) {
-            return true;
-        }
-        if naming.prose {
-            return false;
-        }
-        if naming.own {
-            let another_folder = joined == Joined::Slash && !matches!(piece, "" | "." | "..");
-            return !another_folder;
-        }
-        let from_tests = joined == Joined::Start || (joined == Joined::Slash && piece == ".");
-        if from_tests {
-            let line_end = after
-                .find('\n')
-                .map_or(code.len(), |end| start + TESTS_FOLDER.len() + end);
-            let whole_line = &code[start - line.len()..line_end];
-            return names_the_crate(whole_line, &tests_file.names);
-        }
-        let last = piece.rsplit('.').next().unwrap_or(piece);
-        let anchored = (LOCATIONS.contains(&last) || CLIMBS.contains(&last))
-            && starts_from_a_location(expression);
-        joined == Joined::Computed && !anchored && mentioned
     })
 }
 

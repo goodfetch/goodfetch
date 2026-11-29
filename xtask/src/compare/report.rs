@@ -26,11 +26,13 @@ use goodfetch_protocol::foxhound::fetch::FetchTier;
 use serde::Serialize;
 
 use super::extracted::Extracted;
-use super::matrix::{self, CELLS, Cell, OutputCheck, Reading, Row, Scenario, Status};
+use super::matrix::{
+    self, CELLS, Cell, OutputCheck, RATIOS, Reading, Row, SPIDER, Scenario, Status,
+};
 use super::sampler::{CORE_WINDOW_SAMPLES, INTERVAL_MILLISECONDS};
 use super::trials::{
     CURVE_PARTS, Comparison, CountedCell, CountedRun, Declared, GrowthCell, LatencyEnd, MILESTONES,
-    Machine, QUIET_LOAD, RATIOS, SPIDER, STRACE_QUIET_LOAD, Started, TRIALS, Trial,
+    Machine, QUIET_LOAD, STRACE_QUIET_LOAD, Started, TRIALS, Trial,
 };
 
 mod auto;

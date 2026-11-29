@@ -7,6 +7,7 @@
 mod control_state;
 mod engine;
 mod group;
+mod group_audit;
 mod group_limits;
 mod group_routing;
 mod group_scale_down;

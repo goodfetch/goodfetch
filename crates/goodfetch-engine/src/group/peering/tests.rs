@@ -146,3 +146,169 @@ fn a_notification_is_left_unanswered() {
 
     assert!(matches!(judged, Err(None)), "{judged:?}");
 }
+
+/// Revoking a Group member closes its existing open peer link immediately,
+/// leaves other Group members' existing links open, and refuses new
+/// connections from the revoked member (ADR 0055, issue 670).
+#[test]
+fn revoking_a_member_closes_its_existing_peer_link_and_refuses_new_ones() {
+    use std::time::Duration;
+
+    use goodfetch_protocol::group::LEAD_EPOCH;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    use super::{connect_peer_tls, loopback, store};
+
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let now = loopback::now();
+        let clock = loopback::clock_at(now);
+        let lead = loopback::lead(clock, now + Duration::from_hours(24)).await;
+        let member_a = lead
+            .admitted("member-a", now + Duration::from_hours(24))
+            .await;
+        let member_b = lead
+            .admitted("member-b", now + Duration::from_hours(24))
+            .await;
+
+        let mut link_a = BufReader::new(
+            connect_peer_tls(&member_a, "lead", &lead.kept.peer_address, clock)
+                .await
+                .unwrap(),
+        );
+        let mut link_b = BufReader::new(
+            connect_peer_tls(&member_b, "lead", &lead.kept.peer_address, clock)
+                .await
+                .unwrap(),
+        );
+
+        let hello_line = line(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "hello",
+            "params": {
+                "protocol_version": PEER_PROTOCOL_VERSION,
+                "product": Product::Collie,
+                "product_version": "0.4.0",
+                "lead_epoch": 1,
+            }
+        }));
+        for link in [&mut link_a, &mut link_b] {
+            link.get_mut().write_all(&hello_line).await.unwrap();
+            link.get_mut().flush().await.unwrap();
+            let mut reply = String::new();
+            link.read_line(&mut reply).await.unwrap();
+            let parsed: Value = serde_json::from_str(&reply).unwrap();
+            assert!(parsed.get("result").is_some(), "hello failed: {parsed}");
+        }
+
+        // Revoke member-a on the Lead Daemon.
+        let revocation = store::revoke(&lead.store, "member-a".to_owned(), now)
+            .await
+            .unwrap();
+        assert!(matches!(revocation, store::Revocation::Revoked(_)));
+        lead.peering.on_member_removed("member-a");
+
+        // member-a's existing open peer link must close immediately.
+        let mut buf = String::new();
+        let closed = tokio::time::timeout(Duration::from_secs(2), link_a.read_line(&mut buf)).await;
+        assert!(
+            matches!(closed, Ok(Ok(0) | Err(_))),
+            "revoked member's existing link must close immediately, got {closed:?} (buf={buf:?})"
+        );
+
+        // member-b's existing open peer link must stay open and answer requests.
+        let epoch_line = line(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": LEAD_EPOCH,
+            "params": { "lead_epoch": 1 }
+        }));
+        link_b.get_mut().write_all(&epoch_line).await.unwrap();
+        link_b.get_mut().flush().await.unwrap();
+        let mut reply_b = String::new();
+        link_b.read_line(&mut reply_b).await.unwrap();
+        let parsed_b: Value = serde_json::from_str(&reply_b).unwrap();
+        assert!(
+            parsed_b.get("result").is_some(),
+            "non-revoked member's link must stay open: {parsed_b}"
+        );
+
+        // A new connection from member-a must be refused by mTLS CRL verification
+        // (in TLS 1.3, the server's fatal CertificateRevoked alert arrives on the
+        // client's first read after the client's Finished flight).
+        if let Ok(stream) =
+            connect_peer_tls(&member_a, "lead", &lead.kept.peer_address, clock).await
+        {
+            let mut stream = BufReader::new(stream);
+            let _ = stream.get_mut().write_all(&hello_line).await;
+            let _ = stream.get_mut().flush().await;
+            let mut reply = String::new();
+            let read = stream.read_line(&mut reply).await;
+            assert!(
+                matches!(read, Ok(0) | Err(_)),
+                "revoked member must be refused on a new peer link, got {read:?} (reply={reply:?})"
+            );
+        }
+    });
+}
+
+/// Re-verifying a peer's certificate chain against a refreshed `Presenting`
+/// snapshot catches a revocation committed between TLS accept and
+/// `register_active_link` (closing the TOCTOU revocation race, issue 670).
+#[test]
+fn presenting_reverification_rejects_certificate_revoked_after_snapshot() {
+    use std::time::Duration;
+
+    use goodfetch_protocol::audit::RefusalReason;
+
+    use super::{loopback, peer_tls_refusal, store};
+
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let now = loopback::now();
+        let clock = loopback::clock_at(now);
+        let lead = loopback::lead(clock, now + Duration::from_hours(24)).await;
+        let member_a = lead
+            .admitted("member-a", now + Duration::from_hours(24))
+            .await;
+        let member_b = lead
+            .admitted("member-b", now + Duration::from_hours(24))
+            .await;
+
+        let before = lead.peering.presenting().await.unwrap();
+        assert!(
+            before
+                .verify_peer_chain(std::slice::from_ref(&member_a.certificate), clock)
+                .is_ok()
+        );
+
+        // Revoke member-a in the store without cancelling active_links (simulating
+        // a revocation completing before `register_active_link` runs).
+        let revocation = store::revoke(&lead.store, "member-a".to_owned(), now)
+            .await
+            .unwrap();
+        assert!(matches!(revocation, store::Revocation::Revoked(_)));
+
+        let refreshed = lead.peering.presenting().await.unwrap();
+        let err = refreshed
+            .verify_peer_chain(std::slice::from_ref(&member_a.certificate), clock)
+            .expect_err("revoked member's certificate must fail post-registration verification");
+        assert_eq!(
+            peer_tls_refusal(&err),
+            Some(RefusalReason::CertificateRevoked)
+        );
+        assert!(
+            refreshed
+                .verify_peer_chain(std::slice::from_ref(&member_b.certificate), clock)
+                .is_ok(),
+            "non-revoked member must still verify after sibling revocation"
+        );
+    });
+}

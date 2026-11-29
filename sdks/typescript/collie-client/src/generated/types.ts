@@ -2585,6 +2585,11 @@ export interface ExportedAuditEntry {
     [k: string]: unknown;
   };
   /**
+   * The Group member whose event this entry records, in a Daemon group
+   * (ADR 0055); none on a single machine.
+   */
+  groupMember?: string | null;
+  /**
    * `SHA-256(previous hash ‖ RFC 8785 canonical JSON of the entry)`, in
    * lowercase hex; an anchor's is the last pruned entry's.
    */
@@ -12381,6 +12386,28 @@ export interface SecretInputRefusedDetails {
    * Why it may not go there.
    */
   reason: SecretInputRefusedReason;
+  /**
+   * The Secret reference.
+   */
+  reference: string;
+}
+/**
+ * What `secret_provider_not_shared` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SecretProviderNotSharedDetails".
+ */
+export interface SecretProviderNotSharedDetails {
+  /**
+   * The Secret placeholder the value was for, or the setting's key where
+   * no placeholder names it (such as `run_state.key_reference` or
+   * `secrets.resolve_each_use`).
+   */
+  placeholder: string;
+  /**
+   * The local-only provider, by its scheme (`keychain` or `secretfile`).
+   */
+  provider: string;
   /**
    * The Secret reference.
    */

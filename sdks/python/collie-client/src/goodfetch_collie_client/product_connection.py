@@ -28,6 +28,7 @@ from goodfetch_collie_client._installed_executables import (
 )
 from goodfetch_collie_client._project_file import read_project
 from goodfetch_collie_client._relink import Reconnect
+from goodfetch_collie_client._remote_transport import open_remote_transport
 from goodfetch_collie_client._rpc import ChannelBounds, bounds_of, phase_exceeded
 from goodfetch_collie_client.connection import (
     CLOSE_TIMEOUT,
@@ -43,7 +44,6 @@ from goodfetch_collie_client.engine_choice import (
     AttachedReach,
     handed_over_to,
     open_endpoint,
-    open_remote_transport,
     reach_engine,
 )
 from goodfetch_collie_client.generated.connection import PRODUCT_VERSION
@@ -303,7 +303,7 @@ async def _open_refusable(
     daemon = reach
     while True:
         try:
-            return await _open_daemon(product, daemon, opening, started_at)
+            return await _open_daemon(product, daemon, opening, started_at, env=env)
         except GoodfetchError as error:
             runtime_file = daemon.runtime_file
             if runtime_file is None or error.code not in _REFUSALS:
@@ -433,6 +433,8 @@ async def _open_daemon(
     reach: DaemonReach,
     opening: _Opening,
     connect_started_at: float,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> ClientConnection:
     """Finishes `hello` with a Daemon, its token in it.
 
@@ -458,6 +460,9 @@ async def _open_daemon(
             token=reach.token,
         )
     )
+    cafile = reach.cafile or (
+        None if env is None else (env.get("SSL_CERT_FILE") or None)
+    )
     return await ClientConnection.open(
         reach.stream,
         needs=product.needs,
@@ -477,6 +482,7 @@ async def _open_daemon(
         serve_handlers=opening.serve_handlers,
         worker_target=worker_target,
         resolve_secret=opening.resolve_secret,
+        cafile=cafile,
     )
 
 

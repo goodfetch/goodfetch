@@ -32,22 +32,21 @@ mod again;
 mod notification;
 mod redirect;
 
-pub(crate) use self::redirect::Redirector;
+pub(crate) use self::redirect::{RedirectConfig, RedirectedStream, Redirector};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
 use std::io;
 use std::num::NonZeroU64;
+use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use goodfetch_protocol::connection::{CANCEL, EngineExitedDetails, EngineInstance};
 use goodfetch_protocol::events::{CREDIT, CreditParams};
-use goodfetch_protocol::jsonrpc::{
-    ErrorObject, Message, Notification, Request, RequestId, Version,
-};
+use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Notification, RequestId, Version};
 use goodfetch_protocol::log::LOG;
-use serde::Deserialize as _;
+use serde::{Deserialize as _, Serialize};
 use serde_json::Value;
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, Lines,
@@ -77,12 +76,41 @@ use self::notification::{cancelled, credited, encoded};
 /// its calls fail without that evidence, as the other SDKs wait.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 
+/// Params handed to [`Outgoing`]: owned on non-daemon connections (zero extra
+/// allocation), or shared via [`Arc`] on daemon connections so a `run_moved`
+/// redirect can resend them without deep-cloning [`Value`] on the happy path.
+pub(crate) enum OutgoingParams {
+    Owned(Value),
+    Shared(Arc<Value>),
+}
+
+impl Deref for OutgoingParams {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(value) => value,
+            Self::Shared(value) => value,
+        }
+    }
+}
+
+/// Borrowed JSON-RPC request shape for encoding without cloning `method` or
+/// `params`.
+#[derive(Serialize)]
+struct BorrowedRequest<'a> {
+    jsonrpc: Version,
+    id: RequestId,
+    method: &'a str,
+    params: &'a Value,
+}
+
 /// What a call's caller hands the Connection's tasks.
 pub(crate) struct Outgoing {
     /// The operation.
-    pub(crate) method: String,
+    pub(crate) method: Arc<str>,
     /// Its params.
-    pub(crate) params: Value,
+    pub(crate) params: OutgoingParams,
     /// How long the call may wait, or `None` to wait for its reply as long
     /// as the Connection lasts.
     pub(crate) timeout: Option<Deadline>,
@@ -444,7 +472,7 @@ async fn write(mut writer: Box<dyn AsyncWrite + Send + Unpin>, mut lines: Queued
 
 /// A call sent and waiting for its reply.
 struct Pending {
-    method: String,
+    method: Arc<str>,
     reply: oneshot::Sender<Result<Value, Error>>,
     /// Its timer of the Client's, if any, and the deadline it keeps.
     deadline: Option<(Key, Deadline)>,
@@ -469,7 +497,7 @@ impl Pending {
 /// A call taken, encoded and not sent yet: queued behind the engine's cap,
 /// or about to be sent.
 struct Held {
-    method: String,
+    method: Arc<str>,
     line: Vec<u8>,
     reply: oneshot::Sender<Result<Value, Error>>,
     /// Its deadline and when it passes.
@@ -573,14 +601,13 @@ impl Calls {
             return;
         }
         let id = self.next_id();
-        let request = Request {
+        let encoded = line::encode(&BorrowedRequest {
             jsonrpc: Version,
             id: RequestId::Number(id),
-            method: call.method,
-            params: Some(call.params),
-        };
-        let encoded = line::encode(&request);
-        let method = request.method;
+            method: &call.method,
+            params: &call.params,
+        });
+        let method = call.method;
         let line = match encoded {
             Ok(line) => line,
             Err(error) => {

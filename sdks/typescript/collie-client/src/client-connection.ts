@@ -9,7 +9,7 @@ import { readFile } from "node:fs/promises";
 import { AttachedEngine, type EngineExit } from "./attached-engine.ts";
 import type { CallOptions, Caller, OperationTypes } from "./caller.ts";
 import { errorOfReply, type ErrorClasses } from "./errors.ts";
-import type { MessageId } from "./framing.ts";
+import { isRecord, type MessageId } from "./framing.ts";
 import {
   runtimeMessage,
   spelledOperation,
@@ -84,6 +84,7 @@ import {
   type TraceContextSource,
 } from "./trace-context.ts";
 import { batchOf, type LastRead } from "./stream.ts";
+import { normalizeRedirectUrl } from "./remote-address.ts";
 import { openWebSocket } from "./websocket-transport.ts";
 import { WEBSOCKET_SUBPROTOCOL } from "./generated/connection.ts";
 import { fromWire, toWire, type Wire } from "./wire.ts";
@@ -833,16 +834,98 @@ export class ClientConnection implements AsyncDisposable {
     return this.#open(method, carry(params, this.#traceContext()), options);
   }
 
-  /** Sends the streamed call `method` with `params` as they are. */
+  /** Sends the streamed call `method` with `params` as they are, following `run_moved` once before any item arrives (ADR 0055). */
   #open(method: string, params: unknown, options: ChannelOpenOptions): Stream {
     this.#openOrThrow(method);
-    const channel = this.#channel;
-    const { id, result } = channel.open(method, params, options);
+    let receivedAny = false;
+    const wrappedNotified =
+      options.notified === undefined
+        ? undefined
+        : (noteMethod: string, noteParams: unknown): void => {
+            receivedAny = true;
+            options.notified?.(noteMethod, noteParams);
+          };
+    const initial = this.#channel.open(method, params, {
+      ...options,
+      notified: wrappedNotified,
+    });
+    let activeChannel: Channel = this.#channel;
+    let activeId: MessageId = initial.id;
+    let redirecting = false;
+    let grantedBeforeRedirect = 0;
+    let pendingGrants = 0;
+    const pendingNotes: Array<{ readonly method: string; readonly params: unknown }> = [];
+
+    const remapParams = (noteParams: unknown): unknown => {
+      if (
+        activeChannel !== this.#channel &&
+        isRecord(noteParams) &&
+        noteParams["id"] === initial.id
+      ) {
+        return { ...noteParams, id: activeId };
+      }
+      return noteParams;
+    };
+
+    const result = initial.result.catch(async (error: unknown) => {
+      if (receivedAny) {
+        throw error;
+      }
+      const advertiseUrl = runMovedAdvertiseUrl(error);
+      if (advertiseUrl === undefined) {
+        throw error;
+      }
+      redirecting = true;
+      let redirected: Channel;
+      try {
+        redirected = await this.#openRedirectChannel(
+          advertiseUrl,
+          { signal: options.signal },
+          error,
+        );
+      } catch (redirectError) {
+        redirecting = false;
+        throw redirectError;
+      }
+      try {
+        const next = redirected.open(method, params, options);
+        activeChannel = redirected;
+        activeId = next.id;
+        redirecting = false;
+        const totalCredits = grantedBeforeRedirect + pendingGrants;
+        pendingGrants = 0;
+        if (totalCredits > 0) {
+          redirected.notify("$/credit", { id: next.id, credits: totalCredits });
+        }
+        for (const note of pendingNotes.splice(0)) {
+          redirected.notify(note.method, remapParams(note.params));
+        }
+        return await next.result;
+      } finally {
+        await redirected.close();
+      }
+    });
+
     return {
-      id,
+      id: initial.id,
       result,
-      grant: (credits) => channel.notify("$/credit", { id, credits }),
-      notify: (noteMethod, noteParams) => channel.notify(noteMethod, noteParams),
+      grant: (credits) => {
+        if (redirecting) {
+          pendingGrants += credits;
+          return;
+        }
+        if (!receivedAny && activeChannel === this.#channel) {
+          grantedBeforeRedirect += credits;
+        }
+        activeChannel.notify("$/credit", { id: activeId, credits });
+      },
+      notify: (noteMethod, noteParams) => {
+        if (redirecting) {
+          pendingNotes.push({ method: noteMethod, params: noteParams });
+          return;
+        }
+        activeChannel.notify(noteMethod, remapParams(noteParams));
+      },
     };
   }
 
@@ -889,6 +972,123 @@ export class ClientConnection implements AsyncDisposable {
   }
 
   /**
+   * Opens a temporary WebSocket channel to `advertiseUrl`, completes `hello`
+   * bounded by the tighter of `timeout.connect` and the call deadline, and
+   * checks `speaks()` on the redirected `hello` reply (ADR 0055).
+   */
+  async #openRedirectChannel(
+    advertiseUrl: string,
+    options: CallOptions,
+    originalError: unknown,
+  ): Promise<Channel> {
+    const target = normalizeRedirectUrl(advertiseUrl);
+    if (target === undefined) {
+      throw originalError;
+    }
+    const connect = connectLimit(this.#options.timeout, this.#options.project);
+    const callMs = typeof options.deadline?.value === "number" ? options.deadline.value : undefined;
+    let boundMs: number | undefined = connect?.value;
+    if (callMs !== undefined && (boundMs === undefined || callMs < boundMs)) {
+      boundMs = callMs;
+    }
+    const startedAt = Date.now();
+    const timeoutController = boundMs === undefined ? undefined : new AbortController();
+    let timedOut = false;
+    const timer =
+      boundMs === undefined || timeoutController === undefined
+        ? undefined
+        : setTimeout(() => {
+            timedOut = true;
+            timeoutController.abort();
+          }, boundMs);
+    const handshakeSignal =
+      options.signal !== undefined && timeoutController !== undefined
+        ? AbortSignal.any([options.signal, timeoutController.signal])
+        : (options.signal ?? timeoutController?.signal);
+
+    const exceeded = (): Error => {
+      const limit: ErrorLimit =
+        connect !== null && boundMs === connect.value
+          ? connect.limit
+          : {
+              key: options.deadline?.key ?? TIMEOUT_CONNECT,
+              value: boundMs ?? 0,
+              layer: "run",
+              origin: "argument",
+            };
+      return phaseExceeded(
+        `${limit.key} (${boundMs ?? 0} ms) passed before the Group member at ${advertiseUrl} completed the redirected handshake`,
+        `Raise connect()'s timeout, or check why the target Group member at ${advertiseUrl} did not answer.`,
+        limit,
+        startedAt,
+        "hello",
+      );
+    };
+
+    try {
+      const transport = await openWebSocket(target.wsUrl, {
+        origin: target.origin,
+        signal: handshakeSignal,
+      });
+      if (timedOut) {
+        throw exceeded();
+      }
+      if (transport === undefined) {
+        throw new DaemonUnreachableError(
+          `No Group member at ${advertiseUrl} opened a WebSocket of subprotocol ${WEBSOCKET_SUBPROTOCOL}`,
+          {
+            fix: "Check that the target Group member is running and reachable at its advertise_url.",
+          },
+        );
+      }
+      const { errorClasses, operationNames, bounds } = this.#options;
+      const channel = new Channel(
+        transport,
+        {
+          ended: async () =>
+            new ClosedError(
+              runtimeMessage("the redirected Group member closed the connection", {
+                fix: CONNECT_AGAIN,
+              }),
+              { fix: CONNECT_AGAIN },
+            ),
+          failure: (error) => errorOfReply(error, errorClasses),
+          operationNames,
+          serve: (method, reqParams, signal) => this.#served.get(method)?.(reqParams, signal),
+          notified: (method, reqParams) => {
+            if (method === LOG) {
+              logEngineEvent(this.#logger, reqParams);
+            }
+          },
+        },
+        bounds,
+      );
+      try {
+        const answer = await channel.call("hello", this.#helloParams(this.#options), {
+          signal: handshakeSignal,
+        });
+        this.#assertProtocolVersion(answer);
+      } catch (error) {
+        await channel.close();
+        if (timedOut) {
+          throw exceeded();
+        }
+        throw error;
+      }
+      return channel;
+    } catch (error) {
+      if (timedOut) {
+        throw exceeded();
+      }
+      throw error;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  /**
    * Follows a `run_moved` redirect to the named Group member's `advertise_url`
    * once (ADR 0055). A second redirect or any failure on the target raises.
    */
@@ -899,46 +1099,8 @@ export class ClientConnection implements AsyncDisposable {
     options: CallOptions,
     originalError: unknown,
   ): Promise<unknown> {
-    const target = normalizeRedirectUrl(advertiseUrl);
-    if (target === undefined) {
-      throw originalError;
-    }
-    const transport = await openWebSocket(target.wsUrl, {
-      origin: target.origin,
-      signal: options.signal,
-    });
-    if (transport === undefined) {
-      throw new DaemonUnreachableError(
-        `No Group member at ${advertiseUrl} opened a WebSocket of subprotocol ${WEBSOCKET_SUBPROTOCOL}`,
-        {
-          fix: "Check that the target Group member is running and reachable at its advertise_url.",
-        },
-      );
-    }
-    const { errorClasses, operationNames, bounds } = this.#options;
-    const channel = new Channel(
-      transport,
-      {
-        ended: async () =>
-          new ClosedError(
-            runtimeMessage("the redirected Group member closed the connection", {
-              fix: CONNECT_AGAIN,
-            }),
-            { fix: CONNECT_AGAIN },
-          ),
-        failure: (error) => errorOfReply(error, errorClasses),
-        operationNames,
-        serve: (method, reqParams, signal) => this.#served.get(method)?.(reqParams, signal),
-        notified: (method, reqParams) => {
-          if (method === LOG) {
-            logEngineEvent(this.#logger, reqParams);
-          }
-        },
-      },
-      bounds,
-    );
+    const channel = await this.#openRedirectChannel(advertiseUrl, options, originalError);
     try {
-      await channel.call("hello", this.#helloParams(this.#options), { signal: options.signal });
       return await channel.call(operation, params, options);
     } finally {
       await channel.close();
@@ -1003,12 +1165,13 @@ export class ClientConnection implements AsyncDisposable {
   }
 
   /**
-   * Takes `hello`'s answer: the engine it reached, and its cap of calls.
+   * Checks that `answer` names a protocol version this Client speaks, without
+   * mutating Connection state.
    *
    * @throws {ProtocolVersionUnsupportedError} when the engine speaks no
    * protocol version this Client takes.
    */
-  #greeted(answer: unknown): void {
+  #assertProtocolVersion(answer: unknown): void {
     const spoken = protocolVersionOf(answer);
     if (spoken === undefined || !speaks(spoken)) {
       throw new ProtocolVersionUnsupportedError(
@@ -1027,6 +1190,16 @@ export class ClientConnection implements AsyncDisposable {
         },
       );
     }
+  }
+
+  /**
+   * Takes `hello`'s answer: the engine it reached, and its cap of calls.
+   *
+   * @throws {ProtocolVersionUnsupportedError} when the engine speaks no
+   * protocol version this Client takes.
+   */
+  #greeted(answer: unknown): void {
+    this.#assertProtocolVersion(answer);
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the one answer checked is the protocol version it speaks, above (STYLE.md).
     const result = fromWire(
       answer,
@@ -1406,56 +1579,4 @@ function runMovedAdvertiseUrl(error: unknown): string | undefined {
         ? details.advertiseUrl
         : undefined;
   return typeof url === "string" && url.length > 0 ? url : undefined;
-}
-
-/**
- * Normalizes a Group member's `advertise_url` into a WebSocket URL and
- * handshake `Origin`, refusing non-loopback plaintext and URLs with
- * credentials, paths, queries or fragments (ADR 0049, ADR 0055).
- */
-function normalizeRedirectUrl(url: string): { wsUrl: string; origin: string } | undefined {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return undefined;
-  }
-  if (
-    parsed.username !== "" ||
-    parsed.password !== "" ||
-    parsed.search !== "" ||
-    parsed.hash !== "" ||
-    (parsed.pathname !== "/" && parsed.pathname !== "")
-  ) {
-    return undefined;
-  }
-  const scheme = parsed.protocol;
-  if (scheme === "wss:" || scheme === "https:") {
-    if (parsed.hostname === "") {
-      return undefined;
-    }
-    return {
-      wsUrl: `wss://${parsed.host}`,
-      origin: `https://${parsed.host}`,
-    };
-  }
-  if (scheme === "ws:" || scheme === "http:") {
-    if (parsed.port === "") {
-      return undefined;
-    }
-    const host = parsed.hostname.replace(/^\[|\]$/g, "");
-    const loopback =
-      host === "localhost" ||
-      host === "::1" ||
-      host === "0:0:0:0:0:0:0:1" ||
-      /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
-    if (!loopback) {
-      return undefined;
-    }
-    return {
-      wsUrl: `ws://${parsed.host}`,
-      origin: `http://${parsed.host}`,
-    };
-  }
-  return undefined;
 }

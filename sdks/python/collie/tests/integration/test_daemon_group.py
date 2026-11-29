@@ -1,13 +1,15 @@
 """Daemon groups from the client (ADR 0055; issue 1358).
 
-Plays the `daemon-group-client` client conformance case three ways
-(asyncio, Trio and sync) against the Scripted engine in WebSocket mode.
+Plays the `daemon-group-client` client conformance case and streaming
+`run_moved` redirect three ways (asyncio, Trio and sync) against the
+Scripted engine in WebSocket mode using corpus scripts under
+`test-support/fixtures/engine-scripts/daemon/`.
 """
 
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import anyio.to_thread
 import pytest
@@ -24,14 +26,22 @@ from goodfetch_collie_client.generated.connection import (
     PROTOCOL_VERSION,
     WEBSOCKET_SUBPROTOCOL,
 )
-from goodfetch_test_support import ClientCaseRecord, TestEnv, Way, three_ways
-from goodfetch_test_support.tools import Tool
+from goodfetch_test_support import (
+    ClientCaseRecord,
+    TestEnv,
+    Way,
+    start_scripted_daemon,
+    three_ways,
+)
+from goodfetch_test_support.play_script import CORPUS
 
 if TYPE_CHECKING:
-    import subprocess
+    from pathlib import Path
 
 RUN_ID = "01ke6p4ym0j8x3v5wq2rtbn7hc"
 TOKEN = "test-group-token"
+PLACEHOLDER_B1 = "ws://127.0.0.1:10001"
+PLACEHOLDER_B2 = "ws://127.0.0.1:10002"
 COVERS = pytest.mark.covers("story:11-133", "error:run_moved", "error:lead_unreachable")
 
 
@@ -47,66 +57,28 @@ def _hello_expected() -> dict[str, object]:
     }
 
 
-def _hello_reply(instance: str) -> dict[str, object]:
-    return {
-        "protocol_version": PROTOCOL_VERSION,
-        "product": "collie",
-        "product_version": PRODUCT_VERSION,
-        "engine_instance": instance,
-    }
-
-
-def _run_moved_error(owner: str, advertise_url: str) -> dict[str, object]:
-    return {
-        "code": -32006,
-        "message": f"Run `{RUN_ID}` moved to Group member `{owner}`.",
-        "data": {
-            "code": "run_moved",
-            "group": "unavailable",
-            "retryable": True,
-            "run_id": RUN_ID,
-            "owner": owner,
-            "advertise_url": advertise_url,
-        },
-    }
-
-
-def _lead_unreachable_error() -> dict[str, object]:
-    return {
-        "code": -32006,
-        "message": "The Daemon group's Lead Daemon cannot be reached.",
-        "data": {
-            "code": "lead_unreachable",
-            "group": "unavailable",
-            "retryable": True,
-        },
-    }
-
-
-def _start_ws_scripted(
-    test_env: TestEnv, name: str, script: dict[str, object]
-) -> tuple[str, subprocess.Popen[bytes]]:
+def _patch_script(
+    test_env: TestEnv,
+    corpus_rel: str,
+    name: str,
+    replacements: dict[str, str] | None = None,
+) -> Path:
+    """Loads a corpus script, substitutes Python's `hello` and dynamic URLs."""
+    text = (CORPUS / corpus_rel).read_text(encoding="utf-8")
+    if replacements:
+        for old, new in replacements.items():
+            text = text.replace(old, new)
+    parsed = cast("dict[str, object]", json.loads(text))
+    steps = cast("list[dict[str, object]]", parsed["steps"])
+    for step in steps:
+        expect = step.get("expect")
+        if isinstance(expect, dict):
+            expect_map = cast("dict[str, object]", expect)
+            if expect_map.get("method") == "hello":
+                expect_map["params"] = _hello_expected()
     path = test_env.folder / name
-    path.write_text(json.dumps(script), encoding="utf-8")
-    engine = test_env.tools.path(Tool.SCRIPTED_ENGINE)
-    process = test_env.start(
-        [
-            engine,
-            "--script",
-            path,
-            "--mode",
-            "websocket",
-            "--subprotocol",
-            WEBSOCKET_SUBPROTOCOL,
-        ],
-        env=test_env.env,
-    )
-    assert process.stdout is not None
-    line = process.stdout.readline().decode("utf-8").strip()
-    parsed = json.loads(line)
-    address = parsed["address"]
-    assert isinstance(address, str)
-    return f"ws://{address}", process
+    path.write_text(json.dumps(parsed), encoding="utf-8")
+    return path
 
 
 def _play_sync(url_a: str, env: dict[str, str], client_case: ClientCaseRecord) -> None:
@@ -186,130 +158,123 @@ async def test_daemon_group_client_redirects_pins_and_lead_unreachable(
     client_case: ClientCaseRecord,
 ) -> None:
     """Daemon: `group_member`, `run_moved` follow once, and `lead_unreachable`."""
-    url_b1, proc_b1 = _start_ws_scripted(
+    daemon_b1 = start_scripted_daemon(
         test_env,
-        "member-b1.json",
-        {
-            "description": "Member B1 serves redirected run.progress with warning.",
-            "steps": [
-                {"expect": {"method": "hello", "params": _hello_expected()}},
-                {"reply": {"result": _hello_reply("member-b1")}},
-                {"expect": {"method": "run.progress", "params": {"run_id": RUN_ID}}},
+        str(_patch_script(test_env, "daemon/group-member-b1.json", "member-b1.json")),
+        "websocket",
+        subprotocol=WEBSOCKET_SUBPROTOCOL,
+    )
+    daemon_b2 = start_scripted_daemon(
+        test_env,
+        str(_patch_script(test_env, "daemon/group-member-b2.json", "member-b2.json")),
+        "websocket",
+        subprotocol=WEBSOCKET_SUBPROTOCOL,
+    )
+    daemon_a = start_scripted_daemon(
+        test_env,
+        str(
+            _patch_script(
+                test_env,
+                "daemon/group-member-a.json",
+                "member-a.json",
                 {
-                    "reply": {
-                        "result": {
-                            "run_id": RUN_ID,
-                            "position": 1,
-                            "at": "2026-11-29T12:00:00Z",
-                            "lifecycle": "running",
-                            "writer": "live",
-                            "epoch": 1,
-                            "pauses": [],
-                            "warning": {
-                                "code": "lead_unreachable",
-                                "message": "Lead Daemon cannot be reached.",
-                            },
-                            "last": True,
-                        }
-                    }
+                    PLACEHOLDER_B1: f"ws://{daemon_b1.address}",
+                    PLACEHOLDER_B2: f"ws://{daemon_b2.address}",
                 },
-            ],
-        },
+            )
+        ),
+        "websocket",
+        subprotocol=WEBSOCKET_SUBPROTOCOL,
     )
 
-    url_b2, proc_b2 = _start_ws_scripted(
-        test_env,
-        "member-b2.json",
-        {
-            "description": "Group member B2 answers a second run_moved redirect.",
-            "steps": [
-                {"expect": {"method": "hello", "params": _hello_expected()}},
-                {"reply": {"result": _hello_reply("member-b2")}},
-                {"expect": {"method": "run.progress", "params": {"run_id": RUN_ID}}},
-                {"reply": {"error": _run_moved_error("member-c", "ws://127.0.0.1:1")}},
-            ],
-        },
-    )
-
-    url_a, proc_a = _start_ws_scripted(
-        test_env,
-        "member-a.json",
-        {
-            "description": (
-                "Member A pins group_member, redirects run_moved, and raises "
-                "lead_unreachable."
-            ),
-            "steps": [
-                {"expect": {"method": "hello", "params": _hello_expected()}},
-                {"reply": {"result": _hello_reply("member-a")}},
-                {
-                    "expect": {
-                        "method": "run.start",
-                        "params": {"group_member": "member-a"},
-                    }
-                },
-                {
-                    "reply": {
-                        "result": {
-                            "run_id": RUN_ID,
-                            "started_as": "new",
-                            "lifecycle": "running",
-                            "needs": "collie",
-                        }
-                    }
-                },
-                {"expect": {"method": "run.progress", "params": {"run_id": RUN_ID}}},
-                {"reply": {"error": _run_moved_error("member-b", url_b1)}},
-                {"expect": {"method": "run.progress", "params": {"run_id": RUN_ID}}},
-                {"reply": {"error": _run_moved_error("member-b", url_b2)}},
-                {
-                    "expect": {
-                        "method": "run.start",
-                        "params": {"group_member": "member-a"},
-                    }
-                },
-                {"reply": {"error": _lead_unreachable_error()}},
-                {"expect": {"method": "run.abort", "params": {"run_id": RUN_ID}}},
-                {
-                    "reply": {
-                        "result": {
-                            "run_id": RUN_ID,
-                            "lifecycle": "stopped",
-                            "verdict": "verified",
-                            "completeness": "complete",
-                            "started_at": "2026-11-29T12:00:00Z",
-                            "ended_at": "2026-11-29T12:00:01Z",
-                            "usage": {
-                                "model": {
-                                    "calls": 0,
-                                    "tokens": 0,
-                                    "input_tokens": 0,
-                                    "cache_read_tokens": 0,
-                                    "cache_write_tokens": 0,
-                                    "output_tokens": 0,
-                                    "reasoning_tokens": 0,
-                                    "price": None,
-                                },
-                                "browser_time": 0,
-                                "proxy_bytes": 0,
-                                "requests": 0,
-                            },
-                        }
-                    }
-                },
-            ],
-        },
-    )
-
+    url_a = f"ws://{daemon_a.address}"
     if way is Way.SYNC:
         _play_sync(url_a, dict(test_env.env), client_case)
     else:
         await _play_async(url_a, dict(test_env.env), client_case)
 
-    code_b1 = await anyio.to_thread.run_sync(proc_b1.wait, 10)
-    code_b2 = await anyio.to_thread.run_sync(proc_b2.wait, 10)
-    code_a = await anyio.to_thread.run_sync(proc_a.wait, 10)
+    code_b1 = await anyio.to_thread.run_sync(daemon_b1.wait)
+    code_b2 = await anyio.to_thread.run_sync(daemon_b2.wait)
+    code_a = await anyio.to_thread.run_sync(daemon_a.wait)
     with client_case.check("all three Scripted Group members played through cleanly"):
         assert code_b1 == 0
         assert code_b2 == 0
         assert code_a == 0
+
+
+def _play_stream_sync(url_a: str, env: dict[str, str]) -> None:
+    with Collie.connect(env=env, engine=RemoteDaemon(url=url_a, token=TOKEN)) as collie:
+        run = collie.start()
+        assert list(run.key_value_store.keys()) == ["alpha", "beta"]
+        with pytest.raises(RunMovedError) as moved:
+            list(run.key_value_store.keys())
+        assert isinstance(moved.value, UnavailableError)
+        assert moved.value.retryable is True
+
+
+async def _play_stream_async(url_a: str, env: dict[str, str]) -> None:
+    async with AsyncCollie.connect(
+        env=env, engine=RemoteDaemon(url=url_a, token=TOKEN)
+    ) as collie:
+        run = await collie.start()
+        keys = [key async for key in run.key_value_store.keys()]
+        assert keys == ["alpha", "beta"]
+        with pytest.raises(RunMovedError) as moved:
+            _ = [key async for key in run.key_value_store.keys()]
+        assert isinstance(moved.value, UnavailableError)
+        assert moved.value.retryable is True
+
+
+@pytest.mark.covers("story:11-133", "error:run_moved")
+@three_ways
+async def test_daemon_group_stream_follows_run_moved_once(
+    way: Way,
+    test_env: TestEnv,
+) -> None:
+    """Streaming calls follow `run_moved` once with credits and raise on second."""
+    daemon_b1 = start_scripted_daemon(
+        test_env,
+        str(
+            _patch_script(
+                test_env, "daemon/group-stream-member-b1.json", "stream-b1.json"
+            )
+        ),
+        "websocket",
+        subprotocol=WEBSOCKET_SUBPROTOCOL,
+    )
+    daemon_b2 = start_scripted_daemon(
+        test_env,
+        str(
+            _patch_script(
+                test_env, "daemon/group-stream-member-b2.json", "stream-b2.json"
+            )
+        ),
+        "websocket",
+        subprotocol=WEBSOCKET_SUBPROTOCOL,
+    )
+    daemon_a = start_scripted_daemon(
+        test_env,
+        str(
+            _patch_script(
+                test_env,
+                "daemon/group-stream-member-a.json",
+                "stream-a.json",
+                {
+                    PLACEHOLDER_B1: f"ws://{daemon_b1.address}",
+                    PLACEHOLDER_B2: f"ws://{daemon_b2.address}",
+                },
+            )
+        ),
+        "websocket",
+        subprotocol=WEBSOCKET_SUBPROTOCOL,
+    )
+
+    url_a = f"ws://{daemon_a.address}"
+    if way is Way.SYNC:
+        _play_stream_sync(url_a, dict(test_env.env))
+    else:
+        await _play_stream_async(url_a, dict(test_env.env))
+
+    assert await anyio.to_thread.run_sync(daemon_b1.wait) == 0
+    assert await anyio.to_thread.run_sync(daemon_b2.wait) == 0
+    assert await anyio.to_thread.run_sync(daemon_a.wait) == 0

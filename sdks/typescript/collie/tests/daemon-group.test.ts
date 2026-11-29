@@ -1,8 +1,10 @@
 // Daemon groups from the client (ADR 0055; issue 1358): the
-// `daemon-group-client` client conformance case played against the Scripted
-// engine in WebSocket mode.
-import { writeFile } from "node:fs/promises";
+// `daemon-group-client` client conformance case and streaming `run_moved`
+// redirect played against the Scripted engine in WebSocket mode using
+// corpus scripts under `test-support/fixtures/engine-scripts/daemon/`.
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect } from "vitest";
 import {
   Collie,
@@ -11,112 +13,31 @@ import {
   UnavailableError,
   type RunProgress,
 } from "@goodfetch/collie";
-import {
-  PRODUCT_VERSION,
-  PROTOCOL_VERSION,
-  WEBSOCKET_SUBPROTOCOL,
-} from "@goodfetch/collie-client/generated";
-import {
-  test,
-  toolPath,
-  type Exit,
-  type ProcessRecord,
-  type TestEnvDescription,
-} from "@goodfetch/test-support";
+import { startScriptedDaemon, test, type TestEnvDescription } from "@goodfetch/test-support";
 
 const RUN_ID = "01ke6p4ym0j8x3v5wq2rtbn7hc";
 const TOKEN = "test-group-token";
+const PLACEHOLDER_B1 = "ws://127.0.0.1:10001";
+const PLACEHOLDER_B2 = "ws://127.0.0.1:10002";
 const COVERS = ["story:11-133", "error:run_moved", "error:lead_unreachable"] as const;
 
-function helloExpected(): Record<string, unknown> {
-  return {
-    protocol_version: PROTOCOL_VERSION,
-    surface: "sdk_typescript",
-    form: "typescript",
-    needs: "collie",
-    product_version: PRODUCT_VERSION,
-    log_level: "off",
-    token: TOKEN,
-  };
-}
-
-function helloReply(instance: string): Record<string, unknown> {
-  return {
-    protocol_version: PROTOCOL_VERSION,
-    product: "collie",
-    product_version: PRODUCT_VERSION,
-    engine_instance: instance,
-  };
-}
-
-function runMovedError(owner: string, advertiseUrl: string): Record<string, unknown> {
-  return {
-    code: -32006,
-    message: `Run \`${RUN_ID}\` moved to Group member \`${owner}\`.`,
-    data: {
-      code: "run_moved",
-      group: "unavailable",
-      retryable: true,
-      run_id: RUN_ID,
-      owner,
-      advertise_url: advertiseUrl,
-    },
-  };
-}
-
-function leadUnreachableError(): Record<string, unknown> {
-  return {
-    code: -32006,
-    message: "The Daemon group's Lead Daemon cannot be reached.",
-    data: {
-      code: "lead_unreachable",
-      group: "unavailable",
-      retryable: true,
-    },
-  };
-}
-
-async function startWsScripted(
+async function patchCorpusScript(
   testEnv: TestEnvDescription,
-  processes: ProcessRecord,
+  corpusRel: string,
   name: string,
-  script: Record<string, unknown>,
-): Promise<{ url: string; exit: Promise<Exit> }> {
-  const path = join(testEnv.folder, name);
-  await writeFile(path, JSON.stringify(script));
-  const engine = toolPath(testEnv.tools, "scripted_engine");
-  const started = processes.spawn(
-    engine,
-    ["--script", path, "--mode", "websocket", "--subprotocol", WEBSOCKET_SUBPROTOCOL],
-    { env: testEnv.env },
+  replacements: ReadonlyArray<readonly [string, string]>,
+): Promise<string> {
+  const source = new URL(
+    `../../../../test-support/fixtures/engine-scripts/${corpusRel}`,
+    import.meta.url,
   );
-  const { stdout } = started.child;
-  stdout.setEncoding("utf8");
-  const address = await new Promise<string>((resolve, reject) => {
-    let line = "";
-    const read = (text: string): void => {
-      line += text;
-      const end = line.indexOf("\n");
-      if (end !== -1) {
-        stdout.off("data", read);
-        stdout.resume();
-        const parsed: unknown = JSON.parse(line.slice(0, end));
-        if (
-          typeof parsed === "object" &&
-          parsed !== null &&
-          "address" in parsed &&
-          typeof parsed.address === "string"
-        ) {
-          resolve(parsed.address);
-        } else {
-          reject(new Error(`unexpected scripted daemon line: ${line.slice(0, end)}`));
-        }
-      }
-    };
-    stdout.on("data", read);
-    void started.exit.then(() => reject(new Error(`scripted daemon ${name} exited early`)));
-  });
-  return { url: `ws://${address}`, exit: started.exit };
+  let text = await readFile(source, "utf8");
+  for (const [from, to] of replacements) {
+    text = text.replaceAll(from, to);
+  }
+  const path = join(testEnv.folder, name);
+  await writeFile(path, text);
+  return pathToFileURL(path).href;
 }
 
 describe("Daemon groups from the client (ADR 0055)", () => {
@@ -124,102 +45,33 @@ describe("Daemon groups from the client (ADR 0055)", () => {
     "follows run_moved once, pins groupMember, and surfaces lead_unreachable",
     { tags: ["client_case/daemon-group-client", "daemon", ...COVERS] },
     async ({ testEnv, processes, clientCase }) => {
-      const b1 = await startWsScripted(testEnv, processes, "member-b1.json", {
-        description:
-          "Group member B1 serves redirected run.progress with lead_unreachable warning.",
-        steps: [
-          { expect: { method: "hello", params: helloExpected() } },
-          { reply: { result: helloReply("member-b1") } },
-          { expect: { method: "run.progress", params: { run_id: RUN_ID } } },
-          {
-            reply: {
-              result: {
-                run_id: RUN_ID,
-                position: 1,
-                at: "2026-11-29T12:00:00Z",
-                lifecycle: "running",
-                writer: "live",
-                epoch: 1,
-                pauses: [],
-                warning: {
-                  code: "lead_unreachable",
-                  message: "The Daemon group's Lead Daemon cannot be reached.",
-                },
-                last: true,
-              },
-            },
-          },
+      const b1 = await startScriptedDaemon(
+        testEnv,
+        processes,
+        "daemon/group-member-b1.json",
+        "websocket",
+      );
+      const b2 = await startScriptedDaemon(
+        testEnv,
+        processes,
+        "daemon/group-member-b2.json",
+        "websocket",
+      );
+      const scriptA = await patchCorpusScript(
+        testEnv,
+        "daemon/group-member-a.json",
+        "member-a.json",
+        [
+          [PLACEHOLDER_B1, `ws://${b1.address}`],
+          [PLACEHOLDER_B2, `ws://${b2.address}`],
         ],
-      });
-
-      const b2 = await startWsScripted(testEnv, processes, "member-b2.json", {
-        description: "Group member B2 answers a second run_moved redirect.",
-        steps: [
-          { expect: { method: "hello", params: helloExpected() } },
-          { reply: { result: helloReply("member-b2") } },
-          { expect: { method: "run.progress", params: { run_id: RUN_ID } } },
-          { reply: { error: runMovedError("member-c", "ws://127.0.0.1:1") } },
-        ],
-      });
-
-      const a = await startWsScripted(testEnv, processes, "member-a.json", {
-        description:
-          "Group member A pins group_member, redirects run_moved, and raises lead_unreachable.",
-        steps: [
-          { expect: { method: "hello", params: helloExpected() } },
-          { reply: { result: helloReply("member-a") } },
-          { expect: { method: "run.start", params: { group_member: "member-a" } } },
-          {
-            reply: {
-              result: {
-                run_id: RUN_ID,
-                started_as: "new",
-                lifecycle: "running",
-                needs: "collie",
-              },
-            },
-          },
-          { expect: { method: "run.progress", params: { run_id: RUN_ID } } },
-          { reply: { error: runMovedError("member-b", b1.url) } },
-          { expect: { method: "run.progress", params: { run_id: RUN_ID } } },
-          { reply: { error: runMovedError("member-b", b2.url) } },
-          { expect: { method: "run.start", params: { group_member: "member-a" } } },
-          { reply: { error: leadUnreachableError() } },
-          { expect: { method: "run.abort", params: { run_id: RUN_ID } } },
-          {
-            reply: {
-              result: {
-                run_id: RUN_ID,
-                lifecycle: "stopped",
-                verdict: "verified",
-                completeness: "complete",
-                started_at: "2026-11-29T12:00:00Z",
-                ended_at: "2026-11-29T12:00:01Z",
-                usage: {
-                  model: {
-                    calls: 0,
-                    tokens: 0,
-                    input_tokens: 0,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    output_tokens: 0,
-                    reasoning_tokens: 0,
-                    price: null,
-                  },
-                  browser_time: 0,
-                  proxy_bytes: 0,
-                  requests: 0,
-                },
-              },
-            },
-          },
-        ],
-      });
+      );
+      const a = await startScriptedDaemon(testEnv, processes, scriptA, "websocket");
 
       // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({
         env: testEnv.env,
-        engine: { url: a.url, token: TOKEN },
+        engine: { url: `ws://${a.address}`, token: TOKEN },
       });
       try {
         const run = await collie.start({ groupMember: "member-a" });
@@ -279,6 +131,68 @@ describe("Daemon groups from the client (ADR 0055)", () => {
         expect(exitB2).toMatchObject({ code: 0 });
         expect(exitA).toMatchObject({ code: 0 });
       });
+    },
+  );
+
+  test(
+    "stream follows run_moved once and raises on second redirect",
+    { tags: ["daemon", "story:11-133", "error:run_moved"] },
+    async ({ testEnv, processes }) => {
+      const b1 = await startScriptedDaemon(
+        testEnv,
+        processes,
+        "daemon/group-stream-member-b1.json",
+        "websocket",
+      );
+      const b2 = await startScriptedDaemon(
+        testEnv,
+        processes,
+        "daemon/group-stream-member-b2.json",
+        "websocket",
+      );
+      const scriptA = await patchCorpusScript(
+        testEnv,
+        "daemon/group-stream-member-a.json",
+        "stream-a.json",
+        [
+          [PLACEHOLDER_B1, `ws://${b1.address}`],
+          [PLACEHOLDER_B2, `ws://${b2.address}`],
+        ],
+      );
+      const a = await startScriptedDaemon(testEnv, processes, scriptA, "websocket");
+
+      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+      const collie = await Collie.connect({
+        env: testEnv.env,
+        engine: { url: `ws://${a.address}`, token: TOKEN },
+      });
+      try {
+        const run = await collie.start();
+        const keys: string[] = [];
+        for await (const key of run.keyValueStore.keys()) {
+          keys.push(key);
+        }
+        expect(keys).toEqual(["alpha", "beta"]);
+
+        let secondMoved: unknown;
+        try {
+          for await (const key of run.keyValueStore.keys()) {
+            expect(key).toBeUndefined();
+          }
+        } catch (error) {
+          secondMoved = error;
+        }
+        expect(secondMoved).toBeInstanceOf(RunMovedError);
+        expect(secondMoved).toBeInstanceOf(UnavailableError);
+        expect(secondMoved).toMatchObject({ code: "run_moved", retryable: true });
+      } finally {
+        await collie.close();
+      }
+
+      const [exitB1, exitB2, exitA] = await Promise.all([b1.exit, b2.exit, a.exit]);
+      expect(exitB1).toMatchObject({ code: 0 });
+      expect(exitB2).toMatchObject({ code: 0 });
+      expect(exitA).toMatchObject({ code: 0 });
     },
   );
 });

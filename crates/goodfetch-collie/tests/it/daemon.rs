@@ -606,70 +606,9 @@ fn the_protocols_client_transcript_replays_against_the_daemon() {
 ///
 /// Covers: story:11-133
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test writes its temporary script file before spawning the CLI"
-)]
 fn cli_group_member_flag_pins_run_start_on_the_wire() {
     let env = TestEnv::new();
-    let script_path = env.folder().join("cli-group-member.json");
-    let script = json!({
-        "description": "CLI --group-member pins run.start on the wire.",
-        "steps": [
-            {
-                "expect": {
-                    "method": "hello",
-                    "params": {
-                        "protocol_version": goodfetch_protocol::catalog::PROTOCOL_VERSION.to_string(),
-                        "surface": "cli",
-                        "token": "scripted-daemon-token",
-                        "needs": "collie",
-                        "product_version": env!("CARGO_PKG_VERSION")
-                    }
-                }
-            },
-            {
-                "reply": {
-                    "result": {
-                        "protocol_version": goodfetch_protocol::catalog::PROTOCOL_VERSION.to_string(),
-                        "product": "collie",
-                        "product_version": env!("CARGO_PKG_VERSION"),
-                        "engine_instance": "member-a"
-                    }
-                }
-            },
-            {
-                "expect": {
-                    "method": "run.start",
-                    "params": { "group_member": "member-a" }
-                }
-            },
-            {
-                "reply": {
-                    "result": {
-                        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
-                        "started_as": "new",
-                        "lifecycle": "running",
-                        "needs": "collie"
-                    }
-                }
-            }
-        ]
-    });
-    std::fs::write(&script_path, serde_json::to_vec(&script).unwrap()).unwrap();
-    let scripted_bin = tools()
-        .unwrap()
-        .path(goodfetch_test_support::Tool::ScriptedEngine)
-        .unwrap()
-        .to_owned();
-    let mut command = env.process_command(scripted_bin);
-    command
-        .arg("--script")
-        .arg(&script_path)
-        .args(["--mode", "socket"])
-        .stderr(Stdio::null());
-    let daemon = env.spawn(&mut command).unwrap();
-    reported_address(&mut daemon.child()).unwrap();
+    let daemon = scripted_daemon(&env, "daemon/cli-group-member.json");
 
     let output = cli(&env, COLLIE)
         .args([

@@ -10,6 +10,7 @@
 
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::Product;
@@ -21,7 +22,7 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::error::Error;
-use crate::rpc::{CallId, Deadline, KeptBy, Outgoing, Sender};
+use crate::rpc::{CallId, Deadline, KeptBy, Outgoing, OutgoingParams, Sender};
 use crate::trace_context::{self, TraceContext};
 
 /// A call's reply, as `.await` gives it.
@@ -332,7 +333,7 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Query<T, P
 /// What a call or a query sends.
 struct Request<P> {
     sender: Sender,
-    method: String,
+    method: Arc<str>,
     params: Result<P, Error>,
     note: Option<Note>,
     settled: Option<Settled>,
@@ -342,7 +343,7 @@ impl<P> Request<P> {
     fn new(sender: Sender, method: &str, params: Result<P, Error>) -> Self {
         Self {
             sender,
-            method: method.to_owned(),
+            method: Arc::from(method),
             params,
             note: None,
             settled: None,
@@ -376,18 +377,26 @@ impl<P: Serialize> Request<P> {
         let mut params = serde_json::to_value(params).map_err(Error::shape)?;
         edit(&mut params);
         trace_context::carry(&mut params, trace_context);
-        let redirect_method = self.sender.redirector().map(|_| self.method.clone());
-        let redirect_params = self.sender.redirector().map(|_| params.clone());
         let (reply, replied) = oneshot::channel();
+        let (call_method, call_params, redirect_saved) = if self.sender.redirector().is_some() {
+            let shared = Arc::new(params);
+            (
+                Arc::clone(&self.method),
+                OutgoingParams::Shared(Arc::clone(&shared)),
+                Some((self.method, shared)),
+            )
+        } else {
+            (self.method, OutgoingParams::Owned(params), None)
+        };
+        let engine_cancels = cancellable(&call_method);
         let call = Outgoing {
-            method: self.method,
-            params,
+            method: call_method,
+            params: call_params,
             timeout,
             reply,
             notified: None,
             streams_itself: false,
         };
-        let engine_cancels = cancellable(&call.method);
         let mut waiting = Waiting {
             call: self.sender.call_noted(call, engine_cancels),
             sender: self.sender.clone(),
@@ -402,10 +411,16 @@ impl<P: Serialize> Request<P> {
                     && let Some(advertise_url) =
                         error.detail_text("advertise_url").map(str::to_owned)
                     && let Some(redirector) = self.sender.redirector()
-                    && let (Some(method), Some(params)) = (redirect_method, redirect_params) =>
+                    && let Some((method, shared)) = redirect_saved =>
             {
                 redirector
-                    .follow_once(&advertise_url, method, params, timeout, error)
+                    .follow_once(
+                        &advertise_url,
+                        method,
+                        OutgoingParams::Shared(shared),
+                        timeout,
+                        error,
+                    )
                     .await?
             }
             Err(error) => return Err(error),
@@ -420,7 +435,7 @@ impl<P: Serialize> Request<P> {
 /// Whether the catalog says a Client may cancel a call of `method` in
 /// flight; the engine ignores `$/cancel` for any other call, including one
 /// of a method the catalog does not know.
-fn cancellable(method: &str) -> bool {
+pub(crate) fn cancellable(method: &str) -> bool {
     entries::operations_of(Product::Foxhound)
         .any(|operation| operation.name == method && operation.cancellable)
 }

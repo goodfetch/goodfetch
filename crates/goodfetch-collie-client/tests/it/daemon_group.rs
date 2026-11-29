@@ -1,188 +1,50 @@
 //! Daemon groups from the client (ADR 0055; issue 1358): the
-//! `daemon-group-client` client conformance case played against the Scripted
-//! engine in WebSocket mode.
+//! `daemon-group-client` client conformance case and streaming `run_moved`
+//! redirect played against the Scripted engine in WebSocket mode.
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-use std::process::Stdio;
-
-use goodfetch_collie_client::transport::{Endpoint, ExposedDaemon, Network};
+use goodfetch_collie_client::transport::Network;
 use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, ErrorCode};
 use goodfetch_conformance::{ClientCaseRun, RustMode};
-use goodfetch_protocol::catalog::{ErrorGroup, PROTOCOL_VERSION, Product};
+use goodfetch_protocol::catalog::ErrorGroup;
 use goodfetch_protocol::connection::HelloParams;
-use goodfetch_test_support::{Process, TestEnv, Tool, case_logs, reported_address, tools};
+use goodfetch_test_support::{TestEnv, case_logs, engine_script};
 use serde_json::{Value, json};
 
-use crate::scripted_daemon::daemon_hello;
+use crate::scripted_daemon::{daemon_hello, ws_scripted_daemon};
 
 const RUN_ID: &str = "01ke6p4ym0j8x3v5wq2rtbn7hc";
+const PLACEHOLDER_B1: &str = "ws://127.0.0.1:10001";
+const PLACEHOLDER_B2: &str = "ws://127.0.0.1:10002";
 
-fn hello_reply(instance: &str) -> Value {
-    json!({
-        "protocol_version": PROTOCOL_VERSION.to_string(),
-        "product": "collie",
-        "product_version": env!("CARGO_PKG_VERSION"),
-        "engine_instance": instance,
-    })
-}
-
-fn run_moved_error(owner: &str, advertise_url: &str) -> Value {
-    json!({
-        "code": -32006,
-        "message": format!("Run `{RUN_ID}` moved to Group member `{owner}`."),
-        "data": {
-            "code": "run_moved",
-            "group": "unavailable",
-            "retryable": true,
-            "run_id": RUN_ID,
-            "owner": owner,
-            "advertise_url": advertise_url,
-        }
-    })
-}
-
-fn lead_unreachable_error() -> Value {
-    json!({
-        "code": -32006,
-        "message": "The Daemon group's Lead Daemon cannot be reached.",
-        "data": {
-            "code": "lead_unreachable",
-            "group": "unavailable",
-            "retryable": true,
-        }
-    })
-}
-
-fn member_b1_script(hello_json: &Value) -> Value {
-    json!({
-        "description": "Group member B1 serves redirected run.progress with lead_unreachable warning.",
-        "steps": [
-            { "expect": { "method": "hello", "params": hello_json } },
-            { "reply": { "result": hello_reply("member-b1") } },
-            { "expect": { "method": "run.progress", "params": { "run_id": RUN_ID } } },
-            {
-                "reply": {
-                    "result": {
-                        "run_id": RUN_ID,
-                        "position": 1,
-                        "at": "2026-11-29T12:00:00Z",
-                        "lifecycle": "running",
-                        "writer": "live",
-                        "epoch": 1,
-                        "pauses": [],
-                        "warning": {
-                            "code": "lead_unreachable",
-                            "message": "The Daemon group's Lead Daemon cannot be reached."
-                        },
-                        "last": true
-                    }
-                }
-            }
-        ]
-    })
-}
-
-fn member_b2_script(hello_json: &Value) -> Value {
-    json!({
-        "description": "Group member B2 answers a second run_moved redirect.",
-        "steps": [
-            { "expect": { "method": "hello", "params": hello_json } },
-            { "reply": { "result": hello_reply("member-b2") } },
-            { "expect": { "method": "run.progress", "params": { "run_id": RUN_ID } } },
-            { "reply": { "error": run_moved_error("member-c", "ws://127.0.0.1:1") } }
-        ]
-    })
-}
-
-fn member_a_script(hello_json: &Value, url_b1: &str, url_b2: &str) -> Value {
-    json!({
-        "description": "Group member A pins group_member, redirects run_moved, and raises lead_unreachable.",
-        "steps": [
-            { "expect": { "method": "hello", "params": hello_json } },
-            { "reply": { "result": hello_reply("member-a") } },
-            { "expect": { "method": "run.start", "params": { "group_member": "member-a" } } },
-            {
-                "reply": {
-                    "result": {
-                        "run_id": RUN_ID,
-                        "started_as": "new",
-                        "lifecycle": "running",
-                        "needs": "collie"
-                    }
-                }
-            },
-            { "expect": { "method": "run.progress", "params": { "run_id": RUN_ID } } },
-            { "reply": { "error": run_moved_error("member-b", url_b1) } },
-            { "expect": { "method": "run.progress", "params": { "run_id": RUN_ID } } },
-            { "reply": { "error": run_moved_error("member-b", url_b2) } },
-            { "expect": { "method": "run.start", "params": { "group_member": "member-a" } } },
-            { "reply": { "error": lead_unreachable_error() } },
-            { "expect": { "method": "run.abort", "params": { "run_id": RUN_ID } } },
-            {
-                "reply": {
-                    "result": {
-                        "run_id": RUN_ID,
-                        "lifecycle": "stopped",
-                        "verdict": "verified",
-                        "completeness": "complete",
-                        "started_at": "2026-11-29T12:00:00Z",
-                        "ended_at": "2026-11-29T12:00:01Z",
-                        "usage": {
-                            "model": {
-                                "calls": 0,
-                                "tokens": 0,
-                                "input_tokens": 0,
-                                "cache_read_tokens": 0,
-                                "cache_write_tokens": 0,
-                                "output_tokens": 0,
-                                "reasoning_tokens": 0,
-                                "price": null
-                            },
-                            "browser_time": 0,
-                            "proxy_bytes": 0,
-                            "requests": 0
-                        }
-                    }
-                }
-            }
-        ]
-    })
-}
-
+/// Loads a corpus script under `test-support/fixtures/engine-scripts/`,
+/// substituting this crate's `hello` params, shifting TypeScript's 0-based
+/// call IDs to Rust's 1-based IDs, and replacing dynamic `advertise_url`
+/// placeholders.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the test writes its temporary script file before any async worker runs"
+    reason = "the test reads the corpus's script before any async worker runs"
 )]
-fn start_ws_scripted(env: &TestEnv, name: &str, script: &Value) -> (Process, Endpoint, String) {
-    let path = env.folder().join(name);
-    std::fs::write(&path, serde_json::to_vec(script).unwrap()).unwrap();
-    let scripted = tools()
-        .unwrap()
-        .path(Tool::ScriptedEngine)
-        .unwrap()
-        .to_owned();
-    let mut command = env.process_command(scripted);
-    command
-        .arg("--script")
-        .arg(&path)
-        .args(["--mode", "websocket", "--subprotocol"])
-        .arg(PROTOCOL_VERSION.websocket_subprotocol())
-        .stderr(Stdio::null());
-    let process = env.spawn(&mut command).unwrap();
-    let reported = reported_address(&mut process.child()).unwrap();
-    let parsed: std::net::SocketAddr = reported.address.parse().unwrap();
-    let ws_url = format!("ws://{}", reported.address);
-    let endpoint = Endpoint::Exposed(ExposedDaemon {
-        host: parsed.ip().to_string(),
-        port: parsed.port(),
-        authority: reported.address,
-        tls: false,
-        ca_file: None,
-    });
-    (process, endpoint, ws_url)
+fn load_script(script: &str, hello: &HelloParams, replacements: &[(&str, &str)]) -> Value {
+    let mut text = std::fs::read_to_string(engine_script(script)).unwrap();
+    for (from, to) in replacements {
+        text = text.replace(from, to);
+    }
+    let mut played: Value = serde_json::from_str(&text).unwrap();
+    for step in played["steps"].as_array_mut().unwrap() {
+        if step.pointer("/expect/method") == Some(&json!("hello")) {
+            step["expect"]["params"] = serde_json::to_value(hello).unwrap();
+        }
+        for named in ["/expect/params/id", "/send/notification/params/id"] {
+            if let Some(Value::Number(id)) = step.pointer_mut(named) {
+                *id = (id.as_u64().unwrap() + 1).into();
+            }
+        }
+    }
+    played
 }
 
 /// The `daemon-group-client` client conformance case (ADR 0055, issue 1358):
@@ -203,16 +65,25 @@ fn daemon_group_client_follows_run_moved_once_pins_member_and_surfaces_lead_unre
     let env = TestEnv::new();
     let runtime = goodfetch_test_support::real_time_runtime();
     let hello: HelloParams = daemon_hello();
-    let hello_json = serde_json::to_value(&hello).unwrap();
 
-    let (proc_b1, _ep_b1, url_b1) =
-        start_ws_scripted(&env, "member-b1.json", &member_b1_script(&hello_json));
-    let (proc_b2, _ep_b2, url_b2) =
-        start_ws_scripted(&env, "member-b2.json", &member_b2_script(&hello_json));
-    let (proc_a, ep_a, _url_a) = start_ws_scripted(
+    let (proc_b1, _ep_b1, url_b1) = ws_scripted_daemon(
+        &env,
+        "member-b1.json",
+        &load_script("daemon/group-member-b1.json", &hello, &[]),
+    );
+    let (proc_b2, _ep_b2, url_b2) = ws_scripted_daemon(
+        &env,
+        "member-b2.json",
+        &load_script("daemon/group-member-b2.json", &hello, &[]),
+    );
+    let (proc_a, ep_a, _url_a) = ws_scripted_daemon(
         &env,
         "member-a.json",
-        &member_a_script(&hello_json, &url_b1, &url_b2),
+        &load_script(
+            "daemon/group-member-a.json",
+            &hello,
+            &[(PLACEHOLDER_B1, &url_b1), (PLACEHOLDER_B2, &url_b2)],
+        ),
     );
 
     runtime.block_on(async move {
@@ -270,5 +141,72 @@ fn daemon_group_client_follows_run_moved_once_pins_member_and_surfaces_lead_unre
     assert!(proc_b1.child().wait().unwrap().success());
     assert!(proc_b2.child().wait().unwrap().success());
     assert!(proc_a.child().wait().unwrap().success());
-    let _ = Product::Collie;
+}
+
+/// Streaming calls (`ClientConnection::stream` via `key_value_store().keys()`)
+/// follow a `run_moved` redirect once, re-granting credits on the redirected
+/// member, and raise `run_moved` on a second redirect (ADR 0055, issue 1358).
+///
+/// Covers: story:11-133, error:run_moved
+#[test]
+fn daemon_group_stream_follows_run_moved_once_and_raises_on_second() {
+    let env = TestEnv::new();
+    let runtime = goodfetch_test_support::real_time_runtime();
+    let hello: HelloParams = daemon_hello();
+
+    let (proc_b1, _ep_b1, url_b1) = ws_scripted_daemon(
+        &env,
+        "stream-b1.json",
+        &load_script("daemon/group-stream-member-b1.json", &hello, &[]),
+    );
+    let (proc_b2, _ep_b2, url_b2) = ws_scripted_daemon(
+        &env,
+        "stream-b2.json",
+        &load_script("daemon/group-stream-member-b2.json", &hello, &[]),
+    );
+    let (proc_a, ep_a, _url_a) = ws_scripted_daemon(
+        &env,
+        "stream-a.json",
+        &load_script(
+            "daemon/group-stream-member-a.json",
+            &hello,
+            &[(PLACEHOLDER_B1, &url_b1), (PLACEHOLDER_B2, &url_b2)],
+        ),
+    );
+
+    runtime.block_on(async move {
+        let (connection, _) = ClientConnection::open(
+            ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+            &Network::Os,
+            &ep_a,
+            hello,
+        )
+        .await
+        .expect("connect to member A");
+
+        let run = connection.start().await.expect("start succeeds");
+
+        let mut keys = run.key_value_store().keys();
+        let mut read = Vec::new();
+        while let Some(item) = keys.next().await {
+            read.push(item.expect("redirected stream item succeeds"));
+        }
+        assert_eq!(read, vec!["alpha", "beta"]);
+
+        let mut second = run.key_value_store().keys();
+        let moved = second
+            .next()
+            .await
+            .expect("second stream yields error")
+            .expect_err("second stream redirect must raise run_moved");
+        assert_eq!(moved.code(), ErrorCode::RUN_MOVED);
+        assert_eq!(moved.group(), ErrorGroup::Unavailable);
+        assert!(moved.retryable());
+
+        connection.close().await.expect("clean close");
+    });
+
+    assert!(proc_b1.child().wait().unwrap().success());
+    assert!(proc_b2.child().wait().unwrap().success());
+    assert!(proc_a.child().wait().unwrap().success());
 }

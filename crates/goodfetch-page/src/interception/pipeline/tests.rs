@@ -1,0 +1,826 @@
+//! Pipeline response-stage staging, single-read reuse, limit enforcement,
+//! document-reader staging, and fulfilled-path staging without a real browser
+//! (ADRs 0118 and 0119, issue #2919).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+use bytes::Bytes;
+use data_encoding::BASE64;
+use goodfetch_clean_up_rules::never_block::NeverBlock;
+use goodfetch_engine::CallError;
+use goodfetch_engine::egress::Policy;
+use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
+use goodfetch_engine::response_cache::{Caching, EntryScope, ResponseHead};
+use goodfetch_protocol::connection::Form;
+use goodfetch_protocol::page::PageId;
+use goodfetch_protocol::page::events::PageEventName;
+use goodfetch_test_support::{TestEnv, runtime};
+use serde_json::{Map, Value, json};
+use tokio::sync::watch;
+
+use super::cached::Storing;
+use super::{Held, PageContext, Sender, Taken};
+use crate::cdp::driver::PageDriver;
+use crate::cdp::driver::replay::{self, Played, answer, event};
+use crate::cdp::{CdpPage, InterceptionEvent, PausedRequest};
+use crate::interception::answers::Answers;
+use crate::interception::navigations::PendingNavigation;
+use crate::interception::steps::{Blocking, Overrides};
+use crate::interception::{
+    EngineRequests, Learned, LeftFailure, PageState, RunPowers, SessionInterception,
+};
+use crate::live_run::{LiveRun, played_page, read_body_handle};
+use crate::page_events::{Listening, PageEvents, Refusals, StagedBody, WaitDeadline};
+use crate::page_value::{
+    Admission, DocumentJudgment, DocumentReader, DocumentResponse, Navigation, NavigationGate,
+    PageValue, Permit, ReadDocument, Reader, Reading, Refusal,
+};
+use crate::sync::Mutex;
+
+const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+
+#[derive(Debug)]
+struct AlwaysHoldLease;
+
+impl LeaseCheck for AlwaysHoldLease {
+    fn check(&self) -> Result<(), LeaseEnded> {
+        Ok(())
+    }
+
+    fn withheld(&self, _ended: LeaseEnded, _method: &str) -> CallError {
+        unreachable!("test lease never ends")
+    }
+}
+
+#[derive(Debug)]
+struct BodyReadingGate {
+    refuse: Option<Refusal>,
+}
+
+impl NavigationGate for BodyReadingGate {
+    fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+        Box::pin(async { Ok(Permit::unlimited()) })
+    }
+
+    fn sending<'a>(&'a self, _url: &'a str) -> crate::page_value::Sending<'a> {
+        Box::pin(async {})
+    }
+
+    fn judge_document<'a>(&'a self, _response: &'a DocumentResponse<'a>) -> DocumentJudgment<'a> {
+        let result = match &self.refuse {
+            Some(refusal) => Err(refusal.clone()),
+            None => Ok(()),
+        };
+        Box::pin(async move { result })
+    }
+
+    fn reads_document_body(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug)]
+struct ScriptedReader {
+    after_body: Reading,
+}
+
+impl DocumentReader for ScriptedReader {
+    fn read(&self, _document: &ReadDocument<'_>, body: Option<&[u8]>) -> Reading {
+        match body {
+            None => Reading::Body,
+            Some(_) => self.after_body.clone(),
+        }
+    }
+}
+
+struct Harness {
+    live: LiveRun,
+    events: PageEvents,
+    context: PageContext,
+    cdp: CdpPage,
+    played: Played,
+    loaded: Listening,
+}
+
+impl Harness {
+    fn deadline(&self) -> WaitDeadline {
+        self.events
+            .wait_deadline(Some(Some(5_000)))
+            .expect("invariant: five seconds is a valid wait")
+    }
+
+    async fn paused(
+        &mut self,
+        request_id: &str,
+        network_id: &str,
+        frame_id: &str,
+        url: &str,
+        status: u16,
+        headers: &[(&str, &str)],
+    ) -> PausedRequest {
+        let params = paused_response_params(request_id, network_id, frame_id, url, status, headers);
+        let mut stream = self.cdp.paused_events(false);
+        assert!(
+            self.played
+                .send(&[event("Fetch.requestPaused", params)])
+                .await
+        );
+        match stream.next().await {
+            Some(InterceptionEvent::Paused(paused)) => paused,
+            other => panic!("expected paused event, got {other:?}"),
+        }
+    }
+
+    async fn finish_and_read_bytes(
+        &mut self,
+        network_id: &str,
+        url: &str,
+        headers: &Value,
+        encoded_length: f64,
+    ) -> Vec<u8> {
+        finish_network(
+            &mut self.played,
+            &mut self.loaded,
+            network_id,
+            url,
+            headers,
+            encoded_length,
+        )
+        .await;
+        let handle = self
+            .events
+            .body(network_id, Form::Catalog, self.deadline())
+            .await
+            .expect("staged body must be readable");
+        read_body_handle(&self.live, &handle).await
+    }
+}
+
+fn page_context(
+    live: &LiveRun,
+    driver: &PageDriver,
+    events: &PageEvents,
+    page_id: watch::Receiver<PageId>,
+    caching: Option<Arc<Caching>>,
+) -> PageContext {
+    let session = Arc::new(SessionInterception::new(
+        goodfetch_protocol::page::SessionId("session-1".to_owned()),
+        None,
+        None,
+        false,
+        false,
+        goodfetch_engine::settings::Values::default(),
+    ));
+    let policy = Policy::new(&["*"], &[] as &[&str]).expect("invariant: `*` is a host pattern");
+    let blocking = Blocking {
+        never_block: Arc::new(NeverBlock::new()),
+        lists: None,
+        choices: goodfetch_clean_up_rules::matching::Choices::default(),
+        work: goodfetch_counted_work::CountedWork::default(),
+    };
+    let state = Arc::new(PageState {
+        routes: Arc::default(),
+        session: Arc::clone(&session.routes),
+        own_settings: session.own_settings.clone(),
+        failure: LeftFailure::default(),
+        session_failure: Arc::clone(&session.failure),
+        cosmetic: None,
+        engine_requests: EngineRequests {
+            policy: policy.clone(),
+            blocking: blocking.clone(),
+            signing: None,
+            send_gpc_header: false,
+            caching: caching.clone(),
+            trace: None,
+        },
+        pending: Arc::clone(&session.pending),
+        navigation: PendingNavigation::default(),
+        navigating: None,
+        files: Mutex::new(None),
+        own: Mutex::new(None),
+        lists_on: false,
+        lists_version: None,
+        scriptlets: None,
+        retrying: AtomicBool::new(false),
+        navigation_cache_hit: AtomicBool::new(false),
+        lists_blocked: AtomicU64::new(0),
+        learned: Arc::new(Learned::default()),
+        hook_blocked: Mutex::new(Vec::new()),
+        has_hook_blocks: AtomicBool::new(false),
+        on_document: None,
+        bodies: events.bodies(),
+        discovery: Mutex::new(None),
+        caching,
+        pending_cache: Mutex::new(None),
+        wall_refetch_domain: Mutex::new(None),
+        set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+        blocks: Arc::new(crate::blocks::NoBlocks),
+    });
+    let run = RunPowers::new(
+        live.run.identity.clone(),
+        live.run.state.clone(),
+        live.run.trace.clone(),
+        live.run.warnings.clone(),
+        live.run.keys.secrets().clone(),
+        live.run.governor.clone(),
+    );
+    PageContext::new(
+        driver.clone(),
+        Sender::Page(page_id),
+        state,
+        Answers::default(),
+        policy,
+        blocking,
+        Refusals::default(),
+        run,
+    )
+}
+
+fn with_harness<T, F, Fut>(
+    settings: Map<String, Value>,
+    with_gate: bool,
+    with_caching: bool,
+    body: F,
+) -> T
+where
+    F: FnOnce(Harness) -> Fut,
+    Fut: std::future::Future<Output = (Harness, T)>,
+{
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, settings).await;
+        let caching = if with_caching {
+            live.run.identity.settings().and_then(|resolved| {
+                Caching::of(
+                    live.run
+                        .engine
+                        .response_source_for(live.run.identity.id(), resolved.resolved()),
+                    "test",
+                    live.run.identity.id().clone(),
+                    live.run.identity.clock(),
+                )
+            })
+        } else {
+            None
+        };
+        let (driver, played, mut connection) = played_page();
+        let driver = if with_gate {
+            driver.with_value(
+                PageValue::new(BodyReadingGate { refuse: None }, AlwaysHoldLease),
+                live.run.identity.clock(),
+            )
+        } else {
+            driver
+        };
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let context = page_context(&live, &driver, &events, cell.subscribe(), caching);
+        let cdp = CdpPage::of(&driver);
+        let loaded = events.listen(PageEventName::Load);
+        let harness = Harness {
+            live,
+            events,
+            context,
+            cdp,
+            played,
+            loaded,
+        };
+        let (harness, result) = tokio::select! {
+            biased;
+            ran = body(harness) => ran,
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        };
+        drop(harness);
+        drop(driver);
+        tokio::join!(engine, connection);
+        result
+    })
+}
+
+fn paused_response_params(
+    request_id: &str,
+    network_id: &str,
+    frame_id: &str,
+    url: &str,
+    status: u16,
+    headers: &[(&str, &str)],
+) -> Value {
+    let response_headers: Vec<Value> = headers
+        .iter()
+        .map(|(name, value)| json!({ "name": name, "value": value }))
+        .collect();
+    json!({
+        "requestId": request_id,
+        "request": {
+            "url": url,
+            "method": "GET",
+            "headers": {},
+            "initialPriority": "VeryHigh",
+            "referrerPolicy": "strict-origin-when-cross-origin",
+        },
+        "frameId": frame_id,
+        "resourceType": "Document",
+        "responseStatusCode": status,
+        "responseStatusText": "OK",
+        "responseHeaders": response_headers,
+        "networkId": network_id,
+    })
+}
+
+async fn finish_network(
+    played: &mut Played,
+    loaded: &mut Listening,
+    network_id: &str,
+    url: &str,
+    headers: &Value,
+    encoded_length: f64,
+) {
+    let batch = [
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": network_id,
+                "loaderId": "loader-1",
+                "documentURL": url,
+                "request": {
+                    "url": url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.0,
+                "wallTime": 1.0,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": "Document",
+                "frameId": replay::FRAME,
+            }),
+        ),
+        event(
+            "Network.responseReceived",
+            json!({
+                "requestId": network_id,
+                "loaderId": "loader-1",
+                "timestamp": 1.0,
+                "type": "Document",
+                "response": {
+                    "url": url,
+                    "status": 200,
+                    "statusText": "OK",
+                    "headers": headers,
+                    "mimeType": "text/html",
+                    "charset": "utf-8",
+                    "connectionReused": false,
+                    "connectionId": 1.0,
+                    "encodedDataLength": 67.0,
+                    "securityState": "neutral",
+                },
+                "hasExtraInfo": false,
+                "frameId": replay::FRAME,
+            }),
+        ),
+        event(
+            "Network.loadingFinished",
+            json!({
+                "requestId": network_id,
+                "timestamp": 1.0,
+                "encodedDataLength": encoded_length,
+            }),
+        ),
+        event("Page.loadEventFired", json!({ "timestamp": 2.0 })),
+    ];
+    assert!(played.send(&batch).await);
+    assert!(loaded.heard().await.is_some());
+}
+
+fn cdp_error(command: &Value, message: &str) -> Value {
+    json!({
+        "id": command["id"],
+        "sessionId": replay::SESSION,
+        "error": { "code": -32000, "message": message },
+    })
+}
+
+async fn reply_body(played: &mut Played, expected_request_id: &str, bytes: &[u8]) {
+    let cmd = played.command().await;
+    assert_eq!(cmd["method"], "Fetch.getResponseBody");
+    assert_eq!(cmd["params"]["requestId"], expected_request_id);
+    assert!(
+        played
+            .send(&[answer(
+                &cmd,
+                json!({ "body": BASE64.encode(bytes), "base64Encoded": true }),
+            )])
+            .await
+    );
+}
+
+async fn reply_body_and_next(played: &mut Played, expected_second: &str, body: Option<&[u8]>) {
+    let read = played.command().await;
+    assert_eq!(read["method"], "Fetch.getResponseBody");
+    let reply = match body {
+        Some(bytes) => answer(
+            &read,
+            json!({ "body": BASE64.encode(bytes), "base64Encoded": true }),
+        ),
+        None => cdp_error(&read, "no body"),
+    };
+    assert!(played.send(&[reply]).await);
+    ack_command(played, expected_second).await;
+}
+
+async fn ack_command(played: &mut Played, expected_method: &str) {
+    let cmd = played.command().await;
+    assert_eq!(cmd["method"], expected_method);
+    assert!(played.send(&[answer(&cmd, json!({}))]).await);
+}
+
+async fn expect_unstaged_fallback(
+    events: &PageEvents,
+    played: &mut Played,
+    network_id: &str,
+) -> bool {
+    let deadline = events
+        .wait_deadline(Some(Some(5_000)))
+        .expect("invariant: five seconds is a valid wait");
+    let (result, fell_back) =
+        tokio::join!(events.body(network_id, Form::Catalog, deadline), async {
+            let command = played.command().await;
+            assert_eq!(command["method"], "Network.getResponseBody");
+            assert!(played.send(&[cdp_error(&command, "evicted")]).await);
+            true
+        });
+    assert_eq!(result.expect_err("unstaged").code(), "body_unavailable");
+    fell_back
+}
+
+/// `stage_response_body` skips iframe documents when nothing wants them (F3),
+/// enforces post-read `network.max_body_size` on chunked bodies (F1), and
+/// reads coded responses whose compressed `Content-Length` exceeds the limit
+/// while decoded bytes fit (F6).
+#[test]
+fn stage_response_body_enforces_post_read_limits_skips_iframes_and_reads_coded() {
+    let mut settings = Map::new();
+    settings.insert("network".to_owned(), json!({ "max_body_size": 8 }));
+
+    let (oversize_code, coded_bytes) = with_harness(settings, false, false, |mut h| async move {
+        let iframe = h
+            .paused(
+                "fetch-iframe",
+                "net-iframe",
+                "iframe-1",
+                "https://site.test/iframe",
+                200,
+                &[],
+            )
+            .await;
+        h.context.stage_response_body(&iframe).await;
+
+        let huge = h
+            .paused(
+                "fetch-huge",
+                "net-huge",
+                replay::FRAME,
+                "https://site.test/chunked",
+                200,
+                &[],
+            )
+            .await;
+        tokio::join!(
+            h.context.stage_response_body(&huge),
+            reply_body(&mut h.played, "fetch-huge", b"0123456789abcdef"),
+        );
+        finish_network(
+            &mut h.played,
+            &mut h.loaded,
+            "net-huge",
+            "https://site.test/chunked",
+            &json!({}),
+            80.0,
+        )
+        .await;
+        let oversize_code = h
+            .events
+            .body("net-huge", Form::Catalog, h.deadline())
+            .await
+            .expect_err("oversize chunked body must fail")
+            .code()
+            .to_owned();
+
+        let coded = h
+            .paused(
+                "fetch-coded",
+                "net-coded",
+                replay::FRAME,
+                "https://site.test/coded",
+                200,
+                &[("Content-Encoding", "gzip"), ("Content-Length", "100")],
+            )
+            .await;
+        tokio::join!(
+            h.context.stage_response_body(&coded),
+            reply_body(&mut h.played, "fetch-coded", b"tiny"),
+        );
+        let coded_bytes = h
+            .finish_and_read_bytes(
+                "net-coded",
+                "https://site.test/coded",
+                &json!({ "content-encoding": "gzip", "content-length": "100" }),
+                120.0,
+            )
+            .await;
+        (h, (oversize_code, coded_bytes))
+    });
+
+    assert_eq!(oversize_code, "response_limit_exceeded");
+    assert_eq!(coded_bytes, b"tiny");
+}
+
+/// When a `NavigationGate` reads the document body and allows it (without a
+/// `DocumentReader`), `responded` issues only ONE `Fetch.getResponseBody` and
+/// reuses those bytes for staging (F3).
+#[test]
+fn responded_with_body_reading_navigation_gate_reads_body_only_once() {
+    let body_bytes = with_harness(Map::new(), true, false, |mut h| async move {
+        let paused = h
+            .paused(
+                "fetch-gated",
+                "net-gated",
+                replay::FRAME,
+                "https://site.test/shift-jis",
+                200,
+                &[("Content-Type", "text/html; charset=shift_jis")],
+            )
+            .await;
+        tokio::join!(
+            h.context.responded(&paused),
+            reply_body_and_next(&mut h.played, "Fetch.continueResponse", Some(&SHIFT_JIS)),
+        );
+        let bytes = h
+            .finish_and_read_bytes(
+                "net-gated",
+                "https://site.test/shift-jis",
+                &json!({ "content-type": "text/html; charset=shift_jis" }),
+                64.0,
+            )
+            .await;
+        (h, bytes)
+    });
+
+    assert_eq!(body_bytes, SHIFT_JIS);
+}
+
+/// `read_document` does not stage the site's raw body when `Reading::Stop`
+/// stops navigation or when `Fetch.getResponseBody` returns `Missing`, and
+/// stages wire bytes on `Reading::Charset` (F2).
+#[test]
+fn read_document_respects_stop_missing_and_charset_staging() {
+    let (stop_fell_back, missing_fell_back, charset_bytes) =
+        with_harness(Map::new(), false, false, |mut h| async move {
+            let stop_reader = Reader::new(ScriptedReader {
+                after_body: Reading::Stop,
+            });
+            let stop_paused = h
+                .paused(
+                    "fetch-stop",
+                    "net-stop",
+                    replay::FRAME,
+                    "https://site.test/stop",
+                    200,
+                    &[("Content-Type", "application/octet-stream")],
+                )
+                .await;
+            tokio::join!(
+                h.context.read_document(&stop_reader, &stop_paused, 200),
+                reply_body_and_next(&mut h.played, "Fetch.fulfillRequest", Some(&SHIFT_JIS)),
+            );
+            finish_network(
+                &mut h.played,
+                &mut h.loaded,
+                "net-stop",
+                "https://site.test/stop",
+                &json!({}),
+                64.0,
+            )
+            .await;
+            let stop_fell_back =
+                expect_unstaged_fallback(&h.events, &mut h.played, "net-stop").await;
+
+            let charset_reader = Reader::new(ScriptedReader {
+                after_body: Reading::Charset("shift_jis".to_owned()),
+            });
+            let missing_paused = h
+                .paused(
+                    "fetch-missing",
+                    "net-missing",
+                    replay::FRAME,
+                    "https://site.test/missing",
+                    200,
+                    &[("Content-Type", "text/html")],
+                )
+                .await;
+            tokio::join!(
+                h.context
+                    .read_document(&charset_reader, &missing_paused, 200),
+                reply_body_and_next(&mut h.played, "Fetch.fulfillRequest", None),
+            );
+            finish_network(
+                &mut h.played,
+                &mut h.loaded,
+                "net-missing",
+                "https://site.test/missing",
+                &json!({}),
+                64.0,
+            )
+            .await;
+            let missing_fell_back =
+                expect_unstaged_fallback(&h.events, &mut h.played, "net-missing").await;
+
+            let charset_paused = h
+                .paused(
+                    "fetch-charset",
+                    "net-charset",
+                    replay::FRAME,
+                    "https://site.test/charset",
+                    200,
+                    &[("Content-Type", "text/html")],
+                )
+                .await;
+            tokio::join!(
+                h.context
+                    .read_document(&charset_reader, &charset_paused, 200),
+                reply_body_and_next(&mut h.played, "Fetch.fulfillRequest", Some(&SHIFT_JIS)),
+            );
+            let charset_bytes = h
+                .finish_and_read_bytes("net-charset", "https://site.test/charset", &json!({}), 64.0)
+                .await;
+            (h, (stop_fell_back, missing_fell_back, charset_bytes))
+        });
+
+    assert!(stop_fell_back);
+    assert!(missing_fell_back);
+    assert_eq!(charset_bytes, SHIFT_JIS);
+}
+
+/// Cache hits (`serve`), 304 revalidations (`answer`), and `route.fetch` +
+/// continue (`send_on_fetched` for both `Taken::Body` and `Taken::Nothing`)
+/// stage decoded wire bytes before answering CDP (F5).
+#[test]
+fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
+    let bodies = with_harness(Map::new(), false, false, |mut h| async move {
+        let head = ResponseHead {
+            status: 200,
+            headers: vec![(
+                "content-type".to_owned(),
+                "text/html; charset=shift_jis".to_owned(),
+            )],
+        };
+
+        let held_serve = Held {
+            paused: h
+                .paused(
+                    "f1",
+                    "n1",
+                    replay::FRAME,
+                    "https://site.test/serve",
+                    200,
+                    &[],
+                )
+                .await,
+            overrides: Overrides::default(),
+            navigation: true,
+        };
+        let (served, ()) = tokio::join!(
+            h.context.serve(&held_serve, head.clone(), &SHIFT_JIS),
+            ack_command(&mut h.played, "Fetch.fulfillRequest"),
+        );
+        assert!(served);
+
+        let reval = h
+            .paused(
+                "f2",
+                "n2",
+                replay::FRAME,
+                "https://site.test/reval",
+                304,
+                &[],
+            )
+            .await;
+        let (answered, ()) = tokio::join!(
+            h.context.answer(&reval, "GET", true, head, &SHIFT_JIS),
+            ack_command(&mut h.played, "Fetch.fulfillRequest"),
+        );
+        assert!(answered);
+
+        let held_body = Held {
+            paused: h
+                .paused("f3", "n3", replay::FRAME, "https://site.test/fb", 200, &[])
+                .await,
+            overrides: Overrides::default(),
+            navigation: true,
+        };
+        let taken_body = Taken::Body {
+            status: 200,
+            headers: Vec::new(),
+            body: Bytes::from_static(&SHIFT_JIS),
+        };
+        tokio::join!(
+            h.context.send_on_fetched(&held_body, &taken_body),
+            ack_command(&mut h.played, "Fetch.fulfillRequest"),
+        );
+
+        let held_nothing = Held {
+            paused: h
+                .paused("f4", "n4", replay::FRAME, "https://site.test/fn", 200, &[])
+                .await,
+            overrides: Overrides::default(),
+            navigation: true,
+        };
+        let taken_nothing = Taken::Nothing(Some(StagedBody::Whole(Bytes::from_static(&SHIFT_JIS))));
+        tokio::join!(
+            h.context.send_on_fetched(&held_nothing, &taken_nothing),
+            ack_command(&mut h.played, "Fetch.continueResponse"),
+        );
+
+        let mut results = Vec::new();
+        for (net_id, url) in [
+            ("n1", "https://site.test/serve"),
+            ("n2", "https://site.test/reval"),
+            ("n3", "https://site.test/fb"),
+            ("n4", "https://site.test/fn"),
+        ] {
+            results.push(h.finish_and_read_bytes(net_id, url, &json!({}), 64.0).await);
+        }
+        (h, results)
+    });
+
+    for body in bodies {
+        assert_eq!(body, SHIFT_JIS);
+    }
+}
+
+/// Under caching, a response body shorter than its declared `Content-Length`
+/// stages `StagedBody::Cut` so `LoadingFinished` marks `Ended::Cut` ->
+/// `response_truncated` (F2).
+#[test]
+fn answered_from_store_short_body_stages_cut_and_raises_response_truncated() {
+    let mut settings = Map::new();
+    settings.insert("cache".to_owned(), json!({ "mode": "revalidate" }));
+
+    let code = with_harness(settings, false, true, |mut h| async move {
+        let url = "https://site.test/short-cached";
+        let paused = h
+            .paused(
+                "fetch-short",
+                "net-short",
+                replay::FRAME,
+                url,
+                200,
+                &[
+                    ("Content-Length", "100"),
+                    ("Content-Encoding", "identity"),
+                    ("Cache-Control", "max-age=60"),
+                ],
+            )
+            .await;
+        let storing = Storing {
+            network_id: paused.network_id().cloned(),
+            request: goodfetch_engine::response_cache::CacheRequest::new(
+                "GET",
+                &url::Url::parse(url).expect("valid url"),
+                &[],
+                Bytes::new(),
+            ),
+            kept_out: None,
+            stale: None,
+            navigation: true,
+            scope: EntryScope::default(),
+        };
+        tokio::join!(
+            h.context.stored_or_sent_on(&paused, Some(storing), None),
+            reply_body_and_next(&mut h.played, "Fetch.continueResponse", Some(b"short")),
+        );
+        finish_network(
+            &mut h.played,
+            &mut h.loaded,
+            "net-short",
+            url,
+            &json!({ "content-length": "100", "content-encoding": "identity" }),
+            120.0,
+        )
+        .await;
+        let code = h
+            .events
+            .body("net-short", Form::Catalog, h.deadline())
+            .await
+            .expect_err("short cached body must fail with response_truncated")
+            .code()
+            .to_owned();
+        (h, code)
+    });
+
+    assert_eq!(code, "response_truncated");
+}

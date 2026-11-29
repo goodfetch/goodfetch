@@ -63,8 +63,8 @@ use goodfetch_protocol::page::{
 
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::cdp_response::{
-    bodiless, coded, cut_after_sent_on, cut_though_finished, declared_length, encoded_bytes,
-    redirects, whole_body,
+    cut_after_sent_on, cut_though_finished, declared_length, encoded_bytes, redirects,
+    short_of_declared, whole_body,
 };
 use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Header, HopEvent, HopEvents, NetworkId, NotTaken,
@@ -118,10 +118,7 @@ const SHOWN_AS_TEXT: [&str; 2] = ["content-type", "content-disposition"];
 /// fewer than the `Content-Length` it declared with no content coding: the
 /// one cut the bytes alone show.
 fn short_of_its_length(method: Option<&str>, response: &PageResponse, bytes: usize) -> bool {
-    !coded(&response.headers)
-        && !bodiless(method, response.status)
-        && declared_length(&response.headers)
-            .is_some_and(|declared| u64::try_from(bytes).unwrap_or(u64::MAX) < declared)
+    short_of_declared(method, response.status, &response.headers, bytes)
 }
 
 /// `response`, whose body broke off after `bytes`, decoded.

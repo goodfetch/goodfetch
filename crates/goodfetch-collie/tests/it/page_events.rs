@@ -787,12 +787,12 @@ const LATE_CUTS: [&str; 2] = ["/cut/late/chunked", "/cut/late/gzip-content-lengt
 const COPIES: usize = 10;
 
 /// A body broken off once the browser was reading it, chunked or coded,
-/// which no length tells cut, is never read as whole: a navigation waiting
-/// for `load` raises `response_truncated`, its document never read at the
-/// response stage on a Collie page, so the browser reports the failure as
-/// it came; and the body of `page.request`'s response, which the engine
-/// reads at the response stage, where the pinned Chromium's interception
-/// loses the failure of such loads, raises it too (#1732).
+/// which no length tells cut, is never read as whole: both a navigation
+/// waiting for `load` (whose document wire bytes are read at the response
+/// stage) and the body of `page.request`'s response are guarded by
+/// `cut_though_finished` where the pinned Chromium's interception loses
+/// the failure of such loads, so both raise `response_truncated` every
+/// time (#1732).
 /// Covers: story:5-29, story:5-45, operation:page.goto, operation:page.request, operation:response.body, error:response_truncated
 #[test]
 fn a_body_cut_once_the_browser_read_it_raises_response_truncated_every_time() {

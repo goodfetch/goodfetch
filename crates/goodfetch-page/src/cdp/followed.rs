@@ -453,21 +453,33 @@ impl CdpPage {
 
     /// The body of the finished request's hop `network_id`, after any
     /// content coding, as the browser holds it, read on the out-of-process
-    /// frame's `session` its events came on, else the page's; none when the
-    /// browser no longer holds it.
+    /// frame's `session` its events came on, else the page's; `Ok(None)`
+    /// when the browser no longer holds it, and `Err(PastAMessage)` when
+    /// the browser's answer was past what one CDP message carries.
+    ///
+    /// # Errors
+    ///
+    /// [`PastAMessage`](super::driver::cdp_response::PastAMessage) when the
+    /// browser's answer was past what one message carries.
     pub(crate) async fn response_body(
         &self,
         network_id: &str,
         session: Option<&TargetSession>,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>, super::driver::cdp_response::PastAMessage> {
         let params = network::GetResponseBodyParams {
             request_id: network_id.to_owned(),
         };
         let read = match session {
             Some(session) => self.page.command_on(session, &params).await,
             None => self.page.command(&params).await,
-        }
-        .ok()?;
-        bytes_of(read.body, read.base64_encoded).ok()
+        };
+        let read = match read {
+            Ok(read) => read,
+            Err(goodfetch_cdp::Failure::TooLarge { .. }) => {
+                return Err(super::driver::cdp_response::PastAMessage);
+            }
+            Err(_) => return Ok(None),
+        };
+        Ok(bytes_of(read.body, read.base64_encoded).ok())
     }
 }

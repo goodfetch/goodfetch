@@ -91,6 +91,23 @@ pub(crate) fn response_of(request_id: &str, response: &network::Response) -> Pag
     }
 }
 
+/// The headers of a list of `(name, value)` pairs, by lower-cased name, a
+/// repeated one's values on lines of their own, as the Network domain gives
+/// them.
+pub(crate) fn headers_of_list(entries: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in entries {
+        headers
+            .entry(name.to_ascii_lowercase())
+            .and_modify(|existing| {
+                existing.push('\n');
+                existing.push_str(value);
+            })
+            .or_insert_with(|| value.clone());
+    }
+    headers
+}
+
 /// The `Content-Length` that `headers`, by lower-cased name, declare.
 pub(crate) fn declared_length(headers: &BTreeMap<String, String>) -> Option<u64> {
     headers
@@ -100,9 +117,27 @@ pub(crate) fn declared_length(headers: &BTreeMap<String, String>) -> Option<u64>
 
 /// Whether `headers`, by lower-cased name, list a content coding.
 pub(crate) fn coded(headers: &BTreeMap<String, String>) -> bool {
-    headers
-        .get("content-encoding")
-        .is_some_and(|coding| !coding.trim().eq_ignore_ascii_case("identity"))
+    headers.get("content-encoding").is_some_and(|coding| {
+        coding
+            .split(['\n', ','])
+            .map(str::trim)
+            .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case("identity"))
+    })
+}
+
+/// Whether `length` bytes of a response of `status` with `headers` (by
+/// lower-cased name) to a request of `method` are fewer than the
+/// `Content-Length` it declared with no content coding (ADR 0118).
+pub(crate) fn short_of_declared(
+    method: Option<&str>,
+    status: u16,
+    headers: &BTreeMap<String, String>,
+    length: usize,
+) -> bool {
+    !bodiless(method, status)
+        && !coded(headers)
+        && declared_length(headers)
+            .is_some_and(|declared| u64::try_from(length).unwrap_or(u64::MAX) < declared)
 }
 
 /// Whether a load that failed with `error` after its response arrived cut
@@ -215,18 +250,6 @@ pub(crate) async fn whole_body(driver: &PageDriver, id: &str) -> Result<Vec<u8>,
         Err(Unread::PastAMessage) => Err(PastAMessage),
         Err(Unread::Missing) => Ok(Vec::new()),
     }
-}
-
-/// The body of the response `driver`'s page paused at `id`, after any
-/// content coding, as [`whole_body`] reads it; none, so no empty body
-/// stands for the response's, when the browser gives none, one past what
-/// a message carries, or one whose Base64 does not decode.
-///
-/// # Cancel safety
-///
-/// As [`whole_body`]'s.
-pub(crate) async fn body_if_whole(driver: &PageDriver, id: &str) -> Option<Vec<u8>> {
-    read_whole(driver, id).await.ok()
 }
 
 /// The body of the response `driver`'s page paused at `id`, after any

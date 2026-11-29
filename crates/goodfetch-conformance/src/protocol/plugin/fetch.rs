@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::protocol::foxhound::FETCH_KIND;
-use crate::proving_ground::ProvingGround;
+use crate::proving_ground::{ProvingGround, ReceivedRequests};
 
 /// The Plugin kind name, validated at compile time against `foxhound_names`.
 pub(super) const KIND: &str = FETCH_KIND;
@@ -236,7 +236,7 @@ fn ok_response_checks(answer: &Value) -> Vec<CaseCheck> {
 }
 
 fn request_arrived_via_open_proxy(observations: &Value) -> bool {
-    let Some(requests) = observations.get("requests").and_then(Value::as_array) else {
+    let Ok(requests) = ReceivedRequests::read(observations) else {
         return false;
     };
     let Some(connections) = observations.get("connections").and_then(Value::as_array) else {
@@ -245,18 +245,13 @@ fn request_arrived_via_open_proxy(observations: &Value) -> bool {
     let Some(relays) = observations.get("relays").and_then(Value::as_array) else {
         return false;
     };
-    requests.iter().any(|request| {
-        if request.get("host").and_then(Value::as_str) != Some(PROXY_TARGET_HOST)
-            || request.get("target").and_then(Value::as_str) != Some(PROXIES_PATH)
-        {
+    requests.of_the_case().any(|request| {
+        if request.host != PROXY_TARGET_HOST || request.target != PROXIES_PATH {
             return false;
         }
-        let Some(connection_id) = request.get("connection").and_then(Value::as_u64) else {
-            return false;
-        };
         let Some(relay_id) = connections
             .iter()
-            .find(|conn| conn.get("id").and_then(Value::as_u64) == Some(connection_id))
+            .find(|conn| conn.get("id").and_then(Value::as_u64) == Some(request.connection))
             .and_then(|conn| conn.get("relay"))
             .and_then(Value::as_u64)
         else {

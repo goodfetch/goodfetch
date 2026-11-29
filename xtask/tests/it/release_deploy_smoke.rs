@@ -178,6 +178,7 @@ fn release_suite_wires_deploy_smoke_under_deny_and_covers_cloud_run_and_browser_
         "PORT=8080",
         "K_SERVICE=",
         "daemon.tls.upstream",
+        "${major_folder}/operator-policy.toml",
         "/livez",
         "SIGTERM",
         "--time 10",

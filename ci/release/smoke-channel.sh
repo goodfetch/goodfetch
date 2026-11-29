@@ -157,15 +157,17 @@ if [[ -d "$staged/oci" ]] && command -v docker >/dev/null 2>&1; then
         loaded=$(docker load -i "$img_tar" | awk '/Loaded image:/ {print $3}' | tail -n 1)
         docker run --rm --network none "$loaded" --version | grep -F "$version" >/dev/null
         docker run --rm --network none --entrypoint /bin/sh "$loaded" -c \
-          'test -f "$GOODFETCH_BROWSERS_PATH/clean-up-rules/manifest.json"'
+          'test -f "$GOODFETCH_BROWSERS_PATH/clean-up-rules/manifest.json" && test ! -w "$GOODFETCH_BROWSERS_PATH"'
         if [[ "$variant" == "-slim" ]]; then
-          slim_rpc=$(printf '%s\n%s\n' \
+          slim_rpc=$(printf '%s\n%s\n%s\n%s\n' \
             "$(jq -cn --arg needs "$product" --arg product_version "$version" '{jsonrpc:"2.0",id:1,method:"hello",params:{protocol_version:"0.1",surface:"cli",needs:$needs,product_version:$product_version}}')" \
-            '{"jsonrpc":"2.0","id":2,"method":"session.open","params":{}}')
-          slim_reply=$(printf '%s\n' "$slim_rpc" \
-            | docker run --rm -i --network none "$loaded" attached-engine 2>/dev/null \
-            | tail -n 1)
-          printf '%s\n' "$slim_reply" | jq -e '.error.data.code == "browser_not_installed"' >/dev/null
+            '{"jsonrpc":"2.0","id":2,"method":"run.start","params":{"run_id":"slim-smoke"}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"run.new_page","params":{"run_id":"slim-smoke"}}' \
+            '{"jsonrpc":"2.0","id":4,"method":"run.finish","params":{"run_id":"slim-smoke"}}')
+          slim_replies=$(printf '%s\n' "$slim_rpc" \
+            | docker run --rm -i --network none "$loaded" attached-engine 2>/dev/null)
+          printf '%s\n' "$slim_replies" \
+            | jq -se 'any(.[]; .id == 3 and .error.data.code == "browser_not_installed")' >/dev/null
         fi
       fi
     done

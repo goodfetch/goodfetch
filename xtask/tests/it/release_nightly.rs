@@ -246,5 +246,6 @@ fn release_nightly_workflow_enforces_fixed_order_oidc_and_channel_exclusions() {
 
     let smoke_script = std::fs::read_to_string(root().join("ci/release/smoke-channel.sh")).unwrap();
     assert!(smoke_script.contains("clean-up-rules/manifest.json"));
+    assert!(smoke_script.contains("run.new_page"));
     assert!(smoke_script.contains("browser_not_installed"));
 }

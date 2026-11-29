@@ -193,9 +193,15 @@ run_cloud_run() {
   local image="goodfetch/${product}:deploy-smoke"
   docker image inspect "$image" >/dev/null 2>&1 || return 77
   start_proving_ground
-  local version major
+  local version major major_folder rest
   version=$(awk -F'"' '/^version = / {print $2; exit}' "$root/Cargo.toml")
   major="${version%%.*}"
+  if [[ "$major" == "0" ]]; then
+    rest="${version#0.}"
+    major_folder="0.${rest%%.*}"
+  else
+    major_folder="$major"
+  fi
   local policy="$scratch/cloud-run-${product}-policy.toml"
   cat >"$policy" <<EOF
 version = "0.1"
@@ -214,7 +220,7 @@ EOF
   local cid
   cid=$(docker run -d \
     -p 127.0.0.1::8081 \
-    -v "${policy}:/home/goodfetch/.goodfetch/v${major}/operator-policy.toml:ro" \
+    -v "${policy}:/home/goodfetch/.goodfetch/${major_folder}/operator-policy.toml:ro" \
     -e PORT=8080 \
     -e "K_SERVICE=${k_service}" \
     -e "K_REVISION=${k_revision}" \

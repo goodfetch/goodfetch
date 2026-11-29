@@ -3,13 +3,6 @@
 field-leak goodfetch_cdp::connection::event::Event::method
 field-leak goodfetch_cdp::connection::event::Event::session
 field-leak goodfetch_cdp::framing::Framer::buffer
-field-leak goodfetch_clean_up_rules::generic::Generic::index
-field-leak goodfetch_clean_up_rules::removal::hosts::Host::exceptions
-field-leak goodfetch_clean_up_rules::removal::hosts::Host::generic
-field-leak goodfetch_clean_up_rules::removal::hosts::Host::index
-field-leak goodfetch_clean_up_rules::removal::hosts::Host::procedural
-field-leak goodfetch_clean_up_rules::removal::hosts::Host::rules
-field-leak goodfetch_clean_up_rules::removal::hosts::HostKey::version
 field-leak goodfetch_collie::executable::catalog_commands::Call::params
 field-leak goodfetch_collie::executable::engine_choice::ReadValues::receiver
 field-leak goodfetch_collie::executable::needs_you::list::List::rows

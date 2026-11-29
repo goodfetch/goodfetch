@@ -553,3 +553,8 @@ endpoints = [
   "pkg-containers.githubusercontent.com:443",
   "a.run.app:443",
 ]
+
+# Release-candidate benchmark job and nightly Performance series (issue 147;
+# ADRs 0025, 0043, 0064, 0071 and 0076): runs local families under the deny.
+[[deny]]
+job = "benchmark-release-candidate.yml#benchmark"

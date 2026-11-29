@@ -37,6 +37,7 @@ on: # zizmor: ignore[dangerous-triggers]
         live,
         clean-up-rules-daily,
         cloud-run-deploy,
+        benchmark-release-candidate,
       ]
     types: [completed]
   schedule:

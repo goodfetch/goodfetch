@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Release-candidate benchmark and nightly Performance series runner (spec #130,
+# issue 147; ADRs 0025, 0064, 0071, 0076 and 0094).
+#
+# Runs `bench`'s release-gate comparison against the candidate and previous
+# release per Product (`collie` and `foxhound`), labels runs on the owner's
+# machine as `local-controlled` (never `reference` while there is no revenue,
+# ADR 0076), writes summaries to `bench/results/<version>/` with raw-data
+# SHA-256 digests, lists behind-competitor rows (gap, measured cause, next cut)
+# for owner acceptance without holding up the release (#2252 Q4), and exits:
+#   0  - pass (competitor gaps alone never fail)
+#   75 - inconclusive (missing campaign input or host-gate refusal)
+#   *  - fail (correctness failure or regression beyond delta)
+set -euo pipefail
+
+CANDIDATE_VERSION="${CANDIDATE_VERSION:-${GITHUB_REF_NAME:-local}}"
+BENCH_MODE="${BENCH_MODE:-release}"
+HOST_CLASS="${HOST_CLASS:-local-controlled}"
+HOST_LABEL="${HOST_LABEL:-$(hostname -s 2>/dev/null || echo unknown-host)}"
+BENCH_GATE_INPUT="${BENCH_GATE_INPUT:-}"
+RESULTS_ROOT="${RESULTS_ROOT:-bench/results}"
+RAW_DIR="${RAW_DIR:-}"
+BENCH_CLI_BIN="${BENCH_CLI_BIN:-}"
+
+# ADR 0076: runs on the owner's machine are labelled `local-controlled` and
+# never published as `reference` class without explicit reference-host approval.
+if [[ "$HOST_CLASS" == "reference" && "${GOODFETCH_REFERENCE_HOST_APPROVED:-0}" != "1" ]]; then
+  echo "error: host class 'reference' is declined while there is no revenue (ADR 0076); use HOST_CLASS=local-controlled" >&2
+  exit 1
+fi
+
+out_dir="${RESULTS_ROOT}/${CANDIDATE_VERSION}"
+mkdir -p "$out_dir"
+
+if [[ -z "$BENCH_GATE_INPUT" || ! -f "$BENCH_GATE_INPUT" ]]; then
+  cat >"${out_dir}/summary.md" <<EOF
+# Benchmark release gate: ${CANDIDATE_VERSION}
+
+- **Host class:** \`${HOST_CLASS}\` (\`${HOST_LABEL}\`)
+- **Mode:** \`${BENCH_MODE}\`
+- **Status:** inconclusive (no campaign input provided; owner's benchmark run has not produced \`BENCH_GATE_INPUT\` yet)
+EOF
+  echo "rc-benchmark: BENCH_GATE_INPUT unset or missing; marking inconclusive (exit 75)" >&2
+  exit 75
+fi
+
+gate_json="${out_dir}/gate-output.json"
+set +e
+if [[ -n "$BENCH_CLI_BIN" ]]; then
+  "$BENCH_CLI_BIN" release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
+  gate_status=$?
+else
+  node bench/src/cli.ts release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
+  gate_status=$?
+fi
+set -e
+
+if [[ ! -s "$gate_json" ]]; then
+  echo "rc-benchmark: release-gate produced no output (exit ${gate_status})" >&2
+  exit "$gate_status"
+fi
+
+recorded_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+# Write normalized summary.json naming the version, host class, and host label.
+jq \
+  --arg version "$CANDIDATE_VERSION" \
+  --arg host_class "$HOST_CLASS" \
+  --arg host_label "$HOST_LABEL" \
+  --arg mode "$BENCH_MODE" \
+  --arg recorded_at "$recorded_at" \
+  '{
+    version: $version,
+    host_class: $host_class,
+    host_label: $host_label,
+    mode: $mode,
+    recorded_at: $recorded_at,
+    gate: .
+  }' "$gate_json" >"${out_dir}/summary.json"
+
+# Compute SHA-256 digests of raw trial files (if present) for release assets.
+if [[ -n "$RAW_DIR" && -d "$RAW_DIR" ]]; then
+  {
+    echo '{"files":['
+    first=1
+    while IFS= read -r -d '' file; do
+      rel="${file#"${RAW_DIR}"/}"
+      sha=$(sha256sum "$file" | awk '{print $1}')
+      if [[ $first -eq 0 ]]; then
+        echo ","
+      fi
+      first=0
+      jq -cn --arg path "$rel" --arg sha256 "$sha" '{path: $path, sha256: $sha256}'
+    done < <(find "$RAW_DIR" -type f -print0 | sort -z)
+    echo ']}'
+  } | jq '.' >"${out_dir}/raw-digests.json"
+else
+  printf '{"files":[]}\n' >"${out_dir}/raw-digests.json"
+fi
+
+# Render summary.md including per-Product status and behind-competitor rows
+# for owner acceptance before minor promotion (#2252 Q4).
+decision=$(jq -r '.decision // .status // "unknown"' "$gate_json")
+{
+  echo "# Benchmark release gate: ${CANDIDATE_VERSION}"
+  echo ""
+  echo "- **Decision:** \`${decision}\`"
+  echo "- **Host class:** \`${HOST_CLASS}\` (\`${HOST_LABEL}\`, never \`reference\` under ADR 0076)"
+  echo "- **Mode:** \`${BENCH_MODE}\`"
+  echo "- **Recorded at:** \`${recorded_at}\`"
+  echo ""
+  echo "## Blocking reasons"
+  echo ""
+  reasons_count=$(jq -r '(.reasons // []) | length' "$gate_json")
+  if [[ "$reasons_count" == "0" ]]; then
+    echo "None."
+  else
+    jq -r '(.reasons // [])[] | "- \(.)"' "$gate_json"
+  fi
+  echo ""
+  echo "## Rows behind a competitor (owner acceptance before minor promotion; never blocks release)"
+  echo ""
+  behind_count=$(jq -r '(.behind_competitors // .behindCompetitors // []) | length' "$gate_json")
+  if [[ "$behind_count" == "0" ]]; then
+    echo "None."
+  else
+    echo "| Product | Family | Competitor | Gap | Measured cause | Next cut |"
+    echo "|---|---|---|---|---|---|"
+    jq -r '(.behind_competitors // .behindCompetitors // [])[] | "| \(.product // "unknown") | \(.family // "unknown") | \(.competitor // "unknown") | \(.gap // "n/a") | \(.measured_cause // .measuredCause // "pending") | \(.next_cut // .nextCut // "pending") |"' "$gate_json"
+  fi
+} >"${out_dir}/summary.md"
+
+exit "$gate_status"

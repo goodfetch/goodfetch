@@ -126,6 +126,7 @@ mod register;
 mod register_coverage;
 mod release;
 mod release_assets;
+mod release_benchmark;
 mod release_build;
 mod release_ceilings;
 mod release_clean_up_pin;

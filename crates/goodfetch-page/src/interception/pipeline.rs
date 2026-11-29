@@ -54,7 +54,7 @@ use super::hops;
 use super::lookups::Lookups;
 use super::routes::Route;
 use super::steps::{self, Blocking, Overrides, Stopped, entries};
-use super::{PageState, RunPowers, is_safe_discovery_method, lock};
+use super::{CharsetVerification, PageState, RunPowers, is_safe_discovery_method, lock};
 use crate::approvals::{ApprovalAction, ApprovalWait, Approvals, SourceDomains};
 use crate::browser_run::BrowserRun;
 use crate::cdp::driver::{PageDriver, cdp_response};
@@ -618,9 +618,11 @@ impl PageContext {
         if document && self.driver.proxy().is_some() {
             return true;
         }
-        let judged = paused.responded()
-            && !cdp_response::redirects(paused.status())
-            && self.driver.value().gate().is_some();
+        let responded = paused.responded() && !cdp_response::redirects(paused.status());
+        if document && responded && self.driver.reader().is_some() {
+            return true;
+        }
+        let judged = responded && self.driver.value().gate().is_some();
         judged && (document || lock(&self.carried).contains_key(paused.id()))
     }
 
@@ -1913,6 +1915,12 @@ impl PageContext {
                 .await;
             }
             Reading::Charset(charset) => {
+                if !self
+                    .verify_charset_body(paused, status, &headers, judged.len())
+                    .await
+                {
+                    return;
+                }
                 reader.keep(request_id, site(false));
                 let essence = headers
                     .iter()
@@ -1940,6 +1948,66 @@ impl PageContext {
                 self.continue_response(paused.id()).await;
             }
         }
+    }
+
+    /// Ensures a document about to be answered via `Fetch.fulfillRequest` on
+    /// the charset path was not cut by the network (ADR 0118, D13, #1783).
+    /// Returns `true` when safe to fulfill, or `false` after failing the
+    /// navigation with `response_truncated` (or the verification error).
+    async fn verify_charset_body(
+        &self,
+        paused: &PausedRequest,
+        status: u16,
+        headers: &[(String, String)],
+        received: usize,
+    ) -> bool {
+        match charset_completeness(paused.method(), status, headers, received) {
+            CharsetCompleteness::Whole => true,
+            CharsetCompleteness::Cut { received, expected } => {
+                self.fail_navigation(
+                    paused,
+                    crate::errors::truncated(paused.url(), received, Some(expected)),
+                )
+                .await;
+                false
+            }
+            CharsetCompleteness::VerifyWithRefetch => {
+                let Some(refetch) = &self.state.charset_refetch else {
+                    return true;
+                };
+                match refetch
+                    .verify(paused.url(), &self.state.engine_requests)
+                    .await
+                {
+                    CharsetVerification::Whole => true,
+                    CharsetVerification::Cut { received, expected } => {
+                        self.fail_navigation(
+                            paused,
+                            crate::errors::truncated(paused.url(), received, expected),
+                        )
+                        .await;
+                        false
+                    }
+                    CharsetVerification::Failed(error) => {
+                        self.fail_navigation(paused, error).await;
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fails the main-frame navigation paused at `paused` with `error`,
+    /// leaving `error` for a waiting navigation call or recording it on the
+    /// page's refusals when no call waits.
+    async fn fail_navigation(&self, paused: &PausedRequest, error: CallError) {
+        if self.driver.navigation_waits() {
+            self.state.leave(error);
+        } else {
+            self.refusals.refuse_navigation(paused.url(), error.clone());
+            record_outcome(self.run.identity(), error.code());
+        }
+        self.fail(paused.id(), AbortReason::Failed).await;
     }
 
     /// Judges the main-frame document whose response is paused at `paused`
@@ -2205,4 +2273,122 @@ fn handler_failed(url: &str, message: &str) -> CallError {
             failure: message.to_owned(),
         },
     )
+}
+
+/// How the charset path tells whether a document paused before
+/// `Fetch.fulfillRequest` was cut (ADR 0118, D13, #1783).
+#[derive(Debug, PartialEq, Eq)]
+enum CharsetCompleteness {
+    /// Safe to fulfill without a second GET.
+    Whole,
+    /// Plain `Content-Length` body shorter than declared: cut with no refetch.
+    Cut { received: u64, expected: u64 },
+    /// Chunked, content-coded, or lengthless `GET`: must verify with one
+    /// second GET.
+    VerifyWithRefetch,
+}
+
+/// Decides how to verify completeness of a document read through
+/// [`Reading::Charset`].
+fn charset_completeness(
+    method: &str,
+    status: u16,
+    headers: &[(String, String)],
+    received: usize,
+) -> CharsetCompleteness {
+    if cdp_response::bodiless(Some(method), status) {
+        return CharsetCompleteness::Whole;
+    }
+    let coded = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-encoding")
+            && !value.trim().is_empty()
+            && !value.trim().eq_ignore_ascii_case("identity")
+    });
+    let chunked = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+    });
+    let declared = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok());
+    if !coded
+        && !chunked
+        && let Some(expected) = declared
+    {
+        let received = u64::try_from(received).unwrap_or(u64::MAX);
+        return if received < expected {
+            CharsetCompleteness::Cut { received, expected }
+        } else {
+            CharsetCompleteness::Whole
+        };
+    }
+    if method.eq_ignore_ascii_case("GET") {
+        CharsetCompleteness::VerifyWithRefetch
+    } else {
+        CharsetCompleteness::Whole
+    }
+}
+
+#[cfg(test)]
+mod charset_completeness_tests {
+    use super::{CharsetCompleteness, charset_completeness};
+
+    fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn plain_content_length_compares_bytes_without_refetch() {
+        let h = headers(&[("content-type", "text/html"), ("content-length", "200")]);
+        assert_eq!(
+            charset_completeness("GET", 200, &h, 100),
+            CharsetCompleteness::Cut {
+                received: 100,
+                expected: 200,
+            }
+        );
+        assert_eq!(
+            charset_completeness("GET", 200, &h, 200),
+            CharsetCompleteness::Whole
+        );
+    }
+
+    #[test]
+    fn chunked_and_coded_get_requests_refetch_while_non_get_and_bodiless_do_not() {
+        let chunked = headers(&[
+            ("content-type", "text/html"),
+            ("transfer-encoding", "chunked"),
+        ]);
+        assert_eq!(
+            charset_completeness("GET", 200, &chunked, 100),
+            CharsetCompleteness::VerifyWithRefetch
+        );
+        assert_eq!(
+            charset_completeness("POST", 200, &chunked, 100),
+            CharsetCompleteness::Whole
+        );
+
+        let gzip = headers(&[
+            ("content-type", "text/html"),
+            ("content-encoding", "gzip"),
+            ("content-length", "200"),
+        ]);
+        assert_eq!(
+            charset_completeness("GET", 200, &gzip, 300),
+            CharsetCompleteness::VerifyWithRefetch
+        );
+
+        assert_eq!(
+            charset_completeness("GET", 204, &chunked, 0),
+            CharsetCompleteness::Whole
+        );
+        assert_eq!(
+            charset_completeness("HEAD", 200, &gzip, 0),
+            CharsetCompleteness::Whole
+        );
+    }
 }

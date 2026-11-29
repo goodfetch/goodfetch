@@ -41,6 +41,7 @@
 //! to handle, and the pages each Session holds itself (ADR 0146), a page's
 //! end and the tables of states are in their own modules.
 
+mod charset_refetch;
 mod ends;
 mod index;
 mod life;

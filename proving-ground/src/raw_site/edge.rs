@@ -110,6 +110,12 @@ pub(super) fn answer(host: &str, request: &Request, earlier: u64) -> Answer {
         // An answer with no document, which a browser's navigation abandons.
         "/no-content" => Answer::Page(Page::text(204, "")),
         "/close-delimited" => Answer::Page(page(path).framed(Framing::Close)),
+        "/charset/content-length" => Answer::Page(charset_page(path)),
+        "/charset/chunked" => Answer::Page(charset_page(path).framed(Framing::Chunked)),
+        "/charset/gzip-content-length" => {
+            let body = gzip(&charset_page(path).body);
+            Answer::Page(Page::new(200, "text/html", body).with("content-encoding", "gzip"))
+        }
         // A file no crawl may read before it judged its type (ADR 0119).
         "/endless/pdf" => Answer::Filler {
             page: Page::new(200, "application/pdf", Vec::new()).framed(Framing::Chunked),
@@ -172,6 +178,21 @@ fn page(path: &str) -> Page {
     }
     html.push_str("</main></body></html>");
     Page::html(200, html)
+}
+
+/// A UTF-8 HTML page with no `charset` parameter on `Content-Type` and no
+/// `<meta charset>`, so Foxhound's document reader sniffs UTF-8 and supplies
+/// the charset at the interception (#1783): non-ASCII UTF-8 appears in line 1
+/// and the rest is ASCII so a half-body cut stays valid UTF-8.
+fn charset_page(path: &str) -> Page {
+    let mut html = format!(
+        "<!doctype html><html><head><title>{path}</title></head><body><main><h1 id=\"path\">{path}</h1><p>Line 1: café on {path}.</p>"
+    );
+    for line in 2..=40 {
+        let _ = write!(html, "<p>Line {line} of the fetch edge page at {path}.</p>");
+    }
+    html.push_str("</main></body></html>");
+    Page::new(200, "text/html", html)
 }
 
 /// `/redirect/<rest>`.
@@ -322,14 +343,20 @@ fn retry_after(rest: &str, first: bool, path: &str) -> Answer {
 /// connection closed a while after that half, once a client reading the
 /// body as it arrives read it (#1732); under `/cut/cached/`, carrying fresh
 /// `Cache-Control` and `ETag` headers so a Response cache that wrongly stored
-/// a cut body would serve it fresh on the next fetch (#2382).
+/// a cut body would serve it fresh on the next fetch (#2382); under
+/// `/cut/charset/` (and `/cut/late/charset/`), serving unlabelled UTF-8 HTML
+/// with no `charset` header or `<meta charset>` (#1783).
 fn cut(rest: &str, path: &str) -> Answer {
+    cut_with(rest, path, false)
+}
+
+fn cut_with(rest: &str, path: &str, charset_sniffed: bool) -> Answer {
     if let Some(cached) = rest.strip_prefix("cached/") {
         let with_cache = |page: Page| {
             page.with("cache-control", "public, max-age=60")
                 .with("etag", "\"cut-v1\"")
         };
-        return match cut(cached, path) {
+        return match cut_with(cached, path, charset_sniffed) {
             Answer::Page(page) => Answer::Page(with_cache(page)),
             Answer::Cut { page, sent, cut } => Answer::Cut {
                 page: with_cache(page),
@@ -340,7 +367,7 @@ fn cut(rest: &str, path: &str) -> Answer {
         };
     }
     if let Some(late) = rest.strip_prefix("late/") {
-        return match cut(late, path) {
+        return match cut_with(late, path, charset_sniffed) {
             Answer::Cut {
                 page,
                 sent,
@@ -353,7 +380,19 @@ fn cut(rest: &str, path: &str) -> Answer {
             _ => not_found(),
         };
     }
-    let whole = page(path);
+    if let Some(charset) = rest.strip_prefix("charset/") {
+        return cut_with(charset, path, true);
+    }
+    let whole = if charset_sniffed {
+        charset_page(path)
+    } else {
+        page(path)
+    };
+    let content_type = if charset_sniffed {
+        "text/html"
+    } else {
+        "text/html; charset=utf-8"
+    };
     let half = whole.body.len() / 2;
     match rest {
         // Over HTTP/1.1, a body ending before its `Content-Length`; over
@@ -376,13 +415,13 @@ fn cut(rest: &str, path: &str) -> Answer {
         "gzip" => {
             let mut body = gzip(&whole.body);
             body.truncate(body.len() / 2);
-            Answer::Page(Page::html(200, body).with("content-encoding", "gzip"))
+            Answer::Page(Page::new(200, content_type, body).with("content-encoding", "gzip"))
         }
         "gzip-content-length" => {
             let body = gzip(&whole.body);
             let sent = body.len() / 2;
             Answer::Cut {
-                page: Page::html(200, body).with("content-encoding", "gzip"),
+                page: Page::new(200, content_type, body).with("content-encoding", "gzip"),
                 sent,
                 cut: Cut::Connection,
             }

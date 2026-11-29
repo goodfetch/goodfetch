@@ -94,6 +94,7 @@ mod steps;
 pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -580,6 +581,10 @@ pub(super) struct PageState {
     /// What it does with each document its main frame receives, when a
     /// program opened it; none for a service worker's own.
     on_document: Option<Arc<dyn OnDocument>>,
+    /// Sends the single verification GET for a chunked or content-coded
+    /// document on the charset path (ADR 0118, D13, #1783); present only on
+    /// pages carrying a document reader.
+    charset_refetch: Option<Arc<dyn CharsetRefetch>>,
     /// Active discovery-click capture (issue 1087): when set, main-frame
     /// navigations, popup first requests and unsafe requests (`method` not
     /// `GET`/`HEAD`/`OPTIONS`) are recorded and aborted unsent inline on the
@@ -994,6 +999,39 @@ pub(crate) trait OnDocument: Send + Sync {
     fn received(&self, url: &str, steps: &EngineRequests);
 }
 
+/// Outcome of verifying whether a chunked or content-coded document on the
+/// browser tier's charset path was cut (ADR 0118, D13, #1783).
+pub(crate) enum CharsetVerification {
+    /// The second GET delivered a whole body.
+    Whole,
+    /// The second GET broke off before finishing its body.
+    Cut {
+        received: u64,
+        expected: Option<u64>,
+    },
+    /// The second GET failed before finishing (lease ended, limit reached, or
+    /// network failure).
+    Failed(CallError),
+}
+
+/// Sends a single verification GET for a chunked or content-coded document
+/// whose charset the document reader supplies (ADR 0118, D13, #1783).
+pub(crate) trait CharsetRefetch: Send + Sync {
+    /// Verifies `url` with a single GET using `steps`.
+    fn verify<'a>(
+        &'a self,
+        url: &'a str,
+        steps: &'a EngineRequests,
+    ) -> Pin<Box<dyn Future<Output = CharsetVerification> + Send + 'a>>;
+}
+
+/// Per-page document hooks wired into interception when a page opens.
+pub(crate) struct PageHooks {
+    pub(crate) refusals: Refusals,
+    pub(crate) on_document: Option<Arc<dyn OnDocument>>,
+    pub(crate) charset_refetch: Option<Arc<dyn CharsetRefetch>>,
+}
+
 /// Steps 3 to 8 of a page's pipeline, as its Session chose them, for a
 /// request the engine sends itself from the page's Session: the
 /// browser-fetch tier's, which `page.request` sends (ADRs 0020 and 0121).
@@ -1036,6 +1074,15 @@ impl EngineRequests {
     /// The Session's Response cache and recording source, if enabled.
     pub(crate) fn caching(&self) -> Option<&Arc<Caching>> {
         self.caching.as_ref()
+    }
+
+    /// The same steps with Response cache and recording detached, so a charset
+    /// verification GET checks the live wire without double-storing (#1783).
+    #[must_use]
+    pub(crate) fn without_caching(&self) -> Self {
+        let mut copy = self.clone();
+        copy.caching = None;
+        copy
     }
 
     /// The Run's trace for recording Provenance entries.
@@ -1267,7 +1314,7 @@ impl Interception {
         driver: &PageDriver,
         (run, page_tasks): (&RunPowers, &RunIdentity),
         own: &Values,
-        (refusals, on_document): (Refusals, Option<Arc<dyn OnDocument>>),
+        hooks: PageHooks,
     ) -> Result<HeldPage, CallError> {
         let policy = policy_of(run.identity())?;
         let resolved = run.identity().settings().map(RunSettings::resolved);
@@ -1301,6 +1348,7 @@ impl Interception {
             installed: Mutex::new(None),
             pending_record: Mutex::new(None),
         });
+        let refusals = hooks.refusals.clone();
         let (state, lookups) = self.page_state(
             session,
             NavigatingPage {
@@ -1309,7 +1357,8 @@ impl Interception {
             },
             run,
             (&policy, &blocking, version, scriptlets),
-            (clean_up.cosmetic.clone(), on_document),
+            clean_up.cosmetic.clone(),
+            hooks,
         );
         let (page, cdp) = (
             PageInterception::joined(page_id, &state),
@@ -1420,8 +1469,14 @@ impl Interception {
             Option<String>,
             Option<ScriptletsState>,
         ),
-        (cosmetic, on_document): (Option<Cosmetic>, Option<Arc<dyn OnDocument>>),
+        cosmetic: Option<Cosmetic>,
+        hooks: PageHooks,
     ) -> (Arc<PageState>, Option<Arc<Lookups>>) {
+        let PageHooks {
+            refusals: _,
+            on_document,
+            charset_refetch,
+        } = hooks;
         let owner = run.identity().owner().state_owner();
         let state = Arc::new(PageState {
             routes: Arc::new(RouteTable::owned(owner.clone())),
@@ -1455,6 +1510,7 @@ impl Interception {
             hook_blocked: Mutex::new(Vec::new()),
             has_hook_blocks: AtomicBool::new(false),
             on_document,
+            charset_refetch,
             discovery: Mutex::owned(None, owner.clone()),
             caching: session.caching.clone(),
             pending_cache: Mutex::owned(None, owner.clone()),
@@ -1620,6 +1676,7 @@ impl Interception {
                         hook_blocked: Mutex::new(Vec::new()),
                         has_hook_blocks: AtomicBool::new(false),
                         on_document: None,
+                        charset_refetch: None,
                         discovery: Mutex::owned(None, owner.clone()),
                         caching: session.caching.clone(),
                         pending_cache: Mutex::owned(None, owner.clone()),

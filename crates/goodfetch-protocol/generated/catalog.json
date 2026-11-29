@@ -3526,6 +3526,7 @@
             "cache_file_opens",
             "cache_lookups",
             "calls",
+            "charset_refetches",
             "check_commands",
             "click_commands",
             "commands",

@@ -502,6 +502,9 @@ rows! {
     /// `C5.cache_body_writes`: a body file of the Response cache written to
     /// store a response, or its bodies' folder made; a hit writes none.
     CacheBodyWrites => "C5.cache_body_writes", "intercepted_request", "cache_body_writes";
+    /// `C5.charset_refetches`: a second GET sent to verify whether a chunked or
+    /// content-coded document on the charset path was cut (ADR 0118, #1783).
+    CharsetRefetches => "C5.charset_refetches", "intercepted_request", "charset_refetches";
 }
 
 /// The counts of one engine's Counted work, shared by every clone. A thread

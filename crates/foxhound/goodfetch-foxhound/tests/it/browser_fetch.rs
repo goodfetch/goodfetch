@@ -794,3 +794,106 @@ fn browser_fetch_skips_an_endless_refused_type_before_reading_its_body() {
         "endless PDF body bytes sent must be bounded, got {sent_bytes:?}"
     );
 }
+
+/// On the `browser` tier, when Foxhound's document reader supplies a sniffed
+/// UTF-8 charset at the interception (#1783, D13):
+/// - a plain `Content-Length` document cut before its length fails with
+///   `response_truncated` without sending a second GET;
+/// - a chunked or content-coded cut document is told cut by a single second
+///   GET, failing `response_truncated`;
+/// - whole charset-sniffed documents reach the handler with UTF-8 decoded
+///   (`café`), with 0 extra GETs on plain `Content-Length` and 1 on chunked or
+///   gzip;
+/// - documents outside the charset path (declaring `charset=utf-8`, cut or
+///   whole) send no second GET; and
+/// - every second GET charges `requests` through `ledger::charging`.
+///
+/// Covers: story:5-126, error:response_truncated
+#[test]
+fn a_charset_sniffed_late_cut_fails_on_the_browser_tier() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine_silent_for(&env, LATE_CUTS_CRAWLED);
+    let mut settings = settings(&proving_ground, "browser");
+    settings["site_preferences"] = json!({ "respect_robots_txt": false });
+    settings["crawl"] = json!({ "retry": { "max": 0 } });
+    settings["politeness"] = json!({ "domain": { "delay": 0 } });
+
+    let cases: [(&str, bool, usize); 8] = [
+        ("/cut/late/charset/content-length", false, 1),
+        ("/cut/late/charset/chunked", false, 2),
+        ("/cut/late/charset/gzip-content-length", false, 2),
+        ("/charset/content-length", true, 1),
+        ("/charset/chunked", true, 2),
+        ("/charset/gzip-content-length", true, 2),
+        ("/cut/late/chunked", false, 1),
+        ("/target", true, 1),
+    ];
+    let seeds: Vec<Value> = cases
+        .iter()
+        .map(|(path, _, _)| {
+            json!({ "url": proving_ground.url("fetch-edge.test", path), "label": "page" })
+        })
+        .collect();
+
+    let mut texts = BTreeMap::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        "charset-late-cuts",
+        &seeds,
+        &json!({ "page": {} }),
+        &settings,
+        &mut |inside, handle| {
+            let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
+            let read = inside.call(
+                "page.formats",
+                &json!({ "page_id": handle["page_id"], "formats": { "markdown": true } }),
+            );
+            texts.insert(
+                url,
+                read["result"]["markdown"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+            json!({ "result": { "records": [] } })
+        },
+    );
+    let outcomes = ended(&mut engine, "charset-late-cuts");
+    assert!(engine.finished());
+
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+    for (path, succeeds, expected_gets) in cases {
+        let url = proving_ground.url("fetch-edge.test", path);
+        let expected_outcome = if succeeds {
+            json!(["succeeded", null, 1])
+        } else {
+            json!(["failed", "response_truncated", 1])
+        };
+        assert_eq!(
+            outcomes.get(&url),
+            Some(&expected_outcome),
+            "{path}: {outcomes:?}"
+        );
+        if succeeds && path.starts_with("/charset/") {
+            let text = texts.get(&url).expect("whole charset page reached handler");
+            assert!(text.contains("café"), "{path} should decode UTF-8: {text}");
+        } else if !succeeds {
+            assert!(
+                !texts.contains_key(&url),
+                "cut {path} must not reach handler"
+            );
+        }
+        assert_eq!(
+            requests_for(&proving_ground, "fetch-edge.test", path),
+            expected_gets,
+            "{path}: expected {expected_gets} GET(s)"
+        );
+    }
+    // 8 crawl navigations + 4 charset verification GETs (chunked & gzip, cut & whole).
+    assert_eq!(
+        finished["result"]["usage"]["requests"],
+        json!(12),
+        "charset verification GETs must charge usage through ledger::charging: {finished}"
+    );
+}

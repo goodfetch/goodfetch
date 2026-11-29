@@ -919,6 +919,19 @@ impl PageValue {
     pub(crate) fn lease(&self) -> Option<&Arc<dyn LeaseCheck>> {
         self.lease.as_ref()
     }
+
+    /// The same value keeping its lease check but without its navigation gate,
+    /// page check, or extractor, for an internal verification request of an
+    /// already-admitted document (#1783).
+    #[must_use]
+    pub(crate) fn without_gate(&self) -> Self {
+        Self {
+            gate: None,
+            lease: self.lease.clone(),
+            page_check: None,
+            extractor: None,
+        }
+    }
 }
 
 /// A response the engine observed on a page, one a service worker of its

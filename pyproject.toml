@@ -67,7 +67,6 @@ dev = [
 langchain = [
   "goodfetch-collie-langchain",
   "goodfetch-foxhound-langchain",
-  "goodfetch-foxhound-llamaindex",
   "goodfetch-test-support[langchain]",
   "langchain>=1.5.2",
   "langchain-tests==1.2.0",
@@ -82,7 +81,6 @@ default-groups = ["dev", "langchain"]
 members = [
   "adapters/collie/langchain",
   "adapters/foxhound/langchain",
-  "adapters/foxhound/llamaindex",
   "bench/adapters/browser-use",
   "bench/adapters/changedetection",
   "bench/adapters/crawl4ai",
@@ -119,7 +117,6 @@ goodfetch-collie-client = { workspace = true }
 goodfetch-collie-langchain = { workspace = true }
 goodfetch-foxhound = { workspace = true }
 goodfetch-foxhound-langchain = { workspace = true }
-goodfetch-foxhound-llamaindex = { workspace = true }
 goodfetch-mcp-conformance = { workspace = true }
 goodfetch-test-support = { workspace = true }
 source-goodfetch-foxhound = { workspace = true }
@@ -203,19 +200,13 @@ reportUnnecessaryTypeIgnoreComment = "error"
 # As pytest's `pythonpath`: the folder of programs both an SDK's unit and
 # integration tests run.
 extraPaths = ["sdks/python/collie/tests/programs"]
-exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixtures", "xtask/compare-scrapy", "bench/adapters/*/runtime"]
+exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixtures", "xtask/compare-scrapy", "bench/adapters/*/runtime", "adapters/foxhound/llamaindex/src", "adapters/foxhound/llamaindex/tests/_runner.py", "integrations/foxhound/airbyte/runtime"]
 
 [tool.mypy]
 strict = true
 enable_error_code = ["deprecated"]
-exclude = ["^rnd/", "^ci/proofs/", "^target/", "/fixtures/", "^xtask/compare-scrapy/", "^bench/adapters/[^/]+/runtime/"]
+exclude = ["^rnd/", "^ci/proofs/", "^target/", "/fixtures/", "^xtask/compare-scrapy/", "^bench/adapters/[^/]+/runtime/", "^adapters/foxhound/llamaindex/src/", "^adapters/foxhound/llamaindex/tests/_runner\\.py$", "^integrations/foxhound/airbyte/runtime/"]
 
 [[tool.mypy.overrides]]
 module = ["yaml"]
 ignore_missing_imports = true
-
-# `airbyte-protocol-models-dataclasses` ships typed dataclasses without a `py.typed`
-# marker, which `airbyte_cdk.models.airbyte_protocol` re-exports via `import *`.
-[[tool.mypy.overrides]]
-module = ["airbyte_protocol_dataclasses", "airbyte_protocol_dataclasses.*"]
-follow_untyped_imports = true

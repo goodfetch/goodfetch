@@ -124,14 +124,20 @@
                 "id": "1",
                 "url": "https://shop.test/catalog/1",
                 "label": "listing",
-                "depth": 0,
-                "method": "GET"
+                "depth": 0
               },
               "attempts": 1,
               "errors": [],
               "ended_at": "2026-01-01T00:00:01Z",
               "kind": "succeeded",
-              "records": { "products": 1 }
+              "records": [
+                {
+                  "dataset": "products",
+                  "committed": 1,
+                  "dropped": 0,
+                  "rejected": 0
+                }
+              ]
             }
           ],
           "next": 1,

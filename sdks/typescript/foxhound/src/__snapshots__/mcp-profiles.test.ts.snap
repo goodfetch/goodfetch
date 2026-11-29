@@ -7,7 +7,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > crawl_start, run
     "run_id": "catalog",
   },
   "run_outcomes": {
-    "bytes": 254,
+    "bytes": 288,
     "payload": {
       "ended": true,
       "next": 1,
@@ -18,14 +18,18 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > crawl_start, run
           "errors": [],
           "kind": "succeeded",
           "position": 1,
-          "records": {
-            "products": 1,
-          },
+          "records": [
+            {
+              "committed": 1,
+              "dataset": "products",
+              "dropped": 0,
+              "rejected": 0,
+            },
+          ],
           "request": {
             "depth": 0,
             "id": "1",
             "label": "listing",
-            "method": "GET",
             "url": "https://shop.test/catalog/1",
           },
         },

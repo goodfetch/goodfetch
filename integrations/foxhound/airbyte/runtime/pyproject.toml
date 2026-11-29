@@ -1,0 +1,14 @@
+[project]
+name = "source-goodfetch-foxhound-airbyte-runtime"
+version = "0.0.0"
+description = "Isolated Airbyte CDK runtime for validating and testing source-goodfetch-foxhound's Connector Builder manifest (ADRs 0018, 0027 and 0070; #1526); never built or published."
+requires-python = ">=3.11"
+dependencies = [
+  "airbyte-cdk==7.49.0",
+  "jsonschema>=4.23.0",
+  "pytest>=8.0.0",
+  "pyyaml>=6.0.2",
+]
+
+[tool.uv]
+package = false

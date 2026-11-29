@@ -42,6 +42,9 @@ class McpToolSpec:
 
 
 KEPT_OFF_OPERATIONS: tuple[str, ...] = (
+    "run.erase",
+    "dataset.erase",
+    "run.add_seeds",
     "plugin.add",
     "plugin.update",
     "plugin.remove",

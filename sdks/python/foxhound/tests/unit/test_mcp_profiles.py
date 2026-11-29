@@ -464,7 +464,7 @@ async def test_foxhound_scripted_crawl_start_and_records_payload_bytes() -> None
                 },
             },
             "run_outcomes": {
-                "bytes": 254,
+                "bytes": 288,
                 "payload": {
                     "outcomes": [
                         {
@@ -474,13 +474,19 @@ async def test_foxhound_scripted_crawl_start_and_records_payload_bytes() -> None
                                 "url": "https://shop.test/catalog/1",
                                 "label": "listing",
                                 "depth": 0,
-                                "method": "GET",
                             },
                             "attempts": 1,
                             "errors": [],
                             "ended_at": "2026-01-01T00:00:01Z",
                             "kind": "succeeded",
-                            "records": {"products": 1},
+                            "records": [
+                                {
+                                    "dataset": "products",
+                                    "committed": 1,
+                                    "dropped": 0,
+                                    "rejected": 0,
+                                }
+                            ],
                         }
                     ],
                     "next": 1,

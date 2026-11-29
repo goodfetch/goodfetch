@@ -4,40 +4,24 @@
 Connector Builder manifest and metadata against Airbyte CDK's declarative
 schema, crawls the `catalog` Dataset against a real Foxhound Daemon with
 `http_listener.enabled = true`, syncs `catalog` via Airbyte CDK's
-`YamlDeclarativeSource` (`SourceGoodfetchFoxhound`) across multiple server
-`next` pages, verifies exact match against the oracle's Records and state
-advancing by `number`, and checks incremental reads from mid-stream and final
-saved state.
+`YamlDeclarativeSource` across multiple server `next` pages, verifies exact
+match against the oracle's Records and state advancing by `number`, and checks
+incremental reads from mid-stream and final saved state.
 """
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio.to_thread
 import pytest
-from airbyte_cdk.models.airbyte_protocol import (
-    AirbyteStateMessage,
-    ConfiguredAirbyteCatalog,
-    ConfiguredAirbyteStream,
-    DestinationSyncMode,
-    Status,
-    SyncMode,
-)
-from airbyte_cdk.models.airbyte_protocol_serializers import (
-    AirbyteStateMessageSerializer,
-)
-from airbyte_cdk.test.entrypoint_wrapper import discover, read
-from airbyte_cdk.test.standard_tests._catalog_checks import find_catalog_problems
-from airbyte_cdk.test.standard_tests._spec_lint import assert_spec_is_valid
 from goodfetch_collie_client.generated.models import Lifecycle
 from goodfetch_foxhound import AsyncCrawl, AsyncFoxhound, DatasetRecord, seed
 from goodfetch_test_support import JourneyRun, journey
 from source_goodfetch_foxhound import (
-    SourceGoodfetchFoxhound,
     load_manifest,
     load_metadata,
+    run_airbyte_cdk,
     validate_manifest,
     validate_metadata,
 )
@@ -47,7 +31,6 @@ if TYPE_CHECKING:
     from goodfetch_foxhound.generated.settings import CrawlSettings
     from goodfetch_test_support import ProvingGround
 
-TEST_LOGGER = logging.getLogger("test.j080.airbyte")
 HOST = "shop.test"
 RUN_ID = "j080-airbyte-catalog"
 SEED_PATHS = ("/1", "/2", "/3", "/4", "/5")
@@ -66,18 +49,6 @@ def _site_settings(proving_ground: ProvingGround) -> CrawlSettings:
     }
 
 
-def _cursor_from_state(state_message: AirbyteStateMessage) -> int:
-    dumped = cast("dict[str, Any]", AirbyteStateMessageSerializer.dump(state_message))
-    stream_obj = cast("dict[str, Any]", dumped["stream"])
-    state_dict = cast("dict[str, Any]", stream_obj["stream_state"])
-    if "number" in state_dict:
-        return int(state_dict["number"])
-    slices = cast("list[dict[str, Any]]", state_dict.get("slices", []))
-    assert slices, f"unexpected Airbyte state shape: {state_dict}"
-    last = slices[-1]
-    return int(last.get("most_recent_cursor_value", last["end"]))
-
-
 @pytest.mark.covers("story:11-1141")
 @journey("J-080", "integration-airbyte")
 async def test_j080(run: JourneyRun) -> None:
@@ -91,8 +62,8 @@ async def test_j080(run: JourneyRun) -> None:
 
     oracle_records: list[DatasetRecord[dict[str, Any]]] = []
     synced_records: list[dict[str, Any]] = []
-    final_state_messages: list[AirbyteStateMessage] = []
-    discovered_catalog_holder: list[ConfiguredAirbyteCatalog] = []
+    final_cursor = 0
+    token_secret = False
     mid_numbers: list[int] = []
     end_numbers: list[int] = []
 
@@ -152,51 +123,20 @@ async def test_j080(run: JourneyRun) -> None:
         "run_id": RUN_ID,
         "datasets": ["catalog"],
     }
+    sync_result_holder: list[dict[str, Any]] = []
 
     async def step_full_sync() -> None:
-        def _run_sync() -> tuple[
-            list[dict[str, Any]],
-            list[AirbyteStateMessage],
-            ConfiguredAirbyteCatalog,
-        ]:
-            source = SourceGoodfetchFoxhound(config=config)
-            check_res = source.check(TEST_LOGGER, config)
-            assert check_res.status == Status.SUCCEEDED, check_res.message
-
-            discover_out = discover(source, config)
-            assert not discover_out.errors, discover_out.errors
-            assert discover_out.catalog is not None
-            discovered = discover_out.catalog.catalog
-            assert discovered is not None
-            assert not find_catalog_problems(discovered)
-            assert [s.name for s in discovered.streams] == ["catalog"]
-
-            inc_catalog = ConfiguredAirbyteCatalog(
-                streams=[
-                    ConfiguredAirbyteStream(
-                        stream=discovered.streams[0],
-                        sync_mode=SyncMode.incremental,
-                        destination_sync_mode=DestinationSyncMode.append,
-                        cursor_field=["number"],
-                        primary_key=[["number"]],
-                    )
-                ]
-            )
-            full_out = read(
-                SourceGoodfetchFoxhound(config=config, catalog=inc_catalog),
-                config=config,
-                catalog=inc_catalog,
-            )
-            assert not full_out.errors, full_out.errors
-            recs = [m.record.data for m in full_out.records if m.record is not None]
-            states = [m.state for m in full_out.state_messages if m.state is not None]
-            assert states
-            return recs, states, inc_catalog
-
-        recs, states, inc_catalog = await anyio.to_thread.run_sync(_run_sync)
-        synced_records.extend(recs)
-        final_state_messages.extend(states)
-        discovered_catalog_holder.append(inc_catalog)
+        nonlocal final_cursor, token_secret
+        outcome = await anyio.to_thread.run_sync(
+            run_airbyte_cdk,
+            "j080-sync",
+            {"config": config, "mid_cursor": 1002},
+        )
+        assert outcome["ok"] is True
+        sync_result_holder.append(outcome)
+        synced_records.extend(cast("list[dict[str, Any]]", outcome["synced_records"]))
+        final_cursor = int(outcome["final_cursor"])
+        token_secret = bool(outcome["token_secret"])
 
     await run.step(
         "Run `check`, `discover`, and a full incremental `read` of `catalog` "
@@ -206,69 +146,9 @@ async def test_j080(run: JourneyRun) -> None:
     )
 
     async def step_incremental() -> None:
-        inc_catalog = discovered_catalog_holder[0]
-
-        def _run_incremental() -> tuple[list[int], list[int]]:
-            mid_state = [
-                AirbyteStateMessageSerializer.load(
-                    {
-                        "type": "STREAM",
-                        "stream": {
-                            "stream_descriptor": {"name": "catalog"},
-                            "stream_state": {"number": 1002},
-                        },
-                    }
-                )
-            ]
-            mid_out = read(
-                SourceGoodfetchFoxhound(
-                    config=config,
-                    catalog=inc_catalog,
-                    state=mid_state,
-                ),
-                config=config,
-                catalog=inc_catalog,
-                state=mid_state,
-            )
-            assert not mid_out.errors, mid_out.errors
-            mid_recs = [
-                int(m.record.data["number"])
-                for m in mid_out.records
-                if m.record is not None
-            ]
-            mid_states = [
-                m.state for m in mid_out.state_messages if m.state is not None
-            ]
-            assert mid_states
-            assert _cursor_from_state(mid_states[-1]) == TOTAL_RECORDS
-
-            end_state = [final_state_messages[-1]]
-            end_out = read(
-                SourceGoodfetchFoxhound(
-                    config=config,
-                    catalog=inc_catalog,
-                    state=end_state,
-                ),
-                config=config,
-                catalog=inc_catalog,
-                state=end_state,
-            )
-            assert not end_out.errors, end_out.errors
-            end_recs = [
-                int(m.record.data["number"])
-                for m in end_out.records
-                if m.record is not None
-            ]
-            end_states = [
-                m.state for m in end_out.state_messages if m.state is not None
-            ]
-            assert end_states
-            assert _cursor_from_state(end_states[-1]) == TOTAL_RECORDS
-            return mid_recs, end_recs
-
-        mid, end = await anyio.to_thread.run_sync(_run_incremental)
-        mid_numbers.extend(mid)
-        end_numbers.extend(end)
+        outcome = sync_result_holder[0]
+        mid_numbers.extend(cast("list[int]", outcome["mid_numbers"]))
+        end_numbers.extend(cast("list[int]", outcome["end_numbers"]))
 
     await run.step(
         "Run an incremental `read` from a mid-stream saved state and from the "
@@ -278,13 +158,7 @@ async def test_j080(run: JourneyRun) -> None:
     )
 
     async def expect_manifest_and_spec() -> None:
-        source = SourceGoodfetchFoxhound()
-        spec = source.spec(TEST_LOGGER)
-        assert_spec_is_valid(spec, connector_name="source-goodfetch-foxhound")
-        assert (
-            spec.connectionSpecification["properties"]["token"]["airbyte_secret"]
-            is True
-        )
+        assert token_secret is True
 
     await run.check(
         "Manifest validation, offline QA checks, `spec`, `check`, and `discover` "
@@ -300,7 +174,7 @@ async def test_j080(run: JourneyRun) -> None:
             assert synced["path"] == oracle.value["path"]
             assert synced["source_url"] == oracle.value["source_url"]
             assert synced["url"] == oracle.url
-        assert _cursor_from_state(final_state_messages[-1]) == len(oracle_records)
+        assert final_cursor == len(oracle_records)
 
     await run.check(
         "The synced Records for `catalog` match the oracle's Records with "

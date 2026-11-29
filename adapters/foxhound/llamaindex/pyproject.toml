@@ -5,14 +5,23 @@ description = "Foxhound dataset reader for LlamaIndex (ADRs 0070 and 0095)."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+  "anyio>=4.15.1",
   "goodfetch-foxhound==0.0.0",
   "llama-index-core>=0.12.0,<1",
 ]
 # Nothing is published before the first release (AGENTS.md, Release status).
 classifiers = ["Private :: Do Not Upload"]
 
+[dependency-groups]
+dev = [
+  "goodfetch-test-support",
+  "trio>=0.35.0",
+]
+
 [tool.uv.sources]
-goodfetch-foxhound = { workspace = true }
+goodfetch-collie-client = { path = "../../../sdks/python/collie-client", editable = true }
+goodfetch-foxhound = { path = "../../../sdks/python/foxhound", editable = true }
+goodfetch-test-support = { path = "../../../test-support/python", editable = true }
 
 [build-system]
 requires = ["uv_build>=0.9.28,<0.10"]

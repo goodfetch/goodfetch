@@ -599,46 +599,12 @@ impl BrowserHostLink {
 
         let stop_forwarder = self.shutdown.child_token();
         if let Some(ref res) = reservation {
-            let mut rx = res.signal.clone();
-            let link = Arc::clone(self);
-            let eid = cdp_endpoint_id.clone();
-            let wid = work_item_id.clone();
-            let stop = stop_forwarder.clone();
-            self.owner.spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = stop.cancelled() => break,
-                        changed = rx.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                            match *rx.borrow_and_update() {
-                                AttachLeaseSignal::Active { remaining } => {
-                                    let ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
-                                    link.send_attach_lease(&AttachLeaseNotice {
-                                        page_id: None,
-                                        cdp_endpoint_id: Some(eid.clone()),
-                                        work_item_id: wid.clone(),
-                                        remaining_ms: Some(ms),
-                                        end_reason: None,
-                                    });
-                                }
-                                AttachLeaseSignal::Ended(reason) => {
-                                    link.send_attach_lease(&AttachLeaseNotice {
-                                        page_id: None,
-                                        cdp_endpoint_id: Some(eid.clone()),
-                                        work_item_id: wid.clone(),
-                                        remaining_ms: None,
-                                        end_reason: Some(reason),
-                                    });
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+            self.spawn_attach_lease_forwarder(
+                res,
+                cdp_endpoint_id.clone(),
+                work_item_id.clone(),
+                stop_forwarder.clone(),
+            );
         }
 
         self.open_lends.lock().insert(
@@ -652,6 +618,54 @@ impl BrowserHostLink {
                 _reservation: reservation,
             },
         );
+    }
+
+    /// Forwards lease renewals and termination from `reservation` over this
+    /// Browser host link via `$/attach_lease` until `stop` cancels or the lease ends.
+    fn spawn_attach_lease_forwarder(
+        self: &Arc<Self>,
+        reservation: &AttachReservation,
+        cdp_endpoint_id: String,
+        work_item_id: Option<String>,
+        stop: CancellationToken,
+    ) {
+        let mut rx = reservation.signal.clone();
+        let link = Arc::clone(self);
+        self.owner.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => break,
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        match *rx.borrow_and_update() {
+                            AttachLeaseSignal::Active { remaining } => {
+                                let ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+                                link.send_attach_lease(&AttachLeaseNotice {
+                                    page_id: None,
+                                    cdp_endpoint_id: Some(cdp_endpoint_id.clone()),
+                                    work_item_id: work_item_id.clone(),
+                                    remaining_ms: Some(ms),
+                                    end_reason: None,
+                                });
+                            }
+                            AttachLeaseSignal::Ended(reason) => {
+                                link.send_attach_lease(&AttachLeaseNotice {
+                                    page_id: None,
+                                    cdp_endpoint_id: Some(cdp_endpoint_id.clone()),
+                                    work_item_id: work_item_id.clone(),
+                                    remaining_ms: None,
+                                    end_reason: Some(reason),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// Sends the caller's existing `known_certificates` pins to the Browser
@@ -1593,12 +1607,9 @@ impl RemoteSessions {
     /// Binds a crawl work item's [`LeaseCheck`] to a remote Browser host page
     /// so `page.lend()` reserves its Session and forwards lease time and cuts
     /// over the Browser host link (ADR 0003).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "bound when remote handler pages attach a work-item lease"
-        )
+    #[expect(
+        dead_code,
+        reason = "bound when remote handler pages attach a work-item lease"
     )]
     pub(crate) fn bind_page_lease(&self, page_id: PageId, lease: Arc<dyn LeaseCheck>) {
         self.lock_state().page_leases.insert(page_id, lease);
@@ -1742,38 +1753,14 @@ impl RemoteSessions {
                     } else {
                         None
                     };
-                    let mut reservation = None;
-                    let mut lent_page_id = None;
-                    if operation.name == PAGE_LEND.name
+                    let (lent_page_id, reservation) = if operation.name == PAGE_LEND.name
                         && let RouteKey::Page(ref pid) = key
                     {
-                        lent_page_id = Some(pid.0.clone());
-                        let bound_lease = remote.lock_state().page_leases.get(pid).cloned();
-                        if let Some(lease) = bound_lease {
-                            let sid = link
-                                .session_id
-                                .lock()
-                                .as_ref()
-                                .map_or_else(String::new, |s| s.0.clone());
-                            let res = lease.reserve_session_for_attach(&sid).await?;
-                            if let Some(ref res) = res {
-                                let remaining_ms = match *res.signal.borrow() {
-                                    AttachLeaseSignal::Active { remaining } => Some(
-                                        u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
-                                    ),
-                                    AttachLeaseSignal::Ended(_) => Some(0),
-                                };
-                                link.send_attach_lease(&AttachLeaseNotice {
-                                    page_id: Some(pid.0.clone()),
-                                    cdp_endpoint_id: None,
-                                    work_item_id: Some(res.work_item_id.clone()),
-                                    remaining_ms,
-                                    end_reason: None,
-                                });
-                            }
-                            reservation = res;
-                        }
-                    }
+                        let res = remote.reserve_remote_lend(&link, pid).await?;
+                        (Some(pid.0.clone()), res)
+                    } else {
+                        (None, None)
+                    };
                     let enqueued =
                         link.enqueue_call(operation.name, parsed, true, handler, is_streaming)?;
                     remote
@@ -1812,6 +1799,38 @@ impl RemoteSessions {
                     .await
             }))
         })
+    }
+
+    async fn reserve_remote_lend(
+        &self,
+        link: &BrowserHostLink,
+        pid: &PageId,
+    ) -> Result<Option<AttachReservation>, CallError> {
+        let Some(lease) = self.lock_state().page_leases.get(pid).cloned() else {
+            return Ok(None);
+        };
+        let sid = link
+            .session_id
+            .lock()
+            .as_ref()
+            .map_or_else(String::new, |s| s.0.clone());
+        let res = lease.reserve_session_for_attach(&sid).await?;
+        if let Some(ref res) = res {
+            let remaining_ms = match *res.signal.borrow() {
+                AttachLeaseSignal::Active { remaining } => {
+                    Some(u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX))
+                }
+                AttachLeaseSignal::Ended(_) => Some(0),
+            };
+            link.send_attach_lease(&AttachLeaseNotice {
+                page_id: Some(pid.0.clone()),
+                cdp_endpoint_id: None,
+                work_item_id: Some(res.work_item_id.clone()),
+                remaining_ms,
+                end_reason: None,
+            });
+        }
+        Ok(res)
     }
 
     async fn connect_for_run(

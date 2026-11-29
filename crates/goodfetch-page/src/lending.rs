@@ -519,7 +519,6 @@ struct SessionEventMsg {
 /// Serves one authenticated lending WebSocket connection until it closes,
 /// sends `Browser.close`, its lease expires, or `shutdown` cancels.
 #[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single select loop multiplexing WebSocket commands, browser events, target events, lease fencing, and shutdown cleanup"
 )]

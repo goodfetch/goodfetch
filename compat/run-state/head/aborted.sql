@@ -213,6 +213,7 @@ CREATE TABLE raw_cdp_attaches (
     cut_reason TEXT,
     cut_at TEXT
 ) STRICT;
+INSERT INTO "raw_cdp_attaches" VALUES('page-1.lend-1','page-1','session-1','work-1','2026-01-05T09:00:01Z','closed','2026-01-05T09:00:02Z');
 CREATE TABLE record_counts (
             dataset TEXT NOT NULL PRIMARY KEY,
             committed INTEGER NOT NULL,

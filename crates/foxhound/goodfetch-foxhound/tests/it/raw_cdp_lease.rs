@@ -134,9 +134,9 @@ impl LocalSite {
             "politeness": { "domain": { "concurrency": 2, "delay": 0 } },
             "site_preferences": { "respect_robots_txt": false },
         });
-        if let (Some(obj), Some(extra_obj)) = (settings.as_object_mut(), extra.as_object()) {
+        if let (Some(obj), Value::Object(extra_obj)) = (settings.as_object_mut(), extra) {
             for (k, v) in extra_obj {
-                obj.insert(k.clone(), v.clone());
+                obj.insert(k, v);
             }
         }
         settings
@@ -221,7 +221,7 @@ impl WsClient {
         if payload.len() < 126 {
             frame.push(0x80 | u8::try_from(payload.len()).unwrap());
         } else {
-            frame.push(0x80 | 126);
+            frame.push(0x80 | 0x7e);
             frame.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
         }
         frame.extend_from_slice(&mask);
@@ -237,16 +237,18 @@ impl WsClient {
         let opcode = hdr[0] & 0x0f;
         let masked = (hdr[1] & 0x80) != 0;
         let len_code = hdr[1] & 0x7f;
-        let len = if len_code < 126 {
-            usize::from(len_code)
-        } else if len_code == 126 {
-            let mut ext = [0_u8; 2];
-            self.stream.read_exact(&mut ext).ok()?;
-            usize::from(u16::from_be_bytes(ext))
-        } else {
-            let mut ext = [0_u8; 8];
-            self.stream.read_exact(&mut ext).ok()?;
-            usize::try_from(u64::from_be_bytes(ext)).ok()?
+        let len = match len_code.cmp(&126) {
+            std::cmp::Ordering::Less => usize::from(len_code),
+            std::cmp::Ordering::Equal => {
+                let mut ext = [0_u8; 2];
+                self.stream.read_exact(&mut ext).ok()?;
+                usize::from(u16::from_be_bytes(ext))
+            }
+            std::cmp::Ordering::Greater => {
+                let mut ext = [0_u8; 8];
+                self.stream.read_exact(&mut ext).ok()?;
+                usize::try_from(u64::from_be_bytes(ext)).ok()?
+            }
         };
         let mask = if masked {
             let mut m = [0_u8; 4];
@@ -280,6 +282,10 @@ impl WsClient {
 
 /// Covers: story:3-44, story:3-45, operation:page.lend, error:session_reserved, error:attach_ended, operation:audit.export, operation:audit.verify
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end raw CDP lease scenario covering reservation, wait, refusal, cut, and retirement"
+)]
 fn raw_cdp_attach_reserves_session_waits_refuses_second_cuts_on_release_and_retires_from_pool() {
     let env = TestEnv::new();
     let site = LocalSite::start();
@@ -484,6 +490,10 @@ fn raw_cdp_attach_reserves_session_waits_refuses_second_cuts_on_release_and_reti
 
 /// Covers: story:3-44, story:3-45, operation:page.lend, error:attach_ended, operation:audit.export, operation:audit.verify
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end raw CDP lease scenario covering wait expiry and active attach lease_lost cut"
+)]
 fn raw_cdp_attach_fails_with_attach_ended_if_lease_expires_while_waiting_and_cuts_with_lease_lost()
 {
     let env = TestEnv::new();
@@ -653,6 +663,10 @@ fn raw_cdp_attach_fails_with_attach_ended_if_lease_expires_while_waiting_and_cut
 
 /// Covers: story:3-44, story:3-45, operation:page.lend, operation:run.progress, operation:run.abort, operation:audit.export, operation:audit.verify
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end crash-recovery scenario covering read-only unconfirmed display and takeover audit entry"
+)]
 fn raw_cdp_attach_after_crash_shows_unconfirmed_read_only_and_records_unconfirmed_on_takeover() {
     let env = TestEnv::new();
     env.user_configuration(ADMITTED_WHATEVER_THE_LOAD);

@@ -165,49 +165,16 @@ impl Pages {
         let shared_host =
             exposed || goodfetch_engine::accounts::enabled(resolved_settings, exposed);
 
-        let cleanup_pages = self.clone();
-        let cleanup_id = cdp_endpoint_id.clone();
-        let cleanup_owner = page.owner.clone();
-        let on_end: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(move |reason| {
-            let pages = cleanup_pages.clone();
-            let id = cleanup_id.clone();
-            cleanup_owner.tasks().spawn(async move {
-                pages.close_lend(&id, reason).await;
-            });
-        });
-
-        let target_closed_sessions = self.sessions.clone();
-        let target_closed_page_id = params.page_id.clone();
-        let on_lent_target_closed: Arc<
-            dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
-        > = Arc::new(move || {
-            let sessions = target_closed_sessions.clone();
-            let page_id = target_closed_page_id.clone();
-            Box::pin(async move {
-                sessions.mark_lent_page_closed(&page_id).await;
-            })
-        });
-
-        let endpoint = match lending::start(LendStart {
-            endpoint_id: cdp_endpoint_id.0.clone(),
-            page_id: params.page_id.clone(),
-            page: page.clone(),
-            shared_host,
-            work_item_id: work_item_id.clone(),
-            lease_signal,
-            on_end,
-            on_lent_target_closed,
-        })
-        .await
-        {
-            Ok(endpoint) => endpoint,
-            Err(error) => {
-                self.sessions
-                    .end_lend(&page.session, &params.page_id, &page.driver)
-                    .await;
-                return Err(error);
-            }
-        };
+        let endpoint = self
+            .start_lend_endpoint(
+                &page,
+                &params.page_id,
+                &cdp_endpoint_id,
+                shared_host,
+                work_item_id.clone(),
+                lease_signal,
+            )
+            .await?;
 
         let url = endpoint.url.clone();
         let headers = endpoint.headers.clone();
@@ -264,6 +231,62 @@ impl Pages {
             url,
             headers,
         })
+    }
+
+    async fn start_lend_endpoint(
+        &self,
+        page: &OpenPage,
+        page_id: &PageId,
+        cdp_endpoint_id: &CdpEndpointId,
+        shared_host: bool,
+        work_item_id: Option<String>,
+        lease_signal: Option<
+            tokio::sync::watch::Receiver<goodfetch_engine::lease::AttachLeaseSignal>,
+        >,
+    ) -> Result<LendEndpoint, CallError> {
+        let cleanup_pages = self.clone();
+        let cleanup_id = cdp_endpoint_id.clone();
+        let cleanup_owner = page.owner.clone();
+        let on_end: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(move |reason| {
+            let pages = cleanup_pages.clone();
+            let id = cleanup_id.clone();
+            cleanup_owner.tasks().spawn(async move {
+                pages.close_lend(&id, reason).await;
+            });
+        });
+
+        let target_closed_sessions = self.sessions.clone();
+        let target_closed_page_id = page_id.clone();
+        let on_lent_target_closed: Arc<
+            dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+        > = Arc::new(move || {
+            let sessions = target_closed_sessions.clone();
+            let page_id = target_closed_page_id.clone();
+            Box::pin(async move {
+                sessions.mark_lent_page_closed(&page_id).await;
+            })
+        });
+
+        match lending::start(LendStart {
+            endpoint_id: cdp_endpoint_id.0.clone(),
+            page_id: page_id.clone(),
+            page: page.clone(),
+            shared_host,
+            work_item_id,
+            lease_signal,
+            on_end,
+            on_lent_target_closed,
+        })
+        .await
+        {
+            Ok(endpoint) => Ok(endpoint),
+            Err(error) => {
+                self.sessions
+                    .end_lend(&page.session, page_id, &page.driver)
+                    .await;
+                Err(error)
+            }
+        }
     }
 
     fn spawn_lend_watcher(

@@ -586,8 +586,9 @@ impl std::fmt::Debug for HandlerLease {
             .field("watch", &self.watch)
             .field("run", self.run.identity.id())
             .field("request_id", &self.request_id)
+            .field("pool_session_id", &self.pool_session_id)
             .field("in_flight", &self.in_flight)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -667,18 +668,15 @@ impl LeaseCheck for HandlerLease {
                 .map_err(|_| {
                     attach_ended_error(AttachEndReason::LeaseReleased, &self.request_id)
                 })?;
-            let waiting = match reserved {
-                Ok(waiting) => waiting,
-                Err(()) => {
-                    return Err(CallError::new(
-                        &SESSION_RESERVED,
-                        format!(
-                            "Session `{}` is already reserved by another raw CDP attach (`page.lend()`).",
-                            session_id.0
-                        ),
-                        &SessionReservedDetails { session_id },
-                    ));
-                }
+            let Ok(waiting) = reserved else {
+                return Err(CallError::new(
+                    &SESSION_RESERVED,
+                    format!(
+                        "Session `{}` is already reserved by another raw CDP attach (`page.lend()`).",
+                        session_id.0
+                    ),
+                    &SessionReservedDetails { session_id },
+                ));
             };
 
             if let Some(ready) = waiting {

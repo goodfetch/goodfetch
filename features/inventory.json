@@ -1779,7 +1779,7 @@
     {
       "id": "error:attach_ended",
       "kind": "error",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -2440,7 +2440,7 @@
     {
       "id": "error:former_lead_running",
       "kind": "error",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -2816,7 +2816,7 @@
     {
       "id": "error:membership_change_blocked",
       "kind": "error",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -4821,7 +4821,7 @@
     {
       "id": "format:group-backup",
       "kind": "format",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -13256,7 +13256,7 @@
     {
       "id": "setting:group.backup.destination",
       "kind": "setting",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -13267,7 +13267,7 @@
     {
       "id": "setting:group.backup.interval",
       "kind": "setting",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -13278,7 +13278,7 @@
     {
       "id": "setting:group.kubernetes.api_url",
       "kind": "setting",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -13289,7 +13289,7 @@
     {
       "id": "setting:group.kubernetes.ca_path",
       "kind": "setting",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -13300,7 +13300,7 @@
     {
       "id": "setting:group.kubernetes.join_token_path",
       "kind": "setting",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -13311,7 +13311,7 @@
     {
       "id": "setting:group.kubernetes.lease_period",
       "kind": "setting",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -13322,7 +13322,7 @@
     {
       "id": "setting:group.kubernetes.namespace",
       "kind": "setting",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -13333,7 +13333,7 @@
     {
       "id": "setting:group.kubernetes.pod_name",
       "kind": "setting",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -13344,7 +13344,7 @@
     {
       "id": "setting:group.kubernetes.statefulset",
       "kind": "setting",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [
@@ -13355,7 +13355,7 @@
     {
       "id": "setting:group.kubernetes.token_path",
       "kind": "setting",
-      "area": null,
+      "area": 3,
       "milestone": null,
       "status": "active",
       "products": [

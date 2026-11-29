@@ -264,8 +264,8 @@ how = "holds no value: hosts and key hashes"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/ledger.rs"
-count = 5
-how = "holds no value: Usage counts, in `run_limits` the Limits a program gave each Run when it began (Run ID, Usage kind, currency code and amount), and in `limit_thresholds` and `limit_needs_you` the threshold percentages, Slice IDs, amounts and timestamps of crossed Limits, none a resolved value"
+count = 6
+how = "holds no value: Usage counts, in `run_limits` the Limits a program gave each Run when it began (Run ID, Usage kind, currency code and amount), in `limit_thresholds` and `limit_needs_you` the threshold percentages, Slice IDs, amounts and timestamps of crossed Limits, and in `reported_usage` Group member names, sequence numbers and usage counts, none a resolved value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/lowest_minor.rs"
@@ -424,8 +424,18 @@ how = "holds no value: Checkpoint file bytes already masked and written by the R
 
 [[writer]]
 path = "crates/goodfetch-engine/src/group/store.rs"
-count = 8
-how = "holds no value: group membership metadata, mTLS certificates, revocation lists, join token SHA-256 hashes, lead epoch state, replicated store snapshots (settings by reference), and pending erasure target IDs (Run IDs and Saved identity names)"
+count = 13
+how = "holds no value: group membership metadata, mTLS certificates, revocation lists, join token SHA-256 hashes, lead epoch state, replicated store snapshots (settings by reference), pending erasure target IDs (Run IDs and Saved identity names), and Group backup/member watermarks and retained slices, charges, and sealed Saved identity writebacks"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/group/backup.rs"
+count = 1
+how = "holds no value: writes serialized Group backup JSON holding wrapped CA key, CA certificate/CRL, membership/certificate metadata, replicated store settings by reference, usage ledger counts, audit entries without resolved values, Run index rows, and sealed Saved identity rows"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/run_state/raw_cdp_attaches.rs"
+count = 1
+how = "holds no value: stores only raw CDP attach, page, Session, and work-item IDs, timestamps, and cut reason enum strings"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-partitioned-crawl/src/store.rs"

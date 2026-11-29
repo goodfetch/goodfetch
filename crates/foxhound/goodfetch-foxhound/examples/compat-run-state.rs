@@ -428,6 +428,13 @@ async fn effects(params: Value, context: CallContext) -> Result<Value, CallError
                  '2026-01-05T09:00:04Z')",
                 [],
             )?;
+            connection.execute(
+                "INSERT OR REPLACE INTO raw_cdp_attaches \
+                 (attach_id, page_id, session_id, work_item_id, opened_at, cut_reason, cut_at) \
+                 VALUES ('page-1.lend-1', 'page-1', 'session-1', 'work-1', \
+                 '2026-01-05T09:00:01Z', 'closed', '2026-01-05T09:00:02Z')",
+                [],
+            )?;
             Ok(())
         })
         .await

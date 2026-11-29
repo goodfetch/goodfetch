@@ -9,6 +9,7 @@ Lazily reads committed Records from a Foxhound crawl's Dataset through
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import json
 from dataclasses import dataclass, field
@@ -110,12 +111,13 @@ def _build_document(
     text: str, metadata: dict[str, Any], doc_id: str
 ) -> FoxhoundDocument:
     try:
-        from llama_index.core.schema import Document as LlamaDocument  # type: ignore[import-not-found]
+        schema_mod = importlib.import_module("llama_index.core.schema")
     except ImportError:
         return FoxhoundDocument(text=text, metadata=metadata, doc_id=doc_id)
+    llama_doc_cls: Any = schema_mod.Document
     return cast(
         "FoxhoundDocument",
-        LlamaDocument(text=text, metadata=metadata, id_=doc_id),
+        llama_doc_cls(text=text, metadata=metadata, id_=doc_id),
     )
 
 

@@ -9,11 +9,11 @@ import contextlib
 import threading
 import time
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, cast
 
 import pytest
 from goodfetch_foxhound import Crawl, Foxhound, seed
-from goodfetch_foxhound_llamaindex import FoxhoundReader
+from goodfetch_foxhound_llamaindex import FoxhoundReader, FoxhoundReaderClient
 from goodfetch_test_support import Product
 
 if TYPE_CHECKING:
@@ -73,7 +73,7 @@ def test_llamaindex_reader_reads_only_two_records_lazily() -> None:
             return {"through": 10}
 
     reader = FoxhoundReader(
-        FakeFoxhound(),  # type: ignore[arg-type]
+        cast("FoxhoundReaderClient", FakeFoxhound()),
         run_id="lazy-llama",
         dataset="catalog",
         content_field="body",

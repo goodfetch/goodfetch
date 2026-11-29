@@ -8,11 +8,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, cast
 
 import pytest
 from goodfetch_foxhound import AsyncCrawl, AsyncFoxhound, seed
-from goodfetch_foxhound_langchain import FoxhoundDatasetLoader
+from goodfetch_foxhound_langchain import FoxhoundDatasetLoader, FoxhoundLoaderClient
 from goodfetch_foxhound_llamaindex import FoxhoundReader
 from goodfetch_test_support import JourneyRun, journey
 
@@ -83,7 +83,7 @@ def test_langchain_dataset_loader_reads_only_two_records_lazily() -> None:
             return {"through": 10}
 
     loader = FoxhoundDatasetLoader(
-        FakeFoxhound(),  # type: ignore[arg-type]
+        cast("FoxhoundLoaderClient", FakeFoxhound()),
         run_id="lazy-py",
         dataset="catalog",
         content_field="body",

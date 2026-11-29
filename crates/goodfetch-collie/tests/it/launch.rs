@@ -8,13 +8,19 @@
 //! `--host-resolver-rules` with zero DNS queries against the DNS fixture. The
 //! headless identity and a background page's timers are the page suite's
 //! `launch` cases.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the test polls the Proving ground on its own thread, never an async worker"
+#![cfg_attr(
+    unix,
+    expect(
+        clippy::disallowed_methods,
+        reason = "the test polls the Proving ground on its own thread, never an async worker"
+    )
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+#![cfg_attr(
+    unix,
+    expect(
+        clippy::doc_markdown,
+        reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+    )
 )]
 
 #[cfg(unix)]
@@ -35,7 +41,7 @@ use serde_json::{Map, Value, json};
 use crate::page::{browser_command_lines, opened, started_with};
 
 /// The Proving ground's own seed for these tests.
-#[cfg(any(unix, target_os = "linux"))]
+#[cfg(unix)]
 const SEED: u64 = 696;
 
 /// What the identity page reports, beside that it ran.
@@ -300,17 +306,8 @@ fn resolve_mapped_host_reaches_chromium_with_no_dns_query() {
 }
 
 #[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_types,
-    reason = "the test's loopback server binds its own socket inside the namespace, as sites outside the engine do (ADR 0060 covers the engine's sockets)"
-)]
 mod resolve_dns {
-    use std::io::{Read as _, Write as _};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::thread;
-    use std::time::Duration;
+    use std::net::Ipv4Addr;
 
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::Surface;
@@ -322,6 +319,7 @@ mod resolve_dns {
 
     use super::SEED;
     use crate::COLLIE;
+    use crate::navigation_egress::PublicStandIn;
     use crate::page::{BROWSER_DEADLINE, opened};
 
     const CHILD: &str = "launch::resolve_dns::in_the_namespace_resolve_mapped_host_reaches_chromium_with_no_dns_query";
@@ -334,82 +332,6 @@ mod resolve_dns {
     /// (`security.raw_cdp_egress_proxy: false`).
     const MAPPED_DIRECT_HOST: &str = "3.catalog.test";
     const UNMAPPED_DIRECT_HOST: &str = "launch.test";
-
-    /// Minimal loopback HTTP server inside the namespace answering `200 OK`
-    /// with `Connection: close`.
-    struct LoopbackSite {
-        address: SocketAddr,
-        port: u16,
-        accepted: Arc<AtomicUsize>,
-        stop: Arc<AtomicBool>,
-        join: Option<thread::JoinHandle<()>>,
-    }
-
-    impl LoopbackSite {
-        fn start() -> Self {
-            let listener =
-                TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
-            let address = listener.local_addr().unwrap();
-            let port = address.port();
-            let accepted = Arc::new(AtomicUsize::new(0));
-            let stop = Arc::new(AtomicBool::new(false));
-            let accepted_in_thread = Arc::clone(&accepted);
-            let stop_in_thread = Arc::clone(&stop);
-            let join = thread::spawn(move || {
-                for stream in listener.incoming() {
-                    if stop_in_thread.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Ok(mut stream) = stream else { break };
-                    accepted_in_thread.fetch_add(1, Ordering::SeqCst);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0u8; 4096];
-                    let mut read = 0;
-                    while read < buf.len() {
-                        match stream.read(&mut buf[read..]) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                read += n;
-                                if buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    let body =
-                        b"<html><head><link rel=\"icon\" href=\"data:,\"></head><body>ok</body></html>";
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.write_all(body);
-                    let _ = stream.flush();
-                }
-            });
-            Self {
-                address,
-                port,
-                accepted,
-                stop,
-                join: Some(join),
-            }
-        }
-
-        fn connections(&self) -> usize {
-            self.accepted.load(Ordering::SeqCst)
-        }
-    }
-
-    impl Drop for LoopbackSite {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Release);
-            let _ = std::net::TcpStream::connect(self.address);
-            if let Some(join) = self.join.take() {
-                let _ = join.join();
-            }
-        }
-    }
 
     pub(super) fn run() {
         let env = TestEnv::new();
@@ -521,7 +443,7 @@ mod resolve_dns {
     fn in_the_namespace_resolve_mapped_host_reaches_chromium_with_no_dns_query() {
         let env = TestEnv::new();
         let cache = std::path::PathBuf::from(std::env::var(BROWSERS_PATH_VARIABLE).unwrap());
-        let site = LoopbackSite::start();
+        let site = PublicStandIn::start(Ipv4Addr::LOCALHOST);
 
         let mut engine = Attached::start_with(&env, COLLIE, BROWSER_DEADLINE, |command| {
             command.env(BROWSERS_PATH_VARIABLE, &cache);

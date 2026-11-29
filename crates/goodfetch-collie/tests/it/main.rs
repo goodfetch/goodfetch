@@ -53,6 +53,8 @@ mod client_conformance;
 mod command_line;
 mod commands;
 mod config;
+#[cfg(unix)]
+mod cookies_and_storage;
 mod daemon;
 mod daemon_commands;
 mod daemon_kills;
@@ -60,6 +62,8 @@ mod daemon_log;
 mod daemon_run;
 mod docs_samples;
 mod doctor;
+#[cfg(unix)]
+mod domain_bounds_and_approvals;
 mod domain_narrowing;
 mod egress_relay;
 mod endpoint;
@@ -90,14 +94,20 @@ mod human_output;
 mod identified;
 mod init;
 mod install_docs;
+#[cfg(unix)]
+mod installed_browser_import;
 mod invalid_calls;
 mod journeys;
 mod key_value_store;
 #[cfg(unix)]
 mod launch;
+#[cfg(unix)]
+mod launch_switches;
 mod layout;
 #[cfg(target_os = "linux")]
 mod lazyfs;
+#[cfg(unix)]
+mod lending;
 #[cfg(unix)]
 mod live_view;
 mod locator;
@@ -135,11 +145,15 @@ mod plugin_shim;
 mod plugin_test;
 mod private_endpoint;
 mod private_ranges;
+#[cfg(unix)]
+mod profile_and_imports;
 mod protocol_counts;
 mod proxy;
 #[cfg(unix)]
 mod proxy_limits;
 mod recipe;
+#[cfg(unix)]
+mod recovery_ladder;
 mod relay_fingerprint;
 mod release_suite;
 #[cfg(any(target_os = "macos", windows))]
@@ -147,7 +161,9 @@ mod renderer_sandbox;
 mod request_kinds;
 mod request_secrets;
 mod run;
+mod running_browser;
 mod rust_client;
+mod saved_identities;
 mod schedules;
 mod sdk;
 mod sdk_handlers;
@@ -173,6 +189,8 @@ mod storage;
 #[cfg(target_os = "linux")]
 mod threads;
 mod tls;
+#[cfg(unix)]
+mod turns;
 mod upgrade_files;
 mod upstream;
 mod usage;

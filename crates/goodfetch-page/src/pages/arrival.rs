@@ -46,13 +46,17 @@ pub(super) fn judging<'a>(
     page: &'a OpenPage,
     page_id: &'a PageId,
     destination: Destination<'a>,
+    blocks: &'a dyn crate::blocks::BlockClassifier,
 ) -> Judging<'a> {
     Judging {
         run: &page.run,
         session: &page.session,
         page_id,
         driver: &page.driver,
+        owner: &page.owner,
+        blocks,
         checking: &page.page_check,
+        refetch_eligibility: page.refetch_eligibility(page.page_check.login.holds_login()),
         requested: match destination {
             Destination::Url(url) => Some(url),
             Destination::Reload | Destination::Back | Destination::Forward => None,
@@ -69,13 +73,17 @@ pub(super) fn judging_unsent<'a>(
     page_id: &'a PageId,
     requested: &'a str,
     waiting: Option<&'static str>,
+    blocks: &'a dyn crate::blocks::BlockClassifier,
 ) -> Judging<'a> {
     Judging {
         run: &page.run,
         session: &page.session,
         page_id,
         driver: &page.driver,
+        owner: &page.owner,
+        blocks,
         checking: &page.page_check,
+        refetch_eligibility: page.refetch_eligibility(page.page_check.login.holds_login()),
         requested: Some(requested),
         operation: waiting,
     }

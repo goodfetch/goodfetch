@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 88] = [
+pub const MODULES: [&Entries; 89] = [
     &connection::ENTRIES,
     &log::ENTRIES,
     &mcp::ENTRIES,
@@ -42,6 +42,7 @@ pub const MODULES: [&Entries; 88] = [
     &page::proxy::ENTRIES,
     &page::access_mode::ENTRIES,
     &page::emulation::ENTRIES,
+    &page::identity::ENTRIES,
     &page::signing_key::ENTRIES,
     &page::cdp_url::ENTRIES,
     &live_view::ENTRIES,
@@ -506,7 +507,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 125] = [
+    const COLLIE: [&str; 159] = [
         "connection.set_log_level",
         "daemon.status",
         "daemon.stop",
@@ -540,6 +541,18 @@ mod tests {
         "locator.click",
         "locator.fill",
         "locator.press",
+        "page.keyboard.down",
+        "page.keyboard.up",
+        "page.keyboard.press",
+        "page.keyboard.type",
+        "page.keyboard.insert_text",
+        "page.mouse.move",
+        "page.mouse.down",
+        "page.mouse.up",
+        "page.mouse.click",
+        "page.mouse.dblclick",
+        "page.mouse.wheel",
+        "page.touchscreen.tap",
         "page.route",
         "session.route",
         "route.continue",
@@ -569,6 +582,28 @@ mod tests {
         "locator.wait_for_function",
         "locator.wait_for",
         "locator.wait_for_count",
+        "page.pause",
+        "page.pause_answer",
+        "needs_you.answer_approval",
+        "session.save_identity",
+        "session.cookies",
+        "session.add_cookies",
+        "session.clear_cookies",
+        "page.local_storage",
+        "page.session_storage",
+        "session.on_login",
+        "page.new_cdp_session",
+        "cdp_session.send",
+        "cdp_session.close",
+        "cdp_session.on",
+        "page.lend",
+        "cdp_endpoint.close",
+        "run.borrow",
+        "identity.list",
+        "identity.import",
+        "identity.delete",
+        "identity.export",
+        "identity.export_storage_state",
         "signing_key.create",
         "signing_key.directory",
         "run.start",

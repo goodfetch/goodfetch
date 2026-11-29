@@ -84,6 +84,8 @@ tokio = { workspace = true, features = ["net"] }
 [target.'cfg(windows)'.dependencies]
 # The browser's debugging pipe's random name (ADR 0017).
 getrandom.workspace = true
+# Watching `DevToolsActivePort` without polling (ADR 0056).
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # The integration tests' adapter of the page's value and response observer

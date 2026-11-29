@@ -309,6 +309,63 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "name"
+      ],
+      "name": "identity_delete",
+      "operation": "identity.delete"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "name",
+        "passphrase",
+        "public_key"
+      ],
+      "name": "identity_export",
+      "operation": "identity.export"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "access_mode",
+        "locale",
+        "name",
+        "proxy_country",
+        "proxy_kind",
+        "proxy_server",
+        "source",
+        "timezone_id"
+      ],
+      "name": "identity_import",
+      "operation": "identity.import"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [],
+      "name": "identity_list",
+      "operation": "identity.list"
+    },
+    {
+      "annotations": {
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": false,
@@ -403,6 +460,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       },
       "input_schema_keys": [
         "locator",
+        "secret",
         "value"
       ],
       "name": "locator_fill",
@@ -481,7 +539,8 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "readOnlyHint": false
       },
       "input_schema_keys": [
-        "page_id"
+        "page_id",
+        "timeout"
       ],
       "name": "page_go_back",
       "operation": "page.go_back"
@@ -494,7 +553,8 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "readOnlyHint": false
       },
       "input_schema_keys": [
-        "page_id"
+        "page_id",
+        "timeout"
       ],
       "name": "page_go_forward",
       "operation": "page.go_forward"
@@ -517,6 +577,190 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "key",
+        "page_id"
+      ],
+      "name": "page_keyboard_down",
+      "operation": "page.keyboard.down"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "page_id",
+        "text"
+      ],
+      "name": "page_keyboard_insert_text",
+      "operation": "page.keyboard.insert_text"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "delay",
+        "key",
+        "page_id"
+      ],
+      "name": "page_keyboard_press",
+      "operation": "page.keyboard.press"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "delay",
+        "page_id",
+        "text"
+      ],
+      "name": "page_keyboard_type",
+      "operation": "page.keyboard.type"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "key",
+        "page_id"
+      ],
+      "name": "page_keyboard_up",
+      "operation": "page.keyboard.up"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "button",
+        "click_count",
+        "delay",
+        "page_id",
+        "x",
+        "y"
+      ],
+      "name": "page_mouse_click",
+      "operation": "page.mouse.click"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "button",
+        "delay",
+        "page_id",
+        "x",
+        "y"
+      ],
+      "name": "page_mouse_dblclick",
+      "operation": "page.mouse.dblclick"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "button",
+        "click_count",
+        "page_id"
+      ],
+      "name": "page_mouse_down",
+      "operation": "page.mouse.down"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "page_id",
+        "steps",
+        "x",
+        "y"
+      ],
+      "name": "page_mouse_move",
+      "operation": "page.mouse.move"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "button",
+        "click_count",
+        "page_id"
+      ],
+      "name": "page_mouse_up",
+      "operation": "page.mouse.up"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "delta_x",
+        "delta_y",
+        "page_id"
+      ],
+      "name": "page_mouse_wheel",
+      "operation": "page.mouse.wheel"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "page_id",
+        "reason",
+        "timeout",
+        "until"
+      ],
+      "name": "page_pause",
+      "operation": "page.pause"
+    },
+    {
+      "annotations": {
         "openWorldHint": false,
         "readOnlyHint": true
       },
@@ -535,10 +779,26 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "readOnlyHint": false
       },
       "input_schema_keys": [
-        "page_id"
+        "page_id",
+        "timeout"
       ],
       "name": "page_reload",
       "operation": "page.reload"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "page_id",
+        "x",
+        "y"
+      ],
+      "name": "page_touchscreen_tap",
+      "operation": "page.touchscreen.tap"
     },
     {
       "annotations": {
@@ -1095,6 +1355,20 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "name",
+        "session_id"
+      ],
+      "name": "session_save_identity",
+      "operation": "session.save_identity"
+    },
+    {
+      "annotations": {
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": false,
@@ -1192,5 +1466,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 264489
+  "tools_list_bytes": 308356
 }

@@ -319,6 +319,74 @@ fn a_failing_proxy_raises_a_proxy_error_never_navigation_failed(
     );
 }
 
+/// Ticket #3296 AC2: under `browser.headless_shell: true`, unanswered proxy
+/// challenges (missing credentials) and wrong proxy credentials must fail
+/// promptly with `proxy_auth_failed` rather than hanging.
+///
+/// Covers: setting:browser.headless_shell, setting:proxy.server, setting:proxy.username, setting:proxy.password, error:proxy_auth_failed
+#[cfg(unix)]
+#[rstest]
+#[case::no_credentials(Failing::NoCredentials)]
+#[case::a_wrong_password(Failing::WrongPassword)]
+fn headless_shell_proxy_auth_failures_raise_proxy_auth_failed(#[case] failing: Failing) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let mut canaries = Canaries::new(env.seed());
+    let wrong = canaries.plant(SecretKind::ProxyPassword).value().to_owned();
+    let (username, password) = match failing {
+        Failing::NoCredentials => (None, ""),
+        Failing::WrongPassword => (Some(credentials.username.as_str()), wrong.as_str()),
+        Failing::RefusedTunnel | Failing::Down => unreachable!(),
+    };
+    let proxy = proxy_settings(&proving_ground, "http", "datacenter", username);
+    let mut settings = serde_json::Map::new();
+    settings.insert("proxy".to_owned(), proxy);
+    settings.insert("browser".to_owned(), json!({ "headless_shell": true }));
+    let mut engine = crate::page::started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "failing-shell",
+        &settings,
+        |command| {
+            command.env(PASSWORD_VARIABLE, password);
+        },
+    );
+    let url = proving_ground.url("scope.test", "/storage?mark=headless-shell");
+
+    let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "failing-shell" })));
+    let navigated = engine.ask(
+        3,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": url }),
+    );
+    let arguments = crate::page::browser_command_lines(&env);
+    let _ = engine.ask(4, "run.finish", &json!({ "run_id": "failing-shell" }));
+    let (_, stderr) = engine.finish_with_stderr();
+
+    let data = &navigated["error"]["data"];
+    assert_eq!(
+        (
+            &data["code"],
+            &data["retryable"],
+            &data["proxy"],
+            leaks_of(&canaries, env.home(), &stderr, &arguments),
+        ),
+        (
+            &json!("proxy_auth_failed"),
+            &json!(false),
+            &json!(format!(
+                "http://{}",
+                proxy_address(&proving_ground, "datacenter")
+            )),
+            Vec::new(),
+        ),
+        "{navigated}"
+    );
+}
+
 /// How a failing SOCKS5 proxy is met by an `http:` navigation.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug)]

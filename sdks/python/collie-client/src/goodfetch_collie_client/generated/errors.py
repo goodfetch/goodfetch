@@ -11,7 +11,7 @@ from typing import Final, Literal, Unpack
 
 from goodfetch_collie_client.caller import details_of
 from goodfetch_collie_client.goodfetch_error import ErrorClass, ErrorFields, GoodfetchError, retry_after_duration_of, retry_after_of
-from .models import AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateInvalidDetails, CheckpointBehindDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails
+from .models import AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateInvalidDetails, CheckpointBehindDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails
 
 ErrorGroup = Literal["program", "refused", "page", "model", "deadline_exceeded", "unavailable", "internal"]
 """The seven groups of Error codes, named for their remedy."""
@@ -129,6 +129,18 @@ class BodyUnavailableError(UnavailableError):
         self.typed_details = details_of(BodyUnavailableDetails, self.details)
 
 
+class BorrowRequiresCDPError(ProgramError):
+    """`run.borrow()` requires a Chromium-family browser speaking CDP: Playwright's Firefox and WebKit expose no CDP and cannot be borrowed (ADRs 0056 and 0089)."""
+
+    typed_details: BorrowRequiresCdpDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="borrow_requires_cdp", group="program", retryable=False, **fields)
+        self.typed_details = details_of(BorrowRequiresCdpDetails, self.details)
+
+
 class BrowserBorrowedError(RefusedError):
     """A Borrowed browser serves one Run at a time and cannot be shared across a second Run or across multiple Partitions of a Partitioned crawl."""
 
@@ -223,6 +235,18 @@ class CapabilityUnavailableError(UnavailableError):
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="capability_unavailable", group="unavailable", retryable=False, **fields)
         self.typed_details = details_of(CapabilityUnavailableDetails, self.details)
+
+
+class CDPCommandRefusedError(RefusedError):
+    """The engine refused a raw CDP command sent through a CDP session or a Lent page: commands that attach or close other targets, close the target, or on a Borrowed browser close or crash the browser are refused. The details name the `method` and `reason`."""
+
+    typed_details: CdpCommandRefusedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="cdp_command_refused", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(CdpCommandRefusedDetails, self.details)
 
 
 class CDPURLNotAllowedError(RefusedError):
@@ -411,6 +435,14 @@ class DialogAlreadyHandledError(ProgramError):
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="dialog_already_handled", group="program", retryable=False, **fields)
         self.typed_details = details_of(DialogAlreadyHandledDetails, self.details)
+
+
+class DomainNotAllowedError(RefusedError):
+    """A top-level navigation, new tab, or cookie operation targeted a registrable domain outside the Session source's bound `domains` (ADRs 0056 and 0092)."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="domain_not_allowed", group="refused", retryable=False, **fields)
 
 
 class EdgeHandlersUnsupportedError(ProgramError):
@@ -667,6 +699,14 @@ class HookFailedError(ProgramError):
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="hook_failed", group="program", retryable=True, **fields)
         self.typed_details = details_of(HookFailedDetails, self.details)
+
+
+class HumanPauseDeclinedError(RefusedError):
+    """A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="human_pause_declined", group="refused", retryable=False, **fields)
 
 
 class JoinTokenRefusedError(RefusedError):
@@ -1301,6 +1341,30 @@ class PolicyConflictError(RefusedError):
         self.typed_details = details_of(PolicyConflictDetails, self.details)
 
 
+class ProfileDirectoryBrowserMismatchError(ProgramError):
+    """The Profile directory was written by a different browser family than `session.source.browser` names, so launching on it would corrupt it (ADR 0056)."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="profile_directory_browser_mismatch", group="program", retryable=False, **fields)
+
+
+class ProfileDirectoryInUseError(RefusedError):
+    """The Profile directory holds an active browser lock (`SingletonLock`, `lockfile`, `parent.lock`, `.parentlock`) or is a browser's default user data directory, which must be reached via `running_browser` instead (ADR 0056)."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="profile_directory_in_use", group="refused", retryable=False, **fields)
+
+
+class ProfileDirectoryNewerThanBrowserError(UnavailableError):
+    """The Profile directory was last written by a newer browser version than the engine would launch, so opening it in place would downgrade and corrupt its databases (ADR 0056)."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="profile_directory_newer_than_browser", group="unavailable", retryable=False, **fields)
+
+
 class ProtocolVersionUnsupportedError(UnavailableError):
     """The engine does not speak the protocol version the Client's `hello` names: it accepts its own major with the same or an older minor. Upgrade the older side."""
 
@@ -1383,6 +1447,14 @@ class RecordingInvalidError(ProgramError):
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="recording_invalid", group="program", retryable=False, **fields)
         self.typed_details = details_of(RecordingInvalidDetails, self.details)
+
+
+class RemoteDebuggingDisabledByPolicyError(RefusedError):
+    """An administrator policy (such as `RemoteDebuggingAllowed = false` or `DeveloperToolsAvailability = 2`) has disabled consented remote debugging on the named running browser (ADR 0056)."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="remote_debugging_disabled_by_policy", group="refused", retryable=False, **fields)
 
 
 class ReplayNotAllowedError(ProgramError):
@@ -1625,12 +1697,44 @@ class RunTargetUnbuiltError(UnavailableError):
         self.typed_details = details_of(RunTargetUnbuiltDetails, self.details)
 
 
+class RunningBrowserUnsupportedError(ProgramError):
+    """The named running browser does not implement consented remote debugging (for example Firefox, Safari, or Brave); use Chrome or Edge, or import cookies via `installed_browser` or `state_file` (ADR 0056)."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="running_browser_unsupported", group="program", retryable=False, **fields)
+
+
 class SampleRefusedError(RefusedError):
     """The sample operation refused the text."""
 
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="sample_refused", group="refused", retryable=False, **fields)
+
+
+class SavedIdentityMismatchError(RefusedError):
+    """The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with."""
+
+    typed_details: SavedIdentityMismatchDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="saved_identity_mismatch", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(SavedIdentityMismatchDetails, self.details)
+
+
+class SavedIdentityNotFoundError(ProgramError):
+    """No Saved identity of that name exists in this Product major's store, or it expired after going unused past `saved_identity.max_unused_age` (ADR 0035)."""
+
+    typed_details: SavedIdentityNotFoundDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="saved_identity_not_found", group="program", retryable=False, **fields)
+        self.typed_details = details_of(SavedIdentityNotFoundDetails, self.details)
 
 
 class ScheduleCapExceededError(RefusedError):
@@ -1775,6 +1879,26 @@ class SessionExportOpenFailedError(ProgramError):
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="session_export_open_failed", group="program", retryable=False, **fields)
         self.typed_details = details_of(SessionExportOpenFailedDetails, self.details)
+
+
+class SessionNotSavableError(ProgramError):
+    """This Session's source cannot be saved as a Saved identity directly (for example, a Profile directory used in place or a Borrowed browser); import via the named alternative instead (ADRs 0056 and 0092)."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="session_not_savable", group="program", retryable=False, **fields)
+
+
+class SessionReservedError(RefusedError):
+    """The Session already has an open lending attach (`page.lend()`): a second lend on the same Session is refused until the active attach ends so one attach's end never restores state under another (ADR 0089)."""
+
+    typed_details: SessionReservedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="session_reserved", group="refused", retryable=False, **fields)
+        self.typed_details = details_of(SessionReservedDetails, self.details)
 
 
 class SettingInvalidError(ProgramError):
@@ -1953,6 +2077,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "blocked": BlockedError,
     "body_not_found": BodyNotFoundError,
     "body_unavailable": BodyUnavailableError,
+    "borrow_requires_cdp": BorrowRequiresCDPError,
     "browser_borrowed": BrowserBorrowedError,
     "browser_host_outdated": BrowserHostOutdatedError,
     "browser_host_unreachable": BrowserHostUnreachableError,
@@ -1962,6 +2087,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "browser_sandbox_unavailable": BrowserSandboxUnavailableError,
     "call_cancelled": CallCancelledError,
     "capability_unavailable": CapabilityUnavailableError,
+    "cdp_command_refused": CDPCommandRefusedError,
     "cdp_url_not_allowed": CDPURLNotAllowedError,
     "cdp_url_not_browser": CDPURLNotBrowserError,
     "cdp_url_unauthorized": CDPURLUnauthorizedError,
@@ -1979,6 +2105,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "daemon_unreachable": DaemonUnreachableError,
     "detach_unsupported": DetachUnsupportedError,
     "dialog_already_handled": DialogAlreadyHandledError,
+    "domain_not_allowed": DomainNotAllowedError,
     "edge_handlers_unsupported": EdgeHandlersUnsupportedError,
     "effect_key_invalid": EffectKeyInvalidError,
     "effect_key_reused": EffectKeyReusedError,
@@ -2004,6 +2131,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "header_value_invalid": HeaderValueInvalidError,
     "hook_duplicate": HookDuplicateError,
     "hook_failed": HookFailedError,
+    "human_pause_declined": HumanPauseDeclinedError,
     "join_token_refused": JoinTokenRefusedError,
     "lead_cannot_leave": LeadCannotLeaveError,
     "lead_epoch_stale": LeadEpochStaleError,
@@ -2062,6 +2190,9 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "plugin_revoked": PluginRevokedError,
     "plugin_signer_changed": PluginSignerChangedError,
     "policy_conflict": PolicyConflictError,
+    "profile_directory_browser_mismatch": ProfileDirectoryBrowserMismatchError,
+    "profile_directory_in_use": ProfileDirectoryInUseError,
+    "profile_directory_newer_than_browser": ProfileDirectoryNewerThanBrowserError,
     "protocol_version_unsupported": ProtocolVersionUnsupportedError,
     "proxy_auth_failed": ProxyAuthFailedError,
     "proxy_provider_unavailable": ProxyProviderUnavailableError,
@@ -2069,6 +2200,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "proxy_unavailable": ProxyUnavailableError,
     "recipe_invalid": RecipeInvalidError,
     "recording_invalid": RecordingInvalidError,
+    "remote_debugging_disabled_by_policy": RemoteDebuggingDisabledByPolicyError,
     "replay_not_allowed": ReplayNotAllowedError,
     "resources_exhausted": ResourcesExhaustedError,
     "response_limit_exceeded": ResponseLimitExceededError,
@@ -2090,7 +2222,10 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "run_state_filesystem_unsupported": RunStateFilesystemUnsupportedError,
     "run_state_unavailable": RunStateUnavailableError,
     "run_target_unbuilt": RunTargetUnbuiltError,
+    "running_browser_unsupported": RunningBrowserUnsupportedError,
     "sample_refused": SampleRefusedError,
+    "saved_identity_mismatch": SavedIdentityMismatchError,
+    "saved_identity_not_found": SavedIdentityNotFoundError,
     "schedule_cap_exceeded": ScheduleCapExceededError,
     "schedule_exists": ScheduleExistsError,
     "schedule_not_found": ScheduleNotFoundError,
@@ -2103,6 +2238,8 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "secret_unbound": SecretUnboundError,
     "session_bound_to_machine": SessionBoundToMachineError,
     "session_export_open_failed": SessionExportOpenFailedError,
+    "session_not_savable": SessionNotSavableError,
+    "session_reserved": SessionReservedError,
     "setting_invalid": SettingInvalidError,
     "setting_locked": SettingLockedError,
     "setting_not_applicable": SettingNotApplicableError,

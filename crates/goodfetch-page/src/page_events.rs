@@ -90,6 +90,7 @@ use goodfetch_engine::rpc::send_events;
 use goodfetch_engine::run_files::RunFiles;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::{RequestLog, RunTrace};
+use goodfetch_engine::runs::Progress;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::secrets::RunSecrets;
 use goodfetch_engine::tasks;
@@ -216,6 +217,7 @@ pub(crate) struct RunPowers {
     pub(crate) files: RunFiles,
     pub(crate) secrets: RunSecrets,
     pub(crate) trace: RunTrace,
+    pub(crate) progress: Option<Progress>,
 }
 
 /// One open page's events and bodies, which its owner holds (ADR 0146);

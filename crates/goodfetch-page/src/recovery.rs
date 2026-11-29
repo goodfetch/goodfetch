@@ -11,17 +11,31 @@
 //! page's state; the recovery ladder that acts on a login page is a later
 //! ticket's (#747).
 //!
-//! The built-in detector reads a login page from two signs: a navigation
-//! redirected to a login path (a last path segment such as `login` or
-//! `sign-in`), or, on a Session that may hold a login, a page outside a
-//! login path showing one password field that takes no new password. A
-//! navigation sent to a login path itself is the program going to log in,
-//! never a lost login, and so is a password field on a fresh Session, which
-//! holds no login until the program logs in itself.
+//! The built-in detector judges a Session only once it holds a login
+//! (ADR 0006's owner decision of 2026-11-10, ticket #2447): a Session holds
+//! one when it opened from a source that carries one (a Borrowed browser
+//! today), or, on a Session the engine launched, from the first document
+//! outside a login path that arrives after the program filled a password
+//! field. A failed login that returns to a login path gives no login. On a
+//! Session that holds a login, the built-in detector reads a login page
+//! from two signs: a navigation redirected to a login path (a last path
+//! segment such as `login` or `sign-in`), or a page outside a login path
+//! showing one password field that takes no new password. Before the
+//! Session holds a login, a redirect to a login path answers its response
+//! while Provenance still writes `page_weakly_checked` with verdict
+//! `login_page`; a navigation sent to a login path itself is the program
+//! going to log in, never a lost login.
 //!
 //! A page reached by anything else, such as a click, a form, a script, a
 //! popup's opener or a redirect, is judged the same way by the call that
 //! waited for its navigation, or by the page's next call.
+#![expect(
+    clippy::disallowed_types,
+    reason = "the login state is one atomic state machine per Session guarding no data and no lock, so there is no ordering to test under loom (ADR 0060)"
+)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
@@ -45,6 +59,8 @@ use crate::noindex;
 use crate::page_reads::Reads;
 use crate::trace;
 use crate::url_pattern::UrlPattern;
+use crate::wall_state::RefetchEligibility;
+use crate::walls::{self, WallObservation, WallPolicy};
 
 /// What the Page check reads of the document, in the guard's world.
 const READ: &str = include_str!("recovery/page_check.js");
@@ -98,16 +114,69 @@ impl Declared {
     }
 }
 
+/// Whether a Session holds a login for ADR 0006's built-in detector
+/// (ticket #2447), shared by every page of the Session:
+/// - `FRESH`: opened with no login source and no login completed yet.
+/// - `PASSWORD_FILLED`: the program filled a password field; the next
+///   arriving document outside a login path promotes to `HELD`, while a
+///   document on a login path (a failed login) resets to `FRESH`.
+/// - `HELD`: opened from a source that carries a login (such as a Borrowed
+///   browser), or a document outside a login path arrived after filling a
+///   password field.
+#[derive(Debug, Default)]
+pub(crate) struct LoginState(AtomicU8);
+
+impl LoginState {
+    const FRESH: u8 = 0;
+    const PASSWORD_FILLED: u8 = 1;
+    const HELD: u8 = 2;
+
+    /// Marks that the Session opened from a source carrying a login.
+    pub(crate) fn mark_held(&self) {
+        self.0.store(Self::HELD, Ordering::Release);
+    }
+
+    /// Whether the Session currently holds a login.
+    pub(crate) fn holds_login(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::HELD
+    }
+
+    /// Notes that the program filled a password field in this Session.
+    pub(crate) fn note_password_filled(&self) {
+        let _ = self.0.compare_exchange(
+            Self::FRESH,
+            Self::PASSWORD_FILLED,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Updates login state when a document at `url` arrives: a document
+    /// outside a login path promotes `PASSWORD_FILLED` to `HELD`; a
+    /// document on a login path resets `PASSWORD_FILLED` to `FRESH` so a
+    /// failed login gives no login. `HELD` stays `HELD`.
+    pub(crate) fn note_document(&self, url: &str) {
+        let next = if login_path(url) {
+            Self::FRESH
+        } else {
+            Self::HELD
+        };
+        let _ = self.0.compare_exchange(
+            Self::PASSWORD_FILLED,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+}
+
 /// How a Session's pages are judged.
 #[derive(Debug)]
 pub(crate) struct Checking {
     /// Its Page check, when it declares one.
     pub(crate) declared: Option<Declared>,
-    /// Whether it may hold a login: it opened from a Session source. A
-    /// fresh one holds none until the program logs in itself, so a
-    /// password field it shows is the program's own way in, never a lost
-    /// login (ADR 0006's built-in detector).
-    pub(crate) holds_login: bool,
+    /// Whether the Session holds a login (ADR 0006's built-in detector).
+    pub(crate) login: Arc<LoginState>,
 }
 
 /// One judgement: the page, its Session and Run, its Page check if it
@@ -117,7 +186,10 @@ pub(crate) struct Judging<'a> {
     pub(crate) session: &'a SessionId,
     pub(crate) page_id: &'a PageId,
     pub(crate) driver: &'a PageDriver,
+    pub(crate) owner: &'a crate::page_owner::PageOwner,
+    pub(crate) blocks: &'a dyn crate::blocks::BlockClassifier,
     pub(crate) checking: &'a Checking,
+    pub(crate) refetch_eligibility: RefetchEligibility,
     pub(crate) requested: Option<&'a str>,
     /// The operation that waited for the judged navigation, which names a
     /// failure to read the document; none for the page's next call, for
@@ -140,6 +212,9 @@ struct Read {
     /// The `content` of each of its robots `meta` elements.
     #[serde(default)]
     robots: Vec<String>,
+    /// Wall detection result when `wall.domains` covers this Run (ADR 0052).
+    #[serde(default)]
+    wall: Option<WallObservation>,
 }
 
 /// Judges the document `response` answered for `judging`'s navigation:
@@ -150,10 +225,12 @@ struct Read {
 ///
 /// Dropping the future may lose a Provenance entry.
 pub(crate) async fn judge(judging: &Judging<'_>, response: &PageResponse) -> Result<(), CallError> {
-    match &judging.checking.declared {
+    let verdict = match &judging.checking.declared {
         Some(declared) => by_page_check(judging, declared, response).await,
         None => by_built_in(judging, response).await,
-    }
+    };
+    judging.checking.login.note_document(&response.url);
+    verdict
 }
 
 /// The verdict of the Session's own Page check.
@@ -171,7 +248,8 @@ async fn by_page_check(
         .flatten()
         .filter(|matcher| !is_url(matcher))
         .collect();
-    let read = if in_document.is_empty() {
+    let needs_wall_read = wall_detection_active(judging.run);
+    let read = if in_document.is_empty() && !needs_wall_read {
         Read::default()
     } else {
         read(judging, &in_document).await?
@@ -201,11 +279,12 @@ async fn by_page_check(
     };
     let login = login_page.as_ref().map(&mut matches).transpose()?;
     if login == Some(true) {
+        stop_refetch_if_cleared(judging, response, "login_page").await;
         return Err(logged_out(response, JudgedBy::PageCheck));
     }
     let expected = expected_page.as_ref().map(&mut matches).transpose()?;
     if expected == Some(false) {
-        let robots = if in_document.is_empty() {
+        let robots = if in_document.is_empty() && !needs_wall_read {
             self::read(judging, &[]).await?.robots
         } else {
             read.robots
@@ -223,18 +302,30 @@ async fn by_page_check(
             },
         ));
     }
+    if let Some(wall) = read.wall.as_ref() {
+        observe_detected_wall(judging, response, wall).await;
+    }
     Ok(())
 }
 
 /// The verdict of the built-in detector, which Provenance marks as a weak
 /// check.
 async fn by_built_in(judging: &Judging<'_>, response: &PageResponse) -> Result<(), CallError> {
+    let holds_login = judging.checking.login.holds_login();
+    let needs_wall_read = wall_detection_active(judging.run);
+    let read_result = if login_path(&response.url) {
+        None
+    } else if holds_login || needs_wall_read {
+        Some(read(judging, &[]).await?)
+    } else {
+        None
+    };
     let login = if login_path(&response.url) {
         judging
             .requested
             .is_some_and(|requested| !same_document(requested, &response.url))
     } else {
-        judging.checking.holds_login && read(judging, &[]).await?.password
+        holds_login && read_result.as_ref().is_some_and(|r| r.password)
     };
     trace::counted_provenance(
         judging.run,
@@ -249,9 +340,96 @@ async fn by_built_in(judging: &Judging<'_>, response: &PageResponse) -> Result<(
     )
     .await;
     if login {
+        stop_refetch_if_cleared(judging, response, "login_page").await;
+    }
+    if login && holds_login {
         return Err(logged_out(response, JudgedBy::BuiltIn));
     }
+    if let Some(wall) = read_result.as_ref().and_then(|r| r.wall.as_ref()) {
+        observe_detected_wall(judging, response, wall).await;
+    }
     Ok(())
+}
+
+/// Dispatches a Wall detected during Page check or built-in detection into
+/// `walls::handle_detected_wall` without duplicating the wiring.
+async fn observe_detected_wall(
+    judging: &Judging<'_>,
+    response: &PageResponse,
+    wall: &WallObservation,
+) {
+    let ctx = walls::WallContext {
+        run: judging.run,
+        session: judging.session,
+        page_id: judging.page_id,
+        driver: judging.driver,
+        owner: judging.owner,
+        blocks: judging.blocks,
+    };
+    let work = judging.run.identity.metrics().counted_work();
+    walls::handle_detected_wall(
+        &ctx,
+        response,
+        wall,
+        judging.refetch_eligibility,
+        |reloaded| async move {
+            is_login_page_for_refetch(judging.driver, &reloaded, &response.url, work).await
+        },
+    )
+    .await;
+}
+
+/// Ends Wall refetching for `response`'s domain when this Session previously
+/// cleared site data for that domain and later hit a login page (ADR 0052).
+async fn stop_refetch_if_cleared(judging: &Judging<'_>, response: &PageResponse, cause: &str) {
+    let Some(domain) = crate::interception::domain_key(&response.url) else {
+        return;
+    };
+    if judging.run.walls.session_cleared(judging.session, &domain)
+        && !judging.run.walls.is_stopped(&domain)
+    {
+        walls::record_refetch_stop(
+            judging.run,
+            judging.session,
+            judging.page_id,
+            &response.url,
+            &domain,
+            cause,
+        )
+        .await;
+    }
+}
+
+/// Checks whether a document returned by a Wall refetch is a login page
+/// (either a redirect to a login path or a document carrying a login password
+/// input), without triggering lost-login recovery (ADR 0052:91-92).
+pub(crate) async fn is_login_page_for_refetch(
+    driver: &PageDriver,
+    response: &PageResponse,
+    original_url: &str,
+    work: &goodfetch_counted_work::CountedWork,
+) -> bool {
+    if login_path(&response.url) && !same_document(original_url, &response.url) {
+        return true;
+    }
+    work.count(Row::NavigationDetectionReads);
+    let argument = json!({
+        "matches": [],
+        "wall_rules": Value::Null,
+    });
+    let Ok(Some(value)) = Reads::of(CdpPage::of(driver))
+        .in_page(READ, argument, "wall.refetch_login_check")
+        .await
+    else {
+        return false;
+    };
+    serde_json::from_value::<Read>(value).is_ok_and(|read| read.password)
+}
+
+fn wall_detection_active(run: &BrowserRun) -> bool {
+    run.identity
+        .settings()
+        .is_some_and(|settings| WallPolicy::of(settings.resolved()).needs_detection())
 }
 
 /// Whether `matcher` matches the document's URL rather than its content.
@@ -268,7 +446,17 @@ async fn read(judging: &Judging<'_>, matches: &[&PageMatch]) -> Result<Read, Cal
         .metrics()
         .counted_work()
         .count(Row::NavigationDetectionReads);
-    let argument = json!({ "matches": matches });
+    let wall_rules = wall_detection_active(judging.run).then(|| {
+        let walls = &judging.run.walls;
+        json!({
+            "paywall_selectors": walls.paywall_selectors(),
+            "ad_blocker_wall_selectors": walls.ad_blocker_wall_selectors(),
+        })
+    });
+    let argument = json!({
+        "matches": matches,
+        "wall_rules": wall_rules,
+    });
     // A navigation's judgement, the Page's own work: no call's read.
     let read = Reads::of(CdpPage::of(judging.driver))
         .in_page(READ, argument, judging.operation.unwrap_or(NEXT_CALL))
@@ -285,22 +473,46 @@ async fn read(judging: &Judging<'_>, matches: &[&PageMatch]) -> Result<Read, Cal
 
 /// `logged_out` for the login page `response` answered, judged by `by`.
 fn logged_out(response: &PageResponse, by: JudgedBy) -> CallError {
+    logged_out_with_ladder(&response.url, response.status, by, Vec::new(), None, 0)
+}
+
+/// `logged_out` after the recovery ladder finished without restoring the
+/// login (ADRs 0006 and 0092; ticket #747).
+pub(crate) fn logged_out_with_ladder(
+    url: &str,
+    status: u16,
+    by: JudgedBy,
+    steps: Vec<goodfetch_protocol::page::recovery::RecoveryStepRecord>,
+    login_error: Option<String>,
+    recoveries: u32,
+) -> CallError {
     let judged = match by {
         JudgedBy::PageCheck => format!("its Session's Page check, `{}`", SESSION_PAGE_CHECK.name),
         JudgedBy::BuiltIn => {
             "the built-in detector, since the Session declares no Page check".to_owned()
         }
     };
+    let summary = if steps.is_empty() {
+        String::new()
+    } else {
+        let listed: Vec<String> = steps
+            .iter()
+            .map(|step| format!("{}: {}", step.step.as_str(), step.reason))
+            .collect();
+        format!(" Recovery steps: {}.", listed.join("; "))
+    };
     CallError::new(
         &LOGGED_OUT,
         format!(
-            "The page `{}`, answered with {}, is a login page, judged by {judged}: the Session's login is lost. Log in again on this page, or open the Session from a source that holds the login.",
-            response.url, response.status
+            "The page `{url}`, answered with {status}, is a login page, judged by {judged}: the Session's login is lost.{summary} Log in again on this page, or open the Session from a source that holds the login."
         ),
         &LoggedOutDetails {
-            url: response.url.clone(),
-            status: response.status,
+            url: url.to_owned(),
+            status,
             judged_by: by,
+            steps,
+            login_error,
+            recoveries,
         },
     )
 }
@@ -357,5 +569,44 @@ fn same_document(requested: &str, reached: &str) -> bool {
             requested == reached
         }
         _ => requested == reached,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LoginState;
+
+    #[test]
+    fn a_fresh_session_holds_a_login_only_after_a_password_fill_reaches_a_non_login_path() {
+        let state = LoginState::default();
+        assert!(!state.holds_login());
+
+        state.note_document("https://example.test/reports");
+        assert!(!state.holds_login());
+
+        state.note_password_filled();
+        state.note_document("https://example.test/login");
+        assert!(!state.holds_login());
+
+        state.note_document("https://example.test/reports");
+        assert!(!state.holds_login());
+
+        state.note_password_filled();
+        state.note_document("https://example.test/reports");
+        assert!(state.holds_login());
+
+        state.note_document("https://example.test/login");
+        assert!(state.holds_login());
+    }
+
+    #[test]
+    fn a_source_marked_held_holds_a_login_from_the_start() {
+        let state = LoginState::default();
+        state.mark_held();
+        assert!(state.holds_login());
+
+        state.note_password_filled();
+        state.note_document("https://example.test/login");
+        assert!(state.holds_login());
     }
 }

@@ -33,19 +33,37 @@
 use goodfetch_protocol::catalog::Operation;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS;
+use goodfetch_protocol::page::borrow::RUN_BORROW;
+use goodfetch_protocol::page::cdp_session::{
+    CDP_SESSION_CLOSE, CDP_SESSION_ON, CDP_SESSION_SEND, PAGE_NEW_CDP_SESSION,
+};
 use goodfetch_protocol::page::dialog::{DIALOG_ACCEPT, DIALOG_DISMISS, PAGE_ON_DIALOG};
 use goodfetch_protocol::page::events::{PAGE_ON, PAGE_WAIT_FOR_REQUEST_FINISHED, RESPONSE_BODY};
 use goodfetch_protocol::page::functions::{
     LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_ADD_INIT_SCRIPT, PAGE_EVALUATE,
 };
+use goodfetch_protocol::page::input::{
+    PAGE_KEYBOARD_DOWN, PAGE_KEYBOARD_INSERT_TEXT, PAGE_KEYBOARD_PRESS, PAGE_KEYBOARD_TYPE,
+    PAGE_KEYBOARD_UP, PAGE_MOUSE_CLICK, PAGE_MOUSE_DBLCLICK, PAGE_MOUSE_DOWN, PAGE_MOUSE_MOVE,
+    PAGE_MOUSE_UP, PAGE_MOUSE_WHEEL, PAGE_TOUCHSCREEN_TAP,
+};
+use goodfetch_protocol::page::lend::{CDP_ENDPOINT_CLOSE, PAGE_LEND};
+use goodfetch_protocol::page::pause::{NEEDS_YOU_ANSWER_APPROVAL, PAGE_PAUSE, PAGE_PAUSE_ANSWER};
 use goodfetch_protocol::page::read::PAGE_READ;
+use goodfetch_protocol::page::recovery::SESSION_ON_LOGIN;
 use goodfetch_protocol::page::request::PAGE_REQUEST;
 use goodfetch_protocol::page::route::{
     PAGE_ROUTE, ROUTE_ABORT, ROUTE_CONTINUE, ROUTE_FALLBACK, ROUTE_FETCH, ROUTE_FULFILL,
     SESSION_ROUTE,
 };
-use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE};
+use goodfetch_protocol::page::session::{
+    RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE, SESSION_SAVE_IDENTITY,
+};
 use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, SESSION_ON, SESSION_PAGES};
+use goodfetch_protocol::page::storage::{
+    PAGE_LOCAL_STORAGE, PAGE_SESSION_STORAGE, SESSION_ADD_COOKIES, SESSION_CLEAR_COOKIES,
+    SESSION_COOKIES,
+};
 use goodfetch_protocol::page::waits::{
     LOCATOR_WAIT_FOR, LOCATOR_WAIT_FOR_COUNT, LOCATOR_WAIT_FOR_FUNCTION, PAGE_WAIT_FOR_FUNCTION,
     PAGE_WAIT_FOR_LOAD_STATE, PAGE_WAIT_FOR_REQUEST, PAGE_WAIT_FOR_RESPONSE, PAGE_WAIT_FOR_URL,
@@ -56,7 +74,7 @@ use goodfetch_protocol::page::{
 };
 
 /// The row of each call the catalog's page entries hold.
-const ROWS: [(&Operation, Row); 44] = [
+const ROWS: [(&Operation, Row); 73] = [
     (&PAGE_FORMATS, Row::Read),
     (&PAGE_READ, Row::Read),
     (&LOCATOR_WAIT_FOR, Row::StateWait),
@@ -87,6 +105,35 @@ const ROWS: [(&Operation, Row); 44] = [
     (&PAGE_ON_DIALOG, Row::Gesture),
     (&DIALOG_ACCEPT, Row::Gesture),
     (&DIALOG_DISMISS, Row::Gesture),
+    (&PAGE_KEYBOARD_DOWN, Row::Gesture),
+    (&PAGE_KEYBOARD_UP, Row::Gesture),
+    (&PAGE_KEYBOARD_PRESS, Row::Gesture),
+    (&PAGE_KEYBOARD_TYPE, Row::Gesture),
+    (&PAGE_KEYBOARD_INSERT_TEXT, Row::Gesture),
+    (&PAGE_MOUSE_MOVE, Row::Gesture),
+    (&PAGE_MOUSE_DOWN, Row::Gesture),
+    (&PAGE_MOUSE_UP, Row::Gesture),
+    (&PAGE_MOUSE_CLICK, Row::Gesture),
+    (&PAGE_MOUSE_DBLCLICK, Row::Gesture),
+    (&PAGE_MOUSE_WHEEL, Row::Gesture),
+    (&PAGE_TOUCHSCREEN_TAP, Row::Gesture),
+    (&PAGE_PAUSE, Row::Gesture),
+    (&PAGE_PAUSE_ANSWER, Row::Gesture),
+    (&SESSION_COOKIES, Row::Gesture),
+    (&SESSION_ADD_COOKIES, Row::Gesture),
+    (&SESSION_CLEAR_COOKIES, Row::Gesture),
+    (&SESSION_SAVE_IDENTITY, Row::Gesture),
+    (&PAGE_NEW_CDP_SESSION, Row::Gesture),
+    (&CDP_SESSION_SEND, Row::Gesture),
+    (&CDP_SESSION_CLOSE, Row::Gesture),
+    (&CDP_SESSION_ON, Row::Gesture),
+    (&PAGE_LEND, Row::Gesture),
+    (&CDP_ENDPOINT_CLOSE, Row::Gesture),
+    (&RUN_BORROW, Row::Gesture),
+    (&PAGE_LOCAL_STORAGE, Row::Script),
+    (&PAGE_SESSION_STORAGE, Row::Script),
+    (&SESSION_ON_LOGIN, Row::NetworkWait),
+    (&NEEDS_YOU_ANSWER_APPROVAL, Row::Lifecycle),
     (
         &CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS,
         Row::Gesture,
@@ -138,8 +185,10 @@ pub(crate) enum Row {
     /// `ariaSnapshot`, `screenshot`, `pdf`, `mhtml`, `scrollCollect`.
     Layout,
     /// Gestures other than `goto` and `reload`, popups and dialogs,
-    /// frames, `page.lend()`, acting AI verbs, `agent` and
-    /// `enqueueLinksByClickingElements`.
+    /// frames, input with no target (keyboard, mouse, touchscreen), Human
+    /// pauses, a Session's cookies and Saved identity, CDP sessions,
+    /// `page.lend()`, `run.borrow()`, acting AI verbs, `agent` and
+    /// `enqueueLinksByClickingElements`: each needs the live browser.
     Gesture,
     /// `goto`, `reload`, `goBack`, `goForward` and a Session's new page.
     Navigation,

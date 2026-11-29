@@ -14,6 +14,62 @@ use crate::lease::LeaseCheck;
 use crate::run_identity::RunIdentity;
 use crate::run_state::RunState;
 pub use crate::sync::ActiveEffects;
+use crate::sync::Mutex;
+
+/// Shared list of currently active external browser drivers on a Run
+/// (`page.lend`, `page.new_cdp_session`, `run.borrow`, shared Borrowed
+/// Sessions; ADRs 0056, 0089 and 0106).
+#[derive(Clone, Default)]
+pub(crate) struct ExternalDrivers {
+    commands: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl ExternalDrivers {
+    pub(crate) fn push(&self, command: &'static str) -> ExternalDriverGuard {
+        self.commands.lock().push(command);
+        ExternalDriverGuard {
+            drivers: Some(self.clone()),
+            command,
+        }
+    }
+
+    pub(crate) fn active_command(&self) -> Option<&'static str> {
+        self.commands.lock().first().copied()
+    }
+
+    fn remove(&self, command: &'static str) {
+        let mut commands = self.commands.lock();
+        if let Some(index) = commands.iter().position(|&c| c == command) {
+            commands.swap_remove(index);
+        }
+    }
+}
+
+/// Keeps a Run's Effect window aware that external code may drive its browser
+/// while held: any declared Effect opened while this guard lives is marked
+/// sent from its start (ADRs 0089 and 0106).
+pub struct ExternalDriverGuard {
+    drivers: Option<ExternalDrivers>,
+    command: &'static str,
+}
+
+impl ExternalDriverGuard {
+    /// A no-op guard when the composition registered no send window.
+    pub(crate) fn inactive() -> Self {
+        Self {
+            drivers: None,
+            command: "",
+        }
+    }
+}
+
+impl Drop for ExternalDriverGuard {
+    fn drop(&mut self) {
+        if let Some(drivers) = &self.drivers {
+            drivers.remove(self.command);
+        }
+    }
+}
 
 /// ADR 0106's send window: the engine's declared Effects, which mark the
 /// bodies a Run's command counts for sent before it goes out, and which a
@@ -51,6 +107,18 @@ pub(crate) trait SendWindow: Send + Sync {
     /// read without locks, file opens or spawns on the Response cache hot
     /// path (ADRs 0046, 0106 and 0140).
     fn active_bodies(&self, run: &RunId) -> ActiveEffects;
+
+    /// Registers an active external browser driver (`page.lend`,
+    /// `page.new_cdp_session`, `run.borrow`, shared Borrowed browser) on `run`,
+    /// marking every currently open unsent Effect body of `run` sent before
+    /// returning a guard that also marks any Effect opened while it lives sent
+    /// from its start (ADRs 0089 and 0106).
+    fn begin_external_driver<'a>(
+        &'a self,
+        run: &'a RunIdentity,
+        state: &'a RunState,
+        command: &'static str,
+    ) -> Pin<Box<dyn Future<Output = Result<ExternalDriverGuard, CallError>> + Send + 'a>>;
 }
 
 /// A live Run's send window, which a function takes in place of the Run's
@@ -139,6 +207,33 @@ impl RunSendWindow {
                     .await
             }
             None => Ok(()),
+        }
+    }
+
+    /// Registers an active external browser driver on this Run: marks every
+    /// currently open unsent Effect body of the Run sent and ensures any Effect
+    /// opened while the returned guard lives is marked sent from its start
+    /// (ADRs 0089 and 0106).
+    ///
+    /// # Errors
+    ///
+    /// `run_state_unavailable` when the mark could not be written: the
+    /// external attach must not proceed.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before it returns drops any guard it created.
+    pub async fn begin_external_driver(
+        &self,
+        command: &'static str,
+    ) -> Result<ExternalDriverGuard, CallError> {
+        match &self.window {
+            Some(window) => {
+                window
+                    .begin_external_driver(&self.identity, &self.state, command)
+                    .await
+            }
+            None => Ok(ExternalDriverGuard::inactive()),
         }
     }
 

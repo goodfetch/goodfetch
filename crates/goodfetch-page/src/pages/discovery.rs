@@ -197,6 +197,7 @@ async fn click_one(
             limit,
             duration,
             spent: Duration::ZERO,
+            progress: Some(page.run.progress.clone()),
         },
         form: context.form(),
         hiding: page

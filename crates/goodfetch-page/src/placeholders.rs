@@ -12,27 +12,33 @@ use std::collections::BTreeMap;
 use goodfetch_engine::hostile_input::check_header_value;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::RunKeys;
-use goodfetch_engine::secrets::{self, Purpose, SecretError, secret_error};
+use goodfetch_engine::secrets::{self, Purpose, RunSecrets, SecretError, secret_error};
 use goodfetch_engine::settings::Resolved;
-use goodfetch_engine::{CallError, named};
+use goodfetch_engine::{CallError, EngineContext, named};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::request::{JsonSecret, PageRequestParams, SecretHeader};
 use goodfetch_protocol::secret_reference::SecretReference;
+use goodfetch_protocol::secrets::code_sources::{CODE_SOURCES, CodeSource};
 use goodfetch_protocol::secrets::placeholders::{PlaceholderSource, SECRETS_PLACEHOLDERS};
-use goodfetch_protocol::settings::SettingsLayer;
+use goodfetch_protocol::secrets::{
+    SECRET_INPUT_REFUSED, SecretFailure, SecretInputRefusedDetails, SecretInputRefusedReason,
+};
+use goodfetch_protocol::settings::{SESSION_RECOVERY_HUMAN_PAUSE, SettingsLayer};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
 
+use crate::cdp::driver::PageDriver;
 use crate::cdp::{self, ContinueRequest, RequestHeaders};
+use crate::code_sources::{CodeSourceRequest, CodeSources, code_source_unavailable, kind_name};
 
 /// Secret placeholder headers bound to their nearest scope's
 /// `secrets.placeholders` (ADRs 0092 and 0104), shared by `page.request`,
-/// browser-tier crawl navigations and Foxhound's HTTP fetch tiers: checked
-/// against each hop's URL before any value is resolved or sent, failing with
-/// `secret_domain_not_allowed` on a hop outside the bound domains.
+/// route overrides, browser-tier crawl navigations and Foxhound's HTTP fetch
+/// tiers: checked against each hop's URL before any value is resolved or sent,
+/// failing with `secret_domain_not_allowed` on a hop outside the bound domains.
 pub struct HeaderPlaceholders {
     run: RunIdentity,
-    keys: RunKeys,
+    secrets: RunSecrets,
     headers: Vec<Header>,
 }
 
@@ -49,6 +55,14 @@ impl HeaderPlaceholders {
     /// source.
     pub fn bind(
         (run, keys): (&RunIdentity, &RunKeys),
+        settings: Option<&Resolved>,
+        secret_headers: &BTreeMap<String, SecretHeader>,
+    ) -> Result<Option<Self>, CallError> {
+        Self::bind_with_secrets((run, keys.secrets()), settings, secret_headers)
+    }
+
+    pub(crate) fn bind_with_secrets(
+        (run, secrets): (&RunIdentity, &RunSecrets),
         settings: Option<&Resolved>,
         secret_headers: &BTreeMap<String, SecretHeader>,
     ) -> Result<Option<Self>, CallError> {
@@ -75,7 +89,7 @@ impl HeaderPlaceholders {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some(Self {
             run: run.clone(),
-            keys: keys.clone(),
+            secrets: secrets.clone(),
             headers,
         }))
     }
@@ -127,8 +141,7 @@ impl HeaderPlaceholders {
                 run_id: Some(self.run.id()),
             };
             let value = self
-                .keys
-                .secrets()
+                .secrets
                 .resolve(&header.bound.reference, &purpose)
                 .await
                 .map_err(|error| secret_error(&error))?;
@@ -213,18 +226,272 @@ impl HeaderPlaceholders {
         command.headers = Some(entries);
         Ok(())
     }
+
+    /// The first bound placeholder among these headers, if any.
+    fn first_bound(&self) -> Option<&Bound> {
+        self.headers.first().map(|header| &header.bound)
+    }
+
+    /// The `(header_name, bound_domains)` pairs of these headers.
+    fn header_domains(&self) -> Vec<(String, Vec<String>)> {
+        self.headers
+            .iter()
+            .map(|header| (header.name.clone(), header.bound.domains.clone()))
+            .collect()
+    }
 }
 
-/// The Secret placeholders of one `page.request`, bound.
+/// The Secret placeholders a `page.request` or route override carries, bound.
 pub(crate) struct Placeholders {
     /// The Run whose Secrets resolve their values.
     run: RunIdentity,
     /// Its Secrets.
-    keys: RunKeys,
+    secrets: RunSecrets,
     /// The headers whose value holds one, shared with [`HeaderPlaceholders`].
     headers: Option<HeaderPlaceholders>,
     /// The JSON body whose strings hold them, when any does.
     json: Option<JsonBody>,
+}
+
+/// Context for a Human pause raised when a `code_source` produced no code
+/// within its window and `session.recovery.human_pause` is enabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingCodePause {
+    pub(crate) placeholder: String,
+    pub(crate) source_name: String,
+    pub(crate) provider: &'static str,
+    pub(crate) reason: String,
+}
+
+/// Outcome of resolving a [`BoundSecret`]: either a value to type into the
+/// field, or a request to raise a Human pause when a `code_source` produced no
+/// code within its window and `session.recovery.human_pause` is enabled.
+pub(crate) enum ResolvedSecret {
+    Value(SecretString),
+    NeedsHumanPause(PendingCodePause),
+}
+
+enum SecretTarget {
+    Reference(Bound),
+    CodeSource {
+        placeholder: String,
+        source_name: String,
+        source: CodeSource,
+        domains: Vec<String>,
+        layer: Option<SettingsLayer>,
+        human_pause: bool,
+        sources: CodeSources,
+    },
+}
+
+/// One Secret placeholder bound for typing into a form field (`locator.fill`,
+/// ADR 0092, tickets #733 and #734).
+pub(crate) struct BoundSecret {
+    run: RunIdentity,
+    engine: EngineContext,
+    settings: Option<Resolved>,
+    secrets: RunSecrets,
+    target: SecretTarget,
+}
+
+impl BoundSecret {
+    /// Binds `placeholder` for typing through `settings`, the page's Session's
+    /// beneath its Run's.
+    ///
+    /// # Errors
+    ///
+    /// `secret_unbound` when no scope binds `placeholder`; `secret_unavailable`
+    /// when `placeholder` names a `code_source` not configured in `code_sources`.
+    pub(crate) fn bind(
+        (run, engine, keys): (&RunIdentity, &EngineContext, &RunKeys),
+        settings: Option<&Resolved>,
+        placeholder: &str,
+        sources: &CodeSources,
+    ) -> Result<Self, CallError> {
+        let Some(settings) = settings else {
+            return Err(secret_error(&SecretError::Unbound {
+                placeholder: placeholder.to_owned(),
+                bound: Vec::new(),
+            }));
+        };
+        let binding =
+            secrets::binding(settings, placeholder).map_err(|error| secret_error(&error))?;
+        let layer = settings
+            .effective(&SECRETS_PLACEHOLDERS)
+            .map(|effective| effective.layer);
+        let target = match binding.source {
+            PlaceholderSource::Reference { reference, .. } => SecretTarget::Reference(Bound {
+                placeholder: placeholder.to_owned(),
+                reference,
+                domains: binding.domains,
+                layer,
+            }),
+            PlaceholderSource::CodeSource(source_name) => {
+                let raw_source = settings
+                    .value(&CODE_SOURCES)
+                    .as_object()
+                    .and_then(|map| map.get(&source_name))
+                    .ok_or_else(|| {
+                        code_source_unavailable(
+                            placeholder,
+                            &source_name,
+                            "code_source",
+                            SecretFailure::NotConfigured,
+                            format!("configure `code_sources.{source_name}`"),
+                        )
+                    })?;
+                let source = CodeSource::read(raw_source).map_err(|error| {
+                    code_source_unavailable(
+                        placeholder,
+                        &source_name,
+                        "code_source",
+                        SecretFailure::NotConfigured,
+                        format!("fix `code_sources.{source_name}`: {error}"),
+                    )
+                })?;
+                let human_pause = settings
+                    .value(&SESSION_RECOVERY_HUMAN_PAUSE)
+                    .as_bool()
+                    .unwrap_or(true);
+                SecretTarget::CodeSource {
+                    placeholder: placeholder.to_owned(),
+                    source_name,
+                    source,
+                    domains: binding.domains,
+                    layer,
+                    human_pause,
+                    sources: sources.clone(),
+                }
+            }
+        };
+        Ok(Self {
+            run: run.clone(),
+            engine: engine.clone(),
+            settings: Some(settings.clone()),
+            secrets: keys.secrets().clone(),
+            target,
+        })
+    }
+
+    /// Checks whether the target frame at `frame_url` on `page` may receive
+    /// this Secret, before resolving its value: refuses with
+    /// `secret_input_refused` when other code may read `page` or when
+    /// `frame_url` is reached through `tls.accept_invalid_certs`, and with
+    /// `secret_domain_not_allowed` when `frame_url`'s host is outside the
+    /// placeholder's bound domains.
+    pub(crate) fn admit(&self, page: &PageDriver, frame_url: &str) -> Result<(), CallError> {
+        let host = host_of(frame_url);
+        let (placeholder, reference_text, domains) = match &self.target {
+            SecretTarget::Reference(bound) => (
+                bound.placeholder.as_str(),
+                bound.reference.to_string(),
+                bound.domains.as_slice(),
+            ),
+            SecretTarget::CodeSource {
+                placeholder,
+                source_name,
+                domains,
+                ..
+            } => (
+                placeholder.as_str(),
+                format!("code_source:{source_name}"),
+                domains.as_slice(),
+            ),
+        };
+        if page.access_info().other_code_may_read {
+            return Err(secret_input_refused(
+                placeholder.to_owned(),
+                reference_text,
+                host,
+                SecretInputRefusedReason::OtherCodeMayRead,
+            ));
+        }
+        if is_tls_exception(page, frame_url, &host) {
+            return Err(secret_input_refused(
+                placeholder.to_owned(),
+                reference_text,
+                host,
+                SecretInputRefusedReason::InvalidCertificateException,
+            ));
+        }
+        if !secrets::allowed(&host, domains) {
+            let reference = match &self.target {
+                SecretTarget::Reference(bound) => bound.reference.clone(),
+                SecretTarget::CodeSource { source_name, .. } => {
+                    SecretReference::parse(&format!("code_source:{source_name}"))
+                        .expect("invariant: `code_source:<name>` is a valid Secret reference")
+                }
+            };
+            return Err(secret_error(&SecretError::DomainNotAllowed {
+                placeholder: placeholder.to_owned(),
+                reference,
+                domain: host,
+                domains: domains.to_vec(),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Resolves this placeholder's value for `frame_url`, after [`Self::admit`].
+    pub(crate) async fn resolve(&self, frame_url: &str) -> Result<ResolvedSecret, CallError> {
+        match &self.target {
+            SecretTarget::Reference(bound) => {
+                let host = host_of(frame_url);
+                let purpose = Purpose {
+                    placeholder: &bound.placeholder,
+                    domain: Some(&host),
+                    domains: &bound.domains,
+                    layer: bound.layer,
+                    run_id: Some(self.run.id()),
+                };
+                self.secrets
+                    .resolve(&bound.reference, &purpose)
+                    .await
+                    .map(ResolvedSecret::Value)
+                    .map_err(|error| secret_error(&error))
+            }
+            SecretTarget::CodeSource {
+                placeholder,
+                source_name,
+                source,
+                layer,
+                human_pause,
+                sources,
+                ..
+            } => {
+                let request = CodeSourceRequest {
+                    placeholder,
+                    source_name,
+                    source,
+                    secrets: &self.secrets,
+                    run: &self.run,
+                    engine: &self.engine,
+                    settings: self.settings.as_ref(),
+                    layer: *layer,
+                };
+                if let Some(code) = sources.fetch_code(&request).await? {
+                    return Ok(ResolvedSecret::Value(code));
+                }
+                if *human_pause {
+                    return Ok(ResolvedSecret::NeedsHumanPause(PendingCodePause {
+                        placeholder: placeholder.clone(),
+                        source_name: source_name.clone(),
+                        provider: kind_name(&source.kind),
+                        reason: format!(
+                            "No two-factor code arrived from code source `{source_name}` for `{placeholder}`"
+                        ),
+                    }));
+                }
+                Err(code_source_unavailable(
+                    placeholder,
+                    source_name,
+                    kind_name(&source.kind),
+                    SecretFailure::NoCode,
+                    "Check the code source sender, pattern and window, or enable `session.recovery.human_pause` to enter the code manually.",
+                ))
+            }
+        }
+    }
 }
 
 /// A header whose value holds a placeholder.
@@ -281,21 +548,7 @@ impl Placeholders {
             return Ok(None);
         }
         if let Some(map) = secret_headers {
-            for name in map.keys() {
-                let also_plain = params
-                    .headers
-                    .iter()
-                    .flat_map(BTreeMap::keys)
-                    .any(|other| other.eq_ignore_ascii_case(name));
-                if also_plain {
-                    return Err(invalid(format!(
-                        "the header `{name}` is named twice: once in `{}` and again in `{}` or `{}`",
-                        named::parameter("secret_headers"),
-                        named::parameter("headers"),
-                        named::parameter("secret_headers"),
-                    )));
-                }
-            }
+            check_plain_header_overlap(params.headers.as_ref(), map)?;
         }
         let headers = secret_headers
             .map(|map| HeaderPlaceholders::bind((run, keys), settings, map))
@@ -306,10 +559,85 @@ impl Placeholders {
             .transpose()?;
         Ok(Some(Self {
             run: run.clone(),
-            keys: keys.clone(),
+            secrets: keys.secrets().clone(),
             headers,
             json,
         }))
+    }
+
+    /// Binds `secret_headers` for a route override (`route.continue`,
+    /// `route.fallback`, `route.fetch`) through `settings`, rejecting any
+    /// header also named in `plain_headers` or named twice.
+    pub(crate) fn bind_headers(
+        (run, secrets): (&RunIdentity, &RunSecrets),
+        settings: Option<&Resolved>,
+        plain_headers: Option<&BTreeMap<String, String>>,
+        secret_headers: &BTreeMap<String, SecretHeader>,
+    ) -> Result<Option<Self>, CallError> {
+        if secret_headers.is_empty() {
+            return Ok(None);
+        }
+        check_plain_header_overlap(plain_headers, secret_headers)?;
+        let headers =
+            HeaderPlaceholders::bind_with_secrets((run, secrets), settings, secret_headers)?;
+        Ok(Some(Self {
+            run: run.clone(),
+            secrets: secrets.clone(),
+            headers,
+            json: None,
+        }))
+    }
+
+    /// Checks whether `driver` may send the placeholders' values on a hop to
+    /// `url`: refuses with `secret_input_refused` when other code may read
+    /// `driver` or when `url` is reached through `tls.accept_invalid_certs`,
+    /// then checks [`Self::admit`] for the bound domains.
+    pub(crate) fn admit_driver(
+        &self,
+        driver: &PageDriver,
+        url: &str,
+        carries_body: bool,
+    ) -> Result<(), CallError> {
+        let host = host_of(url);
+        let body = self.json.as_ref().filter(|_| carries_body);
+        let first = self
+            .headers
+            .as_ref()
+            .and_then(HeaderPlaceholders::first_bound)
+            .or_else(|| {
+                body.into_iter()
+                    .flat_map(|json| json.strings.iter().map(|(_, bound)| bound))
+                    .next()
+            });
+        if let Some(bound) = first {
+            if driver.access_info().other_code_may_read {
+                return Err(secret_input_refused(
+                    bound.placeholder.clone(),
+                    bound.reference.to_string(),
+                    host,
+                    SecretInputRefusedReason::OtherCodeMayRead,
+                ));
+            }
+            if is_tls_exception(driver, url, &host) {
+                return Err(secret_input_refused(
+                    bound.placeholder.clone(),
+                    bound.reference.to_string(),
+                    host,
+                    SecretInputRefusedReason::InvalidCertificateException,
+                ));
+            }
+        }
+        self.admit(url, carries_body)
+    }
+
+    /// The `(header_name, bound_domains)` pairs of these placeholders, so a
+    /// redirect hop of the same network request can drop any custom header
+    /// whose bound domains do not include the redirect target's host.
+    pub(crate) fn header_domains(&self) -> Vec<(String, Vec<String>)> {
+        self.headers
+            .as_ref()
+            .map(HeaderPlaceholders::header_domains)
+            .unwrap_or_default()
     }
 
     /// Whether the hop to `url` may carry the placeholders' values, before
@@ -394,12 +722,50 @@ impl Placeholders {
             layer: bound.layer,
             run_id: Some(self.run.id()),
         };
-        self.keys
-            .secrets()
+        self.secrets
             .resolve(&bound.reference, &purpose)
             .await
             .map_err(|error| secret_error(&error))
     }
+}
+
+/// Builds `secret_input_refused` for `placeholder` / `reference` on `domain`.
+pub(crate) fn secret_input_refused(
+    placeholder: String,
+    reference: String,
+    domain: String,
+    reason: SecretInputRefusedReason,
+) -> CallError {
+    let why = match reason {
+        SecretInputRefusedReason::InvalidCertificateException => {
+            "the host is reached through an invalid-certificate exception, so whoever holds its key may not be the site (ADR 0042)"
+        }
+        SecretInputRefusedReason::OtherCodeMayRead => {
+            "other code may read this browser or page (a Borrowed browser, a shared `cdp_url`, a Lent page, or a page with an open CDP session; ADR 0092)"
+        }
+    };
+    CallError::new(
+        &SECRET_INPUT_REFUSED,
+        format!("The Secret `{placeholder}` was not sent to {domain}: {why}."),
+        &SecretInputRefusedDetails {
+            placeholder,
+            reference,
+            domain,
+            reason,
+        },
+    )
+}
+
+/// Whether `url` on `driver` is an HTTPS/WSS request to a host reached through
+/// `tls.accept_invalid_certs` (ADR 0042).
+pub(crate) fn is_tls_exception(driver: &PageDriver, url: &str, host: &str) -> bool {
+    let Some(relay) = driver.relay() else {
+        return false;
+    };
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "https" | "wss") && relay.excepts(&host.to_ascii_lowercase())
 }
 
 impl Form {
@@ -419,11 +785,34 @@ impl Form {
 
 /// The host of `url`, without its userinfo or port; empty for a URL that
 /// has none.
-fn host_of(url: &str) -> String {
+pub(crate) fn host_of(url: &str) -> String {
     url::Url::parse(url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
         .unwrap_or_default()
+}
+
+/// Rejects any header named in both `plain_headers` and `secret_headers`
+/// (case-insensitively).
+fn check_plain_header_overlap(
+    plain_headers: Option<&BTreeMap<String, String>>,
+    secret_headers: &BTreeMap<String, SecretHeader>,
+) -> Result<(), CallError> {
+    for name in secret_headers.keys() {
+        let also_plain = plain_headers
+            .iter()
+            .flat_map(|map| map.keys())
+            .any(|other| other.eq_ignore_ascii_case(name));
+        if also_plain {
+            return Err(invalid(format!(
+                "the header `{name}` is named twice: once in `{}` and again in `{}` or `{}`",
+                named::parameter("secret_headers"),
+                named::parameter("headers"),
+                named::parameter("secret_headers"),
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The header `name`, whose value `header` builds, its placeholder bound by

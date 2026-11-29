@@ -1,0 +1,5 @@
+version = "0.1"
+lowest_minor = 0
+
+[settings.session.recovery]
+refresh = { method = "GET", url = "https://app.example/session/renew" }

@@ -31,6 +31,7 @@ mod formats;
 mod guard;
 mod hostile_input;
 mod http_listener;
+mod input;
 mod launch;
 mod navigation;
 mod page_check;
@@ -38,6 +39,7 @@ mod page_functions;
 mod page_request;
 mod poll;
 mod popups;
+mod prerender;
 mod proxies;
 mod proxy_limits;
 mod read;
@@ -75,7 +77,6 @@ use goodfetch_protocol::settings::{
 };
 use serde_json::{Value, json};
 
-use self::guard::Step;
 use super::connection::{Connection, Gone, code_of};
 use super::fabricated;
 use super::target::{DEADLINE, EngineTarget};
@@ -138,18 +139,14 @@ pub(crate) enum Case {
     Structured(formats::structured::Case),
     /// A `content.extractor` case (#788).
     Extractor(formats::extractor::Case),
+    /// A guard case.
+    Guard(guard::Case),
+    /// An unguarded input case (`page.keyboard`, `page.mouse`, `page.touchscreen`).
+    Input(input::Case),
     /// A launch case (#696).
     Launch(launch::Case),
     /// A stealth case (spec #599).
     Stealth(stealth::Case),
-    ClickWaitsOutACover,
-    TransientDuplicateIsWaitedOut,
-    LocatorSurvivesARerender,
-    TypedTextReachesAControlledField,
-    KeyReachesAField,
-    StillAmbiguous,
-    NeverActionable,
-    BusyPage,
     /// A Clean-up case.
     CleanUp(clean_up::Case),
     /// A Consent prompt case.
@@ -170,6 +167,8 @@ pub(crate) enum Case {
     Schedule(schedules::Case),
     /// A service worker case.
     ServiceWorker(service_workers::Case),
+    /// A Speculation Rules prerendering case (#730).
+    Prerender(prerender::Case),
     /// A `page.request` case, the hostile-input cases among them.
     PageRequest(page_request::Case),
     /// A fetch tier case, Foxhound's.
@@ -478,9 +477,10 @@ pub(crate) fn user_configuration(settings: &str) -> String {
 /// host, whose zstd frame asks for a window past 8 MB (ADR 0067), the
 /// consistency probe's two hosts (ADR 0074); and the delivery cases' plain
 /// host, which an engine would otherwise look up.
-const NAMED_HOSTS: [&str; 15] = [
+const NAMED_HOSTS: [&str; 16] = [
     delivery::PLAIN_HOST,
     "fetch-edge.test",
+    fetch_edge::HTTP2_HOST,
     fetch_tiers::cached::HOST,
     "scope.test",
     "elsewhere.test",
@@ -620,22 +620,6 @@ impl Case {
             "markdown-and-html-default-to-the-main-content-and-an-unknown-option-is-invalid-params" => {
                 Self::FormatsDefaultsAndUnknownOptions
             }
-            "a-click-on-a-covered-target-lands-once-the-cover-leaves" => Self::ClickWaitsOutACover,
-            "an-ambiguous-target-that-becomes-unique-is-acted-on" => {
-                Self::TransientDuplicateIsWaitedOut
-            }
-            "a-locator-survives-a-re-render-that-replaces-its-element" => {
-                Self::LocatorSurvivesARerender
-            }
-            "typed-text-reaches-a-controlled-field-as-trusted-input" => {
-                Self::TypedTextReachesAControlledField
-            }
-            "a-pressed-key-reaches-a-field-as-a-trusted-key" => Self::KeyReachesAField,
-            "a-target-still-ambiguous-raises-target-not-unique" => Self::StillAmbiguous,
-            "a-target-never-actionable-raises-deadline-exceeded-naming-the-step" => {
-                Self::NeverActionable
-            }
-            "an-action-on-a-busy-page-raises-deadline-exceeded-at-its-deadline" => Self::BusyPage,
             _ => return Self::of_module(id),
         })
     }
@@ -645,6 +629,8 @@ impl Case {
     fn of_module(id: &str) -> Option<Self> {
         fetch_edge::Case::from_id(id)
             .map(Self::FetchEdge)
+            .or_else(|| guard::Case::from_id(id).map(Self::Guard))
+            .or_else(|| input::Case::from_id(id).map(Self::Input))
             .or_else(|| routes::Case::from_id(id).map(Self::Route))
             .or_else(|| sessions::Case::from_id(id).map(Self::Session))
             .or_else(|| clean_up::Case::from_id(id).map(Self::CleanUp))
@@ -655,6 +641,7 @@ impl Case {
             .or_else(|| two_copies::Case::from_id(id).map(Self::TwoCopies))
             .or_else(|| schedules::Case::from_id(id).map(Self::Schedule))
             .or_else(|| service_workers::Case::from_id(id).map(Self::ServiceWorker))
+            .or_else(|| prerender::Case::from_id(id).map(Self::Prerender))
             .or_else(|| page_request::Case::from_id(id).map(Self::PageRequest))
             .or_else(|| fetch_tiers::Case::from_id(id).map(Self::FetchTier))
             .or_else(|| dialogs::Case::from_id(id).map(Self::Dialog))
@@ -722,7 +709,7 @@ impl Case {
             Self::NavigationPastItsDeadline => {
                 navigation::past_its_deadline(connection, site, checks)
             }
-            Self::FetchEdge(case) => case.run(connection, site, checks),
+            Self::FetchEdge(case) => case.run(connection, target, site, checks),
             Self::PageRequest(case) => case.run(connection, target, site, checks),
             Self::Dialog(case) => case.run(connection, site, checks),
             Self::Popup(case) => case.run(connection, site, checks),
@@ -768,51 +755,10 @@ impl Case {
             }
             Self::References(case) => case.run(connection, site, checks),
             Self::Structured(case) => case.run(connection, site, checks),
+            Self::Guard(case) => case.run(connection, site, checks),
+            Self::Input(case) => case.run(connection, target, site, checks),
             Self::Launch(case) => case.run(connection, site, checks),
             Self::Stealth(case) => case.run(connection, site, checks),
-            Self::ClickWaitsOutACover => guard::lands(
-                connection,
-                site,
-                "actionability/2",
-                "conformance-cover",
-                &[Step::Click("#target")],
-                checks,
-            ),
-            Self::TransientDuplicateIsWaitedOut => guard::lands(
-                connection,
-                site,
-                "actionability/27",
-                "conformance-transient-duplicate",
-                &[Step::Click("#target")],
-                checks,
-            ),
-            Self::LocatorSurvivesARerender => guard::lands(
-                connection,
-                site,
-                "actionability/6",
-                "conformance-rerender",
-                &[Step::Click("#target")],
-                checks,
-            ),
-            Self::TypedTextReachesAControlledField => guard::lands(
-                connection,
-                site,
-                "actionability/28",
-                "conformance-controlled-field",
-                &[Step::Fill("#name", "Goodfetch"), Step::Click("#save")],
-                checks,
-            ),
-            Self::KeyReachesAField => guard::lands(
-                connection,
-                site,
-                "actionability/15",
-                "conformance-key",
-                &[Step::Press("#field", "Enter")],
-                checks,
-            ),
-            Self::StillAmbiguous => guard::still_ambiguous(connection, site, checks),
-            Self::NeverActionable => guard::never_actionable(connection, site, checks),
-            Self::BusyPage => guard::busy_page(connection, site, checks),
             Self::Route(case) => case.run(connection, site, checks),
             Self::Session(case) => case.run(connection, target, site, checks),
             Self::CleanUp(case) => case.run(connection, target, site, checks),
@@ -828,6 +774,7 @@ impl Case {
                 checks,
             ),
             Self::ServiceWorker(case) => case.run(connection, target, site, checks),
+            Self::Prerender(case) => case.run(connection, target, site, checks),
             Self::FetchTier(case) => case.run(
                 connection,
                 target.environment.get("GOODFETCH_HOME").map(String::as_str),
@@ -1103,4 +1050,51 @@ fn goto(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Result
         }
     }
     finish_run(connection, run_id)
+}
+
+/// The per-major folder of the Goodfetch home `home` that holds the Run
+/// `run_id`'s folder.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the harness is synchronous and runs no async worker"
+)]
+pub(crate) fn major_of(home: &str, run_id: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(home)
+        .ok()?
+        .flatten()
+        .map(|major| major.path())
+        .find(|major| {
+            major
+                .join(goodfetch_protocol::home::RUNS)
+                .join(run_id)
+                .is_dir()
+        })
+}
+
+/// Writes `text` as user configuration in `major`, or removes it when
+/// `text` is none, answering what was there before.
+///
+/// # Errors
+///
+/// When the file cannot be read, written or removed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the harness is synchronous and runs no async worker"
+)]
+pub(crate) fn configure(
+    major: &std::path::Path,
+    text: Option<&str>,
+) -> std::io::Result<Option<String>> {
+    let file = major.join(goodfetch_protocol::home::USER_CONFIGURATION_FILE);
+    let before = match std::fs::read_to_string(&file) {
+        Ok(before) => Some(before),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    match text {
+        Some(text) => std::fs::write(&file, text)?,
+        None if before.is_some() => std::fs::remove_file(&file)?,
+        None => {}
+    }
+    Ok(before)
 }

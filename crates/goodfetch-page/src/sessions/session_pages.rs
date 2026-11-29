@@ -152,6 +152,8 @@ impl TakenIn {
                     dialogs,
                     init_scripts,
                     interception,
+                    recovery: crate::page_owner::PageRecovery::default(),
+                    wall_ask: crate::wall_state::WallAskSlot::default(),
                 },
                 tasks: self.tasks.clone(),
             },
@@ -241,7 +243,16 @@ impl PopupHandler for SessionPopups {
         opener: TargetId,
     ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
         let (sessions, session) = (self.sessions.clone(), self.session.clone());
-        Box::pin(async move { sessions.popup(&session, driver, &opener).await })
+        Box::pin(async move { sessions.popup(&session, driver, &opener, true).await })
+    }
+
+    fn take_in_lent(
+        &self,
+        driver: PageDriver,
+        lent_page: TargetId,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let (sessions, session) = (self.sessions.clone(), self.session.clone());
+        Box::pin(async move { sessions.popup(&session, driver, &lent_page, false).await })
     }
 }
 
@@ -398,6 +409,11 @@ impl Sessions {
             page_check,
             injections: open.injections.clone(),
             human_input,
+            browser_family: open.browser_family,
+            accepted_consent: Arc::clone(&open.accepted_consent),
+            proxy: open.proxy.clone(),
+            identified: open.access_mode == crate::access_mode::AccessMode::Identified,
+            always_logged_in: open.is_profile_directory || open.borrowed_source.is_some(),
             _admission: Arc::new(admission),
             in_browser: Arc::new(in_browser),
         };
@@ -416,15 +432,12 @@ impl Sessions {
         self.follow_popups(session, &open, &opened.driver).await;
         self.watch(opened, Arc::clone(&open), browser);
         if open.page_listeners.any() {
+            let opened = PageOpened {
+                page_id: page.clone(),
+                session_id: session.clone(),
+            };
             stream
-                .publish(
-                    &SESSION_PAGE,
-                    Some(&session.0),
-                    &PageOpened {
-                        page_id: page.clone(),
-                        session_id: session.clone(),
-                    },
-                )
+                .publish(&SESSION_PAGE, Some(&session.0), &opened)
                 .await;
         }
         Ok(page)
@@ -505,6 +518,8 @@ impl Sessions {
                     identity: starting.clone(),
                     trace: run.trace.clone(),
                     run_index: open.run_index.clone(),
+                    audit: run.engine.audit().clone(),
+                    accepted_consent: Arc::clone(&open.accepted_consent),
                 },
                 &sheets,
                 &taken_in.walls,
@@ -537,11 +552,19 @@ impl Sessions {
         driver.follow_popups(popups);
     }
 
-    /// Takes in `driver`'s popup, which the page whose target is `opener`
+    /// Takes in `driver`'s popup (or library-created tab on a Lent page when
+    /// `announce_popup` is false), which the page whose target is `opener`
     /// opened in the Session `session`, as a page of the Session, and
-    /// announces it on its opener: whether it did. A popup of a page the
-    /// engine no longer holds, or of a Session gone, is not taken in.
-    async fn popup(&self, session: &SessionId, driver: PageDriver, opener: &TargetId) -> bool {
+    /// announces it on its opener when `announce_popup` is true: whether it
+    /// did. A popup of a page the engine no longer holds, or of a Session
+    /// gone, is not taken in.
+    async fn popup(
+        &self,
+        session: &SessionId,
+        driver: PageDriver,
+        opener: &TargetId,
+        announce_popup: bool,
+    ) -> bool {
         let Some(open) = self.index.session(session) else {
             return false;
         };
@@ -563,11 +586,13 @@ impl Sessions {
             .for_session(SessionEgress {
                 proxy: open.proxy.clone(),
                 relay: open.relay.clone(),
+                http_credentials: open.http_credentials.clone(),
             })
             .with_value(
                 PageValue::clone(&opener.driver.value()),
                 run.identity.clock(),
             )
+            .with_progress(run.progress.clone(), run.identity.clock())
             .with_reader(opener.driver.reader().map(Reader::for_page));
         let adopted = self
             .adopt(Adopting {
@@ -589,17 +614,19 @@ impl Sessions {
                     }
                     return true;
                 }
-                opener_events.publish(
-                    PageEventName::Popup,
-                    &PAGE_POPUP,
-                    &PagePopup {
-                        page_id: opener_id,
-                        popup: PageOpened {
-                            page_id: popup,
-                            session_id: session.clone(),
+                if announce_popup {
+                    opener_events.publish(
+                        PageEventName::Popup,
+                        &PAGE_POPUP,
+                        &PagePopup {
+                            page_id: opener_id,
+                            popup: PageOpened {
+                                page_id: popup,
+                                session_id: session.clone(),
+                            },
                         },
-                    },
-                );
+                    );
+                }
                 true
             }
             Err(error) => {
@@ -695,6 +722,34 @@ impl Sessions {
         Ok(())
     }
 
+    /// Marks a borrowed page closed without sending `Target.closeTarget`,
+    /// after its CDP session detached or its `run.borrow()` relay ended
+    /// (ADRs 0056 and 0089).
+    pub(crate) async fn mark_borrowed_page_closed(&self, page_id: &PageId) {
+        let Ok(page) = self.page(page_id).await else {
+            return;
+        };
+        if let Ok(effect) = page.life.end(&Ending::Closed(ClosedValue::Page)) {
+            if let Ok(destroyed) = page.life.end(&Ending::Destroyed) {
+                self.page_ended(&page.run, &page.life, destroyed).await;
+            } else {
+                self.page_ended(&page.run, &page.life, effect).await;
+            }
+        }
+    }
+
+    /// Marks a Lent page closed immediately after the lent library closed its
+    /// target via `Target.closeTarget`, without waiting for `ending::QUIT_WINDOW`
+    /// so subsequent calls raise `closed` promptly (ADR 0089, spec #594 P9).
+    pub(crate) async fn mark_lent_page_closed(&self, page_id: &PageId) {
+        let Ok(page) = self.page(page_id).await else {
+            return;
+        };
+        if let Ok(effect) = page.life.destroyed() {
+            self.page_ended(&page.run, &page.life, effect).await;
+        }
+    }
+
     /// Replaces the request part of the open page `page_id` (ADR 0146's "A
     /// released Page"): the page serves its next request under a Page ID
     /// of its own, which this answers, and under `value`, that request's
@@ -764,18 +819,18 @@ fn opening_number(page: &PageId) -> Option<u64> {
 impl Session {
     /// How its pages are judged: by `page_check`, the one a page's value
     /// carries from its crawl request's Label, when given (ADR 0093), else
-    /// by its Page check, when it declares one; and whether it may hold a
-    /// login, having opened from a Session source. Only a Borrowed
-    /// browser's Session does today, at a `cdp_url`; a fresh one holds none
-    /// of its own until a `login` or a Saved identity can give it one (ADR
-    /// 0006).
+    /// by its Page check, when it declares one; and its shared login state
+    /// for ADR 0006's built-in detector (ticket #2447), marked held on a
+    /// Borrowed browser and otherwise promoted once a filled password field
+    /// reaches a document outside a login path.
     fn checking(&self, page_check: Option<&PageCheck>) -> Arc<Checking> {
+        let login = self.pages.login_for_page(self.held_frames.is_some());
         Arc::new(Checking {
             declared: page_check.map_or_else(
                 || Declared::of(&self.run.identity, &self.settings),
                 |check| Some(Declared::label(check)),
             ),
-            holds_login: self.held_frames.is_some(),
+            login,
         })
     }
 }

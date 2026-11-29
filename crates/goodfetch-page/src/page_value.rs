@@ -354,6 +354,21 @@ pub trait BrowserPages: Send + Sync {
     fn forwarded<'a>(&'a self, _page_id: &'a PageId, _url: &'a str) -> Opening<'a, bool> {
         Box::pin(async { false })
     }
+
+    /// Starts a main-frame turn-taking navigation watch on `page_id` if other
+    /// code may read or drive the page (Lent page, open CDP session, or shared
+    /// Borrowed browser), returning an inactive watch for engine-only pages
+    /// (ADR 0114; ticket #752).
+    fn start_turn_watch<'a>(
+        &'a self,
+        _page_id: &'a PageId,
+        initial_url: &'a str,
+    ) -> Opening<'a, Result<crate::turns::TurnWatch, CallError>> {
+        let url = initial_url.to_owned();
+        Box::pin(std::future::ready(Ok(crate::turns::TurnWatch::detached(
+            url, "", false,
+        ))))
+    }
 }
 
 /// A request a Product sends from inside a Session's browser through

@@ -71,6 +71,27 @@ export type Surface =
   | "worker"
   | "http_listener";
 /**
+ * A point in time in UTC, as RFC 3339.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PointInTime".
+ */
+export type PointInTime = Date;
+/**
+ * A cookie's `SameSite` attribute (`strict`, `lax`, or `none`).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CookieSameSite".
+ */
+export type CookieSameSite = "strict" | "lax" | "none";
+/**
+ * A Session of a Run, named by the engine when it opens it.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionId".
+ */
+export type SessionId = string;
+/**
  * A page of a Run, named by the engine when it opens it.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -98,13 +119,6 @@ export type AllowanceSource = "cgroup" | "job_object" | "setting" | "physical";
  * via the `definition` "PeriodLength".
  */
 export type PeriodLength = "day" | "week" | "month";
-/**
- * A point in time in UTC, as RFC 3339.
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "PointInTime".
- */
-export type PointInTime = Date;
 /**
  * Who set a Limit, which decides whether it allows paying (ADR 0045).
  *
@@ -454,6 +468,20 @@ export type CatalogTarget =
        */
       plan: string;
     };
+/**
+ * A lending endpoint opened on a page via `page.lend`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpEndpointId".
+ */
+export type CdpEndpointId = string;
+/**
+ * A raw CDP session opened on a page via `page.new_cdp_session`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpSessionId".
+ */
+export type CdpSessionId = string;
 /**
  * Why nothing at a `cdp_url`'s address answered.
  *
@@ -846,7 +874,7 @@ export type PanicEnded = "call" | "attempt" | "page" | "session" | "browser" | "
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EngineStep".
  */
-export type EngineStep = "login_recovery" | "challenge_ladder";
+export type EngineStep = "login_recovery" | "challenge_ladder" | "approval" | "browser_offline";
 /**
  * The Frontier's answer to a seed or an enqueue (ADRs 0079 and 0093): a
  * value, never an error, since a request is one among many.
@@ -1201,6 +1229,154 @@ export type PauseOrigin =
       step: EngineStep;
     };
 /**
+ * What ended a Human pause that succeeded (ADR 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PauseResolvedBy".
+ */
+export type PauseResolvedBy = "condition" | "person";
+/**
+ * A proxy kind, the pool a Session's proxy is drawn from (ADR 0021), in
+ * the order of the proxy tiers, cheapest first.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ProxyKind".
+ */
+export type ProxyKind = "datacenter" | "isp" | "residential" | "mobile";
+/**
+ * Where a Session's login comes from (ADR 0056): exactly one kind.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionSource".
+ */
+export type SessionSource =
+  | {
+      kind: "saved_identity";
+      /**
+       * Its name.
+       */
+      name: string;
+    }
+  | {
+      /**
+       * The registrable domains its navigation is bound to.
+       */
+      domains?: string[] | null;
+      /**
+       * Its format, detected when left out.
+       */
+      format?: StateFileFormat | null;
+      /**
+       * The Secret reference that opens a session export bundle: its
+       * age identity or its passphrase, never the value itself.
+       */
+      key?: string | null;
+      kind: "state_file";
+      /**
+       * The file.
+       */
+      path: string;
+    }
+  | {
+      /**
+       * Its domain.
+       */
+      domain: string;
+      /**
+       * The header's value.
+       */
+      header: string;
+      kind: "cookie_header";
+    }
+  | {
+      /**
+       * Its browser family.
+       */
+      browser: BrowserName;
+      /**
+       * A Chromium-family profile within it.
+       */
+      chromiumProfile?: string | null;
+      /**
+       * The registrable domains its navigation is bound to.
+       */
+      domains: string[];
+      kind: "profile_directory";
+      /**
+       * The directory.
+       */
+      path: string;
+    }
+  | {
+      /**
+       * Its browser family.
+       */
+      browser: BrowserName;
+      /**
+       * A Chromium-family profile of it.
+       */
+      chromiumProfile?: string | null;
+      /**
+       * The registrable domains its data is read for.
+       */
+      domains: string[];
+      /**
+       * Optional explicit path to that installed browser's executable;
+       * when omitted, discovers the browser on standard OS install paths.
+       */
+      executable?: string | null;
+      kind: "installed_browser";
+      /**
+       * Optional non-default user data directory for the installed browser;
+       * when omitted, resolves the OS default user data directory.
+       */
+      path?: string | null;
+    }
+  | {
+      /**
+       * Its browser family.
+       */
+      browser: BrowserName;
+      /**
+       * The registrable domains its navigation is bound to.
+       */
+      domains: string[];
+      kind: "running_browser";
+      /**
+       * Optional user data directory holding `DevToolsActivePort`; when
+       * omitted, resolves the OS default user data directory for `browser`.
+       */
+      path?: string | null;
+    }
+  | {
+      /**
+       * The registrable domains its navigation is bound to.
+       */
+      domains?: string[] | null;
+      /**
+       * Whether nothing else drives the browser (ADR 0114).
+       */
+      exclusive?: boolean | null;
+      /**
+       * Headers its connection sends, each value a Secret reference.
+       */
+      headers?: {
+        [k: string]: string;
+      } | null;
+      kind: "cdp_url";
+      /**
+       * The address.
+       */
+      url: string;
+    };
+/**
+ * The format of a `state_file`, detected when left out.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "StateFileFormat".
+ */
+export type StateFileFormat = "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export";
+/**
  * A Plugin kind's `snake_case` name: one of Collie's, or another Product's or a newer engine's, which a reader keeps as received.
  *
  * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
@@ -1325,6 +1501,20 @@ export type LocalAddressFailure =
   | "not_launched_here"
   | "proxy_not_relayed";
 /**
+ * How one step of the lost-login recovery ladder ended.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecoveryStepOutcome".
+ */
+export type RecoveryStepOutcome = "skipped" | "failed" | "recovered";
+/**
+ * One step of the lost-login recovery ladder (ADRs 0006 and 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecoveryStep".
+ */
+export type RecoveryStep = "refresh" | "reimport" | "login" | "agent" | "human_pause";
+/**
  * Whether the extractor found the document's main content.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -1366,6 +1556,13 @@ export type Milliseconds = number;
  */
 export type ModelUnavailableReason = "unreachable" | "server_error" | "rate_limited" | (string & {});
 /**
+ * A mouse button.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MouseButton".
+ */
+export type MouseButton = "left" | "right" | "middle";
+/**
  * Which resolver the engine asked for a name.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -1404,131 +1601,6 @@ export type NeedsYouChange =
  * via the `definition` "NeedsYouRemoval".
  */
 export type NeedsYouRemoval = "resolved" | "dismissed";
-/**
- * A Session of a Run, named by the engine when it opens it.
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "SessionId".
- */
-export type SessionId = string;
-/**
- * Where a Session's login comes from (ADR 0056): exactly one kind.
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "SessionSource".
- */
-export type SessionSource =
-  | {
-      kind: "saved_identity";
-      /**
-       * Its name.
-       */
-      name: string;
-    }
-  | {
-      /**
-       * The registrable domains its navigation is bound to.
-       */
-      domains?: string[] | null;
-      /**
-       * Its format, detected when left out.
-       */
-      format?: StateFileFormat | null;
-      /**
-       * The Secret reference that opens a session export bundle: its
-       * age identity or its passphrase, never the value itself.
-       */
-      key?: string | null;
-      kind: "state_file";
-      /**
-       * The file.
-       */
-      path: string;
-    }
-  | {
-      /**
-       * Its domain.
-       */
-      domain: string;
-      /**
-       * The header's value.
-       */
-      header: string;
-      kind: "cookie_header";
-    }
-  | {
-      /**
-       * Its browser family.
-       */
-      browser: BrowserName;
-      /**
-       * A Chromium-family profile within it.
-       */
-      chromiumProfile?: string | null;
-      /**
-       * The registrable domains its navigation is bound to.
-       */
-      domains: string[];
-      kind: "profile_directory";
-      /**
-       * The directory.
-       */
-      path: string;
-    }
-  | {
-      /**
-       * Its browser family.
-       */
-      browser: BrowserName;
-      /**
-       * A Chromium-family profile of it.
-       */
-      chromiumProfile?: string | null;
-      /**
-       * The registrable domains its data is read for.
-       */
-      domains: string[];
-      kind: "installed_browser";
-    }
-  | {
-      /**
-       * Its browser family.
-       */
-      browser: BrowserName;
-      /**
-       * The registrable domains its navigation is bound to.
-       */
-      domains: string[];
-      kind: "running_browser";
-    }
-  | {
-      /**
-       * The registrable domains its navigation is bound to.
-       */
-      domains?: string[] | null;
-      /**
-       * Whether nothing else drives the browser (ADR 0114).
-       */
-      exclusive?: boolean | null;
-      /**
-       * Headers its connection sends, each value a Secret reference.
-       */
-      headers?: {
-        [k: string]: string;
-      } | null;
-      kind: "cdp_url";
-      /**
-       * The address.
-       */
-      url: string;
-    };
-/**
- * The format of a `state_file`, detected when left out.
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "StateFileFormat".
- */
-export type StateFileFormat = "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export";
 /**
  * Why `plugin_not_allowed` refused a Plugin.
  *
@@ -1625,6 +1697,59 @@ export type PageField = ValueField | ListField | RowsField;
  */
 export type PageHandler = "route" | "dialog";
 /**
+ * A person's answer to a waiting Human pause (ADR 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PauseAnswer".
+ */
+export type PauseAnswer = "done" | "hand_back" | "decline";
+/**
+ * The condition that ends a Human pause by itself (ADR 0092): a locator
+ * becoming visible on the page, or the page's URL matching a `UrlMatcher`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PauseUntil".
+ */
+export type PauseUntil =
+  | {
+      kind: "visible";
+      /**
+       * The locator's selector.
+       */
+      selector: string;
+    }
+  | {
+      kind: "url";
+      /**
+       * The URL matcher, as `page.wait_for_url` takes it.
+       */
+      url: UrlMatcher;
+    };
+/**
+ * A URL pattern the engine matches (ADR 0081): a glob as Playwright reads
+ * one, or a regular expression in the `regex` crate's syntax. A predicate
+ * runs in the program, which routes every URL and falls back for the
+ * requests it does not match.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "UrlMatcher".
+ */
+export type UrlMatcher =
+  | {
+      kind: "glob";
+      /**
+       * The glob.
+       */
+      pattern: string;
+    }
+  | {
+      kind: "regex";
+      /**
+       * The expression's source.
+       */
+      pattern: string;
+    };
+/**
  * A header value that holds a Secret placeholder (ADR 0092). The value
  * the engine builds from the placeholder's is masked wherever the engine
  * returns, sends or keeps it, its Base64 in `Basic` included.
@@ -1656,28 +1781,69 @@ export type SecretHeader =
       username: string;
     };
 /**
- * A URL pattern the engine matches (ADR 0081): a glob as Playwright reads
- * one, or a regular expression in the `regex` crate's syntax. A predicate
- * runs in the program, which routes every URL and falls back for the
- * requests it does not match.
+ * One `WebStorage` action on `page.local_storage` or `page.session_storage`
+ * (ADR 0092): `items`, `get_item`, `set_item`, `remove_item`, or `clear`.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "UrlMatcher".
+ * via the `definition` "WebStorageAction".
  */
-export type UrlMatcher =
+export type WebStorageAction =
   | {
-      kind: "glob";
-      /**
-       * The glob.
-       */
-      pattern: string;
+      kind: "items";
     }
   | {
-      kind: "regex";
       /**
-       * The expression's source.
+       * The storage key to read.
        */
-      pattern: string;
+      key: string;
+      kind: "get_item";
+    }
+  | {
+      /**
+       * The storage key to set.
+       */
+      key: string;
+      kind: "set_item";
+      /**
+       * The string value to store.
+       */
+      value: string;
+    }
+  | {
+      /**
+       * The storage key to remove.
+       */
+      key: string;
+      kind: "remove_item";
+    }
+  | {
+      kind: "clear";
+    };
+/**
+ * What `page.local_storage` and `page.session_storage` answer.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageStorageResult".
+ */
+export type PageStorageResult =
+  | {
+      /**
+       * The stored items, ordered by key.
+       */
+      items: {
+        [k: string]: string;
+      };
+      kind: "items";
+    }
+  | {
+      kind: "item";
+      /**
+       * The stored value, or `null` when the key is absent.
+       */
+      value?: string | null;
+    }
+  | {
+      kind: "updated";
     };
 /**
  * Which way a value outside JSON was going.
@@ -2269,7 +2435,7 @@ export type SecretFailure =
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SecretInputRefusedReason".
  */
-export type SecretInputRefusedReason = "invalid_certificate_exception";
+export type SecretInputRefusedReason = "invalid_certificate_exception" | "other_code_may_read";
 /**
  * What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
  * syndication seed, which seeds the entries of an RSS or Atom feed.
@@ -2338,6 +2504,76 @@ export interface CollieTypes {
  * via the `definition` "Acted".
  */
 export interface Acted {}
+/**
+ * What `session.add_cookies` takes: the Session and the cookies to add.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AddCookiesParams".
+ */
+export interface AddCookiesParams {
+  /**
+   * The cookies to set. On a domain-bound Session, any cookie outside the
+   * source's `domains` fails the whole call with `domain_not_allowed`
+   * without writing any cookie.
+   */
+  cookies: NewCookie[];
+  /**
+   * The Session to add cookies to.
+   */
+  sessionId: SessionId;
+}
+/**
+ * One cookie to add to a Session via `session.add_cookies` (ADR 0092).
+ *
+ * Provide either `url`, or both `domain` and `path`, matching Playwright's
+ * `addCookies`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NewCookie".
+ */
+export interface NewCookie {
+  /**
+   * The domain it is sent to; requires `path` and cannot be combined with
+   * `url`.
+   */
+  domain?: string | null;
+  /**
+   * When it expires, in RFC 3339 UTC; omitted or `null` for a session
+   * cookie.
+   */
+  expires?: PointInTime | null;
+  /**
+   * Whether scripts cannot read it; defaults to `false`.
+   */
+  httpOnly?: boolean | null;
+  /**
+   * Its name.
+   */
+  name: string;
+  /**
+   * The path it is sent under; requires `domain` and cannot be combined
+   * with `url`.
+   */
+  path?: string | null;
+  /**
+   * Its `SameSite` attribute; defaults to the browser's default (`lax`).
+   */
+  sameSite?: CookieSameSite | null;
+  /**
+   * Whether it is sent over HTTPS only; defaults to `true` for `https:`
+   * URLs and `false` otherwise.
+   */
+  secure?: boolean | null;
+  /**
+   * The URL to derive domain, path and `secure` from; mutually exclusive
+   * with `domain` and `path`.
+   */
+  url?: string | null;
+  /**
+   * Its value.
+   */
+  value: string;
+}
 /**
  * What `page.add_init_script` takes: the page, and the script's source and
  * argument.
@@ -2457,6 +2693,22 @@ export interface LimitScope {
    * The scope's kind.
    */
   kind: string;
+}
+/**
+ * What `needs_you.answer_approval` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ApprovalAnswered".
+ */
+export interface ApprovalAnswered {
+  /**
+   * Whether the pending approval accepted the answer.
+   */
+  accepted: boolean;
+  /**
+   * Why the answer was not accepted, when `accepted` is false.
+   */
+  reason?: string | null;
 }
 /**
  * The permissions the Operator policy approved for one Plugin,
@@ -2760,6 +3012,32 @@ export interface BodyUnavailableDetails {
    * The request.
    */
   requestId: string;
+}
+/**
+ * What `run.borrow` answers once the borrow ends (by `$/cancel`, browser
+ * retirement, or Run end).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "BorrowEnded".
+ */
+export interface BorrowEnded {
+  /**
+   * Why the borrow ended (`cancelled`, `browser_closed`, `run_ended`).
+   */
+  reason: string;
+}
+/**
+ * What `borrow_requires_cdp` details: the non-CDP browser family refused and
+ * the suggested fix.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "BorrowRequiresCdpDetails".
+ */
+export interface BorrowRequiresCdpDetails {
+  /**
+   * The browser family refused (for example `firefox` or `webkit`).
+   */
+  browser: string;
 }
 /**
  * How a browser process ended (ADR 0113).
@@ -3179,6 +3457,182 @@ export interface Recording {
    * directory.
    */
   path: string;
+}
+/**
+ * What `cdp_command_refused` details: the refused CDP method and why the
+ * engine refused it.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpCommandRefusedDetails".
+ */
+export interface CdpCommandRefusedDetails {
+  /**
+   * The refused CDP method name.
+   */
+  method: string;
+  /**
+   * Why the command was refused.
+   */
+  reason: string;
+}
+/**
+ * What `cdp_endpoint.close` takes: the lending endpoint to close.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpEndpointCloseParams".
+ */
+export interface CdpEndpointCloseParams {
+  /**
+   * The lending endpoint.
+   */
+  cdpEndpointId: CdpEndpointId;
+}
+/**
+ * What `cdp_endpoint.close` answers once the lending endpoint is closed and
+ * the Session's state is re-applied.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpEndpointClosed".
+ */
+export interface CdpEndpointClosed {}
+/**
+ * What `page.lend` answers: the lending endpoint's handle ID, WebSocket URL,
+ * and authentication headers carrying its per-attach token (ADR 0089).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpEndpointOpened".
+ */
+export interface CdpEndpointOpened {
+  /**
+   * The opened lending endpoint.
+   */
+  cdpEndpointId: CdpEndpointId;
+  /**
+   * The HTTP headers carrying the per-attach token that the library must
+   * send on its WebSocket handshake.
+   */
+  headers: {
+    [k: string]: string;
+  };
+  /**
+   * The WebSocket CDP address the library connects to (loopback by default).
+   */
+  url: string;
+}
+/**
+ * What `cdp_session.send` answers: the browser's raw JSON result.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpSessionAnswer".
+ */
+export interface CdpSessionAnswer {
+  /**
+   * The browser's JSON result.
+   */
+  result: {
+    [k: string]: unknown;
+  };
+}
+/**
+ * What `cdp_session.close` takes: the CDP session to close.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpSessionCloseParams".
+ */
+export interface CdpSessionCloseParams {
+  /**
+   * The CDP session.
+   */
+  cdpSessionId: CdpSessionId;
+}
+/**
+ * What `cdp_session.close` answers once the CDP session is closed.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpSessionClosed".
+ */
+export interface CdpSessionClosed {}
+/**
+ * What `cdp_session.event` carries: one raw CDP event from the page's target.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpSessionEvent".
+ */
+export interface CdpSessionEvent {
+  /**
+   * The CDP session.
+   */
+  cdpSessionId: CdpSessionId;
+  /**
+   * The CDP event method name.
+   */
+  method: string;
+  /**
+   * The event's raw JSON parameters.
+   */
+  params: {
+    [k: string]: unknown;
+  };
+}
+/**
+ * What `cdp_session.on` answers when the CDP session or its page ends.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpSessionOnEnded".
+ */
+export interface CdpSessionOnEnded {}
+/**
+ * What `cdp_session.on` takes: the CDP session and the CDP event method name
+ * to listen to (such as `Network.requestWillBeSent`).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpSessionOnParams".
+ */
+export interface CdpSessionOnParams {
+  /**
+   * The CDP session.
+   */
+  cdpSessionId: CdpSessionId;
+  /**
+   * The CDP event method name.
+   */
+  event: string;
+}
+/**
+ * What `page.new_cdp_session` answers: the opened CDP session's ID.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpSessionOpened".
+ */
+export interface CdpSessionOpened {
+  /**
+   * The opened CDP session.
+   */
+  cdpSessionId: CdpSessionId;
+}
+/**
+ * What `cdp_session.send` takes: the CDP session, the raw CDP method name,
+ * and its optional JSON parameters.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CdpSessionSendParams".
+ */
+export interface CdpSessionSendParams {
+  /**
+   * The CDP session.
+   */
+  cdpSessionId: CdpSessionId;
+  /**
+   * The CDP method, such as `Emulation.setCPUThrottlingRate` or
+   * `Runtime.evaluate`.
+   */
+  method: string;
+  /**
+   * The command's JSON parameters; omitted or `null` sends an empty object.
+   */
+  params?: {
+    [k: string]: unknown;
+  };
 }
 /**
  * What `cdp_url_not_allowed` details.
@@ -3643,6 +4097,32 @@ export interface CleanUpRulesSwitch {
   toVersion: string;
 }
 /**
+ * What `session.clear_cookies` takes: the Session and optional exact-match
+ * filters (`name`, `domain`, `path`).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ClearCookiesParams".
+ */
+export interface ClearCookiesParams {
+  /**
+   * Clear only cookies for this domain. On a domain-bound Session, a domain
+   * outside the source's `domains` fails with `domain_not_allowed`.
+   */
+  domain?: string | null;
+  /**
+   * Clear only cookies with this exact name.
+   */
+  name?: string | null;
+  /**
+   * Clear only cookies with this exact path.
+   */
+  path?: string | null;
+  /**
+   * The Session whose cookies to clear.
+   */
+  sessionId: SessionId;
+}
+/**
  * What `locator.click` takes: the locator whose element it clicks.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -3972,6 +4452,47 @@ export interface SocialProfile {
   text: string;
   /**
    * The profile's URL, resolved against the document's base URL.
+   */
+  value: string;
+}
+/**
+ * One cookie of a Session, carrying Playwright's fields with an RFC 3339
+ * UTC expiry (`null` for a session cookie; ADR 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Cookie".
+ */
+export interface Cookie {
+  /**
+   * The domain it is sent to, with a leading `.` for its subdomains too.
+   */
+  domain: string;
+  /**
+   * When it expires, in RFC 3339 UTC; `null` for a session cookie.
+   */
+  expires?: PointInTime | null;
+  /**
+   * Whether scripts cannot read it.
+   */
+  httpOnly: boolean;
+  /**
+   * Its name.
+   */
+  name: string;
+  /**
+   * The path it is sent under.
+   */
+  path: string;
+  /**
+   * Its `SameSite` attribute (`strict`, `lax`, or `none`).
+   */
+  sameSite: CookieSameSite;
+  /**
+   * Whether it is sent over HTTPS only.
+   */
+  secure: boolean;
+  /**
+   * Its value.
    */
   value: string;
 }
@@ -4434,8 +4955,8 @@ export interface TransformProvenance {
   transform: ValueTransform;
 }
 /**
- * The `wall` marker of a Record whose page was read past a Wall (ADR
- * 0052), which Dataset queries and every Export format filter on.
+ * The `wall` marker of a page read past a Wall (ADR 0052), which Dataset
+ * queries and every Export format filter on.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WallMarker".
@@ -4611,6 +5132,23 @@ export interface DialogHandled {}
  * via the `definition` "DialogsEnded".
  */
 export interface DialogsEnded {}
+/**
+ * Earliest persistent cookie expiry recorded for one domain of a Saved identity
+ * (ADR 0056, ADR 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DomainCookieExpiry".
+ */
+export interface DomainCookieExpiry {
+  /**
+   * The normalized cookie domain (without leading `.`).
+   */
+  domain: string;
+  /**
+   * The earliest persistent cookie expiry held for this domain.
+   */
+  earliestExpiry: PointInTime;
+}
 /**
  * A download the engine checks against its digest.
  *
@@ -5401,7 +5939,7 @@ export interface FileWriteFailedDetails {
 }
 /**
  * What `locator.fill` takes: the locator whose field it fills, and the
- * text.
+ * text or Secret placeholder name.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "FillParams".
@@ -5412,7 +5950,14 @@ export interface FillParams {
    */
   locator: Locator;
   /**
-   * The text the field holds afterwards; an empty text clears it.
+   * A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
+   * resolved at the moment of use only when the target field's frame is on
+   * the placeholder's bound domains and no other code may read the browser.
+   */
+  secret?: string | null;
+  /**
+   * The text the field holds afterwards, or a `%name%` Secret placeholder
+   * (ADR 0092); an empty text clears it (or accompanies `secret`).
    */
   value: string;
 }
@@ -6089,6 +6634,302 @@ export interface HumanPause {
   until?: string | null;
 }
 /**
+ * What `page.pause` answers once its condition holds or a person answers
+ * "Done" or "Hand back" (ADR 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HumanPauseResult".
+ */
+export interface HumanPauseResult {
+  /**
+   * Who answered, when a person ended it; absent when `until` ended it.
+   */
+  person?: string | null;
+  /**
+   * Whether the `until` condition or a person's answer ended the pause.
+   */
+  resolvedBy: PauseResolvedBy;
+  /**
+   * How long the pause waited, in milliseconds.
+   */
+  waited: number;
+}
+/**
+ * What `identity.delete` takes: the Saved identity's name.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "IdentityDeleteParams".
+ */
+export interface IdentityDeleteParams {
+  /**
+   * The Saved identity's name to remove from the store.
+   */
+  name: string;
+}
+/**
+ * What `identity.delete` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "IdentityDeleted".
+ */
+export interface IdentityDeleted {
+  /**
+   * Whether a Saved identity of that name existed and was deleted.
+   */
+  deleted: boolean;
+  /**
+   * The Saved identity's name.
+   */
+  name: string;
+}
+/**
+ * What `identity.export` takes: the Saved identity's name and exactly one
+ * `age` recipient (`public_key` or `passphrase`, a Secret reference, ADR 0015).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "IdentityExportParams".
+ */
+export interface IdentityExportParams {
+  /**
+   * The Saved identity's name to export.
+   */
+  name: string;
+  /**
+   * A Secret reference whose value is the passphrase to encrypt the session
+   * export bundle with.
+   */
+  passphrase?: string | null;
+  /**
+   * An `age` public key (`age1…`) to encrypt the session export bundle to.
+   */
+  publicKey?: string | null;
+}
+/**
+ * What `identity.export_storage_state` takes (person-only, ADR 0056).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "IdentityExportStorageStateParams".
+ */
+export interface IdentityExportStorageStateParams {
+  /**
+   * The Saved identity's name to export as clear-text Playwright `storageState`.
+   */
+  name: string;
+}
+/**
+ * What `identity.export` answers: the ASCII-armored `age`-encrypted
+ * `session-export` bundle and its SHA-256 digest (ADR 0015).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "IdentityExported".
+ */
+export interface IdentityExported {
+  /**
+   * The ASCII-armored `age`-encrypted `session-export` bundle.
+   */
+  bundle: string;
+  /**
+   * Number of cookies carried in the bundle.
+   */
+  cookieCount: number;
+  /**
+   * Lowercase hex SHA-256 digest of `bundle`, matching the Audit log entry.
+   */
+  digest: string;
+  /**
+   * The Saved identity's name.
+   */
+  name: string;
+  /**
+   * Number of origins carried in the bundle.
+   */
+  originCount: number;
+}
+/**
+ * What `identity.import` takes: the Saved identity's name, its Session source,
+ * and optional identity/proxy overrides allowed at import time (ADR 0056).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "IdentityImportParams".
+ */
+export interface IdentityImportParams {
+  /**
+   * Optional Access mode at import (`standard` by default, or `stealth`;
+   * `identified` is refused per ADR 0056). Ignored for a `session_export`
+   * bundle, which keeps its saved Access mode.
+   */
+  accessMode?: string | null;
+  /**
+   * Optional BCP 47 locale (language) of the source browser; inferred from
+   * the host when omitted.
+   */
+  locale?: string | null;
+  /**
+   * The name under which to store the imported Saved identity.
+   */
+  name: string;
+  /**
+   * Optional ISO 3166-1 alpha-2 country code of the proxy binding.
+   */
+  proxyCountry?: string | null;
+  /**
+   * Optional proxy kind of the proxy binding.
+   */
+  proxyKind?: ProxyKind | null;
+  /**
+   * Optional proxy server (`scheme://host:port`, without credentials) bound
+   * to this imported identity (ADR 0056).
+   */
+  proxyServer?: string | null;
+  /**
+   * The Session source to import (`state_file`, `cookie_header`, etc.).
+   */
+  source: SessionSource;
+  /**
+   * Optional IANA time zone ID of the source browser; inferred from the
+   * host when omitted.
+   */
+  timezoneId?: string | null;
+}
+/**
+ * What `identity.list` answers: every non-expired Saved identity in this
+ * Product major's store, ordered by name.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "IdentityList".
+ */
+export interface IdentityList {
+  /**
+   * Every non-expired Saved identity, metadata only.
+   */
+  identities: SavedIdentityInfo[];
+}
+/**
+ * Non-secret metadata about one Saved identity in the per-major store.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SavedIdentityInfo".
+ */
+export interface SavedIdentityInfo {
+  /**
+   * The Access mode it was saved under (`standard`, `stealth`, or `identified`).
+   */
+  accessMode: string;
+  /**
+   * The browser family (`chromium`, `firefox`, or `webkit`).
+   */
+  browserFamily: string;
+  /**
+   * Number of stored cookies.
+   */
+  cookieCount: number;
+  /**
+   * When the Saved identity was first created.
+   */
+  createdAt: PointInTime;
+  /**
+   * Earliest persistent cookie expiry per domain, sorted by domain (ADR 0056, ADR 0092).
+   */
+  domainExpiries?: DomainCookieExpiry[];
+  /**
+   * The distinct cookie and storage domains held (never secret values).
+   */
+  domains: string[];
+  /**
+   * When the Saved identity will expire if unused; `null` when expiry is disabled.
+   */
+  expiresAt?: Date | null;
+  /**
+   * When the Saved identity was last saved or reused.
+   */
+  lastUsedAt: PointInTime;
+  /**
+   * Its BCP 47 locale (language), when recorded.
+   */
+  locale?: string | null;
+  /**
+   * Whether the Saved identity is bound to this machine's identity (ADR 0056).
+   */
+  machineBound: boolean;
+  /**
+   * The Saved identity's unique name within this Product major's store.
+   */
+  name: string;
+  /**
+   * Number of stored origins.
+   */
+  originCount: number;
+  /**
+   * Whether the Saved identity is bound to a proxy (ADR 0035).
+   */
+  proxyBound: boolean;
+  /**
+   * The Session source kind it was imported from, when created by import.
+   */
+  sourceKind?: string | null;
+  /**
+   * Its IANA time zone ID, when recorded.
+   */
+  timezoneId?: string | null;
+  /**
+   * When the Saved identity was last written or replaced.
+   */
+  updatedAt: PointInTime;
+  /**
+   * Non-fatal warnings produced while importing this Saved identity (such as
+   * excluded device-bound session cookies or browser-family differences, ADR 0056).
+   */
+  warnings?: string[];
+  /**
+   * Whether the Saved identity was saved from a Session that was lent via
+   * `page.lend()` (ADR 0089).
+   */
+  wasLent: boolean;
+}
+/**
+ * What `identity.list` takes: nothing.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "IdentityListParams".
+ */
+export interface IdentityListParams {}
+/**
+ * What `session.save_identity` answers once the Saved identity is written.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "IdentitySaved".
+ */
+export interface IdentitySaved {
+  /**
+   * The Saved identity's name.
+   */
+  name: string;
+}
+/**
+ * What `identity.export_storage_state` answers (person-only, ADR 0056).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "IdentityStorageStateExported".
+ */
+export interface IdentityStorageStateExported {
+  /**
+   * Number of cookies carried in the document.
+   */
+  cookieCount: number;
+  /**
+   * The Saved identity's name.
+   */
+  name: string;
+  /**
+   * Number of origins carried in the document.
+   */
+  originCount: number;
+  /**
+   * Clear-text Playwright 1.64 `storageState` JSON document.
+   */
+  storageState: string;
+}
+/**
  * An image of the page: an `<img src>`, in document order.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -6529,6 +7370,85 @@ export interface KeyValueStoreValue {
   value: {
     [k: string]: unknown;
   };
+}
+/**
+ * What `page.keyboard.insert_text` takes: the page and the text.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "KeyboardInsertTextParams".
+ */
+export interface KeyboardInsertTextParams {
+  /**
+   * The page.
+   */
+  pageId: PageId;
+  /**
+   * The text, inserted whole.
+   */
+  text: string;
+}
+/**
+ * What `page.keyboard.down` and `page.keyboard.up` take: the page, and one
+ * key.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "KeyboardKeyParams".
+ */
+export interface KeyboardKeyParams {
+  /**
+   * One key, by Playwright's key names, such as `Shift`, `ArrowLeft` or
+   * `a`.
+   */
+  key: string;
+  /**
+   * The page.
+   */
+  pageId: PageId;
+}
+/**
+ * What `page.keyboard.press` takes: the page, a key or a combination, and
+ * how long each key stays down.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "KeyboardPressParams".
+ */
+export interface KeyboardPressParams {
+  /**
+   * The milliseconds between its keys going down and coming up; none
+   * for no wait.
+   */
+  delay?: number | null;
+  /**
+   * A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by
+   * Playwright's key names.
+   */
+  key: string;
+  /**
+   * The page.
+   */
+  pageId: PageId;
+}
+/**
+ * What `page.keyboard.type` takes: the page, the text, and how long each
+ * key stays down.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "KeyboardTypeParams".
+ */
+export interface KeyboardTypeParams {
+  /**
+   * The milliseconds each key stays down, or a character with no key
+   * waits before it is inserted; none for no wait.
+   */
+  delay?: number | null;
+  /**
+   * The page.
+   */
+  pageId: PageId;
+  /**
+   * The text, typed one character at a time.
+   */
+  text: string;
 }
 /**
  * What a Run used of one Usage kind.
@@ -7003,9 +7923,43 @@ export interface LoggedOutDetails {
    */
   judgedBy: JudgedBy;
   /**
+   * The exception raised by the program's `login` function, when it ran
+   * and failed and no later step recovered (ADR 0092).
+   */
+  loginError?: string | null;
+  /**
+   * How many recovery attempts were made on this page (capped at 2).
+   */
+  recoveries?: number;
+  /**
    * Its HTTP status.
    */
   status: number;
+  /**
+   * Each step of the recovery ladder and why it was skipped or did not
+   * recover (ADRs 0006 and 0092; ticket #747).
+   */
+  steps?: RecoveryStepRecord[];
+}
+/**
+ * One step recorded in `logged_out`'s details (ADRs 0006 and 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecoveryStepRecord".
+ */
+export interface RecoveryStepRecord {
+  /**
+   * How it ended.
+   */
+  outcome: RecoveryStepOutcome;
+  /**
+   * Why it was skipped or did not recover.
+   */
+  reason: string;
+  /**
+   * Which step of the ladder.
+   */
+  step: RecoveryStep;
 }
 /**
  * A browser a Plugin adds (ADR 0033), which the engine downloads, checks
@@ -7348,6 +8302,140 @@ export interface ModelUsage {
   tokens: number;
 }
 /**
+ * What `page.mouse.down` and `page.mouse.up` take: the page, the button,
+ * and which of a run of clicks it is.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MouseButtonParams".
+ */
+export interface MouseButtonParams {
+  /**
+   * The button; none for the left one.
+   */
+  button?: MouseButton | null;
+  /**
+   * Which of a run of clicks it is, from 1, as `UIEvent.detail`; none
+   * for 1.
+   */
+  clickCount?: number | null;
+  /**
+   * The page.
+   */
+  pageId: PageId;
+}
+/**
+ * What `page.mouse.click` takes: the page, the point, the button, how many
+ * clicks, and how long the button stays down.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MouseClickParams".
+ */
+export interface MouseClickParams {
+  /**
+   * The button; none for the left one.
+   */
+  button?: MouseButton | null;
+  /**
+   * How many clicks, one after the other; none for 1. At most 10.
+   */
+  clickCount?: number | null;
+  /**
+   * The milliseconds the button stays down at each click, and between
+   * two clicks; none for no wait.
+   */
+  delay?: number | null;
+  /**
+   * The page.
+   */
+  pageId: PageId;
+  /**
+   * The point's distance from the viewport's left edge.
+   */
+  x: number;
+  /**
+   * The point's distance from the viewport's top edge.
+   */
+  y: number;
+}
+/**
+ * What `page.mouse.dblclick` takes: the page, the point, the button, and
+ * how long the button stays down.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MouseDblclickParams".
+ */
+export interface MouseDblclickParams {
+  /**
+   * The button; none for the left one.
+   */
+  button?: MouseButton | null;
+  /**
+   * The milliseconds the button stays down at each click, and between
+   * the two; none for no wait.
+   */
+  delay?: number | null;
+  /**
+   * The page.
+   */
+  pageId: PageId;
+  /**
+   * The point's distance from the viewport's left edge.
+   */
+  x: number;
+  /**
+   * The point's distance from the viewport's top edge.
+   */
+  y: number;
+}
+/**
+ * What `page.mouse.move` takes: the page, the point, and how many moves
+ * the mouse makes to it.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MouseMoveParams".
+ */
+export interface MouseMoveParams {
+  /**
+   * The page.
+   */
+  pageId: PageId;
+  /**
+   * The moves, evenly spaced from where the mouse is to the point, the
+   * last on the point; none for one, as `0` is. At most 1000.
+   */
+  steps?: number | null;
+  /**
+   * The point's distance from the viewport's left edge.
+   */
+  x: number;
+  /**
+   * The point's distance from the viewport's top edge.
+   */
+  y: number;
+}
+/**
+ * What `page.mouse.wheel` takes: the page, and how far the wheel scrolls.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MouseWheelParams".
+ */
+export interface MouseWheelParams {
+  /**
+   * How far it scrolls right, in CSS pixels; a negative value scrolls
+   * left.
+   */
+  deltaX: number;
+  /**
+   * How far it scrolls down, in CSS pixels; a negative value scrolls
+   * up.
+   */
+  deltaY: number;
+  /**
+   * The page.
+   */
+  pageId: PageId;
+}
+/**
  * What `name_lookup_failed` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -7475,6 +8563,27 @@ export interface NeedsYouAllowConsentDomainParams {
    * a `consent_wall` item names it, or `*` for every domain.
    */
   domain: string;
+}
+/**
+ * What `needs_you.answer_approval` takes: the approval item's ID, whether the
+ * person approves, and an optional note when declining (ADR 0056; #745).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NeedsYouAnswerApprovalParams".
+ */
+export interface NeedsYouAnswerApprovalParams {
+  /**
+   * `true` to approve and continue; `false` to decline with `human_pause_declined`.
+   */
+  approve: boolean;
+  /**
+   * The pending approval item's ID from `needs_you.list`.
+   */
+  id: string;
+  /**
+   * Optional note carried by `human_pause_declined` when declining.
+   */
+  note?: string | null;
 }
 /**
  * One thing waiting for a person.
@@ -8439,6 +9548,18 @@ export interface PageHandlerFailedDetails {
   handler: PageHandler;
 }
 /**
+ * What `page.lend` takes: the page to lend.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageLendParams".
+ */
+export interface PageLendParams {
+  /**
+   * The page to lend.
+   */
+  pageId: PageId;
+}
+/**
  * What `page_memory_exceeded` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -8466,6 +9587,18 @@ export interface PageNavigatedDuringCallDetails {
    * The document that replaced it.
    */
   navigatedTo: string;
+}
+/**
+ * What `page.new_cdp_session` takes: the page to attach to.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageNewCdpSessionParams".
+ */
+export interface PageNewCdpSessionParams {
+  /**
+   * The page.
+   */
+  pageId: PageId;
 }
 /**
  * What `page.on_dialog` takes: the page whose dialogs its handler
@@ -8521,7 +9654,8 @@ export interface PageOpened {
   sessionId: SessionId;
 }
 /**
- * What `page.reload`, `page.go_back` and `page.go_forward` take: the page.
+ * What `page.reload`, `page.go_back` and `page.go_forward` take: the page
+ * and when the navigation times out.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageParams".
@@ -8531,6 +9665,78 @@ export interface PageParams {
    * The page.
    */
   pageId: PageId;
+  /**
+   * How long the navigation may take, in milliseconds, at least 1:
+   * absent for `timeout.navigation`, `null` for none, though an
+   * enclosing timeout still applies (ADR 0080). Its waits for permits
+   * count against it no more than against the setting.
+   */
+  timeout?: number | null;
+}
+/**
+ * What `page.pause_answer` takes: the paused page, the person's answer, and
+ * an optional note for `decline`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PagePauseAnswerParams".
+ */
+export interface PagePauseAnswerParams {
+  /**
+   * The person's answer.
+   */
+  answer: PauseAnswer;
+  /**
+   * The person's note, carried by `human_pause_declined` when declining.
+   */
+  note?: string | null;
+  /**
+   * The paused page.
+   */
+  pageId: PageId;
+}
+/**
+ * What `page.pause_answer` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PagePauseAnswered".
+ */
+export interface PagePauseAnswered {
+  /**
+   * Whether the waiting pause accepted the answer.
+   */
+  accepted: boolean;
+  /**
+   * Why the answer was not accepted, such as when `until` does not hold
+   * yet or no pause waits on the page.
+   */
+  reason?: string | null;
+}
+/**
+ * What `page.pause` takes: the page, why it waits, the optional `until`
+ * condition, and its optional `timeout`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PagePauseParams".
+ */
+export interface PagePauseParams {
+  /**
+   * The page.
+   */
+  pageId: PageId;
+  /**
+   * Why the program paused, shown to the person.
+   */
+  reason?: string | null;
+  /**
+   * How long the pause may wait, in milliseconds, at least 1: absent for
+   * `timeout.human_pause`, `null` for no limit (ADR 0080).
+   */
+  timeout?: number | null;
+  /**
+   * The condition that ends the pause by itself; a person's "Done" or
+   * "Hand back" is accepted only while it holds.
+   */
+  until?: PauseUntil | null;
 }
 /**
  * What `page.popup` reports: the page that opened a popup, and the
@@ -8662,6 +9868,23 @@ export interface PageRouteParams {
    * The URLs it answers.
    */
   url: UrlMatcher;
+}
+/**
+ * What `page.local_storage` and `page.session_storage` take: the page and
+ * the `WebStorage` action to perform on its current origin.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageStorageParams".
+ */
+export interface PageStorageParams {
+  /**
+   * The `WebStorage` action to perform.
+   */
+  action: WebStorageAction;
+  /**
+   * The page whose current origin's storage to access.
+   */
+  pageId: PageId;
 }
 /**
  * What `page_value_invalid` details.
@@ -10824,6 +12047,15 @@ export interface RouteOverridesParams {
    */
   routeId: RouteId;
   /**
+   * Headers whose values carry a Secret placeholder (ADR 0092): resolved
+   * at interception step 7 only when the request's host is on the
+   * placeholder's bound domains, dropped on redirect to another domain,
+   * and refused on a browser other code may read.
+   */
+  secretHeaders?: {
+    [k: string]: SecretHeader;
+  } | null;
+  /**
    * Another URL, judged again by the domain policy.
    */
   url?: string | null;
@@ -10861,6 +12093,37 @@ export interface RunAborting {
    * The Run's ID.
    */
   runId: RunId;
+}
+/**
+ * What `run.borrow` takes: the Run to borrow into, the browser family, and
+ * optionally a specific page target and browser context ID.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunBorrowParams".
+ */
+export interface RunBorrowParams {
+  /**
+   * The browser engine kind the client is borrowing (`chromium`, `firefox`,
+   * `webkit`). Defaults to `chromium`; Firefox and WebKit are refused with
+   * `borrow_requires_cdp`.
+   */
+  browser?: string | null;
+  /**
+   * Optional CDP `BrowserContextID` of the borrowed page or context.
+   * Multiple borrows in the same Run with the same `browser_context_id`
+   * share one Session of the Run.
+   */
+  browserContextId?: string | null;
+  /**
+   * The Run whose Session (and optional Page) the borrowed browser serves.
+   */
+  runId: RunId;
+  /**
+   * Optional CDP target ID of an existing page to borrow immediately
+   * (`run.borrow(page)`). Omitting it borrows the browser/context alone
+   * (`run.borrow(browser)`).
+   */
+  targetId?: string | null;
 }
 /**
  * What `run.checkpoint` takes.
@@ -11931,6 +13194,59 @@ export interface SampleStorePutResult {
   replaced: boolean;
 }
 /**
+ * What `session.save_identity` takes: the Session and the name under which
+ * to save its cookies and storage (ADR 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SaveIdentityParams".
+ */
+export interface SaveIdentityParams {
+  /**
+   * The Saved identity's name.
+   */
+  name: string;
+  /**
+   * The Session whose login is saved.
+   */
+  sessionId: SessionId;
+}
+/**
+ * What `saved_identity_mismatch` details (ADR 0035).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SavedIdentityMismatchDetails".
+ */
+export interface SavedIdentityMismatchDetails {
+  /**
+   * What the opening Session asked for.
+   */
+  actual: string;
+  /**
+   * What the Saved identity was saved with.
+   */
+  expected: string;
+  /**
+   * Which binding mismatched (`access_mode` or `proxy`).
+   */
+  field: string;
+  /**
+   * The Saved identity's name.
+   */
+  name: string;
+}
+/**
+ * What `saved_identity_not_found` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SavedIdentityNotFoundDetails".
+ */
+export interface SavedIdentityNotFoundDetails {
+  /**
+   * The Saved identity name that was not found or had expired.
+   */
+  name: string;
+}
+/**
  * What `schedule_cap_exceeded` details: which Operator policy cap was
  * exceeded and which Operator policy setting (and version, when present)
  * imposed it.
@@ -12628,6 +13944,45 @@ export interface SessionBoundToMachineDetails {}
  */
 export interface SessionClosed {}
 /**
+ * What `session.add_cookies` and `session.clear_cookies` answer once applied.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionCookiesChanged".
+ */
+export interface SessionCookiesChanged {}
+/**
+ * What `session.cookies` takes: the Session and an optional list of URLs to
+ * filter cookies by.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionCookiesParams".
+ */
+export interface SessionCookiesParams {
+  /**
+   * The Session whose cookies to read.
+   */
+  sessionId: SessionId;
+  /**
+   * When present, return only cookies that would be sent to at least one of
+   * these URLs. On a domain-bound Session, any URL outside the source's
+   * `domains` fails with `domain_not_allowed`.
+   */
+  urls?: string[] | null;
+}
+/**
+ * What `session.cookies` answers: the matching cookies.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionCookiesResult".
+ */
+export interface SessionCookiesResult {
+  /**
+   * The matching cookies, bounded to the Session source's `domains` when
+   * bound.
+   */
+  cookies: Cookie[];
+}
+/**
  * What `session_export_open_failed` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -12644,6 +13999,52 @@ export interface SessionExportOpenFailedDetails {
   reference: string;
 }
 /**
+ * What `session.on_login` answers when its Session closes.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionLoginEnded".
+ */
+export interface SessionLoginEnded {}
+/**
+ * What `session.login` sends to the Client's registered `login` handler when
+ * a page of its Session meets a login page (ADR 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionLoginHandleParams".
+ */
+export interface SessionLoginHandleParams {
+  /**
+   * The id of the `session.on_login` call whose handler is invoked.
+   */
+  id: RequestId;
+  /**
+   * The page whose call met the login page; its turn is yielded while the
+   * handler runs so its Gestures run freely.
+   */
+  pageId: PageId;
+  /**
+   * The Session whose login expired.
+   */
+  sessionId: SessionId;
+  /**
+   * The HTTP status of the login page response.
+   */
+  status: number;
+  /**
+   * The URL of the login page that triggered recovery.
+   */
+  url: string;
+}
+/**
+ * What the Client replies to `session.login` once its `login` function ends;
+ * an error reply chains the exception onto `logged_out` if later steps do
+ * not recover, or records it in the Run trace and Provenance if they do.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionLoginHandled".
+ */
+export interface SessionLoginHandled {}
+/**
  * What `session.on` answers when its Session goes, closed or with its
  * Run.
  *
@@ -12651,6 +14052,19 @@ export interface SessionExportOpenFailedDetails {
  * via the `definition` "SessionOnEnded".
  */
 export interface SessionOnEnded {}
+/**
+ * What `session.on_login` takes: the Session whose lost logins the program's
+ * `login` function recovers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionOnLoginParams".
+ */
+export interface SessionOnLoginParams {
+  /**
+   * The Session.
+   */
+  sessionId: SessionId;
+}
 /**
  * What `session.on` takes: the Session and the event listened to.
  *
@@ -12701,6 +14115,19 @@ export interface SessionPages {
 export interface SessionParams {
   /**
    * The Session.
+   */
+  sessionId: SessionId;
+}
+/**
+ * What `session_reserved` details: the Session that already has an active
+ * lending attach.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionReservedDetails".
+ */
+export interface SessionReservedDetails {
+  /**
+   * The Session that is already reserved by an open attach.
    */
   sessionId: SessionId;
 }
@@ -13102,6 +14529,26 @@ export interface TooManyRedirectsDetails {
    * The count it went past, and what set it.
    */
   limit: RedirectLimit;
+}
+/**
+ * What `page.touchscreen.tap` takes: the page and the point.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TouchscreenTapParams".
+ */
+export interface TouchscreenTapParams {
+  /**
+   * The page.
+   */
+  pageId: PageId;
+  /**
+   * The point's distance from the viewport's left edge.
+   */
+  x: number;
+  /**
+   * The point's distance from the viewport's top edge.
+   */
+  y: number;
 }
 /**
  * What `trace.save_as` takes.

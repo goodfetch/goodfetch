@@ -30,10 +30,13 @@ use crate::page::{
     BROWSER_BLOCK_RESOURCES, BROWSER_HEADLESS, BROWSER_SERVICE_WORKERS, CONTENT_EXTRACTOR,
     LIVE_VIEW_HIDING,
 };
+use crate::secrets::code_sources::CODE_SOURCES;
 use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use crate::settings::{
-    FILTER_LISTS_ADS, FILTER_LISTS_ANNOYANCES, FILTER_LISTS_FIRST_PARTY_SCRIPTS,
-    FILTER_LISTS_TRACKERS, SESSION_PAGE_CHECK, SESSION_SOURCE, TIMEOUT_HOOK, TIMEOUT_RUN,
+    CONSENT_GPC, FILTER_LISTS_ADS, FILTER_LISTS_ANNOYANCES, FILTER_LISTS_FIRST_PARTY_SCRIPTS,
+    FILTER_LISTS_TRACKERS, SESSION_HTTP_CREDENTIALS, SESSION_PAGE_CHECK, SESSION_RECOVERY_AGENT,
+    SESSION_RECOVERY_HUMAN_PAUSE, SESSION_RECOVERY_REFRESH, SESSION_SOURCE, TIMEOUT_HOOK,
+    TIMEOUT_RUN,
 };
 use crate::tls::{TLS_CLIENT_CERTIFICATES, TLS_TRUSTED_CAS};
 
@@ -42,19 +45,26 @@ const PROXY_PREFIX: &str = "proxy.";
 
 /// The settings a Session's own `settings` set beside its Run's, besides
 /// what it keeps for its life ([`fixed_for_the_session`]): the Clean-up
-/// rules' choices, whether its sites' service workers run, whether its Live
+/// rules' choices, Global Privacy Control (`consent.gpc`, ADR 0048),
+/// whether its sites' service workers run, whether its Live
 /// view hides, its page check (ADR 0121) and its Secret placeholders'
 /// bindings, so that each Session logs in to its own account (ADR 0092).
-const SESSION_SETTINGS: [&Setting; 9] = [
+const SESSION_SETTINGS: [&Setting; 15] = [
     &FILTER_LISTS_ADS,
     &FILTER_LISTS_TRACKERS,
     &FILTER_LISTS_ANNOYANCES,
     &FILTER_LISTS_FIRST_PARTY_SCRIPTS,
+    &CONSENT_GPC,
     &BROWSER_BLOCK_RESOURCES,
     &BROWSER_SERVICE_WORKERS,
     &LIVE_VIEW_HIDING,
     &SESSION_PAGE_CHECK,
+    &SESSION_HTTP_CREDENTIALS,
+    &SESSION_RECOVERY_HUMAN_PAUSE,
+    &SESSION_RECOVERY_REFRESH,
+    &SESSION_RECOVERY_AGENT,
     &SECRETS_PLACEHOLDERS,
+    &CODE_SOURCES,
 ];
 
 /// The settings a crawl's Label sets over its Run's for its requests (ADR

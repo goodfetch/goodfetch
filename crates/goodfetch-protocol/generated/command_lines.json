@@ -23,6 +23,10 @@
         "name": "browser"
       },
       {
+        "commands": [],
+        "name": "browser-host"
+      },
+      {
         "commands": [
           {
             "commands": [],
@@ -51,6 +55,27 @@
           }
         ],
         "name": "certs"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "list"
+          },
+          {
+            "commands": [],
+            "name": "import"
+          },
+          {
+            "commands": [],
+            "name": "delete"
+          },
+          {
+            "commands": [],
+            "name": "export"
+          }
+        ],
+        "name": "identity"
       },
       {
         "commands": [
@@ -359,6 +384,10 @@
           {
             "commands": [],
             "name": "pages"
+          },
+          {
+            "commands": [],
+            "name": "save-identity"
           }
         ],
         "name": "session"
@@ -395,7 +424,59 @@
           },
           {
             "commands": [],
+            "name": "keyboard.down"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.up"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.press"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.type"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.insert-text"
+          },
+          {
+            "commands": [],
+            "name": "mouse.move"
+          },
+          {
+            "commands": [],
+            "name": "mouse.down"
+          },
+          {
+            "commands": [],
+            "name": "mouse.up"
+          },
+          {
+            "commands": [],
+            "name": "mouse.click"
+          },
+          {
+            "commands": [],
+            "name": "mouse.dblclick"
+          },
+          {
+            "commands": [],
+            "name": "mouse.wheel"
+          },
+          {
+            "commands": [],
+            "name": "touchscreen.tap"
+          },
+          {
+            "commands": [],
             "name": "close"
+          },
+          {
+            "commands": [],
+            "name": "pause"
           }
         ],
         "name": "page"
@@ -571,6 +652,10 @@
         "name": "browser"
       },
       {
+        "commands": [],
+        "name": "browser-host"
+      },
+      {
         "commands": [
           {
             "commands": [],
@@ -599,6 +684,27 @@
           }
         ],
         "name": "certs"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "list"
+          },
+          {
+            "commands": [],
+            "name": "import"
+          },
+          {
+            "commands": [],
+            "name": "delete"
+          },
+          {
+            "commands": [],
+            "name": "export"
+          }
+        ],
+        "name": "identity"
       },
       {
         "commands": [
@@ -955,6 +1061,10 @@
           {
             "commands": [],
             "name": "pages"
+          },
+          {
+            "commands": [],
+            "name": "save-identity"
           }
         ],
         "name": "session"
@@ -991,7 +1101,59 @@
           },
           {
             "commands": [],
+            "name": "keyboard.down"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.up"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.press"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.type"
+          },
+          {
+            "commands": [],
+            "name": "keyboard.insert-text"
+          },
+          {
+            "commands": [],
+            "name": "mouse.move"
+          },
+          {
+            "commands": [],
+            "name": "mouse.down"
+          },
+          {
+            "commands": [],
+            "name": "mouse.up"
+          },
+          {
+            "commands": [],
+            "name": "mouse.click"
+          },
+          {
+            "commands": [],
+            "name": "mouse.dblclick"
+          },
+          {
+            "commands": [],
+            "name": "mouse.wheel"
+          },
+          {
+            "commands": [],
+            "name": "touchscreen.tap"
+          },
+          {
+            "commands": [],
             "name": "close"
+          },
+          {
+            "commands": [],
+            "name": "pause"
           }
         ],
         "name": "page"

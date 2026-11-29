@@ -126,7 +126,7 @@ pub(super) async fn dispatch(
             stage,
             current_url: current_url.clone(),
             hook: hook.clone(),
-            logged_in: page.page_check.holds_login,
+            logged_in: page.page_check.login.holds_login(),
         });
         let params = HookCallParams {
             stage,

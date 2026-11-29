@@ -364,28 +364,28 @@ impl Locator {
 impl<T> crate::Call<T, ::goodfetch_protocol::forms::GotoParams> {
     /// Whether the browser's cache is left out.
     pub fn fresh(self, fresh: bool) -> Self {
-        self.edit(move |params| params.fresh = fresh)
+        self.edit(move |request| request.fresh = fresh)
     }
 }
 
 impl<T> crate::Call<T, ::goodfetch_protocol::forms::NewPageParams> {
     /// The page's viewport, the default one when left out.
     pub fn viewport(self, viewport: impl Into<String>) -> Self {
-        self.edit(move |params| params.viewport = Some(viewport.into()))
+        self.edit(move |request| request.viewport = Some(viewport.into()))
     }
 }
 
 impl<T> crate::Call<T, ::goodfetch_protocol::forms::WaitForReadyParams> {
     /// A JSON value the wait checks against, of any type; absent for none.
     pub fn expected(self, expected: ::serde_json::Value) -> Self {
-        self.edit(move |params| params.expected = Some(expected))
+        self.edit(move |request| request.expected = Some(expected))
     }
     /// How often the wait checks, in milliseconds: a deprecated keyword.
     pub fn poll(self, poll: u64) -> Self {
-        self.edit(move |params| params.poll = Some(poll))
+        self.edit(move |request| request.poll = Some(poll))
     }
     /// How far the document must get; `interactive` when absent.
     pub fn state(self, state: ::goodfetch_protocol::forms::ReadyState) -> Self {
-        self.edit(move |params| params.state = Some(state))
+        self.edit(move |request| request.state = Some(state))
     }
 }

@@ -1,10 +1,12 @@
 // Integration test (spec #152, issue 182): verifies Playwright, Stagehand v4,
 // and Vercel agent-browser published configurations and smoke campaign on
-// portal and actionability (order form submit) tasks judged by the oracle.
+// JS-rendered portal (`portal/7`, Rendering::JsShell) and actionability order
+// form submission (`catalog/3`) tasks judged by the oracle.
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { test } from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
+import { AdapterClient } from "../src/adapter.ts";
 import { loadCampaign } from "../src/campaign.ts";
 import { parserOf } from "../src/schema.ts";
 import { bench, written } from "./bench.ts";
@@ -48,7 +50,7 @@ describe(
   () => {
     test.override("provingGroundSeed", 152);
 
-    test("publishes pinned configurations and runs Playwright, Stagehand v4, and agent-browser on portal and actionability tasks", async ({
+    test("publishes pinned configurations and runs Playwright, Stagehand v4, and agent-browser on JS-rendered portal and actionability tasks", async ({
       provingGround,
     }) => {
       const playwright = await readConfig("playwright");
@@ -82,12 +84,55 @@ describe(
       expect(record.status).toBe("complete");
 
       for (const adapterId of ["playwright", "stagehand", "agent-browser"]) {
-        for (const taskId of ["portal/6", "catalog/2"]) {
+        for (const taskId of ["portal/7", "portal/10"]) {
           const cellId = `${adapterId}:${taskId}:b0`;
           const statuses = attempts
             .filter((attempt) => attempt.cell_id === cellId)
             .map((attempt) => attempt.status);
           expect(statuses, `cell ${cellId} statuses`).toEqual(["verified", "verified"]);
+        }
+      }
+    });
+
+    test("refuses explicitly when Stagehand or agent-browser runtime is missing (no HTTP fallback)", async ({
+      provingGround,
+    }) => {
+      const missing = "/nonexistent/goodfetch-bench-missing";
+      const cases = [
+        {
+          script: fileURLToPath(new URL("../adapters/stagehand/src/adapter.ts", import.meta.url)),
+          envVar: "GOODFETCH_BENCH_STAGEHAND_MODULE",
+        },
+        {
+          script: fileURLToPath(
+            new URL("../adapters/agent-browser/src/adapter.ts", import.meta.url),
+          ),
+          envVar: "GOODFETCH_BENCH_AGENT_BROWSER_BIN",
+        },
+      ] as const;
+      for (const item of cases) {
+        const previous = process.env[item.envVar];
+        process.env[item.envVar] = missing;
+        const client = new AdapterClient({
+          command: [process.execPath, item.script],
+          cwd: process.cwd(),
+          timeoutMs: 10_000,
+        });
+        try {
+          await client.call("hello", {});
+          await expect(
+            client.call("prepare", {
+              proving_ground: { address: provingGround.address },
+              concurrency: 1,
+            }),
+          ).rejects.toThrow(/not found/);
+        } finally {
+          await client.close();
+          if (previous === undefined) {
+            delete process.env[item.envVar];
+          } else {
+            process.env[item.envVar] = previous;
+          }
         }
       }
     });

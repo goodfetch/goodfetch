@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import http.client
 import json
-import re
+import os
+import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypedDict
-from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -21,25 +21,11 @@ __all__ = [
     "PreparedContext",
     "SuccessResult",
     "UnsupportedResult",
-    "call_fake_model_extract",
-    "fetch_proving_ground_page",
-    "parse_catalog_listing_html",
-    "parse_catalog_product_html",
+    "resolve_runtime_python",
+    "run_isolated_python",
     "serve_competitor_adapter",
     "split_address",
-    "watch_schedule_http",
 ]
-
-_LISTING_ITEM_RE = re.compile(
-    r'<li class="product" data-id="([^"]+)"><a href="[^"]+">([^<]+)</a>'
-    r'\s*<span class="price">\$([0-9]+\.[0-9]{2})</span></li>'
-)
-_NEXT_HREF_RE = re.compile(r'<a rel="next" href="([^"]+)">')
-_PRODUCT_ID_RE = re.compile(r'<article class="product" data-id="([^"]+)"')
-_PRODUCT_NAME_RE = re.compile(r'<h1 class="name">([^<]+)</h1>')
-_PRODUCT_PRICE_RE = re.compile(r'data-price="([^"]+)"')
-_NOTICE_REV_RE = re.compile(r'<article class="notice" data-revision="([^"]+)"')
-_NOTICE_HEADLINE_RE = re.compile(r'<h1 class="headline">([^<]+)</h1>')
 
 
 class SuccessResult(TypedDict):
@@ -106,126 +92,27 @@ def split_address(address: str) -> tuple[str, int]:
     return address[:sep], port
 
 
-def fetch_proving_ground_page(
-    url: str,
-    proving_ground_address: str,
-    *,
-    method: str = "GET",
-    headers: dict[str, str] | None = None,
-    body: bytes | None = None,
-) -> tuple[int, str]:
-    """Fetches `url` through the Proving ground loopback with its `Host` header."""
-    host, port = split_address(proving_ground_address)
-    parsed = urlsplit(url)
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-    req_headers: dict[str, str] = {"Host": parsed.netloc, "Connection": "close"}
-    if headers:
-        req_headers.update(headers)
-    conn = http.client.HTTPConnection(host, port, timeout=30)
-    try:
-        conn.request(method, path, body=body, headers=req_headers)
-        response = conn.getresponse()
-        text = response.read().decode("utf-8", errors="replace")
-        return response.status, text
-    finally:
-        conn.close()
+def resolve_runtime_python(*, env_var: str, default_path: Path, sync_hint: str) -> Path:
+    """Resolves an isolated competitor runtime Python binary or raises."""
+    override = os.environ.get(env_var)
+    path = Path(override) if override else default_path
+    if not path.is_file():
+        raise RuntimeError(f"runtime python not found at {path}; run '{sync_hint}'")
+    return path
 
 
-def parse_catalog_listing_html(html: str) -> tuple[list[dict[str, str]], str | None]:
-    """Extracts catalog product records and optional `rel="next"` href from HTML."""
-    records = [
-        {"id": match.group(1), "name": match.group(2), "price": match.group(3)}
-        for match in _LISTING_ITEM_RE.finditer(html)
-    ]
-    next_match = _NEXT_HREF_RE.search(html)
-    return records, next_match.group(1) if next_match else None
-
-
-def parse_catalog_product_html(html: str) -> dict[str, str]:
-    """Extracts a single product record from catalog product HTML."""
-    id_match = _PRODUCT_ID_RE.search(html)
-    name_match = _PRODUCT_NAME_RE.search(html)
-    price_match = _PRODUCT_PRICE_RE.search(html)
-    return {
-        "id": id_match.group(1) if id_match else "",
-        "name": name_match.group(1) if name_match else "",
-        "price": price_match.group(1) if price_match else "",
-    }
-
-
-def call_fake_model_extract(
-    task: AdapterTask, proving_ground_address: str
+def run_isolated_python(
+    python_bin: Path, runner: Path, args: list[str]
 ) -> list[dict[str, Any]]:
-    """Temporary helper removed in Group 4 once AI adapters use real libraries."""
-    _, port = split_address(proving_ground_address)
-    _, html = fetch_proving_ground_page(task.start_url, proving_ground_address)
-    body = json.dumps(
-        {
-            "model": "fake-model",
-            "messages": [
-                {
-                    "role": "user",
-                    "content": f"Extract records for {task.start_url}\n{html[:512]}",
-                }
-            ],
-        }
-    ).encode("utf-8")
-    status, text = fetch_proving_ground_page(
-        f"http://model.test:{port}/v1/chat/completions",
-        proving_ground_address,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Content-Length": str(len(body)),
-        },
-        body=body,
+    """Executes an isolated competitor runner script and parses its JSON output."""
+    completed = subprocess.run(
+        [str(python_bin), "-B", str(runner), *args],
+        check=True,
+        capture_output=True,
+        text=True,
     )
-    if status != 200:
-        raise RuntimeError(f"fake model returned status {status}: {text[:200]}")
-    payload: dict[str, Any] = json.loads(text)
-    content = str(payload["choices"][0]["message"]["content"])
-    parsed: dict[str, Any] = json.loads(content)
-    records: list[dict[str, Any]] = parsed.get("records", [])
-    return records
-
-
-def watch_schedule_http(
-    start_url: str, proving_ground_address: str, *, steps: int = 6
-) -> list[dict[str, str]]:
-    """Temporary helper removed in Group 4 once changedetection uses real library."""
-    seen_revisions: set[str] = set()
-    records: list[dict[str, str]] = []
-    for step in range(steps):
-        step_body = json.dumps({"step": step}).encode("utf-8")
-        status, _ = fetch_proving_ground_page(
-            f"http://{proving_ground_address}/time-step",
-            proving_ground_address,
-            method="PUT",
-            headers={
-                "Content-Type": "application/json",
-                "Content-Length": str(len(step_body)),
-            },
-            body=step_body,
-        )
-        if status not in (200, 204):
-            raise RuntimeError(f"PUT /time-step {step} failed with status {status}")
-        _, html = fetch_proving_ground_page(start_url, proving_ground_address)
-        rev_m = _NOTICE_REV_RE.search(html)
-        head_m = _NOTICE_HEADLINE_RE.search(html)
-        price_m = _PRODUCT_PRICE_RE.search(html)
-        rev = rev_m.group(1) if rev_m else ""
-        if rev and rev not in seen_revisions:
-            seen_revisions.add(rev)
-            records.append(
-                {
-                    "id": rev,
-                    "headline": head_m.group(1) if head_m else "",
-                    "price": price_m.group(1) if price_m else "",
-                }
-            )
-    return records
+    loaded: list[dict[str, Any]] = json.loads(completed.stdout)
+    return loaded
 
 
 def _write_json_line(payload: dict[str, Any]) -> None:

@@ -303,24 +303,6 @@ export function parseExtractPageHtml(html: string): readonly CatalogProductRecor
   return [parseCatalogProductHtml(html)];
 }
 
-/** Crawls a Proving ground catalog listing from `startUrl` over HTTP. */
-export async function crawlCatalogHttp(
-  startUrl: string,
-  provingGroundAddress: string,
-): Promise<readonly CatalogProductRecord[]> {
-  const seen = new Set<string>();
-  const all: CatalogProductRecord[] = [];
-  let current: URL | null = new URL(startUrl);
-  while (current !== null && !seen.has(current.href)) {
-    seen.add(current.href);
-    const { body } = await fetchProvingGroundPage(current, provingGroundAddress);
-    const { records, nextHref } = parseCatalogListingHtml(body);
-    all.push(...records);
-    current = nextHref !== null ? new URL(nextHref, current) : null;
-  }
-  return all;
-}
-
 /** Extracts a single Proving ground catalog product page over HTTP. */
 export async function extractCatalogProductHttp(
   startUrl: string,
@@ -328,86 +310,4 @@ export async function extractCatalogProductHttp(
 ): Promise<readonly CatalogProductRecord[]> {
   const { body } = await fetchProvingGroundPage(new URL(startUrl), provingGroundAddress);
   return [parseCatalogProductHtml(body)];
-}
-
-/** One portal listing record (`id` and `price`). */
-export interface PortalItemRecord {
-  readonly id: string;
-  readonly price: string;
-}
-
-/** Crawls a Proving ground portal listing (`portal/6`) over HTTP. */
-export async function crawlPortalListingHttp(
-  startUrl: string,
-  provingGroundAddress: string,
-): Promise<readonly PortalItemRecord[]> {
-  const seen = new Set<string>();
-  const all: PortalItemRecord[] = [];
-  let current: URL | null = new URL(startUrl);
-  while (current !== null && !seen.has(current.href)) {
-    seen.add(current.href);
-    const { body } = await fetchProvingGroundPage(current, provingGroundAddress);
-    const articlePattern = /<article data-id="([^"]+)" data-price="([^"]+)">/g;
-    for (const match of body.matchAll(articlePattern)) {
-      const id = match[1];
-      const price = match[2];
-      if (id !== undefined && price !== undefined) {
-        all.push({ id, price });
-      }
-    }
-    const nextMatch =
-      /<a[^>]+(?:rel="next"|class="next")[^>]+href="([^"]+)"/.exec(body) ??
-      /<a[^>]+href="([^"]+)"[^>]+(?:rel="next"|class="next")/.exec(body);
-    current = nextMatch?.[1] !== undefined ? new URL(nextMatch[1], current) : null;
-  }
-  return all;
-}
-
-/** Submits a Proving ground catalog order form (`catalog/3`) over HTTP. */
-export async function submitCatalogOrderHttp(
-  startUrl: string,
-  provingGroundAddress: string,
-): Promise<readonly unknown[]> {
-  const target = new URL(startUrl);
-  const { body } = await fetchProvingGroundPage(target, provingGroundAddress);
-  const action = /<form[^>]+action="([^"]+)"/.exec(body)?.[1] ?? "/orders";
-  const product = /<input[^>]+name="product"[^>]+value="([^"]+)"/.exec(body)?.[1] ?? "";
-  const postUrl = new URL(action, target);
-  const payload = `product=${encodeURIComponent(product)}`;
-  const { status } = await fetchProvingGroundPage(postUrl, provingGroundAddress, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      "content-length": String(Buffer.byteLength(payload)),
-    },
-    body: payload,
-  });
-  if (status < 200 || status >= 400) {
-    throw new Error(`order form submission failed with status ${status}`);
-  }
-  return [];
-}
-
-/** Shared handler for browser-automation competitor tasks (portal, catalog order/extract). */
-export async function runBrowserAutomationTask(
-  toolName: string,
-  task: AdapterTask,
-  ctx: PreparedContext,
-): Promise<AdapterRunResult> {
-  if (task.kind === "crawl" && task.id.startsWith("portal/")) {
-    const records = await crawlPortalListingHttp(task.start_url, ctx.provingGroundAddress);
-    return { status: "success", records };
-  }
-  if (task.kind === "submit" && task.id.startsWith("catalog/")) {
-    const records = await submitCatalogOrderHttp(task.start_url, ctx.provingGroundAddress);
-    return { status: "success", records };
-  }
-  if (task.kind === "extract" && task.id.startsWith("catalog/")) {
-    const records = await extractCatalogProductHttp(task.start_url, ctx.provingGroundAddress);
-    return { status: "success", records };
-  }
-  return {
-    status: "unsupported",
-    reason: `${toolName} does not handle task ${task.id} (${task.kind})`,
-  };
 }

@@ -4,6 +4,9 @@
   "private": true,
   "description": "Playwright competitor adapter for bench/ (spec #152, #182).",
   "type": "module",
+  "dependencies": {
+    "playwright": "catalog:"
+  },
   "engines": {
     "node": ">=24.0.0"
   }

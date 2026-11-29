@@ -26,5 +26,5 @@
       "configuration": "../../adapters/agent-browser/configuration.json"
     }
   ],
-  "tasks": ["portal/6", "catalog/2"]
+  "tasks": ["portal/7", "portal/10"]
 }

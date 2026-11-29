@@ -1,17 +1,17 @@
 {
   "tool": "Crawl4AI",
-  "version": "0.6.3",
+  "version": "0.9.6",
   "language": "python",
   "packages": {
-    "crawl4ai": "0.6.3"
+    "crawl4ai": "0.9.6"
   },
   "configuration": {
-    "mode": "AsyncWebCrawler with LLMExtractionStrategy routed to Proving ground Fake model in CI",
+    "mode": "LLMExtractionStrategy with LLMConfig routed to Proving ground Fake model in CI",
     "families": ["extraction", "agent"]
   },
   "defaults": {
     "filter_list_blocking": false,
     "consent_prompt_handling": false
   },
-  "notes": "Uses the Proving ground Fake model (/v1/chat/completions on model.test) in CI."
+  "notes": "Executes pinned crawl4ai==0.9.6 in its isolated runtime uv environment against the Proving ground Fake model (/v1/chat/completions on model.test)."
 }

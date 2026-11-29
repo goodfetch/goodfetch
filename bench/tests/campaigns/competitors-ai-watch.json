@@ -12,7 +12,7 @@
   "adapters": [
     {
       "id": "crawl4ai",
-      "tasks": ["catalog/2"],
+      "tasks": ["catalog/2", "agent/2"],
       "command": [
         "uv",
         "run",
@@ -26,7 +26,7 @@
     },
     {
       "id": "browser-use",
-      "tasks": ["catalog/2"],
+      "tasks": ["catalog/2", "agent/2"],
       "command": [
         "uv",
         "run",
@@ -40,7 +40,7 @@
     },
     {
       "id": "scrapegraphai",
-      "tasks": ["catalog/2"],
+      "tasks": ["catalog/2", "agent/2"],
       "command": [
         "uv",
         "run",
@@ -54,7 +54,7 @@
     },
     {
       "id": "skyvern",
-      "tasks": ["catalog/2"],
+      "tasks": ["catalog/2", "agent/2"],
       "command": [
         "uv",
         "run",
@@ -81,5 +81,5 @@
       "configuration": "../../adapters/changedetection/configuration.json"
     }
   ],
-  "tasks": ["catalog/2", "schedule/1"]
+  "tasks": ["catalog/2", "agent/2", "schedule/1"]
 }

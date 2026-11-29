@@ -1,17 +1,17 @@
 {
   "tool": "Browser Use",
-  "version": "0.2.5",
+  "version": "1.0.9",
   "language": "python",
   "packages": {
-    "browser-use": "0.2.5"
+    "browser-use": "1.0.9"
   },
   "configuration": {
-    "mode": "Agent with OpenAI-compatible provider routed to Proving ground Fake model in CI",
+    "mode": "browser_use.ChatOpenAI + pydantic_ai.Agent routed to Proving ground Fake model in CI",
     "families": ["extraction", "agent"]
   },
   "defaults": {
     "filter_list_blocking": false,
     "consent_prompt_handling": false
   },
-  "notes": "Uses the Proving ground Fake model (/v1/chat/completions on model.test) in CI."
+  "notes": "Executes pinned browser-use==1.0.9 in its isolated runtime uv environment against the Proving ground Fake model (/v1/chat/completions on model.test)."
 }

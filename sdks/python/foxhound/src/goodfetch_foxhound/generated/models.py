@@ -1335,6 +1335,12 @@ class InFlightPhase(StrEnum):
     its page waits for its domain's Politeness, and its handler timeout
     does not run meanwhile (ADR 0093).
     """
+    waiting_for_admission = "waiting_for_admission"
+    """
+    Its handler waits for the Resource governor's admission to open a
+    browser page; the wait still counts against the work item's lease so a
+    handler holding pages while asking for more cannot deadlock (ADR 0040).
+    """
 
 
 class InFlightRequest(BaseModel):

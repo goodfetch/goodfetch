@@ -8205,6 +8205,20 @@ class WidenedPermission(BaseModel):
     """The new wider value."""
 
 
+class WorkKind(StrEnum):
+    """
+    A kind of work the governor admits, each with its own floor and ceiling
+    (ADR 0040).
+    """
+
+    http = "http"
+    """An HTTP or discovered-API fetch, held mainly by CPU."""
+    browser_page = "browser_page"
+    """An open browser page, held mainly by memory."""
+    model_call = "model_call"
+    """A model call, held mainly by its provider's rate limits."""
+
+
 class World(StrEnum):
     """Where a page function runs (ADR 0085)."""
 
@@ -12687,6 +12701,28 @@ class WaitForFunctionParams(BaseModel):
     """
     world: World | None = None
     """Where it runs; the main world when absent."""
+
+
+class WaitingForAdmission(BaseModel):
+    """
+    Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when
+    a page-opening call waits on the Resource governor's admission under load so
+    Clients can distinguish governor throttling from a hang.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    in_use: Annotated[int, Field(ge=0)]
+    """Admissions of `work_kind` currently in use across the engine."""
+    level: GovernorLevel | None = None
+    """The Resource governor's current pressure level, once sampled."""
+    pressure_source: PressureSource | None = None
+    """What holds the governor above `normal`, if any."""
+    target: Annotated[int, Field(ge=0)]
+    """Current admission target for `work_kind`."""
+    work_kind: WorkKind
+    """The kind of work waiting for admission (such as `browser_page`)."""
 
 
 class WebhookInvalidDetails(BaseModel):

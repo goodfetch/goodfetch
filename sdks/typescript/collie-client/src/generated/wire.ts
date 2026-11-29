@@ -335,6 +335,7 @@ export type CollieWireType =
   | "WaitForLoadStateParams"
   | "WaitForRequestFinishedParams"
   | "WaitForUrlParams"
+  | "WaitingForAdmission"
   | "WebError"
   | "WebSocketClosed"
   | "WebSocketFrame"
@@ -672,6 +673,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "WaitForLoadStateParams": { fields: { "page_id": "pageId" } },
     "WaitForRequestFinishedParams": { fields: { "page_id": "pageId" } },
     "WaitForUrlParams": { fields: { "page_id": "pageId", "wait_until": "waitUntil" } },
+    "WaitingForAdmission": { fields: { "in_use": "inUse", "pressure_source": "pressureSource", "work_kind": "workKind" } },
     "WebError": { fields: { "page_id": "pageId" } },
     "WebSocketClosed": { fields: { "page_id": "pageId", "web_socket_id": "webSocketId" } },
     "WebSocketFrame": { fields: { "page_id": "pageId", "web_socket_id": "webSocketId" } },
@@ -874,6 +876,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "cdp_session.event": { type: "CdpSessionEvent" },
     "engine.system_info": { type: "SystemInfo" },
     "events.resync": { type: "Resync" },
+    "governor.waiting_for_admission": { type: "WaitingForAdmission" },
     "group.lead_reachability_changed": { type: "GroupLeadReachabilityChanged" },
     "needs_you.changed": { type: "NeedsYouChange" },
     "page.close": { type: "PageFired" },

@@ -713,6 +713,41 @@ pub const SYSTEM_INFO: Event = Event {
     arrived_in: ARRIVED_IN,
 };
 
+/// Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when
+/// a page-opening call waits on the Resource governor's admission under load so
+/// Clients can distinguish governor throttling from a hang.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaitingForAdmission {
+    /// The kind of work waiting for admission (such as `browser_page`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub work_kind: WorkKind,
+    /// The Resource governor's current pressure level, once sampled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub level: Option<GovernorLevel>,
+    /// What holds the governor above `normal`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub pressure_source: Option<PressureSource>,
+    /// Admissions of `work_kind` currently in use across the engine.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub in_use: u32,
+    /// Current admission target for `work_kind`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub target: u32,
+}
+
+/// `governor.waiting_for_admission` (ADR 0040, FQ107).
+pub const WAITING_FOR_ADMISSION: Event = Event {
+    name: "governor.waiting_for_admission",
+    description: "A call opening a browser page is waiting for the engine's Resource governor to admit it under load, so the Client can distinguish governor throttling from a hang (ADR 0040).",
+    class: EventClass::Telemetry,
+    payload: schema_of::<WaitingForAdmission>,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `goodfetch.governor.saturation`: how much of its concurrency target the
 /// governor uses, on which the Helm chart autoscales (ADR 0055).
 pub const SATURATION: Metric = Metric {
@@ -790,7 +825,7 @@ pub const SETTINGS: [Setting; 21] = [
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
     operations: &[],
-    events: &[SYSTEM_INFO],
+    events: &[SYSTEM_INFO, WAITING_FOR_ADMISSION],
     handler_requests: &[],
     error_codes: &[PAGE_MEMORY_EXCEEDED],
     plugin_kinds: &[],

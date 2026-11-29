@@ -2483,6 +2483,14 @@ export type ValueInvalidReason =
   | "value_not_json"
   | "value_schema";
 /**
+ * A kind of work the governor admits, each with its own floor and ceiling
+ * (ADR 0040).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "WorkKind".
+ */
+export type WorkKind = "http" | "browser_page" | "model_call";
+/**
  * Why a call is no verified delivery.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -14953,6 +14961,36 @@ export interface WaitForUrlParams {
    * absent. A change within the document waits for none.
    */
   waitUntil?: LoadState | null;
+}
+/**
+ * Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when
+ * a page-opening call waits on the Resource governor's admission under load so
+ * Clients can distinguish governor throttling from a hang.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "WaitingForAdmission".
+ */
+export interface WaitingForAdmission {
+  /**
+   * Admissions of `work_kind` currently in use across the engine.
+   */
+  inUse: number;
+  /**
+   * The Resource governor's current pressure level, once sampled.
+   */
+  level?: GovernorLevel | null;
+  /**
+   * What holds the governor above `normal`, if any.
+   */
+  pressureSource?: PressureSource | null;
+  /**
+   * Current admission target for `work_kind`.
+   */
+  target: number;
+  /**
+   * The kind of work waiting for admission (such as `browser_page`).
+   */
+  workKind: WorkKind;
 }
 /**
  * What `needs_you.deny_wall_domain` answers.

@@ -10831,6 +10831,11 @@
           "const": "waiting_for_permit",
           "description": "Its handler waits for a navigation gate's permit: a navigation of\nits page waits for its domain's Politeness, and its handler timeout\ndoes not run meanwhile (ADR 0093).",
           "type": "string"
+        },
+        {
+          "const": "waiting_for_admission",
+          "description": "Its handler waits for the Resource governor's admission to open a\nbrowser page; the wait still counts against the work item's lease so a\nhandler holding pages while asking for more cannot deadlock (ADR 0040).",
+          "type": "string"
         }
       ]
     },
@@ -30819,6 +30824,60 @@
       "description": "What a call past its deadline waited for, as `deadline_exceeded` names\nit: a value of a type both Products share, open as ADR 0099 has such\ntypes, so Foxhound adds its own (`goodfetch_protocol::foxhound`'s) and a\nreader keeps one it does not know. Each of Collie's values is an\nassociated constant.",
       "type": "string"
     },
+    "WaitingForAdmission": {
+      "description": "Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when\na page-opening call waits on the Resource governor's admission under load so\nClients can distinguish governor throttling from a hang.",
+      "properties": {
+        "in_use": {
+          "arrived_in": "0.1",
+          "description": "Admissions of `work_kind` currently in use across the engine.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GovernorLevel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Resource governor's current pressure level, once sampled."
+        },
+        "pressure_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PressureSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "What holds the governor above `normal`, if any."
+        },
+        "target": {
+          "arrived_in": "0.1",
+          "description": "Current admission target for `work_kind`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "work_kind": {
+          "$ref": "#/$defs/WorkKind",
+          "arrived_in": "0.1",
+          "description": "The kind of work waiting for admission (such as `browser_page`)."
+        }
+      },
+      "required": [
+        "work_kind",
+        "in_use",
+        "target"
+      ],
+      "type": "object"
+    },
     "WallDomainDenied": {
       "description": "What `needs_you.deny_wall_domain` answers.",
       "properties": {
@@ -31212,6 +31271,26 @@
         "to"
       ],
       "type": "object"
+    },
+    "WorkKind": {
+      "description": "A kind of work the governor admits, each with its own floor and ceiling\n(ADR 0040).",
+      "oneOf": [
+        {
+          "const": "http",
+          "description": "An HTTP or discovered-API fetch, held mainly by CPU.",
+          "type": "string"
+        },
+        {
+          "const": "browser_page",
+          "description": "An open browser page, held mainly by memory.",
+          "type": "string"
+        },
+        {
+          "const": "model_call",
+          "description": "A model call, held mainly by its provider's rate limits.",
+          "type": "string"
+        }
+      ]
     },
     "World": {
       "description": "Where a page function runs (ADR 0085).",
@@ -34031,6 +34110,18 @@
         "name": "events.resync",
         "payload": {
           "$ref": "#/$defs/Resync"
+        },
+        "product": "collie",
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "class": "telemetry",
+        "deprecated": null,
+        "description": "A call opening a browser page is waiting for the engine's Resource governor to admit it under load, so the Client can distinguish governor throttling from a hang (ADR 0040).",
+        "name": "governor.waiting_for_admission",
+        "payload": {
+          "$ref": "#/$defs/WaitingForAdmission"
         },
         "product": "collie",
         "stability": "experimental"

@@ -315,6 +315,14 @@ impl RunShare {
         self.shares.state().pass(self.run, index(kind));
     }
 
+    /// Current engine-wide `(in_use, target)` counts for `kind`.
+    #[must_use]
+    pub fn usage(&self, kind: WorkKind) -> (u32, u32) {
+        let state = self.shares.state();
+        let entry = &state.kinds[index(kind)];
+        (entry.in_use, entry.target)
+    }
+
     /// Whether the Run waits for its turn for `kind`: a try found none, and
     /// none was set aside for it since.
     pub fn waits(&self, kind: WorkKind) -> bool {

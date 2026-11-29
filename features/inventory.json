@@ -4169,6 +4169,17 @@
       ]
     },
     {
+      "id": "event:governor.waiting_for_admission",
+      "kind": "event",
+      "area": null,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "event:group.lead_reachability_changed",
       "kind": "event",
       "area": 3,

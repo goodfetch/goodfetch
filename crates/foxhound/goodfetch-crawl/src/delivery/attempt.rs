@@ -635,6 +635,28 @@ impl LeaseCheck for HandlerLease {
         PermitWait::holding(stop)
     }
 
+    fn admission_wait(&self, kind: goodfetch_protocol::governor::WorkKind) -> PermitWait {
+        let (stop, stopped) = oneshot::channel::<()>();
+        let waiting = self.clone();
+        self.run.identity.spawn(self.watch.over(async move {
+            let id = &waiting.request_id;
+            let run = &waiting.run;
+            waiting
+                .in_flight
+                .lock()
+                .await
+                .admission_wait_began(run, id, kind);
+            let _ = stopped.await;
+            let expired = waiting.lease.check().is_err();
+            waiting
+                .in_flight
+                .lock()
+                .await
+                .admission_wait_ended(run, id, kind, expired);
+        }));
+        PermitWait::holding(stop)
+    }
+
     fn enclosing(&self) -> Option<Enclosing> {
         self.lease.enclosing()
     }
@@ -702,6 +724,9 @@ pub(super) struct Attempt {
     /// RSS/Atom feed URLs discovered via `<link rel="alternate">` during the
     /// untouched Page analysis stage (`crawl.syndication.discover`, ADR 0139).
     pub(super) discovered_feeds: Vec<String>,
+    /// If the attempt's lease expired while waiting for a Resource governor
+    /// admission, the kind of work it waited for (ADR 0040).
+    pub(super) waiting_for_admission: Option<goodfetch_protocol::governor::WorkKind>,
 }
 
 /// The answer of an attempt that needs the crawl's HTTP tier, which could
@@ -811,6 +836,10 @@ pub(super) async fn attempt(
     };
     let document = document.into_inner().filter(|_| ran);
     note_unparsable_retry_after(&run.identity, &hand_over, document.as_ref()).await;
+    let waiting_for_admission = in_flight
+        .lock()
+        .await
+        .take_admission_wait_loss(&leased.crawl_request.id);
     Attempt {
         document,
         handed_at: sent_at.into_inner().filter(|_| ran),
@@ -844,6 +873,7 @@ pub(super) async fn attempt(
         } else {
             Vec::new()
         },
+        waiting_for_admission,
     }
 }
 

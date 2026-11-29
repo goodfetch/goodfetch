@@ -623,3 +623,7 @@ reason = "`session.page_check` gains `{ off: true }` to switch the Page check of
 [[announced]]
 entry = "foxhound settings session.page_check"
 reason = "`session.page_check` gains `{ off: true }` to switch the Page check off (built-in detector included), which weakens the run and sets a crawl's Verdict to `needs_review` (ADRs 0023 and 0029, issue 3107)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated InFlightPhase"
+reason = "`InFlightPhase` gains `\"waiting_for_admission\"` to name a handler waiting on the Resource governor for a browser page in `run.progress` (ADR 0040, issue 1627): a switch over every phase gains that member."

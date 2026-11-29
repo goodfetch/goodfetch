@@ -800,6 +800,10 @@ impl LeaseCheck for Lease {
         self.0.lease.permit_wait(url)
     }
 
+    fn admission_wait(&self, kind: goodfetch_protocol::governor::WorkKind) -> PermitWait {
+        self.0.lease.admission_wait(kind)
+    }
+
     fn enclosing(&self) -> Option<Enclosing> {
         self.0.lease.enclosing()
     }

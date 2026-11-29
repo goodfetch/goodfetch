@@ -3979,6 +3979,34 @@ struct Finished {
 /// failure's site asked for a time further away than the Run waits
 /// (`held`), or its sitemap's entries admitted and keyed, the fetch ended
 /// with no outcome (ADR 0093).
+/// Builds the `handler_lost` failure for an expired lease, naming the Resource
+/// governor admission wait in its message and details when the lease ran out
+/// during one (ADR 0040).
+fn handler_lost_failure(waiting_for_admission: Option<WorkKind>) -> Failure {
+    let Some(kind) = waiting_for_admission else {
+        return Failure::new(HANDLER_LOST.name, HANDLER_LOST.description);
+    };
+    let mut failure = Failure::new(
+        HANDLER_LOST.name,
+        &format!(
+            "The attempt's lease ran out while waiting for the Resource governor's `{}` admission.",
+            kind.as_str()
+        ),
+    )
+    .with_fix(
+        "Close open pages before opening another, or raise `governor.browser_page.floor` or `governor.pressure`.",
+    );
+    failure.details.insert(
+        "reason".to_owned(),
+        Value::String("waiting_for_admission".to_owned()),
+    );
+    failure.details.insert(
+        "work_kind".to_owned(),
+        Value::String(kind.as_str().to_owned()),
+    );
+    failure
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "maps every Answer variant into its Run-state writer Ending"
@@ -4003,6 +4031,7 @@ async fn queue_outcome(
         refused: transport_refused,
         discovered_feeds,
         warc_exchanges,
+        waiting_for_admission,
         ..
     } = attempt;
     let (work_item, lease_epoch) = (leased.crawl_request.id.clone(), leased.lease_epoch);
@@ -4124,7 +4153,7 @@ async fn queue_outcome(
             CLIENT_GONE.retryable,
         ),
         Answer::LeaseEnded => failure(
-            Failure::new(HANDLER_LOST.name, HANDLER_LOST.description),
+            handler_lost_failure(waiting_for_admission),
             &Why::Other,
             HANDLER_LOST.retryable,
         ),

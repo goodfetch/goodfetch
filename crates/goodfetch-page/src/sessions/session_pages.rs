@@ -25,7 +25,6 @@ use goodfetch_engine::settings::Values;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::connection::ClosedValue;
-use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::events::PageEventName;
 use goodfetch_protocol::page::session_pages::{
     PAGE_CLOSE, PAGE_POPUP, PagePopup, SESSION_PAGE, SessionOnEnded, SessionPages,
@@ -595,7 +594,12 @@ impl Sessions {
             .get(&opener_id)
             .and_then(|owner| owner.interception().discovery());
         let run = Arc::clone(&open.run);
-        let admission = run.governor.share().admit(WorkKind::BrowserPage).await;
+        let opener_value = PageValue::clone(&opener.driver.value());
+        let Ok(admission) =
+            super::admit_browser_page(&run, &opener_value, opener_events.stream()).await
+        else {
+            return false;
+        };
         let in_browser = open.seat.popup_in(opener.in_browser.browser(), &driver);
         let driver = driver
             .for_session(SessionEgress {

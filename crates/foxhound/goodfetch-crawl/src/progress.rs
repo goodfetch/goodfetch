@@ -318,6 +318,14 @@ pub(crate) struct InFlight {
     /// How many waits for a navigation gate's permit each request's
     /// handler pages have under way.
     permit_waits: BTreeMap<String, usize>,
+    /// How many waits for the Resource governor's admission each request's
+    /// handler pages have under way, with the kind of work waited for
+    /// (ADR 0040).
+    admission_waits: BTreeMap<String, (usize, goodfetch_protocol::governor::WorkKind)>,
+    /// Attempts whose lease already expired while an admission wait was under
+    /// way, kept until the attempt's outcome settles so `handler_lost` names
+    /// the governor wait without racing the wait's drop (ADR 0040).
+    expired_in_admission_wait: BTreeMap<String, goodfetch_protocol::governor::WorkKind>,
     /// Domains whose attempts are currently awaiting a newly opened or
     /// replacement Session (browser context or proxy), keyed by request ID
     /// (ADR 0102; #1145).
@@ -372,8 +380,70 @@ impl InFlight {
         });
         if left == Some(0) {
             self.permit_waits.remove(id);
-            self.went_on(run, id, InFlightPhase::Handling);
+            let next = if self.admission_waits.contains_key(id) {
+                InFlightPhase::WaitingForAdmission
+            } else {
+                InFlightPhase::Handling
+            };
+            self.went_on(run, id, next);
         }
+    }
+
+    /// A page of the request `id`'s handler began waiting for the Resource
+    /// governor's admission for `kind` (ADR 0040): `run.progress` shows
+    /// `waiting_for_admission` while the lease keeps running.
+    pub(crate) fn admission_wait_began(
+        &mut self,
+        run: &CrawlRun,
+        id: &str,
+        kind: goodfetch_protocol::governor::WorkKind,
+    ) {
+        let entry = self
+            .admission_waits
+            .entry(id.to_owned())
+            .or_insert((0, kind));
+        entry.0 += 1;
+        entry.1 = kind;
+        self.went_on(run, id, InFlightPhase::WaitingForAdmission);
+    }
+
+    /// A wait [`InFlight::admission_wait_began`] counted ended; if `expired`
+    /// is true, remembers `kind` so `handler_lost` details name the wait.
+    pub(crate) fn admission_wait_ended(
+        &mut self,
+        run: &CrawlRun,
+        id: &str,
+        kind: goodfetch_protocol::governor::WorkKind,
+        expired: bool,
+    ) {
+        if expired {
+            self.expired_in_admission_wait.insert(id.to_owned(), kind);
+        }
+        let left = self.admission_waits.get_mut(id).map(|(waits, _)| {
+            *waits = waits.saturating_sub(1);
+            *waits
+        });
+        if left == Some(0) {
+            self.admission_waits.remove(id);
+            let next = if self.permit_waits.contains_key(id) {
+                InFlightPhase::WaitingForPermit
+            } else {
+                InFlightPhase::Handling
+            };
+            self.went_on(run, id, next);
+        }
+    }
+
+    /// Whether request `id` is currently waiting for governor admission or its
+    /// lease expired during one, consuming any recorded expired wait.
+    pub(crate) fn take_admission_wait_loss(
+        &mut self,
+        id: &str,
+    ) -> Option<goodfetch_protocol::governor::WorkKind> {
+        self.admission_waits
+            .get(id)
+            .map(|(_, kind)| *kind)
+            .or_else(|| self.expired_in_admission_wait.remove(id))
     }
 
     /// Updates the delivery loop's non-`session` wait groups and undrawn
@@ -432,6 +502,8 @@ impl InFlight {
         let mut cleared_session_wait = false;
         for id in ended {
             self.permit_waits.remove(id);
+            self.admission_waits.remove(id);
+            self.expired_in_admission_wait.remove(id);
             cleared_session_wait |= self.opening_sessions.remove(id).is_some();
             changed |= self.requests.remove(id).is_some();
         }

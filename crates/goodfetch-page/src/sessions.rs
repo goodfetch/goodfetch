@@ -695,6 +695,51 @@ fn lease_holds(value: &PageValue) -> Result<(), CallError> {
     }
 }
 
+/// Admits a `BrowserPage` permit from `run`'s Resource governor (ADR 0040):
+/// fast-paths when capacity is free, otherwise names the wait on the lease
+/// without renewing it, logs at `info`, emits `governor.waiting_for_admission`
+/// so Clients can distinguish governor throttling from a hang (FQ107), and
+/// re-checks the lease once admitted.
+pub(super) async fn admit_browser_page(
+    run: &BrowserRun,
+    value: &PageValue,
+    events: &goodfetch_engine::events::Events,
+) -> Result<goodfetch_engine::governor::Permit, CallError> {
+    if let Some(permit) = run.governor.share().try_admit(WorkKind::BrowserPage) {
+        return Ok(permit);
+    }
+    // Wait out the governor's initial startup sample (`target == 0`) before
+    // announcing a pressure wait.
+    while run.governor.share().usage(WorkKind::BrowserPage).1 == 0 {
+        run.governor.share().turn(WorkKind::BrowserPage).await;
+        if let Some(permit) = run.governor.share().try_admit(WorkKind::BrowserPage) {
+            return Ok(permit);
+        }
+    }
+    let _waiting = value
+        .lease()
+        .map(|lease| lease.admission_wait(WorkKind::BrowserPage));
+    let info = run.governor.waiting_info(WorkKind::BrowserPage);
+    tracing::info!(
+        run_id = %run.identity.id(),
+        work_kind = %info.work_kind.as_str(),
+        level = ?info.level,
+        in_use = info.in_use,
+        target = info.target,
+        "waiting for Resource governor admission to open a browser page"
+    );
+    events
+        .publish(
+            &goodfetch_protocol::governor::WAITING_FOR_ADMISSION,
+            Some(run.identity.id().as_str()),
+            &info,
+        )
+        .await;
+    let permit = run.governor.share().admit(WorkKind::BrowserPage).await;
+    lease_holds(value)?;
+    Ok(permit)
+}
+
 /// What the engine opens a page of its own in a Session for
 /// ([`Sessions::engine_page`]), which says what a move of the Session then
 /// would race: storage a program's navigation has yet to write is not carried
@@ -1470,7 +1515,7 @@ impl Sessions {
         lease_holds(&value)?;
         let admission = match held.take() {
             Some(held) => held,
-            None => run.governor.share().admit(WorkKind::BrowserPage).await,
+            None => admit_browser_page(&run, &value, context.events()).await?,
         };
         // A Session closed while the page waited, or whose browser went
         // under it, raises what its table says now (#697, S8, S9).
@@ -1670,7 +1715,7 @@ impl Sessions {
         let settings = page_settings(&Map::new(), &run, context)?;
         let value = self.handler_pages.value(run.identity.id(), session);
         lease_holds(&value)?;
-        let admission = run.governor.share().admit(WorkKind::BrowserPage).await;
+        let admission = admit_browser_page(&run, &value, context.events()).await?;
         let (driver, in_browser) = match open.seat.attach_existing_page_on(browser, target_id).await
         {
             Ok(opened) => opened,

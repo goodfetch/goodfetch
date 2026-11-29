@@ -5,31 +5,31 @@
     "tools": {}
   },
   "sdks/python/collie-client/src/goodfetch_collie_client/generated/models.py": {
-    "input": "6c8d8c6f91b4c34df6c4dc5922f2146f3ce9b7008bdeb1c60366829d627678ed",
-    "output": "1d1abdfffc4090c57a484da00381b645c6533b54e5b024b54d8c8f3221d99b32",
+    "input": "85ff8c50fc1626b534c84f9809a1f8ebf863e573a9cd9ca1b871778bbbf7d958",
+    "output": "48a467e7840134748dd3920d3fd5eb3726efe1f7c48fe7af0548e1b844708452",
     "tools": {
       "datamodel-code-generator": "0.86.0",
       "ruff": "0.17.1"
     }
   },
   "sdks/python/foxhound/src/goodfetch_foxhound/generated/models.py": {
-    "input": "c73554a1a66222b2f45aa69892a939a0519199f2c0f0495eafc5f05f19e5c043",
-    "output": "38c900888fbd875558e9df999d1fb119c62324c1260563af4a9d1bcb7384150d",
+    "input": "c7665484643fe9e8d8db749aa0608300d1f38006f3b3547d779967a6ad4e4972",
+    "output": "85cf89eb35e42097e687d55d726f4f2815ca2e87a4523d2c29c146e26c96ab93",
     "tools": {
       "datamodel-code-generator": "0.86.0",
       "ruff": "0.17.1"
     }
   },
   "sdks/typescript/collie-client/src/generated/types.ts": {
-    "input": "14b794888b5ea04db72bbbe2efd35af54fe077213a3ada263ac9f30502e677e8",
-    "output": "9ffae6e35b0504ada87c2d46daa2bc8aa0d61e494078f6d291717dde860bfd5f",
+    "input": "bec193c8654104d3f5bd308cb8068de64b04519962aebda15825cb53f81b4433",
+    "output": "7cbc1640916815ed31478fb0e05d0b626cb09aef5e5ba712101713e4ccc75025",
     "tools": {
       "json-schema-to-typescript": "16.0.0"
     }
   },
   "sdks/typescript/foxhound/src/generated/types.ts": {
-    "input": "09368473c2da3830cad2895e8d02f4f6a111260c3d7ae1cebac94ae80f0a6843",
-    "output": "a2cb6d59e373dab5549b5f03b82e4c83bed8d6d4d8a22b1b0ca85c9f207c8312",
+    "input": "04c8a8975d6b0dd16aba6cc3ed59d4878075c3c7d735fedd611e017fe3c5c2cb",
+    "output": "7d2b026b66cf95de21edcc578a71d969d29ba4c18e1c6ca6913fea295619a92f",
     "tools": {
       "json-schema-to-typescript": "16.0.0"
     }

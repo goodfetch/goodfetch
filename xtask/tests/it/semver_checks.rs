@@ -7,7 +7,7 @@
 //! pass. The tests run the pinned cargo-semver-checks on a workspace of
 //! three small crates under the Products' crates' names, and the protocol
 //! crate that two of them depend on by path.
-//! Covers: story:1-30, story:11-175
+//! Covers: story:1-30, story:11-25, story:11-26, story:11-175
 
 use crate::workspace::{Workspace, finding};
 
@@ -322,4 +322,38 @@ fn an_announcement_of_a_crates_break_that_no_longer_breaks_fails() {
         outcome.stderr
     );
     assert_eq!(outcome.code, 1);
+}
+
+/// Removing a public `tracing` target constant (ADR 0078, issue 2904) fails
+/// `cargo-semver-checks` as a breaking change to the SDK's public names.
+/// Covers: story:11-25, story:11-26
+#[test]
+fn removing_a_tracing_target_constant_fails_semver_checks() {
+    let workspace = released("");
+    workspace.edit(
+        CLIENT,
+        "pub fn close() {}\n",
+        "pub fn close() {}\n\n/// Logging targets.\npub mod logging {\n    /// The engine target.\n    pub const ENGINE: &str = \"goodfetch::engine\";\n}\n",
+    );
+    let previous = workspace.commit_all();
+    workspace.write(API, format!("previous = \"{previous}\"\n").as_bytes());
+    workspace.edit(
+        CLIENT,
+        "    /// The engine target.\n    pub const ENGINE: &str = \"goodfetch::engine\";\n",
+        "",
+    );
+
+    let outcome = workspace.xtask(&["semver-checks"]);
+
+    assert_eq!(outcome.code, 1, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert!(
+        outcome
+            .findings()
+            .iter()
+            .any(|item| item.subject.starts_with("rust goodfetch-collie-client ")),
+        "{:?}\n{}\n{}",
+        outcome.findings(),
+        outcome.stdout,
+        outcome.stderr
+    );
 }

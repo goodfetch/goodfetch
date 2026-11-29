@@ -1,0 +1,139 @@
+{
+  "description": "A Foxhound Client starts three crawls whose Label carries a `proxy.*` setting (`proxy.provider`, `proxy.kind`, `proxy.country`), which is not applicable on a Label: the Scripted engine refuses each `crawl.start` with `setting_not_applicable` (`-32001`, layer `run`, ADR 0083; issue 2389).",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "log_level": "off"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "crawl.start",
+        "params": {
+          "labels": {
+            "page": {
+              "settings": {
+                "proxy": {
+                  "provider": "list"
+                }
+              }
+            }
+          },
+          "seeds": [
+            {
+              "url": "https://shop.test/0",
+              "label": "page"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "`proxy.provider` cannot be set on a Label",
+          "data": {
+            "code": "setting_not_applicable",
+            "retryable": false,
+            "key": "proxy.provider",
+            "layer": "run",
+            "fix": "Move `proxy.provider` from the Label to the Run's settings."
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "crawl.start",
+        "params": {
+          "labels": {
+            "page": {
+              "settings": {
+                "proxy": {
+                  "kind": "isp"
+                }
+              }
+            }
+          },
+          "seeds": [
+            {
+              "url": "https://shop.test/0",
+              "label": "page"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "`proxy.kind` cannot be set on a Label",
+          "data": {
+            "code": "setting_not_applicable",
+            "retryable": false,
+            "key": "proxy.kind",
+            "layer": "run",
+            "fix": "Move `proxy.kind` from the Label to the Run's settings."
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "crawl.start",
+        "params": {
+          "labels": {
+            "page": {
+              "settings": {
+                "proxy": {
+                  "country": "US"
+                }
+              }
+            }
+          },
+          "seeds": [
+            {
+              "url": "https://shop.test/0",
+              "label": "page"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "`proxy.country` cannot be set on a Label",
+          "data": {
+            "code": "setting_not_applicable",
+            "retryable": false,
+            "key": "proxy.country",
+            "layer": "run",
+            "fix": "Move `proxy.country` from the Label to the Run's settings."
+          }
+        }
+      }
+    }
+  ]
+}

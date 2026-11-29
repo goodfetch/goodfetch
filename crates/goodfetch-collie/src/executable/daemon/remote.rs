@@ -1,17 +1,21 @@
 //! The remote Daemon a command's call reaches (`crate::executable::engine_choice`)
 //! in place of its major's: the one `GOODFETCH_URL` names with
 //! `GOODFETCH_TOKEN`'s token (ADRs 0049 and 0083), never a flag, so a token
-//! never sits in a process list. A
-//! `GOODFETCH_URL` must name a loopback address until the Daemon
-//! terminates TLS, as `daemon.address` must (ADR 0049), since the token
-//! would otherwise cross the network in the clear: a forwarder listens on
-//! loopback, as an SSH tunnel does.
+//! never sits in a process list. `GOODFETCH_URL` accepts `wss://<host>[:<port>]`
+//! (default port 443) on any host, or plain `ws://` on loopback with an
+//! explicit port so the token never crosses the network in the clear.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 
 use goodfetch_engine::run::local_settings_error;
 use goodfetch_engine::settings::{SettingsError, deployment_variable};
 use goodfetch_protocol::daemon::{DaemonEndpoint, DaemonToken};
 use goodfetch_protocol::jsonrpc::ErrorObject;
 use goodfetch_protocol::settings::{TOKEN_VARIABLE, URL_VARIABLE};
+
+use crate::engine_choice::{ca_file_of, parse_remote_url};
+use crate::executable::link::DaemonTarget;
 
 use super::{Machine, Reach};
 
@@ -21,13 +25,16 @@ impl Machine<'_> {
     ///
     /// # Errors
     ///
-    /// `setting_invalid` for a `GOODFETCH_URL` that names no loopback
-    /// Daemon, or a `GOODFETCH_TOKEN` that holds no token.
+    /// `setting_invalid` for a `GOODFETCH_URL` that names neither a `wss://`
+    /// Daemon nor a loopback `ws://` Daemon, or a `GOODFETCH_TOKEN` that holds
+    /// no token.
     pub(super) fn remote(&self) -> Result<Option<Reach>, ErrorObject> {
         let Some(url) = deployment_variable(self.environment, URL_VARIABLE) else {
             return Ok(None);
         };
-        let address = remote_address(&url.to_string_lossy())
+        let url_str = url.to_string_lossy();
+        let ca_file = ca_file_of(self.environment);
+        let target = remote_target(&url_str, ca_file)
             .map_err(|reason| self.invalid(URL_VARIABLE, reason))?;
         let token = deployment_variable(self.environment, TOKEN_VARIABLE).ok_or_else(|| {
             self.invalid(
@@ -36,7 +43,7 @@ impl Machine<'_> {
             )
         })?;
         Ok(Some(Reach {
-            endpoint: DaemonEndpoint::Tcp(address),
+            target,
             token: DaemonToken::new(token.to_string_lossy()),
             service: false,
             remote: true,
@@ -55,31 +62,35 @@ impl Machine<'_> {
     }
 }
 
-/// The address of the Daemon `url`, a `GOODFETCH_URL`, names: `ws://`
-/// with a loopback IP address or `localhost` and a port. The command
-/// reaches it with newline-delimited JSON-RPC, which an Exposed Daemon
-/// serves beside WebSocket on the same address (ADR 0049); `wss://` waits
-/// for the Daemon's TLS (area 4), and until then an address beyond
-/// loopback would carry the token in the clear.
-fn remote_address(url: &str) -> Result<std::net::SocketAddr, String> {
-    let refused = |why: &str| format!("`{url}` {why}");
-    let Some(authority) = url.strip_prefix("ws://") else {
-        return Err(refused(
-            "names no Daemon: give `ws://<address>:<port>`, such as `ws://127.0.0.1:7878`; `wss://` waits for the Daemon's TLS",
-        ));
-    };
-    let authority = authority.trim_end_matches('/');
-    let address = match authority.strip_prefix("localhost:") {
-        Some(port) => format!("127.0.0.1:{port}"),
-        None => authority.to_owned(),
-    };
-    let address: std::net::SocketAddr = address.parse().map_err(|_| {
-        refused("has no IP address or `localhost` with a port, such as `ws://127.0.0.1:7878`")
+/// Parses `url`, a `GOODFETCH_URL`, using the shared remote-URL parser
+/// (`crate::engine_choice::parse_remote_url`): `wss://<host>[:<port>]` (default
+/// port 443) or loopback `ws://<address>:<port>`. The CLI reaches the Daemon
+/// with newline-delimited JSON-RPC, which an Exposed Daemon serves beside
+/// WebSocket on the same plain or TLS listener (ADR 0049).
+fn remote_target(url: &str, ca_file: Option<PathBuf>) -> Result<DaemonTarget, String> {
+    let exposed = parse_remote_url(url, ca_file).map_err(|error| {
+        if error.shown {
+            format!("`{url}` {}", error.why)
+        } else {
+            error.why.to_owned()
+        }
     })?;
-    if !address.ip().is_loopback() {
-        return Err(refused(
-            "names an address beyond loopback, where its token would cross the network in the clear until the Daemon terminates TLS: reach it through a forwarder that listens on loopback, such as an SSH tunnel",
-        ));
+    if exposed.tls {
+        return Ok(DaemonTarget::Tls {
+            host: exposed.host,
+            port: exposed.port,
+            label: url.to_owned(),
+            ca_file: exposed.ca_file,
+            loopback_localhost_fallback: false,
+        });
     }
-    Ok(address)
+    let ip: IpAddr = exposed.host.parse().map_err(|_| {
+        format!(
+            "`{url}` has no IP address or `localhost` with a port, such as `ws://127.0.0.1:7878`"
+        )
+    })?;
+    Ok(DaemonTarget::Plain(DaemonEndpoint::Tcp(SocketAddr::new(
+        ip,
+        exposed.port,
+    ))))
 }

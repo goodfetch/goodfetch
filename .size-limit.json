@@ -1,5 +1,54 @@
 [
   {
+    "name": "collie-client",
+    "path": [
+      "sdks/typescript/collie-client/src/**/*.ts",
+      "!sdks/typescript/collie-client/src/**/*.test.ts",
+      "!sdks/typescript/collie-client/src/**/*.test-d.ts",
+      "!sdks/typescript/collie-client/src/testing.ts",
+      "!sdks/typescript/collie-client/src/test-engine.ts",
+      "!sdks/typescript/collie-client/src/generated/types.ts",
+      "!sdks/typescript/collie-client/src/generated/mcp-tools.ts"
+    ],
+    "limit": "250 kB"
+  },
+  {
+    "name": "collie-client-browser",
+    "path": [
+      "sdks/typescript/collie-client/src/browser.ts",
+      "sdks/typescript/collie-client/src/rpc.ts",
+      "sdks/typescript/collie-client/src/framing.ts",
+      "sdks/typescript/collie-client/src/stream.ts",
+      "sdks/typescript/collie-client/src/errors.ts",
+      "sdks/typescript/collie-client/src/goodfetch-error.ts",
+      "sdks/typescript/collie-client/src/generated/connection.ts"
+    ],
+    "limit": "35 kB"
+  },
+  {
+    "name": "collie-client-testing",
+    "path": [
+      "sdks/typescript/collie-client/src/testing.ts",
+      "sdks/typescript/collie-client/src/test-engine.ts"
+    ],
+    "limit": "15 kB"
+  },
+  {
+    "name": "collie",
+    "path": [
+      "sdks/typescript/collie/src/index.ts",
+      "sdks/typescript/collie/src/collie.ts",
+      "sdks/typescript/collie/src/product.ts",
+      "sdks/typescript/collie/src/bin.ts"
+    ],
+    "limit": "25 kB"
+  },
+  {
+    "name": "collie-testing",
+    "path": ["sdks/typescript/collie/src/testing.ts", "sdks/typescript/collie/src/test-engine.ts"],
+    "limit": "15 kB"
+  },
+  {
     "name": "collie-ai-sdk",
     "path": "adapters/collie/ai-sdk/src/index.ts",
     "limit": "25 kB"
@@ -12,6 +61,30 @@
   {
     "name": "collie-mastra",
     "path": "adapters/collie/mastra/src/index.ts",
+    "limit": "25 kB"
+  },
+  {
+    "name": "collie-integrations-core",
+    "path": "integrations/collie/core/src/index.ts",
+    "limit": "25 kB"
+  },
+  {
+    "name": "n8n-nodes-collie",
+    "path": [
+      "integrations/collie/n8n/index.ts",
+      "integrations/collie/n8n/credentials/*.ts",
+      "integrations/collie/n8n/nodes/**/*.ts"
+    ],
+    "limit": "25 kB"
+  },
+  {
+    "name": "activepieces-collie",
+    "path": [
+      "integrations/collie/activepieces/src/index.ts",
+      "integrations/collie/activepieces/src/actions/*.ts",
+      "integrations/collie/activepieces/src/common/*.ts",
+      "integrations/collie/activepieces/src/triggers/*.ts"
+    ],
     "limit": "25 kB"
   },
   {

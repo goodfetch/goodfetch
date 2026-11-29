@@ -64,6 +64,7 @@ mod description;
 mod determinism;
 #[cfg(target_os = "linux")]
 mod dns_namespace;
+pub mod docs_samples;
 mod endpoints;
 mod env;
 mod exercise;

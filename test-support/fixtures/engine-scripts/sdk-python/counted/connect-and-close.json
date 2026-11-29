@@ -1,0 +1,65 @@
+{
+  "description": "Counted scenario (ADR 0071; issue 1415): connect and close — Python Client sends hello, reads one setting with config.explain, and closes.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "form": "python",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "config.explain",
+        "params": {
+          "keys": ["timeout.wait"]
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "files": [
+            {
+              "layer": "operator_policy",
+              "path": "/home/user/.config/goodfetch/1/operator-policy.toml",
+              "found": false
+            },
+            {
+              "layer": "user_configuration",
+              "path": "/home/user/.config/goodfetch/1/configuration.toml",
+              "found": false
+            }
+          ],
+          "settings": [
+            {
+              "key": "timeout.wait",
+              "value": 30000,
+              "layer": "default",
+              "applied": true,
+              "products": ["collie", "foxhound"],
+              "weakens": false,
+              "user_settable": true
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,154 @@
+"""Runs every extracted Python docs sample for Collie against a local Proving ground."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+from goodfetch_test_support.docs_samples import (
+    DOCS_ORIGIN_PLACEHOLDER,
+    DocsSample,
+    lint_python_samples,
+    proving_ground_docs_origin,
+    read_manifest,
+    run_python_sample,
+    select_samples,
+    write_runner_count,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
+
+    from goodfetch_test_support.environment import TestEnv
+    from goodfetch_test_support.proving_ground import ProvingGround
+
+REPO_ROOT = Path(__file__).resolve().parents[5]
+MANIFEST_DIR = REPO_ROOT / "target" / "docs-samples"
+MANIFEST_PATH = MANIFEST_DIR / "manifest.json"
+SAMPLES: list[DocsSample] = (
+    select_samples(
+        read_manifest(MANIFEST_PATH), runner="pytest", product="collie", check="run"
+    )
+    if MANIFEST_PATH.exists()
+    else []
+)
+
+
+@pytest.fixture
+def proving_ground_seed() -> int | None:
+    """Starts the local Proving ground for Collie docs samples."""
+    return 1
+
+
+@pytest.fixture
+def with_browser() -> bool:
+    """Provides the browser cache and Proving ground resolve configuration."""
+    return True
+
+
+@pytest.fixture(scope="module", autouse=True)
+def executed_samples() -> Iterator[set[str]]:
+    """Counts executed Collie Python docs samples and writes the runner report."""
+    executed: set[str] = set()
+    yield executed
+    if MANIFEST_PATH.exists():
+        write_runner_count(
+            MANIFEST_DIR / "counts" / "pytest-collie.json",
+            runner="pytest",
+            product="collie",
+            count=len(executed),
+        )
+
+
+def test_collie_python_docs_sample_fixture_against_proving_ground(
+    test_env: TestEnv,
+    proving_ground: ProvingGround,
+    env: Mapping[str, str],
+) -> None:
+    """Fixture sample passes against real Proving ground and fails when mutated."""
+    origin = proving_ground_docs_origin(proving_ground.address)
+    fixture_dir = Path(test_env.folder) / "fixture"
+    fixture_dir.mkdir(parents=True, exist_ok=True)
+    sample_path = fixture_dir / "collie_fixture.py"
+    sample_path.write_text(
+        "\n".join(
+            [
+                "from goodfetch_collie import Collie",
+                "",
+                'if __name__ == "__main__":',
+                "    with Collie.connect() as collie:",
+                "        run = collie.start()",
+                "        page = run.new_page()",
+                f'        page.goto("{DOCS_ORIGIN_PLACEHOLDER}/")',
+                '        title = str(page.evaluate("() => document.title"))',
+                "        run.finish()",
+                '    assert title != "", "expected non-empty Proving ground title"',
+                "    print(title)",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    result = run_python_sample(
+        sample_path,
+        origin=origin,
+        work_dir=fixture_dir / "work-pass",
+        cwd=REPO_ROOT,
+        env=dict(env),
+    )
+    assert result.stdout.strip() != ""
+
+    sample_path.write_text(
+        "\n".join(
+            [
+                "from goodfetch_collie import Collie",
+                "",
+                'if __name__ == "__main__":',
+                "    with Collie.connect() as collie:",
+                "        run = collie.start()",
+                "        page = run.new_page()",
+                f'        page.goto("{DOCS_ORIGIN_PLACEHOLDER}/")',
+                '        title = str(page.evaluate("() => document.title"))',
+                "        run.finish()",
+                '    assert title == "impossible-mutated-title"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="failed"):
+        run_python_sample(
+            sample_path,
+            origin=origin,
+            work_dir=fixture_dir / "work-fail",
+            cwd=REPO_ROOT,
+            env=dict(env),
+        )
+
+
+@pytest.mark.parametrize(
+    "sample",
+    SAMPLES,
+    ids=[f"{entry.page}:{entry.line}" for entry in SAMPLES],
+)
+def test_collie_python_docs_sample(
+    sample: DocsSample,
+    test_env: TestEnv,
+    proving_ground: ProvingGround,
+    env: Mapping[str, str],
+    executed_samples: set[str],
+) -> None:
+    """Runs one extracted Collie Python docs sample against the local Proving ground."""
+    assert sample.file is not None
+    source_path = MANIFEST_DIR / sample.file
+    lint_python_samples([source_path], cwd=REPO_ROOT)
+    origin = proving_ground_docs_origin(proving_ground.address)
+    run_python_sample(
+        source_path,
+        origin=origin,
+        work_dir=Path(test_env.folder) / f"sample-{sample.line}",
+        cwd=REPO_ROOT,
+        env=dict(env),
+    )
+    executed_samples.add(f"{sample.page}:{sample.line}")

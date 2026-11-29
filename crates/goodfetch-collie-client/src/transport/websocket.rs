@@ -45,11 +45,16 @@ type Carrier = Join<Box<dyn AsyncRead + Send + Unpin>, Box<dyn AsyncWrite + Send
 pub(super) async fn open(link: Link, exposed: &ExposedDaemon) -> io::Result<Link> {
     let (reader, writer, exit) = link.split();
     let authority = &exposed.authority;
-    let mut request = format!("ws://{authority}/")
+    let (ws_scheme, origin_scheme) = if exposed.tls {
+        ("wss", "https")
+    } else {
+        ("ws", "http")
+    };
+    let mut request = format!("{ws_scheme}://{authority}/")
         .into_client_request()
         .map_err(io::Error::other)?;
     let headers = request.headers_mut();
-    headers.insert(ORIGIN, header(&format!("http://{authority}"))?);
+    headers.insert(ORIGIN, header(&format!("{origin_scheme}://{authority}"))?);
     headers.insert(
         SEC_WEBSOCKET_PROTOCOL,
         header(&PROTOCOL_VERSION.websocket_subprotocol())?,

@@ -126,7 +126,7 @@ use crate::driver::{
 };
 use crate::expected_page::{self, Verdict};
 use crate::gate::{Admitted, ChainGate, Gate, HandOver, Lease, RobotsTxtFetch};
-use crate::light_browser::LightBrowser;
+use crate::light_browser::{LightBrowser, LightSession};
 use crate::proxied::SessionProxies;
 use crate::redundant::{OfRun, Redundant, Requester};
 use crate::transports::{
@@ -161,13 +161,38 @@ struct Served {
     /// hands over once the engine is composed.
     browser: OnceLock<Arc<dyn BrowserPages>>,
     /// The light-browser tier's Lightpanda build, prepared at its first
-    /// run (ADR 0020).
+    /// run (ADR 0020), and one running `lightpanda serve` per Session (issue
+    /// 1653).
     light: LightBrowser,
+    /// Live Lightpanda CDP pages open in `goodfetch-page` (issue 1653),
+    /// guarded here so `Layout` and `Gesture` calls escalate or return
+    /// `browser_required` and `page.request` runs through the Session's HTTP
+    /// transport without opening a second target in Lightpanda.
+    light_pages: Mutex<BTreeMap<PageId, LightPage>>,
     /// What every Run's HTTP tier sends its hops with in place of reqwest:
     /// the fetch tiers' test seam (ADR 0129's primitive), which a
     /// benchmark fills with pages served from memory (ADR 0134); `None` in
     /// every Product.
     transport: Option<Arc<dyn Transport>>,
+}
+
+pub(super) struct LightPage {
+    pub(super) choice: TierChoice,
+    pub(super) escalated: Option<&'static str>,
+    pub(super) http: HttpTier,
+    pub(super) hand_over: Arc<HandOver>,
+    pub(super) bodies: BTreeMap<String, BodyHandle>,
+    pub(super) requests: u64,
+    session: Arc<LightSession>,
+    /// Held until `close_light` finishes closing the target in Lightpanda.
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// The `goodfetch-page` Session ID backing a crawl pool Session's Lightpanda
+/// server, kept distinct from the pool Session's Chromium Session ID so both
+/// can coexist during sampling and escalation.
+fn light_session_id(pooled: &SessionId) -> SessionId {
+    SessionId(format!("{}.light", pooled.0))
 }
 
 #[derive(Default)]
@@ -1538,39 +1563,69 @@ impl FetchTiers {
         Ok(page_id)
     }
 
-    /// Loads `request`'s URL on the `light_browser` tier for `run`:
-    /// Lightpanda, out of process, its build prepared in the Browser cache
-    /// of `home` at the tier's first run by the Product version
-    /// `pinned_by`, its requests sent only where `tier`, the Run's HTTP
-    /// tier, may connect (ADRs 0017 and 0020). It opens a page served from
-    /// the document the page's scripts left, whose calls are served as
-    /// `choice` says, and whose type its Label must take (ADR 0119).
+    /// Whether these fetch tiers serve from an in-memory [`Transport`]
+    /// fixture (benchmarks and in-memory tests) rather than the live network
+    /// and out-of-process Lightpanda.
+    #[must_use]
+    pub fn serves_in_memory(&self) -> bool {
+        self.served.transport.is_some()
+    }
+
+    /// Loads `request`'s URL on the `light_browser` tier from the in-memory
+    /// [`Transport`] fixture (for B1's `light_browser` counts cell, issue
+    /// 936/1653), serving the page through [`Self::open_served`]'s one-analysis
+    /// path without starting Lightpanda or opening a socket.
     ///
     /// # Errors
     ///
-    /// [`Stop::Failed`] with the Browser cache's Error codes or
-    /// `navigation_failed`; [`Stop::Skipped`] with `content_type` for a
-    /// type its Label does not take. [`Stop::Failed`], before anything is
-    /// sent, for a request Lightpanda cannot send (no `GET`, or a body):
-    /// with `browser_required` where `fetch.tier` forces the tier, else
-    /// with `attempt_ended`, which the attempt never meets, since it sends
-    /// such a request to the browser first (issue 2471).
+    /// As [`Self::serve`]'s.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future kills Lightpanda and opens no page.
-    pub async fn light(
+    /// Dropping the future opens no page.
+    pub async fn light_in_memory(
         &self,
         tier: &HttpTier,
         run: &Arc<BrowserRun>,
         request: &CrawlRequest,
+        requester: &Requester<'_>,
+        choice: &TierChoice,
+        hand_over: &Arc<HandOver>,
+    ) -> Result<PageId, Unfollowed> {
+        self.serve(tier, run, request, requester, choice, hand_over)
+            .await
+    }
+
+    /// Opens a live Lightpanda CDP page (`lightpanda serve`, one process per
+    /// Session) for `request` through `goodfetch-cdp` and `goodfetch-page`'s
+    /// driver and interception (issue 1653).
+    ///
+    /// # Errors
+    ///
+    /// The Browser cache's Error codes, `navigation_failed`,
+    /// `certificate_invalid`, `certificate_changed`, a client-certificate
+    /// error when the bridge refuses upstream TLS (issue 1657), or
+    /// `goodfetch-page`'s navigation errors.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future releases the page slot and opens no guarded light
+    /// page.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors FetchTiers::light + browser_opening inputs for one cohesive entry point"
+    )]
+    pub async fn open_light(
+        &self,
+        tier: &HttpTier,
+        run: &Arc<BrowserRun>,
+        pooled: &PooledSession,
+        request: &CrawlRequest,
         choice: &TierChoice,
         hand_over: &Arc<HandOver>,
         (home, pinned_by): (&Home, &PinnedBy),
-    ) -> Result<PageId, Stop> {
-        // Lightpanda sends a bodiless `GET` alone; under `auto` the attempt
-        // sends any other request (including before-request Hook secret
-        // headers) to the browser before it comes here.
+        context: &CallContext,
+    ) -> Result<(PageId, Navigated), CallError> {
         let unsent = crate::light_browser::unsent(request).or_else(|| {
             (!hand_over.secret_headers.is_empty()).then_some(crate::light_browser::HEADERS_CALL)
         });
@@ -1581,85 +1636,121 @@ impl FetchTiers {
                     Unserved::Escalated(error) | Unserved::Refused(error) => error,
                 },
             };
-            return Err(Stop::failed(error));
+            return Err(error);
         }
         let prepared = self
             .served
             .light
             .prepared(&run.identity, home, pinned_by)
-            .await
-            .map_err(Stop::failed)?;
-        let rendered = crate::light_browser::render(
-            &run.identity,
-            &prepared.executable,
-            &request.url,
-            (tier.bridge_upstream.clone(), &tier.bounds.limits),
-        )
-        .await
-        .map_err(Stop::failed)?;
-        let header = rendered
-            .headers
-            .iter()
-            .find(|(name, _)| name == "content-type")
-            .map(|(_, value)| value.clone());
-        let (essence, _) = typed(
-            header.as_deref(),
-            rendered.html.as_bytes(),
-            rendered.url.path(),
-        );
-        if !hand_over.content_types.accepts(&essence) {
-            return Err(Stop::Skipped(Skip {
-                reason: SkipReason::ContentType,
-                message: format!(
-                    "`{}` answered `{essence}`, which its Label's `crawl.content_types` does not list.",
-                    rendered.url
-                ),
-            }));
-        }
-        // The document is the one its scripts left, serialized as UTF-8:
-        // Lightpanda decoded what the site sent.
-        let mut headers: crate::headers::Headers = rendered
-            .headers
-            .into_iter()
-            .filter(|(name, _)| !name.eq_ignore_ascii_case("content-type"))
-            .collect();
-        if is_document(&essence) {
-            headers.push("content-type", format!("{essence}; charset=utf-8"));
-        } else if let Some(header) = header {
-            headers.push("content-type", header);
-        }
-        let fetched = crate::driver::Fetched {
-            url: rendered.url,
-            status: rendered.status,
-            headers,
-            body: rendered.html.into_bytes().into(),
-            unaccepted: None,
-            certificate_exception: rendered.certificate_exception,
-            origin: None,
-            forwarded: false,
-            text: None,
-            pass: None,
+            .await?;
+        let session = self
+            .served
+            .light
+            .session(
+                &run.identity,
+                &pooled.id,
+                &prepared.executable,
+                tier.bridge_upstream.clone(),
+            )
+            .await?;
+        let permit = session.acquire_page().await;
+        // Clear any TLS failure left over from a prior failed navigation on
+        // this Session before starting a new navigation.
+        let _ = session.tls_failure();
+        let light_pooled = PooledSession {
+            id: light_session_id(&pooled.id),
+            source: Some(None),
+            address_ordinal: pooled.address_ordinal,
+            proxy_kind: pooled.proxy_kind,
+            place: pooled.place.clone(),
+            local_cdp: Some(session.ws_url().to_owned()),
         };
-        // Lightpanda follows its redirects itself: the chain records none.
-        let followed = Followed {
-            fetched,
-            read: None,
-            redirects: Vec::new(),
+        let opened = self
+            .browser_opening(hand_over, &light_pooled, request, context, false, false)
+            .await;
+        match opened {
+            Ok((page_id, navigated)) => {
+                lock(&self.served.light_pages).insert(
+                    page_id.clone(),
+                    LightPage {
+                        choice: choice.clone(),
+                        escalated: None,
+                        http: tier.clone(),
+                        hand_over: Arc::clone(hand_over),
+                        bodies: BTreeMap::new(),
+                        requests: 0,
+                        session,
+                        _permit: permit,
+                    },
+                );
+                Ok((page_id, navigated))
+            }
+            Err(error) => {
+                if let Some(tls_failure) = session.tls_failure() {
+                    return Err(tls_failure.error(&request.url));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The first call that escalated the live `light_browser` page `page_id`
+    /// under `auto`, if any.
+    pub fn light_escalated(&self, page_id: &PageId) -> Option<&'static str> {
+        lock(&self.served.light_pages)
+            .get(page_id)
+            .and_then(|page| page.escalated)
+    }
+
+    /// The invalid-certificate exception the light-browser bridge recorded
+    /// for `url`'s host on `page_id`, if any (issue 1657).
+    pub fn light_exception(&self, page_id: &PageId, url: &str) -> Option<CertificateExceptionMark> {
+        let parsed = Url::parse(url).ok()?;
+        if parsed.scheme() != "https" {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        let pages = lock(&self.served.light_pages);
+        let page = pages.get(page_id)?;
+        page.session.exception(host).as_ref().map(mark)
+    }
+
+    /// Closes the live `light_browser` page `page_id` in Lightpanda and
+    /// releases its Session's single open-page slot.
+    pub async fn close_light(&self, page_id: &PageId) {
+        let held = lock(&self.served.light_pages).remove(page_id);
+        self.close_browser(page_id).await;
+        drop(held);
+    }
+
+    /// Whether `page_id` is a live `light_browser` page and records `call`
+    /// as its escalation under `auto` or returns `browser_required` when
+    /// forced.
+    pub(super) fn unserved_light(&self, page_id: &PageId, call: &'static str) -> CallError {
+        let mut pages = lock(&self.served.light_pages);
+        let Some(page) = pages.get_mut(page_id) else {
+            return CallError::new(
+                &goodfetch_protocol::connection::CLOSED,
+                format!("the page `{}` is closed", page_id.0),
+                &serde_json::json!({ "page_id": page_id }),
+            );
         };
-        let ahead = self.read_ahead(run, hand_over).await;
-        self.open_served(
-            tier,
-            run,
-            choice,
-            followed,
-            (hand_over, None, ahead, cached::DeferredStores::default()),
-        )
-        .await
+        let first = page.escalated.unwrap_or(call);
+        match unserved(&page.choice, first, false) {
+            Unserved::Escalated(error) => {
+                if page.escalated.is_none() {
+                    page.escalated = Some(first);
+                }
+                error
+            }
+            Unserved::Refused(error) => error,
+        }
     }
 
     /// Whether a Run's resolved `settings` let its crawl take the
     /// `light_browser` tier: `fetch.light_browser` is on, and this platform
-    /// has a pinned Lightpanda build (ADR 0020).
+    /// has a pinned Lightpanda build (ADR 0020), or the tiers serve from an
+    /// in-memory fixture.
     pub fn light_allowed(settings: &Resolved) -> bool {
         settings.get::<bool>(&FETCH_LIGHT_BROWSER) && crate::light_browser::pinned_here().is_some()
     }
@@ -2305,12 +2396,17 @@ impl FetchTiers {
         locator: &goodfetch_protocol::page::Locator,
         context: &CallContext,
     ) -> Result<DiscoveredByClicking, CallError> {
-        let is_document_tier = lock(&self.served.pages).open.contains_key(&locator.page_id);
-        if is_document_tier {
+        if lock(&self.served.pages).open.contains_key(&locator.page_id) {
             return Err(self.unserved(
                 &locator.page_id,
                 goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS.name,
                 false,
+            ));
+        }
+        if lock(&self.served.light_pages).contains_key(&locator.page_id) {
+            return Err(self.unserved_light(
+                &locator.page_id,
+                goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS.name,
             ));
         }
         let Some(pages) = self.served.browser.get() else {
@@ -2446,10 +2542,17 @@ impl FetchTiers {
         pooled: &SessionId,
         context: &CallContext,
     ) -> Result<(), CallError> {
-        match self.served.browser.get() {
-            Some(pages) => pages.retire(run_id, pooled, context).await,
+        let light_id = light_session_id(pooled);
+        let result = match self.served.browser.get() {
+            Some(pages) => {
+                let first = pages.retire(run_id, pooled, context).await;
+                let _ = pages.retire(run_id, &light_id, context).await;
+                first
+            }
             None => Ok(()),
-        }
+        };
+        self.served.light.retire(run_id, pooled);
+        result
     }
 
     /// The type of the browser page `page_id`'s crawl request's own
@@ -2502,9 +2605,11 @@ impl FetchTiers {
     /// Dropping the future may leave the page open, until its Run ends.
     pub async fn close_browser(&self, page_id: &PageId) {
         lock(&self.served.pages).browser.remove(page_id);
+        let held_light = lock(&self.served.light_pages).remove(page_id);
         if let Some(pages) = self.served.browser.get() {
             pages.close(page_id).await;
         }
+        drop(held_light);
     }
 
     /// The served page `page_id`, while it is open.

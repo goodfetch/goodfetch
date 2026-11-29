@@ -598,6 +598,12 @@ pub struct PooledSession {
     /// The browser-page place the pool's draw took for its first page
     /// (#2178), which that page takes instead of waiting for a second one.
     pub place: HeldPlace,
+    /// An engine-managed loopback CDP WebSocket URL (such as `lightpanda
+    /// serve` for the `light_browser` tier, issue 1653): when set, the
+    /// Session connects to this local CDP server through `goodfetch-cdp` and
+    /// `goodfetch-page`'s driver and interception without launching Chrome or
+    /// opening a Chromium egress relay.
+    pub local_cdp: Option<String>,
 }
 
 /// A browser-page place a crawl took from its Run's share of the Resource

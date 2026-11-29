@@ -1202,3 +1202,70 @@ fn the_auto_tier_cell_chooses_tiers_in_memory_and_sees_a_planted_transaction() {
         "planted F2.transactions ({planted_transactions}) did not exceed unplanted ({transactions}) by at least {pages}"
     );
 }
+
+/// B1's `light_browser` cell (issues 936 and 1653): serves each page from its
+/// document on `fetch.tier: light_browser` (`fetch.light_browser: true`)
+/// through the handler that runs served waits and reads its heading from the
+/// page's one analysis, holding `F1.parses` to 1 per page and
+/// `F1.selector_compilations` to 1 across the crawl (0.077 per page).
+#[test]
+fn the_light_browser_cell_keeps_parses_and_selector_compilations_from_its_document() {
+    let run_crawl = |plant_row: Option<Row>| {
+        let env = TestEnv::new();
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let started = Arc::new(std::sync::OnceLock::new());
+        let inner = plant_row.and_then(|row| page_analysis_plant(row, &work));
+        let plant: Plant = {
+            let (work, started) = (work.clone(), Arc::clone(&started));
+            Arc::new(move |head: &str| {
+                started.get_or_init(|| work.read(Row::PageSelectorCompilations));
+                if let Some(inner) = &inner {
+                    inner(head);
+                }
+            })
+        };
+        let mut settings = Map::new();
+        settings.insert(
+            "fetch".to_owned(),
+            json!({ "tier": "light_browser", "light_browser": true }),
+        );
+        let crawled = crawl_with(
+            env.home(),
+            env.start_time(),
+            env.seed(),
+            Options {
+                metrics,
+                settings,
+                plant: Some(plant),
+                fields: Map::new(),
+                handler: Some(Handler::Waits),
+                robots_txt: true,
+                ..Options::default()
+            },
+        );
+        let compilations_from_first_page =
+            work.read(Row::PageSelectorCompilations) - started.get().copied().unwrap_or(0);
+        (
+            crawled,
+            work.read(Row::PageParses),
+            compilations_from_first_page,
+        )
+    };
+
+    let (crawled, parses, compilations) = run_crawl(None);
+    let pages = u64::try_from(PAGES.len() + 1).unwrap();
+    assert_eq!(crawled.attempts, pages);
+    assert_eq!(crawled.body_bytes, body_bytes());
+    assert_eq!(
+        parses, pages,
+        "F1.parses on light_browser must stay at 1 per page"
+    );
+    assert_eq!(
+        compilations, 1,
+        "F1.selector_compilations on light_browser ({compilations} / {pages}) must compile once for the crawl (0.077)"
+    );
+
+    let (_, _, planted_compilations) = run_crawl(Some(Row::PageSelectorCompilations));
+    assert_eq!(planted_compilations - compilations, pages);
+}

@@ -206,12 +206,13 @@ fn a_label_whose_sample_matches_chromes_runs_on_lightpanda_and_one_that_differs_
     );
 }
 
-/// A call the light-browser tier cannot serve exactly, `page.evaluate`, a
-/// script of the handler's, escalates its request to the browser under
-/// `auto`, where it is served; under a forced `light_browser`, a gesture
-/// fails with `browser_required` naming `fetch.tier` and the call, and
-/// nothing escalates (ADR 0093). Under `auto`, its HTTP leaves from the
-/// browser (`fetch.http_from: browser`).
+/// A call the light-browser tier cannot serve exactly, `locator.click`, a
+/// gesture, escalates its request to the browser under `auto`, where it is
+/// served; under a forced `light_browser`, `page.evaluate` is served live
+/// without `browser_required` (issue 1653), while `locator.click` fails with
+/// `browser_required` naming `fetch.tier` and the call, and nothing
+/// escalates (ADR 0093). Under `auto`, its HTTP leaves from the browser
+/// (`fetch.http_from: browser`).
 ///
 /// Covers: story:5-120, story:5-115, error:browser_required, operation:page.evaluate, operation:locator.click
 #[test]
@@ -224,7 +225,7 @@ fn a_call_the_light_browser_cannot_serve_escalates_under_auto_and_fails_when_for
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
 
-    let mut evaluated = Vec::new();
+    let mut auto_clicks = Vec::new();
     let learned = crawl_declaring(
         &mut engine,
         "light-auto",
@@ -250,15 +251,14 @@ fn a_call_the_light_browser_cannot_serve_escalates_under_auto_and_fails_when_for
                 .ends_with("/blog/4")
             {
                 let reply = inside.call(
-                    "page.evaluate",
-                    &json!({ "page_id": handle["page_id"], "function": "() => document.querySelectorAll('li.item').length" }),
+                    "locator.click",
+                    &json!({ "locator": { "page_id": handle["page_id"], "selector": "h1" } }),
                 );
-                evaluated.push((
+                auto_clicks.push((
                     handle["tier"].clone(),
-                    reply.get("error").map_or_else(
-                        || reply["result"].clone(),
-                        |error| error["data"]["code"].clone(),
-                    ),
+                    reply
+                        .get("error")
+                        .map_or_else(|| json!("served"), |error| error["data"]["code"].clone()),
                 ));
                 if reply.get("error").is_some() {
                     return json!({ "error": reply["error"] });
@@ -268,7 +268,7 @@ fn a_call_the_light_browser_cannot_serve_escalates_under_auto_and_fails_when_for
         },
     );
 
-    let mut clicked = Vec::new();
+    let mut forced_calls = Vec::new();
     let forced = crawl_declaring(
         &mut engine,
         "light-forced",
@@ -279,16 +279,19 @@ fn a_call_the_light_browser_cannot_serve_escalates_under_auto_and_fails_when_for
             &json!({ "fetch": { "tier": "light_browser", "light_browser": true } }),
         ),
         &mut |inside, handle| {
-            let html = raw_html(inside, handle);
-            let reply = inside.call(
+            let eval = inside.call(
+                "page.evaluate",
+                &json!({ "page_id": handle["page_id"], "function": "() => document.querySelectorAll('li.item').length" }),
+            );
+            let click = inside.call(
                 "locator.click",
                 &json!({ "locator": { "page_id": handle["page_id"], "selector": "li.item" } }),
             );
-            clicked.push((
+            forced_calls.push((
                 handle["tier"].clone(),
-                texts(&html, "<li class=\"item\">").len(),
-                reply["error"]["data"]["code"].clone(),
-                reply["error"]["data"]["call"].clone(),
+                eval["result"]["value"].clone(),
+                click["error"]["data"]["code"].clone(),
+                click["error"]["data"]["call"].clone(),
             ));
             json!({ "result": { "records": [] } })
         },
@@ -300,25 +303,25 @@ fn a_call_the_light_browser_cannot_serve_escalates_under_auto_and_fails_when_for
         (
             &learned["result"]["lifecycle"],
             learned_lines[9..].to_vec(),
-            evaluated.len(),
-            evaluated.last().cloned(),
+            auto_clicks.len(),
+            auto_clicks.last().cloned(),
             &forced["result"]["lifecycle"],
             chosen(&env, "light-forced", &["listing"]),
-            clicked,
+            forced_calls,
         ),
         (
             &json!("finished"),
             vec![
                 "listing light_browser compared".to_owned(),
-                "listing browser escalation page.evaluate".to_owned(),
+                "listing browser escalation locator.click".to_owned(),
             ],
             2,
-            Some((json!("browser"), json!({ "value": 3 }))),
+            Some((json!("browser"), json!("served"))),
             &json!("finished"),
             vec!["listing light_browser forced".to_owned()],
             vec![(
                 json!("light_browser"),
-                3,
+                json!(3),
                 json!("browser_required"),
                 json!("locator.click")
             )],
@@ -634,22 +637,22 @@ fn under_a_forced_light_browser_each_row_is_served_as_the_table_says_or_refused(
     let expected_seen = ByRow::from([
         ("formats".to_owned(), light(json!("found"))),
         ("rendered".to_owned(), light(json!(3))),
-        ("absent".to_owned(), light(json!("browser_required"))),
-        ("response".to_owned(), light(json!("browser_required"))),
-        ("script".to_owned(), light(json!("browser_required"))),
+        ("absent".to_owned(), light(json!("deadline_exceeded"))),
+        ("response".to_owned(), light(json!("deadline_exceeded"))),
+        ("script".to_owned(), light(json!(3))),
         ("click".to_owned(), light(json!("browser_required"))),
-        ("goto".to_owned(), light(json!("browser_required"))),
+        ("goto".to_owned(), light(json!(200))),
         ("request".to_owned(), light(json!(200))),
         ("close".to_owned(), light(json!("served"))),
     ]);
     let mut expected_ended = vec![
         json!(["/blog/11", "succeeded", null, 1]),
         json!(["/blog/12", "succeeded", null, 1]),
-        json!(["/blog/13", "failed", "browser_required", 1]),
-        json!(["/blog/14", "failed", "browser_required", 1]),
-        json!(["/blog/15", "failed", "browser_required", 1]),
+        json!(["/blog/13", "succeeded", null, 1]),
+        json!(["/blog/14", "succeeded", null, 1]),
+        json!(["/blog/15", "succeeded", null, 1]),
         json!(["/blog/16", "failed", "browser_required", 1]),
-        json!(["/blog/17", "failed", "browser_required", 1]),
+        json!(["/blog/17", "succeeded", null, 1]),
         json!(["/blog/18", "succeeded", null, 1]),
         json!(["/blog/19", "succeeded", null, 1]),
     ];
@@ -700,11 +703,11 @@ fn under_auto_a_call_the_light_browser_cannot_serve_escalates_its_request_once()
     let expected_seen = ByRow::from([
         ("formats".to_owned(), light(json!("found"))),
         ("rendered".to_owned(), light(json!(3))),
-        ("absent".to_owned(), escalated(json!("deadline_exceeded"))),
-        ("response".to_owned(), escalated(json!("deadline_exceeded"))),
-        ("script".to_owned(), escalated(json!(3))),
+        ("absent".to_owned(), light(json!("deadline_exceeded"))),
+        ("response".to_owned(), light(json!("deadline_exceeded"))),
+        ("script".to_owned(), light(json!(3))),
         ("click".to_owned(), escalated(json!("served"))),
-        ("goto".to_owned(), escalated(json!(200))),
+        ("goto".to_owned(), light(json!(200))),
         ("request".to_owned(), light(json!(200))),
         ("close".to_owned(), light(json!("served"))),
     ]);
@@ -712,15 +715,11 @@ fn under_auto_a_call_the_light_browser_cannot_serve_escalates_its_request_once()
         "listing light_browser compared",
         "listing light_browser compared",
         "listing light_browser compared",
-        "listing browser escalation locator.wait_for",
         "listing light_browser compared",
-        "listing browser escalation page.wait_for_response",
         "listing light_browser compared",
-        "listing browser escalation page.evaluate",
         "listing light_browser compared",
         "listing browser escalation locator.click",
         "listing light_browser compared",
-        "listing browser escalation page.goto",
         "listing light_browser compared",
         "listing light_browser compared",
     ]
@@ -1045,5 +1044,109 @@ fn the_light_browser_bridge_refuses_a_scripts_cross_host_fetch_while_serving_the
     assert!(
         result == "refused" || result == "status 403",
         "expected the script's cross-host fetch to be refused (got `{result}`, html={html})"
+    );
+}
+
+/// On a forced `light_browser` tier, `lightpanda serve` runs as a live CDP
+/// server (one process per Session, reused across its pages) through
+/// `goodfetch-cdp` and `goodfetch-page`: `page.evaluate`,
+/// `page.wait_for_function` and `page.reload` all answer without
+/// `browser_required` (issue 1653).
+///
+/// Covers: story:5-120, setting:fetch.light_browser, operation:page.evaluate, operation:page.wait_for_function, operation:page.reload
+#[test]
+fn a_forced_light_browser_serves_evaluate_wait_for_function_and_reload_on_one_process_per_session()
+{
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let mut sessions = std::collections::BTreeSet::new();
+    let mut summary = Vec::new();
+    let report = crawl_declaring(
+        &mut engine,
+        "light-live-cdp",
+        &seeds(
+            &proving_ground,
+            &[("/blog/1", "listing"), ("/blog/2", "listing")],
+        ),
+        &json!({ "listing": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "light_browser", "light_browser": true },
+                "politeness": { "domain": { "delay": 0, "concurrency": 1 } },
+            }),
+        ),
+        &mut |inside, handle| {
+            let page_id = &handle["page_id"];
+            let eval_before = inside.call(
+                "page.evaluate",
+                &json!({
+                    "page_id": page_id,
+                    "function": "() => { window.__light_marker = 'set'; return document.querySelectorAll('li.item').length; }",
+                }),
+            );
+            let waited = inside.call(
+                "page.wait_for_function",
+                &json!({ "page_id": page_id, "function": "() => window.__light_marker === 'set'" }),
+            );
+            let reloaded = inside.call("page.reload", &json!({ "page_id": page_id }));
+            let eval_after = inside.call(
+                "page.evaluate",
+                &json!({
+                    "page_id": page_id,
+                    "function": "() => ({ cleared: window.__light_marker === undefined, items: document.querySelectorAll('li.item').length })",
+                }),
+            );
+            sessions.insert(handle["session_id"].as_str().unwrap_or_default().to_owned());
+            summary.push((
+                path_of(handle["crawl_request"]["url"].as_str().unwrap()),
+                handle["tier"].clone(),
+                eval_before["result"]["value"].clone(),
+                waited["result"]["value"].clone(),
+                reloaded["result"]["response"]["status"].clone(),
+                eval_after["result"]["value"].clone(),
+            ));
+            json!({ "result": { "records": [] } })
+        },
+    );
+    let observations = proving_ground.observations().unwrap();
+    assert!(engine.finished());
+
+    let lightpanda_requests = observations["requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|request| {
+            matches!(request["target"].as_str(), Some("/blog/1" | "/blog/2"))
+                && serde_json::to_string(request)
+                    .unwrap()
+                    .contains("Lightpanda/")
+        })
+        .count();
+    let expected = |path: &str| {
+        (
+            path.to_owned(),
+            json!("light_browser"),
+            json!(3),
+            json!(true),
+            json!(200),
+            json!({ "cleared": true, "items": 3 }),
+        )
+    };
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            sessions.len(),
+            lightpanda_requests,
+            summary
+        ),
+        (
+            &json!("finished"),
+            1,
+            4,
+            vec![expected("/blog/1"), expected("/blog/2")]
+        )
     );
 }

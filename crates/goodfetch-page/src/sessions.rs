@@ -298,7 +298,6 @@ const POOL_BORROWED: Attributes = Attributes {
 };
 
 /// Who opens a Session no `run.new_session` call opens.
-#[derive(Clone, Copy)]
 enum Opener {
     /// The Run's first `run.new_page`: its default Session, kept in run
     /// state.
@@ -310,24 +309,32 @@ enum Opener {
     Pool {
         address_ordinal: Option<u64>,
         proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
+        local_cdp: Option<String>,
     },
 }
 
 impl Opener {
-    fn proxy_kind(self) -> Option<goodfetch_protocol::page::proxy::ProxyKind> {
+    fn proxy_kind(&self) -> Option<goodfetch_protocol::page::proxy::ProxyKind> {
         match self {
-            Self::Pool { proxy_kind, .. } => proxy_kind,
+            Self::Pool { proxy_kind, .. } => *proxy_kind,
             Self::Default => None,
         }
     }
 
-    fn address_ordinal(self, position: u32) -> u64 {
+    fn address_ordinal(&self, position: u32) -> u64 {
         match self {
             Self::Pool {
                 address_ordinal: Some(ordinal),
                 ..
-            } => ordinal,
+            } => *ordinal,
             Self::Default | Self::Pool { .. } => rotation_ordinal(position),
+        }
+    }
+
+    fn local_cdp(&self) -> Option<&str> {
+        match self {
+            Self::Pool { local_cdp, .. } => local_cdp.as_deref(),
+            Self::Default => None,
         }
     }
 }
@@ -853,19 +860,21 @@ impl Sessions {
         // A pool Session's relay binds the position its pool gave it, which
         // its HTTP requests leave from too (ADR 0044's #682 note).
         let address_ordinal = opener.address_ordinal(position);
+        let local_cdp = opener.local_cdp().map(str::to_owned);
         let relay = open_relay(
             (run, &owner),
             own,
             proxy.as_ref(),
-            borrowed.is_some(),
+            borrowed.is_some() || local_cdp.is_some(),
             &pool,
             address_ordinal,
             context,
         )
         .await?;
-        let seat = match borrowed {
-            Some(cdp_url) => pool.borrowed_seat(cdp_url.clone(), TaskStarter::clone(&owner)),
-            None => pool.seat(
+        let seat = match (borrowed, local_cdp) {
+            (Some(cdp_url), _) => pool.borrowed_seat(cdp_url.clone(), TaskStarter::clone(&owner)),
+            (None, Some(ws_url)) => pool.local_cdp_seat(ws_url, TaskStarter::clone(&owner)),
+            (None, None) => pool.seat(
                 placement(run, own, fingerprint.as_ref()),
                 egress(proxy.as_ref(), relay.as_ref()),
                 emulation.clone(),
@@ -882,7 +891,7 @@ impl Sessions {
             )
             .await?;
         }
-        let attributes = match (opener, borrowed.is_some()) {
+        let attributes = match (&opener, borrowed.is_some()) {
             (Opener::Default, false) => FRESH,
             (Opener::Default, true) => BORROWED,
             (Opener::Pool { .. }, false) => POOL,
@@ -1072,10 +1081,6 @@ impl Sessions {
                 .entry(pooled.id.clone())
                 .or_default(),
         );
-        let opener = Opener::Pool {
-            address_ordinal: pooled.address_ordinal,
-            proxy_kind: pooled.proxy_kind,
-        };
         let position = *cell
             .get_or_try_init(|| {
                 self.open_held_with_settings(
@@ -1083,7 +1088,11 @@ impl Sessions {
                     borrowed.as_ref(),
                     (&identity, &emulation),
                     &own,
-                    opener,
+                    Opener::Pool {
+                        address_ordinal: pooled.address_ordinal,
+                        proxy_kind: pooled.proxy_kind,
+                        local_cdp: pooled.local_cdp.clone(),
+                    },
                     context,
                 )
             })

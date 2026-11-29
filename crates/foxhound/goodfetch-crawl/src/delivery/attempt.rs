@@ -1332,6 +1332,21 @@ impl On<'_> {
         http: &HttpTier,
         sample: &ForcedSample,
     ) -> (Answer, Option<(ForcedSample, ForcedOutcome)>, bool) {
+        // A forced `light_browser` request that Lightpanda cannot send
+        // (non-GET method, body, or custom headers) must fail with
+        // `browser_required` before sending anything to the site (issue 2471).
+        if sample.choice.tier == FetchTier::LightBrowser
+            && light_browser_unsent(&self.leased.crawl_request).is_some()
+        {
+            let (sender, sent_on) = match self.sent_from(tiering, http) {
+                Ok(sender) => sender,
+                Err(answer) => return (answer, None, false),
+            };
+            let answer = sender
+                .http(tiering, sent_on, (served_as(&sample.choice), None, false))
+                .await;
+            return (answer, None, tiering.transport.is_some());
+        }
         if let Err(answer) = self.check_browser_start().await {
             return (answer, None, false);
         }
@@ -1799,6 +1814,11 @@ impl On<'_> {
         (choice, plan, no_wall_test): (&TierChoice, Option<&ReplayPlan>, bool),
         how: Chosen,
     ) -> Result<HttpRun, Answer> {
+        if choice.tier == FetchTier::LightBrowser && !tiering.tiers.serves_in_memory() {
+            return self
+                .on_light(tiering, http, (choice, no_wall_test), how)
+                .await;
+        }
         let (run, leased) = (self.run, self.leased);
         let tiers = &tiering.tiers;
         let hand_over = self.hand_over;
@@ -1814,23 +1834,9 @@ impl On<'_> {
         // fetching.
         if choice.tier == FetchTier::LightBrowser && choice.forced.is_none() {
             let (effective, effective_hand_over) = self.effective_request(hand_over).await;
-            let unsent = light_browser_unsent(&effective).or_else(|| {
-                (!effective_hand_over.secret_headers.is_empty()).then_some("crawl_request.headers")
-            });
-            if let Some(call) = unsent {
-                let message = "Lightpanda cannot send headers added by before_request Hooks.";
-                if matches!(how, Chosen::Sample(_)) {
-                    return Err(Answer::failed(AttemptFailure::named(
-                        goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
-                        false,
-                        message.to_owned(),
-                    )));
-                }
-                return Ok(escalated_unhandled(
-                    goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
-                    message,
-                    call,
-                ));
+            if let Some(outcome) = light_browser_unsent_auto(&effective, &effective_hand_over, how)
+            {
+                return outcome;
             }
         }
         let (served, facts) = self
@@ -1911,6 +1917,123 @@ impl On<'_> {
             url,
             removed_fields,
             lesson,
+        })
+    }
+
+    /// One run of the attempt on a live Lightpanda CDP page (`lightpanda
+    /// serve`, one process per Session), driven through `goodfetch-cdp` and
+    /// `goodfetch-page`'s driver and interception (issue 1653).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mirrors browser_run's single linear sequence of hooks, open, provenance, handler, and close"
+    )]
+    async fn on_light(
+        &self,
+        tiering: &Tiering,
+        http: &HttpTier,
+        (choice, no_wall_test): (&TierChoice, bool),
+        how: Chosen,
+    ) -> Result<HttpRun, Answer> {
+        let (run, leased, lease) = (self.run, self.leased, self.lease);
+        let tiers = &tiering.tiers;
+        let http = &self.client(tiers, http);
+        if let Some(ended) = self.ended_in(before_fetch(true)).await {
+            return Err(ended);
+        }
+        let (request, hand_over) = self.effective_request(self.hand_over).await;
+        if choice.forced.is_none()
+            && let Some(outcome) = light_browser_unsent_auto(&request, &hand_over, how)
+        {
+            return outcome;
+        }
+        tokio::select! {
+            biased;
+            checked = async {
+                address_check(&run.identity, http, leased).await?;
+                if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
+                    self.site_preferences_judged(Request::CrawlRequest, &url)
+                        .await?;
+                }
+                Ok::<(), Unserved>(())
+            } => checked.map_err(|unserved| unserved.answer)?,
+            _ = lease.ended() => return Err(Answer::LeaseEnded),
+        }
+        let identity = self.context.identity();
+        let pinned_by = PinnedBy {
+            product: identity.product,
+            product_version: identity.product_version.clone(),
+        };
+        let handed_over = tiers.hand_over(Arc::clone(&hand_over));
+        let (page_id, navigated) = tokio::select! {
+            biased;
+            opened = tiers.open_light(
+                http,
+                &run.browser,
+                self.in_browser,
+                &request,
+                choice,
+                &hand_over,
+                (self.context.engine().home(), &pinned_by),
+                self.context,
+            ) => opened.map_err(|error| failed(&error))?,
+            _ = lease.ended() => return Err(Answer::LeaseEnded),
+        };
+        if let Some(refused) = refused_type(tiers, &page_id, &run.identity, leased).await {
+            return Err(refused);
+        }
+        let after = after_fetch(navigated.response.is_some(), true);
+        if let Some(ended) = self.ended_in(after).await {
+            tiers.close_light(&page_id).await;
+            return Err(ended);
+        }
+        let encoding = read_by_browser(tiers, &page_id, navigated.response.as_ref());
+        let document = navigated.response.clone().map(|response| Document {
+            response,
+            forwarded: false,
+        });
+        *self.document.lock().await = document;
+        let certificate_exception = navigated
+            .response
+            .as_ref()
+            .and_then(|response| tiers.light_exception(&page_id, &response.url));
+        let recorded = tier_provenance(choice, how);
+        record_tier(
+            &run.trace,
+            leased,
+            lease,
+            (recorded, no_wall_test),
+            encoding.clone(),
+            certificate_exception,
+            None,
+        )
+        .await;
+        self.in_flight
+            .lock()
+            .await
+            .went_on(run, &leased.crawl_request.id, InFlightPhase::Handling);
+        let url = navigated
+            .response
+            .as_ref()
+            .map(|response| response.url.clone());
+        let params = self.params(
+            Some(FetchTier::LightBrowser),
+            Some(page_id.clone()),
+            navigated.response,
+        );
+        let answer = self.page_ready(&params).await;
+        drop(handed_over);
+        let escalated = tiers.light_escalated(&page_id);
+        let ended_at = tiers.browser_ended_at(&page_id);
+        let sample_facts = tiers.browser_sample_facts(&page_id).await;
+        tiers.close_light(&page_id).await;
+        Ok(HttpRun {
+            answer,
+            escalated,
+            document: true,
+            encoding: encoding.map(|encoding| encoding.encoding),
+            url: ended_at.or(url),
+            removed_fields: sample_facts.removed_fields,
+            lesson: None,
         })
     }
 
@@ -2115,22 +2238,9 @@ impl On<'_> {
                         .await?;
                 }
                 let served: Result<PageId, Unfollowed> = if choice.tier == FetchTier::LightBrowser {
-                    let identity = self.context.identity();
-                    let pinned_by = PinnedBy {
-                        product: identity.product,
-                        product_version: identity.product_version.clone(),
-                    };
                     tiers
-                        .light(
-                            http,
-                            &run.browser,
-                            &request,
-                            choice,
-                            &hand_over,
-                            (self.context.engine().home(), &pinned_by),
-                        )
+                        .light_in_memory(http, &run.browser, &request, &requester, choice, &hand_over)
                         .await
-                        .map_err(Unfollowed::from)
                 } else {
                     tiers
                         .serve(http, &run.browser, &request, &requester, choice, &hand_over)
@@ -2641,6 +2751,30 @@ fn matches_browser(
 /// A run on the `http` tier that escalated at `call` before its handler
 /// ran, its answer failing with `code` and `message`, which the browser's
 /// run replaces.
+/// Under `auto`, escalates (or skips a light sample for) a request that
+/// Lightpanda cannot send (non-GET method, body, or custom/secret headers).
+fn light_browser_unsent_auto(
+    request: &goodfetch_protocol::foxhound::crawl::CrawlRequest,
+    hand_over: &HandOver,
+    how: Chosen,
+) -> Option<Result<HttpRun, Answer>> {
+    let call = light_browser_unsent(request)
+        .or_else(|| (!hand_over.secret_headers.is_empty()).then_some("crawl_request.headers"))?;
+    let message = "Lightpanda cannot send headers added by before_request Hooks.";
+    if matches!(how, Chosen::Sample(_)) {
+        return Some(Err(Answer::failed(AttemptFailure::named(
+            goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
+            false,
+            message.to_owned(),
+        ))));
+    }
+    Some(Ok(escalated_unhandled(
+        goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
+        message,
+        call,
+    )))
+}
+
 fn escalated_unhandled(code: &str, message: &str, call: &'static str) -> HttpRun {
     HttpRun {
         answer: Answer::failed(AttemptFailure::named(code, false, message.to_owned())),

@@ -203,6 +203,11 @@ pub(crate) struct Browser {
     /// from a crash; a Borrowed browser's ended connection is its quit
     /// (spec #594's decision 11).
     launched: bool,
+    /// Whether this connection is to an engine-managed local CDP WebSocket
+    /// server (Lightpanda, issue 1653), which does not host out-of-process
+    /// child targets or service workers and treats `Target.setAutoAttach`
+    /// globally without target filtering.
+    local_cdp: bool,
     /// Its own state, its owner's: its service workers, its popups, its
     /// hidden pages.
     state: Arc<BrowserState>,
@@ -276,6 +281,7 @@ impl Browser {
             process: None,
             closing: CancellationToken::new(),
             launched: false,
+            local_cdp: false,
             state: Arc::default(),
             root_fell_behind: CancellationToken::new(),
             request: None,
@@ -684,16 +690,28 @@ impl Connect for Behind {
     }
 
     fn borrowed(&self) -> bool {
-        matches!(self, Self::Borrowed(_))
+        match self {
+            Self::Launched(_) => false,
+            Self::Borrowed(browser) => browser.is_borrowed(),
+        }
     }
 }
 
-/// A Borrowed browser reached through its `cdp_url` (ADRs 0056 and 0115),
-/// connected to on its Session's opening: the engine holds its own
-/// connection, which ends with the Run, and never closes the browser.
+/// Which WebSocket CDP server a [`BorrowedBrowser`] connects to: an
+/// operator/user `cdp_url` (default context, never closed) or an
+/// engine-managed local server such as `lightpanda serve` (own context).
+enum WebSocketEndpoint {
+    Borrowed(CdpUrl),
+    Local(String),
+}
+
+/// A Borrowed browser reached through its `cdp_url` (ADRs 0056 and 0115), or
+/// an engine-managed loopback CDP WebSocket server (`lightpanda serve`,
+/// issue 1653), connected to on its Session's opening: the engine holds its
+/// own connection, which ends with the Run.
 pub(crate) struct BorrowedBrowser {
     run: Arc<BrowserRun>,
-    cdp_url: CdpUrl,
+    endpoint: WebSocketEndpoint,
     /// The browser's owner, beside its Run's Sessions (ADR 0146): it holds
     /// the engine's connection, the readers of the browser's own events and
     /// every task started for the browser, so its stop ends them all.
@@ -709,15 +727,29 @@ pub(crate) struct BorrowedBrowser {
 
 impl BorrowedBrowser {
     pub(crate) fn new(run: Arc<BrowserRun>, cdp_url: CdpUrl) -> Self {
+        Self::with_endpoint(run, WebSocketEndpoint::Borrowed(cdp_url))
+    }
+
+    /// Connects to an engine-managed loopback CDP WebSocket server (such as
+    /// `lightpanda serve`, issue 1653).
+    pub(crate) fn new_local(run: Arc<BrowserRun>, ws_url: String) -> Self {
+        Self::with_endpoint(run, WebSocketEndpoint::Local(ws_url))
+    }
+
+    fn with_endpoint(run: Arc<BrowserRun>, endpoint: WebSocketEndpoint) -> Self {
         let owner = run.identity.owner().child();
         Self {
             run,
-            cdp_url,
+            endpoint,
             owner,
             state: Arc::default(),
             exit: watch::channel(None).1,
             connected: OnceCell::new(),
         }
+    }
+
+    fn is_borrowed(&self) -> bool {
+        matches!(self.endpoint, WebSocketEndpoint::Borrowed(_))
     }
 
     /// The starting side of the browser's owner, whose tasks end with it.
@@ -756,8 +788,16 @@ impl Connect for BorrowedBrowser {
         self.connected
             .get_or_try_init(|| async {
                 let tasks = self.run.identity.starting_on(&self.owner);
-                let connection = borrowed::connect((&self.run, &tasks), &self.cdp_url).await?;
-                let address = self.cdp_url.address();
+                let (connection, address) = match &self.endpoint {
+                    WebSocketEndpoint::Borrowed(cdp_url) => (
+                        borrowed::connect((&self.run, &tasks), cdp_url).await?,
+                        cdp_url.address(),
+                    ),
+                    WebSocketEndpoint::Local(ws_url) => (
+                        borrowed::connect_local((&self.run, &tasks), ws_url).await?,
+                        ws_url.clone(),
+                    ),
+                };
                 let mut browser = Browser {
                     connection,
                     exit: self.exit.clone(),
@@ -767,6 +807,7 @@ impl Connect for BorrowedBrowser {
                     process: None,
                     closing: self.owner.child_token(),
                     launched: false,
+                    local_cdp: !self.is_borrowed(),
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
                     request: None,
@@ -779,7 +820,13 @@ impl Connect for BorrowedBrowser {
                     .send(None, &browser::GetVersionParams {}, &browser.launching())
                     .await?;
                 browser.product = Some(Arc::from(version.product));
-                service_workers::start(&browser, &tasks).await?;
+                // Local WebSocket endpoints (Lightpanda, issue 1653) do not
+                // host service workers and ignore `Target.setAutoAttach`'s
+                // target filter, which would auto-attach an extra session to
+                // every page target and siphon `Page.*`/`Network.*` events.
+                if self.is_borrowed() {
+                    service_workers::start(&browser, &tasks).await?;
+                }
                 Ok(browser)
             })
             .await
@@ -787,7 +834,7 @@ impl Connect for BorrowedBrowser {
     }
 
     fn borrowed(&self) -> bool {
-        true
+        self.is_borrowed()
     }
 }
 
@@ -944,6 +991,7 @@ impl Connect for LocalBrowser {
                     process: launched.process,
                     closing: attempt,
                     launched: true,
+                    local_cdp: false,
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
                     request: None,
@@ -1783,6 +1831,12 @@ impl PageDriver {
     /// The Counted work of the page's Run.
     pub(crate) fn work(&self) -> &CountedWork {
         &self.browser.work
+    }
+
+    /// Whether this page runs on an engine-managed local CDP WebSocket server
+    /// (Lightpanda, issue 1653) rather than Chromium.
+    pub(crate) fn is_local_cdp(&self) -> bool {
+        self.browser.local_cdp
     }
 
     /// Marks the start of a navigation the engine sends on the page, and

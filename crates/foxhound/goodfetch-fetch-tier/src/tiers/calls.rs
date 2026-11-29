@@ -108,23 +108,14 @@ pub(super) fn answer(
     operation: &'static str,
     params: ReadParams<'_>,
 ) -> Option<Served> {
+    match answer_light(tiers, page_id, operation, params) {
+        LightAnswer::Served(served) => return Some(served),
+        LightAnswer::Forward => return None,
+        LightAnswer::NotLight => {}
+    }
     let page = tiers.served_page(page_id)?;
-    if let Some(content_type) = &page.not_document
-        && Row::of(operation).is_some_and(Row::reads_document)
-    {
-        return Some(ready(Err(not_document(content_type, operation))));
-    }
-    if let Some(call) = page.escalated {
-        drop(page);
-        return Some(ready(Err(tiers.unserved(page_id, call, false))));
-    }
-    let forced = page.choice.forced.is_some();
-    match verdict(operation, page.choice.tier, forced) {
-        Some(Verdict::Serve(_)) => {}
-        Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
-            drop(page);
-            return Some(ready(Err(tiers.unserved(page_id, operation, false))));
-        }
+    if let Some(refused) = check_served_gate(tiers, page_id, &page, operation) {
+        return Some(refused);
     }
     match operation {
         name if name == PAGE_FORMATS.name => None,
@@ -515,6 +506,126 @@ pub(crate) fn matches(
     u64::try_from(tree.select_matcher(&matcher).length()).ok()
 }
 
+/// Checks whether `operation` on the document-served `page` must be refused or
+/// escalated before dispatching it.
+fn check_served_gate(
+    tiers: &FetchTiers,
+    page_id: &PageId,
+    page: &ServedPage,
+    operation: &'static str,
+) -> Option<Served> {
+    if let Some(content_type) = &page.not_document
+        && Row::of(operation).is_some_and(Row::reads_document)
+    {
+        return Some(ready(Err(not_document(content_type, operation))));
+    }
+    if let Some(call) = page.escalated {
+        return Some(ready(Err(tiers.unserved(page_id, call, false))));
+    }
+    let forced = page.choice.forced.is_some();
+    match verdict(operation, page.choice.tier, forced) {
+        Some(Verdict::Serve(_)) => None,
+        Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
+            Some(ready(Err(tiers.unserved(page_id, operation, false))))
+        }
+    }
+}
+
+/// How [`answer_light`] disposes of a call.
+enum LightAnswer {
+    /// `page_id` is not a live `light_browser` page.
+    NotLight,
+    /// `page_id` is a live `light_browser` page and `goodfetch-page` should
+    /// serve the call directly on Lightpanda's CDP session.
+    Forward,
+    /// `answer_light` answered, refused, or escalated the call itself.
+    Served(Served),
+}
+
+/// Handles calls on a live `light_browser` CDP page (`lightpanda serve`,
+/// issue 1653): returns [`LightAnswer::NotLight`] for pages that are not live
+/// light pages, [`LightAnswer::Forward`] to let `goodfetch-page` serve the
+/// call directly on Lightpanda's CDP session, or [`LightAnswer::Served`] when
+/// the call is refused/escalated (`Layout`, `Gesture`) or served via the
+/// Session's HTTP transport (`page.request` and its `response.body`, avoiding
+/// opening a second target in Lightpanda).
+fn answer_light(
+    tiers: &FetchTiers,
+    page_id: &PageId,
+    operation: &'static str,
+    params: ReadParams<'_>,
+) -> LightAnswer {
+    let (choice, escalated, http, hand_over, stored_body) = {
+        let pages = lock(&tiers.served.light_pages);
+        let Some(page) = pages.get(page_id) else {
+            return LightAnswer::NotLight;
+        };
+        let stored_body = if operation == RESPONSE_BODY.name {
+            read::<ResponseBodyParams>(params)
+                .and_then(|params| page.bodies.get(&params.request_id).cloned())
+        } else {
+            None
+        };
+        (
+            page.choice.clone(),
+            page.escalated,
+            page.http.clone(),
+            Arc::clone(&page.hand_over),
+            stored_body,
+        )
+    };
+    if let Some(call) = escalated {
+        return LightAnswer::Served(ready(Err(tiers.unserved_light(page_id, call))));
+    }
+    let forced = choice.forced.is_some();
+    match verdict(operation, choice.tier, forced) {
+        Some(Verdict::Serve(_)) => {}
+        Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
+            return LightAnswer::Served(ready(Err(tiers.unserved_light(page_id, operation))));
+        }
+    }
+    if operation == PAGE_REQUEST.name {
+        let Some(params) = read::<PageRequestParams>(params).cloned() else {
+            return LightAnswer::Forward;
+        };
+        let tiers = tiers.clone();
+        let page_id = page_id.clone();
+        return LightAnswer::Served(Box::pin(async move {
+            let run = Arc::clone(hand_over.run());
+            let fetched = sent_with(&run, &hand_over, &http, &params).await?;
+            let request_id = {
+                let mut pages = lock(&tiers.served.light_pages);
+                let Some(page) = pages.get_mut(&page_id) else {
+                    return Err(CallError::new(
+                        &CLOSED,
+                        format!("the page `{}` is closed", page_id.0),
+                        &serde_json::json!({ "page_id": page_id }),
+                    ));
+                };
+                page.requests += 1;
+                format!("light-request-{}", page.requests)
+            };
+            let stored = run
+                .files
+                .store_body(fetched.body)
+                .await
+                .map_err(|error| failed(fetched.url.as_str(), &error))?;
+            if let Some(page) = lock(&tiers.served.light_pages).get_mut(&page_id) {
+                page.bodies.insert(request_id.clone(), stored);
+            }
+            let response = page_response(&fetched.url, fetched.status, fetched.headers, request_id);
+            Ok(encoded(&response))
+        }));
+    }
+    if let Some(body) = stored_body {
+        return LightAnswer::Served(ready(Ok(encoded(&body))));
+    }
+    // Serve every other allowed row (`Read`, `Question`, `StateWait`,
+    // `NetworkWait`, `Script`, `Navigation`, `Lifecycle`, and network
+    // `response.body`) live on Lightpanda through `goodfetch-page`.
+    LightAnswer::Forward
+}
+
 /// `page.request` from the served page `page_id`, sent on its tier's HTTP
 /// transport through the navigation gate of the attempt the page belongs
 /// to, following up to its count of redirects as Fetch does, each hop
@@ -547,6 +658,15 @@ async fn request(
 /// whose AI-use signals refuse the Run's Purpose, and `attempt_ended` once
 /// the attempt's lease ended.
 async fn sent(page: &ServedPage, params: &PageRequestParams) -> Result<Fetched, CallError> {
+    sent_with(&page.document.run, &page.hand_over, &page.http, params).await
+}
+
+async fn sent_with(
+    run: &Arc<goodfetch_page::BrowserRun>,
+    hand_over: &Arc<HandOver>,
+    http: &super::HttpTier,
+    params: &PageRequestParams,
+) -> Result<Fetched, CallError> {
     let max_redirects = params.max_redirects.unwrap_or(MAX_REDIRECTS);
     if max_redirects > MAX_REDIRECTS {
         return Err(CallError::new(
@@ -564,8 +684,6 @@ async fn sent(page: &ServedPage, params: &PageRequestParams) -> Result<Fetched, 
             },
         ));
     }
-    let run = Arc::clone(&page.document.run);
-    let hand_over = &page.hand_over;
     let gate = Gate::new(Arc::clone(hand_over));
     let Asked {
         url,
@@ -604,9 +722,9 @@ async fn sent(page: &ServedPage, params: &PageRequestParams) -> Result<Fetched, 
             .sending(Some(hand_over.lease.as_ref()), PAGE_REQUEST.name)
             .await?;
         let fetched = fetch(
-            page.http.transport.as_ref(),
+            http.transport.as_ref(),
             &hop,
-            &page.http.bounds,
+            &http.bounds,
             &run.identity.clock(),
         )
         .await;

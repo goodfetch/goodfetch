@@ -1045,6 +1045,7 @@ impl RunState {
             address_ordinal: self.pool.address_ordinal(&session.id),
             proxy_kind: session.proxy_tier.kind(),
             place,
+            local_cdp: None,
         };
         let local = self.pool.local_addresses(&session.id);
         DrawnSession {

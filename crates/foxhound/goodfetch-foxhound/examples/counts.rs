@@ -761,6 +761,25 @@ fn auto_tier() -> Cell {
     }
 }
 
+/// The cell whose crawl serves each page from its document on `light_browser`
+/// (`fetch.tier: light_browser`, `fetch.light_browser: true`) through the
+/// handler that runs served waits on its heading, keeping `F1.parses` and
+/// `F1.selector_compilations` on B1 to the page's one analysis (issues 936
+/// and 1653).
+const LIGHT_BROWSER_CELL: &str = "light_browser";
+
+fn light_browser() -> Cell {
+    Cell {
+        name: LIGHT_BROWSER_CELL,
+        settings: json!({ "fetch": { "tier": "light_browser", "light_browser": true } }),
+        frontier: None,
+        removes: &[],
+        removes_syncs: false,
+        handler: true,
+        limit: false,
+    }
+}
+
 /// The cell [`ESCALATING_403_CELL`]: B1's fixture with a 403 that escalates
 /// across two configured `list` proxy kinds (`datacenter` -> `isp`) so
 /// `F2.transactions`, `F2.writer_reads` and `F2.prepares` are held across a
@@ -1160,6 +1179,7 @@ fn cells() -> Vec<Cell> {
         varying_parameter(),
         escalating_403(),
         auto_tier(),
+        light_browser(),
     ]));
     cells
 }

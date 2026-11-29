@@ -6,7 +6,7 @@ use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
 use rstest::rstest;
 
 use super::bridge::Head;
-use super::{Rendered, arguments, pins, rendered, unsent};
+use super::{pins, serve_arguments, unsent};
 
 /// What of a crawl request Lightpanda cannot send: its method when it
 /// is no `GET`, else a body with bytes; an empty body is no body, as the
@@ -98,47 +98,14 @@ fn each_platform_pins_its_release_executable_by_digest() {
     );
 }
 
-/// Lightpanda's report of a page it loaded reads as the document its
-/// scripts left, with the URL, status and headers of its answer.
+/// Lightpanda serves CDP on loopback and reaches the network only through the
+/// Session's loopback bridge, with telemetry off and TLS verified upstream by
+/// the bridge (issues 1653, 1657).
 #[test]
-fn a_report_reads_as_the_document_its_scripts_left() {
-    let report = br#"{"url":"http://tiers.test:8080/blog/1","http_status":200,"headers":[{"name":"Content-Type","value":"text/html"}],"dump":"html","content":"<html><body><li class=\"item\">a</li></body></html>","error":null,"page_status":{"js_errors":0}}"#;
-
+fn lightpanda_runs_serve_through_the_bridge() {
     assert_eq!(
-        rendered(report),
-        Ok(Rendered {
-            url: "http://tiers.test:8080/blog/1".parse().unwrap(),
-            status: 200,
-            headers: vec![("content-type".to_owned(), "text/html".to_owned())],
-            html: "<html><body><li class=\"item\">a</li></body></html>".to_owned(),
-            certificate_exception: None,
-        })
-    );
-}
-
-/// A report naming an error is no document, and names Lightpanda's error.
-#[test]
-fn a_failed_report_names_its_error() {
-    let error = rendered(
-        br#"{"url":"http://a.test/","http_status":null,"headers":[],"content":null,"error":"ConnectionRefused"}"#,
-    )
-    .unwrap_err();
-    assert!(error.starts_with("ConnectionRefused"), "{error}");
-}
-
-/// A report that does not read is no document.
-#[test]
-fn a_report_that_does_not_read_is_no_document() {
-    assert!(rendered(b"").is_err());
-}
-
-/// Lightpanda reaches the network only through the bridge, and waits for
-/// the page's network to go idle.
-#[test]
-fn lightpanda_runs_fetch_through_the_bridge() {
-    assert_eq!(
-        arguments("http://a.test/", "http://goodfetch:t@127.0.0.1:1").join(" "),
-        "fetch --json --dump html --log-level fatal --wait-until networkidle --wait-ms 10000 --terminate-ms 30000 --http-version 1.1 --insecure-disable-tls-host-verification --http-proxy http://goodfetch:t@127.0.0.1:1 http://a.test/"
+        serve_arguments(9222, "http://goodfetch:t@127.0.0.1:1").join(" "),
+        "serve --host 127.0.0.1 --port 9222 --log-level fatal --disable-metrics --http-version 1.1 --insecure-disable-tls-host-verification --http-proxy http://goodfetch:t@127.0.0.1:1"
     );
 }
 

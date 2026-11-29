@@ -1785,6 +1785,7 @@ fn pooled(name: &str) -> PooledSession {
         address_ordinal: None,
         proxy_kind: None,
         place: HeldPlace::default(),
+        local_cdp: None,
     }
 }
 

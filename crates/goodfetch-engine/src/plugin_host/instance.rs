@@ -1624,7 +1624,7 @@ impl Running {
     #[cfg(windows)]
     fn resolve_windows_broker_attestation(
         &self,
-        launcher: &Path,
+        launcher: &std::path::Path,
     ) -> Option<goodfetch_protocol::plugin::index::ProvenanceAttestation> {
         if let Some(attestation) = &self.hooks.windows_broker_attestation {
             return Some(attestation.clone());

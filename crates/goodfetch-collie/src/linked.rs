@@ -248,6 +248,25 @@ impl ConnectOptions {
         self
     }
 
+    /// Declares a Plugin-kind SDK handler named `name` under `kind` on this
+    /// connection (ADR 0104): sent in `hello.handlers` so Runs started by this
+    /// connection route calls for `(kind, name)` back to this Client.
+    ///
+    /// ```
+    /// use goodfetch_collie::ConnectOptions;
+    ///
+    /// let options = ConnectOptions::default().with_handler("extract", "custom");
+    /// assert!(format!("{options:?}").contains("custom"));
+    /// ```
+    #[must_use]
+    pub fn with_handler(mut self, kind: impl Into<String>, name: impl Into<String>) -> Self {
+        self.handlers
+            .entry(kind.into())
+            .or_default()
+            .insert(name.into());
+        self
+    }
+
     /// Declares that this program answers `caller:<name>` Secret references
     /// through [`crate::Collie::secret_requests`] (ADRs 0092 and 0104).
     /// Calling `secret_requests()` without declaring this fails with

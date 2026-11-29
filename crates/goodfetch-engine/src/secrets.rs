@@ -1399,7 +1399,16 @@ impl RunSecrets {
 
     /// Records `kind` by `origin` with `details` in the Audit log every
     /// resolution is recorded in.
-    pub(crate) async fn audit(
+    ///
+    /// # Errors
+    ///
+    /// When writing the entry to the Audit log fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before completion may still leave the audit entry
+    /// written once its blocking write has been dispatched.
+    pub async fn audit(
         &self,
         origin: &Origin,
         kind: &'static SharedTypeValue,

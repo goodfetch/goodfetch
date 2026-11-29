@@ -1,0 +1,2 @@
+{"type":"TRACE","trace":{"type":"ERROR","error":{"message":"connection refused"}}}
+{"type":"CONNECTION_STATUS","connectionStatus":{"status":"FAILED","message":"bad password"}}

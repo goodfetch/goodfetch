@@ -26,4 +26,9 @@ PluginSuites::new(&[
         product: Product::Collie,
         zstd_cases: include_bytes!("plugin-suites/secret.toml.zst"),
     },
+    EmbeddedPluginSuite {
+        kind: "sink",
+        product: Product::Foxhound,
+        zstd_cases: include_bytes!("plugin-suites/sink.toml.zst"),
+    },
 ])

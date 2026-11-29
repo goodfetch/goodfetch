@@ -525,6 +525,29 @@ pub const FETCH_BACKEND: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// The Fetch backend capabilities proved one at a time by the `fetch-backend`
+/// conformance suite (ADR 0033; spec #597, issue 1124).
+pub const FETCH_BACKEND_CAPABILITY_NAMES: &[&str] = &["http2", "proxies", "tls_impersonation"];
+
+fn no_capabilities() -> Value {
+    Value::Array(Vec::new())
+}
+
+/// `fetch.backend_capabilities` (ADR 0033; spec #597, issue 1124).
+pub const FETCH_BACKEND_CAPABILITIES: Setting = Setting {
+    name: "fetch.backend_capabilities",
+    description: "Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.",
+    kind: ValueKind::List(&ValueKind::Choice(FETCH_BACKEND_CAPABILITY_NAMES)),
+    default: no_capabilities,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// What `fetch.request` hands a Fetch backend Plugin or SDK handler: one HTTP
 /// hop to send after the engine's page-class and domain-policy checks (ADRs
 /// 0033, 0104 and 0129). Fields a newer engine adds are ignored by the
@@ -693,6 +716,7 @@ pub const ENTRIES: Entries = Entries {
         FETCH_LIGHT_BROWSER,
         FETCH_HTTP_FROM,
         FETCH_BACKEND,
+        FETCH_BACKEND_CAPABILITIES,
         FETCH_SAMPLE_COUNT,
         FETCH_SAMPLE_REFRESH_AFTER,
         FETCH_ENCODING,

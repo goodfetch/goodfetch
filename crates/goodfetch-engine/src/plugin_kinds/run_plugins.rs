@@ -164,6 +164,13 @@ pub struct RunPlugins {
     /// Process Plugins of kinds owned by other crates (ADR 0087), keyed by
     /// `(kind, plugin_name)`, each set once its instance started.
     other_kinds: crate::sync::AsyncMutex<BTreeMap<(PluginKindName, String), StartedKindCell>>,
+    /// Cached answers to [`Self::plugin_lacks_target_connections`], keyed by
+    /// `(kind, plugin_name)`. Every input (bundle manifest, index origin, and
+    /// the Run's `plugins` setting) is fixed for the Run; entries for a
+    /// revoked Plugin are removed in [`Self::stop_revoked`].
+    lacks_target_connections: crate::sync::AsyncMutex<
+        BTreeMap<(PluginKindName, String), Arc<tokio::sync::OnceCell<bool>>>,
+    >,
     /// The SDK handlers declared by the Connection that owns this Run (ADR
     /// 0104): only this Run's Connection's handlers are visible here.
     sdk_handlers: Option<SdkHandlers>,
@@ -221,6 +228,10 @@ impl RunPlugins {
                 owner.state_owner(),
             ),
             other_kinds: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
+            lacks_target_connections: crate::sync::AsyncMutex::owned(
+                BTreeMap::new(),
+                owner.state_owner(),
+            ),
             recorded_sdk_handlers: crate::sync::AsyncMutex::owned(
                 BTreeSet::new(),
                 owner.state_owner(),
@@ -321,6 +332,17 @@ impl RunPlugins {
     /// First-party Plugins, SDK handlers, Plugins that do not request
     /// `target_connections`, and Plugins that would fail admission or lookup
     /// return `false` so normal dispatch or refusal runs unchanged.
+    ///
+    /// The result is cached per `(kind, name)` for the Run because the bundle
+    /// manifest, index origin, and the Run's `plugins` setting are fixed for
+    /// the Run (ADR 0140); entries for a revoked Plugin are cleared by
+    /// [`Self::stop_revoked`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe. Calls naming one `(kind, name)` share one resolution cell;
+    /// dropping the future before resolution completes leaves the cell unset
+    /// so the next call resolves it.
     pub async fn plugin_lacks_target_connections(
         &self,
         name: &str,
@@ -332,6 +354,24 @@ impl RunPlugins {
         {
             return false;
         }
+        let cell = Arc::clone(
+            self.lacks_target_connections
+                .lock()
+                .await
+                .entry((*kind, name.to_owned()))
+                .or_default(),
+        );
+        *cell
+            .get_or_init(|| self.compute_lacks_target_connections(name, kind, settings))
+            .await
+    }
+
+    async fn compute_lacks_target_connections(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+    ) -> bool {
         let store = self.store.clone();
         let named = name.to_owned();
         let expected_kind = *kind;
@@ -736,6 +776,10 @@ impl RunPlugins {
             self.hooks.lock().await.remove(&name);
             self.notification_channels.lock().await.remove(&name);
             self.other_kinds
+                .lock()
+                .await
+                .retain(|(_, plugin_name), _| plugin_name != &name);
+            self.lacks_target_connections
                 .lock()
                 .await
                 .retain(|(_, plugin_name), _| plugin_name != &name);
@@ -1169,6 +1213,7 @@ impl RunPlugins {
         let entry = admitted(origin, resolved, &name, &installed, &unavailable_error)?;
         let network_level = installed.manifest.network_level;
         check_direct_approval(&name, network_level, origin, &entry)?;
+        check_unblocker_approval(&name, &installed.manifest, origin, &entry)?;
         let (confinement, confinement_missing, reduced_confinement) = self
             .check_confinement(&name, network_level, origin, &entry, probe)
             .await?;
@@ -1824,6 +1869,27 @@ fn check_direct_approval(
         return Err(StartError::Refused(permission_denied(
             name,
             Permission::Direct,
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a non-first-party `fetch` Plugin whose manifest requires
+/// [`Permission::Unblocker`] when Operator policy has not approved it
+/// (ADR 0033, issue 1108).
+fn check_unblocker_approval(
+    name: &str,
+    manifest: &PluginManifest,
+    origin: Origin,
+    entry: &PluginEntry,
+) -> Result<(), StartError> {
+    if origin != Origin::FirstParty
+        && Permission::needed_by(manifest).contains(&Permission::Unblocker)
+        && !entry.approved.covers(&Permission::Unblocker)
+    {
+        return Err(StartError::Refused(permission_denied(
+            name,
+            Permission::Unblocker,
         )));
     }
     Ok(())

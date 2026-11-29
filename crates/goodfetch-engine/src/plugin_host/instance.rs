@@ -100,7 +100,7 @@ use crate::executables;
 use crate::framing::{self, Frame, Framer, Incoming, MAX_MESSAGE_BYTES, decode};
 use crate::governor::{GovernedPlugin, Governor};
 use crate::lease::LeaseCheck;
-use crate::plugin_gate::{CALL_BACKS, OpenStreams, PluginFetch, admit_call_back};
+use crate::plugin_gate::{CALL_BACKS, OpenStreams, OpenTargets, PluginFetch, admit_call_back};
 use crate::sync::{Mutex, StateOwner};
 use crate::tasks::{TaskOwner, TaskStarter};
 use crate::transition::Refusal;
@@ -725,6 +725,7 @@ impl PluginInstance {
             max_concurrency,
             queued: VecDeque::new(),
             waiting: BTreeMap::new(),
+            open_targets: OpenTargets::new(state_owner.clone()),
             abandoned_set: BTreeSet::new(),
             abandoned_order: VecDeque::new(),
             hello_awaited: true,
@@ -1093,6 +1094,10 @@ struct Running {
     queued: VecDeque<Call>,
     /// Calls sent, by id, until answered or abandoned.
     waiting: BTreeMap<RequestId, Call>,
+    /// `fetch_target` origins of calls currently in `waiting`, shared with a
+    /// `proxy_tcp` generation's [`PluginProxy`] so proxied streams can reach
+    /// open fetch calls' targets (ADR 0033).
+    open_targets: OpenTargets,
     /// Ids of calls abandoned in flight whose late results are refused
     /// (`late_result`), bounded by [`MAX_ABANDONED`].
     abandoned_set: BTreeSet<RequestId>,
@@ -1148,6 +1153,7 @@ impl Running {
     ) {
         self.abandoned_set.clear();
         self.abandoned_order.clear();
+        self.open_targets.clear();
         self.hello_awaited = true;
         self.pending_pings.clear();
         self.missed_pings = 0;
@@ -1196,6 +1202,30 @@ impl Running {
         self.state = state;
         Ok(effect)
     }
+
+    /// Inserts an in-flight `call` into `waiting` and registers its
+    /// `fetch_target` origin (when present) for `proxy_tcp` authorization.
+    fn insert_waiting(&mut self, call: Call) {
+        if let Some(origin) = &call.fetch_target {
+            self.open_targets.enter(origin.clone());
+        }
+        self.waiting.insert(call.id.clone(), call);
+    }
+
+    /// Removes `id` from `waiting` and releases its `fetch_target` origin.
+    fn remove_waiting(&mut self, id: &RequestId) -> Option<Call> {
+        let call = self.waiting.remove(id)?;
+        if let Some(origin) = &call.fetch_target {
+            self.open_targets.leave(origin);
+        }
+        Some(call)
+    }
+
+    /// Takes every in-flight call out of `waiting` and clears all open targets.
+    fn take_waiting(&mut self) -> BTreeMap<RequestId, Call> {
+        self.open_targets.clear();
+        std::mem::take(&mut self.waiting)
+    }
 }
 
 /// Why a single process/peer generation exited.
@@ -1236,7 +1266,7 @@ impl Running {
         ping_missed: bool,
         reason: CallError,
     ) -> Option<CallError> {
-        let waiting = std::mem::take(&mut self.waiting);
+        let waiting = self.take_waiting();
         for call in waiting.into_values() {
             self.report_if_effect(&call);
             let _ = call
@@ -1401,7 +1431,7 @@ impl Running {
             self.forget_folder(folder).await;
         }
         let queued = std::mem::take(&mut self.queued);
-        let waiting = std::mem::take(&mut self.waiting);
+        let waiting = self.take_waiting();
         self.end(&final_reason, queued, waiting);
     }
 
@@ -1474,6 +1504,7 @@ impl Running {
                 self.config.manifest.name.clone(),
                 Arc::clone(&self.config.fetch),
                 self.config.fetch.stream_accountant(),
+                Some(self.open_targets.clone()),
             ) {
                 Ok((proxy, control_fd)) => {
                     let creds = proxy.credentials();
@@ -1522,6 +1553,7 @@ impl Running {
                 Arc::clone(&self.config.fetch),
                 self.config.fetch.stream_accountant(),
                 None,
+                Some(self.open_targets.clone()),
             )
             .await
             {
@@ -2091,7 +2123,7 @@ impl Running {
         let mut restart_reason = None;
         if let Some(position) = self.queued.iter().position(|call| call.id == cancel.id) {
             self.queued.remove(position);
-        } else if let Some(call) = self.waiting.remove(&cancel.id) {
+        } else if let Some(call) = self.remove_waiting(&cancel.id) {
             self.call_backs.answered(&cancel.id);
             self.mark_abandoned(cancel.id.clone());
             let line = wire::notification_line(
@@ -2571,7 +2603,7 @@ impl Running {
             }
             return None;
         }
-        let Some(call) = self.waiting.remove(&id) else {
+        let Some(call) = self.remove_waiting(&id) else {
             if self.take_abandoned(&id) {
                 let _ = self.apply(InstanceEvent::LateResult);
                 late_result(&id);
@@ -2687,10 +2719,11 @@ impl Running {
 
 /// Sends `call` to the Plugin and awaits its answer.
 impl Running {
-    async fn send_call<W: AsyncWrite + Unpin>(&mut self, stdin: &mut W, call: Call) {
+    async fn send_call<W: AsyncWrite + Unpin>(&mut self, stdin: &mut W, mut call: Call) {
         call.sent.store(true, Ordering::Release);
-        write(&self.stopping, stdin, &call.line).await;
-        self.waiting.insert(call.id.clone(), call);
+        let line = std::mem::take(&mut call.line);
+        self.insert_waiting(call);
+        write(&self.stopping, stdin, &line).await;
     }
 }
 

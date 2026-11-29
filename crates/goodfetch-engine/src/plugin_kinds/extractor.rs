@@ -146,7 +146,7 @@ impl SdkExtractor {
             &self.clock,
             EXTRACT_CONTENT,
             &wire_params,
-            deadline.map(|d| (d, WaitedFor::PLUGIN_ANSWER)),
+            (deadline.map(|d| (d, WaitedFor::PLUGIN_ANSWER)), None),
             || unavailable(&self.name),
             (
                 EXTRACT_HANDLER_FAILED.name,

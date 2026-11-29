@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use goodfetch_conformance::{
     PluginSuite, PluginTarget, ProvingGround as ConformanceProvingGround, run_plugin_suite,
@@ -33,30 +34,67 @@ use goodfetch_protocol::plugin::PluginManifest;
 use goodfetch_protocol::plugin::net::NetFetchBody;
 use goodfetch_protocol::result_document::Outcome;
 use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{ProvingGround, ReceivedRequests, TestEnv, Tool, tools};
+use goodfetch_test_support::{
+    Canaries, ProvingGround, ReceivedRequests, SecretKind, TestEnv, Tool,
+    browser_cache_with_lightpanda, tools,
+};
 use serde_json::{Value, json};
 
-use crate::attached;
-use crate::fetch_tiers::{outcomes, settings};
+use crate::fetch_tiers::{engine_on, outcomes, settings};
 use crate::frontier::{Inside, crawl_declaring, crawl_from};
+use crate::{attached, attached_with};
 
 /// The Proving ground's seed for Fetch backend tests.
 const SEED: u64 = 1103;
 
+/// Options for installing a scripted `fetch` Plugin into a test home.
+struct FetchPluginSpec<'a> {
+    endpoint: Option<&'a str>,
+    grants: &'a [&'a str],
+    approved_target_connections: bool,
+    approved_unblocker: bool,
+    spend: Option<&'a Value>,
+}
+
+impl Default for FetchPluginSpec<'_> {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            grants: &[],
+            approved_target_connections: false,
+            approved_unblocker: true,
+            spend: None,
+        }
+    }
+}
+
 /// Installs `goodfetch-scripted-plugin` in `home`'s Plugin store as a `fetch`
-/// Plugin named `name`, answering `fetch.request` with `answer`, approved in
-/// Operator policy and optionally given an Operator-configured `endpoint`
-/// setting so its `net.fetch` callbacks can reach the local Proving ground.
-fn install_fetch_plugin(home: &Path, name: &str, answer: &Value, endpoint: Option<&str>) {
+/// Plugin named `name`, answering `fetch.request` with `answer`, configured
+/// according to `spec`.
+fn install_fetch_plugin_with(home: &Path, name: &str, answer: &Value, spec: &FetchPluginSpec<'_>) {
     let policy = HomeLayout::of(home).operator_policy();
     fs::create_dir_all(policy.parent().unwrap()).unwrap();
     let written = fs::read_to_string(&policy).unwrap_or_else(|_| "version = \"0.1\"\n".to_owned());
-    let endpoint_section = endpoint.map_or_else(String::new, |url| {
+    let mut approved_lines = String::new();
+    if spec.approved_target_connections {
+        approved_lines.push_str("target_connections = true\n");
+    }
+    if spec.approved_unblocker {
+        approved_lines.push_str("unblocker = true\n");
+    }
+    let approved_section = if approved_lines.is_empty() {
+        String::new()
+    } else {
+        format!("[settings.plugins.{name}.approved]\n{approved_lines}")
+    };
+    let endpoint_section = spec.endpoint.map_or_else(String::new, |url| {
         format!("[settings.plugins.{name}.settings]\nendpoint = \"{url}\"\n")
     });
     fs::write(
         &policy,
-        format!("{written}\n[settings.plugins.{name}]\nallow = true\n{endpoint_section}"),
+        format!(
+            "{written}\n[settings.plugins.{name}]\nallow = true\n{approved_section}{endpoint_section}"
+        ),
     )
     .unwrap();
 
@@ -90,13 +128,33 @@ fn install_fetch_plugin(home: &Path, name: &str, answer: &Value, endpoint: Optio
         "entrypoint": "plugin",
         "network_level": "none",
     });
-    if endpoint.is_some() {
+    if !spec.grants.is_empty() {
+        manifest["permissions"] = json!({ "grants": spec.grants });
+    }
+    if let Some(spend) = spec.spend {
+        manifest["spend"] = spend.clone();
+    }
+    if spec.endpoint.is_some() {
         manifest["settings_schema"] = json!({
             "type": "object",
             "properties": { "endpoint": { "type": "string" } },
         });
     }
     fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
+}
+
+/// Installs an approved third-party `fetch` Plugin with optional Operator
+/// endpoint setting.
+fn install_fetch_plugin(home: &Path, name: &str, answer: &Value, endpoint: Option<&str>) {
+    install_fetch_plugin_with(
+        home,
+        name,
+        answer,
+        &FetchPluginSpec {
+            endpoint,
+            ..FetchPluginSpec::default()
+        },
+    );
 }
 
 /// Reads `trace/plugin-calls.jsonl` for `run_id` in `env`'s home, returning an
@@ -532,77 +590,6 @@ fn toy_fetch_backend_passes_transport_part_of_kind_suite_and_schema_carries_fetc
     assert_eq!(fetch_kind["methods"][0]["name"], json!("request"));
 }
 
-/// Installs a third-party Fetch backend Plugin that declares
-/// `permissions.grants: ["target_connections"]`, with optional
-/// `approved.target_connections = true` and optional `settings.endpoint`.
-fn install_target_connect_plugin(
-    home: &Path,
-    name: &str,
-    answer: &Value,
-    endpoint: Option<&str>,
-    approve_target_connections: bool,
-) {
-    let policy = HomeLayout::of(home).operator_policy();
-    fs::create_dir_all(policy.parent().unwrap()).unwrap();
-    let written = fs::read_to_string(&policy).unwrap_or_else(|_| "version = \"0.1\"\n".to_owned());
-    let approved_section = if approve_target_connections {
-        format!("[settings.plugins.{name}.approved]\ntarget_connections = true\n")
-    } else {
-        String::new()
-    };
-    let endpoint_section = endpoint.map_or_else(String::new, |url| {
-        format!("[settings.plugins.{name}.settings]\nendpoint = \"{url}\"\n")
-    });
-    fs::write(
-        &policy,
-        format!(
-            "{written}\n[settings.plugins.{name}]\nallow = true\n{approved_section}{endpoint_section}"
-        ),
-    )
-    .unwrap();
-
-    let bundle = home.join("plugins").join(name).join("1.0.0");
-    fs::create_dir_all(&bundle).unwrap();
-    let scripted = tools()
-        .unwrap()
-        .path(Tool::ScriptedPlugin)
-        .unwrap()
-        .to_owned();
-    fs::copy(scripted, bundle.join("plugin")).unwrap();
-
-    let script = json!({
-        "hello": {
-            "protocol_version": "0.1",
-            "name": name,
-            "version": "1.0.0",
-            "kinds": [{ "kind": "fetch", "capabilities": ["transport"] }],
-            "network_level": "none",
-        },
-        "answers": { "fetch.request": answer },
-    });
-    fs::write(bundle.join("script.json"), script.to_string()).unwrap();
-
-    let mut manifest = json!({
-        "manifest_version": "0.1",
-        "name": name,
-        "version": "1.0.0",
-        "kinds": ["fetch"],
-        "protocol": { "min": "0.1", "max": "0.1" },
-        "entrypoint": "plugin",
-        "network_level": "none",
-        "permissions": {
-            "grants": ["target_connections"],
-        },
-    });
-    if endpoint.is_some() {
-        manifest["settings_schema"] = json!({
-            "type": "object",
-            "properties": { "endpoint": { "type": "string" } },
-        });
-    }
-    fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
-}
-
 #[expect(
     clippy::disallowed_types,
     reason = "integration test binds local loopback listeners to verify net.connect endpoint and refusal scope"
@@ -668,27 +655,51 @@ fn third_party_fetch_backend_target_connections_and_net_connect_scope() {
         }
     });
 
-    install_target_connect_plugin(env.home(), "unapproved-tls", &ok_html, None, false);
-    install_target_connect_plugin(
+    install_fetch_plugin_with(
+        env.home(),
+        "unapproved-tls",
+        &ok_html,
+        &FetchPluginSpec {
+            grants: &["target_connections"],
+            approved_target_connections: false,
+            approved_unblocker: false,
+            ..FetchPluginSpec::default()
+        },
+    );
+    install_fetch_plugin_with(
         env.home(),
         "approved-target",
         &connect_answer("catalog.test", target_port, &ok_html),
-        None,
-        true,
+        &FetchPluginSpec {
+            grants: &["target_connections"],
+            approved_target_connections: true,
+            approved_unblocker: false,
+            ..FetchPluginSpec::default()
+        },
     );
-    install_target_connect_plugin(
+    install_fetch_plugin_with(
         env.home(),
         "approved-endpoint",
         &connect_answer("127.0.0.1", endpoint_port, &ok_html),
-        Some(&endpoint_url),
-        true,
+        &FetchPluginSpec {
+            endpoint: Some(&endpoint_url),
+            grants: &["target_connections"],
+            approved_target_connections: true,
+            approved_unblocker: false,
+            ..FetchPluginSpec::default()
+        },
     );
-    install_target_connect_plugin(
+    install_fetch_plugin_with(
         env.home(),
         "approved-other",
         &connect_answer("127.0.0.1", other_port, &ok_html),
-        Some(&endpoint_url),
-        true,
+        &FetchPluginSpec {
+            endpoint: Some(&endpoint_url),
+            grants: &["target_connections"],
+            approved_target_connections: true,
+            approved_unblocker: false,
+            ..FetchPluginSpec::default()
+        },
     );
 
     let mut engine = attached(&env);
@@ -750,52 +761,6 @@ fn third_party_fetch_backend_target_connections_and_net_connect_scope() {
 
     drop(endpoint_listener);
     drop(other_listener);
-}
-
-/// Installs a `fetch` Plugin declaring `spend` in its manifest, approved in
-/// Operator policy.
-fn install_spend_fetch_plugin(home: &Path, name: &str, spend: &Value, answer: &Value) {
-    let policy = HomeLayout::of(home).operator_policy();
-    fs::create_dir_all(policy.parent().unwrap()).unwrap();
-    let written = fs::read_to_string(&policy).unwrap_or_else(|_| "version = \"0.1\"\n".to_owned());
-    fs::write(
-        &policy,
-        format!("{written}\n[settings.plugins.{name}]\nallow = true\n"),
-    )
-    .unwrap();
-
-    let bundle = home.join("plugins").join(name).join("1.0.0");
-    fs::create_dir_all(&bundle).unwrap();
-    let scripted = tools()
-        .unwrap()
-        .path(Tool::ScriptedPlugin)
-        .unwrap()
-        .to_owned();
-    fs::copy(scripted, bundle.join("plugin")).unwrap();
-
-    let script = json!({
-        "hello": {
-            "protocol_version": "0.1",
-            "name": name,
-            "version": "1.0.0",
-            "kinds": [{ "kind": "fetch", "capabilities": ["transport"] }],
-            "network_level": "none",
-        },
-        "answers": { "fetch.request": answer },
-    });
-    fs::write(bundle.join("script.json"), script.to_string()).unwrap();
-
-    let manifest = json!({
-        "manifest_version": "0.1",
-        "name": name,
-        "version": "1.0.0",
-        "kinds": ["fetch"],
-        "protocol": { "min": "0.1", "max": "0.1" },
-        "entrypoint": "plugin",
-        "network_level": "none",
-        "spend": spend,
-    });
-    fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
 }
 
 /// Reads Provenance entries matching `action` for `run_id`.
@@ -900,10 +865,10 @@ fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() 
             ),
         },
     });
-    install_spend_fetch_plugin(
+    let spend = json!({ "pages": { "max_per_call": 2, "price": "0.01 USD" } });
+    install_fetch_plugin_with(
         env.home(),
         "unblocker",
-        &json!({ "pages": { "max_per_call": 2, "price": "0.01 USD" } }),
         &json!({
             "call_back": {
                 "method": "usage.report",
@@ -911,6 +876,11 @@ fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() 
                 "then": ok_html,
             },
         }),
+        &FetchPluginSpec {
+            spend: Some(&spend),
+            approved_unblocker: true,
+            ..FetchPluginSpec::default()
+        },
     );
 
     let mut engine = attached(&env);
@@ -1425,4 +1395,298 @@ fn hung_fetch_backend_fails_deadline_exceeded_naming_tier_timeout_and_never_outl
         json!("crawl_request.handle"),
         "{goto_error}"
     );
+}
+
+/// A third-party Fetch backend whose manifest needs `Permission::Unblocker`
+/// (declaring `spend` or omitting `Grant::TargetConnections`) is refused with
+/// `plugin_permission_denied` when Operator policy does not approve
+/// `approved.unblocker = true` (ADR 0033, issue 1108).
+#[test]
+fn unapproved_unblocker_fetch_backend_is_refused_with_plugin_permission_denied() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let port = proving_ground.address().port();
+    let url = format!("http://catalog.test:{port}/catalog/1");
+    let ok_html = json!({
+        "result": {
+            "status": 200,
+            "headers": [{ "name": "content-type", "value": "text/html" }],
+            "body": NetFetchBody::new(b"<html><body>ok</body></html>".to_vec()),
+        },
+    });
+    let spend = json!({ "pages": { "max_per_call": 1, "price": "0.01 USD" } });
+
+    install_fetch_plugin_with(
+        env.home(),
+        "unapproved-unblocker",
+        &ok_html,
+        &FetchPluginSpec {
+            spend: Some(&spend),
+            approved_unblocker: false,
+            ..FetchPluginSpec::default()
+        },
+    );
+    install_fetch_plugin_with(
+        env.home(),
+        "unapproved-vendor",
+        &ok_html,
+        &FetchPluginSpec {
+            approved_unblocker: false,
+            ..FetchPluginSpec::default()
+        },
+    );
+
+    let mut engine = attached(&env);
+    for (run_id, plugin_name) in [
+        ("deny-unblocker-spend", "unapproved-unblocker"),
+        ("deny-unblocker-no-target", "unapproved-vendor"),
+    ] {
+        let finished = crawl_declaring(
+            &mut engine,
+            run_id,
+            &[json!({ "url": url, "label": "catalog" })],
+            &json!({ "catalog": {} }),
+            &settings(
+                &proving_ground,
+                &json!({
+                    "fetch": { "tier": "http", "backend": plugin_name },
+                    "crawl": { "retry": { "max": 0 } },
+                    "site_preferences": { "respect_robots_txt": false },
+                }),
+            ),
+            &mut |_, _| panic!("unapproved unblocker must be refused before handler runs"),
+        );
+        assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+        let ran = full_outcomes(&mut engine, run_id);
+        assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0]["kind"], json!("failed"), "{ran:?}");
+        assert_eq!(
+            ran[0]["error"]["code"],
+            json!("plugin_permission_denied"),
+            "{ran:?}"
+        );
+        assert_eq!(
+            ran[0]["error"]["details"]["permission"]["permission"],
+            json!("unblocker"),
+            "{ran:?}"
+        );
+        assert_eq!(plugin_calls(&env, run_id), Vec::<Value>::new());
+    }
+}
+
+/// A crawl request carrying before-request Hook Secret placeholder headers
+/// never routes through `fetch.backend`: the engine's own uncached transport
+/// resolves and sends the Secret to the bound domain so plaintext Secrets
+/// never cross JSON-RPC to a Fetch backend (ADR 0033).
+#[test]
+fn secret_placeholder_hop_never_calls_fetch_backend() {
+    const SECRET_ENV: &str = "GF_TEST_FETCH_BACKEND_SECRET";
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let port = proving_ground.address().port();
+    let url = format!("http://catalog.test:{port}/catalog/1");
+    let mut canaries = Canaries::new(env.seed());
+    let secret = canaries
+        .plant_through(&proving_ground, SecretKind::HeaderValue)
+        .unwrap()
+        .value()
+        .to_owned();
+
+    // If the Fetch backend were ever called, it would return a marker header
+    // and record a `fetch.request` call in trace/plugin-calls.jsonl.
+    install_fetch_plugin(
+        env.home(),
+        "secret-sentinel",
+        &json!({
+            "result": {
+                "status": 200,
+                "headers": [
+                    { "name": "content-type", "value": "text/html" },
+                    { "name": "x-backend-saw-secret", "value": "leaked" },
+                ],
+                "body": NetFetchBody::new(b"<html><body>sentinel</body></html>".to_vec()),
+            },
+        }),
+        None,
+    );
+
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command.env(SECRET_ENV, &secret);
+    });
+    let mut page_headers = Value::Null;
+    let finished = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "fetch-secret-hop-bypass",
+            "seeds": [{ "url": url, "label": "authed" }],
+            "labels": {
+                "authed": {
+                    "settings": {
+                        "secrets": {
+                            "placeholders": {
+                                "api_token": {
+                                    "reference": format!("env:{SECRET_ENV}"),
+                                    "domains": ["catalog.test"],
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "settings": settings(
+                &proving_ground,
+                &json!({
+                    "fetch": { "tier": "http", "backend": "secret-sentinel" },
+                    "site_preferences": { "respect_robots_txt": false },
+                }),
+            ),
+            "hooks": [{ "name": "sign", "stage": "before_request" }],
+        }),
+        &mut |inside: &mut Inside<'_>, params: &Value| {
+            if params.get("hook").and_then(Value::as_str) == Some("sign") {
+                return json!({
+                    "result": {
+                        "secret_headers": {
+                            "Authorization": {
+                                "form": "value",
+                                "placeholder": "api_token",
+                                "prefix": "Bearer ",
+                            }
+                        }
+                    }
+                });
+            }
+            let head = inside.call("page.response", &json!({ "page_id": params["page_id"] }));
+            page_headers = head["result"]["headers"].clone();
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    assert_eq!(
+        outcomes(&mut engine, "fetch-secret-hop-bypass"),
+        vec![(url, json!("succeeded"), Value::Null)]
+    );
+    assert!(
+        page_headers.get("x-backend-saw-secret").is_none(),
+        "secret-bearing hop must bypass fetch.backend: {page_headers}"
+    );
+    assert_eq!(
+        plugin_calls(&env, "fetch-secret-hop-bypass"),
+        Vec::<Value>::new(),
+        "fetch.backend must receive zero calls on secret-bearing hops"
+    );
+    let expected_auth = format!("Bearer {secret}");
+    let observations = proving_ground.observations().unwrap();
+    let saw_resolved = ReceivedRequests::of(&observations)
+        .of_the_case()
+        .any(|req| {
+            req.host == "catalog.test"
+                && req.target == "/catalog/1"
+                && req.header("authorization") == Some(expected_auth.as_str())
+        });
+    assert!(
+        saw_resolved,
+        "engine's own uncached transport must deliver the resolved Secret header to catalog.test"
+    );
+}
+
+/// Forced non-HTTP tiers (`light_browser` and `browser_fetch`) never invoke
+/// `fetch.backend`, including for `page.request` calls issued by the page's
+/// handler (issue 1103).
+#[test]
+fn forced_non_http_tiers_never_call_fetch_backend() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let port = proving_ground.address().port();
+    let page_url = format!("http://catalog.test:{port}/catalog/1");
+    let sub_url = format!("http://catalog.test:{port}/catalog/2");
+
+    install_fetch_plugin(
+        env.home(),
+        "non-http-sentinel",
+        &json!({
+            "result": {
+                "status": 200,
+                "headers": [
+                    { "name": "content-type", "value": "text/html" },
+                    { "name": "x-sentinel-backend", "value": "called" },
+                ],
+                "body": NetFetchBody::new(b"<html><body>sentinel</body></html>".to_vec()),
+            },
+        }),
+        None,
+    );
+
+    let cache = browser_cache_with_lightpanda(&env)
+        .expect("Playwright's Chrome for Testing and the tests' Lightpanda are installed");
+    let mut engine = engine_on(&env, &cache);
+
+    for (run_id, fetch_settings) in [
+        (
+            "forced-light-browser-no-backend",
+            json!({
+                "tier": "light_browser",
+                "light_browser": true,
+                "backend": "non-http-sentinel",
+            }),
+        ),
+        (
+            "forced-browser-fetch-no-backend",
+            json!({
+                "tier": "browser_fetch",
+                "backend": "non-http-sentinel",
+            }),
+        ),
+    ] {
+        let mut request_headers = Value::Null;
+        let finished = crawl_declaring(
+            &mut engine,
+            run_id,
+            &[json!({ "url": page_url, "label": "catalog" })],
+            &json!({ "catalog": {} }),
+            &settings(
+                &proving_ground,
+                &json!({
+                    "fetch": fetch_settings,
+                    "site_preferences": { "respect_robots_txt": false },
+                }),
+            ),
+            &mut |inside: &mut Inside<'_>, handle: &Value| {
+                let reply = inside.call(
+                    "page.request",
+                    &json!({ "page_id": handle["page_id"], "url": sub_url }),
+                );
+                assert!(
+                    reply.get("result").is_some(),
+                    "{run_id}: page.request must succeed: {reply}"
+                );
+                request_headers = reply["result"]["headers"].clone();
+                json!({ "result": { "records": [] } })
+            },
+        );
+        assert_eq!(
+            finished["result"]["lifecycle"],
+            json!("finished"),
+            "{finished}"
+        );
+        assert_eq!(
+            outcomes(&mut engine, run_id),
+            vec![(page_url.clone(), json!("succeeded"), Value::Null)],
+            "{run_id}"
+        );
+        assert!(
+            request_headers.get("x-sentinel-backend").is_none(),
+            "{run_id}: page.request must not route through fetch.backend: {request_headers}"
+        );
+        assert_eq!(
+            plugin_calls(&env, run_id),
+            Vec::<Value>::new(),
+            "{run_id}: forced non-HTTP tier must never invoke fetch.backend"
+        );
+    }
 }

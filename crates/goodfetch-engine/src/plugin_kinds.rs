@@ -45,7 +45,7 @@ use serde::Serialize;
 use crate::call_error::CallError;
 use crate::client::{Client, ClientRawError};
 use crate::clock::Clock;
-use crate::deadline::Deadline;
+use crate::deadline::{Deadline, Enclosing};
 use crate::plugin_host::instance::CallFailure;
 use crate::settings::Resolved;
 use crate::wire::Received;
@@ -107,9 +107,10 @@ pub mod run_plugins;
 pub mod secret;
 
 /// Calls an SDK handler over `client` with `method` and `params`, enforcing an
-/// optional `deadline` (sending `$/cancel` if it elapses), mapping a dropped
-/// Connection to `unavailable()`, and backfilling `extra_details` onto any
-/// answered `handler_failed_code` error (ADR 0104).
+/// optional `deadline` and optional `enclosing` lease bound (sending `$/cancel`
+/// if either elapses), mapping a dropped Connection to `unavailable()`, and
+/// backfilling `extra_details` onto any answered `handler_failed_code` error
+/// (ADRs 0080 and 0104).
 ///
 /// # Errors
 ///
@@ -124,7 +125,7 @@ pub async fn call_sdk_handler<P: Serialize + Sync>(
     clock: &Clock,
     method: &'static str,
     params: &P,
-    deadline: Option<(&Deadline, WaitedFor)>,
+    (deadline, enclosing): (Option<(&Deadline, WaitedFor)>, Option<&Enclosing>),
     unavailable: impl Fn() -> CallError,
     (handler_failed_code, extra_details): (&str, &[(&str, &str)]),
 ) -> Result<Received, CallFailure> {
@@ -132,16 +133,22 @@ pub async fn call_sdk_handler<P: Serialize + Sync>(
         .send_raw(method, params)
         .await
         .map_err(|_| CallFailure::Unavailable(unavailable()))?;
-    let outcome = if let Some((deadline, waited_for)) = deadline {
-        match deadline.within(clock, waited_for, sent.answer()).await {
-            Ok(outcome) => outcome,
-            Err(exceeded) => {
-                sent.cancel().await;
-                return Err(CallFailure::DeadlineExceeded(exceeded));
-            }
+    let timed = async {
+        match deadline {
+            Some((deadline, waited_for)) => deadline.within(clock, waited_for, sent.answer()).await,
+            None => Ok(sent.answer().await),
         }
-    } else {
-        sent.answer().await
+    };
+    let bounded = match enclosing {
+        Some(enclosing) => enclosing.bound(clock, timed, || None).await,
+        None => timed.await,
+    };
+    let outcome = match bounded {
+        Ok(outcome) => outcome,
+        Err(exceeded) => {
+            sent.cancel().await;
+            return Err(CallFailure::DeadlineExceeded(exceeded));
+        }
     };
     match outcome {
         Ok(received) => Ok(received),

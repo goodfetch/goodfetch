@@ -1728,8 +1728,9 @@ impl FetchTiers {
             redirects: Vec::new(),
         };
         let ahead = self.read_ahead(run, hand_over).await;
+        let light_tier = tier.without_backend();
         self.open_served(
-            tier,
+            &light_tier,
             run,
             choice,
             followed,
@@ -3233,6 +3234,32 @@ impl HttpTier {
         }
     }
 
+    /// Returns a clone whose HTTP transport uses the engine's own client
+    /// rather than any configured Fetch backend, preserving caching and the
+    /// Session's cookie jar (used by `light_browser` pages so handler
+    /// `page.request` calls never route through `fetch.backend`, issue 1103).
+    #[must_use]
+    pub(crate) fn without_backend(&self) -> Self {
+        let Some(backend) = &self.backend else {
+            return self.clone();
+        };
+        let uncached = backend.fallback();
+        let cached = answering(self.caching.as_ref(), &uncached);
+        let transport: Arc<dyn Transport> = match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: cached,
+                jar: Arc::clone(jar),
+            }),
+            None => cached,
+        };
+        Self {
+            transport,
+            uncached,
+            backend: None,
+            ..self.clone()
+        }
+    }
+
     /// The Session's engine HTTP transport, bypassing any Fetch backend while
     /// keeping the Session's cookie jar (used by `page.request` inside a
     /// declared Effect, ADR 0106).
@@ -3636,8 +3663,10 @@ struct SecretHop {
 
 /// Binds `hand_over`'s before-request Hook Secret placeholder headers and
 /// selects the transport for secret-bearing hops (replaying through
-/// `serve_transport` when replaying, else preserving Session cookies via
-/// `WithJar` while bypassing coalescing and the Response cache).
+/// `serve_transport` when replaying, else using the engine's own uncached
+/// transport with Session cookies via `WithJar` so plaintext resolved Secrets
+/// never cross into a Fetch backend, coalescing, or the Response cache —
+/// ADR 0033).
 fn bind_secret_hop(
     run: &BrowserRun,
     hand_over: &HandOver,
@@ -3662,15 +3691,19 @@ fn bind_secret_hop(
     else {
         return Ok(None);
     };
+    let uncached = tier
+        .backend
+        .as_ref()
+        .map_or_else(|| Arc::clone(&tier.uncached), |backend| backend.fallback());
     let transport: Arc<dyn Transport> = if tier.replaying() {
         Arc::clone(serve_transport)
     } else if let Some(jar) = &tier.jar {
         Arc::new(WithJar {
-            transport: Arc::clone(&tier.uncached),
+            transport: uncached,
             jar: Arc::clone(jar),
         })
     } else {
-        Arc::clone(&tier.uncached)
+        uncached
     };
     Ok(Some(SecretHop {
         placeholders: Arc::new(placeholders),

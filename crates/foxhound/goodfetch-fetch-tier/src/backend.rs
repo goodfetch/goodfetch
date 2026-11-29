@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use goodfetch_engine::client::{Client, ClientRawError};
+use goodfetch_engine::client::Client;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::framing::Received;
@@ -205,67 +205,26 @@ impl SdkFetchBackend {
         let mut wire_params = params.clone();
         wire_params.handler = Some(self.name.clone());
         let enclosing = self.lease.as_deref().and_then(LeaseCheck::enclosing);
-        let Some(enclosing) = enclosing else {
-            return call_sdk_handler(
-                &self.client,
-                &self.clock,
-                FETCH_REQUEST,
-                &wire_params,
+        call_sdk_handler(
+            &self.client,
+            &self.clock,
+            FETCH_REQUEST,
+            &wire_params,
+            (
                 deadline.map(|d| (d, WaitedFor::NAVIGATION)),
-                || unavailable(&self.name),
-                (
-                    FETCH_HANDLER_FAILED.name,
-                    &[
-                        ("backend", &self.name),
-                        ("handler", &self.name),
-                        ("url", &params.url),
-                    ],
-                ),
-            )
-            .await;
-        };
-        let mut sent = self
-            .client
-            .send_raw(FETCH_REQUEST, &wire_params)
-            .await
-            .map_err(|_| CallFailure::Unavailable(unavailable(&self.name)))?;
-        let timed = async {
-            match deadline {
-                Some(deadline) => {
-                    deadline
-                        .within(&self.clock, WaitedFor::NAVIGATION, sent.answer())
-                        .await
-                }
-                None => Ok(sent.answer().await),
-            }
-        };
-        let outcome = match enclosing.bound(&self.clock, timed, || None).await {
-            Ok(outcome) => outcome,
-            Err(exceeded) => {
-                sent.cancel().await;
-                return Err(CallFailure::DeadlineExceeded(exceeded));
-            }
-        };
-        match outcome {
-            Ok(received) => Ok(received),
-            Err(ClientRawError::Answered(mut error)) => {
-                if error.data.code == FETCH_HANDLER_FAILED.name {
-                    for (key, value) in [
-                        ("backend", self.name.as_str()),
-                        ("handler", self.name.as_str()),
-                        ("url", params.url.as_str()),
-                    ] {
-                        error
-                            .data
-                            .details
-                            .entry(key.to_owned())
-                            .or_insert_with(|| serde_json::Value::String(value.to_owned()));
-                    }
-                }
-                Err(CallFailure::Answered(error))
-            }
-            Err(_) => Err(CallFailure::Unavailable(unavailable(&self.name))),
-        }
+                enclosing.as_ref(),
+            ),
+            || unavailable(&self.name),
+            (
+                FETCH_HANDLER_FAILED.name,
+                &[
+                    ("backend", &self.name),
+                    ("handler", &self.name),
+                    ("url", &params.url),
+                ],
+            ),
+        )
+        .await
     }
 }
 
@@ -726,6 +685,14 @@ impl Transport for FetchBackendTransport {
             })
         })
     }
+
+    fn presents(&self, url: &url::Url) -> Vec<(String, String)> {
+        self.fallback.presents(url)
+    }
+
+    fn proxy(&self) -> Option<url::Url> {
+        self.fallback.proxy()
+    }
 }
 
 /// A whole body returned by a Fetch backend, handed to the fetch driver in one
@@ -764,7 +731,7 @@ mod tests {
     use goodfetch_protocol::plugin::net::{NetFetchBody, NetFetchHeader, PLUGIN_FETCH_FAILED};
     use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_NAVIGATION};
     use goodfetch_protocol::usage::LIMIT_REACHED;
-    use goodfetch_test_support::{capturing, real_time_runtime};
+    use goodfetch_test_support::capturing;
     use rstest::rstest;
     use serde_json::{Map, Value, json};
     use tracing::Level;
@@ -849,8 +816,8 @@ mod tests {
             ("goodfetch_engine::plugin_kinds", Level::WARN),
         ]);
         let _guard = tracing::subscriber::set_default(subscriber);
-        let outcome = real_time_runtime().block_on(async {
-            let clock = Clock::system();
+        let outcome = goodfetch_test_support::runtime().block_on(async {
+            let clock = Clock::paused(std::time::SystemTime::UNIX_EPOCH);
             let deadline = Deadline::given(&TIMEOUT_NAVIGATION, 5_000, SettingsLayer::Default);
             let stub = StubBackend {
                 name: "toy-fetch".to_owned(),
@@ -1008,8 +975,8 @@ mod tests {
             "headers": [{ "name": "Content-Type", "value": "application/json" }],
             "body": body,
         });
-        let outcome = real_time_runtime().block_on(async {
-            let clock = Clock::system();
+        let outcome = goodfetch_test_support::runtime().block_on(async {
+            let clock = Clock::paused(std::time::SystemTime::UNIX_EPOCH);
             let deadline = Deadline::given(&TIMEOUT_NAVIGATION, 5_000, SettingsLayer::Default);
             let stub = StubBackend {
                 name: "toy-fetch".to_owned(),
@@ -1280,5 +1247,299 @@ mod tests {
 
         instance.stop().await;
         root.stop().await;
+    }
+
+    async fn read_sdk_line(
+        lines: &mut tokio::io::Lines<
+            tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>,
+        >,
+    ) -> Value {
+        let line = lines
+            .next_line()
+            .await
+            .unwrap()
+            .expect("engine closed SDK connection unexpectedly");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn write_sdk_line(
+        writer: &mut goodfetch_engine::transport::ConnectionWriter,
+        msg: &Value,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+        let mut bytes = serde_json::to_vec(msg).unwrap();
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    /// `SdkFetchBackend` dispatches `fetch.request` with `handler` set,
+    /// backfills `backend`/`handler`/`url` on `fetch_handler_failed`, bounds
+    /// calls by the enclosing lease (sending `$/cancel` when it elapses), and
+    /// withholds calls once the lease has ended (ADRs 0080 and 0104).
+    #[tokio::test(start_paused = true)]
+    async fn sdk_fetch_backend_dispatches_backfills_error_bounds_lease_and_withholds_after_end() {
+        use goodfetch_engine::entropy::Entropy;
+        use goodfetch_engine::home::{Home, RunStateLocation};
+        use goodfetch_engine::politeness::PolitenessOptions;
+        use goodfetch_engine::run_state::RunStateOptions;
+        use goodfetch_engine::secrets::Keychain;
+        use goodfetch_engine::tasks::BlockingPolicy;
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_engine::{
+            CallContext, Channel, Composition, Contribution, Dependencies, Engine, Handler,
+            Identity,
+        };
+        use goodfetch_protocol::catalog::{
+            Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
+        };
+        use goodfetch_protocol::connection::ProductVersion;
+
+        const CAPTURE_CLIENT: Operation = Operation {
+            name: "test.capture_client",
+            description: "Captures the Connection's Client handle.",
+            class: OperationClass::Read,
+            kind: OperationKind::RoundTrip,
+            reach: Reach::AllSurfaces,
+            params: schema_of::<Value>,
+            result: schema_of::<Value>,
+            events: &[],
+            cancellable: true,
+            input: None,
+            bound: None,
+            stability: Stability::Experimental,
+            deprecated: None,
+            arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+        };
+
+        let env = goodfetch_test_support::TestEnv::new();
+        let clock = Clock::paused(std::time::SystemTime::UNIX_EPOCH);
+        let (client_tx, client_rx) = tokio::sync::oneshot::channel();
+        let slot = super::Arc::new(Mutex::new(Some(client_tx)));
+        let capture = Contribution::new("test").with_handler(Handler::new(
+            &CAPTURE_CLIENT,
+            move |_: Value, context: CallContext| {
+                let slot = super::Arc::clone(&slot);
+                async move {
+                    if let Some(tx) = slot.lock().unwrap().take() {
+                        let _ = tx.send(context.client().clone());
+                    }
+                    Ok::<Value, CallError>(json!({ "ok": true }))
+                }
+            },
+        ));
+        let identity = Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(capture);
+        let engine = Engine::new(identity, &composition).unwrap();
+        let dependencies = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: Keychain::absent(),
+            home: Home::new(env.home().to_path_buf()),
+            clock,
+            entropy: Entropy::seeded(1),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let server = tokio::spawn(async move {
+            engine
+                .run_attached(Network::InMemory(network), dependencies)
+                .await
+                .unwrap();
+        });
+
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        use tokio::io::AsyncBufReadExt as _;
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+
+        write_sdk_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "hello",
+                "params": {
+                    "protocol_version": "0.1",
+                    "surface": "rust",
+                    "needs": "foxhound",
+                    "product_version": "1.4.0",
+                    "handlers": { "fetch": ["sdk-fetch"] },
+                },
+            }),
+        )
+        .await;
+        let hello_reply = read_sdk_line(&mut lines).await;
+        assert!(hello_reply.get("result").is_some(), "{hello_reply}");
+
+        write_sdk_line(
+            &mut writer,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "test.capture_client", "params": {} }),
+        )
+        .await;
+        let capture_reply = read_sdk_line(&mut lines).await;
+        assert_eq!(
+            capture_reply["result"]["ok"],
+            json!(true),
+            "{capture_reply}"
+        );
+        let client = client_rx.await.unwrap();
+
+        // 1. Dispatches `fetch.request` with `handler: "sdk-fetch"` and decodes the response.
+        let sdk_backend =
+            super::SdkFetchBackend::new("sdk-fetch".to_owned(), client.clone(), clock);
+        let accounts = RecordedAccounts::default();
+        let deadline = Deadline::given(&TIMEOUT_NAVIGATION, 5_000, SettingsLayer::Run);
+        let req_task = {
+            let backend = sdk_backend.clone();
+            tokio::spawn(async move {
+                FetchBackendDriver::new(&backend, &accounts, &clock, &deadline)
+                    .request(&sample_params())
+                    .await
+            })
+        };
+        let sent = read_sdk_line(&mut lines).await;
+        assert_eq!(sent["method"], json!("fetch.request"), "{sent}");
+        assert_eq!(sent["params"]["handler"], json!("sdk-fetch"), "{sent}");
+        assert_eq!(
+            sent["params"]["url"],
+            json!("https://catalog.test/item/1"),
+            "{sent}"
+        );
+        let body = NetFetchBody::new(b"<h1>SDK</h1>".to_vec());
+        write_sdk_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": sent["id"],
+                "result": {
+                    "status": 200,
+                    "headers": [{ "name": "Content-Type", "value": "text/html" }],
+                    "body": body,
+                },
+            }),
+        )
+        .await;
+        let ok = req_task.await.unwrap().expect("SDK fetch should succeed");
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body.bytes(), b"<h1>SDK</h1>");
+
+        // 2. Backfills `backend`, `handler`, and `url` on `fetch_handler_failed`.
+        let err_accounts = RecordedAccounts::default();
+        let err_deadline = Deadline::given(&TIMEOUT_NAVIGATION, 5_000, SettingsLayer::Run);
+        let err_task = {
+            let backend = sdk_backend.clone();
+            tokio::spawn(async move {
+                FetchBackendDriver::new(&backend, &err_accounts, &clock, &err_deadline)
+                    .request(&sample_params())
+                    .await
+            })
+        };
+        let sent_err = read_sdk_line(&mut lines).await;
+        write_sdk_line(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": sent_err["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "handler threw",
+                    "data": {
+                        "code": "fetch_handler_failed",
+                        "retryable": false,
+                        "details": {},
+                    },
+                },
+            }),
+        )
+        .await;
+        let Err(Failure::Answered(err)) = err_task.await.unwrap() else {
+            panic!("expected Failure::Answered for fetch_handler_failed");
+        };
+        assert_eq!(err.code(), FETCH_HANDLER_FAILED.name);
+        let details = err.details().expect("backfilled details");
+        assert_eq!(details["backend"], json!("sdk-fetch"), "{details:?}");
+        assert_eq!(details["handler"], json!("sdk-fetch"), "{details:?}");
+        assert_eq!(
+            details["url"],
+            json!("https://catalog.test/item/1"),
+            "{details:?}"
+        );
+
+        // 3. Enclosing lease bounds a hung SDK call and sends `$/cancel`.
+        let lease_end = clock.now() + std::time::Duration::from_millis(2_000);
+        let enclosing = goodfetch_engine::deadline::Enclosing::new(
+            &Deadline::given(
+                &goodfetch_protocol::settings::TIMEOUT_HOOK,
+                2_000,
+                SettingsLayer::Run,
+            ),
+            goodfetch_protocol::connection::EnclosingCall {
+                operation: "crawl_request.handle".to_owned(),
+                call_id: goodfetch_protocol::jsonrpc::RequestId::Number(9),
+            },
+            move || lease_end,
+        );
+        let lease = super::Arc::new(TestLease {
+            enclosing,
+            ended: std::sync::atomic::AtomicBool::new(false),
+        });
+        let leased_backend = sdk_backend.with_lease(super::Arc::clone(&lease) as _);
+        let lease_accounts = RecordedAccounts::default();
+        let long_deadline = Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Default);
+        let hung_task = {
+            let backend = leased_backend.clone();
+            tokio::spawn(async move {
+                FetchBackendDriver::new(&backend, &lease_accounts, &clock, &long_deadline)
+                    .request(&sample_params())
+                    .await
+            })
+        };
+        let sent_hung = read_sdk_line(&mut lines).await;
+        assert_eq!(sent_hung["method"], json!("fetch.request"));
+
+        tokio::time::advance(std::time::Duration::from_millis(2_001)).await;
+        let hung_outcome = hung_task.await.unwrap();
+        let Err(Failure::DeadlineExceeded(timeout_err)) = hung_outcome else {
+            panic!("expected DeadlineExceeded from enclosing lease, got {hung_outcome:?}");
+        };
+        assert_eq!(timeout_err.code(), "deadline_exceeded");
+        assert_eq!(
+            timeout_err
+                .details()
+                .map(|d| d["ended_by"]["operation"].clone()),
+            Some(json!("crawl_request.handle")),
+            "{timeout_err:?}"
+        );
+
+        let cancel = read_sdk_line(&mut lines).await;
+        assert_eq!(cancel["method"], json!("$/cancel"), "{cancel}");
+        assert_eq!(cancel["params"]["id"], sent_hung["id"], "{cancel}");
+
+        // 4. Once the lease ends, a new call is withheld immediately without sending.
+        lease
+            .ended
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let after_accounts = RecordedAccounts::default();
+        let after_deadline = Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Default);
+        let withheld =
+            FetchBackendDriver::new(&leased_backend, &after_accounts, &clock, &after_deadline)
+                .request(&sample_params())
+                .await;
+        assert!(
+            matches!(withheld, Err(Failure::Ended(_))),
+            "expected withheld call after lease ended, got {withheld:?}"
+        );
+
+        drop(writer);
+        drop(lines);
+        server.await.unwrap();
     }
 }

@@ -68,7 +68,8 @@ use url::{Origin, Url};
 pub use self::effects::{EffectsGate, PluginEffectEntry, PluginEffectJournal};
 pub use self::inserting::Inserting;
 pub use self::proxy::{
-    OpenStreams, PluginProxy, ProxyCredentials, StreamAccountant, StreamRecord, StreamTransport,
+    OpenStreams, OpenTargets, PluginProxy, ProxyCredentials, StreamAccountant, StreamRecord,
+    StreamTransport,
 };
 use crate::call_error::{CallError, named};
 use crate::clock::Clock;
@@ -841,19 +842,23 @@ fn origins_in(value: &Value, origins: &mut Vec<Origin>) {
 
 /// Whether `origin` names the same host (ASCII case-insensitive) and effective
 /// TCP port as `(host, port)`.
-fn origin_matches(origin: &Origin, host: &str, port: u16) -> bool {
+pub(crate) fn origin_matches(origin: &Origin, host: &str, port: u16) -> bool {
     let Origin::Tuple(_, origin_host, origin_port) = origin else {
         return false;
     };
     if *origin_port != port {
         return false;
     }
+    let host_stripped = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
     let origin_text = origin_host.to_string();
     let origin_stripped = origin_text
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(&origin_text);
-    origin_stripped.eq_ignore_ascii_case(host)
+    origin_stripped.eq_ignore_ascii_case(host_stripped)
 }
 
 #[cfg(test)]

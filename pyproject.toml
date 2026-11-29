@@ -45,6 +45,7 @@ dev = [
   "pytest-timeout>=2.4.0",
   "pytest-xdist>=3.8.0",
   "ruff>=0.17.1",
+  "source-goodfetch-foxhound",
   "trio>=0.35.0",
   "types-jsonschema>=4.26.0.20261006",
   "types-openpyxl>=3.1.5.20261122",
@@ -70,6 +71,7 @@ default-groups = ["dev", "langchain"]
 members = [
   "adapters/collie/langchain",
   "conformance/mcp/python",
+  "integrations/foxhound/airbyte",
   "sdks/python/collie",
   "sdks/python/collie-client",
   # The library Collie's tests use (story 11-180), a member so that uv
@@ -87,6 +89,7 @@ goodfetch-collie-langchain = { workspace = true }
 goodfetch-foxhound = { workspace = true }
 goodfetch-mcp-conformance = { workspace = true }
 goodfetch-test-support = { workspace = true }
+source-goodfetch-foxhound = { workspace = true }
 
 [tool.pytest]
 minversion = "9.0"
@@ -173,3 +176,7 @@ exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixture
 strict = true
 enable_error_code = ["deprecated"]
 exclude = ["^rnd/", "^ci/proofs/", "^target/", "/fixtures/", "^xtask/compare-scrapy/"]
+
+[[tool.mypy.overrides]]
+module = ["yaml"]
+ignore_missing_imports = true

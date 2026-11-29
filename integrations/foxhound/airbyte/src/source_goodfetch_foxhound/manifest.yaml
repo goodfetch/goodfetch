@@ -1,0 +1,153 @@
+version: "6.41.0"
+type: DeclarativeSource
+
+check:
+  type: CheckStream
+  stream_names:
+    - catalog
+
+spec:
+  type: Spec
+  documentation_url: https://goodfetch.dev/docs/integrations/airbyte
+  connection_specification:
+    $schema: http://json-schema.org/draft-07/schema#
+    title: Goodfetch Foxhound Source Spec
+    type: object
+    required:
+      - url
+      - token
+      - run_id
+      - datasets
+    additionalProperties: false
+    properties:
+      url:
+        type: string
+        title: Daemon HTTP Listener URL
+        description: Base URL of the Foxhound Daemon HTTP listener (e.g. http://127.0.0.1:7801).
+        format: uri
+        pattern: "^https?://.+"
+        order: 0
+      token:
+        type: string
+        title: Bearer Token
+        description: HTTP listener Bearer token from `goodfetch-foxhound daemon http-listener-token`.
+        airbyte_secret: true
+        minLength: 1
+        order: 1
+      run_id:
+        type: string
+        title: Run ID
+        description: The Foxhound Run ID whose committed Dataset Records to sync.
+        minLength: 1
+        order: 2
+      datasets:
+        type: array
+        title: Datasets
+        description: Dataset names to expose as Airbyte streams (one stream per named Dataset).
+        minItems: 1
+        uniqueItems: true
+        items:
+          type: string
+          minLength: 1
+        order: 3
+      page_size:
+        type: integer
+        title: Page Size
+        description: Maximum number of Records requested per page (1 to 1000).
+        default: 1000
+        minimum: 1
+        maximum: 1000
+        order: 4
+
+definitions:
+  base_requester:
+    type: HttpRequester
+    url_base: "{{ config['url'] }}"
+    http_method: GET
+    authenticator:
+      type: BearerAuthenticator
+      api_token: "{{ config['token'] }}"
+    request_headers:
+      Goodfetch-Product: foxhound
+      Goodfetch-Protocol: "0.1"
+
+  dataset_paginator:
+    type: DefaultPaginator
+    page_size_option:
+      type: RequestOption
+      inject_into: request_parameter
+      field_name: to
+    pagination_strategy:
+      type: CursorPagination
+      cursor_value: "{{ response.get('next') }}"
+      stop_condition: "{{ response.get('next') is none }}"
+    page_token_option:
+      type: RequestOption
+      inject_into: request_parameter
+      field_name: from
+
+  dataset_selector:
+    type: RecordSelector
+    extractor:
+      type: DpathExtractor
+      field_path:
+        - records
+    record_filter:
+      type: RecordFilter
+      condition: "{{ record.get('number') is not none }}"
+
+  dataset_incremental_sync:
+    type: CustomIncrementalSync
+    cursor_field: number
+    start_from_state_plus_one: true
+
+  dataset_stream_template:
+    type: DeclarativeStream
+    primary_key:
+      - number
+    retriever:
+      type: SimpleRetriever
+      requester:
+        $ref: "#/definitions/base_requester"
+        path: "/v1/runs/{{ config['run_id'] }}/datasets/{{ stream_name }}/records"
+      record_selector:
+        $ref: "#/definitions/dataset_selector"
+      paginator:
+        $ref: "#/definitions/dataset_paginator"
+    incremental_sync:
+      $ref: "#/definitions/dataset_incremental_sync"
+    transformations:
+      - type: FlattenDatasetRecord
+        value_field: value
+    schema_loader:
+      type: InlineSchemaLoader
+      schema:
+        $schema: http://json-schema.org/draft-07/schema#
+        type: object
+        required:
+          - number
+        additionalProperties: true
+        properties:
+          number:
+            type: integer
+            minimum: 1
+          request_id:
+            type: string
+          url:
+            type: string
+          committed_at:
+            type: string
+            format: date-time
+          provenance:
+            type: object
+
+dynamic_streams:
+  - type: DynamicDeclarativeStream
+    name: datasets
+    components_resolver:
+      type: ConfigComponentsResolver
+      config_key: datasets
+    stream_template:
+      $ref: "#/definitions/dataset_stream_template"
+
+streams: []

@@ -1,11 +1,13 @@
-//! Chromium's launch through Collie's executable (spec #577, ticket #696),
-//! over stdio through `goodfetch-protocol`'s types, against the Proving
-//! ground's own observations: what identity a Run's headless or headful
-//! browser shows the site, which the comparison with a window reads where
-//! a virtual display runs (`virtual_display`), and the headless shell's
+//! Chromium's launch through Collie's executable (spec #577, ticket #696,
+//! issue #2370), over stdio through `goodfetch-protocol`'s types, against the
+//! Proving ground's own observations: what identity a Run's headless or
+//! headful browser shows the site, which the comparison with a window reads
+//! where a virtual display runs (`virtual_display`), the headless shell's
 //! launch, with macOS's refusal of the full build with no GUI session
-//! (#3224). The headless identity and a background page's timers are the
-//! page suite's `launch` cases.
+//! (#3224), and `network.resolve` reaching Chromium via
+//! `--host-resolver-rules` with zero DNS queries against the DNS fixture. The
+//! headless identity and a background page's timers are the page suite's
+//! `launch` cases.
 #![expect(
     clippy::disallowed_methods,
     reason = "the test polls the Proving ground on its own thread, never an async worker"
@@ -15,21 +17,29 @@
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
+#[cfg(unix)]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use goodfetch_test_support::{
     ProvingGround, TestEnv, browser_cache_with_headless_shell, chrome_headless_shell,
 };
+#[cfg(unix)]
 use serde_json::{Map, Value, json};
 
+#[cfg(unix)]
 use crate::page::{browser_command_lines, opened, started_with};
 
 /// The Proving ground's own seed for these tests.
+#[cfg(any(unix, target_os = "linux"))]
 const SEED: u64 = 696;
 
 /// What the identity page reports, beside that it ran.
+#[cfg(unix)]
 const IDENTITY_CHECKS: [&str; 11] = [
     "user_agent",
     "brands",
@@ -45,10 +55,12 @@ const IDENTITY_CHECKS: [&str; 11] = [
 ];
 
 /// How long a page's script may take to report.
+#[cfg(unix)]
 const REPORTS_DEADLINE: Duration = Duration::from_secs(20);
 
 /// The command lines of the browsers the test's engine launched, not of
 /// their helper processes, which Chromium starts with a `--type`.
+#[cfg(unix)]
 fn launched(env: &TestEnv) -> Vec<String> {
     browser_command_lines(env)
         .into_iter()
@@ -58,6 +70,7 @@ fn launched(env: &TestEnv) -> Vec<String> {
 
 /// The reports the Proving ground received from scripts of the page at
 /// `path`, in order, as `(check, observed)`.
+#[cfg(unix)]
 fn reports(proving_ground: &ProvingGround, path: &str) -> Vec<(String, String)> {
     proving_ground.observations().unwrap()["reports"]
         .as_array()
@@ -75,6 +88,7 @@ fn reports(proving_ground: &ProvingGround, path: &str) -> Vec<(String, String)> 
 
 /// The reports of the page at `path` once `done` holds of them, or at the
 /// deadline.
+#[cfg(unix)]
 fn reports_once(
     proving_ground: &ProvingGround,
     path: &str,
@@ -97,6 +111,7 @@ fn reports_once(
 /// (#3224).
 ///
 /// Covers: setting:browser.headless_shell
+#[cfg(unix)]
 #[test]
 fn a_run_under_the_headless_shell_setting_launches_the_headless_shell() {
     let env = TestEnv::new();
@@ -190,6 +205,7 @@ fn with_no_gui_session_on_macos_the_full_build_headless_needs_a_gui_session() {
 
 /// What a site sees of a browser: the user agents and client hints its
 /// requests carried, and what its page's script read.
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Identity {
     /// The `User-Agent` and `Sec-CH-UA*` headers of every request to the
@@ -204,6 +220,7 @@ pub(crate) struct Identity {
 /// The identity a Run of Collie's executable shows the Proving ground's
 /// identity page, its `browser` settings `browser`, its engine's command
 /// changed by `change`.
+#[cfg(unix)]
 pub(crate) fn identity_seen(
     env: &TestEnv,
     cache: &Path,
@@ -251,5 +268,320 @@ pub(crate) fn identity_seen(
             .collect(),
         headless_flag: !browsers.is_empty()
             && browsers.iter().all(|line| line.contains("--headless")),
+    }
+}
+
+/// A page of a Run whose `network.resolve` maps a Proving ground host to
+/// loopback loads that host, and the Proving ground's `dns_queries` record
+/// holds no query for it, while a host the mapping leaves out is queried
+/// (positive control) — both with the default egress relay and directly on
+/// Chromium (`security.raw_cdp_egress_proxy: false`, where Chromium resolves
+/// through `--host-resolver-rules` alone) (issue #2370, ADR 0067).
+///
+/// Runs on Linux in a `DnsNamespace` pointed at the Proving ground's DNS
+/// fixture, and skips with its reason elsewhere.
+///
+/// Covers: story:5-56, setting:network.resolve
+#[test]
+fn resolve_mapped_host_reaches_chromium_with_no_dns_query() {
+    #[cfg(target_os = "linux")]
+    resolve_dns::run();
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        #[expect(
+            clippy::print_stderr,
+            reason = "a skipped test says why in its own output, which the test harness keeps"
+        )]
+        {
+            eprintln!("skipped: DnsNamespace requires Linux");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the test's loopback server binds its own socket inside the namespace, as sites outside the engine do (ADR 0060 covers the engine's sockets)"
+)]
+mod resolve_dns {
+    use std::io::{Read as _, Write as _};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::Surface;
+    use goodfetch_test_client::{Attached, Hello};
+    use goodfetch_test_support::{
+        BROWSERS_PATH_VARIABLE, DnsNamespace, ProvingGround, TestEnv, browser_cache,
+    };
+    use serde_json::{Value, json};
+
+    use super::SEED;
+    use crate::COLLIE;
+    use crate::page::{BROWSER_DEADLINE, opened};
+
+    const CHILD: &str = "launch::resolve_dns::in_the_namespace_resolve_mapped_host_reaches_chromium_with_no_dns_query";
+
+    /// Proving ground hosts used in the default (relayed) Run.
+    const MAPPED_RELAYED_HOST: &str = "1.catalog.test";
+    const UNMAPPED_RELAYED_HOST: &str = "2.catalog.test";
+
+    /// Proving ground hosts used in the direct Chromium Run
+    /// (`security.raw_cdp_egress_proxy: false`).
+    const MAPPED_DIRECT_HOST: &str = "3.catalog.test";
+    const UNMAPPED_DIRECT_HOST: &str = "launch.test";
+
+    /// Minimal loopback HTTP server inside the namespace answering `200 OK`
+    /// with `Connection: close`.
+    struct LoopbackSite {
+        address: SocketAddr,
+        port: u16,
+        accepted: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        join: Option<thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackSite {
+        fn start() -> Self {
+            let listener =
+                TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let port = address.port();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let accepted_in_thread = Arc::clone(&accepted);
+            let stop_in_thread = Arc::clone(&stop);
+            let join = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_in_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    accepted_in_thread.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let mut read = 0;
+                    while read < buf.len() {
+                        match stream.read(&mut buf[read..]) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                read += n;
+                                if buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let body =
+                        b"<html><head><link rel=\"icon\" href=\"data:,\"></head><body>ok</body></html>";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                address,
+                port,
+                accepted,
+                stop,
+                join: Some(join),
+            }
+        }
+
+        fn connections(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for LoopbackSite {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = std::net::TcpStream::connect(self.address);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    pub(super) fn run() {
+        let env = TestEnv::new();
+        let cache = browser_cache(&env).unwrap();
+        let env = env.with_variable(BROWSERS_PATH_VARIABLE, cache.to_str().unwrap());
+        let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+        for host in [
+            MAPPED_RELAYED_HOST,
+            UNMAPPED_RELAYED_HOST,
+            MAPPED_DIRECT_HOST,
+            UNMAPPED_DIRECT_HOST,
+        ] {
+            assert!(
+                proving_ground.description().resolve.contains_key(host),
+                "expected Proving ground host {host:?} in description.resolve"
+            );
+        }
+        let fixture = proving_ground.description().fixtures.dns.parse().unwrap();
+        let namespace = DnsNamespace::enter(&env, fixture).unwrap();
+
+        let output = namespace
+            .output(
+                &env,
+                std::env::current_exe().unwrap(),
+                [CHILD, "--exact", "--include-ignored"],
+            )
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+
+        let observations = proving_ground.observations().unwrap();
+        let mapped_relayed = ProvingGround::dns_query_sources(&observations, MAPPED_RELAYED_HOST);
+        let unmapped_relayed =
+            ProvingGround::dns_query_sources(&observations, UNMAPPED_RELAYED_HOST);
+        let mapped_direct = ProvingGround::dns_query_sources(&observations, MAPPED_DIRECT_HOST);
+        let unmapped_direct = ProvingGround::dns_query_sources(&observations, UNMAPPED_DIRECT_HOST);
+
+        assert_eq!(
+            (
+                mapped_relayed.is_empty(),
+                unmapped_relayed.is_empty(),
+                mapped_direct.is_empty(),
+                unmapped_direct.is_empty(),
+            ),
+            (true, false, true, false),
+            "expected no DNS queries for resolve-mapped hosts and at least one for unmapped hosts:\n\
+             mapped_relayed={mapped_relayed:?}\n\
+             unmapped_relayed={unmapped_relayed:?}\n\
+             mapped_direct={mapped_direct:?}\n\
+             unmapped_direct={unmapped_direct:?}\n\
+             all_dns_queries={}",
+            observations["dns_queries"]
+        );
+    }
+
+    fn navigate_pair(
+        engine: &mut Attached,
+        next_id: &mut i64,
+        run_id: &str,
+        settings: &Value,
+        mapped_host: &str,
+        unmapped_host: &str,
+        port: u16,
+    ) {
+        let mut ask = |method: &str, params: &Value| {
+            *next_id += 1;
+            engine.ask(*next_id, method, params)
+        };
+        let started = ask(
+            "run.start",
+            &json!({ "run_id": run_id, "settings": settings }),
+        );
+        assert!(started.get("result").is_some(), "{run_id}: {started}");
+        let page = opened(&ask("run.new_page", &json!({ "run_id": run_id })))
+            .page_id
+            .0;
+
+        let mapped = ask(
+            "page.goto",
+            &json!({ "page_id": page, "url": format!("http://{mapped_host}:{port}/mapped") }),
+        );
+        assert_eq!(
+            mapped["result"]["response"]["status"],
+            json!(200),
+            "{run_id}: mapped host {mapped_host} failed to load: {mapped}"
+        );
+
+        let unmapped = ask(
+            "page.goto",
+            &json!({ "page_id": page, "url": format!("http://{unmapped_host}:{port}/unmapped") }),
+        );
+        assert_eq!(
+            unmapped["result"]["response"]["status"],
+            json!(200),
+            "{run_id}: unmapped host {unmapped_host} failed to load: {unmapped}"
+        );
+
+        let _ = ask("run.finish", &json!({ "run_id": run_id }));
+    }
+
+    #[ignore = "run as a child by launch::resolve_mapped_host_reaches_chromium_with_no_dns_query"]
+    #[test]
+    fn in_the_namespace_resolve_mapped_host_reaches_chromium_with_no_dns_query() {
+        let env = TestEnv::new();
+        let cache = std::path::PathBuf::from(std::env::var(BROWSERS_PATH_VARIABLE).unwrap());
+        let site = LoopbackSite::start();
+
+        let mut engine = Attached::start_with(&env, COLLIE, BROWSER_DEADLINE, |command| {
+            command.env(BROWSERS_PATH_VARIABLE, &cache);
+        });
+        engine.send(
+            &Hello::needing(Product::Collie)
+                .surface(Surface::SdkPython)
+                .message(),
+        );
+        let _ = engine.next();
+        let mut next_id = 0;
+
+        navigate_pair(
+            &mut engine,
+            &mut next_id,
+            "resolve-relayed",
+            &json!({
+                "network": {
+                    "resolve": {
+                        MAPPED_RELAYED_HOST: ["127.0.0.1"],
+                    },
+                },
+                "egress": {
+                    "allowed_domains": [MAPPED_RELAYED_HOST, UNMAPPED_RELAYED_HOST],
+                    "private_ranges": ["127.0.0.1"],
+                },
+            }),
+            MAPPED_RELAYED_HOST,
+            UNMAPPED_RELAYED_HOST,
+            site.port,
+        );
+
+        navigate_pair(
+            &mut engine,
+            &mut next_id,
+            "resolve-direct",
+            &json!({
+                "security": {
+                    "raw_cdp_egress_proxy": false,
+                },
+                "network": {
+                    "resolve": {
+                        MAPPED_DIRECT_HOST: ["127.0.0.1"],
+                    },
+                },
+                "egress": {
+                    "allowed_domains": [MAPPED_DIRECT_HOST, UNMAPPED_DIRECT_HOST],
+                    "private_ranges": ["127.0.0.1"],
+                },
+            }),
+            MAPPED_DIRECT_HOST,
+            UNMAPPED_DIRECT_HOST,
+            site.port,
+        );
+
+        let _ = engine.finish();
+        assert!(
+            site.connections() >= 4,
+            "expected at least 4 connections to loopback site, got {}",
+            site.connections()
+        );
     }
 }

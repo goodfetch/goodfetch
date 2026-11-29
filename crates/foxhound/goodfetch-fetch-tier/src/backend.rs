@@ -110,7 +110,11 @@ impl FetchBackendPrimitives for ProcessFetchBackend {
         &'call self,
         params: &'call FetchRequestParams,
     ) -> BackendFuture<'call, Result<Received, CallFailure>> {
-        Box::pin(self.instance.call(FETCH_REQUEST, params))
+        let mut options = CallOptions::default();
+        if let Ok(url) = url::Url::parse(&params.url) {
+            options = options.with_fetch_target(url.origin());
+        }
+        Box::pin(self.instance.call_under(FETCH_REQUEST, params, options))
     }
 
     fn request_under<'call>(
@@ -118,10 +122,14 @@ impl FetchBackendPrimitives for ProcessFetchBackend {
         params: &'call FetchRequestParams,
         deadline: &'call Deadline,
     ) -> Option<BackendFuture<'call, Result<Received, CallFailure>>> {
+        let mut options = CallOptions::read(deadline.clone());
+        if let Ok(url) = url::Url::parse(&params.url) {
+            options = options.with_fetch_target(url.origin());
+        }
         Some(Box::pin(self.instance.call_under(
             FETCH_REQUEST,
             params,
-            CallOptions::read(deadline.clone()),
+            options,
         )))
     }
 }
@@ -460,18 +468,22 @@ pub(crate) struct FetchBackendTransport {
     settings: Resolved,
     addresses: AddressCheck,
     timeout: Deadline,
+    fallback: Arc<dyn Transport>,
     session_proxy: Option<Arc<Proxied>>,
 }
 
 impl FetchBackendTransport {
     /// Creates a transport that delegates every allowed hop to the Fetch
-    /// backend `name` for `run`.
+    /// backend `name` for `run`, falling back to `fallback` (the engine's own
+    /// client) when a third-party backend requests `target_connections` without
+    /// Operator policy approval (ADR 0033, issue 1108).
     pub(crate) fn new(
         name: String,
         run: Arc<BrowserRun>,
         settings: Resolved,
         addresses: AddressCheck,
         timeout: Deadline,
+        fallback: Arc<dyn Transport>,
     ) -> Self {
         Self {
             name,
@@ -479,18 +491,22 @@ impl FetchBackendTransport {
             settings,
             addresses,
             timeout,
+            fallback,
             session_proxy: None,
         }
     }
 
-    /// Returns a clone bound to a Session's address check and optional proxy.
+    /// Returns a clone bound to a Session's address check, optional proxy and
+    /// engine fallback transport.
     pub(crate) fn for_session(
         &self,
         addresses: AddressCheck,
         session_proxy: Option<Arc<Proxied>>,
+        fallback: Arc<dyn Transport>,
     ) -> Self {
         Self {
             addresses,
+            fallback,
             session_proxy,
             ..self.clone()
         }
@@ -498,7 +514,7 @@ impl FetchBackendTransport {
 }
 
 impl Transport for FetchBackendTransport {
-    fn send<'a>(&'a self, hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+    fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
         Box::pin(async move {
             // Check target URL under the page class, domain policy and
             // resolved-address check BEFORE starting or calling the backend.
@@ -506,6 +522,18 @@ impl Transport for FetchBackendTransport {
                 .check(&hop.url)
                 .await
                 .map_err(TransportFailure::Egress)?;
+
+            // A third-party Fetch backend that declares `target_connections`
+            // without Operator policy approval does not carry the request:
+            // the engine fetches the target itself (ADR 0033, issue 1108).
+            if self
+                .run
+                .plugins
+                .plugin_lacks_target_connections(&self.name, &FETCH_KIND, Some(&self.settings))
+                .await
+            {
+                return self.fallback.send(hop, reuse).await;
+            }
 
             let proxy = match &self.session_proxy {
                 Some(proxied) => proxied.proxy_server_for(&hop.url).await?,

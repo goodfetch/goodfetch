@@ -287,7 +287,22 @@ fn replied(call_back: &Value, reply: &Value) -> Value {
         }
     }
     match call_back.get("then") {
-        Some(then) => then.clone(),
+        Some(then) => {
+            let mut then = then.clone();
+            if let Some(header_name) = call_back["reply_in_header"].as_str()
+                && let Some(headers) = then
+                    .get_mut("result")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|result| result.get_mut("headers"))
+                    .and_then(Value::as_array_mut)
+            {
+                headers.push(json!({
+                    "name": header_name,
+                    "value": reply.to_string(),
+                }));
+            }
+            then
+        }
         None => json!({ "result": reply }),
     }
 }

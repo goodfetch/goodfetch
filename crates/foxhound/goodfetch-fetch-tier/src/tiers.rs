@@ -1209,7 +1209,13 @@ impl FetchTiers {
             None => (Arc::new(reqwest), None),
         };
         let bounds = FetchBounds::of(settings);
-        let backend = self.configured_backend(run, settings, &addresses, &bounds);
+        let backend = self.configured_backend(
+            run,
+            settings,
+            &addresses,
+            &bounds,
+            Arc::clone(&site_transport),
+        );
         let uncached: Arc<dyn Transport> = match &backend {
             Some(backend) => Arc::clone(backend) as Arc<dyn Transport>,
             None => Arc::clone(&site_transport),
@@ -1256,6 +1262,7 @@ impl FetchTiers {
         settings: &Resolved,
         addresses: &AddressCheck,
         bounds: &FetchBounds,
+        fallback: Arc<dyn Transport>,
     ) -> Option<Arc<FetchBackendTransport>> {
         if self.served.transport.is_some() {
             return None;
@@ -1270,6 +1277,7 @@ impl FetchTiers {
             settings.clone(),
             addresses.clone(),
             bounds.navigation.clone(),
+            fallback,
         )))
     }
 
@@ -3069,8 +3077,14 @@ impl HttpTier {
             let session_proxy = self
                 .proxies
                 .as_ref()
-                .map(|proxies| proxies.of(session, proxy_kind, own.cloned(), direct));
-            let bound = Arc::new(backend.for_session(addresses.clone(), session_proxy.clone()));
+                .map(|proxies| proxies.of(session, proxy_kind, own.cloned(), direct.clone()));
+            let fallback: Arc<dyn Transport> = match (&session_proxy, direct) {
+                (Some(proxy), _) => Arc::clone(proxy) as Arc<dyn Transport>,
+                (None, Some(direct)) => direct,
+                (None, None) => Arc::clone(&self.site_transport),
+            };
+            let bound =
+                Arc::new(backend.for_session(addresses.clone(), session_proxy.clone(), fallback));
             (bound as Arc<dyn Transport>, session_proxy)
         } else {
             match (&self.proxies, direct) {

@@ -531,3 +531,223 @@ fn toy_fetch_backend_passes_transport_part_of_kind_suite_and_schema_carries_fetc
         .expect("Foxhound's generated catalog must list the `fetch` Plugin kind");
     assert_eq!(fetch_kind["methods"][0]["name"], json!("request"));
 }
+
+/// Installs a third-party Fetch backend Plugin that declares
+/// `permissions.grants: ["target_connections"]`, with optional
+/// `approved.target_connections = true` and optional `settings.endpoint`.
+fn install_target_connect_plugin(
+    home: &Path,
+    name: &str,
+    answer: &Value,
+    endpoint: Option<&str>,
+    approve_target_connections: bool,
+) {
+    let policy = HomeLayout::of(home).operator_policy();
+    fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    let written = fs::read_to_string(&policy).unwrap_or_else(|_| "version = \"0.1\"\n".to_owned());
+    let approved_section = if approve_target_connections {
+        format!("[settings.plugins.{name}.approved]\ntarget_connections = true\n")
+    } else {
+        String::new()
+    };
+    let endpoint_section = endpoint.map_or_else(String::new, |url| {
+        format!("[settings.plugins.{name}.settings]\nendpoint = \"{url}\"\n")
+    });
+    fs::write(
+        &policy,
+        format!(
+            "{written}\n[settings.plugins.{name}]\nallow = true\n{approved_section}{endpoint_section}"
+        ),
+    )
+    .unwrap();
+
+    let bundle = home.join("plugins").join(name).join("1.0.0");
+    fs::create_dir_all(&bundle).unwrap();
+    let scripted = tools()
+        .unwrap()
+        .path(Tool::ScriptedPlugin)
+        .unwrap()
+        .to_owned();
+    fs::copy(scripted, bundle.join("plugin")).unwrap();
+
+    let script = json!({
+        "hello": {
+            "protocol_version": "0.1",
+            "name": name,
+            "version": "1.0.0",
+            "kinds": [{ "kind": "fetch", "capabilities": ["transport"] }],
+            "network_level": "none",
+        },
+        "answers": { "fetch.request": answer },
+    });
+    fs::write(bundle.join("script.json"), script.to_string()).unwrap();
+
+    let mut manifest = json!({
+        "manifest_version": "0.1",
+        "name": name,
+        "version": "1.0.0",
+        "kinds": ["fetch"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "plugin",
+        "network_level": "none",
+        "permissions": {
+            "grants": ["target_connections"],
+        },
+    });
+    if endpoint.is_some() {
+        manifest["settings_schema"] = json!({
+            "type": "object",
+            "properties": { "endpoint": { "type": "string" } },
+        });
+    }
+    fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test binds local loopback listeners to verify net.connect endpoint and refusal scope"
+)]
+fn bind_test_listener() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+fn connect_answer(host: &str, port: u16, then: &Value) -> Value {
+    json!({
+        "call_back": {
+            "method": "net.connect",
+            "params": { "host": host, "port": port },
+            "reply_in_header": "x-connect-reply",
+            "then": then,
+        }
+    })
+}
+
+fn crawl_connect_reply(
+    engine: &mut goodfetch_test_client::Attached,
+    proving_ground: &ProvingGround,
+    run_id: &str,
+    url: &str,
+    backend: &str,
+) -> (Value, Value) {
+    let (headers, _) = crawl_catalog_page(engine, proving_ground, run_id, url, Some(backend));
+    assert_eq!(headers.len(), 1);
+    let reply = serde_json::from_str(headers[0]["x-connect-reply"].as_str().unwrap()).unwrap();
+    (headers[0].clone(), reply)
+}
+
+/// Without `target_connections` approved in Operator policy, the engine fetches
+/// the target itself (zero backend calls); with `target_connections` approved,
+/// a third-party Fetch backend carries the call and its `net.connect` reaches
+/// its call's target and its operator-configured endpoint while any other
+/// destination is refused.
+///
+/// Covers: story:7-203, story:7-204
+#[test]
+fn third_party_fetch_backend_target_connections_and_net_connect_scope() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let target_port = proving_ground.address().port();
+    let target_url = format!("http://catalog.test:{target_port}/catalog/1");
+
+    let (endpoint_listener, endpoint_port) = bind_test_listener();
+    let endpoint_url = format!("http://127.0.0.1:{endpoint_port}");
+    let (other_listener, other_port) = bind_test_listener();
+
+    let ok_html = json!({
+        "result": {
+            "status": 200,
+            "headers": [
+                { "name": "content-type", "value": "text/html" },
+                { "name": "x-fetch-backend", "value": "tls-fetch" },
+            ],
+            "body": NetFetchBody::new(
+                b"<html><body><ul><li class=\"product\">Kettle</li></ul></body></html>".to_vec(),
+            ),
+        }
+    });
+
+    install_target_connect_plugin(env.home(), "unapproved-tls", &ok_html, None, false);
+    install_target_connect_plugin(
+        env.home(),
+        "approved-target",
+        &connect_answer("catalog.test", target_port, &ok_html),
+        None,
+        true,
+    );
+    install_target_connect_plugin(
+        env.home(),
+        "approved-endpoint",
+        &connect_answer("127.0.0.1", endpoint_port, &ok_html),
+        Some(&endpoint_url),
+        true,
+    );
+    install_target_connect_plugin(
+        env.home(),
+        "approved-other",
+        &connect_answer("127.0.0.1", other_port, &ok_html),
+        Some(&endpoint_url),
+        true,
+    );
+
+    let mut engine = attached(&env);
+
+    let (unapproved_headers, unapproved_items) = crawl_catalog_page(
+        &mut engine,
+        &proving_ground,
+        "fetch-target-unapproved",
+        &target_url,
+        Some("unapproved-tls"),
+    );
+    assert_eq!(unapproved_headers.len(), 1);
+    assert!(unapproved_items[0].as_u64().unwrap_or(0) >= 1);
+    assert!(unapproved_headers[0].get("x-fetch-backend").is_none());
+    assert_eq!(
+        plugin_calls(&env, "fetch-target-unapproved"),
+        Vec::<Value>::new()
+    );
+
+    let (target_headers, target_reply) = crawl_connect_reply(
+        &mut engine,
+        &proving_ground,
+        "fetch-target-connect",
+        &target_url,
+        "approved-target",
+    );
+    assert_eq!(target_headers["x-fetch-backend"], json!("tls-fetch"));
+    assert!(
+        target_reply["result"]["stream_id"].is_string(),
+        "net.connect to call's target must succeed: {target_reply}"
+    );
+
+    let (_, endpoint_reply) = crawl_connect_reply(
+        &mut engine,
+        &proving_ground,
+        "fetch-endpoint-connect",
+        &target_url,
+        "approved-endpoint",
+    );
+    assert!(
+        endpoint_reply["result"]["stream_id"].is_string(),
+        "net.connect to operator-configured endpoint must succeed: {endpoint_reply}"
+    );
+
+    let (_, other_reply) = crawl_connect_reply(
+        &mut engine,
+        &proving_ground,
+        "fetch-other-connect",
+        &target_url,
+        "approved-other",
+    );
+    assert!(
+        matches!(
+            other_reply["error"]["data"]["code"].as_str(),
+            Some("plugin_call_back_refused" | "egress_refused")
+        ),
+        "expected refusal code for unrelated destination, got: {other_reply}"
+    );
+
+    drop(endpoint_listener);
+    drop(other_listener);
+}

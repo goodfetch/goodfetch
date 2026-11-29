@@ -307,6 +307,10 @@ pub struct CallOptions {
     /// Handler for `page.*` / `locator.*` calls back made while this call is
     /// in flight (only set for page-stage Hook calls).
     pub page_callback: Option<Arc<dyn PageCallBack>>,
+    /// The origin of the target URL handed to a Fetch backend's `fetch.request`
+    /// call, used to scope `net.connect` callbacks during that call (ADR 0033,
+    /// issue 1108).
+    pub fetch_target: Option<url::Origin>,
 }
 
 impl Default for CallOptions {
@@ -318,6 +322,7 @@ impl Default for CallOptions {
             lease: None,
             uncertain: None,
             page_callback: None,
+            fetch_target: None,
         }
     }
 }
@@ -375,6 +380,15 @@ impl CallOptions {
     #[must_use]
     pub fn with_page_callback(mut self, callback: Arc<dyn PageCallBack>) -> Self {
         self.page_callback = Some(callback);
+        self
+    }
+
+    /// Records the target origin of a Fetch backend `fetch.request` call so
+    /// `net.connect` callbacks during this call may reach only this target
+    /// (when allowed) and the Plugin's operator-configured endpoints (ADR 0033).
+    #[must_use]
+    pub fn with_fetch_target(mut self, target: url::Origin) -> Self {
+        self.fetch_target = Some(target);
         self
     }
 }
@@ -481,6 +495,7 @@ struct Call {
     class: OperationClass,
     uncertain: Option<Arc<dyn UncertainReporter>>,
     page_callback: Option<Arc<dyn PageCallBack>>,
+    fetch_target: Option<url::Origin>,
     sent: Arc<AtomicBool>,
     reported: Arc<std::sync::Mutex<ReportedSpend>>,
     answer: oneshot::Sender<Result<Received, CallFailure>>,
@@ -813,6 +828,7 @@ impl PluginInstance {
             class: options.class,
             uncertain: options.uncertain,
             page_callback: options.page_callback,
+            fetch_target: options.fetch_target,
             sent: Arc::clone(&sent),
             reported: Arc::clone(&reported),
             answer,
@@ -2243,6 +2259,10 @@ impl Running {
                 return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
             }
         };
+        let fetch_target = self
+            .waiting
+            .get(&params.call_id)
+            .and_then(|call| call.fetch_target.clone());
         let call_backs = &mut self.call_backs;
         let stopped = call_backs
             .serving
@@ -2254,7 +2274,11 @@ impl Running {
         let fetch = Arc::clone(&self.config.fetch);
         self.owner.spawn(async move {
             let outcome = stopped
-                .run_until_cancelled(fetch.connect(&params.host, params.port, None))
+                .run_until_cancelled(fetch.connect(
+                    &params.host,
+                    params.port,
+                    fetch_target.as_ref(),
+                ))
                 .await;
             let _ = events
                 .send(StreamEvent::Connected {

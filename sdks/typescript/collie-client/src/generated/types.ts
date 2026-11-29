@@ -1771,6 +1771,12 @@ export type Permission =
     }
   | {
       permission: "direct";
+    }
+  | {
+      permission: "target_connections";
+    }
+  | {
+      permission: "unblocker";
     };
 /**
  * What became of a Run's new Plan versions (ADR 0091).
@@ -2458,6 +2464,14 @@ export interface Approvals {
    * The domains whose logged-in Session's credentials it may use.
    */
   sessionCredentials?: string[];
+  /**
+   * Whether a third-party Fetch backend may connect to its call's target itself.
+   */
+  targetConnections?: boolean;
+  /**
+   * Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.
+   */
+  unblocker?: boolean;
 }
 /**
  * Which Pinned artifact: its kind, its name and its build.

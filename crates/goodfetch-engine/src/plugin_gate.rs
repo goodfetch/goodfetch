@@ -139,8 +139,16 @@ pub struct PluginFetch {
     /// The egress class of the layer that configured this Plugin's settings.
     settings_class: EgressClass,
     /// The run's domain policy, as a Plugin's request checked as a page's
-    /// meets it.
+    /// meets it (`egress.private_ranges` stripped).
     page: Policy,
+    /// The run's own page-class policy (keeping `egress.private_ranges`), used
+    /// only when an allowed Fetch backend connects to its active call's target
+    /// (ADR 0033).
+    run_page: Policy,
+    /// Whether this Plugin may open `net.connect` / `proxy_tcp` streams to its
+    /// active Fetch backend call's target (first-party backends always may;
+    /// third-party backends only with `target_connections` approved; ADR 0033).
+    target_connections: bool,
     /// What the machine's settings let an endpoint reach and trust.
     settings: EndpointSettings,
     /// `network.max_body_size`.
@@ -183,10 +191,13 @@ impl PluginFetch {
             }
             EgressClass::PageReachable => Vec::new(),
         };
+        let run_page = Policy::of(settings)?;
         Ok(Self {
             endpoints,
             settings_class,
-            page: Policy::of(settings)?.for_plugin(),
+            page: run_page.clone().for_plugin(),
+            run_page,
+            target_connections: false,
             settings: EndpointSettings::of(settings, clock, blocking),
             max_body_size: Limits::of(settings).max_body_size,
             trust: OnceCell::new(),
@@ -194,6 +205,16 @@ impl PluginFetch {
             effects: None,
             streams: None,
         })
+    }
+
+    /// Sets whether `net.connect` and `proxy_tcp` may connect to the active
+    /// Fetch backend call's target (ADR 0033, issue 1108).
+    #[must_use]
+    pub fn with_target_connections(self, allowed: bool) -> Self {
+        Self {
+            target_connections: allowed,
+            ..self
+        }
     }
 
     /// Attaches a [`StreamAccountant`] to record `net.connect` and `proxy_tcp`
@@ -327,18 +348,25 @@ impl PluginFetch {
         };
         let parsed = Url::parse(&named).ok();
         let is_endpoint = self.matches_endpoint(stripped, port, parsed.as_ref());
-        let is_target = fetch_target.is_some_and(|target| origin_matches(target, stripped, port));
+        let is_target = self.target_connections
+            && fetch_target.is_some_and(|target| origin_matches(target, stripped, port));
         let class = if is_endpoint {
             EgressClass::OperatorConfigured
         } else {
             EgressClass::PageReachable
         };
-        let gate = match class {
-            EgressClass::OperatorConfigured => Gate::PluginEndpoint(self.settings.policy()),
-            EgressClass::PageReachable => Gate::Session {
+        let gate = if is_endpoint {
+            Gate::PluginEndpoint(self.settings.policy())
+        } else if is_target {
+            Gate::Session {
+                policy: &self.run_page,
+                kind: RequestKind::Fetch,
+            }
+        } else {
+            Gate::Session {
                 policy: &self.page,
                 kind: RequestKind::Fetch,
-            },
+            }
         };
         let dial = is_endpoint || is_target;
         match self

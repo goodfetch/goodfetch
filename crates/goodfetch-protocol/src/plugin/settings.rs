@@ -129,6 +129,14 @@ pub const PLUGIN_ENTRY_SHAPE: ValueShape = ValueShape {
                             "type": "boolean",
                             "description": "Whether it may reach the network directly.",
                         },
+                        "target_connections": {
+                            "type": "boolean",
+                            "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
+                        },
+                        "unblocker": {
+                            "type": "boolean",
+                            "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
+                        },
                     },
                 },
                 "spend": {
@@ -166,6 +174,8 @@ pub const PLUGIN_ENTRY_SHAPE: ValueShape = ValueShape {
                     "secret_values": ["env:SHOP_TOKEN"],
                     "browsers": ["sha256:0000000000000000000000000000000000000000000000000000000000000000"],
                     "direct": true,
+                    "target_connections": true,
+                    "unblocker": true,
                 },
                 "spend": {
                     "solves": { "price": "0.005 USD" },

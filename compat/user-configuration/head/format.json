@@ -3077,6 +3077,14 @@
                         "type": "string"
                       },
                       "type": "array"
+                    },
+                    "target_connections": {
+                      "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
+                      "type": "boolean"
+                    },
+                    "unblocker": {
+                      "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
+                      "type": "boolean"
                     }
                   },
                   "type": "object"

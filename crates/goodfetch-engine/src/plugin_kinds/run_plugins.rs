@@ -35,7 +35,7 @@ use goodfetch_protocol::plugin::approvals::{
 use goodfetch_protocol::plugin::index::{PluginIndex, SignerIdentity};
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::plugin::{
-    HookStageName, NetworkLevel, PluginKindName, PluginManifest, Runtime,
+    Grant, HookStageName, NetworkLevel, PluginKindName, PluginManifest, Runtime,
 };
 use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginRun, RunId};
 use serde_json::{Value, json};
@@ -301,6 +301,82 @@ impl RunPlugins {
             .expect("invariant: RunPlugins created for a live Run carries its SandboxProbe");
         self.plugin_of_kind(name, kind, settings, secrets, probe, unavailable_error)
             .await
+    }
+
+    /// Returns `true` when `name` resolves to an allowed third-party (or
+    /// Private) process Plugin of `kind` whose manifest requests
+    /// [`Grant::TargetConnections`], but Operator policy has not approved
+    /// `target_connections` for it (ADR 0033, issue 1108). In that case the
+    /// engine fetches the target itself rather than starting or calling the
+    /// backend.
+    ///
+    /// First-party Plugins, SDK handlers, Plugins that do not request
+    /// `target_connections`, and Plugins that would fail admission or lookup
+    /// return `false` so normal dispatch or refusal runs unchanged.
+    pub async fn plugin_lacks_target_connections(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+    ) -> bool {
+        if let Some(handlers) = &self.sdk_handlers
+            && handlers.has(kind.as_str(), name)
+        {
+            return false;
+        }
+        let store = self.store.clone();
+        let named = name.to_owned();
+        let expected_kind = *kind;
+        let Ok(installed) = self
+            .owner
+            .blocking(move || store.resolve(&named, &expected_kind))
+            .await
+        else {
+            return false;
+        };
+        if !installed
+            .manifest
+            .permissions
+            .grants
+            .contains(&Grant::TargetConnections)
+        {
+            return false;
+        }
+        let Ok((origin, _)) = self
+            .check_index(name, installed.digest.as_deref(), installed.signer.as_ref())
+            .await
+        else {
+            return false;
+        };
+        if origin == Origin::FirstParty {
+            return false;
+        }
+        let defaults;
+        let resolved = if let Some(settings) = settings {
+            settings
+        } else {
+            defaults = resolve(&Layers::default(), self.product, self.product)
+                .expect("invariant: the built-in defaults resolve");
+            &defaults
+        };
+        let Some(entry) = resolved
+            .value(&PLUGINS)
+            .get(name)
+            .and_then(|value| PluginEntry::read(value).ok())
+        else {
+            return false;
+        };
+        if admit(
+            origin,
+            entry.allow,
+            entry.digest.as_deref(),
+            installed.digest.as_deref(),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        !entry.approved.target_connections
     }
 
     /// Starts or reuses a Plugin or SDK handler of `kind` named `name`,
@@ -1367,7 +1443,7 @@ impl RunPlugins {
         let checked_settings = PluginSettings::checked(name, manifest, given, layer)
             .map_err(|invalid| StartError::Refused(invalid.into()))?;
         let (fetch, effects) = self
-            .build_fetch(name, manifest, approved, resolved, secrets)
+            .build_fetch(name, manifest, approved, origin, resolved, secrets)
             .map_err(|invalid| cannot_start(&invalid))?;
         let direct_destinations = if manifest.network_level == NetworkLevel::Direct {
             fetch
@@ -1495,10 +1571,12 @@ impl RunPlugins {
         name: &str,
         manifest: &PluginManifest,
         approved: &goodfetch_protocol::plugin::approvals::Approvals,
+        origin: Origin,
         resolved: &Resolved,
         secrets: &RunSecrets,
     ) -> Result<(PluginFetch, Option<EffectsGate>), crate::egress::InvalidEntry> {
         let mut fetch = PluginFetch::of(resolved, name, self.clock, self.owner.blocking_threads())?
+            .with_target_connections(origin == Origin::FirstParty || approved.target_connections)
             .inserting(Inserting::new(
                 name,
                 (manifest, approved),

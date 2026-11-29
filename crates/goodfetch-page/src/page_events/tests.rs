@@ -471,3 +471,140 @@ fn human_pause_withholds_page_events_from_model_listeners_without_encoding() {
         tokio::join!(engine, connection);
     });
 }
+
+/// While a Human pause holds a page, `wait_for_load_state_for` (whether armed
+/// before or during the pause) and `wait_for_url_for` stay withheld from model
+/// callers (`for_model = true`), resolve normally for program callers
+/// (`for_model = false`), and resolve for model callers as soon as the pause
+/// ends without needing another navigation or lifecycle event (ADR 0092).
+#[test]
+fn human_pause_withholds_model_load_state_and_url_waits_until_release() {
+    use std::future::Future as _;
+    use std::task::{Context, Waker};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(30_000)))
+                .expect("invariant: thirty seconds is a valid wait")
+        };
+        let pattern =
+            || UrlPattern::glob("https://login.test/done*").expect("invariant: a valid glob");
+
+        let ran = async {
+            // Arm model waits BEFORE the Human pause starts (S2 & S3).
+            let model_load_before =
+                events.wait_for_load_state_for(LoadState::Load, deadline(), true);
+            let model_url =
+                events.wait_for_url_for(pattern(), LoadState::DomContentLoaded, deadline(), true);
+            let program_load = events.wait_for_load_state_for(LoadState::Load, deadline(), false);
+            let program_url =
+                events.wait_for_url_for(pattern(), LoadState::DomContentLoaded, deadline(), false);
+            tokio::pin!(model_load_before, model_url);
+
+            let hold = events.hold_for_human_pause();
+
+            let frame_id = driver.main_frame().as_str().to_owned();
+            assert!(
+                played
+                    .send(&[
+                        event(
+                            "Page.frameNavigated",
+                            json!({
+                                "frame": {
+                                    "id": frame_id,
+                                    "loaderId": "loader-pause-1",
+                                    "url": "https://login.test/done",
+                                    "domainAndRegistry": "login.test",
+                                    "securityOrigin": "https://login.test",
+                                    "mimeType": "text/html",
+                                    "secureContextType": "Secure",
+                                    "crossOriginIsolatedContextType": "NotIsolated",
+                                    "gatedAPIFeatures": [],
+                                },
+                                "type": "Navigation",
+                            }),
+                        ),
+                        event(
+                            "Page.lifecycleEvent",
+                            json!({
+                                "frameId": frame_id,
+                                "loaderId": "loader-pause-1",
+                                "name": "DOMContentLoaded",
+                                "timestamp": 1.0,
+                            }),
+                        ),
+                        event(
+                            "Page.lifecycleEvent",
+                            json!({
+                                "frameId": frame_id,
+                                "loaderId": "loader-pause-1",
+                                "name": "load",
+                                "timestamp": 2.0,
+                            }),
+                        ),
+                    ])
+                    .await
+            );
+
+            // Program waits resolve during the pause once the events arrive.
+            program_url
+                .await
+                .expect("program URL wait resolves during pause");
+            program_load
+                .await
+                .expect("program load-state wait resolves during pause");
+
+            // A model load-state wait armed DURING the pause (when `load` is
+            // already reached) must also stay pending until release.
+            let model_load_during =
+                events.wait_for_load_state_for(LoadState::Load, deadline(), true);
+            tokio::pin!(model_load_during);
+
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                model_load_before.as_mut().poll(&mut cx).is_pending(),
+                "model wait_for_load_state armed before pause must stay pending while paused"
+            );
+            assert!(
+                model_load_during.as_mut().poll(&mut cx).is_pending(),
+                "model wait_for_load_state armed during pause must stay pending while paused"
+            );
+            assert!(
+                model_url.as_mut().poll(&mut cx).is_pending(),
+                "model wait_for_url must stay pending while paused"
+            );
+
+            // Ending the pause releases all withheld model waits with no
+            // further navigation or lifecycle event.
+            let _ = hold.finish();
+            model_load_before
+                .await
+                .expect("model wait_for_load_state armed before pause resolves on release");
+            model_load_during
+                .await
+                .expect("model wait_for_load_state armed during pause resolves on release");
+            model_url
+                .await
+                .expect("model wait_for_url resolves on pause release");
+        };
+
+        tokio::select! {
+            biased;
+            () = ran => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}

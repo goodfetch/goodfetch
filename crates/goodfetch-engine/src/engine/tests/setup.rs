@@ -207,3 +207,120 @@ fn setup_code_older_than_24_hours_is_refused_on_paused_clock() {
     );
     assert_eq!(still_pending["error"]["data"]["reason"], json!("pending"));
 }
+
+/// While an Exposed Daemon requires one-time setup, opening `/live-view` is
+/// refused and audited with `listener = "live_view"` and
+/// `reason = "setup_required"`, and `/live-view` serves normally once
+/// `daemon.setup` completes (ADRs 0031 and 0049).
+///
+/// Covers: story:4-27, error:setup_required, operation:daemon.setup
+#[test]
+fn exposed_daemon_refuses_live_view_until_one_time_setup_completes() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+    use tokio_tungstenite::tungstenite::http::Request;
+
+    async fn open_live_view(
+        dialer: &InMemoryDialer,
+    ) -> tokio_tungstenite::WebSocketStream<
+        tokio::io::Join<crate::transport::ConnectionReader, crate::transport::ConnectionWriter>,
+    > {
+        let host = "127.0.0.1:7900";
+        let request = Request::builder()
+            .uri(format!("ws://{host}/live-view"))
+            .header("Host", host)
+            .header("Origin", format!("http://{host}"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .body(())
+            .unwrap();
+        let (reader, writer) = dialer.connect().await.unwrap().split();
+        let (socket, _) = tokio_tungstenite::client_async(request, tokio::io::join(reader, writer))
+            .await
+            .expect("live-view WebSocket handshake succeeds");
+        socket
+    }
+
+    let env = TestEnv::new();
+    env.user_configuration("live_view.enabled = true\n");
+    let engine = engine(Product::Collie).with_exposed_setup(SetupConfig::configured(
+        SecretString::from(TEST_SETUP_CODE.to_owned()),
+        None,
+    ));
+
+    let (_, (before_setup_message, after_setup_reply)) =
+        served(&engine, &env, exposed(), |dialer| async move {
+            // Before setup completes, `/live-view` closes immediately with no message.
+            let mut before_ws = open_live_view(&dialer).await;
+            let before_setup_message = loop {
+                match before_ws.next().await {
+                    Some(Ok(Message::Text(text))) => break Some(text.to_string()),
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break None,
+                    Some(Ok(_)) => {}
+                }
+            };
+
+            // Complete one-time setup.
+            let (mut setup_client, _) = open_lines(&dialer, TEST_SETUP_CODE).await;
+            let completed = call(
+                &mut setup_client,
+                1,
+                "daemon.setup",
+                json!({ "code": TEST_SETUP_CODE }),
+            )
+            .await;
+            assert!(
+                completed["result"]["completed_at"].is_string(),
+                "{completed}"
+            );
+
+            // After setup completes, `/live-view` enters `live_view::serve` and
+            // answers an `open` message instead of refusing at the setup gate.
+            let mut after_ws = open_live_view(&dialer).await;
+            after_ws
+                .send(Message::text(
+                    json!({
+                        "kind": "open",
+                        "token": TOKEN,
+                        "session": "missing-session",
+                        "screen": { "width": 800, "height": 600, "device_pixel_ratio": 1.0 },
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let after_setup_reply = loop {
+                match after_ws.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        break Some(serde_json::from_str::<Value>(&text).unwrap());
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break None,
+                    Some(Ok(_)) => {}
+                }
+            };
+            (before_setup_message, after_setup_reply)
+        });
+
+    assert_eq!(before_setup_message, None);
+    assert!(
+        after_setup_reply.is_some(),
+        "live-view channel should respond after setup completes"
+    );
+
+    let entries = audit_entries(&env);
+    let live_view_setup_refusals = entries
+        .iter()
+        .filter(|e| {
+            e["kind"] == json!("endpoint_authentication_failed")
+                && e["details"]["listener"] == json!("live_view")
+                && e["details"]["reason"] == json!("setup_required")
+        })
+        .count();
+    assert_eq!(
+        live_view_setup_refusals, 1,
+        "expected exactly one live_view setup_required refusal before setup: {entries:#?}"
+    );
+}

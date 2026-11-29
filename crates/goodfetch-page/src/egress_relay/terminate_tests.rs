@@ -1191,3 +1191,155 @@ fn a_returning_connection_resumes_the_sessions_upstream_tls_session_and_a_new_se
         ]
     );
 }
+
+/// A mutual-TLS site that requires a client certificate and aborts the TLS
+/// handshake when the relay withholds it.
+async fn mtls_site(stream: DuplexStream, (certificate, key): (Vec<u8>, Vec<u8>)) {
+    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    builder
+        .set_certificate(&X509::from_der(&certificate).unwrap())
+        .unwrap();
+    builder
+        .set_private_key(&PKey::private_key_from_pkcs8(&key).unwrap())
+        .unwrap();
+    builder.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+    let acceptor = builder.build();
+    let ssl = btls::ssl::Ssl::new(acceptor.context()).unwrap();
+    let mut stream = tokio_btls::SslStream::new(ssl, stream).unwrap();
+    let _ = std::pin::Pin::new(&mut stream).accept().await;
+}
+
+/// Builds a `ClientCertificates` listing `host` with a generated self-signed
+/// client certificate and key resolved from `env:TEST_MTLS_CLIENT_KEY`.
+fn client_certificates_for(host: &str, stores: &Stores) -> ClientCertificates {
+    let client_key = KeyPair::generate().unwrap();
+    let client_cert = CertificateParams::new(vec!["client.test".to_owned()])
+        .unwrap()
+        .self_signed(&client_key)
+        .unwrap();
+    let cert_path = stores._env.folder().join("mtls-client.crt");
+    std::fs::write(&cert_path, client_cert.pem()).unwrap();
+
+    let mut environment = std::collections::BTreeMap::new();
+    environment.insert(
+        std::ffi::OsString::from("TEST_MTLS_CLIENT_KEY"),
+        std::ffi::OsString::from(client_key.serialize_pem()),
+    );
+    let secrets = goodfetch_engine::secrets::Secrets::new(
+        goodfetch_engine::secrets::Carried {
+            environment,
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: stores.home.clone(),
+            entropy: goodfetch_engine::entropy::Entropy::seeded(1),
+        },
+        Arc::new(AuditLog::of(
+            &stores.home,
+            None,
+            Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
+        )),
+        Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
+        Clock::system(),
+    );
+    let run_secrets = secrets.for_run_with(
+        std::time::Duration::from_secs(5),
+        goodfetch_engine::mask::Redaction::On,
+    );
+    ClientCertificates::listed(
+        &json!({
+            host: {
+                "certificate": cert_path.to_str().unwrap(),
+                "key": "env:TEST_MTLS_CLIENT_KEY",
+            }
+        }),
+        run_secrets,
+        Some(goodfetch_protocol::settings::SettingsLayer::Run),
+        None,
+    )
+    .unwrap()
+}
+
+/// When an exception-covered host has a stored pin and a configured client
+/// certificate, the relay withholds the client certificate before the upstream
+/// handshake (`prepare_client_identity` returns `Ok(None)`). If the upstream
+/// mutual-TLS server then aborts the handshake, `stop_for_unfinished` still
+/// runs `decide`: a pin mismatch reports `Stop::Changed` (`certificate_changed`),
+/// and a matching pin (admitted exception) reports `Stop::ClientCertificate`
+/// (`secret_input_refused`) rather than falling back to `certificate_invalid`
+/// (ADR 0042).
+///
+/// Covers: error:certificate_changed, error:secret_input_refused
+#[test]
+fn mtls_server_abort_after_pin_withholds_client_cert_reports_changed_or_refused() {
+    let host = "expired.listed.test";
+    let trusted = authority("Site authority");
+    let certificate = site_certificate(host, Made::Expired, &trusted);
+    let presented = KeyHash::of_public_key(
+        &X509::from_der(&certificate.0)
+            .unwrap()
+            .public_key()
+            .unwrap()
+            .public_key_to_der()
+            .unwrap(),
+    );
+
+    let run_case = |pinned: KeyHash| -> (Terminated, Option<Stop>) {
+        let stores = stores();
+        runtime()
+            .block_on(
+                stores
+                    .store
+                    .pin(PERSON, host, &pinned, None, jiff::Timestamp::UNIX_EPOCH),
+            )
+            .unwrap();
+        let mut terminating = terminating(&stores, &trusted);
+        terminating.client_certificates = client_certificates_for(host, &stores);
+
+        let told = Mutex::new(None);
+        let terminated = runtime().block_on(async {
+            let (browser_end, relay_browser) = duplex(1 << 16);
+            let (relay_site, site_end) = duplex(1 << 16);
+            let (terminated, _, ()) = tokio::join!(
+                terminate(
+                    relay_browser,
+                    relay_site,
+                    (Vec::new(), host),
+                    &terminating,
+                    |_: Option<&ExceptionUsed>| {},
+                    |stop: &Stop| {
+                        *told.lock().unwrap() = Some(stop.clone());
+                    },
+                ),
+                browser(browser_end, host),
+                mtls_site(site_end, certificate.clone()),
+            );
+            terminated
+        });
+        let stop = told.into_inner().unwrap();
+        (terminated, stop)
+    };
+
+    // 1. Pin mismatch: mTLS server aborts after withheld cert -> `Stop::Changed`.
+    let other = KeyHash::of_public_key(b"another pinned key");
+    let (terminated_mismatch, stop_mismatch) = run_case(other);
+    assert!(matches!(terminated_mismatch, Terminated::Stopped));
+    match stop_mismatch {
+        Some(Stop::Changed(changed)) => {
+            assert_eq!(changed.pinned, Some(other));
+            assert_eq!(changed.presented, presented);
+        }
+        other_stop => panic!("expected Stop::Changed on pin mismatch, got {other_stop:?}"),
+    }
+
+    // 2. Pin matches (admitted exception): mTLS server aborts after withheld
+    //    cert -> `Stop::ClientCertificate` (`secret_input_refused`).
+    let (terminated_match, stop_match) = run_case(presented);
+    assert!(matches!(terminated_match, Terminated::Stopped));
+    match stop_match {
+        Some(Stop::ClientCertificate(error)) => {
+            assert_eq!(error.code(), "secret_input_refused");
+        }
+        other_stop => {
+            panic!("expected Stop::ClientCertificate(secret_input_refused), got {other_stop:?}")
+        }
+    }
+}

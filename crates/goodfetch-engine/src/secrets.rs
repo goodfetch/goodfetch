@@ -449,7 +449,7 @@ struct Shared {
     /// Every live Run's resolved values, which each Run's own join.
     masks: Masks,
     /// Where the waits before a busy provider is asked again draw from.
-    entropy: Arc<tokio::sync::Mutex<Entropy>>,
+    entropy: Arc<crate::sync::AsyncMutex<Entropy>>,
 }
 
 impl std::fmt::Debug for Secrets {
@@ -533,6 +533,7 @@ impl Secrets {
                 Arc::clone(&owner),
             ))),
         );
+        let state_owner = owner.state_owner();
         Self(Arc::new(Shared {
             providers,
             configured: BTreeMap::new(),
@@ -545,7 +546,7 @@ impl Secrets {
             key_lock,
             made: Arc::default(),
             masks: Masks::new(),
-            entropy: Arc::new(tokio::sync::Mutex::new(carried.entropy)),
+            entropy: Arc::new(crate::sync::AsyncMutex::owned(carried.entropy, state_owner)),
         }))
     }
 
@@ -791,16 +792,19 @@ impl Secrets {
         redaction: Redaction,
         each_use: BTreeSet<String>,
     ) -> RunSecrets {
+        let owner = crate::sync::OwnerSlot::new();
+        let state_owner = owner.state_owner();
         RunSecrets(Arc::new(ForRun {
             secrets: self.clone(),
             timeout,
-            held: tokio::sync::Mutex::new(Vec::new()),
-            exception_hosts: ExceptionHosts::default(),
+            held: crate::sync::AsyncMutex::owned(Vec::new(), state_owner.clone()),
+            exception_hosts: ExceptionHosts::owned(state_owner.clone()),
             mask: self.0.masks.for_run(redaction),
-            values: tokio::sync::Mutex::default(),
+            values: crate::sync::AsyncMutex::owned(BTreeMap::new(), state_owner),
             each_use,
             plugin_provider: std::sync::OnceLock::new(),
             caller: std::sync::OnceLock::new(),
+            owner,
         }))
     }
 }
@@ -813,9 +817,28 @@ impl Secrets {
 /// whatever its case, IDNA spelling and trailing dot.
 /// Clones share it.
 #[derive(Clone, Debug, Default)]
-pub struct ExceptionHosts(Arc<tokio::sync::Mutex<BTreeMap<String, (KeyHash, ExceptionKind)>>>);
+pub struct ExceptionHosts {
+    hosts: Arc<crate::sync::AsyncMutex<BTreeMap<String, (KeyHash, ExceptionKind)>>>,
+    owner: Option<crate::sync::StateOwner>,
+}
 
 impl ExceptionHosts {
+    /// An empty set whose lock notifies `owner` on panic (ADR 0148).
+    pub(crate) fn owned(owner: crate::sync::StateOwner) -> Self {
+        Self {
+            hosts: Arc::new(crate::sync::AsyncMutex::owned(
+                BTreeMap::new(),
+                owner.clone(),
+            )),
+            owner: Some(owner),
+        }
+    }
+
+    /// The owner bound to these exception hosts, if any.
+    pub(crate) fn state_owner(&self) -> Option<crate::sync::StateOwner> {
+        self.owner.clone()
+    }
+
     /// The key `host` presented, when the Run reached it through an
     /// exception.
     ///
@@ -823,7 +846,7 @@ impl ExceptionHosts {
     ///
     /// Dropping the future loses only the answer.
     pub async fn reached(&self, host: &str) -> Option<KeyHash> {
-        self.0
+        self.hosts
             .lock()
             .await
             .get(&host_name::lookup_key(host))
@@ -836,7 +859,7 @@ impl ExceptionHosts {
     ///
     /// Dropping the future may leave the host out.
     pub(crate) async fn add(&self, host: &str, key: KeyHash, kind: ExceptionKind) {
-        self.0
+        self.hosts
             .lock()
             .await
             .insert(host_name::lookup_key(host), (key, kind));
@@ -849,7 +872,7 @@ impl ExceptionHosts {
     ///
     /// Dropping the future loses only the answer.
     pub(crate) async fn used(&self) -> Vec<(String, KeyHash, ExceptionKind)> {
-        self.0
+        self.hosts
             .lock()
             .await
             .iter()
@@ -872,7 +895,7 @@ pub struct RunSecrets(Arc<ForRun>);
 struct ForRun {
     secrets: Secrets,
     timeout: Duration,
-    held: tokio::sync::Mutex<Vec<Held>>,
+    held: crate::sync::AsyncMutex<Vec<Held>>,
     /// The hosts the Run reached through an invalid-certificate exception,
     /// which get no value.
     exception_hosts: ExceptionHosts,
@@ -881,7 +904,7 @@ struct ForRun {
     /// The value resolved for each reference and placeholder, reused for
     /// the rest of the Run; a resolution in flight is waited for, so
     /// resolutions of one reference at once make one call.
-    values: tokio::sync::Mutex<BTreeMap<(String, String), Reused>>,
+    values: crate::sync::AsyncMutex<BTreeMap<(String, String), Reused>>,
     /// The references resolved again at each use, its
     /// `secrets.resolve_each_use`.
     each_use: BTreeSet<String>,
@@ -892,6 +915,9 @@ struct ForRun {
     /// alone answers its `caller:` references (ADR 0092); none until it is
     /// opened from one.
     caller: std::sync::OnceLock<(RunId, Client)>,
+    /// The Run's owner, notified if a panic interrupts its lock-guarded state
+    /// (ADR 0148).
+    owner: crate::sync::OwnerSlot,
 }
 
 /// A value a Run resolved once for a reference and placeholder, or the
@@ -921,6 +947,11 @@ impl std::fmt::Debug for RunSecrets {
 }
 
 impl RunSecrets {
+    /// Binds this Run's owner to its lock-guarded state (ADR 0148).
+    pub(crate) fn bind_owner(&self, owner: crate::sync::StateOwner) {
+        self.0.owner.bind(owner);
+    }
+
     /// The owner whose blocking work runs the Secrets' reads and writes,
     /// on which the files the Run's settings name beside a Secret
     /// reference, such as a client certificate's, are read too
@@ -952,16 +983,19 @@ impl RunSecrets {
     /// when resolving a Secret provider Plugin's own environment so it cannot
     /// recurse into `plugin:` references.
     pub(crate) fn without_plugin_provider(&self) -> Self {
+        let owner = self.0.owner.clone();
+        let state_owner = owner.state_owner();
         Self(Arc::new(ForRun {
             secrets: self.0.secrets.clone(),
             timeout: self.0.timeout,
-            held: tokio::sync::Mutex::new(Vec::new()),
+            held: crate::sync::AsyncMutex::owned(Vec::new(), state_owner.clone()),
             exception_hosts: self.0.exception_hosts.clone(),
             mask: self.0.mask.clone(),
-            values: tokio::sync::Mutex::default(),
+            values: crate::sync::AsyncMutex::owned(BTreeMap::new(), state_owner),
             each_use: self.0.each_use.clone(),
             plugin_provider: std::sync::OnceLock::new(),
             caller: std::sync::OnceLock::new(),
+            owner,
         }))
     }
 

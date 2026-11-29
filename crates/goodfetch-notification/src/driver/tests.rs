@@ -15,12 +15,12 @@ use futures_util::future::join_all;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_state::{RunState, RunStateOptions};
 use goodfetch_engine::secrets::PartyText;
+use goodfetch_engine::sync::AsyncMutex as Mutex;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::notifications::NotificationEvent;
 use goodfetch_test_support::TestEnv;
 use rstest::rstest;
-use tokio::sync::Mutex;
 
 use super::{Channel, Driver};
 use crate::failure::Failure;

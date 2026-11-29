@@ -339,8 +339,8 @@ fn plugin_index_import_immediately_stops_live_revoked_plugin_and_audits() {
     });
     let bundle = signer.sign(rev_index).unwrap();
 
-    let tracked_slot: Arc<tokio::sync::Mutex<Option<PluginInstance>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
+    let tracked_slot: Arc<crate::sync::AsyncMutex<Option<PluginInstance>>> =
+        Arc::new(crate::sync::AsyncMutex::new(None));
     let slot_for_op = Arc::clone(&tracked_slot);
     let signer_for_op = target_signer;
     let digest_for_op = target_digest;

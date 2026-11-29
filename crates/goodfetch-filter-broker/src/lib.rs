@@ -10,4 +10,6 @@
 pub mod broker;
 pub mod events;
 #[cfg(windows)]
+mod sync;
+#[cfg(windows)]
 pub mod win32;

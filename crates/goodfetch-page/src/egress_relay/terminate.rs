@@ -20,16 +20,13 @@
 //! The relay is a translation point (ADR 0127): how the site's handshake
 //! failed becomes the `certificate_invalid` failure [`failure_of`] names.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "a handshake's verify callback keeps the chain it saw for the task that waits on the handshake, never across another lock or an `.await` (ADR 0060)"
-)]
-
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use btls::pkey::PKey;
 use btls::ssl::{
@@ -83,7 +80,7 @@ const KEPT_SESSIONS: usize = 64;
 
 impl Sessions {
     fn kept(&self) -> MutexGuard<'_, VecDeque<(String, SslSession)>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 
     /// The latest session of `host`.
@@ -432,7 +429,7 @@ where
         Ok(ssl)
     })
     .map_err(|error| (None, Some(ssl::Error::from(error))))?;
-    let taken = || seen.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let taken = || seen.lock().take();
     let mut stream = SslStream::new(ssl, site).map_err(|error| (None, Some(error.into())))?;
     match Pin::new(&mut stream).connect().await {
         Ok(()) => match taken().or_else(|| resumed_chain(stream.ssl())) {
@@ -499,7 +496,7 @@ fn connector(
                     .collect()
             })
             .unwrap_or_default();
-        *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(chain);
+        *seen.lock() = Some(chain);
         Ok(())
     });
     if let Some((sessions, host)) = keeping {

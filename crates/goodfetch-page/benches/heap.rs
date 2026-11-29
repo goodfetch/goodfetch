@@ -3,6 +3,12 @@
 //! interception's per-request pipeline.
 
 mod scenarios;
+#[path = "../src/sync.rs"]
+#[expect(
+    unused_imports,
+    reason = "the scenario's relay uses Mutex and MutexGuard from sync, not AsyncMutex"
+)]
+mod sync;
 
 use std::hint::black_box;
 

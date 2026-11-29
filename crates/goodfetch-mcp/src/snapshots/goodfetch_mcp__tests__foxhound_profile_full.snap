@@ -69,6 +69,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       },
       "input_schema_keys": [
         "detached",
+        "group_member",
         "limits",
         "project",
         "recording",
@@ -119,7 +120,9 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "declaration",
         "detached",
         "extraction",
+        "group_member",
         "limits",
+        "partitions",
         "project",
         "recording",
         "run_id",
@@ -224,6 +227,85 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "input_schema_keys": [],
       "name": "engine_info",
       "operation": "engine.info"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "name",
+        "peer_address"
+      ],
+      "name": "group_init",
+      "operation": "group.init"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "authority_key",
+        "lead",
+        "name",
+        "peer_address",
+        "token"
+      ],
+      "name": "group_join",
+      "operation": "group.join"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "confirm"
+      ],
+      "name": "group_lead",
+      "operation": "group.lead"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [],
+      "name": "group_leave",
+      "operation": "group.leave"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "name"
+      ],
+      "name": "group_revoke",
+      "operation": "group.revoke"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [],
+      "name": "group_token",
+      "operation": "group.token"
     },
     {
       "annotations": {
@@ -490,6 +572,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       },
       "input_schema_keys": [
         "detached",
+        "group_member",
         "limits",
         "project",
         "recipe",
@@ -786,6 +869,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       },
       "input_schema_keys": [
         "checkpoint",
+        "group_member",
         "project",
         "rollback",
         "run_id",
@@ -829,6 +913,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "readOnlyHint": false
       },
       "input_schema_keys": [
+        "group_member",
         "limits",
         "plan",
         "project",
@@ -1107,5 +1192,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 252981
+  "tools_list_bytes": 264489
 }

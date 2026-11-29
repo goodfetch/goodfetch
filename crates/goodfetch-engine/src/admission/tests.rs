@@ -12,8 +12,10 @@
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use crate::sync::Mutex;
 
 use proptest::prelude::*;
 use rstest::rstest;
@@ -388,7 +390,7 @@ impl Gate for OneKey {
     }
 
     fn ready_at(&self, now: Instant) -> Option<Instant> {
-        let holds = self.holds.lock().unwrap();
+        let holds = self.holds.lock();
         Some(holds.last().map_or(now, |(until, _)| *until))
     }
 
@@ -401,7 +403,7 @@ impl Gate for OneKey {
     }
 
     fn hold(&mut self, _: &str, until: Instant, held: Held) {
-        self.holds.lock().unwrap().push((until, held));
+        self.holds.lock().push((until, held));
     }
 
     fn wake(&mut self, _: &str) {}
@@ -458,7 +460,6 @@ fn a_key_the_politeness_file_refuses_is_held_for_the_refusal() {
         let admitted = admission.admit(now).await;
         let held: Vec<(Duration, Held)> = holds
             .lock()
-            .unwrap()
             .iter()
             .map(|(until, held)| (until.duration_since(now), *held))
             .collect();
@@ -566,7 +567,7 @@ impl Gate for InOrder {
     }
 
     fn hold(&mut self, _: &str, until: Instant, held: Held) {
-        self.holds.lock().unwrap().push((until, held));
+        self.holds.lock().push((until, held));
         self.held_until = Some(until);
     }
 
@@ -635,12 +636,7 @@ fn a_key_its_run_refuses_ends_its_requests_unsent_until_the_moment_however_late(
             let next = admission.admit(now + at).await.unwrap();
             admitted.push((next.id, next.refused_until));
         }
-        let holds: Vec<Held> = holds
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, held)| *held)
-            .collect();
+        let holds: Vec<Held> = holds.lock().iter().map(|(_, held)| *held).collect();
         (admitted, holds)
     });
 
@@ -712,12 +708,7 @@ fn a_run_whose_grant_fills_its_keys_concurrency_keeps_its_turn_and_asks_nothing_
             .ended(&first.id, "shop.test", now, Ended::Done)
             .await;
         let next = admission.admit(now).await.map(|admitted| admitted.id);
-        let holds: Vec<Held> = holds
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, held)| *held)
-            .collect();
+        let holds: Vec<Held> = holds.lock().iter().map(|(_, held)| *held).collect();
         (
             [Some(first.id), while_in_flight, woken_in_flight, next],
             holds,

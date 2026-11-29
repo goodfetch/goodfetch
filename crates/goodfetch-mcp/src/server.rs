@@ -24,7 +24,7 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Map, Value};
-use tokio::sync::{OnceCell, RwLock, mpsc};
+use tokio::sync::{OnceCell, mpsc};
 use tokio_util::task::TaskTracker;
 
 use crate::engine::{EngineLink, ProgressUpdate, SharedEngineConnector};
@@ -32,6 +32,7 @@ use crate::profiles::{CODE_MODE_OPERATION, ResolvedProfile};
 use crate::projection::{error_tool_result, success_tool_result};
 use crate::resources::{EXPORTS_URI_PREFIX, ResourceStore};
 use crate::revisions;
+use crate::sync::AsyncMutex;
 
 /// Bounded queue for forwarding engine progress updates to MCP notifications.
 const PROGRESS_BUFFER: usize = 32;
@@ -93,7 +94,7 @@ enum SessionEngine {
 struct SessionState {
     engine: SessionEngine,
     tasks: TaskTracker,
-    exports: RwLock<BTreeMap<String, RegisteredExport>>,
+    exports: AsyncMutex<BTreeMap<String, RegisteredExport>>,
 }
 
 impl Drop for SessionState {
@@ -126,7 +127,7 @@ impl McpServer {
             session: Arc::new(SessionState {
                 engine: SessionEngine::Connected(engine),
                 tasks: TaskTracker::new(),
-                exports: RwLock::new(BTreeMap::new()),
+                exports: AsyncMutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -158,7 +159,7 @@ impl McpServer {
                     stateless_link,
                 },
                 tasks: TaskTracker::new(),
-                exports: RwLock::new(BTreeMap::new()),
+                exports: AsyncMutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -254,7 +255,7 @@ impl ServerHandler for McpServer {
         }
         if request.uri.starts_with(EXPORTS_URI_PREFIX) {
             let registered = {
-                let guard = self.session.exports.read().await;
+                let guard = self.session.exports.lock().await;
                 guard.get(&request.uri).cloned()
             };
             if let Some(export) = registered {
@@ -425,7 +426,7 @@ impl McpServer {
                 .with_mime_type(export.mime_type)
                 .with_size(export.size);
             {
-                let mut guard = self.session.exports.write().await;
+                let mut guard = self.session.exports.lock().await;
                 if guard.len() >= MAX_TRACKED_EXPORTS
                     && let Some(oldest) = guard.keys().next().cloned()
                 {

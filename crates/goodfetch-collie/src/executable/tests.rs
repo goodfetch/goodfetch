@@ -378,16 +378,20 @@ fn no_form_of_a_hard_value_passes_either_log_format(
     mask.join("outer", &SecretString::from(outer.as_str()), Reach::Value);
     let written = Written::default();
     let writer = written.clone();
-    let layer = tracing_subscriber::fmt::layer()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(Masked::new(masks, move || writer.clone()));
     let log = || {
         tracing::info!(inner = value, outer = %outer, "said {value} and {outer:?}");
     };
     if json {
+        let layer = tracing_subscriber::fmt::layer()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Masked::json(masks, move || writer.clone()));
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.json()), log);
     } else {
+        let layer = tracing_subscriber::fmt::layer()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Masked::new(masks, move || writer.clone()));
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), log);
     }
 

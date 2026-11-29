@@ -6,7 +6,9 @@
 //! holds as the Run ends is counted into the Run's counted work.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use goodfetch_clean_up_rules::removal::HostCache;
 use goodfetch_counted_work::Row;

@@ -1,20 +1,15 @@
 //! The Scripted model: answers call *n* with reply *n*, records each
 //! request, and fails the test when the calls and the script part ways.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a test adapter's script: one lock guards it for one call's step or one read, never across another lock or an `.await` (ADR 0060)"
-)]
-
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use futures_util::stream::{self, BoxStream, StreamExt as _};
 use goodfetch_model_provider::{CallContext, ModelProvider};
 use goodfetch_protocol::model::{ModelRequest, ModelResponsePart};
 
 use crate::reply::Reply;
+use crate::sync::{Mutex, MutexGuard};
 
 /// A Model provider that answers call *n* with reply *n* of its script.
 /// A call beyond the script ends with [`ScriptExhausted`]; that call, or a
@@ -123,9 +118,7 @@ impl ScriptedModel {
     }
 
     fn script(&self) -> MutexGuard<'_, Script> {
-        // A test that panicked holding the lock left the script whole: each
-        // step under it is one push and one pop.
-        self.script.lock().unwrap_or_else(PoisonError::into_inner)
+        self.script.lock()
     }
 }
 

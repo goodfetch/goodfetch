@@ -340,6 +340,10 @@ pub struct DomainQueues {
     recount: BTreeSet<String>,
     /// The counted domains whose wait ends by itself, by when it ends.
     expiring: BTreeSet<(Instant, String)>,
+    /// Domains fenced during a Partition handoff (ADR 0054): excluded from
+    /// `turns` so no waiting request under a fenced key is admitted until
+    /// unfenced.
+    fenced: BTreeSet<String>,
     /// Whether `crawl.continuous` is active (enables per-kind turn order and
     /// `domain_share` capping; off on batch crawls).
     continuous: bool,
@@ -369,6 +373,7 @@ impl DomainQueues {
             waits: Default::default(),
             recount: BTreeSet::new(),
             expiring: BTreeSet::new(),
+            fenced: BTreeSet::new(),
             continuous: false,
             revisit_order: RevisitOrder::DEFAULT,
             revisit_domain_share: RevisitDomainShare::DEFAULT.get(),
@@ -408,6 +413,9 @@ impl DomainQueues {
 
     /// `key` keeps its turn, as its state now stands.
     fn stand(&mut self, key: &str) {
+        if self.fenced.contains(key) {
+            return;
+        }
         if let Some(domain) = self.domains.get_mut(key) {
             let standing = domain_standing(domain);
             self.turns
@@ -532,9 +540,11 @@ impl Gate for DomainQueues {
         let before = domain_waiting_len(domain);
         if before == 0 {
             self.idle.remove(&request.key);
-            let standing = domain_standing(domain);
-            self.turns
-                .join(&mut domain.turn, &request.key, domain.in_flight, standing);
+            if !self.fenced.contains(&request.key) {
+                let standing = domain_standing(domain);
+                self.turns
+                    .join(&mut domain.turn, &request.key, domain.in_flight, standing);
+            }
         }
         self.ids.insert(place.1.clone());
         domain.waiting[lane].insert(place);
@@ -571,6 +581,59 @@ impl Gate for DomainQueues {
             }
         }
         self.queue_changed(key, before, after);
+    }
+
+    fn fence_key(&mut self, key: &str) {
+        self.fenced.insert(key.to_owned());
+        if let Some(domain) = self.domains.get_mut(key) {
+            self.turns.leave(&mut domain.turn);
+        }
+    }
+
+    fn unfence_key(&mut self, key: &str) {
+        if !self.fenced.remove(key) {
+            return;
+        }
+        if let Some(domain) = self.domains.get_mut(key)
+            && !domain_waiting_empty(domain)
+        {
+            let standing = domain_standing(domain);
+            self.turns
+                .join(&mut domain.turn, key, domain.in_flight, standing);
+        }
+    }
+
+    fn remove_key(&mut self, key: &str) {
+        self.fenced.remove(key);
+        let Some(domain) = self.domains.get_mut(key) else {
+            return;
+        };
+        let before = domain_waiting_len(domain);
+        for bucket in &mut domain.waiting {
+            for (_, id) in std::mem::take(bucket) {
+                self.ids.remove(&id);
+            }
+        }
+        domain.outside = false;
+        self.turns.leave(&mut domain.turn);
+        if domain.in_flight == 0 {
+            self.idle.insert(key.to_owned());
+        }
+        self.queue_changed(key, before, 0);
+    }
+
+    fn in_flight(&self, key: &str) -> usize {
+        self.domains.get(key).map_or(0, |domain| domain.in_flight)
+    }
+
+    fn known_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.domains.keys().cloned().collect();
+        for key in &self.fenced {
+            if !self.domains.contains_key(key) {
+                keys.push(key.clone());
+            }
+        }
+        keys
     }
 
     fn ready_at(&self, now: Instant) -> Option<Instant> {
@@ -710,10 +773,7 @@ impl Gate for DomainQueues {
                 // A request that ended well changes nothing of a domain
                 // whose state is clear, so most endings draw no lock.
                 if !(matches!(ending, Ending::Done) && domain.limits.is_clear()) {
-                    let mut entropy = self
-                        .entropy
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut entropy = self.entropy.lock();
                     domain.limits = domain.limits.ended(
                         others,
                         ending,
@@ -748,9 +808,11 @@ impl Gate for DomainQueues {
         } else if domain_is_ready(domain, now) {
             domain.ready_at = None;
         }
-        let standing = domain_standing(domain);
-        self.turns
-            .stand(&mut domain.turn, key, domain.in_flight, standing);
+        if !self.fenced.contains(key) {
+            let standing = domain_standing(domain);
+            self.turns
+                .stand(&mut domain.turn, key, domain.in_flight, standing);
+        }
         if wait_until.is_some() || backed_off || domain.journaled {
             self.changed.insert(key.to_owned());
         }

@@ -172,6 +172,10 @@ fn closing_and_dropping_on_an_async_worker_shuts_the_owned_runtime_down_in_the_b
 }
 
 /// A peer the test scripts, at the end of an in-memory pipe.
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test double holding a one-shot in-memory Link"
+)]
 struct Scripted(tokio::sync::Mutex<Option<Link>>);
 
 impl Dial for Scripted {
@@ -192,6 +196,10 @@ pub(crate) fn scripted() -> (
     let (client, peer) = tokio::io::duplex(64 * 1024);
     let (client_reader, client_writer) = tokio::io::split(client);
     let (peer_reader, peer_writer) = tokio::io::split(peer);
+    #[expect(
+        clippy::disallowed_types,
+        reason = "integration test double holding a one-shot in-memory Link"
+    )]
     let network = Network::in_memory(Scripted(tokio::sync::Mutex::new(Some(Link::new(
         client_reader,
         client_writer,

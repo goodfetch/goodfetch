@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use data_encoding::BASE64;
 
-use tokio::sync::Mutex;
+use crate::sync::AsyncMutex as Mutex;
 use tokio::time::Instant;
 
 use goodfetch_engine::clock::Clock;

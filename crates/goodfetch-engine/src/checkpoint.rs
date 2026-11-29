@@ -157,6 +157,8 @@ fn carry_failed(error: CarryError, path: &Path) -> WriteError {
 /// resume.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Held {
+    /// The `run-state` format version recorded in the file (e.g. `0.1`).
+    pub(crate) run_state_version: String,
     /// The Run's ID, as written.
     pub(crate) run_id: String,
     /// What kind of Run it is.
@@ -232,6 +234,7 @@ pub(crate) fn read(connection: &Connection, path: &Path) -> Result<Held, RunStat
         .map_err(|error| damaged(error.to_string()))?;
     let text = |value: &str| serde_json::Value::String(value.to_owned());
     Ok(Held {
+        run_state_version: found,
         run_id,
         kind: serde_json::from_value(text(&kind))
             .map_err(|error| damaged(format!("`kind`: {error}")))?,

@@ -5,16 +5,14 @@
 //! base64, and it goes to viewers as it came: nothing here decodes,
 //! encodes or writes a frame. The tier reaches its page through one narrow
 //! seam, [`ScreencastPage`], which a page's driver fills.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the tabs are read by a sync `WatchedSessions::watch` and changed under the Sessions' own lock, each lock guarding one map for one insert, removal or copy, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_cdp::generated::page::{
     ScreencastFrameAckParams, ScreencastFrameEvent, StartScreencastFormat, StartScreencastParams,
@@ -36,9 +34,10 @@ use super::driver::PageDriver;
 /// developer tools ask.
 const QUALITY: i64 = 80;
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 /// What a screencast needs of its page: its events, and the screencast's

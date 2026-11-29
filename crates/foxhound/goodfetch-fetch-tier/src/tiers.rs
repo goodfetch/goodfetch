@@ -24,15 +24,13 @@
 //! Size: the crate's one composition value and the pages it serves, each
 //! method a step of one served page's life, from its fetch on the tier
 //! its Session takes to its close.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the served pages' table is read and written in one step, before any `.await` and never under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
 use bytestring::ByteString;
@@ -183,7 +181,9 @@ pub struct HandedOver {
 
 impl Drop for HandedOver {
     fn drop(&mut self) {
-        let mut handed = lock(&self.served.handed);
+        let Some(mut handed) = self.served.handed.lock_on_drop() else {
+            return;
+        };
         if let Some(attempts) = handed.by_run.get_mut(&self.run) {
             attempts.retain(|(number, _)| *number != self.number);
             if attempts.is_empty() {
@@ -958,11 +958,10 @@ fn light_unavailable(settings: &Resolved, layer: SettingsLayer, label: Option<&s
     )
 }
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl FetchTiers {
@@ -1202,6 +1201,7 @@ impl FetchTiers {
                 _ => caching,
             }
         });
+        let state_owner = run.identity.owner().state_owner();
         Ok(HttpTier {
             addresses,
             transport: answering(caching.as_ref(), &transport),
@@ -1212,9 +1212,9 @@ impl FetchTiers {
             session_proxy: None,
             egress,
             bounds: FetchBounds::of(settings),
-            redundant: Arc::new(Redundant::of(settings)),
+            redundant: Arc::new(Redundant::owned(settings, state_owner.clone())),
             following: Following::of(settings),
-            sessions: Arc::new(SessionTransports::new(config, presents)),
+            sessions: Arc::new(SessionTransports::owned(config, presents, state_owner)),
             jars: Arc::default(),
         })
     }
@@ -2858,11 +2858,24 @@ struct Built {
 }
 
 impl SessionTransports {
+    #[cfg(test)]
     fn new(config: TransportConfig, presents: Option<DocumentRequest>) -> Self {
         Self {
             config,
             presents,
             built: Mutex::new(Built::default()),
+        }
+    }
+
+    fn owned(
+        config: TransportConfig,
+        presents: Option<DocumentRequest>,
+        owner: goodfetch_engine::sync::StateOwner,
+    ) -> Self {
+        Self {
+            config,
+            presents,
+            built: Mutex::owned(Built::default(), owner),
         }
     }
 
@@ -2877,10 +2890,7 @@ impl SessionTransports {
         session: &SessionId,
         local: &LocalSource,
     ) -> Result<(Arc<Reqwest>, AddressCheck), String> {
-        let mut built = self
-            .built
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut built = self.built.lock();
         if built.sessions.get(session) == Some(local)
             && let Some(kept) = built.transports.get(local)
         {
@@ -2931,10 +2941,7 @@ impl SessionTransports {
     /// Detaches `session` from its local source, dropping that source's
     /// transport once no open Session holds it.
     fn forget(&self, session: &SessionId) {
-        let mut built = self
-            .built
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut built = self.built.lock();
         let Some(local) = built.sessions.remove(session) else {
             return;
         };

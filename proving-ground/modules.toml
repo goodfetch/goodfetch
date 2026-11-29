@@ -69,7 +69,7 @@ tap = ["client_hello", "observation"]
 task = ["digest"]
 totp = []
 version = []
-websub = ["exchange"]
+websub = ["exchange", "sync"]
 
 [submodules.extraction]
 content_pages = []

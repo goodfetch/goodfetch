@@ -15,6 +15,10 @@
     clippy::disallowed_types,
     reason = "SQLite calls a VFS from any connection's thread: Mutexes over the tables an open reads, the files open and the holds, and a Condvar a held read waits on, with no lock order to test under loom"
 )]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test-only support fixture: a panicking test leaves held VFS state inspectable for cleanup and uses real-time deadline"
+)]
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};

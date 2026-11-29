@@ -11,13 +11,9 @@
 //!   subscriber of `topic` (query parameter `?topic=...`, defaulting to
 //!   `http://<host>/websub/feed.xml`).
 //! - `GET /websub/subscriptions`: reports the verified subscription count.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the Proving ground's local WebSub hub holds its own subscriber table outside the engine transport (ADR 0060)"
-)]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use hmac::{Hmac, Mac as _};
 use hyper::body::Bytes;
@@ -26,6 +22,7 @@ use serde_json::json;
 use sha2::Sha256;
 
 use crate::exchange::Reply;
+use crate::sync::Mutex;
 
 /// Default Atom feed served at `/websub/feed.xml` before any publish.
 const DEFAULT_FEED_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Proving Ground WebSub Feed</title><entry><id>urn:pg:websub:1</id><link href="http://example.test/1"/></entry></feed>"#;
@@ -77,12 +74,7 @@ impl WebSubHub {
         let default_topic = format!("http://{host}/websub/feed.xml");
         let reply = match (method, path) {
             (&Method::GET, "/websub/feed.xml") => {
-                let feed = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .feed_xml
-                    .clone();
+                let feed = self.state.lock().feed_xml.clone();
                 Reply {
                     status: StatusCode::OK,
                     content_type: "application/atom+xml; charset=utf-8",
@@ -106,12 +98,7 @@ impl WebSubHub {
                 Reply::json(StatusCode::OK, &json!({ "statuses": statuses }))
             }
             (&Method::GET, "/websub/subscriptions") => {
-                let verified = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .subscriptions
-                    .len();
+                let verified = self.state.lock().subscriptions.len();
                 Reply::json(StatusCode::OK, &json!({ "verified": verified }))
             }
             _ => plain(StatusCode::NOT_FOUND, "not found"),
@@ -138,10 +125,7 @@ impl WebSubHub {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(3600);
         let challenge = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.state.lock();
             guard.challenge_seq += 1;
             format!("pg-challenge-{}", guard.challenge_seq)
         };
@@ -159,24 +143,17 @@ impl WebSubHub {
         if !verified {
             return plain(StatusCode::BAD_GATEWAY, "callback verification failed");
         }
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .subscriptions
-            .push(Subscription {
-                callback,
-                topic,
-                secret,
-            });
+        self.state.lock().subscriptions.push(Subscription {
+            callback,
+            topic,
+            secret,
+        });
         plain(StatusCode::ACCEPTED, "subscribed")
     }
 
     async fn publish(&self, topic: &str, new_feed_xml: String) -> Vec<StatusCode> {
         let targets: Vec<Subscription> = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.state.lock();
             guard.feed_xml.clone_from(&new_feed_xml);
             guard
                 .subscriptions
@@ -230,6 +207,10 @@ fn sign_sha256(secret: &str, body: &[u8]) -> String {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test binds loopback TcpListener sockets to test the local WebSub hub end to end"
+)]
 mod tests {
     use std::convert::Infallible;
     use std::net::Ipv4Addr;
@@ -381,7 +362,7 @@ mod tests {
                                 .await
                                 .map(|b| String::from_utf8_lossy(&b.to_bytes()).into_owned())
                                 .unwrap_or_default();
-                            pushes.lock().unwrap().push((sig, body));
+                            pushes.lock().push((sig, body));
                             Ok::<_, Infallible>(reply_to_response(plain(StatusCode::ACCEPTED, "")))
                         }
                     });
@@ -433,7 +414,7 @@ mod tests {
             .await
             .expect("publish json");
         assert_eq!(pub_resp["statuses"], json!([202]));
-        let received = pushes.lock().unwrap().clone();
+        let received = pushes.lock().clone();
         assert_eq!(received.len(), 1);
         assert_eq!(
             received[0].0.as_deref(),

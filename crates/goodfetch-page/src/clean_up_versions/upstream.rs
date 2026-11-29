@@ -10,7 +10,9 @@
 //! outlasts `clean_up.fetch_timeout` leaves a Run the last version fetched.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_clean_up_rules::rules::{EMBEDDED_MANIFEST, without_cookie_sections};

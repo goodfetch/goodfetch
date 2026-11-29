@@ -10,8 +10,9 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
+
+use crate::sync::Mutex;
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::politeness::{
@@ -460,7 +461,7 @@ async fn run_until(
             .unwrap()
         {
             Taken::Granted(permit) => {
-                host.lock().unwrap().push((run.to_owned(), clock.wall()));
+                host.lock().push((run.to_owned(), clock.wall()));
                 clock.sleep(Duration::from_secs(3)).await;
                 politeness
                     .give_back(permit, rule.clone(), Ending::Done, clock.wall())
@@ -507,7 +508,7 @@ async fn two_runs_sharing_a_key_are_held_to_its_rate_over_a_minute() {
         run_until(&second, "second", thirty.clone(), &clock, end, &host),
     );
 
-    let host = host.into_inner().unwrap();
+    let host = host.lock().clone();
     let gaps_ok = host
         .windows(2)
         .all(|pair| pair[1].1.duration_since(pair[0].1).unwrap() >= Duration::from_secs(2));

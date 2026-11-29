@@ -18,7 +18,9 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "declaration",
         "detached",
         "extraction",
+        "group_member",
         "limits",
+        "partitions",
         "project",
         "recording",
         "run_id",
@@ -329,6 +331,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "readOnlyHint": false
       },
       "input_schema_keys": [
+        "group_member",
         "limits",
         "plan",
         "project",
@@ -395,5 +398,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "session.pages"
     }
   ],
-  "tools_list_bytes": 122779
+  "tools_list_bytes": 124533
 }

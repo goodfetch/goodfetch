@@ -160,11 +160,12 @@ use crate::hooks::Hooks;
 use crate::invariants::Invariants;
 use crate::labels;
 use crate::lease::{CommitError, Leases, WorkItemLease};
+use crate::partition::DomainHandoffSnapshot;
 use crate::policy::{CrawlPolicy, resumed_domain_policy};
 use crate::progress::{self, InFlight, Room, SharedInFlight};
 use crate::run_state::{
-    Asking, Chosen, Drawing, Drawn, DrawnSession, Local, Message, Opening, PermitAsk, QueuedEnd,
-    Ran, RunState, StateError, Stored, Unkeyed, Within,
+    Asking, Chosen, Drawing, Drawn, DrawnSession, Local, Message, Opening, PartitionCommand,
+    PermitAsk, QueuedEnd, Ran, RunState, StateError, Stored, Unkeyed, Within,
 };
 use crate::serving::{Crawls, Opened, Server};
 use crate::tier_choice::{self, AttemptPlan, Sampling, TierChoices, Unit};
@@ -307,7 +308,10 @@ pub(crate) async fn drive(
             .unwrap_or_default(),
         races,
         light: FetchTiers::light_allowed(settings.resolved()),
-        in_flight: std::sync::Arc::new(tokio::sync::Mutex::new(InFlight::default())),
+        in_flight: std::sync::Arc::new(crate::sync::AsyncMutex::owned(
+            InFlight::default(),
+            run.identity.owner().state_owner(),
+        )),
         untouched,
         code_free: code_free.map(std::sync::Arc::new),
         hooks,
@@ -602,12 +606,109 @@ enum Idled {
     Waits,
 }
 
+/// Pending fenced domain drain waiting until in-flight requests for every
+/// moving domain have ended and settled (ADR 0054).
+struct PendingDomainDrain {
+    domains: Vec<String>,
+    answer: oneshot::Sender<Result<Vec<DomainHandoffSnapshot>, StateError>>,
+}
+
+/// Partition handoff state owned by the delivery loop: domains held fenced
+/// while waiting for incoming handoffs, and pending outbound domain drains.
+#[derive(Default)]
+struct PartitionHandoffs {
+    held_incoming: BTreeSet<String>,
+    pending_drains: Vec<PendingDomainDrain>,
+}
+
+impl PartitionHandoffs {
+    fn open(admission: &mut Admission, initial_held: Vec<String>) -> Self {
+        let mut handoffs = Self::default();
+        for domain in initial_held {
+            admission.fence_key(&domain);
+            handoffs.held_incoming.insert(domain);
+        }
+        handoffs
+    }
+
+    fn is_busy(&self) -> bool {
+        !self.held_incoming.is_empty() || !self.pending_drains.is_empty()
+    }
+
+    async fn resolve_ready_drains(
+        &mut self,
+        run: &CrawlRun,
+        admission: &mut Admission,
+        state: &mut RunState,
+        in_flight: &SharedInFlight,
+    ) {
+        let mut remaining = Vec::new();
+        for drain in std::mem::take(&mut self.pending_drains) {
+            let ready = drain
+                .domains
+                .iter()
+                .all(|d| admission.in_flight(d) == 0 && !state.has_undrawn_for(d));
+            if !ready {
+                remaining.push(drain);
+                continue;
+            }
+            // Write the current Run-state batch first before reading/removing
+            // moving domain state (2026-11-07 Foxhound refactor amendment,
+            // story 45, ADR 0142).
+            let result = match state.seal().await {
+                Ok(()) => match state
+                    .stored()
+                    .export_and_remove_domains(drain.domains.clone())
+                    .await
+                {
+                    Ok((snapshots, tally)) => {
+                        for d in &drain.domains {
+                            admission.remove_key(d);
+                            state.remove_domain_pending(d);
+                            self.held_incoming.remove(d);
+                        }
+                        state.replace_tally(tally);
+                        show_counted(run, state, in_flight, []).await;
+                        Ok(snapshots)
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            run_id = %run.identity.id(),
+                            domains = ?drain.domains,
+                            "exporting moving domains during Partition handoff failed"
+                        );
+                        for d in &drain.domains {
+                            admission.unfence_key(d);
+                        }
+                        Err(error)
+                    }
+                },
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        run_id = %run.identity.id(),
+                        domains = ?drain.domains,
+                        "sealing Run state before Partition handoff failed"
+                    );
+                    for d in &drain.domains {
+                        admission.unfence_key(d);
+                    }
+                    Err(error)
+                }
+            };
+            let _ = drain.answer.send(result);
+        }
+        self.pending_drains = remaining;
+    }
+}
+
 /// The delivery loop's turn once nothing is in flight: it ends a stopped
 /// Run, waits for a Connection while none serves, and otherwise asks the
 /// work items whether to admit more, wait, or drain the Run.
 async fn idled(
     (run, resolved): (&CrawlRun, &Resolved),
-    (admission, state): (&mut Admission, &mut RunState),
+    (admission, state, handoffs): (&mut Admission, &mut RunState, &mut PartitionHandoffs),
     (servers, arrivals, in_flight): (&mut Vec<Serving>, &mut Opened, &SharedInFlight),
     (maintenance, mut websub): (
         Option<&ContinuousMaintenance>,
@@ -615,6 +716,9 @@ async fn idled(
     ),
     (halt, starved): (Option<Halt>, bool),
 ) -> Idled {
+    handoffs
+        .resolve_ready_drains(run, admission, state, in_flight)
+        .await;
     match halt {
         Some(Halt::Stop(reason)) => {
             end(run, admission, Ending::Stopped(reason)).await;
@@ -633,7 +737,7 @@ async fn idled(
         Waited::Again => Idled::Again(None),
     };
     if !servers.iter_mut().any(Serving::serves) {
-        let state = (admission, state);
+        let state = (admission, state, handoffs);
         return again(
             waited(
                 run,
@@ -647,12 +751,15 @@ async fn idled(
             .await,
         );
     }
+    if handoffs.is_busy() {
+        return Idled::Waits;
+    }
     let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
     match when_idle(run, admission, state, continuous).await {
         Ok(Idle::Admit) if !starved => Idled::Again(None),
         Ok(Idle::Admit | Idle::Wait) => Idled::Waits,
         Ok(Idle::Done) => {
-            let state = (admission, state);
+            let state = (admission, state, handoffs);
             again(
                 drained(
                     run,
@@ -947,6 +1054,10 @@ async fn deliver(
     let Some((mut admission, mut state)) = opened(run, settings, choices, arrivals).await else {
         return;
     };
+    let mut handoffs = PartitionHandoffs::open(
+        &mut admission,
+        std::mem::take(&mut arrivals.initial_held_domains),
+    );
     // Its before-request Hooks run before each request's Permit is taken
     // (#2905, the owner's decision of 2026-11-07 on #1546).
     if fetching.hooks.before_request() {
@@ -999,7 +1110,7 @@ async fn deliver(
             if undrawn {
                 release(run, state.stored()).await;
             }
-            let state = (&mut admission, &mut state);
+            let state = (&mut admission, &mut state, &mut handoffs);
             let serving = (&mut *servers, &mut *arrivals, in_flight);
             let continuous = (maintenance.as_ref(), websub.as_deref_mut());
             match idled(
@@ -1048,16 +1159,15 @@ async fn deliver(
                 servers.push(Serving::joined(server));
             }
             Some(ask) = arrivals.asked.next() => {
-                answered(run, (&mut admission, &mut state), in_flight, ask).await;
+                answered(run, (&mut admission, &mut state, &mut handoffs), in_flight, ask).await;
             }
             () = admission.serve_politeness() => {}
             Some(written) = settling.next(), if settles => {
                 let on = (&mut admission, servers.as_mut_slice());
                 completed(run, on, (&mut state, fetching, websub.as_deref_mut()), written).await;
+                handoffs.resolve_ready_drains(run, &mut admission, &mut state, in_flight).await;
             }
-            moved = taught.taken() => {
-                merged(run, (&mut admission, &mut state), in_flight, moved).await;
-            }
+            moved = taught.taken() => merged(run, (&mut admission, &mut state), in_flight, moved).await,
             ended = pages.ended() => {
                 let state = (&mut state, fetching);
                 let settlement = settled(run, read, state, servers, websub.as_deref(), ended).await;
@@ -1232,7 +1342,7 @@ async fn show_counted<'a>(
 /// A request's Permit, its admission answers (#2905).
 async fn answered(
     run: &CrawlRun,
-    (admission, state): (&mut Admission, &mut RunState),
+    (admission, state, handoffs): (&mut Admission, &mut RunState, &mut PartitionHandoffs),
     in_flight: &SharedInFlight,
     ask: Message,
 ) -> bool {
@@ -1246,6 +1356,10 @@ async fn answered(
             // was taken.
             let _ = answer.send(permit);
             return false;
+        }
+        Message::Partition(command) => {
+            return handle_partition_command(run, (admission, state, handoffs), in_flight, command)
+                .await;
         }
     };
     let is_seeding = question.is_seeding();
@@ -1267,6 +1381,85 @@ async fn answered(
     }
     show_counted(run, state, in_flight, []).await;
     true
+}
+
+async fn handle_partition_command(
+    run: &CrawlRun,
+    (admission, state, handoffs): (&mut Admission, &mut RunState, &mut PartitionHandoffs),
+    in_flight: &SharedInFlight,
+    command: PartitionCommand,
+) -> bool {
+    match command {
+        PartitionCommand::FenceDomains { domains, answer } => {
+            for d in &domains {
+                admission.fence_key(d);
+            }
+            let _ = answer.send(Ok(()));
+            false
+        }
+        PartitionCommand::FenceAndDrain { domains, answer } => {
+            for d in &domains {
+                admission.fence_key(d);
+            }
+            handoffs
+                .pending_drains
+                .push(PendingDomainDrain { domains, answer });
+            handoffs
+                .resolve_ready_drains(run, admission, state, in_flight)
+                .await;
+            true
+        }
+        PartitionCommand::HoldIncoming { domains, answer } => {
+            for d in domains {
+                admission.fence_key(&d);
+                handoffs.held_incoming.insert(d);
+            }
+            let _ = answer.send(Ok(()));
+            false
+        }
+        PartitionCommand::InstallHandoff { snapshot, answer } => {
+            admission.fence_key(&snapshot.domain_key);
+            handoffs.held_incoming.insert(snapshot.domain_key.clone());
+            match state.stored().install_domain_handoff(*snapshot).await {
+                Ok((added, changed)) => {
+                    let count = added.len();
+                    state.changed(changed);
+                    let committed = state.stored().commits();
+                    for waiting in state.added(added, committed) {
+                        admission.enqueue(waiting);
+                    }
+                    show_counted(run, state, in_flight, []).await;
+                    let _ = answer.send(Ok(count));
+                    false
+                }
+                Err(error) => {
+                    let _ = answer.send(Err(error));
+                    false
+                }
+            }
+        }
+        PartitionCommand::Unfence { domains, answer } => {
+            for d in &domains {
+                handoffs.held_incoming.remove(d);
+                admission.unfence_key(d);
+            }
+            let _ = answer.send(Ok(()));
+            true
+        }
+        PartitionCommand::SealAndListDomains { answer } => {
+            let result = match state.seal().await {
+                Ok(()) => state.stored().distinct_domains().await.map(|persisted| {
+                    let mut all: BTreeSet<String> = persisted.into_iter().collect();
+                    all.extend(admission.known_keys());
+                    all.extend(state.undrawn_domains());
+                    all.into_iter().collect()
+                }),
+                Err(error) => Err(error),
+            };
+            let _ = answer.send(result);
+            false
+        }
+    }
 }
 
 /// The ending of a crawl whose state or admission failed with `error`, or
@@ -1337,7 +1530,8 @@ pub(crate) async fn resume(
             // The crawl's Run state opens after this job, and counts its
             // requests on from what the run file then holds.
             let recovered = &mut Changed::default();
-            work_items::recover_leases(connection, &lost, retry_max, resumed_at, recovered)?;
+            let recovered_leases =
+                work_items::recover_leases(connection, &lost, retry_max, resumed_at, recovered)?;
             let fragments = labels::Fragments::read(connection)?;
             let invariants = Invariants::read(connection, fragments.clone())?;
             invariants.configure_continuous(&resolved);
@@ -1345,7 +1539,7 @@ pub(crate) async fn resume(
                 && goodfetch_frontier::revisit::earliest_due(connection)?.is_some();
             Ok((
                 work_items::left(connection)?,
-                has_scheduled_revisits,
+                (recovered_leases, has_scheduled_revisits),
                 labels::read(connection)?,
                 fragments,
                 tier_choice::read(connection)?,
@@ -1360,7 +1554,7 @@ pub(crate) async fn resume(
     let left = left.map(
         |(
             left,
-            has_scheduled_revisits,
+            (recovered_leases, has_scheduled_revisits),
             declared,
             fragments,
             choices,
@@ -1377,7 +1571,7 @@ pub(crate) async fn resume(
             ));
             (
                 left,
-                has_scheduled_revisits,
+                (recovered_leases, has_scheduled_revisits),
                 (labels, choices, (code_free, datasets, invariants)),
             )
         },
@@ -1388,15 +1582,29 @@ pub(crate) async fn resume(
             run.end(failed(&run.identity, &error)).await;
             return;
         }
-        Ok((0, false, labels)) => {
-            if let Err(error) = run.warnings.nothing_done(NothingDone::NothingPending).await {
+        Ok((left, (recovered_leases, has_scheduled_revisits), parts)) => {
+            if recovered_leases > 0
+                && let Err(error) = run
+                    .warnings
+                    .record_redone(goodfetch_protocol::run::RedoneReport {
+                        attempts: recovered_leases,
+                        batch_writes: 0,
+                    })
+                    .await
+            {
+                tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's redone count was not kept");
+            }
+            if left == 0
+                && !has_scheduled_revisits
+                && let Err(error) = run.warnings.nothing_done(NothingDone::NothingPending).await
+            {
                 tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's `nothingDone` was not kept");
             }
-            labels
+            parts
         }
-        Ok((_, _, labels)) => labels,
     };
     let egress = resumed_domain_policy(settings.resolved(), run.identity.id());
+    let invariants = invariants.with_partition_router(crawls.router(run.identity.id()));
     let opened = crawls.open(&run, egress, invariants, datasets).await;
     let code_free = CodeFree::of(code_free, &crawls, &tiers, &run.identity);
     Box::pin(drive(
@@ -1769,6 +1977,23 @@ impl<'a> Pooled<'a> {
 /// a work item leased waits for its Session of the browser client to be
 /// drawn, the Run draws those again first, in their turn, and admits no
 /// other work item, so no more wait than its Connections have room for
+async fn record_in_flight_start(
+    run: &std::sync::Arc<CrawlRun>,
+    pooled: &Pooled<'_>,
+    leased: &crate::work_items::Leased,
+    fetches: Option<FetchTier>,
+) {
+    pooled.fetching.in_flight.lock().await.began(
+        run,
+        in_flight_request(leased, fetches, run.identity.point_in_time()),
+    );
+    if let Some(router) = pooled.state.stored().partition_router() {
+        router.on_start_fetch(&leased.waiting.key);
+    }
+}
+
+/// Leases ready work items to every handler server with room, up to
+/// `handler_concurrency`, and starts each attempt on `pages`.
 /// (#2178).
 async fn lease_to_servers(
     run: &std::sync::Arc<CrawlRun>,
@@ -1852,10 +2077,7 @@ async fn lease_to_servers(
             let fetches = tiering
                 .tier()
                 .or(leased.is_source().then_some(FetchTier::Http));
-            pooled.fetching.in_flight.lock().await.began(
-                run,
-                in_flight_request(&leased, fetches, run.identity.point_in_time()),
-            );
+            record_in_flight_start(run, &pooled, &leased, fetches).await;
             pages.start(Box::new(Start {
                 server: (place, server.context.clone()),
                 leased: (leased, (session, in_browser), leased_count(&run.identity)),
@@ -2005,7 +2227,7 @@ enum Waited {
 async fn drained(
     run: &CrawlRun,
     resolved: &Resolved,
-    (admission, state): (&mut Admission, &mut RunState),
+    (admission, state, handoffs): (&mut Admission, &mut RunState, &mut PartitionHandoffs),
     servers: &mut Vec<Serving>,
     arrivals: &mut Opened,
     in_flight: &SharedInFlight,
@@ -2073,7 +2295,7 @@ async fn drained(
         progress::show_idle(run, true, next_due.map(|(wall, _)| wall));
         return waited(
             run,
-            (admission, state),
+            (admission, state, handoffs),
             servers,
             arrivals,
             in_flight,
@@ -2131,7 +2353,7 @@ async fn drained(
 /// `in_flight`.
 async fn waited(
     run: &CrawlRun,
-    (admission, state): (&mut Admission, &mut RunState),
+    (admission, state, handoffs): (&mut Admission, &mut RunState, &mut PartitionHandoffs),
     servers: &mut Vec<Serving>,
     arrivals: &mut Opened,
     in_flight: &SharedInFlight,
@@ -2160,7 +2382,7 @@ async fn waited(
                 return Waited::Again;
             }
             Some(ask) = arrivals.asked.next() => {
-                if answered(run, (&mut *admission, &mut *state), in_flight, ask).await {
+                if answered(run, (&mut *admission, &mut *state, &mut *handoffs), in_flight, ask).await {
                     return Waited::Again;
                 }
             }
@@ -2810,6 +3032,11 @@ async fn completed(
         again.push(outcome.again);
         state.changed(outcome.changed);
     }
+    if let Some(router) = state.stored().partition_router() {
+        for settling in &settlings {
+            router.on_finish_fetch(&settling.waiting.key);
+        }
+    }
     if let Some(ws) = websub {
         let http = fetching.http.cloned().map(std::sync::Arc::new);
         let now_ms = now_ms_of(run);
@@ -3061,9 +3288,16 @@ async fn opened(
     arrivals: &Opened,
 ) -> Option<(Admission, RunState)> {
     match open(run, settings, arrivals).await {
-        Ok((admission, (pool, opening), stored)) => {
-            Some((admission, RunState::new(pool, choices, opening, stored)))
-        }
+        Ok((admission, (pool, opening), stored)) => Some((
+            admission,
+            RunState::owned(
+                pool,
+                choices,
+                opening,
+                stored,
+                run.identity.owner().state_owner(),
+            ),
+        )),
         Err(error) => {
             tracing::error!(%error, run_id = %run.identity.id(), "the crawl's admission could not open");
             run.end(failed(&run.identity, &error)).await;

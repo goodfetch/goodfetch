@@ -40,6 +40,12 @@ impl DomainKeys {
         Self::new(overrides)
     }
 
+    /// Configured `crawl.domain_keys` host-to-key overrides (normalized).
+    #[must_use]
+    pub const fn overrides(&self) -> &BTreeMap<String, String> {
+        &self.overrides
+    }
+
     /// The domain key of a request to `url`.
     pub fn key(&self, url: &str) -> String {
         let host = normalized(host_of(url));

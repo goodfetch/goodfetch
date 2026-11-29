@@ -33,6 +33,7 @@ use goodfetch_engine::plugin_kinds::{Accounts, PluginCall, Primitive};
 use goodfetch_engine::run_state::{RunState, RunStateOptions};
 use goodfetch_engine::secrets::PartyText;
 use goodfetch_engine::settings::{Layers, resolve};
+use goodfetch_engine::sync::AsyncMutex as Mutex;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::catalog::{OperationClass, Product};
 use goodfetch_protocol::notifications::NotificationEvent;
@@ -43,7 +44,6 @@ use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::Mutex;
 use url::Url;
 
 use super::{CallFailure, NotificationCall, Params, PluginChannel, PluginNotificationCall};

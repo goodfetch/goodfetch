@@ -15,7 +15,8 @@ use goodfetch_protocol::run::RunId;
 use goodfetch_test_support::{HeldVfs, TestEnv};
 use rstest::rstest;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+
+use crate::sync::AsyncMutex as Mutex;
 
 use super::run::{call, run_folder};
 use super::{attached_with, dependencies, engine_with, hello};

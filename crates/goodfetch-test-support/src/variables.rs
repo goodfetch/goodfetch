@@ -101,6 +101,11 @@ pub const LOCAL_MODELS_DOWNLOADS_VARIABLE: &str = "GOODFETCH_LOCAL_MODELS_DOWNLO
 /// --callgrind-at-once` sets it, or the host's environment does (#2520).
 pub const CALLGRIND_AT_ONCE_VARIABLE: &str = "GOODFETCH_COUNTS_CALLGRIND_AT_ONCE";
 
+/// Set under a mutation run (`ci/mutants.sh`) so a failed test removes its
+/// folder on teardown instead of keeping it and printing
+/// `goodfetch-test-folder-kept=` (#2251).
+pub const DROP_KEPT_FOLDER_VARIABLE: &str = "GOODFETCH_TEST_DROP_KEPT_FOLDER";
+
 /// Set where the tests run with no GUI session, as the Release suite's
 /// macOS cells do on a runner started in the Background session (#3224):
 /// Chrome for Testing's full build cannot start headless there, so each
@@ -177,6 +182,7 @@ impl Variables {
             CALLGRIND_AT_ONCE_VARIABLE,
             PLAYWRIGHT_BROWSERS_VARIABLE,
             NO_GUI_SESSION_VARIABLE,
+            DROP_KEPT_FOLDER_VARIABLE,
             TOXIPROXY_DOWNLOADS_VARIABLE,
             CLAUDE_CODE_DOWNLOADS_VARIABLE,
             LIGHTPANDA_DOWNLOADS_VARIABLE,
@@ -226,6 +232,14 @@ impl Variables {
     /// `GOODFETCH_TEST_NO_GUI_SESSION` is set, to any value.
     pub fn no_gui_session(&self) -> bool {
         self.get(NO_GUI_SESSION_VARIABLE).is_some()
+    }
+
+    /// Whether a failed test's teardown removes its folder instead of keeping
+    /// it: `GOODFETCH_TEST_DROP_KEPT_FOLDER` is set to a non-empty value other
+    /// than `"0"` (#2251).
+    pub fn drop_kept_folder(&self) -> bool {
+        self.get(DROP_KEPT_FOLDER_VARIABLE)
+            .is_some_and(|value| !value.is_empty() && value != "0")
     }
 
     /// The cap on the Callgrind children a counts benchmark runs at once:

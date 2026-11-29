@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "78"
+version = "79"
 
 [[capability]]
 name = "lifecycle"
@@ -1264,5 +1264,28 @@ covers = [
   "error:effect_output_invalid",
   "error:effect_uncertain",
 ]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+# SDK handlers for Collie Plugin kinds (ADRs 0033, 0081, 0102, 0104 and 0109;
+# issues 3400 and 3401): `connect()` declares handlers per kind in `hello`'s
+# `handlers` map, refuses ambiguous/clashing registrations with
+# `setting_invalid`, refuses `detached` on a Run using a registered handler
+# with `detach_unsupported` naming the choosing key, refuses resuming a Run
+# whose registered handler is gone before work, dispatches incoming kind calls
+# (`extract.content`, `proxy.acquire`, `notification.send`) where the program's
+# code runs (TypeScript event loop, Python async task on connection loop /
+# sync thread pool off the private loop thread, Rust `EventStream` without
+# spawning), preserves `GoodfetchError` codes, wraps other exceptions in
+# `<kind>_handler_failed`, and fails dropped calls as the kind's unreachable
+# code. Played by the Scripted engine in TypeScript and Python (asyncio, Trio
+# and sync), attached and as a Daemon, and as the Daemon Rust's client crate
+# reaches.
+[[capability]]
+name = "sdk-handlers"
+
+[[capability.case]]
+id = "sdk-handlers-registration-dispatch-and-detach"
+covers = ["story:11-57", "story:11-131"]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-rust = ["daemon"] }

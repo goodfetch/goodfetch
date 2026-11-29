@@ -27,7 +27,9 @@ from opentelemetry import trace
 if TYPE_CHECKING:
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
-COVERS = pytest.mark.covers("story:7-72", "story:7-73", "story:7-114", "story:7-76")
+COVERS = pytest.mark.covers(
+    "story:7-72", "story:7-73", "story:7-114", "story:7-76", "story:11-57"
+)
 
 
 class _MemoryByteStream(ByteStream):

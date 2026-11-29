@@ -1,7 +1,7 @@
 //! SDK handlers end-to-end and conformance tests (spec #596, ticket #1029;
 //! ADRs 0033, 0104, 0109 and 0132).
 //!
-//! Covers: story:7-72, story:7-73, story:7-114, story:7-76
+//! Covers: story:7-72, story:7-73, story:7-114, story:7-76, story:11-57, story:11-131
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
@@ -199,9 +199,23 @@ fn daemon_routes_sdk_handlers_only_to_the_client_that_registered_them() {
             .await
             .unwrap();
 
-        // Client A's Run can use client_a_only (auto-selected via `registered`).
+        // Client A's Run can use client_a_only (auto-selected via `registered`),
+        // and cannot be started `detached` while using that SDK handler.
         let run_a = client_a.start().await.unwrap();
         run_a.finish().await.unwrap();
+        let detached_a = client_a.start_recipe("demo").detached().await.unwrap_err();
+        assert_eq!(
+            detached_a.code(),
+            ErrorCode::DETACH_UNSUPPORTED,
+            "{detached_a}"
+        );
+        let detached_details: goodfetch_protocol::run::DetachUnsupportedDetails =
+            detached_a.details().unwrap();
+        assert_eq!(detached_details.key, "content.extractor");
+        assert!(
+            detached_details.fix.contains("content.extractor"),
+            "{detached_details:?}"
+        );
 
         // Client B's Run naming client_a_only is refused with setting_invalid.
         let refused = client_b

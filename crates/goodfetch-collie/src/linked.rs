@@ -98,6 +98,7 @@ impl fmt::Debug for ConnectOptions {
             .field("settings", &self.settings)
             .field("project", &self.project)
             .field("handlers", &self.handlers)
+            .field("duplicate_handlers", &self.duplicate_handlers)
             .field("resolve_secret", &self.resolve_secret)
             .finish()
     }

@@ -42,6 +42,7 @@ mod response_recordings;
 mod results;
 mod run_view_and_copies;
 mod scripted_daemon;
+mod sdk_handlers_conformance;
 mod session_events;
 mod sessions;
 mod settings;

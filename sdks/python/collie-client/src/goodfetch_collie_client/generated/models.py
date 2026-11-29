@@ -215,6 +215,36 @@ class Asked(RootModel[Literal[True]]):
     """The format, with its default options."""
 
 
+class AttachEndReason(StrEnum):
+    """Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003)."""
+
+    lease_lost = "lease_lost"
+    """The work item's lease ran out before its attempt ended."""
+    lease_released = "lease_released"
+    """The work item's attempt ended and released its lease."""
+    unconfirmed = "unconfirmed"
+    """
+    The attach's cut could not be confirmed against the lease (for example,
+    a Browser host's link dropped or its fail-safe timer expired, or the
+    engine crashed while the attach was open).
+    """
+
+
+class AttachEndedDetails(BaseModel):
+    """
+    What `attach_ended` details: why the raw CDP attach ended and, when bound
+    to a crawl work item, its ID (ADR 0003).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: AttachEndReason
+    """Why the attach ended (`lease_lost`, `lease_released`, or `unconfirmed`)."""
+    work_item_id: str | None = None
+    """The crawl work item whose lease bounded this attach, if any."""
+
+
 class AttestationFailureReason(StrEnum):
     """
     Why a Plugin artifact's provenance attestation was refused (ADR 0033,
@@ -4856,6 +4886,28 @@ class PublicSigningKey(BaseModel):
     """The key type, `OKP`."""
     x: str
     """The public key, in unpadded Base64url."""
+
+
+class RawCdpAttachView(BaseModel):
+    """One raw CDP attach recorded in a Run's state (ADR 0003)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    attach_id: str
+    """The attach's endpoint ID (`cdp_endpoint_id`)."""
+    cut_reason: str | None = None
+    """
+    Why the attach ended (`lease_lost`, `lease_released`, `unconfirmed`,
+    `closed`, `browser_close`, `client_disconnected`, `page_closed`), or
+    `None` while still open under a live writer.
+    """
+    page_id: str
+    """The lent page ID."""
+    session_id: str
+    """The lent page's Session ID."""
+    work_item_id: str | None = None
+    """The crawl work item ID whose lease bounded this attach, if any."""
 
 
 class Reached(BaseModel):
@@ -13849,6 +13901,12 @@ class RunProgress(BaseModel):
     """
     Its place among the Run's progress values, which only goes up:
     `run.progress`'s `after` takes it.
+    """
+    raw_cdp_attaches: list[RawCdpAttachView] | None = None
+    """
+    Raw CDP attaches recorded in this Run's state (ADR 0003). When no live
+    writer holds the Run's lock, any attach with no recorded cut is shown
+    with `cut_reason = Some("unconfirmed")` without writing.
     """
     run_id: RunId
     """The Run's ID."""

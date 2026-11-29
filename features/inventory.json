@@ -1777,6 +1777,17 @@
       ]
     },
     {
+      "id": "error:attach_ended",
+      "kind": "error",
+      "area": null,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:attempt_ended",
       "kind": "error",
       "area": 6,

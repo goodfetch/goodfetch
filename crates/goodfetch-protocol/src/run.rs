@@ -57,7 +57,8 @@ pub use self::list::{
 };
 pub use self::progress::{
     EngineStep, HumanPause, PauseOrigin, RUN_INTERRUPTED, RUN_PROGRESS, RUN_PROGRESS_READ,
-    RUN_REPORT, RunInterruptedDetails, RunProgress, RunProgressParams, RunStorage, RunWriter,
+    RUN_REPORT, RawCdpAttachView, RunInterruptedDetails, RunProgress, RunProgressParams,
+    RunStorage, RunWriter,
 };
 
 pub use self::report::{

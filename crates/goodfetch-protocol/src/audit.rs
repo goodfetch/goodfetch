@@ -463,6 +463,12 @@ pub const LENT_PAGE_ATTACHED: SharedTypeValue = kind(
     "A page was lent to the program's own Playwright client (ADR 0089).",
 );
 
+/// A Lent page's raw CDP attach ended or was cut (ADRs 0003 and 0089).
+pub const LENT_PAGE_ENDED: SharedTypeValue = kind(
+    "lent_page_ended",
+    "A Lent page's raw CDP attach ended or was cut (`lease_lost`, `lease_released`, `unconfirmed`, `closed`, `browser_close`, `client_disconnected`, or `page_closed`), recorded beside its attach in the Audit log (ADR 0003).",
+);
+
 /// A `stealth` Session's Fingerprint method chosen.
 pub const FINGERPRINT_METHOD_CHOSEN: SharedTypeValue = kind(
     "fingerprint_method_chosen",
@@ -596,6 +602,7 @@ pub const ENTRIES: Entries = Entries {
         ENDPOINT_REFUSALS_FOLDED,
         RAW_CDP_ATTACHED,
         LENT_PAGE_ATTACHED,
+        LENT_PAGE_ENDED,
         FINGERPRINT_METHOD_CHOSEN,
         CERTIFICATE_PINNED,
         CERTIFICATE_CHANGE_ACCEPTED,

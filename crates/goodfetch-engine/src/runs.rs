@@ -5176,6 +5176,7 @@ impl Registry {
             run_state: self.setup.run_state.clone(),
             tables: self.setup.tables.clone(),
             clock: self.setup.engine.clock(),
+            audit: self.setup.engine.audit().clone(),
             entropy: self.setup.entropy.fork(),
             owner: self.for_one_run.child(),
         };
@@ -6066,6 +6067,7 @@ impl Registry {
             run_state: self.setup.run_state.clone(),
             tables: self.setup.tables.clone(),
             clock: self.setup.engine.clock(),
+            audit: self.setup.engine.audit().clone(),
             entropy: self.setup.entropy.fork(),
             index: self.setup.engine.run_index().clone(),
             events: self.setup.events.clone(),

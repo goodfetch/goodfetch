@@ -20,6 +20,7 @@ use super::lifecycle::{self, Next, RunEvent};
 use super::report::{self, EndFacts, ReportPart};
 use super::writer::{retried, try_lock};
 use super::{Aborter, Forwarder, RUN_FILE, RunError};
+use crate::audit::AuditLog;
 use crate::clock::Clock;
 use crate::entropy::Entropy;
 use crate::events::Events;
@@ -39,6 +40,7 @@ pub(super) struct TakeOver {
     pub(super) run_state: RunStateOptions,
     pub(super) tables: Vec<RunStateTables>,
     pub(super) clock: Clock,
+    pub(super) audit: AuditLog,
     pub(super) entropy: Entropy,
     /// The Run index, as this engine opened it.
     pub(super) index: RunIndex,
@@ -238,6 +240,13 @@ impl TakeOver {
         let state = RunState::open(file, &self.run_state, self.tables.clone(), epoch, &writer)
             .await
             .map_err(|error| self.unavailable(&error))?;
+        run_state::raw_cdp_attaches::reconcile_unconfirmed(
+            &state,
+            &self.audit,
+            &self.run_id,
+            self.clock.wall(),
+        )
+        .await;
         let prior_replayed = self
             .index
             .read(self.run_id.clone())

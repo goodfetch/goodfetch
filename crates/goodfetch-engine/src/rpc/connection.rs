@@ -805,6 +805,10 @@ async fn serve_carried(
             .engine
             .known_certificates()
             .attach_mirror(outgoing.clone());
+        connection
+            .engine
+            .attach_leases()
+            .attach_mirror(outgoing.clone());
     }
     let mut session = Session {
         dispatch,
@@ -834,6 +838,7 @@ async fn serve_carried(
             .engine
             .known_certificates()
             .detach_mirror();
+        session.connection.engine.attach_leases().detach_mirror();
     }
     let authenticated = session.connection.surface.get().is_some();
     logging.cancel();
@@ -1272,6 +1277,15 @@ impl Session<'_> {
                     && self.access.trace_mirror().is_some()
                 {
                     self.seed_cert_pins(&notification).await;
+                } else if notification.method() == crate::lease::ATTACH_LEASE_NOTIFICATION
+                    && self.access.trace_mirror().is_some()
+                {
+                    if let Some(params) = notification.params() {
+                        self.connection
+                            .engine
+                            .attach_leases()
+                            .receive_notice(params);
+                    }
                 } else {
                     self.notification(notification);
                 }

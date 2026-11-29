@@ -16,6 +16,7 @@ use super::discard::truncate_wal;
 use super::folder::read_recorded;
 use super::writer::{retried, try_lock};
 use super::{RUN_FILE, RunError};
+use crate::audit::AuditLog;
 use crate::checkpoint::CHECKPOINT_FILE;
 use crate::clock::Clock;
 use crate::entropy::Entropy;
@@ -31,6 +32,7 @@ pub(super) struct Editing {
     pub(super) run_state: RunStateOptions,
     pub(super) tables: Vec<RunStateTables>,
     pub(super) clock: Clock,
+    pub(super) audit: AuditLog,
     pub(super) entropy: Entropy,
     /// Under whose blocking policy it runs.
     pub(super) owner: TaskOwner,
@@ -150,6 +152,13 @@ impl Editing {
         )
         .await
         .map_err(|error| self.of_state(error))?;
+        run_state::raw_cdp_attaches::reconcile_unconfirmed(
+            &state,
+            &self.audit,
+            &self.run_id,
+            self.clock.wall(),
+        )
+        .await;
         let written = state
             .write(move |connection| {
                 connection.pragma_update(None, "secure_delete", "ON")?;

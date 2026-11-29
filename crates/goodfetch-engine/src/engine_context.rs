@@ -52,6 +52,7 @@ use crate::events::Events;
 use crate::governor::Governor;
 use crate::home::Home;
 use crate::known_certificates::KnownCertificates;
+use crate::lease::AttachLeaseHost;
 use crate::ledger::Ledger;
 use crate::mask::Masks;
 use crate::metrics::Metrics;
@@ -621,6 +622,7 @@ pub(crate) struct Host {
 pub(crate) struct Stores {
     owner: Arc<TaskOwner>,
     known_certificates: KnownCertificates,
+    attach_leases: AttachLeaseHost,
     ledger: Ledger,
     run_index: RunIndex,
     saved_identities: SavedIdentityStore,
@@ -660,6 +662,7 @@ impl Stores {
         let cache_folder = home.response_cache(version);
         Self {
             known_certificates: KnownCertificates::of(home, vfs.clone(), Arc::clone(&connections)),
+            attach_leases: AttachLeaseHost::default(),
             response_cache: ResponseCache::of(
                 cache_folder.clone(),
                 vfs.clone(),
@@ -948,6 +951,11 @@ impl EngineContext {
     /// The user's known-certificates store (ADR 0042).
     pub fn known_certificates(&self) -> &KnownCertificates {
         &self.stores.known_certificates
+    }
+
+    /// Browser-host-side bridge for lease-bound raw CDP attaches (ADR 0003).
+    pub fn attach_leases(&self) -> &AttachLeaseHost {
+        &self.stores.attach_leases
     }
 
     /// The user's Usage ledger (ADR 0041).

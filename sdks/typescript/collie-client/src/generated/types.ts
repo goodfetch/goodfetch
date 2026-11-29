@@ -233,6 +233,13 @@ export type ProductVersion = string;
  */
 export type Asked = true;
 /**
+ * Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AttachEndReason".
+ */
+export type AttachEndReason = "lease_lost" | "lease_released" | "unconfirmed";
+/**
  * Why a Plugin artifact's provenance attestation was refused (ADR 0033,
  * issue 916).
  *
@@ -2796,6 +2803,23 @@ export interface ArtifactUnavailableOfflineDetails {
    * installed Plugins that use it.
    */
   pinnedBy: Pinner[];
+}
+/**
+ * What `attach_ended` details: why the raw CDP attach ended and, when bound
+ * to a crawl work item, its ID (ADR 0003).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "AttachEndedDetails".
+ */
+export interface AttachEndedDetails {
+  /**
+   * Why the attach ended (`lease_lost`, `lease_released`, or `unconfirmed`).
+   */
+  reason: AttachEndReason;
+  /**
+   * The crawl work item whose lease bounded this attach, if any.
+   */
+  workItemId?: string | null;
 }
 /**
  * What `audit.export` takes: nothing.
@@ -11514,6 +11538,36 @@ export interface PublicSigningKey {
   x: string;
 }
 /**
+ * One raw CDP attach recorded in a Run's state (ADR 0003).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RawCdpAttachView".
+ */
+export interface RawCdpAttachView {
+  /**
+   * The attach's endpoint ID (`cdp_endpoint_id`).
+   */
+  attachId: string;
+  /**
+   * Why the attach ended (`lease_lost`, `lease_released`, `unconfirmed`,
+   * `closed`, `browser_close`, `client_disconnected`, `page_closed`), or
+   * `None` while still open under a live writer.
+   */
+  cutReason?: string | null;
+  /**
+   * The lent page ID.
+   */
+  pageId: string;
+  /**
+   * The lent page's Session ID.
+   */
+  sessionId: string;
+  /**
+   * The crawl work item ID whose lease bounded this attach, if any.
+   */
+  workItemId?: string | null;
+}
+/**
  * What `page.wait_for_url`, `page.wait_for_load_state` and
  * `locator.wait_for` answer once the state they waited for came.
  *
@@ -12696,6 +12750,12 @@ export interface RunProgress {
    * `run.progress`'s `after` takes it.
    */
   position: number;
+  /**
+   * Raw CDP attaches recorded in this Run's state (ADR 0003). When no live
+   * writer holds the Run's lock, any attach with no recorded cut is shown
+   * with `cut_reason = Some("unconfirmed")` without writing.
+   */
+  rawCDPAttaches?: RawCdpAttachView[];
   /**
    * The Run's ID.
    */

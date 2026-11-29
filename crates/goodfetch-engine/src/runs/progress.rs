@@ -168,6 +168,7 @@ impl Progressing {
             storage: self.storage.clone(),
             stop_reason: self.stop_reason.clone(),
             last: self.last,
+            raw_cdp_attaches: Vec::new(),
             kind_parts: self.kind_parts.clone(),
         };
         Unencoded {
@@ -478,6 +479,10 @@ pub(super) fn committed(
             .transpose()
             .map_err(decode)?,
         last: true,
+        raw_cdp_attaches: crate::run_state::raw_cdp_attaches::read_views(
+            connection,
+            writer == RunWriter::Live,
+        )?,
         kind_parts: Map::new(),
     }))
 }
@@ -504,6 +509,14 @@ pub(super) fn fill(
         if let Err(error) = part.fill(connection, typed, progress) {
             tracing::warn!(%error, run_id = %progress.run_id, "a part of the Run's progress could not be read");
         }
+    }
+    if progress.raw_cdp_attaches.is_empty()
+        && let Ok(attaches) = crate::run_state::raw_cdp_attaches::read_views(
+            connection,
+            progress.writer == RunWriter::Live,
+        )
+    {
+        progress.raw_cdp_attaches = attaches;
     }
     typed.encode_into(progress);
 }

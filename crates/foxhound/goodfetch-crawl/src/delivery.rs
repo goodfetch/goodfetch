@@ -1365,6 +1365,10 @@ async fn answered(
             return handle_partition_command(run, (admission, state, handoffs), in_flight, command)
                 .await;
         }
+        Message::RawCdpAttach(ask) => {
+            state.handle_raw_cdp_attach(ask);
+            return false;
+        }
     };
     let is_seeding = question.is_seeding();
     if is_seeding && let Some(forget_ms) = state.stored().frontier().forget_after_ms() {
@@ -1790,6 +1794,7 @@ impl Fetching<'_> {
         &self,
         (run, of_run): (&std::sync::Arc<CrawlRun>, &std::sync::Arc<RunHandOver>),
         (leased, lease, watch): (&Leased, &WorkItemLease, &Watch),
+        pool_session_id: &goodfetch_protocol::page::SessionId,
         (second_copies, fetch_admission, reserved_send): (
             SecondCopies,
             FetchAdmission,
@@ -1804,7 +1809,13 @@ impl Fetching<'_> {
             crawl_request: leased.crawl_request.id.clone(),
             domain_key: leased.waiting.key.clone(),
             second_copies,
-            lease: handler_lease(run, (leased, lease, watch), &self.in_flight),
+            lease: handler_lease(
+                run,
+                (leased, lease, watch),
+                pool_session_id,
+                &self.in_flight,
+                &self.asking,
+            ),
             fetch_admission,
             reserved_send,
             page_check: self.labels.settings.page_check(label).cloned(),
@@ -2090,6 +2101,7 @@ async fn lease_to_servers(
             let hand_over = fetching.hand_over(
                 (run, pooled.handing),
                 (&leased, &lease, &watch),
+                &session.id,
                 (copies, admission.clone(), reserved_send),
                 reader.as_ref(),
                 conditional_revisit,
@@ -3306,6 +3318,7 @@ fn settle_sessions(
         let _ = pool.settle(reader, &waiting.key, Effect::Neutral, pool_settings, now);
     }
     let changes = pool.changes();
+    state.notify_raw_cdp_waiters();
     let settle_outcome = match escalated_outcome {
         Some(outcome) => outcome,
         None if session_outcome == SettleOutcome::Unchanged => transport_outcome,

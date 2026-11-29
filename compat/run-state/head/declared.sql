@@ -202,6 +202,15 @@ CREATE TABLE pool_tiers (
             browser INTEGER NOT NULL,
             state TEXT NOT NULL DEFAULT 'base'
         ) STRICT;
+CREATE TABLE raw_cdp_attaches (
+    attach_id TEXT NOT NULL PRIMARY KEY,
+    page_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    work_item_id TEXT,
+    opened_at TEXT NOT NULL,
+    cut_reason TEXT,
+    cut_at TEXT
+) STRICT;
 CREATE TABLE record_counts (
             dataset TEXT NOT NULL PRIMARY KEY,
             committed INTEGER NOT NULL,

@@ -31,6 +31,7 @@ from goodfetch_collie_client.generated.models import (
     Product,
     ProgressMessage,
     ProjectSettings,
+    RawCdpAttachView,
     Recording,
     RecordingReport,
     RedoneReport,
@@ -3259,6 +3260,12 @@ class CrawlRunProgress(RunProgress):
     """
     Its place among the Run's progress values, which only goes up:
     `run.progress`'s `after` takes it.
+    """
+    raw_cdp_attaches: list[RawCdpAttachView] | None = None
+    """
+    Raw CDP attaches recorded in this Run's state (ADR 0003). When no live
+    writer holds the Run's lock, any attach with no recorded cut is shown
+    with `cut_reason = Some("unconfirmed")` without writing.
     """
     requests: RequestProgress | None = None
     """Its requests by state."""

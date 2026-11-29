@@ -634,6 +634,48 @@
       "const": true,
       "description": "The format, with its default options."
     },
+    "AttachEndReason": {
+      "description": "Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003).",
+      "oneOf": [
+        {
+          "const": "lease_lost",
+          "description": "The work item's lease ran out before its attempt ended.",
+          "type": "string"
+        },
+        {
+          "const": "lease_released",
+          "description": "The work item's attempt ended and released its lease.",
+          "type": "string"
+        },
+        {
+          "const": "unconfirmed",
+          "description": "The attach's cut could not be confirmed against the lease (for example,\na Browser host's link dropped or its fail-safe timer expired, or the\nengine crashed while the attach was open).",
+          "type": "string"
+        }
+      ]
+    },
+    "AttachEndedDetails": {
+      "description": "What `attach_ended` details: why the raw CDP attach ended and, when bound\nto a crawl work item, its ID (ADR 0003).",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/AttachEndReason",
+          "arrived_in": "0.1",
+          "description": "Why the attach ended (`lease_lost`, `lease_released`, or `unconfirmed`)."
+        },
+        "work_item_id": {
+          "arrived_in": "0.1",
+          "description": "The crawl work item whose lease bounded this attach, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
     "AttestationFailureReason": {
       "description": "Why a Plugin artifact's provenance attestation was refused (ADR 0033,\nissue 916).",
       "oneOf": [
@@ -14840,6 +14882,48 @@
       ],
       "type": "object"
     },
+    "RawCdpAttachView": {
+      "description": "One raw CDP attach recorded in a Run's state (ADR 0003).",
+      "properties": {
+        "attach_id": {
+          "arrived_in": "0.1",
+          "description": "The attach's endpoint ID (`cdp_endpoint_id`).",
+          "type": "string"
+        },
+        "cut_reason": {
+          "arrived_in": "0.1",
+          "description": "Why the attach ended (`lease_lost`, `lease_released`, `unconfirmed`,\n`closed`, `browser_close`, `client_disconnected`, `page_closed`), or\n`None` while still open under a live writer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page_id": {
+          "arrived_in": "0.1",
+          "description": "The lent page ID.",
+          "type": "string"
+        },
+        "session_id": {
+          "arrived_in": "0.1",
+          "description": "The lent page's Session ID.",
+          "type": "string"
+        },
+        "work_item_id": {
+          "arrived_in": "0.1",
+          "description": "The crawl work item ID whose lease bounded this attach, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "attach_id",
+        "page_id",
+        "session_id"
+      ],
+      "type": "object"
+    },
     "Reached": {
       "description": "What `page.wait_for_url`, `page.wait_for_load_state` and\n`locator.wait_for` answer once the state they waited for came.",
       "type": "object"
@@ -17139,6 +17223,14 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "raw_cdp_attaches": {
+          "arrived_in": "0.1",
+          "description": "Raw CDP attaches recorded in this Run's state (ADR 0003). When no live\nwriter holds the Run's lock, any attach with no recorded cut is shown\nwith `cut_reason = Some(\"unconfirmed\")` without writing.",
+          "items": {
+            "$ref": "#/$defs/RawCdpAttachView"
+          },
+          "type": "array"
         },
         "run_id": {
           "$ref": "#/$defs/RunId",
@@ -23218,6 +23310,19 @@
       "group": "refused",
       "json_rpc_class": -32002,
       "name": "artifact_unavailable_offline",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The raw CDP attach (`page.lend()`) ended because its work item's lease ended (`lease_lost` or `lease_released`) or could not be confirmed (`unconfirmed`), including when the lease ended while waiting for the Session's other work items to finish (ADR 0003).",
+      "details": {
+        "$ref": "#/$defs/AttachEndedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "attach_ended",
       "product": "collie",
       "retryable": false
     },
@@ -38838,6 +38943,13 @@
       "arrived_in": "0.1",
       "description": "A page was lent to the program's own Playwright client (ADR 0089).",
       "name": "lent_page_attached",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Lent page's raw CDP attach ended or was cut (`lease_lost`, `lease_released`, `unconfirmed`, `closed`, `browser_close`, `client_disconnected`, or `page_closed`), recorded beside its attach in the Audit log (ADR 0003).",
+      "name": "lent_page_ended",
       "product": "collie",
       "type": "audit_kind"
     },

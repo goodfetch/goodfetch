@@ -358,3 +358,42 @@ fn placement_enforces_adr_0056_machine_bound_and_client_browser_rules() {
         SESSION_BOUND_TO_MACHINE.name
     );
 }
+
+/// Pre-release `0.0.x` Group members speak the current `run-state` format
+/// minor (`0.1`), so handing off a `0.1` run state to a `0.0.0` member
+/// succeeds while a newer `0.2` or `1.0` run state is still refused.
+///
+/// Covers: story:3-109, story:3-110
+#[test]
+fn placement_maps_pre_release_member_to_current_run_state_format_minor() {
+    let mut pre = member("worker-b", 0, 10, 20);
+    pre.capabilities.product_version = ProductVersion::parse("0.0.0").unwrap();
+    let members = vec![pre];
+
+    let current = PlacementRequest {
+        run_state_version: Some(ProductVersion::parse("0.1.0").unwrap()),
+        ..PlacementRequest::default()
+    };
+    assert_eq!(
+        select_member(&members, &current).unwrap().member,
+        "worker-b"
+    );
+
+    let newer_minor = PlacementRequest {
+        run_state_version: Some(ProductVersion::parse("0.2.0").unwrap()),
+        ..PlacementRequest::default()
+    };
+    assert_eq!(
+        select_member(&members, &newer_minor).unwrap_err().code(),
+        "format_version_unsupported"
+    );
+
+    let newer_major = PlacementRequest {
+        run_state_version: Some(ProductVersion::parse("1.0.0").unwrap()),
+        ..PlacementRequest::default()
+    };
+    assert_eq!(
+        select_member(&members, &newer_major).unwrap_err().code(),
+        "format_version_unsupported"
+    );
+}

@@ -235,6 +235,9 @@ pub fn eligible_members(
     }
 
     // 6. Product minor version check for resumed/handed-off runs (ADR 0030, 0055).
+    // Pre-release `0.0.x` builds speak the current `run-state` format minor
+    // (`RUN_STATE.version`, e.g. `0.1`), so map `0.0` to `RUN_STATE.version`
+    // while keeping released `>= 0.1` / `>= 1.0` minor checks exact.
     let version_candidates: Vec<&MemberRecord> = if let Some(required) = &request.run_state_version
     {
         let required_mm = required.major_minor();
@@ -243,7 +246,12 @@ pub fn eligible_members(
             .copied()
             .filter(|m| {
                 let mm = m.capabilities.product_version.major_minor();
-                mm.major == required_mm.major && mm.minor >= required_mm.minor
+                let (major, minor) = if mm.major == 0 && mm.minor == 0 {
+                    (RUN_STATE.version.major, RUN_STATE.version.minor)
+                } else {
+                    (mm.major, mm.minor)
+                };
+                major == required_mm.major && minor >= required_mm.minor
             })
             .collect()
     } else {

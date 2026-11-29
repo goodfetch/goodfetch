@@ -1226,6 +1226,67 @@ impl Drop for ClosingOnDrop {
     }
 }
 
+/// Owns the [`crate::sessions::EnginePage`] and paused [`browser_fetch::PendingBody`]
+/// handed out by `BrowserPages::fetch` until the caller reads or aborts it
+/// (issue 1632).
+struct EnginePendingBody {
+    engine_page: Option<crate::sessions::EnginePage>,
+    pending: Option<browser_fetch::PendingBody>,
+}
+
+impl crate::page_value::PendingBodyDriver for EnginePendingBody {
+    fn read(mut self: Box<Self>) -> Opening<'static, Result<FetchedBody, CallError>> {
+        Box::pin(async move {
+            let Some(mut engine_page) = self.engine_page.take() else {
+                return Err(crate::errors::network_error(
+                    "",
+                    "the browser closed the request's page",
+                ));
+            };
+            let Some(pending) = self.pending.take() else {
+                engine_page.close().await;
+                return Err(crate::errors::network_error(
+                    "",
+                    "the browser closed the request's page",
+                ));
+            };
+            let result = {
+                let (driver, document_continued) = engine_page.fetch_parts();
+                pending.read(driver, document_continued).await
+            };
+            engine_page.close().await;
+            result.map(|body| match body {
+                browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
+                browser_fetch::Body::Cut { received, expected } => {
+                    FetchedBody::Cut { received, expected }
+                }
+            })
+        })
+    }
+
+    fn abort(mut self: Box<Self>) -> Opening<'static, ()> {
+        Box::pin(async move {
+            if let Some(engine_page) = self.engine_page.take() {
+                if let Some(pending) = self.pending.take() {
+                    pending.abort(engine_page.driver()).await;
+                }
+                engine_page.close().await;
+            }
+        })
+    }
+}
+
+impl Drop for EnginePendingBody {
+    fn drop(&mut self) {
+        if let Some(engine_page) = self.engine_page.take()
+            && let Some(pending) = self.pending.take()
+            && let Some(paused_id) = pending.paused_id()
+        {
+            engine_page.close_failing(paused_id.clone());
+        }
+    }
+}
+
 impl BrowserPages for Opener {
     fn open<'a>(
         &'a self,
@@ -1464,19 +1525,44 @@ impl BrowserPages for Opener {
                 .sessions
                 .engine_page(&session, &value, EngineWork::Request)
                 .await?;
-            let (driver, document_continued) = engine_page.fetch_parts();
-            let fetched = browser_fetch::send(driver, document_continued, &steps, &sent).await;
-            let forwarded = fetched.as_ref().is_ok_and(|fetched| {
-                !fetched.response.from_service_worker
-                    && engine_page
-                        .driver()
-                        .proxy()
-                        .is_some_and(|proxy| proxy.forwarded(&fetched.response.url))
-            });
-            engine_page.close().await;
-            let fetched = fetched?;
-            let headers = fetched
-                .response
+            let opened = {
+                let (driver, document_continued) = engine_page.fetch_parts();
+                browser_fetch::open(driver, document_continued, &steps, &sent).await
+            };
+            let opened = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    engine_page.close().await;
+                    return Err(error);
+                }
+            };
+            let (response, body, forwarded) = match opened {
+                browser_fetch::Opened::Ready { fetched, forwarded } => {
+                    engine_page.close().await;
+                    let body = match fetched.body {
+                        browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
+                        browser_fetch::Body::Cut { received, expected } => {
+                            FetchedBody::Cut { received, expected }
+                        }
+                    };
+                    (fetched.response, body, forwarded)
+                }
+                browser_fetch::Opened::Paused {
+                    response,
+                    forwarded,
+                    pending,
+                } => (
+                    response,
+                    FetchedBody::Pending(crate::page_value::PendingBody::new(Box::new(
+                        EnginePendingBody {
+                            engine_page: Some(engine_page),
+                            pending: Some(*pending),
+                        },
+                    ))),
+                    forwarded,
+                ),
+            };
+            let headers = response
                 .headers
                 .iter()
                 .flat_map(|(name, values)| {
@@ -1486,15 +1572,10 @@ impl BrowserPages for Opener {
                 })
                 .collect();
             Ok(EngineFetched {
-                url: fetched.response.url,
-                status: fetched.response.status,
+                url: response.url,
+                status: response.status,
                 headers,
-                body: match fetched.body {
-                    browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
-                    browser_fetch::Body::Cut { received, expected } => {
-                        FetchedBody::Cut { received, expected }
-                    }
-                },
+                body,
                 forwarded,
             })
         })

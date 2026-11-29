@@ -561,9 +561,9 @@ pub struct EngineFetch {
     pub body: Option<bytes::Bytes>,
 }
 
-/// What [`BrowserPages::fetch`] answers: the response and its body, its
-/// content codings decoded by the browser.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What [`BrowserPages::fetch`] answers: the response head and its body,
+/// its content codings decoded by the browser.
+#[derive(Debug)]
 pub struct EngineFetched {
     /// The URL that answered.
     pub url: String,
@@ -578,8 +578,51 @@ pub struct EngineFetched {
     pub forwarded: bool,
 }
 
-/// A body [`BrowserPages::fetch`] read, as it arrived.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Driver backing a [`PendingBody`], owned by `pages` so `page_value` stays
+/// decoupled from `browser_fetch` and `sessions` (ADR 0126).
+pub(crate) trait PendingBodyDriver: Send {
+    fn read(self: Box<Self>) -> Opening<'static, Result<FetchedBody, CallError>>;
+    fn abort(self: Box<Self>) -> Opening<'static, ()>;
+}
+
+/// A response body still paused at the browser's response stage: reading it
+/// reads the whole body and closes the page; aborting or dropping it fails
+/// the paused response unread and closes the page (issue 1632).
+pub struct PendingBody(Box<dyn PendingBodyDriver>);
+
+impl PendingBody {
+    pub(crate) fn new(driver: Box<dyn PendingBodyDriver>) -> Self {
+        Self(driver)
+    }
+
+    /// Reads the paused response's body whole from the browser and closes its
+    /// page.
+    ///
+    /// # Errors
+    ///
+    /// `navigation_failed` when the browser fails to decode the body or loses
+    /// the page, or `response_limit_exceeded` when the body passes the Run's
+    /// limits.
+    pub async fn read(self) -> Result<FetchedBody, CallError> {
+        self.0.read().await
+    }
+
+    /// Fails the paused response unread and closes its page.
+    pub async fn abort(self) {
+        self.0.abort().await;
+    }
+}
+
+impl std::fmt::Debug for PendingBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingBody").finish_non_exhaustive()
+    }
+}
+
+/// A body [`BrowserPages::fetch`] hands over: either already read (a
+/// redirect, replay or scripted stand-in) or still paused in the browser
+/// until read or aborted.
+#[derive(Debug)]
 pub enum FetchedBody {
     /// Whole: its bytes after any content coding.
     Whole(Vec<u8>),
@@ -591,6 +634,9 @@ pub enum FetchedBody {
         /// What its `Content-Length` declared, if it declared one.
         expected: Option<u64>,
     },
+    /// Still paused at the browser's response stage until read or aborted
+    /// (issue 1632).
+    Pending(PendingBody),
 }
 
 /// A Session of a Product's Session pool, as a browser page opens in it.

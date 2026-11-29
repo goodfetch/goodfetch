@@ -141,6 +141,12 @@ pub trait Body: Send {
     fn truncated(&mut self) -> Finishing<'_> {
         Box::pin(async {})
     }
+
+    /// Stops an unread or refused body cleanly (default: no-op), e.g., failing
+    /// a paused browser-fetch response before closing its page (issue 1632).
+    fn abort(&mut self) -> Finishing<'_> {
+        Box::pin(async {})
+    }
 }
 
 /// A hop's answer, its head read and its body still arriving.
@@ -834,10 +840,11 @@ async fn fetch_on(
         // A type that names none counts as none, so the body is sniffed.
         let declared = declared(sent.headers.get("content-type")).map(str::to_owned);
         // A type the head names is judged before any byte of the body is
-        // read: the body is dropped unread, its connection with it.
+        // read: the body is aborted unread, its connection with it.
         if let (Some(accepts), Some(declared)) = (accepts, &declared)
             && let Some(refused) = accepts.refused(sent.status, &typed(Some(declared), &[], "").0)
         {
+            sent.body.abort().await;
             return Ok(unaccepted_fetched(hop.url.clone(), sent, refused));
         }
         let codings: Vec<&str> = if sent.decoded {
@@ -862,6 +869,7 @@ async fn fetch_on(
         let body = match read {
             Read::Whole(body) => body,
             Read::Refused(refused) => {
+                sent.body.abort().await;
                 return Ok(unaccepted_fetched(hop.url.clone(), sent, refused));
             }
         };
@@ -965,12 +973,14 @@ async fn read_body(
         BodyFailure::Corrupt => TransportFailure::ContentDecodingFailed.error(url),
         BodyFailure::Limit(exceeded) => exceeded.error(),
     };
-    // Any failure once the head arrived cuts the body (ADR 0118).
-    while let Some(chunk) = body
-        .chunk()
-        .await
-        .map_err(|_| truncated(url, received, expected))?
-    {
+    // Any transport failure once the head arrived cuts the body (ADR 0118),
+    // except a browser-tier failure (such as content decoding or body limits)
+    // reported while reading a paused browser-fetch body (issue 1632).
+    while let Some(chunk) = body.chunk().await.map_err(|failure| match failure {
+        TransportFailure::Browser(browser) => browser.0,
+        TransportFailure::ContentDecodingFailed => failure.error(url),
+        _ => truncated(url, received, expected),
+    })? {
         received += chunk.len();
         limits
             .judge_decoded(url, u64::try_from(received).unwrap_or(u64::MAX), None)

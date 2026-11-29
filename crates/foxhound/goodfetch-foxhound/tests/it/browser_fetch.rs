@@ -662,3 +662,115 @@ fn a_body_cut_once_the_browser_read_it_fails_each_attempt_on_the_browser_tiers(#
         "requests other than two"
     );
 }
+
+/// Under `fetch.tier: auto` with `fetch.http_from: browser`, browser-fetch
+/// hands a response's head over before reading its body so `crawl.content_types`
+/// skips a refused type (`fetch-edge.test/endless/pdf`) promptly with bounded
+/// bytes read, while an accepted HTML page's body reaches the handler whole
+/// (issue 1632).
+///
+/// Covers: story:6-264, setting:crawl.content_types, setting:fetch.tier, setting:fetch.http_from
+#[test]
+fn browser_fetch_skips_an_endless_refused_type_before_reading_its_body() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let mut settings = settings(&proving_ground, "auto");
+    settings["site_preferences"] = json!({ "respect_robots_txt": false });
+    settings["crawl"] = json!({ "retry": { "max": 0 } });
+    settings["politeness"] = json!({ "domain": { "delay": 0 } });
+    settings["timeout"] = json!({ "navigation": 8_000 });
+    let endless_url = proving_ground.url("fetch-edge.test", "/endless/pdf");
+    let accepted_url = proving_ground.url(HOST, "/corpus/article?n=1");
+
+    let mut handled: BTreeMap<String, String> = BTreeMap::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        "endless-pdf",
+        &[
+            json!({ "url": endless_url, "label": "page" }),
+            json!({ "url": accepted_url, "label": "page" }),
+        ],
+        &json!({ "page": {} }),
+        &settings,
+        &mut |inside, handle| {
+            let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
+            if handle["tier"] == "http" {
+                let read = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": handle["page_id"], "formats": { "markdown": true } }),
+                );
+                let text = read["result"]["markdown"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                handled.insert(url, text);
+            }
+            json!({ "result": { "records": [] } })
+        },
+    );
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": "endless-pdf" }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+    let by_url: BTreeMap<String, Value> = outcomes["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no outcomes: {outcomes}"))
+        .iter()
+        .map(|outcome| {
+            (
+                outcome["request"]["url"].as_str().unwrap().to_owned(),
+                json!([
+                    outcome["kind"],
+                    outcome["reason"],
+                    outcome["error"]["code"],
+                    outcome["attempts"],
+                ]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        by_url.get(&endless_url),
+        Some(&json!(["skipped", "content_type", null, 1])),
+        "{by_url:?}"
+    );
+    assert_eq!(
+        by_url.get(&accepted_url),
+        Some(&json!(["succeeded", null, null, 1])),
+        "{by_url:?}"
+    );
+    assert!(
+        !handled.contains_key(&endless_url),
+        "endless PDF must never reach the handler"
+    );
+    let accepted_text = handled
+        .get(&accepted_url)
+        .expect("accepted HTML page reached the http handler");
+    assert!(
+        !accepted_text.is_empty(),
+        "accepted HTML page body reached the handler whole"
+    );
+    let sent_bytes: Vec<u64> = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|request| {
+            request.host.starts_with("fetch-edge.test") && request.target == "/endless/pdf"
+        })
+        .filter_map(|request| {
+            request
+                .delivery
+                .as_ref()
+                .and_then(|delivery| delivery["body_sent"].as_u64())
+        })
+        .collect();
+    assert!(
+        sent_bytes.iter().all(|&bytes| bytes < 16 * 1024 * 1024),
+        "endless PDF body bytes sent must be bounded, got {sent_bytes:?}"
+    );
+}

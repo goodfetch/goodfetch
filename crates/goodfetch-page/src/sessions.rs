@@ -752,6 +752,25 @@ impl EnginePage {
             drop(in_browser);
         }
     }
+
+    /// Fails `paused` with `AbortReason::Aborted` and closes this page in the
+    /// background, used when a pending browser-fetch body is dropped unread
+    /// (issue 1632).
+    pub(crate) fn close_failing(mut self, paused: crate::cdp::PausedId) {
+        if let Some(in_browser) = self.in_browser.take() {
+            let driver = self.driver.clone();
+            self.owner.spawn(async move {
+                let _ = crate::cdp::CdpPage::of(&driver)
+                    .fail(
+                        &paused,
+                        goodfetch_protocol::page::route::AbortReason::Aborted,
+                    )
+                    .await;
+                driver.close().await;
+                drop(in_browser);
+            });
+        }
+    }
 }
 
 impl Drop for EnginePage {

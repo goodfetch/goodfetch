@@ -99,9 +99,13 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
     if !handles.is_empty() {
         files.push(("handles.ts", handle_classes(layer, &handles)?));
     }
-    if layer.product == Product::Collie {
-        files.push(("mcp-tools.ts", mcp_tools::file()?));
-    }
+    files.push((
+        "mcp-tools.ts",
+        match layer.product {
+            Product::Collie => mcp_tools::collie_file()?,
+            Product::Foxhound => mcp_tools::foxhound_file()?,
+        },
+    ));
     // Collie's client package types each scope's `settings` (ADR 0083);
     // Foxhound's types a crawl's and a Label's (ADR 0093).
     files.push((
@@ -595,7 +599,7 @@ pub(super) fn plugins(layer: &Layer) -> String {
                 text.push_str(&doc("  ", &method.description, Stability::Stable, None));
                 let _ = writeln!(
                     text,
-                    "  readonly {}(request: {}, options: CallOptions): {} | Promise<{}>;",
+                    "  {}(request: {}, options: CallOptions): {} | Promise<{}>;",
                     camel(&method.name),
                     method.params.0,
                     method.result.0,

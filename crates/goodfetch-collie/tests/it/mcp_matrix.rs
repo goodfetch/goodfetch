@@ -18,7 +18,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_test_support::{ProvingGround, StrictStdout, TestEnv};
+use goodfetch_test_support::{ProvingGround, StrictStdout, Suite, TestEnv, Variables};
 use rmcp::ClientHandler;
 use rmcp::model::{
     CallToolRequestParams, CancelledNotificationParam, ClientConfig, ProtocolVersion,
@@ -650,6 +650,7 @@ fn run_rmcp_matrix_cell(
     }
 }
 
+/// Covers: story:11-233
 #[rstest]
 #[case::stdio_2025_03_26(TransportKind::Stdio, "2025-03-26")]
 #[case::http_2025_03_26(TransportKind::Http, "2025-03-26")]
@@ -660,12 +661,25 @@ fn run_rmcp_matrix_cell(
 #[case::stdio_2026_07_28(TransportKind::Stdio, "2026-07-28")]
 #[case::http_2026_07_28(TransportKind::Http, "2026-07-28")]
 fn rmcp_client_matrix_cell(#[case] transport: TransportKind, #[case] revision: &str) {
+    // ADR 0070 (#1369): Pre-merge runs only the TypeScript v2 client on Linux;
+    // Release (and direct `just mcp-matrix`) runs every `rmcp` cell on Linux
+    // and the stdio cells on non-Linux.
+    let suite = Variables::from_process()
+        .suite()
+        .expect("GOODFETCH_TEST_SUITE names a suite");
+    if suite == Suite::PreMerge {
+        return;
+    }
+    if cfg!(not(target_os = "linux")) && !matches!(transport, TransportKind::Stdio) {
+        return;
+    }
     let pg_env = TestEnv::new();
     let pg = ProvingGround::start(&pg_env, MATRIX_SEED).expect("start Proving ground");
     let result = run_rmcp_matrix_cell(COLLIE, &["mcp", "--attached"], transport, revision, &pg);
     assert_eq!(result, Ok(()), "matrix cell failed: {result:?}");
 }
 
+/// Covers: story:11-233
 #[test]
 fn rmcp_matrix_negotiation_edge_cases() {
     let env = TestEnv::new();

@@ -1010,7 +1010,7 @@ fn browser_cache_max_unused_age_is_set_only_by_the_machines_own_layers(
 /// so a program or Recipe cannot suppress a user's Limit threshold
 /// Notifications (ADR 0041).
 ///
-/// Covers: story:3-73, setting:usage.thresholds
+/// Covers: story:3-73, story:11-273, setting:usage.thresholds
 #[rstest]
 #[case::the_operator_policy(SettingsLayer::OperatorPolicy, None)]
 #[case::user_configuration(SettingsLayer::UserConfiguration, None)]
@@ -1025,6 +1025,57 @@ fn usage_thresholds_is_set_only_by_the_machines_own_layers(
 
     let outcome = resolve(&layers, Product::Collie, Product::Collie);
 
+    assert_eq!(outcome.err().map(|error| error.code()), refused);
+}
+
+/// `saved_identity.cookie_expiry_window` defaults to 3 days, is clearable to
+/// `null`, and is set only in user configuration or an Operator policy so a
+/// program or Recipe cannot suppress cookie-expiry warnings (ADR 0056).
+///
+/// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
+#[test]
+fn saved_identity_cookie_expiry_window_defaults_to_three_days_and_clears_to_null() {
+    use goodfetch_protocol::page::identity::{
+        DEFAULT_COOKIE_EXPIRY_WINDOW_MS, SAVED_IDENTITY_COOKIE_EXPIRY_WINDOW,
+    };
+
+    let defaults = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    assert_eq!(
+        defaults.get::<Option<std::time::Duration>>(&SAVED_IDENTITY_COOKIE_EXPIRY_WINDOW),
+        Some(std::time::Duration::from_millis(
+            DEFAULT_COOKIE_EXPIRY_WINDOW_MS
+        ))
+    );
+
+    let cleared = only(
+        SettingsLayer::UserConfiguration,
+        "saved_identity.cookie_expiry_window",
+        &Value::Null,
+    );
+    let resolved_cleared = resolve(&cleared, Product::Collie, Product::Collie).unwrap();
+    assert_eq!(
+        resolved_cleared.get::<Option<std::time::Duration>>(&SAVED_IDENTITY_COOKIE_EXPIRY_WINDOW),
+        None
+    );
+}
+
+/// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
+#[rstest]
+#[case::the_operator_policy(SettingsLayer::OperatorPolicy, None)]
+#[case::user_configuration(SettingsLayer::UserConfiguration, None)]
+#[case::project_configuration(SettingsLayer::ProjectConfiguration, Some("setting_not_applicable"))]
+#[case::the_recipe(SettingsLayer::Recipe, Some("setting_not_applicable"))]
+#[case::the_run(SettingsLayer::Run, Some("setting_not_applicable"))]
+fn saved_identity_cookie_expiry_window_is_set_only_by_the_machines_own_layers(
+    #[case] layer: SettingsLayer,
+    #[case] refused: Option<&str>,
+) {
+    let layers = only(
+        layer,
+        "saved_identity.cookie_expiry_window",
+        &json!(604_800_000),
+    );
+    let outcome = resolve(&layers, Product::Collie, Product::Collie);
     assert_eq!(outcome.err().map(|error| error.code()), refused);
 }
 

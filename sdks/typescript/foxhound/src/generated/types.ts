@@ -57,10 +57,18 @@ export type BlockCause =
  * A tier that fetches a crawl request's document (ADR 0020), from the
  * cheapest up.
  *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `http`: An HTTP request, over reqwest in `standard` and `identified` Sessions.
+ * - `discovered_api`: The site's own API, found from its pages.
+ * - `browser_fetch`: A request sent from a browser page's context.
+ * - `light_browser`: A browser that runs scripts without layout.
+ * - `browser`: Collie's browser page.
+ *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "FetchTier".
  */
-export type FetchTier = "http" | "discovered_api" | "browser_fetch" | "light_browser" | "browser";
+export type FetchTier = "http" | "discovered_api" | "browser_fetch" | "light_browser" | "browser" | (string & {});
 /**
  * The kind of an invalid-certificate exception (ADR 0042).
  *
@@ -690,6 +698,14 @@ export type SinkDeliverAction =
   | {
       kind: "backfill";
     };
+/**
+ * How a Sink writes the Records it receives (ADR 0026), keyed on its own
+ * `key` or else each Dataset's (ADR 0103).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "WriteMode".
+ */
+export type WriteMode = "append" | "upsert" | "insert_only" | "replace" | "history";
 /**
  * What a Sink's probe found.
  *
@@ -4723,6 +4739,221 @@ export interface SinkListParams {
   settings?: {
     [k: string]: unknown;
   };
+}
+/**
+ * What `sink.deliver` hands a Sink Plugin or SDK handler: one commit-ordered
+ * batch of Records from one Dataset, carrying ADR 0008's delivery ID and run
+ * epoch (ADRs 0008, 0026, 0033 and 0104). Fields a newer engine adds are
+ * ignored by the receiver (ADRs 0077 and 0082).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "SinkPluginDeliverParams".
+ */
+export interface SinkPluginDeliverParams {
+  /**
+   * The Dataset these Records belong to.
+   */
+  dataset: string;
+  /**
+   * The Dataset's declared JSON Schema, when declared.
+   */
+  declaredSchema?: {
+    [k: string]: unknown;
+  };
+  /**
+   * The batch's deterministic delivery ID (matching the leading Record's
+   * delivery ID, identical on every retry of this batch).
+   */
+  deliveryId: string;
+  /**
+   * The registered SDK handler's name when routed to a Client's SDK handler;
+   * absent for a process Plugin.
+   */
+  handler?: string | null;
+  /**
+   * The Sink's key field names under a keyed write mode, when configured.
+   */
+  key?: string[] | null;
+  /**
+   * The Records to deliver, in commit order with no gap.
+   */
+  records: SinkPluginRecord[];
+  /**
+   * The run epoch of this copy of the Run (ADR 0003).
+   */
+  runEpoch: number;
+  /**
+   * The Run's ID.
+   */
+  runId: string;
+  /**
+   * The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or
+   * `history`).
+   */
+  writeMode: WriteMode;
+}
+/**
+ * One committed Record handed to a Sink Plugin or SDK handler inside
+ * [`SinkPluginDeliverParams`] (ADRs 0008, 0026 and 0104).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "SinkPluginRecord".
+ */
+export interface SinkPluginRecord {
+  /**
+   * When it was committed, RFC 3339 in UTC.
+   */
+  committedAt: string;
+  /**
+   * Its deterministic delivery ID (`<run_id>/<sink>/<dataset>/<number>`),
+   * identical across retries and Run copies (ADR 0008).
+   */
+  deliveryId: string;
+  /**
+   * Under a keyed write mode, the values of its key fields in order; absent
+   * under `append`.
+   */
+  key?: unknown[] | null;
+  /**
+   * Its 1-based commit number in its Dataset.
+   */
+  number: number;
+  /**
+   * The committed Record value.
+   */
+  value: {
+    [k: string]: unknown;
+  };
+}
+/**
+ * What a Sink Plugin or SDK handler answers to `sink.deliver` (ADRs 0026, 0033
+ * and 0104). Unknown fields are refused and become `sink_handler_failed`.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "SinkPluginDeliverResult".
+ */
+export interface SinkPluginDeliverResult {
+  /**
+   * Whether the batch landed at the destination.
+   */
+  delivered: boolean;
+  /**
+   * Records the destination rejected into dead letters (ADR 0026).
+   */
+  rejected?: SinkPluginRejectedRecord[];
+  /**
+   * Set when the destination holds a higher run epoch and refused this copy
+   * as a zombie (ADR 0003).
+   */
+  supersededRunEpoch?: number | null;
+}
+/**
+ * One Record the destination rejected inside a `sink.deliver` answer.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "SinkPluginRejectedRecord".
+ */
+export interface SinkPluginRejectedRecord {
+  /**
+   * The rejected Record's delivery ID.
+   */
+  deliveryId: string;
+  /**
+   * The rejected Record's number in its Dataset.
+   */
+  number: number;
+  /**
+   * Why the destination rejected it.
+   */
+  reason: string;
+}
+/**
+ * What `sink.finish` hands a Sink Plugin or SDK handler at the end of a Run
+ * (ADRs 0026 and 0033).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "SinkPluginFinishParams".
+ */
+export interface SinkPluginFinishParams {
+  /**
+   * The registered SDK handler's name when routed to a Client's SDK handler;
+   * absent for a process Plugin.
+   */
+  handler?: string | null;
+  /**
+   * The run epoch of this copy of the Run.
+   */
+  runEpoch: number;
+  /**
+   * The Run's ID.
+   */
+  runId: string;
+}
+/**
+ * What a Sink Plugin or SDK handler answers to `sink.finish` (ADR 0026).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "SinkPluginFinishResult".
+ */
+export interface SinkPluginFinishResult {
+  /**
+   * Whether finalisation succeeded.
+   */
+  delivered: boolean;
+  /**
+   * Set when the destination holds a higher run epoch and refused this copy.
+   */
+  supersededRunEpoch?: number | null;
+}
+/**
+ * What `sink.probe` hands a Sink Plugin or SDK handler (ADRs 0026 and 0033).
+ * Fields a newer engine adds are ignored by the receiver (ADRs 0077 and 0082).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "SinkPluginProbeParams".
+ */
+export interface SinkPluginProbeParams {
+  /**
+   * The registered SDK handler's name when routed to a Client's SDK handler;
+   * absent for a process Plugin.
+   */
+  handler?: string | null;
+  /**
+   * The Sink's key field names under a keyed write mode, when configured.
+   */
+  key?: string[] | null;
+  /**
+   * The run epoch of this copy of the Run (ADR 0003).
+   */
+  runEpoch: number;
+  /**
+   * The Run's ID.
+   */
+  runId: string;
+  /**
+   * The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or
+   * `history`).
+   */
+  writeMode: WriteMode;
+}
+/**
+ * What a Sink Plugin or SDK handler answers to `sink.probe` (ADR 0026).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "SinkPluginProbeResult".
+ */
+export interface SinkPluginProbeResult {
+  /**
+   * For each Dataset, the last Record number already held from this Run
+   * copy.
+   */
+  delivered?: {
+    [k: string]: number;
+  };
+  /**
+   * The Guarantee class the destination holds.
+   */
+  guaranteeClass: GuaranteeClass;
 }
 /**
  * What `sink.probe` answers.

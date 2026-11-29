@@ -10,6 +10,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./generated": "./src/generated/index.ts",
+    "./mcp-tools": "./src/generated/mcp-tools.ts",
     "./testing": "./src/testing.ts"
   },
   "scripts": {

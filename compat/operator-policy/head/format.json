@@ -967,6 +967,19 @@
           "saved_identity": {
             "additionalProperties": false,
             "properties": {
+              "cookie_expiry_window": {
+                "anyOf": [
+                  {
+                    "description": "A duration in milliseconds.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only."
+              },
               "max_unused_age": {
                 "anyOf": [
                   {
@@ -1295,6 +1308,17 @@
             "properties": {
               "ledger_read_interval": {
                 "description": "How long a going Run charges on the Limits it holds before it reads them again from the Usage ledger for the changes an engine of another process made, such as a `usage set` through a Daemon while an SDK's engine crawls: 1000 ms. A change made by an engine of the Run's own process reaches its next charge, and a Run reads them again before each Slice it takes, so a Limit another process sets reaches a going Run at its next Slice or within this long, whichever comes first. A charge its Slices cover reads nothing in between: no SQL statement and no file operation. `0` reads them at every charge, one ledger read per charge. A Run reads it as it opens; set in user configuration or an Operator policy only.",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "warc": {
+            "additionalProperties": false,
+            "properties": {
+              "max_file_size": {
+                "description": "The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.",
                 "minimum": 0,
                 "type": "integer"
               }
@@ -4200,6 +4224,17 @@
                 ],
                 "description": "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it."
               },
+              "backend_capabilities": {
+                "description": "Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.",
+                "items": {
+                  "enum": [
+                    "http2",
+                    "proxies",
+                    "tls_impersonation"
+                  ]
+                },
+                "type": "array"
+              },
               "block_classification": {
                 "description": "Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).",
                 "type": "boolean"
@@ -4849,13 +4884,15 @@
                 "type": "object"
               },
               "profile": {
-                "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+                "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (Collie's default), `agent`, `run`, `code` or `full`, plus Foxhound's `crawl` (Foxhound's default) and `data`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
                 "enum": [
                   "browser",
                   "agent",
                   "run",
                   "code",
-                  "full"
+                  "full",
+                  "crawl",
+                  "data"
                 ]
               }
             },
@@ -5454,6 +5491,13 @@
                   "additionalProperties": false,
                   "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
                   "properties": {
+                    "bridge_sinks": {
+                      "description": "The digest-pinned Bridge Sink container images it may run.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "browsers": {
                       "description": "The digests of the browser downloads it may add.",
                       "items": {
@@ -6410,6 +6454,19 @@
           "saved_identity": {
             "additionalProperties": false,
             "properties": {
+              "cookie_expiry_window": {
+                "anyOf": [
+                  {
+                    "description": "A duration in milliseconds.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only."
+              },
               "max_unused_age": {
                 "anyOf": [
                   {
@@ -8911,6 +8968,46 @@
                   "type": "string"
                 },
                 "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "warc": {
+            "additionalProperties": false,
+            "properties": {
+              "compression": {
+                "description": "Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.",
+                "enum": [
+                  "gzip",
+                  "none"
+                ]
+              },
+              "content": {
+                "description": "Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.",
+                "enum": [
+                  "all",
+                  "documents"
+                ]
+              },
+              "enabled": {
+                "description": "Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.",
+                "type": "boolean"
+              },
+              "folder": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The folder a crawl writes its WARC files into when `warc.enabled` is true; `null` by default, which writes under the Run's folder (`warc/`). Set in user or project configuration or an Operator policy only."
+              },
+              "max_file_size": {
+                "description": "The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "type": "object"
@@ -11260,6 +11357,17 @@
                 ],
                 "description": "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it."
               },
+              "backend_capabilities": {
+                "description": "Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.",
+                "items": {
+                  "enum": [
+                    "http2",
+                    "proxies",
+                    "tls_impersonation"
+                  ]
+                },
+                "type": "array"
+              },
               "block_classification": {
                 "description": "Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).",
                 "type": "boolean"
@@ -11909,13 +12017,15 @@
                 "type": "object"
               },
               "profile": {
-                "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+                "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (Collie's default), `agent`, `run`, `code` or `full`, plus Foxhound's `crawl` (Foxhound's default) and `data`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
                 "enum": [
                   "browser",
                   "agent",
                   "run",
                   "code",
-                  "full"
+                  "full",
+                  "crawl",
+                  "data"
                 ]
               }
             },
@@ -12514,6 +12624,13 @@
                   "additionalProperties": false,
                   "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
                   "properties": {
+                    "bridge_sinks": {
+                      "description": "The digest-pinned Bridge Sink container images it may run.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "browsers": {
                       "description": "The digests of the browser downloads it may add.",
                       "items": {
@@ -13470,6 +13587,19 @@
           "saved_identity": {
             "additionalProperties": false,
             "properties": {
+              "cookie_expiry_window": {
+                "anyOf": [
+                  {
+                    "description": "A duration in milliseconds.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only."
+              },
               "max_unused_age": {
                 "anyOf": [
                   {
@@ -15971,6 +16101,46 @@
                   "type": "string"
                 },
                 "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "warc": {
+            "additionalProperties": false,
+            "properties": {
+              "compression": {
+                "description": "Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.",
+                "enum": [
+                  "gzip",
+                  "none"
+                ]
+              },
+              "content": {
+                "description": "Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.",
+                "enum": [
+                  "all",
+                  "documents"
+                ]
+              },
+              "enabled": {
+                "description": "Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.",
+                "type": "boolean"
+              },
+              "folder": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The folder a crawl writes its WARC files into when `warc.enabled` is true; `null` by default, which writes under the Run's folder (`warc/`). Set in user or project configuration or an Operator policy only."
+              },
+              "max_file_size": {
+                "description": "The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "type": "object"

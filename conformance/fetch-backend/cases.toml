@@ -12,7 +12,7 @@ kind = "fetch"
 
 [suite]
 name = "fetch-backend"
-version = "1"
+version = "2"
 
 [[capability]]
 name = "transport"
@@ -28,3 +28,30 @@ covers = ["story:7-201", "story:7-229"]
 # without it (ADRs 0077 and 0082).
 id = "params-from-a-newer-engine-are-read-without-their-unknown-field"
 covers = ["story:7-201", "story:7-229"]
+
+[[capability]]
+name = "http2"
+
+[[capability.case]]
+# `fetch.request` against the Proving ground's HTTP/2 host (`h2.fetch-edge.test`)
+# negotiates HTTP/2 over ALPN and arrives as an `h2` request (ADR 0033, issue 1124).
+id = "an-http2-request-reaches-the-proving-grounds-http2-host-over-h2"
+covers = ["story:7-211"]
+
+[[capability]]
+name = "proxies"
+
+[[capability.case]]
+# `fetch.request` carrying the Proving ground's open forward proxy leaves through
+# that proxy and is recorded as a relayed connection (ADR 0033, issue 1124).
+id = "a-proxied-request-leaves-through-the-proving-grounds-forward-proxy"
+covers = ["story:7-211"]
+
+[[capability]]
+name = "tls_impersonation"
+
+[[capability.case]]
+# `fetch.request` over TLS against the Proving ground presents a browser TLS
+# ClientHello fingerprint rather than a stock library's (ADR 0033, issue 1124).
+id = "a-tls-request-presents-a-browser-tls-fingerprint"
+covers = ["story:7-211"]

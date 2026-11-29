@@ -14,6 +14,7 @@ from goodfetch_collie_client.generated.open_values import (
     CancelledBy,
     Claim,
     ClosedValue,
+    FetchTier,
     ListEnded,
     ModelUnavailableReason,
     NotAddedReason,
@@ -151,6 +152,8 @@ class Approvals(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    bridge_sinks: list[str] | None = None
+    """The digest-pinned Bridge Sink container images it may run."""
     browsers: list[str] | None = None
     """The digests of the browser downloads it may add."""
     direct: bool | None = None
@@ -1796,27 +1799,6 @@ class ExtractorUnavailableDetails(BaseModel):
     )
     extractor: str
     """The Extractor, as `content.extractor` names it."""
-
-
-class FetchTier(StrEnum):
-    """
-    A tier that fetches a crawl request's document (ADR 0020), from the
-    cheapest up.
-    """
-
-    http = "http"
-    """
-    An HTTP request, over reqwest in `standard` and `identified`
-    Sessions.
-    """
-    discovered_api = "discovered_api"
-    """The site's own API, found from its pages."""
-    browser_fetch = "browser_fetch"
-    """A request sent from a browser page's context."""
-    light_browser = "light_browser"
-    """A browser that runs scripts without layout."""
-    browser = "browser"
-    """Collie's browser page."""
 
 
 class FieldLocator1(BaseModel):
@@ -4196,6 +4178,21 @@ class Permission9(BaseModel):
     permission: Literal["unblocker"]
 
 
+class Permission10(BaseModel):
+    """
+    Running a Bridge Sink container image (Airbyte destination or Singer
+    target) named by digest on a rootless container runtime at `direct`
+    network level (ADRs 0026 and 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    image: str
+    """The digest-pinned image reference (`<image>@sha256:<hex>`)."""
+    permission: Literal["bridge_sink"]
+
+
 class Permission(
     RootModel[
         Permission1
@@ -4207,6 +4204,7 @@ class Permission(
         | Permission7
         | Permission8
         | Permission9
+        | Permission10
     ]
 ):
     root: (
@@ -4219,6 +4217,7 @@ class Permission(
         | Permission7
         | Permission8
         | Permission9
+        | Permission10
     )
     """
     One permission a Plugin's manifest asks for, which the Operator policy
@@ -4388,6 +4387,8 @@ class PluginConfinement(StrEnum):
     """
     script_sandbox = "script_sandbox"
     """Confined by the engine's Script sandbox (a Script Hook)."""
+    container = "container"
+    """Confined by a rootless container runtime (a Bridge Sink)."""
 
 
 class PluginDigestMismatchDetails(BaseModel):
@@ -4417,6 +4418,11 @@ class PluginForm(StrEnum):
     """An in-process Rust trait implementation in an embedded engine."""
     script_hook = "script_hook"
     """A Script Hook running in the engine's Script sandbox."""
+    bridge_sink = "bridge_sink"
+    """
+    A Bridge Sink running an Airbyte destination or Singer target image in
+    a rootless container (ADRs 0026 and 0033).
+    """
 
 
 class PluginIndexImported(BaseModel):
@@ -7798,6 +7804,7 @@ class TierProvenance(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
     call: str | None = None
     """

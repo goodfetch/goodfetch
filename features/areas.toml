@@ -515,6 +515,12 @@ number = 7
 kind = "error"
 prefix = "search_provider_unavailable"
 
+# Foxhound's Sink Plugin kind (spec #597, issue 1129; ADRs 0026, 0033, 0104 and 0127).
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "sink"
+
 [[area]]
 number = 3
 kind = "operation"
@@ -2437,6 +2443,12 @@ number = 6
 kind = "setting"
 prefix = "export."
 
+# The `warc.*` settings that configure a crawl's WARC 1.1 archive output (#1031, ADRs 0105 and 0122).
+[[area]]
+number = 6
+kind = "setting"
+prefix = "warc."
+
 # The refusal of an XLSX Export past what a sheet holds (#1678).
 [[area]]
 number = 6
@@ -2555,6 +2567,11 @@ prefix = "mcp."
 number = 11
 kind = "error"
 prefix = "skill_"
+
+[[area]]
+number = 11
+kind = "command"
+prefix = "auth"
 
 # Sample Plugin kinds (area 1) and the real Plugin kinds (area 7, spec #596).
 [[area]]

@@ -1451,6 +1451,12 @@ class ConnectionFetchSettings(TypedDict):
     `fetch.backend`.
     """
 
+    backend_capabilities: NotRequired[list[Literal["http2", "proxies", "tls_impersonation"]]]
+    """Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.
+
+    `fetch.backend_capabilities`.
+    """
+
     block_classification: NotRequired[bool]
     """Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).
 
@@ -1737,6 +1743,9 @@ class ConnectionPaidFetchSettings(TypedDict):
 
 class PluginsEntryApproved(TypedDict):
     """The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it."""
+
+    bridge_sinks: NotRequired[list[str]]
+    """The digest-pinned Bridge Sink container images it may run."""
 
     browsers: NotRequired[list[str]]
     """The digests of the browser downloads it may add."""
@@ -3140,6 +3149,34 @@ class ConnectionWallSettings(TypedDict):
     """
 
 
+class ConnectionWarcSettings(TypedDict):
+    """The `warc` settings of `FoxhoundSettings`."""
+
+    compression: NotRequired[Literal["gzip", "none"]]
+    """Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.
+
+    `warc.compression`.
+    """
+
+    content: NotRequired[Literal["all", "documents"]]
+    """Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.
+
+    `warc.content`.
+    """
+
+    enabled: NotRequired[bool]
+    """Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.
+
+    `warc.enabled`.
+    """
+
+    max_file_size: NotRequired[int]
+    """The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.
+
+    `warc.max_file_size`.
+    """
+
+
 class FoxhoundSettings(TypedDict):
     """The settings of a Foxhound Connection, Collie's and Foxhound's, which every Run it starts inherits (ADR 0083).
 
@@ -3262,6 +3299,8 @@ class FoxhoundSettings(TypedDict):
     tls: NotRequired[ConnectionTlsSettings]
 
     wall: NotRequired[ConnectionWallSettings]
+
+    warc: NotRequired[ConnectionWarcSettings]
 
 
 class RunAdmissionSettings(TypedDict):
@@ -4237,6 +4276,12 @@ class RunFetchSettings(TypedDict):
     """The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it.
 
     `fetch.backend`.
+    """
+
+    backend_capabilities: NotRequired[list[Literal["http2", "proxies", "tls_impersonation"]]]
+    """Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.
+
+    `fetch.backend_capabilities`.
     """
 
     block_classification: NotRequired[bool]
@@ -5336,6 +5381,34 @@ class RunWallSettings(TypedDict):
     """
 
 
+class RunWarcSettings(TypedDict):
+    """The `warc` settings of `CrawlSettings`."""
+
+    compression: NotRequired[Literal["gzip", "none"]]
+    """Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.
+
+    `warc.compression`.
+    """
+
+    content: NotRequired[Literal["all", "documents"]]
+    """Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.
+
+    `warc.content`.
+    """
+
+    enabled: NotRequired[bool]
+    """Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.
+
+    `warc.enabled`.
+    """
+
+    max_file_size: NotRequired[int]
+    """The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.
+
+    `warc.max_file_size`.
+    """
+
+
 class CrawlSettings(TypedDict):
     """The settings starting a crawl takes, Collie's and Foxhound's, which its Labels and requests inherit (ADRs 0083 and 0093).
 
@@ -5456,6 +5529,8 @@ class CrawlSettings(TypedDict):
     tls: NotRequired[RunTlsSettings]
 
     wall: NotRequired[RunWallSettings]
+
+    warc: NotRequired[RunWarcSettings]
 
 
 class LabelContentSettings(TypedDict):

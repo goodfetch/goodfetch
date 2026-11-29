@@ -45,7 +45,63 @@ describe("MCP TypeScript client matrix (#416)", () => {
   test.override("provingGroundSeed", MATRIX_SEED);
 
   for (const cell of TS_CELLS) {
-    test(`${cell.client} / ${cell.transport} / ${cell.revision}`, async ({
+    // ADR 0070 (#1369): Pre-merge runs the newest revision with TypeScript v2
+    // over both transports on Linux; Release runs every cell on Linux and the
+    // stdio cells on every OS. Evaluate skip conditions before fixture setup so
+    // skipped cells do not spawn TestEnv + ProvingGround subprocesses.
+    const suite = process.env["GOODFETCH_TEST_SUITE"];
+    const skipped =
+      (suite === "pre-merge" &&
+        (process.platform !== "linux" ||
+          cell.client !== "typescript-v2" ||
+          cell.revision !== "2026-07-28")) ||
+      (process.platform !== "linux" && cell.transport !== "stdio");
+    if (skipped) {
+      test(
+        `${cell.client} / ${cell.transport} / ${cell.revision}`,
+        { tags: ["story:11-233"] },
+        () => {},
+      );
+    } else {
+      test(
+        `${cell.client} / ${cell.transport} / ${cell.revision}`,
+        { tags: ["story:11-233"] },
+        async ({ provingGround, testEnv }) => {
+          const url = await taskStartUrl(provingGround, "catalog/2");
+          const resolve = Object.fromEntries(
+            Object.entries(provingGround.resolve).map(([host, addr]) => [host, [addr]]),
+          );
+          const result = await runTsMatrixCell(cell, {
+            binary: toolPath(testEnv.tools, "collie"),
+            provingGround: {
+              url,
+              resolve,
+              privateRanges: Object.keys(provingGround.resolve),
+              countObservations: async () =>
+                (await provingGroundObservations(provingGround)).requests.length,
+            },
+          });
+
+          expect(result.negotiatedVersion).toBe(cell.revision);
+          expect(result.toolCount).toBeGreaterThan(0);
+          expect(result.cancelledCleanly).toBe(true);
+          expect(result.docsPreview).toContain("Goodfetch Collie");
+        },
+      );
+    }
+  }
+
+  // Covers: story:11-1134, mcp-profile:crawl
+  const foxhoundCells: readonly MatrixCell[] = [
+    { client: "typescript-v1", transport: "stdio", revision: "2025-11-25" },
+    { client: "typescript-v1", transport: "http", revision: "2025-11-25" },
+    { client: "typescript-v2", transport: "stdio", revision: "2025-11-25" },
+    { client: "typescript-v2", transport: "http", revision: "2025-11-25" },
+    { client: "typescript-v2", transport: "stdio", revision: "2026-07-28" },
+    { client: "typescript-v2", transport: "http", revision: "2026-07-28" },
+  ];
+  for (const cell of foxhoundCells) {
+    test(`goodfetch-foxhound / ${cell.client} / ${cell.transport} / ${cell.revision}`, async ({
       provingGround,
       testEnv,
     }) => {
@@ -54,7 +110,7 @@ describe("MCP TypeScript client matrix (#416)", () => {
         Object.entries(provingGround.resolve).map(([host, addr]) => [host, [addr]]),
       );
       const result = await runTsMatrixCell(cell, {
-        binary: toolPath(testEnv.tools, "collie"),
+        binary: toolPath(testEnv.tools, "foxhound"),
         provingGround: {
           url,
           resolve,
@@ -67,19 +123,21 @@ describe("MCP TypeScript client matrix (#416)", () => {
       expect(result.negotiatedVersion).toBe(cell.revision);
       expect(result.toolCount).toBeGreaterThan(0);
       expect(result.cancelledCleanly).toBe(true);
-      expect(result.docsPreview).toContain("Goodfetch Collie");
+      expect(result.docsPreview).toContain("Goodfetch Foxhound");
     });
   }
 
-  test("negotiation edge cases: unsupported older, unknown newer, and 2026-07-28 missing/stale _meta", async ({
-    testEnv,
-  }) => {
-    const report = await runHttpNegotiationCases(toolPath(testEnv.tools, "collie"));
-    expect(report.unsupportedOlderReplyVersion).toBe("2025-11-25");
-    expect(report.unknownNewerReplyVersion).toBe("2025-11-25");
-    expect(report.missingMetaRejected).toBe(true);
-    expect(report.staleMetaRejected).toBe(true);
-  });
+  test(
+    "negotiation edge cases: unsupported older, unknown newer, and 2026-07-28 missing/stale _meta",
+    { tags: ["story:11-233"] },
+    async ({ testEnv }) => {
+      const report = await runHttpNegotiationCases(toolPath(testEnv.tools, "collie"));
+      expect(report.unsupportedOlderReplyVersion).toBe("2025-11-25");
+      expect(report.unknownNewerReplyVersion).toBe("2025-11-25");
+      expect(report.missingMetaRejected).toBe(true);
+      expect(report.staleMetaRejected).toBe(true);
+    },
+  );
 
   test("runHttpNegotiationCases fails on a broken HTTP server binary", async () => {
     await expect(

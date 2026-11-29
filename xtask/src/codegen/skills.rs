@@ -44,7 +44,7 @@ use crate::products::{self, Product};
 use crate::{product_version, tree, wording};
 
 /// The folder of the skills' sources.
-const SOURCES: &str = "skills";
+pub(super) const SOURCES: &str = "skills";
 /// The folder, in [`SOURCES`], of Foxhound's own topics.
 const FOXHOUND_TOPICS: &str = "foxhound";
 /// The file that makes a folder a skill.
@@ -344,6 +344,11 @@ fn render_skill(
             written.push_str(&line.text);
             written.push('\n');
         }
+        findings.extend(wording::rendered_skill(
+            &output,
+            product == Product::Collie,
+            &written,
+        ));
         files.insert(output, written.into_bytes());
     }
     Ok(())

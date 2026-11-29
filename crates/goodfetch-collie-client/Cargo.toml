@@ -1,12 +1,13 @@
 [package]
 name = "goodfetch-collie-client"
-description = "Collie's client crate (spec #606, ADR 0095): the Connection to an engine, its transport and the call builders, with no engine; the SDK crates build on it."
+description = "Goodfetch Collie's client crate (spec #606, ADR 0095): the Connection to an engine, its transport and the call builders, with no engine; the SDK crates build on it."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+readme = "README.md"
 
 [features]
 # The testing kit's shared types and fake constructors (ADRs 0069, 0087 and
@@ -68,6 +69,9 @@ libc.workspace = true
 [dev-dependencies]
 # Turns on this crate's own `test-util` items for its unit, integration and doc tests.
 goodfetch-collie-client = { path = ".", features = ["test-util"] }
+# Path-only so `cargo publish` drops it; README doctests connect through
+# Collie (docs/testing/property-tests-fuzzing-and-doctests.md).
+goodfetch-collie = { path = "../goodfetch-collie" }
 # A Collie engine with only the engine's own operations, over area 3's
 # in-memory network (ADR 0060).
 goodfetch-engine.workspace = true
@@ -96,3 +100,7 @@ loom = { workspace = true, features = ["futures"] }
 
 [lints]
 workspace = true
+
+[package.metadata.cargo-shear]
+# Used only in README.md doctests included via `include_str!`, which cargo-shear does not scan.
+ignored = ["goodfetch-collie"]

@@ -78,6 +78,7 @@ import { resumable } from "./resumed-stream.ts";
 import { declaredHandlers, serveSdkHandlers } from "./sdk-handlers.ts";
 import {
   carry,
+  extractTraceContext,
   traceContextHooks,
   type TraceContext,
   type TraceContextRunner,
@@ -293,6 +294,10 @@ export interface ClientConnectionOptions extends SdkHandlerOptions {
    * starts.
    */
   readonly logger?: Logger | undefined;
+  /** Additional Plugin-kind SDK handler names declared in `hello.handlers` (e.g. Foxhound's `fetch` and `sink`). */
+  readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
+  /** Additional incoming method servers registered before `hello` (e.g. Foxhound's `fetch.request` and `sink.*`). */
+  readonly extraServed?: Readonly<Record<string, Served>> | undefined;
   /** Answers `caller:<name>` Secret references at the moment of use (ADR 0092). */
   readonly resolveSecret?: SecretResolver | undefined;
   /** Product-specific SDK handler specs (defaults to Collie's `SDK_HANDLER_SPECS`). */
@@ -412,6 +417,13 @@ export class ClientConnection implements AsyncDisposable {
       options.handlerSpecs,
     )) {
       this.serve(wireMethod, served);
+    }
+    if (options.extraServed !== undefined) {
+      for (const [method, handler] of Object.entries(options.extraServed)) {
+        this.serve(method, (rawParams, signal) =>
+          this.#traceRunner(extractTraceContext(rawParams), () => handler(rawParams, signal)),
+        );
+      }
     }
     if (options.resolveSecret !== undefined) {
       this.#served.set(SECRETS_RESOLVE, serveSecretResolver(options.resolveSecret));
@@ -905,8 +917,8 @@ export class ClientConnection implements AsyncDisposable {
 
   /** `hello`'s params in the wire's form, naming the log level the engine was last told. */
   #helloParams(options: ClientConnectionOptions): unknown {
-    const { needs, daemon, settings, handlerSpecs } = options;
-    const handlers = declaredHandlers(options, handlerSpecs);
+    const { needs, daemon, settings, handlerSpecs, extraHandlers } = options;
+    const handlers = declaredHandlers(options, handlerSpecs, extraHandlers);
     const params: HelloParams = {
       protocolVersion: PROTOCOL_VERSION,
       surface: "sdk_typescript",

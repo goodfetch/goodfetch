@@ -216,9 +216,13 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
         Product::Foxhound => settings::foxhound_settings_module(&layer.settings)?,
     };
     files.push(("settings.py", settings_module));
-    if layer.product == Product::Collie {
-        files.push(("mcp_tools.py", mcp_tools::file()?));
-    }
+    files.push((
+        "mcp_tools.py",
+        match layer.product {
+            Product::Collie => mcp_tools::collie_file()?,
+            Product::Foxhound => mcp_tools::foxhound_file()?,
+        },
+    ));
     Ok(Generated {
         files,
         types: TypesFile {

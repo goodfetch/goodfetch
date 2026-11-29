@@ -308,7 +308,7 @@ fn plugin_search_lists_index_and_index_import_requires_a_person() {
         "bundle": {
             "key_id": "test-key",
             "issuer": "https://token.actions.githubusercontent.com",
-            "workflow": "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index.yml@refs/heads/main",
+            "workflow": "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index-publish.yml@refs/heads/main",
             "signature": "AAAA",
         },
     });

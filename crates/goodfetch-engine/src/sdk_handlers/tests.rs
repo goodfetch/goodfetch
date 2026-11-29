@@ -5,13 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_protocol::catalog::{PluginKind, Product, ProtocolVersion, Stability};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::notifications::NOTIFICATIONS_CHANNELS;
 use goodfetch_protocol::page::CONTENT_EXTRACTOR;
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
 use goodfetch_protocol::plugin::extractor::EXTRACTOR;
+use goodfetch_protocol::plugin::notification::NOTIFICATION_CHANNEL;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingsLayer};
 use serde_json::{Map, Value, json};
 
-use super::{check_ambiguous, check_clashes, check_extractor_known, registered};
+use super::{
+    check_ambiguous, check_clashes, check_extractor_known, chosen_sdk_handler_key, registered,
+};
 use crate::plugin_store::PluginStore;
 use crate::settings::{Layers, Values, resolve};
 
@@ -168,4 +172,78 @@ fn unknown_extractor_fails_and_registered_sdk_handler_passes() {
 
     check_extractor_known(&resolved, &handlers(&[("extract", &["my_custom"])]), &store).unwrap();
     let _ = CONTENT_EXTRACTOR;
+}
+
+/// A lone registered handler of a single-setting kind sets its choosing key in
+/// the `registered` origin, whereas a lone registered handler of a map-valued
+/// kind never overwrites the map-valued setting (ADR 0104, issue 1140).
+///
+/// Covers: story:7-209, story:7-216
+#[test]
+fn lone_single_key_handler_sets_setting_and_lone_map_kind_does_not_overwrite_map() {
+    let kinds: &[&PluginKind] = &[&CHOSEN_BY_ONE_SETTING, &NOTIFICATION_CHANNEL];
+    let given = registered(
+        &handlers(&[
+            ("proxy_provider", &["own-pool"]),
+            ("notification", &["own-chan"]),
+        ]),
+        kinds,
+    )
+    .unwrap();
+
+    assert_eq!(
+        Value::Object(given),
+        json!({ "proxy.provider": "own-pool" })
+    );
+}
+
+/// Detached Runs refuse any chosen single-key or map-valued SDK handler, naming
+/// the choosing setting key (ADR 0104, issue 1140).
+///
+/// Covers: story:7-209, story:7-216
+#[test]
+fn chosen_sdk_handler_key_detects_single_key_and_map_valued_handlers() {
+    let kinds: &[&PluginKind] = &[&CHOSEN_BY_ONE_SETTING, &NOTIFICATION_CHANNEL];
+    let single_only = handlers(&[("proxy_provider", &["own-pool"])]);
+    let mut reg = Map::new();
+    reg.insert("proxy.provider".to_owned(), json!("own-pool"));
+    assert_eq!(
+        chosen_sdk_handler_key(&single_only, kinds, &reg, &Map::new(), &Map::new()).as_deref(),
+        Some("proxy.provider")
+    );
+
+    let map_only = handlers(&[("notification", &["own-chan"])]);
+    let mut run_settings = Map::new();
+    run_settings.insert(
+        NOTIFICATIONS_CHANNELS.name.to_owned(),
+        json!({ "own-chan": { "url": "https://example.test" } }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(&map_only, kinds, &Map::new(), &run_settings, &Map::new())
+            .as_deref(),
+        Some("notifications.channels.own-chan")
+    );
+
+    // An entry naming a non-registered `type` does not choose the SDK handler.
+    let mut typed_run = Map::new();
+    typed_run.insert(
+        NOTIFICATIONS_CHANNELS.name.to_owned(),
+        json!({ "own-chan": { "type": "webhook", "url": "https://example.test" } }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(&map_only, kinds, &Map::new(), &typed_run, &Map::new()),
+        None
+    );
+
+    // An entry whose `type` explicitly names the registered SDK handler does choose it.
+    let mut explicit_type = Map::new();
+    explicit_type.insert(
+        NOTIFICATIONS_CHANNELS.name.to_owned(),
+        json!({ "alerts": { "type": "own-chan" } }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(&map_only, kinds, &Map::new(), &explicit_type, &Map::new())
+            .as_deref(),
+        Some("notifications.channels.alerts")
+    );
 }

@@ -26,7 +26,7 @@ dco = ["check", "git", "judged_commits"]
 dependency_direction = ["check", "foxhound_module", "metadata"]
 deploy_templates = ["output", "product_version"]
 docs_samples = ["check", "environment", "output", "products", "tree"]
-docs_site = ["check", "deploy_templates", "docs_samples", "environment", "output", "products", "tree"]
+docs_site = ["check", "deploy_templates", "docs_samples", "environment", "output", "products", "size", "tree"]
 egress = ["check", "environment", "output", "workflow"]
 environment = []
 evict_caches = ["environment", "github", "output"]
@@ -187,7 +187,7 @@ fuzz_report = []
 gates = []
 line = []
 package = ["assets", "publish"]
-plugin_index = []
+plugin_index = ["publish"]
 private_gates = []
 proving_ground = ["assets"]
 publish = ["assets", "digests"]
@@ -308,6 +308,17 @@ executables = []
 facts = ["helpers", "test_support"]
 handles = ["layer"]
 helpers = []
+inputs = [
+  "cdp",
+  "deny",
+  "facts",
+  "launch_args",
+  "lent_commands",
+  "plugin_suites",
+  "rust",
+  "skills",
+  "special_purpose",
+]
 launch_args = []
 layer = []
 lent_commands = ["cdp"]

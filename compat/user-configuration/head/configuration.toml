@@ -222,6 +222,7 @@ signature_agent = "https://bot.example"
 
 [settings.saved_identity]
 max_unused_age = 30000
+cookie_expiry_window = 30000
 
 [settings.run_state]
 location = "example"
@@ -530,6 +531,7 @@ tier_race = true
 light_browser = true
 http_from = "browser"
 backend = "example"
+backend_capabilities = ["http2"]
 encoding = "example"
 coalesce = true
 block_classification = true
@@ -604,6 +606,13 @@ max_rows = 4
 
 [settings.dataset.search]
 index = true
+
+[settings.warc]
+enabled = true
+content = "all"
+max_file_size = 4
+compression = "gzip"
+folder = "example"
 
 [group_member.member-a.daemon]
 advertise_url = "example"

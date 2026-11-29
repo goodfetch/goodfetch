@@ -60,6 +60,7 @@ from goodfetch_collie_client.unknown_member import UnknownMember
 from goodfetch_foxhound.generated.open_values import (
     BlockCause,
     CrawlHookStage,
+    FetchTier,
     NotAddedReason,
     OutcomeKind,
     SkipReason,
@@ -128,6 +129,30 @@ class AutoPartitions(StrEnum):
 
     auto = "auto"
     """One Partition per eligible Group member."""
+
+
+class BrowserRequiredDetails(BaseModel):
+    """What `browser_required` details (ADR 0093)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    call: str
+    """
+    The call the tier cannot serve exactly, by its operation's name, or
+    the setting that judges the request's own document in its place:
+    `session.page_check` for a page its markup cannot judge, and
+    `fetch.encoding` for one only a guess could decode; or the part of
+    the crawl request the tier cannot send: `crawl_request.method` for
+    a method other than `GET`, and `crawl_request.body` for a body.
+    """
+    key: str
+    """The setting that forced the tier: `fetch.tier`."""
+    label: str | None = None
+    """The Label whose requests it forced, when it was set on one."""
+    tier: FetchTier
+    """The tier it forced."""
 
 
 class CertificateExceptionKind(StrEnum):
@@ -1025,27 +1050,6 @@ class FetchHandlerFailedDetails(BaseModel):
     The SDK handler's name when an SDK handler failed; absent for a process
     Plugin.
     """
-
-
-class FetchTier(StrEnum):
-    """
-    A tier that fetches a crawl request's document (ADR 0020), from the
-    cheapest up.
-    """
-
-    http = "http"
-    """
-    An HTTP request, over reqwest in `standard` and `identified`
-    Sessions.
-    """
-    discovered_api = "discovered_api"
-    """The site's own API, found from its pages."""
-    browser_fetch = "browser_fetch"
-    """A request sent from a browser page's context."""
-    light_browser = "light_browser"
-    """A browser that runs scripts without layout."""
-    browser = "browser"
-    """Collie's browser page."""
 
 
 class FieldFilter1(BaseModel):
@@ -2385,6 +2389,99 @@ class SinkListParams(BaseModel):
     """
 
 
+class SinkPluginFinishParams(BaseModel):
+    """
+    What `sink.finish` hands a Sink Plugin or SDK handler at the end of a Run
+    (ADRs 0026 and 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """
+    The registered SDK handler's name when routed to a Client's SDK handler;
+    absent for a process Plugin.
+    """
+    run_epoch: Annotated[int, Field(ge=0)]
+    """The run epoch of this copy of the Run."""
+    run_id: str
+    """The Run's ID."""
+
+
+class SinkPluginFinishResult(BaseModel):
+    """What a Sink Plugin or SDK handler answers to `sink.finish` (ADR 0026)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delivered: bool
+    """Whether finalisation succeeded."""
+    superseded_run_epoch: Annotated[int | None, Field(ge=0)] = None
+    """Set when the destination holds a higher run epoch and refused this copy."""
+
+
+DeliveredAdditionalProperty = TypeAliasType(
+    "DeliveredAdditionalProperty", Annotated[int, Field(ge=0)]
+)
+
+
+class SinkPluginProbeResult(BaseModel):
+    """What a Sink Plugin or SDK handler answers to `sink.probe` (ADR 0026)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delivered: dict[str, DeliveredAdditionalProperty] | None = None
+    """
+    For each Dataset, the last Record number already held from this Run
+    copy.
+    """
+    guarantee_class: GuaranteeClass
+    """The Guarantee class the destination holds."""
+
+
+class SinkPluginRecord(BaseModel):
+    """
+    One committed Record handed to a Sink Plugin or SDK handler inside
+    [`SinkPluginDeliverParams`] (ADRs 0008, 0026 and 0104).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    committed_at: str
+    """When it was committed, RFC 3339 in UTC."""
+    delivery_id: str
+    """
+    Its deterministic delivery ID (`<run_id>/<sink>/<dataset>/<number>`),
+    identical across retries and Run copies (ADR 0008).
+    """
+    key: list[Any] | None = None
+    """
+    Under a keyed write mode, the values of its key fields in order; absent
+    under `append`.
+    """
+    number: Annotated[int, Field(ge=0)]
+    """Its 1-based commit number in its Dataset."""
+    value: Any
+    """The committed Record value."""
+
+
+class SinkPluginRejectedRecord(BaseModel):
+    """One Record the destination rejected inside a `sink.deliver` answer."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delivery_id: str
+    """The rejected Record's delivery ID."""
+    number: Annotated[int, Field(ge=0)]
+    """The rejected Record's number in its Dataset."""
+    reason: str
+    """Why the destination rejected it."""
+
+
 class SinkProbeOutcome1(BaseModel):
     """Its destination proved a Guarantee class."""
 
@@ -2681,6 +2778,7 @@ class TierProvenance(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
     call: str | None = None
     """
@@ -2791,27 +2889,22 @@ class WallMarker(BaseModel):
     """The vendor detected, when one was."""
 
 
-class BrowserRequiredDetails(BaseModel):
-    """What `browser_required` details (ADR 0093)."""
+class WriteMode(StrEnum):
+    """
+    How a Sink writes the Records it receives (ADR 0026), keyed on its own
+    `key` or else each Dataset's (ADR 0103).
+    """
 
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    call: str
-    """
-    The call the tier cannot serve exactly, by its operation's name, or
-    the setting that judges the request's own document in its place:
-    `session.page_check` for a page its markup cannot judge, and
-    `fetch.encoding` for one only a guess could decode; or the part of
-    the crawl request the tier cannot send: `crawl_request.method` for
-    a method other than `GET`, and `crawl_request.body` for a body.
-    """
-    key: str
-    """The setting that forced the tier: `fetch.tier`."""
-    label: str | None = None
-    """The Label whose requests it forced, when it was set on one."""
-    tier: FetchTier
-    """The tier it forced."""
+    append = "append"
+    """Each Record is added."""
+    upsert = "upsert"
+    """A Record replaces the one of its key, or is added."""
+    insert_only = "insert_only"
+    """A Record is added unless one of its key is there."""
+    replace_ = "replace"
+    """The Records are written apart, then swapped in at once."""
+    history = "history"
+    """Each Record of a key is kept as a version, valid from and to."""
 
 
 class CrawlExtraction(BaseModel):
@@ -3773,6 +3866,93 @@ class SinkListEntry(BaseModel):
     """
     Its delivery status on the named Run; absent when listing
     configured Sinks outside a single Run.
+    """
+
+
+class SinkPluginDeliverParams(BaseModel):
+    """
+    What `sink.deliver` hands a Sink Plugin or SDK handler: one commit-ordered
+    batch of Records from one Dataset, carrying ADR 0008's delivery ID and run
+    epoch (ADRs 0008, 0026, 0033 and 0104). Fields a newer engine adds are
+    ignored by the receiver (ADRs 0077 and 0082).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    dataset: str
+    """The Dataset these Records belong to."""
+    declared_schema: Any | None = None
+    """The Dataset's declared JSON Schema, when declared."""
+    delivery_id: str
+    """
+    The batch's deterministic delivery ID (matching the leading Record's
+    delivery ID, identical on every retry of this batch).
+    """
+    handler: str | None = None
+    """
+    The registered SDK handler's name when routed to a Client's SDK handler;
+    absent for a process Plugin.
+    """
+    key: list[str] | None = None
+    """The Sink's key field names under a keyed write mode, when configured."""
+    records: list[SinkPluginRecord]
+    """The Records to deliver, in commit order with no gap."""
+    run_epoch: Annotated[int, Field(ge=0)]
+    """The run epoch of this copy of the Run (ADR 0003)."""
+    run_id: str
+    """The Run's ID."""
+    write_mode: WriteMode
+    """
+    The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or
+    `history`).
+    """
+
+
+class SinkPluginDeliverResult(BaseModel):
+    """
+    What a Sink Plugin or SDK handler answers to `sink.deliver` (ADRs 0026, 0033
+    and 0104). Unknown fields are refused and become `sink_handler_failed`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delivered: bool
+    """Whether the batch landed at the destination."""
+    rejected: list[SinkPluginRejectedRecord] | None = None
+    """Records the destination rejected into dead letters (ADR 0026)."""
+    superseded_run_epoch: Annotated[int | None, Field(ge=0)] = None
+    """
+    Set when the destination holds a higher run epoch and refused this copy
+    as a zombie (ADR 0003).
+    """
+
+
+class SinkPluginProbeParams(BaseModel):
+    """
+    What `sink.probe` hands a Sink Plugin or SDK handler (ADRs 0026 and 0033).
+    Fields a newer engine adds are ignored by the receiver (ADRs 0077 and 0082).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """
+    The registered SDK handler's name when routed to a Client's SDK handler;
+    absent for a process Plugin.
+    """
+    key: list[str] | None = None
+    """The Sink's key field names under a keyed write mode, when configured."""
+    run_epoch: Annotated[int, Field(ge=0)]
+    """The run epoch of this copy of the Run (ADR 0003)."""
+    run_id: str
+    """The Run's ID."""
+    write_mode: WriteMode
+    """
+    The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or
+    `history`).
     """
 
 

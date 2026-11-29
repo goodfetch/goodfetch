@@ -118,7 +118,7 @@ call = [
     { rule = "ioctl.tiocsti", call = "ioctl", args = [-1, 0x5412, 0], unconfined = "EBADF", confined = "EPERM" },
     { rule = "io_uring_setup", call = "io_uring_setup", args = [0, 0], unconfined = "EFAULT", confined = "EPERM" },
     { rule = "io_uring_enter", call = "io_uring_enter", args = [-1, 0, 0, 0, 0, 0], unconfined = "EBADF", confined = "EPERM" },
-    { rule = "io_uring_register", call = "io_uring_register", args = [-1, 0, 0, 0], unconfined = "EINVAL", confined = "EPERM" },
+    { rule = "io_uring_register", call = "io_uring_register", args = [-2, 0, 0, 0], unconfined = "EBADF", confined = "EPERM" },
     { rule = "ptrace", call = "ptrace", args = [16, 0, 0, 0], unconfined = "ESRCH", confined = "EPERM" },
     { rule = "process_vm_readv", call = "process_vm_readv", args = ["self", 0, 0, 0, 0, 1], unconfined = "EINVAL", confined = "EPERM" },
     { rule = "process_vm_writev", call = "process_vm_writev", args = ["self", 0, 0, 0, 0, 1], unconfined = "EINVAL", confined = "EPERM" },

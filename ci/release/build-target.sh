@@ -28,6 +28,10 @@ if [[ ! -f "$digests" ]]; then
   echo "error: Proving ground digest table missing at $digests" >&2
   exit 2
 fi
+# Export an absolute path so `crates/goodfetch-collie/build.rs` reads the exact
+# fixed table regardless of Cargo's package working directory.
+GOODFETCH_PROVING_GROUND_DIGESTS="$(cd "$(dirname "$digests")" && pwd)/$(basename "$digests")"
+export GOODFETCH_PROVING_GROUND_DIGESTS
 
 cargo_bin=(cargo)
 if [[ "$target" == *-linux-musl ]]; then

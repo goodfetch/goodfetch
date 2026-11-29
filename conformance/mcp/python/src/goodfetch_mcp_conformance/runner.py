@@ -577,7 +577,7 @@ async def _exercise_session(
         if isinstance(item, mcp_types.TextResourceContents):
             docs_text = item.text
             break
-    if "Goodfetch Collie" not in docs_text:
+    if "Goodfetch Collie" not in docs_text and "Goodfetch Foxhound" not in docs_text:
         raise MatrixCellError(
             cell, f"docs resource missing expected title: {docs_text[:120]!r}"
         )

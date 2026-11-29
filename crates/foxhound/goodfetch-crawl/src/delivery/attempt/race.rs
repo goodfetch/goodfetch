@@ -139,7 +139,7 @@ impl On<'_> {
                 request_id: &leased.crawl_request.id,
                 label: &leased.crawl_request.label,
                 after: raced.delay,
-                first_sent_on: sent_on,
+                first_sent_on: sent_on.clone(),
                 first: ended.first(),
                 navigation: ended.navigation(sent.try_recv().is_ok()),
             },

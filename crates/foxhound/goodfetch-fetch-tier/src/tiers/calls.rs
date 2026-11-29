@@ -119,7 +119,7 @@ pub(super) fn answer(
         return Some(ready(Err(tiers.unserved(page_id, call, false))));
     }
     let forced = page.choice.forced.is_some();
-    match verdict(operation, page.choice.tier, forced) {
+    match verdict(operation, &page.choice.tier, forced) {
         Some(Verdict::Serve(_)) => {}
         Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
             drop(page);
@@ -603,9 +603,15 @@ async fn sent(page: &ServedPage, params: &PageRequestParams) -> Result<Fetched, 
         run.send_window
             .sending(Some(hand_over.lease.as_ref()), PAGE_REQUEST.name)
             .await?;
-        // An Effect a handler sends through `page.request` inside a
-        // declaration never goes through a Fetch backend (ADR 0106).
-        let transport = if run.send_window.in_effect() {
+        // An Effect or Secret-bearing request a handler sends through
+        // `page.request` never goes through a Fetch backend (ADRs 0092, 0104
+        // and 0106).
+        let has_secrets = params
+            .secret_headers
+            .as_ref()
+            .is_some_and(|m| !m.is_empty())
+            || params.json_secrets.as_ref().is_some_and(|m| !m.is_empty());
+        let transport = if run.send_window.in_effect() || has_secrets {
             page.http.engine_transport()
         } else {
             Arc::clone(&page.http.transport)

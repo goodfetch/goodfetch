@@ -209,6 +209,7 @@ mod learned_rules;
 #[cfg(not(windows))]
 mod light_browser;
 mod limits;
+mod mcp;
 mod navigation_gate;
 mod needs_you;
 #[cfg(all(
@@ -245,6 +246,8 @@ mod seeds;
 mod served_calls;
 mod service_manager;
 mod session_pool;
+mod sink_cli;
+mod sink_plugin;
 mod sinks;
 mod sinks_security;
 mod site;
@@ -259,6 +262,7 @@ mod unbuilt_settings;
 mod url_fragments;
 mod use_signals;
 mod waiting;
+mod warc;
 mod workers;
 mod writer_lock;
 

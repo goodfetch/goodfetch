@@ -356,6 +356,15 @@
       "additionalProperties": false,
       "description": "The permissions the Operator policy approved for one Plugin,\n`plugins.<name>.approved`: each domain, Secret reference and digest on\nits own.",
       "properties": {
+        "bridge_sinks": {
+          "arrived_in": "0.1",
+          "description": "The digest-pinned Bridge Sink container images it may run.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "browsers": {
           "arrived_in": "0.1",
           "description": "The digests of the browser downloads it may add.",
@@ -12597,6 +12606,26 @@
             "permission"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Running a Bridge Sink container image (Airbyte destination or Singer\ntarget) named by digest on a rootless container runtime at `direct`\nnetwork level (ADRs 0026 and 0033).",
+          "properties": {
+            "image": {
+              "arrived_in": "0.1",
+              "description": "The digest-pinned image reference (`<image>@sha256:<hex>`).",
+              "type": "string"
+            },
+            "permission": {
+              "const": "bridge_sink",
+              "type": "string"
+            }
+          },
+          "required": [
+            "permission",
+            "image"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -13178,6 +13207,11 @@
           "const": "script_sandbox",
           "description": "Confined by the engine's Script sandbox (a Script Hook).",
           "type": "string"
+        },
+        {
+          "const": "container",
+          "description": "Confined by a rootless container runtime (a Bridge Sink).",
+          "type": "string"
         }
       ]
     },
@@ -13240,6 +13274,11 @@
         {
           "const": "script_hook",
           "description": "A Script Hook running in the engine's Script sandbox.",
+          "type": "string"
+        },
+        {
+          "const": "bridge_sink",
+          "description": "A Bridge Sink running an Airbyte destination or Singer target image in\na rootless container (ADRs 0026 and 0033).",
           "type": "string"
         }
       ]
@@ -34023,7 +34062,7 @@
       "clearable": false,
       "default": "browser",
       "deprecated": null,
-      "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+      "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (Collie's default), `agent`, `run`, `code` or `full`, plus Foxhound's `crawl` (Foxhound's default) and `data`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
       "fixed_for_run": false,
       "name": "mcp.profile",
       "product": "collie",
@@ -34038,7 +34077,9 @@
           "agent",
           "run",
           "code",
-          "full"
+          "full",
+          "crawl",
+          "data"
         ]
       },
       "weakening": null,
@@ -34776,6 +34817,13 @@
               "additionalProperties": false,
               "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
               "properties": {
+                "bridge_sinks": {
+                  "description": "The digest-pinned Bridge Sink container images it may run.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
                 "browsers": {
                   "description": "The digests of the browser downloads it may add.",
                   "items": {
@@ -35830,6 +35878,29 @@
         "run"
       ],
       "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": 259200000,
+      "deprecated": null,
+      "description": "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "saved_identity.cookie_expiry_window",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A duration in milliseconds.",
         "minimum": 0,
         "type": "integer"
       },

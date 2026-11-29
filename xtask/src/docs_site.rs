@@ -21,6 +21,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -37,6 +38,7 @@ use crate::docs_samples::render::{self, Rendering};
 use crate::environment::Environment;
 use crate::output;
 use crate::products::Product;
+use crate::size::{Kind, Measured, Report};
 use crate::tree;
 
 mod reference;
@@ -74,7 +76,7 @@ const COLLIE_NOTE: [&str; 6] = [
 
 pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCode> {
     match command {
-        Command::Render => render(&environment.root),
+        Command::Render => render(environment),
     }
 }
 
@@ -140,13 +142,17 @@ fn is_page(path: &str) -> bool {
         .is_some_and(|extension| extension == "md" || extension == "mdx")
 }
 
-fn render(root: &Path) -> Result<ExitCode> {
+fn render(environment: &Environment) -> Result<ExitCode> {
+    let root = &environment.root;
     let mut pages = Vec::new();
+    let mut assets: Vec<String> = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
     for source in tree::files(root, "docs")? {
-        let published =
-            is_page(&source) && !UNPUBLISHED.iter().any(|folder| source.starts_with(folder));
-        if !published {
+        if UNPUBLISHED.iter().any(|folder| source.starts_with(folder)) {
+            continue;
+        }
+        if !is_page(&source) {
+            assets.push(source);
             continue;
         }
         let text = std::fs::read_to_string(root.join(&source))
@@ -187,7 +193,7 @@ fn render(root: &Path) -> Result<ExitCode> {
                 for rendering in renderings {
                     let output = format!("{}/{}", rendering.product.key(), page.relative);
                     let text = rendered(
-                        root,
+                        environment,
                         page,
                         rendering,
                         &output,
@@ -215,6 +221,7 @@ fn render(root: &Path) -> Result<ExitCode> {
     for (path, text) in &files {
         write(&target.join("docs").join(path), text)?;
     }
+    copy_sibling_assets(root, &target.join("docs"), &pages, &assets)?;
     let sidebars =
         serde_json::to_string_pretty(&sidebars(&pages, collie_ref.sidebar, foxhound_ref.sidebar))
             .context("writing the sidebars")?;
@@ -223,11 +230,158 @@ fn render(root: &Path) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Copies non-page sibling files (such as migration guides' included "before"
+/// programs, ADR 0097) beside the rendered pages in each Product section that
+/// carries a page in that folder.
+fn copy_sibling_assets(
+    root: &Path,
+    docs_target: &Path,
+    pages: &[Page],
+    assets: &[String],
+) -> Result<()> {
+    for source in assets {
+        let bytes =
+            std::fs::read(root.join(source)).with_context(|| format!("reading {source}"))?;
+        if let Some(relative) = source.strip_prefix(ROOT_PAGES) {
+            write_bytes(&docs_target.join(relative), &bytes)?;
+            continue;
+        }
+        let relative = source.trim_start_matches("docs/");
+        let folder = Path::new(relative)
+            .parent()
+            .and_then(Path::to_str)
+            .unwrap_or("");
+        let mut products: Vec<Product> = Vec::new();
+        for page in pages {
+            let Content::Rendered(renderings) = &page.content else {
+                continue;
+            };
+            let page_folder = Path::new(&page.relative)
+                .parent()
+                .and_then(Path::to_str)
+                .unwrap_or("");
+            let in_folder = if folder.is_empty() {
+                page_folder.is_empty()
+            } else {
+                page_folder == folder || page_folder.starts_with(&format!("{folder}/"))
+            };
+            if in_folder {
+                for rendering in renderings {
+                    if !products.contains(&rendering.product) {
+                        products.push(rendering.product);
+                    }
+                }
+            }
+        }
+        if products.is_empty() {
+            products.extend(Product::ALL);
+        }
+        for product in products {
+            write_bytes(
+                &docs_target.join(format!("{}/{relative}", product.key())),
+                &bytes,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Parses a standalone deployment-template directive line `{/* deploy: <target> */}`.
 fn deploy_directive(line: &str) -> Option<&str> {
     let comment = line.trim().strip_prefix("{/*")?.strip_suffix("*/}")?.trim();
     let (kind, value) = comment.split_once(':')?;
     (kind.trim() == "deploy").then(|| value.trim())
+}
+
+/// Whether `line` is the standalone release-sizes directive `{/* release-sizes */}`.
+fn is_release_sizes_directive(line: &str) -> bool {
+    line.trim()
+        .strip_prefix("{/*")
+        .and_then(|rest| rest.strip_suffix("*/}"))
+        .is_some_and(|inner| inner.trim() == "release-sizes")
+}
+
+/// Fallback prose when no release size report has been populated for the
+/// current docs build (ADR 0097).
+const RELEASE_SIZES_FALLBACK: &str = "Measured download sizes are populated from the release's \
+     artifacts at build time (ADR 0097); no size ceiling is quoted here.";
+
+/// Looks up the Goodfetch Chromium browser archive for `target`, falling back
+/// from `-musl` targets to their `-gnu` browser bundle.
+fn browser_for_target<'a>(
+    browsers: &BTreeMap<&'a str, &'a Measured>,
+    target: Option<&str>,
+) -> Option<&'a Measured> {
+    let target = target?;
+    if let Some(browser) = browsers.get(target) {
+        return Some(*browser);
+    }
+    let gnu_target = target
+        .strip_suffix("-musl")
+        .map(|prefix| format!("{prefix}-gnu"));
+    gnu_target
+        .as_deref()
+        .and_then(|gnu| browsers.get(gnu).copied())
+}
+
+/// Renders the measured download sizes table for `product` from the release
+/// size report artifact (ADR 0097), never quoting size ceilings.
+fn render_release_sizes(environment: &Environment, product: Product) -> Result<String> {
+    let report_path = if let Some(path) = &environment.release_size_report {
+        Some(environment.path(path))
+    } else {
+        let default = environment.root.join("target/release-sizes.json");
+        default.is_file().then_some(default)
+    };
+    let Some(path) = report_path else {
+        return Ok(RELEASE_SIZES_FALLBACK.to_owned());
+    };
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let report: Report =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    let target_product = protocol_product(product);
+    let mut rows: Vec<&Measured> = report
+        .files
+        .iter()
+        .filter(|file| {
+            file.product == target_product
+                && matches!(
+                    file.kind,
+                    Kind::ReleaseArchive
+                        | Kind::Wheel
+                        | Kind::NpmPackage
+                        | Kind::Crate
+                        | Kind::OciImage
+                )
+        })
+        .collect();
+    rows.sort_by(|left, right| {
+        left.target
+            .cmp(&right.target)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    if rows.is_empty() {
+        return Ok(RELEASE_SIZES_FALLBACK.to_owned());
+    }
+    let mut browsers: BTreeMap<&str, &Measured> = BTreeMap::new();
+    for file in &report.files {
+        if file.kind == Kind::BrowserArchive
+            && let Some(target) = file.target.as_deref()
+        {
+            browsers.entry(target).or_insert(file);
+        }
+    }
+    let mut out =
+        String::from("| Target | Artifact | Size | Browser download |\n|---|---|---:|---:|\n");
+    for file in rows {
+        let target = file.target.as_deref().unwrap_or("—");
+        let size = file.bytes.megabytes();
+        let browser = browser_for_target(&browsers, file.target.as_deref())
+            .map_or_else(|| "—".to_owned(), |entry| entry.bytes.megabytes());
+        let _ = writeln!(out, "| `{target}` | `{}` | {size} | {browser} |", file.name);
+    }
+    Ok(out)
 }
 
 fn protocol_product(product: Product) -> ProtocolProduct {
@@ -239,7 +393,7 @@ fn protocol_product(product: Product) -> ProtocolProduct {
 
 /// The page's text in `rendering`'s section, written at `output`.
 fn rendered(
-    root: &Path,
+    environment: &Environment,
     page: &Page,
     rendering: &Rendering,
     output: &str,
@@ -247,6 +401,7 @@ fn rendered(
     deploy_version: &mut Option<ProductVersion>,
     findings: &mut Vec<Finding>,
 ) -> Result<String> {
+    let root = &environment.root;
     let section = Section::Of(rendering.product);
     let mut lines: Vec<String> = front_matter(&page.text);
     let body_start = lines.len();
@@ -272,6 +427,11 @@ fn rendered(
         }
         if fenced {
             lines.push(text.clone());
+            continue;
+        }
+        if is_release_sizes_directive(text) {
+            let block = render_release_sizes(environment, rendering.product)?;
+            lines.extend(block.trim_end_matches('\n').lines().map(str::to_owned));
             continue;
         }
         if let Some(target_name) = deploy_directive(text) {
@@ -495,6 +655,10 @@ fn sidebars(pages: &[Page], collie_ref: Value, foxhound_ref: Value) -> Value {
 }
 
 fn write(path: &Path, contents: &str) -> Result<()> {
+    write_bytes(path, contents.as_bytes())
+}
+
+fn write_bytes(path: &Path, contents: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;

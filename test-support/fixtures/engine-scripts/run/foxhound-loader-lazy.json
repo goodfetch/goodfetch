@@ -1,0 +1,119 @@
+{
+  "description": "A Foxhound TypeScript Client opens a read-only view for `FoxhoundDatasetLoader` with `follow: false`, reads the committed ceiling via `dataset.page`, streams two Records via `run.records`, and cancels immediately (`$/cancel`) without reading Records 3..10. Record 1's value also includes conflicting provenance keys (`url`, `number`) to prove authoritative provenance cannot be clobbered (spec #611, issue 1523).",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "log_level": "off"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "dataset.page",
+        "params": {
+          "_meta": { "raw": true },
+          "run_id": "lazy-run",
+          "dataset": "catalog",
+          "columns": [],
+          "limit": 1
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "records": [],
+          "through": 10
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.records",
+        "params": {
+          "run_id": "lazy-run",
+          "dataset": "catalog",
+          "through": 10
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/credit",
+        "params": {
+          "id": 2,
+          "credits": 64
+        }
+      }
+    },
+    {
+      "send": {
+        "notification": {
+          "method": "$/record",
+          "params": {
+            "id": 2,
+            "record": {
+              "number": 1,
+              "value": {
+                "body": "Item 1 body",
+                "category": "cat-1",
+                "url": "https://spoofed.invalid/1",
+                "number": 999
+              },
+              "request_id": "req-1",
+              "url": "https://shop.test/item/1",
+              "committed_at": "2026-11-29T00:00:01Z",
+              "provenance": { "request_id": "req-1" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "notification": {
+          "method": "$/record",
+          "params": {
+            "id": 2,
+            "record": {
+              "number": 2,
+              "value": {
+                "body": "Item 2 body",
+                "category": "cat-2"
+              },
+              "request_id": "req-2",
+              "url": "https://shop.test/item/2",
+              "committed_at": "2026-11-29T00:00:02Z",
+              "provenance": { "request_id": "req-2" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/cancel",
+        "params": {
+          "id": 2
+        }
+      }
+    }
+  ]
+}

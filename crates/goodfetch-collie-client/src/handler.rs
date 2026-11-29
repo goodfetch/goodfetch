@@ -9,6 +9,11 @@
 //! which returns it to pending and counts no attempt (ADRs 0093 and 0102).
 //! A request of a method no stream serves is answered with the protocol's
 //! method error.
+//!
+//! Size: one concern, routing engine-to-Client handler calls (`HandlerStreams`,
+//! `HandlerStream`, `MappedHandlerStream`, `HandlerCall`, drop/cancel cleanup
+//! and unavailable error mapping) kept together because every type shares the
+//! private mutex state (`State`) and one-shot answer/cancel lifecycle.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
@@ -54,19 +59,64 @@ enum NamedStreamSlot {
     Closed,
 }
 
+/// A Product-registered Plugin kind mapping wire methods to a kind name and
+/// `<kind>_unavailable` error builder (ADR 0087, ADR 0104).
+#[derive(Clone, Copy)]
+struct ExtraKind {
+    kind: &'static str,
+    unavailable: fn(&str) -> ErrorObject,
+}
+
+impl std::fmt::Debug for ExtraKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExtraKind")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a [`HandlerCall`] answers the engine with if the program drops it
 /// unanswered.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum DropOutcome {
     /// Generic requests (e.g. crawl requests): `call_cancelled` (`by: program`).
     CancelledByProgram,
-    /// A Plugin-kind SDK handler call dropped unanswered fails with its
-    /// kind's unreachable code (`<kind>_unavailable`, ADR 0104).
+    /// A Collie built-in Plugin-kind SDK handler call dropped unanswered fails
+    /// with its kind's unreachable code (`<kind>_unavailable`, ADR 0104).
     KindUnavailable {
         kind: &'static str,
         handler: String,
         reference: Option<String>,
     },
+    /// A Product-registered Plugin-kind SDK handler call dropped unanswered
+    /// fails with the builder that Product registered.
+    CustomUnavailable {
+        handler: String,
+        unavailable: fn(&str) -> ErrorObject,
+    },
+}
+
+impl std::fmt::Debug for DropOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CancelledByProgram => formatter.write_str("CancelledByProgram"),
+            Self::KindUnavailable {
+                kind,
+                handler,
+                reference,
+            } => formatter
+                .debug_struct("KindUnavailable")
+                .field("kind", kind)
+                .field("handler", handler)
+                .field("reference", reference)
+                .finish(),
+            Self::CustomUnavailable { handler, .. } => formatter
+                .debug_struct("CustomUnavailable")
+                .field("handler", handler)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// The streams the engine's requests go to, by method or by `(kind, name)`,
@@ -84,6 +134,8 @@ struct State {
     pending_named: BTreeMap<(String, String), VecDeque<HandlerCall>>,
     /// In-flight calls handed to a stream and not yet answered or cancelled.
     active: BTreeMap<RequestId, watch::Sender<bool>>,
+    /// Product-registered Plugin-kind method bindings, keyed by wire method.
+    extra_kinds: BTreeMap<&'static str, ExtraKind>,
 }
 
 /// The Connection's streams of the engine's requests, which the program
@@ -108,9 +160,26 @@ impl Streams {
                 named_streams: BTreeMap::new(),
                 pending_named: BTreeMap::new(),
                 active: BTreeMap::new(),
+                extra_kinds: BTreeMap::new(),
             })),
             declared: Arc::new(declared),
             trace_context_source,
+        }
+    }
+
+    /// Registers a Product-specific Plugin kind's wire methods and
+    /// `<kind>_unavailable` error builder (ADR 0087, ADR 0104).
+    pub(crate) fn register_kind(
+        &self,
+        kind: &'static str,
+        methods: &'static [&'static str],
+        unavailable: fn(&str) -> ErrorObject,
+    ) {
+        let mut state = self.state();
+        for &method in methods {
+            state
+                .extra_kinds
+                .insert(method, ExtraKind { kind, unavailable });
         }
     }
 
@@ -212,19 +281,32 @@ impl Streams {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let id = request.id.clone();
         let params = request.params.unwrap_or(Value::Null);
-        let plugin_kind = plugin_kind_for_method(&request.method);
+        let builtin_kind = plugin_kind_for_method(&request.method);
+        let extra_kind = if builtin_kind.is_none() {
+            self.state()
+                .extra_kinds
+                .get(request.method.as_str())
+                .copied()
+        } else {
+            None
+        };
+        let plugin_kind = builtin_kind.or_else(|| extra_kind.map(|binding| binding.kind));
         let handler_name = params
             .get("handler")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let on_drop = match (plugin_kind, &handler_name) {
-            (Some(kind), Some(handler)) => DropOutcome::KindUnavailable {
+        let on_drop = match (builtin_kind, extra_kind, &handler_name) {
+            (Some(kind), _, Some(handler)) => DropOutcome::KindUnavailable {
                 kind,
                 handler: handler.clone(),
                 reference: params
                     .get("reference")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+            },
+            (None, Some(binding), Some(handler)) => DropOutcome::CustomUnavailable {
+                handler: handler.clone(),
+                unavailable: binding.unavailable,
             },
             _ => DropOutcome::CancelledByProgram,
         };
@@ -273,6 +355,7 @@ impl Streams {
             named_streams,
             pending_named,
             active,
+            ..
         } = &mut *state;
         match named_streams.get(&slot_key) {
             Some(NamedStreamSlot::Open(tx)) => {
@@ -420,8 +503,8 @@ impl Streams {
     }
 }
 
-/// Maps a Plugin-kind wire method name to its Plugin kind name via the
-/// protocol catalog (`goodfetch_protocol::entries::MODULES`).
+/// Maps a Collie built-in Plugin-kind wire method name to its Plugin kind name
+/// via the protocol catalog (`goodfetch_protocol::entries::MODULES`).
 fn plugin_kind_for_method(method: &str) -> Option<&'static str> {
     let (kind_name, method_name) = method.split_once('.')?;
     entries::MODULES
@@ -431,8 +514,8 @@ fn plugin_kind_for_method(method: &str) -> Option<&'static str> {
         .map(|kind| kind.name)
 }
 
-/// Builds the `<kind>_unavailable` error object for a Plugin-kind SDK handler
-/// call dropped unanswered (ADR 0104).
+/// Builds the `<kind>_unavailable` error object for a Collie built-in
+/// Plugin-kind SDK handler call dropped unanswered (ADR 0104).
 fn kind_unavailable_error(
     kind: &'static str,
     handler: &str,
@@ -905,6 +988,10 @@ impl Drop for HandlerCall {
                 handler,
                 reference,
             } => kind_unavailable_error(kind, handler, reference.as_deref()),
+            DropOutcome::CustomUnavailable {
+                handler,
+                unavailable,
+            } => unavailable(handler),
         };
         let id = Some(self.id.clone());
         if self

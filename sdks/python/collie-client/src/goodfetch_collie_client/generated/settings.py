@@ -823,6 +823,9 @@ class ConnectionNetworkSettings(TypedDict):
 class PluginsEntryApproved(TypedDict):
     """The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it."""
 
+    bridge_sinks: NotRequired[list[str]]
+    """The digest-pinned Bridge Sink container images it may run."""
+
     browsers: NotRequired[list[str]]
     """The digests of the browser downloads it may add."""
 

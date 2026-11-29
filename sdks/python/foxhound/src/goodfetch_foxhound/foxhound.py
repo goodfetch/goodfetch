@@ -49,6 +49,15 @@ from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.run_view import RunView
 from goodfetch_collie_client.schedules import AsyncSchedules, Schedules
 
+from goodfetch_foxhound._handler_server import (
+    declared_foxhound_handlers as _declared_foxhound_handlers,
+)
+from goodfetch_foxhound._handler_server import (
+    serve_async_foxhound_handlers as _serve_async_foxhound_handlers,
+)
+from goodfetch_foxhound._handler_server import (
+    serve_sync_foxhound_handlers as _serve_sync_foxhound_handlers,
+)
 from goodfetch_foxhound.crawl_run import CrawlRuns
 from goodfetch_foxhound.crawl_run_view import AsyncCrawlRunView, CrawlRunView
 from goodfetch_foxhound.generated.connection import (
@@ -80,6 +89,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.connection import EngineInfo
     from goodfetch_collie_client.engine_choice import EngineChoice
     from goodfetch_collie_client.generated.models import (
+        Form,
         Recording,
         SettingsExplanation,
     )
@@ -223,6 +233,8 @@ class AsyncFoxhound(AsyncConnection):
                 max_listener_queue=max_listener_queue,
                 settings=settings,
                 project=project,
+                handlers=_declared_foxhound_handlers(fetch_backends, sinks),
+                serve_handlers=_serve_async_foxhound_handlers(fetch_backends, sinks),
             ),
             fetch_backends=fetch_backends,
             sinks=sinks,
@@ -493,13 +505,16 @@ class AsyncFoxhound(AsyncConnection):
         params: Mapping[str, JsonValue] | None = None,
         *,
         timeout: timedelta | NotGiven | None = not_given,
+        form: Form | str | None = None,
     ) -> JsonValue:
         """Sends `operation`, one acting on no value, as the wire's JSON (ADR 0099).
 
         As `AsyncCollie.call`: the way down to an operation the SDK does
-        not generate, such as `run.list`.
+        not generate, such as `run.list`. `form` optionally overrides the
+        naming form the engine renders error messages and `fix` hints in
+        (e.g. `"tool"` for Framework adapters).
         """
-        sent = raw_params(operation, params, timeout)
+        sent = raw_params(operation, params, timeout, form=form)
         return await self._connection.raw(operation, sent)
 
     async def explain_settings(
@@ -643,6 +658,8 @@ class Foxhound(Connection):
                 max_listener_queue=max_listener_queue,
                 settings=settings,
                 project=project,
+                handlers=_declared_foxhound_handlers(fetch_backends, sinks),
+                serve_handlers=_serve_sync_foxhound_handlers(fetch_backends, sinks),
             ),
             fetch_backends=fetch_backends,
             sinks=sinks,
@@ -935,9 +952,10 @@ class Foxhound(Connection):
         params: Mapping[str, JsonValue] | None = None,
         *,
         timeout: timedelta | NotGiven | None = not_given,
+        form: Form | str | None = None,
     ) -> JsonValue:
         """Sends `operation`, as `AsyncFoxhound.call` does, and waits for its result."""
-        sent = raw_params(operation, params, timeout)
+        sent = raw_params(operation, params, timeout, form=form)
         try:
             return self._loop.call(
                 functools.partial(self._connection.raw, operation, sent)
@@ -1007,6 +1025,8 @@ def async_connect_over(
             transport,
             max_listener_queue=max_listener_queue,
             settings=settings,
+            handlers=_declared_foxhound_handlers(fetch_backends, sinks),
+            serve_handlers=_serve_async_foxhound_handlers(fetch_backends, sinks),
         ),
         fetch_backends=fetch_backends,
         sinks=sinks,
@@ -1034,6 +1054,8 @@ def connect_over(
             transport,
             max_listener_queue=max_listener_queue,
             settings=settings,
+            handlers=_declared_foxhound_handlers(fetch_backends, sinks),
+            serve_handlers=_serve_sync_foxhound_handlers(fetch_backends, sinks),
         ),
         fetch_backends=fetch_backends,
         sinks=sinks,

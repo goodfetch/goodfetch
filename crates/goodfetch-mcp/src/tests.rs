@@ -1336,6 +1336,9 @@ fn every_profile_projection_is_a_snapshot_and_identical_in_foxhound() {
                     );
                 }
             }
+            ProfileName::Crawl | ProfileName::Data => {
+                unreachable!("ProfileName::ALL contains only Collie profiles");
+            }
         }
     }
 
@@ -3172,4 +3175,913 @@ async fn post_forwarded_mcp_init(
         .await
         .unwrap()
         .status()
+}
+
+/// Covers: story:11-1134, mcp-profile:crawl, mcp-profile:data
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies snapshots, invariants, and per-profile membership across crawl, data, and full"
+)]
+#[test]
+fn foxhound_profiles_projection_snapshots_and_invariants() {
+    use std::collections::BTreeSet;
+
+    use goodfetch_protocol::catalog::{Reach, SDK_ONLY};
+    use goodfetch_protocol::entries::operations_of;
+
+    use crate::profiles::{KEPT_OFF_OPERATIONS, OMITTED_HANDLER_PARAMS};
+    use crate::projection::{
+        MAX_DESCRIPTION_CHARS, MAX_TOOL_NAME_CHARS, is_live_view_grant, is_valid_tool_name,
+        tools_list_wire_bytes, validate_operation,
+    };
+
+    // Collie never serves Foxhound-only profiles.
+    assert_eq!(
+        ResolvedProfile::for_product(Product::Collie, ProfileName::Crawl)
+            .list_tools()
+            .len(),
+        0
+    );
+    assert_eq!(
+        ResolvedProfile::for_product(Product::Collie, ProfileName::Data)
+            .list_tools()
+            .len(),
+        0
+    );
+    assert_eq!(
+        ProfileName::default_for(Product::Foxhound),
+        ProfileName::Crawl
+    );
+    assert_eq!(
+        ProfileName::default_for(Product::Collie),
+        ProfileName::Browser
+    );
+
+    let all_ops: std::collections::BTreeMap<&str, _> = operations_of(Product::Foxhound)
+        .map(|o| (o.name, o))
+        .collect();
+
+    for profile_name in [ProfileName::Crawl, ProfileName::Data, ProfileName::Full] {
+        let resolved = ResolvedProfile::for_product(Product::Foxhound, profile_name);
+        let tools = resolved.list_tools();
+        let names: BTreeSet<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+
+        for tool in &tools {
+            assert!(
+                is_valid_tool_name(tool.name.as_ref()),
+                "invalid MCP tool name `{}`",
+                tool.name
+            );
+            assert!(tool.name.chars().count() <= MAX_TOOL_NAME_CHARS);
+            let desc = tool.description.as_deref().unwrap_or_default();
+            assert!(
+                !desc.is_empty() && desc.chars().count() <= MAX_DESCRIPTION_CHARS,
+                "invalid MCP description length for `{}`: {}",
+                tool.name,
+                desc.chars().count()
+            );
+            let projected = resolved.get(tool.name.as_ref()).expect("listed tool");
+            let op = all_ops[projected.operation];
+            validate_operation(op).expect("projected Foxhound op passes validate_operation");
+            assert_eq!(op.reach, Reach::AllSurfaces);
+            assert!(!KEPT_OFF_OPERATIONS.contains(&op.name));
+            assert!(!SDK_ONLY.contains(&op.name));
+            assert!(!is_live_view_grant(op.name));
+        }
+
+        // Kept-off Foxhound entries never appear on any profile.
+        for forbidden in [
+            "run_erase",
+            "dataset_erase",
+            "run_add_seeds",
+            "export_save_as",
+            "export_stream",
+            "crawl_serve",
+            "crawl_request_push",
+            "plugin_add",
+            "usage_raise",
+            "page_lend",
+        ] {
+            assert!(
+                !names.contains(forbidden),
+                "forbidden `{forbidden}` appeared in Foxhound `{}`",
+                profile_name.as_str()
+            );
+        }
+
+        let snapshot_value = json!({
+            "product": "foxhound",
+            "profile": profile_name.as_str(),
+            "tools_list_bytes": tools_list_wire_bytes(&tools),
+            "tools": tools.iter().map(|tool| {
+                let p = resolved.get(tool.name.as_ref()).expect("listed tool exists");
+                json!({
+                    "name": tool.name,
+                    "operation": p.operation,
+                    "annotations": tool.annotations,
+                    "input_schema_keys": tool.input_schema.get("properties")
+                        .and_then(Value::as_object)
+                        .map(|m| m.keys().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default(),
+                })
+            }).collect::<Vec<_>>(),
+        });
+        insta::assert_snapshot!(
+            format!("foxhound_profile_{}", profile_name.as_str()),
+            serde_json::to_string_pretty(&snapshot_value).unwrap()
+        );
+    }
+
+    // Specific membership assertions for `crawl`, `data`, and `full`.
+    let crawl = ResolvedProfile::for_product(Product::Foxhound, ProfileName::Crawl);
+    for expected in [
+        "crawl_start",
+        "run_outcomes",
+        "run_failed_requests",
+        "run_retry_failed",
+        "run_records",
+        "run_rejected_records",
+        "run_export",
+        "run_add_seed",
+        "run_report",
+        "page_goto",
+    ] {
+        assert!(
+            crawl.get(expected).is_some(),
+            "`crawl` missing `{expected}`"
+        );
+    }
+    let crawl_start_props = crawl
+        .get("crawl_start")
+        .unwrap()
+        .tool
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .unwrap();
+    for &(_, omitted) in OMITTED_HANDLER_PARAMS {
+        assert!(
+            !crawl_start_props.contains_key(omitted),
+            "crawl_start inputSchema must omit handler param `{omitted}`"
+        );
+    }
+
+    let data = ResolvedProfile::for_product(Product::Foxhound, ProfileName::Data);
+    for expected in [
+        "run_records",
+        "run_rejected_records",
+        "run_export",
+        "dataset_query",
+        "run_list",
+        "run_report",
+        "dataset_list",
+    ] {
+        assert!(data.get(expected).is_some(), "`data` missing `{expected}`");
+    }
+    for absent in [
+        "crawl_start",
+        "page_goto",
+        "sink_deliver",
+        "run_retry_failed",
+    ] {
+        assert!(
+            data.get(absent).is_none(),
+            "`data` must not include `{absent}`"
+        );
+    }
+
+    let full = ResolvedProfile::for_product(Product::Foxhound, ProfileName::Full);
+    for expected in ["sink_list", "sink_probe", "sink_deliver", "dataset_query"] {
+        assert!(full.get(expected).is_some(), "`full` missing `{expected}`");
+    }
+}
+
+/// Covers: story:11-1134, mcp-profile:crawl, mcp-profile:data
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end in-memory fake engine test snapshotting crawl_start, run_records, run_outcomes, and dataset_query"
+)]
+#[test]
+fn foxhound_crawl_start_records_outcomes_and_dataset_query_results_snapshot() {
+    use crate::projection::tool_result_wire_bytes;
+
+    let sizes = test_runtime().block_on(async {
+        let (client, _recorder, tasks) = start_in_memory_with_profile(
+            Product::Foxhound,
+            ResolvedProfile::for_product(Product::Foxhound, ProfileName::Full),
+            None,
+            |engine_io| async move {
+                let (r, mut w) = tokio::io::split(engine_io);
+                let mut lines = BufReader::new(r).lines();
+                let Message::Request(hello) = read_message(&mut lines).await else {
+                    panic!("expected hello");
+                };
+                assert_eq!(hello.params.as_ref().unwrap()["needs"], "foxhound");
+                write_line(
+                    &mut w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": hello.id,
+                        "result": {
+                            "protocol_version": "0.1",
+                            "product": "foxhound",
+                            "product_version": "0.1.0",
+                            "engine_instance": "01testfoxhoundengine00000"
+                        }
+                    }),
+                )
+                .await;
+
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let msg: Message = serde_json::from_str(&line).unwrap();
+                    let Message::Request(req) = msg else {
+                        continue;
+                    };
+                    match req.method.as_str() {
+                        "events.subscribe" => {}
+                        "crawl.start" => {
+                            write_line(
+                                &mut w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req.id,
+                                    "result": {
+                                        "run_id": "run_crawl_01",
+                                        "resumed": false,
+                                        "reusing_recording": false
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        "run.records" => {
+                            write_line(
+                                &mut w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "$/record",
+                                    "params": {
+                                        "id": req.id,
+                                        "record": {
+                                            "number": 1,
+                                            "value": { "url": "https://shop.test/p/1", "title": "Widget" },
+                                            "request_id": "req_1",
+                                            "url": "https://shop.test/p/1",
+                                            "committed_at": "2026-11-29T00:00:00Z",
+                                            "provenance": { "request_id": "req_1" }
+                                        }
+                                    }
+                                }),
+                            )
+                            .await;
+                            write_line(
+                                &mut w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req.id,
+                                    "result": { "count": 1, "last": 1 }
+                                }),
+                            )
+                            .await;
+                        }
+                        "run.outcomes" => {
+                            write_line(
+                                &mut w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req.id,
+                                    "result": {
+                                        "items": [
+                                            {
+                                                "request_id": "req_1",
+                                                "url": "https://shop.test/p/1",
+                                                "label": "page",
+                                                "outcome": "succeeded",
+                                                "attempts": 1
+                                            }
+                                        ],
+                                        "total": 1
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        "dataset.query" => {
+                            write_line(
+                                &mut w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req.id,
+                                    "result": {
+                                        "columns": [
+                                            { "name": "title", "type": "VARCHAR" }
+                                        ],
+                                        "rows": [["Widget"]],
+                                        "total": 1
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        other => panic!("unexpected engine method `{other}`"),
+                    }
+                }
+            },
+        )
+        .await;
+
+        let info = client.peer_info().expect("server info");
+        assert_eq!(
+            info.server_info.as_ref().expect("server_info").name,
+            "goodfetch-foxhound"
+        );
+
+        let mut results = Map::new();
+        let calls: &[(&str, Value)] = &[
+            (
+                "crawl_start",
+                json!({
+                    "seeds": [{ "url": "https://shop.test/p/1", "label": "page" }],
+                    "extraction": { "formats": ["markdown"] }
+                }),
+            ),
+            (
+                "run_records",
+                json!({ "run_id": "run_crawl_01", "dataset": "pages" }),
+            ),
+            ("run_outcomes", json!({ "run_id": "run_crawl_01" })),
+            (
+                "dataset_query",
+                json!({
+                    "sql": "SELECT value->>'title' AS title FROM records('run_crawl_01')",
+                    "runs": ["run_crawl_01"]
+                }),
+            ),
+        ];
+
+        for (tool_name, args) in calls {
+            let result = client
+                .call_tool(
+                    CallToolRequestParams::new(*tool_name)
+                        .with_arguments(args.as_object().cloned().unwrap_or_default()),
+                )
+                .await
+                .unwrap_or_else(|err| panic!("tool `{tool_name}` failed: {err}"));
+            assert_ne!(result.is_error, Some(true), "tool `{tool_name}` errored: {result:?}");
+            results.insert(
+                (*tool_name).to_owned(),
+                json!({
+                    "wire_bytes": tool_result_wire_bytes(&result),
+                    "structured": result.structured_content,
+                }),
+            );
+        }
+
+        let _ = client.cancel().await;
+        tasks.close();
+        tasks.wait().await;
+        results
+    });
+
+    insta::assert_snapshot!(
+        "foxhound_workload_tool_result_bytes",
+        serde_json::to_string_pretty(&sizes).unwrap()
+    );
+}
+
+/// Covers: story:11-1134, mcp-profile:crawl
+#[test]
+fn crawl_start_rejects_handler_bearing_inputs_without_reaching_engine() {
+    test_runtime().block_on(async {
+        let engine_calls = Arc::new(Mutex::new(0usize));
+        let engine_calls_clone = Arc::clone(&engine_calls);
+
+        let (client, _recorder, tasks) = start_in_memory_with_profile(
+            Product::Foxhound,
+            ResolvedProfile::for_product(Product::Foxhound, ProfileName::Crawl),
+            None,
+            move |engine_io| async move {
+                let (r, mut w) = tokio::io::split(engine_io);
+                let mut lines = BufReader::new(r).lines();
+                let Message::Request(hello) = read_message(&mut lines).await else {
+                    panic!("expected hello");
+                };
+                write_line(
+                    &mut w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": hello.id,
+                        "result": {
+                            "protocol_version": "0.1",
+                            "product": "foxhound",
+                            "product_version": "0.1.0",
+                            "engine_instance": "01testfoxhoundengine00000"
+                        }
+                    }),
+                )
+                .await;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if let Ok(Message::Request(req)) = serde_json::from_str::<Message>(&line)
+                        && req.method == "crawl.start"
+                    {
+                        *engine_calls_clone.lock().unwrap() += 1;
+                    }
+                }
+            },
+        )
+        .await;
+
+        let bad_inputs = [
+            json!({
+                "seeds": [{ "url": "https://shop.test/", "label": "page" }],
+                "extraction": { "formats": ["markdown"] },
+                "hooks": [{ "stage": "before_request", "name": "my-hook" }]
+            }),
+            json!({
+                "seeds": [{ "url": "https://shop.test/", "label": "item" }],
+                "labels": { "item": {} }
+            }),
+            json!({
+                "seeds": [{ "url": "https://shop.test/", "label": "page" }]
+            }),
+        ];
+
+        for args in bad_inputs {
+            let result = client
+                .call_tool(
+                    CallToolRequestParams::new("crawl_start")
+                        .with_arguments(args.as_object().cloned().unwrap()),
+                )
+                .await
+                .expect("call_tool returns isError result");
+            assert_eq!(result.is_error, Some(true), "expected refusal for {args}");
+            assert_eq!(
+                result.structured_content.as_ref().unwrap()["code"],
+                "invalid_params"
+            );
+        }
+
+        assert_eq!(
+            *engine_calls.lock().unwrap(),
+            0,
+            "handler-bearing crawl_start inputs must never reach the engine"
+        );
+
+        let _ = client.cancel().await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+/// Covers: story:11-1134, mcp-profile:crawl, mcp-profile:data
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies under-cap resource_link, export.stream read_resource, and over-cap omission"
+)]
+#[test]
+fn run_export_returns_resource_link_under_cap_and_reads_via_export_stream() {
+    use crate::server::EXPORT_RESOURCE_MAX_BYTES;
+
+    let payload_bytes = b"[{\"title\":\"Widget\"}]\n".to_vec();
+    let payload_b64 = data_encoding::BASE64.encode(&payload_bytes);
+    let payload_len = payload_bytes.len() as u64;
+
+    test_runtime().block_on(async {
+        let (client, _recorder, tasks) = start_in_memory_with_profile(
+            Product::Foxhound,
+            ResolvedProfile::for_product(Product::Foxhound, ProfileName::Data),
+            None,
+            move |engine_io| async move {
+                let (r, mut w) = tokio::io::split(engine_io);
+                let mut lines = BufReader::new(r).lines();
+                let Message::Request(hello) = read_message(&mut lines).await else {
+                    panic!("expected hello");
+                };
+                write_line(
+                    &mut w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": hello.id,
+                        "result": {
+                            "protocol_version": "0.1",
+                            "product": "foxhound",
+                            "product_version": "0.1.0",
+                            "engine_instance": "01testfoxhoundengine00000"
+                        }
+                    }),
+                )
+                .await;
+
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let Ok(Message::Request(req)) = serde_json::from_str::<Message>(&line) else {
+                        continue;
+                    };
+                    match req.method.as_str() {
+                        "events.subscribe" => {}
+                        "run.export" => {
+                            let dataset = req.params.as_ref().unwrap()["dataset"].as_str().unwrap();
+                            let (export_id, size) = if dataset == "huge" {
+                                ("run_1.export-1-bbbb", EXPORT_RESOURCE_MAX_BYTES + 1)
+                            } else {
+                                ("run_1.export-1-aaaa", payload_len)
+                            };
+                            write_line(
+                                &mut w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req.id,
+                                    "result": {
+                                        "export_id": export_id,
+                                        "format": "json",
+                                        "compression": "none",
+                                        "records": 1,
+                                        "last_number": 1,
+                                        "size": size,
+                                        "sha256": "0".repeat(64),
+                                        "run_epoch": 1
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        "export.stream" => {
+                            write_line(
+                                &mut w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "$/chunk",
+                                    "params": {
+                                        "id": req.id,
+                                        "offset": 0,
+                                        "data": payload_b64
+                                    }
+                                }),
+                            )
+                            .await;
+                            write_line(
+                                &mut w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req.id,
+                                    "result": {
+                                        "size": payload_len,
+                                        "sha256": "0".repeat(64),
+                                        "run_epoch": 1
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        other => panic!("unexpected method `{other}`"),
+                    }
+                }
+            },
+        )
+        .await;
+
+        // 1. Under size cap: returns Export descriptor + resource_link readable via resources/read.
+        let small = client
+            .call_tool(
+                CallToolRequestParams::new("run_export").with_arguments(
+                    json!({ "run_id": "run_1", "dataset": "pages", "format": "json" })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .expect("small run_export");
+        assert_ne!(small.is_error, Some(true));
+        let link = small
+            .content
+            .iter()
+            .find_map(ContentBlock::as_resource_link)
+            .expect("under-cap run_export includes a resource_link");
+        assert_eq!(link.uri, "goodfetch://exports/run_1.export-1-aaaa");
+        assert_eq!(link.mime_type.as_deref(), Some("application/json"));
+
+        let (read_text, read_mime) = read_text_resource(&client, &link.uri).await;
+        assert_eq!(read_mime.as_deref(), Some("application/json"));
+        assert_eq!(read_text, "[{\"title\":\"Widget\"}]\n");
+
+        // 2. Over size cap: returns Export descriptor without a resource_link.
+        let huge = client
+            .call_tool(
+                CallToolRequestParams::new("run_export").with_arguments(
+                    json!({ "run_id": "run_1", "dataset": "huge", "format": "json" })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .expect("huge run_export");
+        assert_ne!(huge.is_error, Some(true));
+        assert!(
+            huge.content
+                .iter()
+                .all(|block| block.as_resource_link().is_none()),
+            "over-cap run_export must omit resource_link"
+        );
+
+        let _ = client.cancel().await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+/// Covers: story:11-1134, mcp-profile:crawl, mcp-profile:data
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies --code-mode tool registration, profile-trimmed declarations, and engine dispatch"
+)]
+#[test]
+fn code_mode_flag_adds_code_mode_run_and_trims_declarations_to_profile() {
+    use crate::profiles::{CODE_MODE_TOOL_NAME, code_mode_declarations};
+    use crate::resources::{CODE_MODE_DECLARATIONS_URI, ResourceStore};
+
+    let data_profile = ResolvedProfile::for_product(Product::Foxhound, ProfileName::Data)
+        .with_code_mode(Product::Foxhound, ProfileName::Data);
+    assert!(data_profile.get(CODE_MODE_TOOL_NAME).is_some());
+
+    let mut store = ResourceStore::default();
+    store.insert_code_mode_declarations(code_mode_declarations(
+        Product::Foxhound,
+        ProfileName::Data,
+    ));
+
+    test_runtime().block_on(async {
+        let (client, _recorder, tasks) = start_in_memory_with_options(
+            Product::Foxhound,
+            data_profile,
+            store,
+            None,
+            |engine_io| async move {
+                let (r, mut w) = tokio::io::split(engine_io);
+                let mut lines = BufReader::new(r).lines();
+                let Message::Request(hello) = read_message(&mut lines).await else {
+                    panic!("expected hello");
+                };
+                write_line(
+                    &mut w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": hello.id,
+                        "result": {
+                            "protocol_version": "0.1",
+                            "product": "foxhound",
+                            "product_version": "0.1.0",
+                            "engine_instance": "01testfoxhoundengine00000"
+                        }
+                    }),
+                )
+                .await;
+                let req = read_tool_request(&mut lines).await;
+                assert_eq!(req.method, "code_mode.run");
+                let allowed = req.params.as_ref().unwrap()["allowed_operations"]
+                    .as_array()
+                    .expect("allowed_operations array");
+                assert!(allowed.iter().any(|v| v == "dataset.query"));
+                assert!(allowed.iter().any(|v| v == "run.records"));
+                assert!(!allowed.iter().any(|v| v == "crawl.start"));
+                assert!(!allowed.iter().any(|v| v == "sink.deliver"));
+                assert!(!allowed.iter().any(|v| v == "run.erase"));
+                write_line(
+                    &mut w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req.id,
+                        "result": { "result": { "rows": 1 }, "console": [], "calls": 1 }
+                    }),
+                )
+                .await;
+            },
+        )
+        .await;
+
+        let tools = client.list_tools(None).await.expect("list_tools");
+        assert!(tools.tools.iter().any(|t| t.name == CODE_MODE_TOOL_NAME));
+
+        let (decls, mime) = read_text_resource(&client, CODE_MODE_DECLARATIONS_URI).await;
+        assert_eq!(mime.as_deref(), Some("text/typescript"));
+        assert!(
+            decls.contains("dataset.query"),
+            "missing dataset.query in {decls}"
+        );
+        assert!(
+            decls.contains("run.records"),
+            "missing run.records in {decls}"
+        );
+        assert!(
+            !decls.contains("crawl.start"),
+            "data decls leaked crawl.start"
+        );
+        assert!(
+            !decls.contains("sink.deliver"),
+            "data decls leaked sink.deliver"
+        );
+        assert!(!decls.contains("page.lend"), "decls leaked page.lend");
+        assert!(!decls.contains("run.erase"), "decls leaked run.erase");
+        assert!(
+            !decls.contains("run.add_seeds"),
+            "decls leaked run.add_seeds"
+        );
+
+        let ran = client
+            .call_tool(
+                CallToolRequestParams::new(CODE_MODE_TOOL_NAME).with_arguments(
+                    json!({ "run_id": "run_1", "program": "return { rows: 1 };" })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .expect("code_mode_run");
+        assert_ne!(ran.is_error, Some(true));
+
+        let _ = client.cancel().await;
+        tasks.close();
+        tasks.wait().await;
+    });
+
+    // `code` profile declarations expose all eligible Foxhound operations (`full`)
+    // and never any kept-off or granting entry, spelling every member with ADR 0099's `naming::camel`.
+    let code_decls = code_mode_declarations(Product::Foxhound, ProfileName::Code);
+    assert!(code_decls.contains("crawl.start"));
+    assert!(code_decls.contains("dataset.query"));
+    assert!(code_decls.contains("sink.deliver"));
+    for op in goodfetch_protocol::mcp_projection::code_mode_operations(
+        Product::Foxhound,
+        ProfileName::Code,
+    ) {
+        let member = op.name.split_once('.').map_or(op.name, |(_, m)| m);
+        let expected = format!(
+            "{}(params?: Record<string, unknown>)",
+            goodfetch_protocol::naming::camel(member)
+        );
+        assert!(
+            code_decls.contains(&expected),
+            "missing ADR 0099 camel member `{expected}` for `{}`",
+            op.name
+        );
+    }
+    assert!(!code_decls.contains("run.erase"));
+    assert!(!code_decls.contains("run.add_seeds"));
+    assert!(!code_decls.contains("page.lend"));
+    assert!(!code_decls.contains("plugin.add"));
+}
+
+async fn make_negotiation_server(tasks: &TaskTracker) -> McpServer {
+    let (mcp_engine_side, fake_engine_side) = tokio::io::duplex(64 * 1024);
+    tasks.spawn(hello_only_engine(fake_engine_side));
+    let (link, _hello) = EngineLink::connect(
+        mcp_engine_side,
+        EngineLinkConfig {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            token: None,
+            live_view_base_url: None,
+        },
+    )
+    .await
+    .expect("engine link hello succeeded");
+    McpServer::new(
+        ServerOptions {
+            product: Product::Collie,
+            version: "0.1.0".to_owned(),
+            profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
+            resources: crate::resources::ResourceStore::default(),
+        },
+        link,
+    )
+}
+
+async fn exchange_single_mcp_request(request: &Value) -> Value {
+    let tasks = TaskTracker::new();
+    let server = make_negotiation_server(&tasks).await;
+    let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+    let (server_read, mut client_write) = tokio::io::duplex(64 * 1024);
+    tasks.spawn(async move {
+        let _ = transports::serve_io(server, server_read, server_write).await;
+    });
+
+    write_line(&mut client_write, request).await;
+
+    let mut lines = BufReader::new(client_read).lines();
+    let reply_line = lines.next_line().await.unwrap().expect("JSON-RPC reply");
+    let reply: Value = serde_json::from_str(&reply_line).unwrap();
+    drop(client_write);
+
+    tasks.close();
+    tasks.wait().await;
+    reply
+}
+
+/// Covers: story:11-233
+#[test]
+fn supported_mcp_revisions_list_all_four_in_order() {
+    use rmcp::ServerHandler as _;
+
+    let supported: Vec<&str> = crate::revisions::SUPPORTED
+        .iter()
+        .map(rmcp::model::ProtocolVersion::as_str)
+        .collect();
+    assert_eq!(
+        supported,
+        vec!["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
+    );
+
+    let rt = test_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let server = make_negotiation_server(&tasks).await;
+        assert_eq!(
+            server.supported_protocol_versions().as_ref(),
+            crate::revisions::SUPPORTED
+        );
+        server.shutdown().await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+fn initialize_request(requested: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": requested,
+            "capabilities": {},
+            "clientInfo": { "name": "test-negotiation", "version": "1.0.0" }
+        }
+    })
+}
+
+/// Covers: story:11-233
+#[test]
+fn initialize_with_older_unsupported_revision_falls_back_to_default_handshake_version() {
+    let reply = test_runtime().block_on(exchange_single_mcp_request(&initialize_request(
+        "2024-11-05",
+    )));
+    assert_eq!(
+        reply["result"]["protocolVersion"],
+        crate::revisions::DEFAULT_HANDSHAKE_VERSION.as_str(),
+        "reply: {reply}"
+    );
+}
+
+/// Covers: story:11-233
+#[test]
+fn initialize_with_unknown_newer_revision_falls_back_to_default_handshake_version() {
+    let reply = test_runtime().block_on(exchange_single_mcp_request(&initialize_request(
+        "2099-01-01",
+    )));
+    assert_eq!(
+        reply["result"]["protocolVersion"],
+        crate::revisions::DEFAULT_HANDSHAKE_VERSION.as_str(),
+        "reply: {reply}"
+    );
+}
+
+/// Covers: story:11-233
+#[test]
+fn tools_list_without_meta_version_returns_invalid_params() {
+    let reply = test_runtime().block_on(exchange_single_mcp_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {},
+    })));
+    assert_eq!(
+        reply["error"]["code"],
+        json!(rmcp::model::ErrorCode::INVALID_PARAMS.0),
+        "reply: {reply}"
+    );
+}
+
+/// Covers: story:11-233
+#[test]
+fn tools_list_with_stale_meta_version_returns_unsupported_protocol_version() {
+    let reply = test_runtime().block_on(exchange_single_mcp_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2024-11-05",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": { "name": "test-negotiation", "version": "1.0.0" }
+            }
+        },
+    })));
+    assert_eq!(
+        reply["error"]["code"],
+        json!(rmcp::model::ErrorCode::UNSUPPORTED_PROTOCOL_VERSION.0),
+        "reply: {reply}"
+    );
 }

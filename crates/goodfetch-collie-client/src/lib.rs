@@ -22,6 +22,10 @@
 
 #![warn(missing_docs)]
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
+
 mod ai_work;
 mod answer;
 pub mod blocking;

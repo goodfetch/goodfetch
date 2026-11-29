@@ -145,7 +145,7 @@ impl HttpFrom {
 }
 
 /// The Run's `fetch.tier`, or a declared Label's own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetTier {
     /// None is set, for a Label: the Run's applies.
     Unset,
@@ -477,7 +477,9 @@ impl LabelSettings {
 
     /// Each declared Label, with the `fetch.tier` it sets.
     pub fn tiers(&self) -> impl Iterator<Item = (&str, SetTier)> {
-        self.tiers.iter().map(|(name, tier)| (name.as_str(), *tier))
+        self.tiers
+            .iter()
+            .map(|(name, tier)| (name.as_str(), tier.clone()))
     }
 
     /// Each declared Label that sets `crawl.keep_url_fragment`, with its
@@ -553,7 +555,7 @@ impl LabelSettings {
     /// Each declared Label that forces a tier, with it.
     pub fn forced(&self) -> impl Iterator<Item = (&str, FetchTier)> {
         self.tiers.iter().filter_map(|(name, tier)| match tier {
-            SetTier::Forced(tier) => Some((name.as_str(), *tier)),
+            SetTier::Forced(tier) => Some((name.as_str(), tier.clone())),
             SetTier::Unset | SetTier::Auto => None,
         })
     }
@@ -583,7 +585,7 @@ impl LabelSettings {
     /// `fetch.tier` being `run`.
     pub fn choose(&self, label: &str, run: SetTier) -> Choosing {
         match (
-            self.tiers.get(label).copied().unwrap_or(SetTier::Unset),
+            self.tiers.get(label).cloned().unwrap_or(SetTier::Unset),
             run,
         ) {
             (SetTier::Forced(tier), _) => Choosing::Forced(TierChoice {
@@ -893,7 +895,7 @@ pub(crate) fn unserved(choice: &TierChoice, call: &str, waits: bool) -> Unserved
                 ),
                 &BrowserRequiredDetails {
                     key: FETCH_TIER.name.to_owned(),
-                    tier: choice.tier,
+                    tier: choice.tier.clone(),
                     label: forced.label.clone(),
                     call: call.to_owned(),
                     fix: format!("`fetch.tier: auto` or `fetch.tier: browser`{lacks}"),

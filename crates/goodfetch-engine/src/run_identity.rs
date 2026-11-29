@@ -177,6 +177,13 @@ impl RunIdentity {
         self.0.stop.borrow().is_some()
     }
 
+    /// The reason the Run was asked to stop at its next safe point, if already
+    /// requested.
+    #[must_use]
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        self.0.stop.borrow().clone()
+    }
+
     /// Answers once something asks the Run to stop at its next safe point,
     /// with the reason it stops for; never, once the Run is gone without
     /// one.

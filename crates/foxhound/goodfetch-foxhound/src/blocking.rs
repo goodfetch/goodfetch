@@ -77,6 +77,7 @@ impl Foxhound {
     /// As [`crate::Foxhound::connect`].
     pub fn connect(options: ConnectOptions) -> Result<Self, Error> {
         let linked = ProductConnection::connect_blocking(ENGINE, options.into_collie())?;
+        crate::foxhound::register_handler_kinds(linked.connection());
         Ok(Self {
             connection: blocking::ClientConnection::from(linked.connection().clone()),
             linked,

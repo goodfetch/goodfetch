@@ -339,6 +339,17 @@ impl CallOptions {
         }
     }
 
+    /// An idempotent-write-class call waiting under `deadline` (such as a Sink
+    /// delivery; ADRs 0008, 0033 and 0106).
+    #[must_use]
+    pub fn idempotent_write(deadline: Deadline) -> Self {
+        Self {
+            class: OperationClass::IdempotentWrite,
+            deadline: Some(deadline),
+            ..Self::default()
+        }
+    }
+
     /// An Effect-class call waiting under `deadline`, reported to
     /// `uncertain` at once if abandoned in flight.
     #[must_use]
@@ -1622,9 +1633,13 @@ impl Running {
     }
 
     #[cfg(windows)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Windows broker attestation path override and small local sidecar read once before launching a confined Windows process"
+    )]
     fn resolve_windows_broker_attestation(
         &self,
-        launcher: &Path,
+        launcher: &std::path::Path,
     ) -> Option<goodfetch_protocol::plugin::index::ProvenanceAttestation> {
         if let Some(attestation) = &self.hooks.windows_broker_attestation {
             return Some(attestation.clone());
@@ -1636,10 +1651,6 @@ impl Running {
                 sidecar.push(".attestation.json");
                 PathBuf::from(sidecar)
             });
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "small local release attestation sidecar read once before launching a confined Windows process"
-        )]
         let raw = std::fs::read_to_string(&candidate).ok()?;
         serde_json::from_str(&raw).ok()
     }

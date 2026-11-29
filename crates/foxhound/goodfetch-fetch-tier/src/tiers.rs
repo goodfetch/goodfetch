@@ -1110,6 +1110,26 @@ impl FetchTiers {
         Ok(())
     }
 
+    /// Checks that every Fetch backend capability required by
+    /// `fetch.backend_capabilities` is proved before the crawl Run starts
+    /// (ADR 0033; spec #597, issue 1124).
+    ///
+    /// # Errors
+    ///
+    /// `capability_unavailable` when any required capability is unproved,
+    /// failed, or missing.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe. Reads Plugin store metadata without mutating any state.
+    pub async fn check_backend_capabilities(
+        settings: &Resolved,
+        home: &goodfetch_engine::home::Home,
+        blocking: &goodfetch_engine::tasks::BlockingThreads,
+    ) -> Result<(), CallError> {
+        backend::check_required_capabilities(settings, home, blocking).await
+    }
+
     /// Starts reading what the formats of `run`'s served documents take
     /// beside their markup, once the engine's pages were handed over
     /// ([`BrowserPages::prepare_served_formats`]): a crawl whose pages read
@@ -1251,6 +1271,7 @@ impl FetchTiers {
             following: Following::of(settings),
             sessions: Arc::new(SessionTransports::owned(config, presents, state_owner)),
             jars: Arc::default(),
+            warc: None,
         })
     }
 
@@ -1317,7 +1338,7 @@ impl FetchTiers {
         // never stores, so it answers none of its hops.
         HttpTier {
             uncached: Arc::clone(&transport),
-            transport,
+            transport: wrap_warc_if_all(http.warc.as_ref(), transport),
             backend: None,
             caching: None,
             ..http.clone()
@@ -1387,7 +1408,7 @@ impl FetchTiers {
         };
         let tier_bound;
         let tier = if tier.backend.is_some() {
-            tier_bound = tier.with_lease(Arc::clone(&hand_over.lease));
+            tier_bound = tier.with_attempt(Arc::clone(&hand_over.lease), &hand_over.label_settings);
             &tier_bound
         } else {
             tier
@@ -1571,7 +1592,7 @@ impl FetchTiers {
             (Some(_), _) => None,
             (None, Some(forced)) => {
                 return Err(Stop::failed(undeclared(
-                    choice.tier,
+                    choice.tier.clone(),
                     forced,
                     &opened.document.url,
                 )));
@@ -1651,7 +1672,7 @@ impl FetchTiers {
         });
         if let Some(call) = unsent {
             let error = match &choice.forced {
-                Some(forced) => unsendable(choice.tier, forced, call),
+                Some(forced) => unsendable(choice.tier.clone(), forced, call),
                 None => match unserved(choice, call, false) {
                     Unserved::Escalated(error) | Unserved::Refused(error) => error,
                 },
@@ -2907,6 +2928,9 @@ pub struct HttpTier {
     /// The Session's cookie jar when [`HttpTier::keeping_cookies_of`] wrapped
     /// the transport, kept so [`HttpTier::deferred_transport`] preserves it.
     jar: Option<Arc<crate::cookies::Jar>>,
+    /// Per-attempt WARC capture tap when `warc.enabled` is true (ADRs 0105
+    /// and 0122; spec #582).
+    warc: Option<crate::warc::WarcCapture>,
 }
 
 /// The reqwest transport of each local source an open Session of the Run sends
@@ -3065,6 +3089,23 @@ fn answering(caching: Option<&Arc<Caching>>, transport: &Arc<dyn Transport>) -> 
     }
 }
 
+/// Wraps `transport` with `warc`'s tap when `warc.content` is `all` (so
+/// non-document HTTP requests such as `robots.txt` and `page.request` are
+/// captured in addition to documents and redirect hops).
+fn wrap_warc_if_all(
+    warc: Option<&crate::warc::WarcCapture>,
+    transport: Arc<dyn Transport>,
+) -> Arc<dyn Transport> {
+    match warc {
+        Some(capture)
+            if capture.content == goodfetch_protocol::foxhound::warc::WarcContent::All =>
+        {
+            crate::warc::wrap(capture.clone(), transport)
+        }
+        _ => transport,
+    }
+}
+
 /// How many redirects a robots.txt fetch follows: RFC 9309 §2.3.1.2's
 /// least.
 const ROBOTS_TXT_REDIRECTS: usize = 5;
@@ -3125,7 +3166,10 @@ impl HttpTier {
             }
         };
         Ok(HttpTier {
-            transport: answering(self.caching.as_ref(), &uncached),
+            transport: wrap_warc_if_all(
+                self.warc.as_ref(),
+                answering(self.caching.as_ref(), &uncached),
+            ),
             uncached,
             backend,
             session_proxy,
@@ -3175,13 +3219,35 @@ impl HttpTier {
             .as_ref()
             .map(|caching| caching.of_session(session));
         let jar = self.jars.of(session);
+        let base: Arc<dyn Transport> = Arc::new(WithJar {
+            transport: answering(own.as_ref(), &self.uncached),
+            jar: Arc::clone(&jar),
+        });
         HttpTier {
-            transport: Arc::new(WithJar {
-                transport: answering(own.as_ref(), &self.uncached),
-                jar: Arc::clone(&jar),
-            }),
+            transport: wrap_warc_if_all(self.warc.as_ref(), base),
             caching: own,
             jar: Some(jar),
+            ..self.clone()
+        }
+    }
+
+    /// Attaches a per-attempt WARC capture tap to this tier (ADRs 0105 and
+    /// 0122; spec #582). Document fetches and their redirect hops are always
+    /// captured; non-document HTTP fetches (`robots.txt`, `page.request`) are
+    /// captured when `capture.content` is `all`.
+    #[must_use]
+    pub fn with_warc_capture(&self, capture: crate::warc::WarcCapture) -> HttpTier {
+        let base = answering(self.caching.as_ref(), &self.uncached);
+        let with_jar: Arc<dyn Transport> = match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: base,
+                jar: Arc::clone(jar),
+            }),
+            None => base,
+        };
+        HttpTier {
+            transport: wrap_warc_if_all(Some(&capture), with_jar),
+            warc: Some(capture),
             ..self.clone()
         }
     }
@@ -3190,33 +3256,51 @@ impl HttpTier {
     /// the returned [`cached::DeferredStores`] until Block classification and
     /// Page check pass (ADRs 0006 and 0046, issue 795).
     fn deferred_transport(&self) -> (Arc<dyn Transport>, cached::DeferredStores) {
-        let Some(caching) = &self.caching else {
-            return (
-                Arc::clone(&self.transport),
-                cached::DeferredStores::default(),
-            );
+        let (base, deferred) = match &self.caching {
+            None => {
+                let with_jar: Arc<dyn Transport> = match &self.jar {
+                    Some(jar) => Arc::new(WithJar {
+                        transport: Arc::clone(&self.uncached),
+                        jar: Arc::clone(jar),
+                    }),
+                    None => Arc::clone(&self.uncached),
+                };
+                (with_jar, cached::DeferredStores::default())
+            }
+            Some(caching) => {
+                let deferred = cached::DeferredStores::default();
+                let cached_transport =
+                    cached::over_deferred(caching, Arc::clone(&self.uncached), deferred.clone());
+                let with_jar: Arc<dyn Transport> = match &self.jar {
+                    Some(jar) => Arc::new(WithJar {
+                        transport: cached_transport,
+                        jar: Arc::clone(jar),
+                    }),
+                    None => cached_transport,
+                };
+                (with_jar, deferred)
+            }
         };
-        let deferred = cached::DeferredStores::default();
-        let cached_transport =
-            cached::over_deferred(caching, Arc::clone(&self.uncached), deferred.clone());
-        let transport: Arc<dyn Transport> = match &self.jar {
-            Some(jar) => Arc::new(WithJar {
-                transport: cached_transport,
-                jar: Arc::clone(jar),
-            }),
-            None => cached_transport,
+        let transport = match &self.warc {
+            Some(capture) => crate::warc::wrap(capture.clone(), base),
+            None => base,
         };
         (transport, deferred)
     }
 
-    /// Returns a clone whose Fetch backend transport is bound to `lease` so
-    /// every `fetch.request` checks and never outlives the attempt's lease
-    /// (ADRs 0033 and 0080).
-    pub(crate) fn with_lease(&self, lease: Arc<dyn goodfetch_engine::lease::LeaseCheck>) -> Self {
+    /// Returns a clone whose Fetch backend transport is bound to `lease` and
+    /// `label_settings` so every `fetch.request` checks and never outlives the
+    /// attempt's lease (ADRs 0033 and 0080) and bypasses the Fetch backend for
+    /// logged-in or `session.http_credentials` Labels (story 7-205).
+    pub(crate) fn with_attempt(
+        &self,
+        lease: Arc<dyn goodfetch_engine::lease::LeaseCheck>,
+        label_settings: &goodfetch_engine::settings::Values,
+    ) -> Self {
         let Some(backend) = &self.backend else {
             return self.clone();
         };
-        let bound = Arc::new(backend.for_lease(lease));
+        let bound = Arc::new(backend.for_attempt(lease, label_settings));
         let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
         let cached = answering(self.caching.as_ref(), &uncached);
         let transport: Arc<dyn Transport> = match &self.jar {
@@ -3227,7 +3311,7 @@ impl HttpTier {
             None => cached,
         };
         Self {
-            transport,
+            transport: wrap_warc_if_all(self.warc.as_ref(), transport),
             uncached,
             backend: Some(bound),
             ..self.clone()
@@ -3253,7 +3337,7 @@ impl HttpTier {
             None => cached,
         };
         Self {
-            transport,
+            transport: wrap_warc_if_all(self.warc.as_ref(), transport),
             uncached,
             backend: None,
             ..self.clone()
@@ -3268,13 +3352,14 @@ impl HttpTier {
             return Arc::clone(&self.transport);
         };
         let fallback = backend.fallback();
-        match &self.jar {
+        let with_jar: Arc<dyn Transport> = match &self.jar {
             Some(jar) => Arc::new(WithJar {
                 transport: fallback,
                 jar: Arc::clone(jar),
             }),
             None => fallback,
-        }
+        };
+        wrap_warc_if_all(self.warc.as_ref(), with_jar)
     }
 
     /// The tier Provenance names for a document this tier fetched under
@@ -3287,7 +3372,7 @@ impl HttpTier {
     pub fn sent_on(&self, chosen: FetchTier) -> FetchTier {
         match chosen {
             FetchTier::Http | FetchTier::BrowserFetch => self.transport.tier(),
-            FetchTier::DiscoveredApi | FetchTier::LightBrowser | FetchTier::Browser => chosen,
+            other => other,
         }
     }
 
@@ -3453,7 +3538,7 @@ pub fn tier_provenance(choice: &TierChoice, how: Chosen) -> TierProvenance {
         Chosen::Raced => (TierChosen::Race, None),
     };
     TierProvenance {
-        tier: choice.tier,
+        tier: choice.tier.clone(),
         chosen,
         forced_by: choice.forced.as_ref().map(|forced| {
             if forced.label.is_some() {
@@ -3520,7 +3605,7 @@ pub async fn record_tier(
             entry["encoding_source"] = serde_json::json!(EncodingSource::Detected);
         }
     }
-    if let Some(calls_sent_on) = tier.calls_sent_on {
+    if let Some(calls_sent_on) = &tier.calls_sent_on {
         entry["calls_sent_on"] = serde_json::json!(calls_sent_on);
     }
     if let Some(origin) = origin {
@@ -3572,7 +3657,7 @@ impl RaceEnd {
 }
 
 /// How a tier race of one crawl request ran, for its Provenance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Race<'a> {
     /// The crawl request's ID.
     pub request_id: &'a str,
@@ -3697,13 +3782,19 @@ fn bind_secret_hop(
         .map_or_else(|| Arc::clone(&tier.uncached), |backend| backend.fallback());
     let transport: Arc<dyn Transport> = if tier.replaying() {
         Arc::clone(serve_transport)
-    } else if let Some(jar) = &tier.jar {
-        Arc::new(WithJar {
-            transport: uncached,
-            jar: Arc::clone(jar),
-        })
     } else {
-        uncached
+        let base: Arc<dyn Transport> = if let Some(jar) = &tier.jar {
+            Arc::new(WithJar {
+                transport: uncached,
+                jar: Arc::clone(jar),
+            })
+        } else {
+            uncached
+        };
+        match &tier.warc {
+            Some(capture) => crate::warc::wrap(capture.clone(), base),
+            None => base,
+        }
     };
     Ok(Some(SecretHop {
         placeholders: Arc::new(placeholders),

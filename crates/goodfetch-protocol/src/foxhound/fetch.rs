@@ -14,6 +14,7 @@ use crate::catalog::{
     Authority, Entries, ErrorCodeDefinition, ErrorGroup, PluginKind, PluginMethod, ProtocolVersion,
     Setting, Stability, ValueKind, ValueShape, Yielding, schema_of,
 };
+use crate::open_value::UnknownValue;
 use crate::plugin::PluginKindName;
 use crate::plugin::net::{NetFetchBody, NetFetchHeader};
 use crate::settings::SESSION_SOURCE;
@@ -22,8 +23,12 @@ const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
 /// A tier that fetches a crawl request's document (ADR 0020), from the
 /// cheapest up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
+#[schemars(extend("open" = true), transform = crate::open_value::known_members)]
+#[non_exhaustive]
 pub enum FetchTier {
     /// An HTTP request, over reqwest in `standard` and `identified`
     /// Sessions.
@@ -36,33 +41,40 @@ pub enum FetchTier {
     LightBrowser,
     /// Collie's browser page.
     Browser,
+    /// A tier a newer engine reports that this reader does not know, kept as
+    /// received (ADR 0079).
+    #[serde(untagged)]
+    #[schemars(skip)]
+    Unknown(UnknownValue),
 }
 
 impl FetchTier {
+    /// The tiers this reader knows, in declaration order.
+    pub const ALL: [Self; 5] = [
+        Self::Http,
+        Self::DiscoveredApi,
+        Self::BrowserFetch,
+        Self::LightBrowser,
+        Self::Browser,
+    ];
+
     /// Its name on the wire and in settings.
-    pub const fn as_str(self) -> &'static str {
+    pub const fn as_str(&self) -> &str {
         match self {
             Self::Http => "http",
             Self::DiscoveredApi => "discovered_api",
             Self::BrowserFetch => "browser_fetch",
             Self::LightBrowser => "light_browser",
             Self::Browser => "browser",
+            Self::Unknown(tier) => tier.as_str(),
         }
     }
 
     /// The tier `name` names, `None` for `auto` and any other text.
     pub fn named(name: &str) -> Option<Self> {
-        TIERS.into_iter().find(|tier| tier.as_str() == name)
+        Self::ALL.into_iter().find(|tier| tier.as_str() == name)
     }
 }
-
-const TIERS: [FetchTier; 5] = [
-    FetchTier::Http,
-    FetchTier::DiscoveredApi,
-    FetchTier::BrowserFetch,
-    FetchTier::LightBrowser,
-    FetchTier::Browser,
-];
 
 /// The values `fetch.tier` takes: `auto`, then each tier.
 pub const FETCH_TIERS: &[&str] = &[
@@ -513,6 +525,29 @@ pub const FETCH_BACKEND: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// The Fetch backend capabilities proved one at a time by the `fetch-backend`
+/// conformance suite (ADR 0033; spec #597, issue 1124).
+pub const FETCH_BACKEND_CAPABILITY_NAMES: &[&str] = &["http2", "proxies", "tls_impersonation"];
+
+fn no_capabilities() -> Value {
+    Value::Array(Vec::new())
+}
+
+/// `fetch.backend_capabilities` (ADR 0033; spec #597, issue 1124).
+pub const FETCH_BACKEND_CAPABILITIES: Setting = Setting {
+    name: "fetch.backend_capabilities",
+    description: "Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.",
+    kind: ValueKind::List(&ValueKind::Choice(FETCH_BACKEND_CAPABILITY_NAMES)),
+    default: no_capabilities,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// What `fetch.request` hands a Fetch backend Plugin or SDK handler: one HTTP
 /// hop to send after the engine's page-class and domain-policy checks (ADRs
 /// 0033, 0104 and 0129). Fields a newer engine adds are ignored by the
@@ -686,6 +721,7 @@ pub const ENTRIES: Entries = Entries {
         FETCH_LIGHT_BROWSER,
         FETCH_HTTP_FROM,
         FETCH_BACKEND,
+        FETCH_BACKEND_CAPABILITIES,
         FETCH_SAMPLE_COUNT,
         FETCH_SAMPLE_REFRESH_AFTER,
         FETCH_ENCODING,
@@ -704,8 +740,76 @@ pub const ENTRIES: Entries = Entries {
 mod tests {
     use serde_json::json;
 
-    use super::{FetchRequestParams, FetchRequestResult};
+    use super::{
+        BrowserRequiredDetails, FETCH_TIERS, FetchRequestParams, FetchRequestResult, FetchTier,
+    };
+    use crate::foxhound::crawl::CrawlRequestHandleParams;
+    use crate::foxhound::provenance::TierProvenance;
     use crate::plugin::net::{NetFetchBody, NetFetchHeader};
+
+    /// An unknown tier reported in `CrawlRequestHandleParams`, `TierProvenance`
+    /// or `BrowserRequiredDetails` reads as `FetchTier::Unknown` keeping the
+    /// string sent, while `fetch.tier` settings stay closed to the five known
+    /// tiers and `auto` (ADRs 0079 and 0095; issue 3968).
+    ///
+    /// Covers: story:11-1085
+    #[test]
+    fn unknown_reported_fetch_tier_reads_as_string_while_settings_stay_closed() {
+        let handle: CrawlRequestHandleParams = serde_json::from_value(json!({
+            "run_id": "r-1",
+            "crawl_request": {
+                "id": "req-1",
+                "url": "https://example.test/",
+                "label": "page",
+                "depth": 0,
+                "method": "GET",
+                "headers": {}
+            },
+            "attempt": 1,
+            "lease_epoch": 1,
+            "session": { "id": "sess-1", "proxy_tier": "none", "revalidate": false },
+            "tier": "future_tier"
+        }))
+        .expect("unknown reported tier deserializes");
+        assert_eq!(
+            handle.tier.as_ref().map(FetchTier::as_str),
+            Some("future_tier")
+        );
+
+        let provenance: TierProvenance = serde_json::from_value(json!({
+            "tier": "future_tier",
+            "chosen": "compared",
+            "calls_sent_on": "future_calls_tier"
+        }))
+        .expect("unknown provenance tiers deserialize");
+        assert_eq!(provenance.tier.as_str(), "future_tier");
+        assert_eq!(
+            provenance.calls_sent_on.as_ref().map(FetchTier::as_str),
+            Some("future_calls_tier")
+        );
+
+        let details: BrowserRequiredDetails = serde_json::from_value(json!({
+            "key": "fetch.tier",
+            "tier": "future_tier",
+            "call": "page.evaluate",
+            "fix": "`fetch.tier: auto`"
+        }))
+        .expect("unknown error-details tier deserializes");
+        assert_eq!(details.tier.as_str(), "future_tier");
+
+        assert_eq!(
+            FETCH_TIERS,
+            &[
+                "auto",
+                "http",
+                "discovered_api",
+                "browser_fetch",
+                "light_browser",
+                "browser",
+            ]
+        );
+        assert_eq!(FetchTier::named("future_tier"), None);
+    }
 
     #[test]
     fn fetch_request_params_ignore_fields_from_a_newer_engine() {

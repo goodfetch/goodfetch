@@ -302,6 +302,11 @@ impl Commit {
         &self.ended_at
     }
 
+    /// Whether record validation already refused this commit.
+    pub(crate) fn is_refused(&self) -> bool {
+        self.records.is_err()
+    }
+
     /// Writes it in `connection`'s transaction: `None` when the run file no
     /// longer holds its lease, the refusal of a Record that does not hold
     /// for its Dataset, nothing written then, or what it committed, which

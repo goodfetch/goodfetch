@@ -408,8 +408,7 @@ fn check_passes_when_language_check_and_runner_counts_match_manifest() {
     let extract = workspace.xtask(&["docs-samples", "extract"]);
     assert_eq!(extract.code, 0, "{}", extract.stdout);
 
-    // Docs-only language-check list (the docs build does not see package READMEs;
-    // `xtask docs-samples check` counts published package READMEs alongside it).
+    // Unified language-check list from the docs build (docs pages + published package READMEs).
     let language_check = workspace.path().join("target/language-check.json");
     std::fs::write(
         &language_check,
@@ -427,6 +426,8 @@ fn check_passes_when_language_check_and_runner_counts_match_manifest() {
                 {"page": "docs/guide.mdx", "rendering": "foxhound", "line": 31, "language": "rust"},
                 {"page": "docs/guide.mdx", "rendering": "foxhound", "line": 36, "language": "console"},
                 {"page": "docs/guide.mdx", "rendering": "foxhound", "line": 41, "language": "json"},
+                {"page": "sdks/python/collie-client/README.md", "rendering": "collie", "line": 3, "language": "python"},
+                {"page": "sdks/typescript/foxhound/README.md", "rendering": "foxhound", "line": 3, "language": "ts"},
             ]
         }))
         .unwrap(),
@@ -568,5 +569,42 @@ fn check_fails_when_a_runner_with_samples_is_missing_from_runner_counts() {
     assert_eq!(
         outcome.findings(),
         vec![finding("docs-samples-runner-count", "rmcp:collie")]
+    );
+}
+
+/// A migration guide's "before" program lives in a file included by the page
+/// rather than a fenced block, so `xtask docs-samples extract` skips it while
+/// still extracting the "after" fenced block (ADR 0097, issue 150).
+#[test]
+fn migration_guide_included_before_program_is_not_extracted_as_sample() {
+    let workspace = Workspace::from_fixture("docs-samples");
+    workspace.write(
+        "docs/migrate/before.ts",
+        b"import { chromium } from \"playwright\";\nconst browser = await chromium.launch();\n",
+    );
+    workspace.write(
+        "docs/migrate/from-playwright.mdx",
+        b"---\nproducts: [collie]\n---\n\nimport CodeBlock from \"@theme/CodeBlock\";\nimport beforeCode from \"!!raw-loader!./before.ts\";\n\n## Before\n\n<CodeBlock language=\"ts\">{beforeCode}</CodeBlock>\n\n## After\n\n```ts\nimport { {{connection}} } from \"{{npm}}\";\nconst engine = await {{connection}}.connect();\n```\n",
+    );
+
+    let outcome = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        entries(
+            &workspace,
+            "docs/migrate/from-playwright.mdx",
+            "collie",
+            &["line", "language", "check", "file"]
+        ),
+        vec![json!({
+            "line": 14,
+            "language": "ts",
+            "check": "run",
+            "file": "typescript/collie/docs/migrate/from-playwright/line_14.ts"
+        })]
+    );
+    assert_eq!(
+        entries(&workspace, "docs/migrate/before.ts", "collie", &["line"]),
+        Vec::<Value>::new()
     );
 }

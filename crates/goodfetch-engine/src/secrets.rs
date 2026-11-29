@@ -1387,7 +1387,16 @@ impl RunSecrets {
 
     /// Records `kind` by `origin` with `details` in the Audit log every
     /// resolution is recorded in.
-    pub(crate) async fn audit(
+    ///
+    /// # Errors
+    ///
+    /// When writing the entry to the Audit log fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before completion may still leave the audit entry
+    /// written once its blocking write has been dispatched.
+    pub async fn audit(
         &self,
         origin: &Origin,
         kind: &'static SharedTypeValue,
@@ -1544,6 +1553,32 @@ pub fn allowed(domain: &str, domains: &[String]) -> bool {
                 .strip_suffix(allowed.as_str())
                 .is_some_and(|start| start.ends_with('.'))
     })
+}
+
+/// Encrypts and atomically writes `value` into `folder/<name>.age`,
+/// creating the folder's X25519 identity when absent (ADR 0015).
+///
+/// # Errors
+///
+/// Returns [`ProviderFailure`] if the identity cannot be read/created or
+/// the encrypted file cannot be persisted.
+pub fn write_secret_file(
+    folder: &Path,
+    name: &str,
+    value: &SecretString,
+) -> Result<(), ProviderFailure> {
+    secretfile::write(folder, name, value)
+}
+
+/// Decrypts and reads `folder/<name>.age` using the folder's X25519
+/// identity (ADR 0015).
+///
+/// # Errors
+///
+/// Returns [`ProviderFailure`] if the identity or secret file is missing,
+/// unreadable, or cannot be decrypted.
+pub fn read_secret_file(folder: &Path, name: &str) -> Result<SecretString, ProviderFailure> {
+    secretfile::read(folder, name)
 }
 
 /// The fuzz target `secret_reference`'s body (ADR 0067): any text read as

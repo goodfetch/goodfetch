@@ -28,6 +28,7 @@ pub mod export;
 pub mod fetch;
 pub mod frontier;
 pub mod hook;
+pub mod mcp;
 pub mod notifications;
 pub mod outcomes;
 pub mod progress;
@@ -40,6 +41,7 @@ pub mod settings;
 pub mod sink;
 pub mod sql_tab;
 pub mod usage;
+pub mod warc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

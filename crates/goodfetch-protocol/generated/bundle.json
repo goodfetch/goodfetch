@@ -414,6 +414,15 @@
       "additionalProperties": false,
       "description": "The permissions the Operator policy approved for one Plugin,\n`plugins.<name>.approved`: each domain, Secret reference and digest on\nits own.",
       "properties": {
+        "bridge_sinks": {
+          "arrived_in": "0.1",
+          "description": "The digest-pinned Bridge Sink container images it may run.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "browsers": {
           "arrived_in": "0.1",
           "description": "The digests of the browser downloads it may add.",
@@ -10338,7 +10347,8 @@
           "description": "Collie's browser page.",
           "type": "string"
         }
-      ]
+      ],
+      "open": true
     },
     "FieldFilter": {
       "description": "A condition on one top-level field of a Record.",
@@ -21976,6 +21986,26 @@
             "permission"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Running a Bridge Sink container image (Airbyte destination or Singer\ntarget) named by digest on a rootless container runtime at `direct`\nnetwork level (ADRs 0026 and 0033).",
+          "properties": {
+            "image": {
+              "arrived_in": "0.1",
+              "description": "The digest-pinned image reference (`<image>@sha256:<hex>`).",
+              "type": "string"
+            },
+            "permission": {
+              "const": "bridge_sink",
+              "type": "string"
+            }
+          },
+          "required": [
+            "permission",
+            "image"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -22701,6 +22731,11 @@
           "const": "script_sandbox",
           "description": "Confined by the engine's Script sandbox (a Script Hook).",
           "type": "string"
+        },
+        {
+          "const": "container",
+          "description": "Confined by a rootless container runtime (a Bridge Sink).",
+          "type": "string"
         }
       ]
     },
@@ -22763,6 +22798,11 @@
         {
           "const": "script_hook",
           "description": "A Script Hook running in the engine's Script sandbox.",
+          "type": "string"
+        },
+        {
+          "const": "bridge_sink",
+          "description": "A Bridge Sink running an Airbyte destination or Singer target image in\na rootless container (ADRs 0026 and 0033).",
           "type": "string"
         }
       ]
@@ -34402,6 +34442,321 @@
       },
       "type": "object"
     },
+    "SinkPluginDeliverParams": {
+      "description": "What `sink.deliver` hands a Sink Plugin or SDK handler: one commit-ordered\nbatch of Records from one Dataset, carrying ADR 0008's delivery ID and run\nepoch (ADRs 0008, 0026, 0033 and 0104). Fields a newer engine adds are\nignored by the receiver (ADRs 0077 and 0082).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset these Records belong to.",
+          "type": "string"
+        },
+        "declared_schema": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's declared JSON Schema, when declared."
+        },
+        "delivery_id": {
+          "arrived_in": "0.1",
+          "description": "The batch's deterministic delivery ID (matching the leading Record's\ndelivery ID, identical on every retry of this batch).",
+          "type": "string"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK handler;\nabsent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "The Sink's key field names under a keyed write mode, when configured.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "records": {
+          "arrived_in": "0.1",
+          "description": "The Records to deliver, in commit order with no gap.",
+          "items": {
+            "$ref": "#/$defs/SinkPluginRecord"
+          },
+          "type": "array"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of this copy of the Run (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+          "type": "string"
+        },
+        "write_mode": {
+          "$ref": "#/$defs/WriteMode",
+          "arrived_in": "0.1",
+          "description": "The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or\n`history`)."
+        }
+      },
+      "required": [
+        "delivery_id",
+        "run_id",
+        "run_epoch",
+        "dataset",
+        "records",
+        "write_mode"
+      ],
+      "type": "object"
+    },
+    "SinkPluginDeliverResult": {
+      "additionalProperties": false,
+      "description": "What a Sink Plugin or SDK handler answers to `sink.deliver` (ADRs 0026, 0033\nand 0104). Unknown fields are refused and become `sink_handler_failed`.",
+      "properties": {
+        "delivered": {
+          "arrived_in": "0.1",
+          "description": "Whether the batch landed at the destination.",
+          "type": "boolean"
+        },
+        "rejected": {
+          "arrived_in": "0.1",
+          "description": "Records the destination rejected into dead letters (ADR 0026).",
+          "items": {
+            "$ref": "#/$defs/SinkPluginRejectedRecord"
+          },
+          "type": "array"
+        },
+        "superseded_run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Set when the destination holds a higher run epoch and refused this copy\nas a zombie (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "delivered"
+      ],
+      "type": "object"
+    },
+    "SinkPluginFinishParams": {
+      "description": "What `sink.finish` hands a Sink Plugin or SDK handler at the end of a Run\n(ADRs 0026 and 0033).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK handler;\nabsent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of this copy of the Run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "run_epoch"
+      ],
+      "type": "object"
+    },
+    "SinkPluginFinishResult": {
+      "additionalProperties": false,
+      "description": "What a Sink Plugin or SDK handler answers to `sink.finish` (ADR 0026).",
+      "properties": {
+        "delivered": {
+          "arrived_in": "0.1",
+          "description": "Whether finalisation succeeded.",
+          "type": "boolean"
+        },
+        "superseded_run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Set when the destination holds a higher run epoch and refused this copy.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "delivered"
+      ],
+      "type": "object"
+    },
+    "SinkPluginProbeParams": {
+      "description": "What `sink.probe` hands a Sink Plugin or SDK handler (ADRs 0026 and 0033).\nFields a newer engine adds are ignored by the receiver (ADRs 0077 and 0082).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK handler;\nabsent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "The Sink's key field names under a keyed write mode, when configured.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of this copy of the Run (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+          "type": "string"
+        },
+        "write_mode": {
+          "$ref": "#/$defs/WriteMode",
+          "arrived_in": "0.1",
+          "description": "The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or\n`history`)."
+        }
+      },
+      "required": [
+        "run_id",
+        "run_epoch",
+        "write_mode"
+      ],
+      "type": "object"
+    },
+    "SinkPluginProbeResult": {
+      "additionalProperties": false,
+      "description": "What a Sink Plugin or SDK handler answers to `sink.probe` (ADR 0026).",
+      "properties": {
+        "delivered": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "arrived_in": "0.1",
+          "description": "For each Dataset, the last Record number already held from this Run\ncopy.",
+          "type": "object"
+        },
+        "guarantee_class": {
+          "$ref": "#/$defs/GuaranteeClass",
+          "arrived_in": "0.1",
+          "description": "The Guarantee class the destination holds."
+        }
+      },
+      "required": [
+        "guarantee_class"
+      ],
+      "type": "object"
+    },
+    "SinkPluginRecord": {
+      "description": "One committed Record handed to a Sink Plugin or SDK handler inside\n[`SinkPluginDeliverParams`] (ADRs 0008, 0026 and 0104).",
+      "properties": {
+        "committed_at": {
+          "arrived_in": "0.1",
+          "description": "When it was committed, RFC 3339 in UTC.",
+          "type": "string"
+        },
+        "delivery_id": {
+          "arrived_in": "0.1",
+          "description": "Its deterministic delivery ID (`<run_id>/<sink>/<dataset>/<number>`),\nidentical across retries and Run copies (ADR 0008).",
+          "type": "string"
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "Under a keyed write mode, the values of its key fields in order; absent\nunder `append`.",
+          "items": true,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "number": {
+          "arrived_in": "0.1",
+          "description": "Its 1-based commit number in its Dataset.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "value": {
+          "arrived_in": "0.1",
+          "description": "The committed Record value."
+        }
+      },
+      "required": [
+        "delivery_id",
+        "number",
+        "committed_at",
+        "value"
+      ],
+      "type": "object"
+    },
+    "SinkPluginRejectedRecord": {
+      "additionalProperties": false,
+      "description": "One Record the destination rejected inside a `sink.deliver` answer.",
+      "properties": {
+        "delivery_id": {
+          "arrived_in": "0.1",
+          "description": "The rejected Record's delivery ID.",
+          "type": "string"
+        },
+        "number": {
+          "arrived_in": "0.1",
+          "description": "The rejected Record's number in its Dataset.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the destination rejected it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "delivery_id",
+        "number",
+        "reason"
+      ],
+      "type": "object"
+    },
     "SinkProbe": {
       "description": "What `sink.probe` answers.",
       "properties": {
@@ -38284,6 +38639,36 @@
         }
       ]
     },
+    "WriteMode": {
+      "description": "How a Sink writes the Records it receives (ADR 0026), keyed on its own\n`key` or else each Dataset's (ADR 0103).",
+      "oneOf": [
+        {
+          "const": "append",
+          "description": "Each Record is added.",
+          "type": "string"
+        },
+        {
+          "const": "upsert",
+          "description": "A Record replaces the one of its key, or is added.",
+          "type": "string"
+        },
+        {
+          "const": "insert_only",
+          "description": "A Record is added unless one of its key is there.",
+          "type": "string"
+        },
+        {
+          "const": "replace",
+          "description": "The Records are written apart, then swapped in at once.",
+          "type": "string"
+        },
+        {
+          "const": "history",
+          "description": "Each Record of a key is kept as a version, valid from and to.",
+          "type": "string"
+        }
+      ]
+    },
     "WriteSide": {
       "description": "Whose storage a write failed on (ADR 0116).",
       "oneOf": [
@@ -39381,6 +39766,19 @@
               "saved_identity": {
                 "additionalProperties": false,
                 "properties": {
+                  "cookie_expiry_window": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only."
+                  },
                   "max_unused_age": {
                     "anyOf": [
                       {
@@ -39709,6 +40107,17 @@
                 "properties": {
                   "ledger_read_interval": {
                     "description": "How long a going Run charges on the Limits it holds before it reads them again from the Usage ledger for the changes an engine of another process made, such as a `usage set` through a Daemon while an SDK's engine crawls: 1000 ms. A change made by an engine of the Run's own process reaches its next charge, and a Run reads them again before each Slice it takes, so a Limit another process sets reaches a going Run at its next Slice or within this long, whichever comes first. A charge its Slices cover reads nothing in between: no SQL statement and no file operation. `0` reads them at every charge, one ledger read per charge. A Run reads it as it opens; set in user configuration or an Operator policy only.",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "warc": {
+                "additionalProperties": false,
+                "properties": {
+                  "max_file_size": {
+                    "description": "The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.",
                     "minimum": 0,
                     "type": "integer"
                   }
@@ -42614,6 +43023,17 @@
                     ],
                     "description": "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it."
                   },
+                  "backend_capabilities": {
+                    "description": "Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.",
+                    "items": {
+                      "enum": [
+                        "http2",
+                        "proxies",
+                        "tls_impersonation"
+                      ]
+                    },
+                    "type": "array"
+                  },
                   "block_classification": {
                     "description": "Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).",
                     "type": "boolean"
@@ -43263,13 +43683,15 @@
                     "type": "object"
                   },
                   "profile": {
-                    "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+                    "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (Collie's default), `agent`, `run`, `code` or `full`, plus Foxhound's `crawl` (Foxhound's default) and `data`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
                     "enum": [
                       "browser",
                       "agent",
                       "run",
                       "code",
-                      "full"
+                      "full",
+                      "crawl",
+                      "data"
                     ]
                   }
                 },
@@ -43868,6 +44290,13 @@
                       "additionalProperties": false,
                       "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
                       "properties": {
+                        "bridge_sinks": {
+                          "description": "The digest-pinned Bridge Sink container images it may run.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
                         "browsers": {
                           "description": "The digests of the browser downloads it may add.",
                           "items": {
@@ -44824,6 +45253,19 @@
               "saved_identity": {
                 "additionalProperties": false,
                 "properties": {
+                  "cookie_expiry_window": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only."
+                  },
                   "max_unused_age": {
                     "anyOf": [
                       {
@@ -47325,6 +47767,46 @@
                       "type": "string"
                     },
                     "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              "warc": {
+                "additionalProperties": false,
+                "properties": {
+                  "compression": {
+                    "description": "Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.",
+                    "enum": [
+                      "gzip",
+                      "none"
+                    ]
+                  },
+                  "content": {
+                    "description": "Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.",
+                    "enum": [
+                      "all",
+                      "documents"
+                    ]
+                  },
+                  "enabled": {
+                    "description": "Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.",
+                    "type": "boolean"
+                  },
+                  "folder": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The folder a crawl writes its WARC files into when `warc.enabled` is true; `null` by default, which writes under the Run's folder (`warc/`). Set in user or project configuration or an Operator policy only."
+                  },
+                  "max_file_size": {
+                    "description": "The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.",
+                    "minimum": 0,
+                    "type": "integer"
                   }
                 },
                 "type": "object"
@@ -49674,6 +50156,17 @@
                     ],
                     "description": "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it."
                   },
+                  "backend_capabilities": {
+                    "description": "Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.",
+                    "items": {
+                      "enum": [
+                        "http2",
+                        "proxies",
+                        "tls_impersonation"
+                      ]
+                    },
+                    "type": "array"
+                  },
                   "block_classification": {
                     "description": "Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).",
                     "type": "boolean"
@@ -50323,13 +50816,15 @@
                     "type": "object"
                   },
                   "profile": {
-                    "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+                    "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (Collie's default), `agent`, `run`, `code` or `full`, plus Foxhound's `crawl` (Foxhound's default) and `data`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
                     "enum": [
                       "browser",
                       "agent",
                       "run",
                       "code",
-                      "full"
+                      "full",
+                      "crawl",
+                      "data"
                     ]
                   }
                 },
@@ -50928,6 +51423,13 @@
                       "additionalProperties": false,
                       "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
                       "properties": {
+                        "bridge_sinks": {
+                          "description": "The digest-pinned Bridge Sink container images it may run.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
                         "browsers": {
                           "description": "The digests of the browser downloads it may add.",
                           "items": {
@@ -51884,6 +52386,19 @@
               "saved_identity": {
                 "additionalProperties": false,
                 "properties": {
+                  "cookie_expiry_window": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only."
+                  },
                   "max_unused_age": {
                     "anyOf": [
                       {
@@ -54385,6 +54900,46 @@
                       "type": "string"
                     },
                     "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              "warc": {
+                "additionalProperties": false,
+                "properties": {
+                  "compression": {
+                    "description": "Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.",
+                    "enum": [
+                      "gzip",
+                      "none"
+                    ]
+                  },
+                  "content": {
+                    "description": "Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.",
+                    "enum": [
+                      "all",
+                      "documents"
+                    ]
+                  },
+                  "enabled": {
+                    "description": "Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.",
+                    "type": "boolean"
+                  },
+                  "folder": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The folder a crawl writes its WARC files into when `warc.enabled` is true; `null` by default, which writes under the Run's folder (`warc/`). Set in user or project configuration or an Operator policy only."
+                  },
+                  "max_file_size": {
+                    "description": "The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.",
+                    "minimum": 0,
+                    "type": "integer"
                   }
                 },
                 "type": "object"
@@ -57330,6 +57885,17 @@
                     ],
                     "description": "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it."
                   },
+                  "backend_capabilities": {
+                    "description": "Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.",
+                    "items": {
+                      "enum": [
+                        "http2",
+                        "proxies",
+                        "tls_impersonation"
+                      ]
+                    },
+                    "type": "array"
+                  },
                   "block_classification": {
                     "description": "Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).",
                     "type": "boolean"
@@ -57979,13 +58545,15 @@
                     "type": "object"
                   },
                   "profile": {
-                    "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+                    "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (Collie's default), `agent`, `run`, `code` or `full`, plus Foxhound's `crawl` (Foxhound's default) and `data`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
                     "enum": [
                       "browser",
                       "agent",
                       "run",
                       "code",
-                      "full"
+                      "full",
+                      "crawl",
+                      "data"
                     ]
                   }
                 },
@@ -58584,6 +59152,13 @@
                       "additionalProperties": false,
                       "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
                       "properties": {
+                        "bridge_sinks": {
+                          "description": "The digest-pinned Bridge Sink container images it may run.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
                         "browsers": {
                           "description": "The digests of the browser downloads it may add.",
                           "items": {
@@ -59540,6 +60115,19 @@
               "saved_identity": {
                 "additionalProperties": false,
                 "properties": {
+                  "cookie_expiry_window": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only."
+                  },
                   "max_unused_age": {
                     "anyOf": [
                       {
@@ -62041,6 +62629,46 @@
                       "type": "string"
                     },
                     "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              "warc": {
+                "additionalProperties": false,
+                "properties": {
+                  "compression": {
+                    "description": "Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.",
+                    "enum": [
+                      "gzip",
+                      "none"
+                    ]
+                  },
+                  "content": {
+                    "description": "Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.",
+                    "enum": [
+                      "all",
+                      "documents"
+                    ]
+                  },
+                  "enabled": {
+                    "description": "Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.",
+                    "type": "boolean"
+                  },
+                  "folder": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The folder a crawl writes its WARC files into when `warc.enabled` is true; `null` by default, which writes under the Run's folder (`warc/`). Set in user or project configuration or an Operator policy only."
+                  },
+                  "max_file_size": {
+                    "description": "The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.",
+                    "minimum": 0,
+                    "type": "integer"
                   }
                 },
                 "type": "object"

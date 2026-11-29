@@ -55,8 +55,7 @@ use crate::downloads::StandIn;
 use crate::plugin_install::{Artifact, bundle, gzip, store};
 
 const TEST_ISSUER: &str = "https://token.actions.githubusercontent.com";
-const TEST_WORKFLOW: &str =
-    "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index.yml@refs/heads/main";
+const TEST_WORKFLOW: &str = "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index-publish.yml@refs/heads/main";
 const TEST_KEY_ID: &str = "test-index-key-1";
 const SEED_A: [u8; 32] = [0x11; 32];
 const SEED_B: [u8; 32] = [0x22; 32];
@@ -231,7 +230,7 @@ fn index_refuses_bad_signature_untrusted_signer_stale_version_and_expired() {
             sample_index(6, now, expires, Vec::new(), Vec::new()),
             TEST_KEY_ID,
             TEST_ISSUER,
-            "https://github.com/attacker/fork/.github/workflows/plugin-index.yml@refs/heads/main",
+            "https://github.com/attacker/fork/.github/workflows/plugin-index-publish.yml@refs/heads/main",
         )
         .unwrap();
     let err = index_store.apply(wrong_workflow, &trust, now).unwrap_err();

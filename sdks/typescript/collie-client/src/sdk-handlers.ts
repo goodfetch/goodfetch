@@ -66,20 +66,26 @@ export function hasSdkHandlers(
 export function declaredHandlers(
   options: SdkHandlerOptions,
   specs: readonly SdkHandlerSpec[] = SDK_HANDLER_SPECS,
+  extraHandlers?: Readonly<Record<string, readonly string[]>>,
 ): Readonly<Record<string, string[]>> | undefined {
   const declared: Record<string, string[]> = {};
-  let count = 0;
   for (const spec of specs) {
     const map = readHandlerMap(options, spec.option);
     if (map !== undefined) {
       const names = Object.keys(map);
       if (names.length > 0) {
         declared[spec.kind] = names;
-        count += 1;
       }
     }
   }
-  return count === 0 ? undefined : declared;
+  if (extraHandlers !== undefined) {
+    for (const [kind, names] of Object.entries(extraHandlers)) {
+      if (names.length > 0) {
+        declared[kind] = [...names];
+      }
+    }
+  }
+  return Object.keys(declared).length === 0 ? undefined : declared;
 }
 
 /**

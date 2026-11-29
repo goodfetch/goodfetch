@@ -2857,3 +2857,53 @@ journey = false
 not_journey = "part"
 product = "foxhound"
 status = "active"
+
+[[story]]
+id = 1134
+title = "As an agent builder, I want Foxhound's tools named from the catalog (`[a-z0-9_]`, at most 39 characters), descriptions within 2,048 characters, a deprecated tool saying so, and each profile's `tools/list` bytes held by a snapshot, so that an agent's context is spent on tools it uses (ADRs 0065, 0099, 0071; pain 3)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "reach"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1141
+title = "As a data engineer, I want an Airbyte source (`source-goodfetch-foxhound`) configured with the Daemon's URL, Bearer token, `run_id` and `datasets`, exposing one incremental stream per Dataset paged by `next` and cursoring by `number`, so that I can sync a Dataset into a warehouse incrementally **(shape)** (ADRs 0027, 0070, 0095)."
+milestone = "M4 Everything else"
+journey = true
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1137
+title = "As an agent builder, I want Foxhound's Framework adapters (`@goodfetch/foxhound-ai-sdk`, `@goodfetch/foxhound-langchain`, `@goodfetch/foxhound-mastra`, `goodfetch-foxhound-langchain`) generated from Foxhound's catalog by profile (default `crawl`) with Collie's tools included, MCP projection parity, tool-error formatting, and no kept-off operations, so that an agent built with my framework can start a crawl and read its Records **(shape)** (ADRs 0011, 0070, 0095; AI-06)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "reach"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1138
+title = "As an AI engineer, I want lazy Dataset loaders (`FoxhoundDatasetLoader` in TypeScript and Python LangChain, and `FoxhoundReader` in `goodfetch-foxhound-llamaindex`) with `runId`, `dataset`, `contentField`, `metadataFields`, `after`, and `follow`, reading through `openCrawlRun` with no writer lock and carrying `run_id`, `dataset`, `number`, `url`, `request_id`, and `committed_at` on every Document, so that I can load a crawl's Records into a retrieval program **(shape)** (ADRs 0070, 0095)."
+milestone = "M4 Everything else"
+journey = true
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1079
+title = "As a developer, I want `failedRequests({ blocked })` to give exactly what `retryFailed({ blocked })` would re-admit and `retryFailed` to re-admit those requests in the same Run and Datasets with a fresh `crawl.retry.max` and return the count (0 is a count), an ended Run returning to `running`, so that rerunning failures is one call and a no-op is visible (ADRs 0102, 0117; P17)."
+milestone = "M2 Client surfaces"
+journey = true
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1088
+title = "As a developer resuming a stopped crawl, I want a resume with a Label no longer declared refused with `label_unknown` before any work, a changed Plan file or seeds refused as `run_conflict`, and `crawl.keep_url_fragment` and the scope fixed for a Run's life, so that a resume continues the same crawl or says it cannot (ADRs 0093, 0102, 0120)."
+milestone = "M2 Client surfaces"
+journey = true
+product = "foxhound"
+status = "active"

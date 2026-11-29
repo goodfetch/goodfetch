@@ -10,7 +10,7 @@ delivered twice."""
 area = 3
 product = "foxhound"
 status = "active"
-covers = ["row:RT-10", "row:RT-11", "row:durability-resume", "story:3-23"]
+covers = ["row:RT-10", "row:RT-11", "row:durability-resume", "story:3-23", "story:11-1088"]
 
 [proving_ground]
 seed = 5
@@ -48,3 +48,7 @@ text = "No Record was delivered twice, across the kill and the resume"
 [[expect]]
 text = "The oracle verifies the resumed Crawl's Records"
 task = "catalog/1"
+
+[[expect]]
+text = "Resuming with an undeclared Label fails with `label_unknown`, changed seeds or a changed Plan file fail with `run_conflict`, and a changed fixed key (`crawl.keep_url_fragment` or scope) fails with `setting_not_applicable`"
+surfaces = ["sdk-rust", "sdk-typescript", "sdk-python"]

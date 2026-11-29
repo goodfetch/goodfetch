@@ -196,6 +196,7 @@ fn command_line(product: Product) -> (Command, Generated) {
         Product::Collie => OwnCommands::COLLIE,
         Product::Foxhound => OwnCommands {
             commands: &[],
+            standalone: &[],
             members: crate::executable::tests::foxhounds_catalog_members,
             answers: &[],
         },

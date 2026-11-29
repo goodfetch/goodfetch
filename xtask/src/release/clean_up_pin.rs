@@ -237,67 +237,15 @@ fn version_sort_key(version: &str) -> Vec<u64> {
         .collect()
 }
 
-struct OciPullAuth<'a> {
-    agent: &'a Agent,
-    repository: &'a str,
-    github_token: Option<&'a str>,
-    bearer: Option<String>,
-}
-
-impl OciPullAuth<'_> {
-    fn get(&mut self, url: &str, accept: Option<&str>) -> Result<ureq::http::Response<ureq::Body>> {
-        let send = |bearer: Option<&str>| {
-            let mut req = with_auth(self.agent.get(url), bearer);
-            if let Some(accept) = accept {
-                req = req.header("Accept", accept);
-            }
-            req.call()
-        };
-        let mut resp = send(self.bearer.as_deref().or(self.github_token))?;
-        if resp.status() == 401
-            && let Some(header) = resp
-                .headers()
-                .get("www-authenticate")
-                .and_then(|v| v.to_str().ok())
-        {
-            let scope = format!("repository:{}:pull", self.repository);
-            let exchanged = super::publish::oci::exchange_bearer_token(
-                self.agent,
-                header,
-                self.repository,
-                &scope,
-                self.github_token,
-            )?;
-            self.bearer = Some(exchanged);
-            resp = send(self.bearer.as_deref())?;
-        }
-        Ok(resp)
-    }
-}
-
-fn resolve_from_registry(
-    registry: &str,
+fn list_registry_tags(
+    client: &mut super::publish::oci::OciPullClient<'_>,
+    base: &str,
     repository: &str,
-    line: &str,
-    token: Option<&str>,
-) -> Result<Option<ResolvedSet>> {
-    let base = registry.trim_end_matches('/');
-    let agent: Agent = Agent::config_builder()
-        .http_status_as_error(false)
-        .user_agent(USER_AGENT)
-        .build()
-        .into();
-    let mut auth = OciPullAuth {
-        agent: &agent,
-        repository,
-        github_token: token,
-        bearer: None,
-    };
-
+) -> Result<Option<Vec<String>>> {
     let mut tags = Vec::new();
     let mut next_url = Some(format!("{base}/v2/{repository}/tags/list"));
     while let Some(url) = next_url {
-        let mut resp = auth.get(&url, None)?;
+        let mut resp = client.get(&url, None)?;
         if resp.status() == 404 {
             return Ok(None);
         }
@@ -316,10 +264,39 @@ fn resolve_from_registry(
                     format!("{base}{next}")
                 }
             });
-        let list: TagsList = serde_json::from_str(&resp.body_mut().read_to_string()?)
-            .with_context(|| format!("parsing tags list from {url}"))?;
+        let list: TagsList = serde_json::from_str(
+            &resp
+                .body_mut()
+                .with_config()
+                .limit(super::publish::oci::MAX_OCI_MANIFEST_BYTES)
+                .read_to_string()?,
+        )
+        .with_context(|| format!("parsing tags list from {url}"))?;
         tags.extend(list.tags.unwrap_or_default());
     }
+    Ok(Some(tags))
+}
+
+fn resolve_from_registry(
+    registry: &str,
+    repository: &str,
+    line: &str,
+    token: Option<&str>,
+) -> Result<Option<ResolvedSet>> {
+    let base = registry.trim_end_matches('/');
+    let agent: Agent = Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .user_agent(USER_AGENT)
+        .build()
+        .into();
+    let allow_loopback = super::publish::oci::is_loopback_base_url(base);
+    let mut client =
+        super::publish::oci::OciPullClient::new(&agent, repository, token, allow_loopback);
+
+    let Some(tags) = list_registry_tags(&mut client, base, repository)? else {
+        return Ok(None);
+    };
     if tags.is_empty() {
         return Ok(None);
     }
@@ -327,12 +304,18 @@ fn resolve_from_registry(
     let mut best: Option<(Vec<u64>, String, String, OciManifest)> = None;
     for tag in tags {
         let manifest_url = format!("{base}/v2/{repository}/manifests/{tag}");
-        let mut mresp = auth.get(&manifest_url, Some(MANIFEST_ACCEPT))?;
+        let mut mresp = client.get(&manifest_url, Some(MANIFEST_ACCEPT))?;
         if mresp.status() != 200 {
             continue;
         }
-        let manifest: OciManifest = serde_json::from_str(&mresp.body_mut().read_to_string()?)
-            .with_context(|| format!("parsing manifest for {tag}"))?;
+        let manifest: OciManifest = serde_json::from_str(
+            &mresp
+                .body_mut()
+                .with_config()
+                .limit(super::publish::oci::MAX_OCI_MANIFEST_BYTES)
+                .read_to_string()?,
+        )
+        .with_context(|| format!("parsing manifest for {tag}"))?;
         let m_line = manifest
             .annotations
             .get(ANN_LINE)
@@ -371,8 +354,20 @@ fn resolve_from_registry(
         .find(|layer| layer.annotations.get(ANN_PART).map(String::as_str) == Some("embedded"))
         .with_context(|| format!("manifest {tag} missing `embedded` layer"))?;
 
-    let full_bytes = fetch_verified_blob(&mut auth, base, repository, &full_layer.digest)?;
-    let embedded_bytes = fetch_verified_blob(&mut auth, base, repository, &embedded_layer.digest)?;
+    let _ = super::publish::oci::validate_sha256_digest(&full_layer.digest)?;
+    let _ = super::publish::oci::validate_sha256_digest(&embedded_layer.digest)?;
+    let full_bytes = client.get_verified(
+        &format!("{base}/v2/{repository}/blobs/{}", full_layer.digest),
+        None,
+        &full_layer.digest,
+        super::publish::oci::MAX_OCI_LAYER_BYTES,
+    )?;
+    let embedded_bytes = client.get_verified(
+        &format!("{base}/v2/{repository}/blobs/{}", embedded_layer.digest),
+        None,
+        &embedded_layer.digest,
+        super::publish::oci::MAX_OCI_LAYER_BYTES,
+    )?;
 
     Ok(Some(ResolvedSet {
         line: line.to_owned(),
@@ -382,29 +377,6 @@ fn resolve_from_registry(
         full_bytes,
         embedded_bytes,
     }))
-}
-
-fn fetch_verified_blob(
-    auth: &mut OciPullAuth<'_>,
-    base: &str,
-    repository: &str,
-    digest: &str,
-) -> Result<Vec<u8>> {
-    let url = format!("{base}/v2/{repository}/blobs/{digest}");
-    let mut resp = auth.get(&url, None)?;
-    if resp.status() != 200 {
-        bail!("{url} answered {}", resp.status());
-    }
-    let bytes = resp.body_mut().read_to_vec()?;
-    let expected = digest
-        .strip_prefix("sha256:")
-        .with_context(|| format!("unsupported digest format {digest}"))?;
-    let actual = format!("{:x}", Sha256::digest(&bytes));
-    ensure!(
-        actual == expected,
-        "blob {digest} digest mismatch: expected {expected}, got {actual}"
-    );
-    Ok(bytes)
 }
 
 fn resolve_from_seed(root: &Path, line: &str) -> Result<ResolvedSet> {
@@ -461,13 +433,4 @@ fn resolve_from_seed(root: &Path, line: &str) -> Result<ResolvedSet> {
         full_bytes,
         embedded_bytes: embedded.into_bytes(),
     })
-}
-
-fn with_auth<T>(request: ureq::RequestBuilder<T>, token: Option<&str>) -> ureq::RequestBuilder<T> {
-    match token {
-        Some(token) if !token.is_empty() => {
-            request.header("Authorization", &format!("Bearer {token}"))
-        }
-        _ => request,
-    }
 }

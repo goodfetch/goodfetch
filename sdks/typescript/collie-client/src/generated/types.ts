@@ -638,10 +638,18 @@ export type RobotsTxtMark = "ignored";
  * A tier that fetches a crawl request's document (ADR 0020), from the
  * cheapest up.
  *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `http`: An HTTP request, over reqwest in `standard` and `identified` Sessions.
+ * - `discovered_api`: The site's own API, found from its pages.
+ * - `browser_fetch`: A request sent from a browser page's context.
+ * - `light_browser`: A browser that runs scripts without layout.
+ * - `browser`: Collie's browser page.
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "FetchTier".
  */
-export type FetchTier = "http" | "discovered_api" | "browser_fetch" | "light_browser" | "browser";
+export type FetchTier = "http" | "discovered_api" | "browser_fetch" | "light_browser" | "browser" | (string & {});
 /**
  * How the tier of a Record's document was chosen (ADRs 0023 and 0093).
  *
@@ -1960,6 +1968,13 @@ export type Permission =
     }
   | {
       permission: "unblocker";
+    }
+  | {
+      /**
+       * The digest-pinned image reference (`<image>@sha256:<hex>`).
+       */
+      image: string;
+      permission: "bridge_sink";
     };
 /**
  * What became of a Run's new Plan versions (ADR 0091).
@@ -2019,14 +2034,14 @@ export type PluginApprovalsRemoval =
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginConfinement".
  */
-export type PluginConfinement = "full" | "reduced" | "unconfined" | "script_sandbox";
+export type PluginConfinement = "full" | "reduced" | "unconfined" | "script_sandbox" | "container";
 /**
  * The form an implementation of a Plugin kind ran in (ADRs 0033 and 0104).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginForm".
  */
-export type PluginForm = "process" | "sdk_handler" | "rust_trait" | "script_hook";
+export type PluginForm = "process" | "sdk_handler" | "rust_trait" | "script_hook" | "bridge_sink";
 /**
  * Which resource limit a process Plugin exceeded (ADR 0033).
  *
@@ -2711,6 +2726,10 @@ export interface ApprovalAnswered {
  * via the `definition` "Approvals".
  */
 export interface Approvals {
+  /**
+   * The digest-pinned Bridge Sink container images it may run.
+   */
+  bridgeSinks?: string[];
   /**
    * The digests of the browser downloads it may add.
    */

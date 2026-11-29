@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_test_support::{DaemonEndpoint, TestEnv};
+use goodfetch_collie::{Collie, ConnectOptions, EngineChoice, RemoteDaemon};
+use goodfetch_protocol::run::Lifecycle;
+use goodfetch_test_support::{DaemonEndpoint, TestEnv, cli, real_time_runtime};
 use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{Value, json};
 use tungstenite::Message;
@@ -259,4 +261,82 @@ fn an_exposed_daemon_serves_over_tls_and_a_renewed_certificate_with_no_restart()
         "{:#?}",
         daemon.logged
     );
+}
+
+/// Rust SDK reaches a real TLS Exposed Daemon over `wss://` through both
+/// `EngineChoice::Remote` and `GOODFETCH_URL` (ADR 0049; issue 3178).
+#[test]
+fn rust_sdk_reaches_a_tls_exposed_daemon_over_wss() {
+    let env = TestEnv::new();
+    let cert = Certificate::generated();
+    let (mut daemon, address, [cert_file, _key_file]) = serving_tls(&env, &cert);
+    let token = token(&env);
+    let url = format!("wss://{SERVER_NAME}:{}", address.port());
+
+    let mut remote_env = env.env_os();
+    remote_env.insert("SSL_CERT_FILE".into(), cert_file.clone().into_os_string());
+
+    real_time_runtime().block_on(async {
+        let collie = Collie::connect(
+            ConnectOptions::default()
+                .engine(EngineChoice::Remote(RemoteDaemon::new(&url, &token)))
+                .environment(remote_env.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(collie.engine().url.as_deref(), Some(url.as_str()));
+        let run = collie.start().await.unwrap();
+        let report = run.finish().await.unwrap();
+        assert_eq!(report.lifecycle, Lifecycle::Finished);
+        collie.close().await.unwrap();
+
+        let mut env_via_var = remote_env;
+        env_via_var.insert("GOODFETCH_URL".into(), url.clone().into());
+        env_via_var.insert("GOODFETCH_TOKEN".into(), token.into());
+        let auto_collie = Collie::connect(
+            ConnectOptions::default()
+                .engine(EngineChoice::Auto)
+                .environment(env_via_var),
+        )
+        .await
+        .unwrap();
+        assert_eq!(auto_collie.engine().url.as_deref(), Some(url.as_str()));
+        auto_collie.close().await.unwrap();
+    });
+
+    assert!(daemon.terminate());
+}
+
+/// CLI reaches a real TLS Exposed Daemon over `wss://` via `GOODFETCH_URL`
+/// and `daemon health` (ADR 0049; issue 3178).
+#[test]
+fn cli_reaches_a_tls_exposed_daemon_via_goodfetch_url_and_daemon_health() {
+    let env = TestEnv::new();
+    let cert = Certificate::generated();
+    let (mut daemon, address, [cert_file, _key_file]) = serving_tls(&env, &cert);
+    let token = token(&env);
+    let url = format!("wss://{SERVER_NAME}:{}", address.port());
+
+    let explain = cli(&env, COLLIE)
+        .env("GOODFETCH_URL", &url)
+        .env("GOODFETCH_TOKEN", &token)
+        .env("SSL_CERT_FILE", &cert_file)
+        .args(["config", "explain", "timeout.wait", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(explain.exit, Some(0), "{explain}");
+
+    let health = cli(&env, COLLIE)
+        .env("GOODFETCH_URL", &url)
+        .env("GOODFETCH_TOKEN", &token)
+        .env("SSL_CERT_FILE", &cert_file)
+        .args(["daemon", "health", "--live", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(health.exit, Some(0), "{health}");
+    let health_json: Value = serde_json::from_str(&health.stdout).unwrap();
+    assert_eq!(health_json["healthy"], json!(true));
+    assert_eq!(health_json["daemon"]["live"], json!(true));
+
+    assert!(daemon.terminate());
 }

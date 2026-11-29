@@ -1,0 +1,11 @@
+[project]
+name = "goodfetch-bench-scrapy"
+version = "0.0.0"
+description = "Scrapy competitor adapter for bench/ (spec #152, #180), wrapping xtask/compare-scrapy."
+requires-python = ">=3.11"
+classifiers = ["Private :: Do Not Upload"]
+dependencies = ["goodfetch-bench-py-common"]
+
+[build-system]
+requires = ["uv_build>=0.9.28,<0.10"]
+build-backend = "uv_build"

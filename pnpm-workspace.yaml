@@ -6,6 +6,13 @@ packages:
   - adapters/*/*/tests/lowest-version
   - integrations/*/*
   - bench
+  - bench/adapters/agent-browser
+  - bench/adapters/colly
+  - bench/adapters/crawlee-js
+  - bench/adapters/firecrawl
+  - bench/adapters/playwright
+  - bench/adapters/spider
+  - bench/adapters/stagehand
   - website
   - conformance/*
   - test-support/typescript

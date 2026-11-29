@@ -93,7 +93,7 @@ if [[ -n "$packaged" ]]; then
 fi
 
 # 1. TypeScript installed-package rehearsal against local Verdaccio (ADR 0069).
-pnpm exec vitest run --project install test-support/typescript/tests/install.install.test.ts
+pnpm exec vitest run --project install
 
 # 2. Python wheel rehearsal on host (and Alpine on Linux) with uv and pip.
 uv run --offline pytest test-support/python/tests/integration/test_install.py

@@ -39,6 +39,7 @@ use crate::home::Home;
 use crate::tasks::{BlockingPolicy, TaskOwner};
 
 mod export;
+mod group;
 mod retention;
 mod unchained;
 

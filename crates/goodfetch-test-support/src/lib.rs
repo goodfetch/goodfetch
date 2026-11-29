@@ -64,6 +64,7 @@ mod description;
 mod determinism;
 #[cfg(target_os = "linux")]
 mod dns_namespace;
+pub mod docs_samples;
 mod endpoints;
 mod env;
 mod exercise;
@@ -144,7 +145,8 @@ pub use browsers::{
     browser_cache_in_home, browser_cache_with_headless_shell, browser_cache_with_lightpanda,
     chrome_for_testing, chrome_for_testing_debugged, chrome_for_testing_dumping_dom,
     chrome_for_testing_files, chrome_headless, chrome_headless_shell, empty_browser_cache,
-    lay_out_browser_entry, lightpanda_copy, reported_debugging_port, skipped_without_gui_session,
+    lay_out_browser_entry, lay_out_proving_ground_entry, lightpanda_copy, reported_debugging_port,
+    skipped_without_gui_session,
 };
 pub use canaries::{
     Canaries, Canary, CanaryError, Encoding, Hit, Output, Placement, PlantAccount, SHORT_VALUE,

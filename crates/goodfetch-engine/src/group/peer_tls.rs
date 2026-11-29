@@ -75,6 +75,24 @@ pub enum PeerTlsError {
     Identity(rustls::Error),
 }
 
+/// The client certificate verifier enforcing `trust`'s authority and
+/// revocation list (letting an unauthenticated `group.join` through).
+///
+/// # Errors
+///
+/// [`PeerTlsError`] when the trust or revocation list is unusable.
+pub fn client_verifier(
+    trust: &PeerTrust,
+) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, PeerTlsError> {
+    let provider = provider();
+    Ok(
+        WebPkiClientVerifier::builder_with_provider(roots(trust)?, provider)
+            .with_crls([trust.revocations.clone()])
+            .allow_unauthenticated()
+            .build()?,
+    )
+}
+
 /// The configuration of the side that accepts peer links: it asks every
 /// connecting Group member for its certificate and refuses one the
 /// group's authority did not sign; a link without one is a Daemon that
@@ -89,11 +107,7 @@ pub fn accepting(
     clock: Clock,
 ) -> Result<ServerConfig, PeerTlsError> {
     let provider = provider();
-    let verifier =
-        WebPkiClientVerifier::builder_with_provider(roots(trust)?, Arc::clone(&provider))
-            .with_crls([trust.revocations.clone()])
-            .allow_unauthenticated()
-            .build()?;
+    let verifier = client_verifier(trust)?;
     ServerConfig::builder_with_details(provider, OnClock::shared(clock))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("invariant: ring supports TLS 1.3")

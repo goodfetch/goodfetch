@@ -47,6 +47,12 @@ pub(super) struct TlsFiles {
 }
 
 impl TlsFiles {
+    /// Path to the configured certificate file, for local `daemon health`
+    /// probes to trust the foreground Daemon's own certificate.
+    pub(super) fn certificate(&self) -> &std::path::Path {
+        &self.certificate
+    }
+
     /// The certificate they hold, read now, before the Daemon serves:
     /// `setting_invalid` naming the file at fault otherwise.
     fn open(&self) -> Result<ServingCertificate, SettingsError> {

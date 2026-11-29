@@ -422,6 +422,16 @@
           },
           "type": "array",
           "uniqueItems": true
+        },
+        "target_connections": {
+          "arrived_in": "0.1",
+          "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
+          "type": "boolean"
+        },
+        "unblocker": {
+          "arrived_in": "0.1",
+          "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -608,6 +618,11 @@
           "const": "plugin_runtime",
           "description": "A Plugin's language runtime (Node.js or Python, ADR 0033), kept in\nthe shared per-user cache and pinned by the installed Plugins that\ndeclare it.",
           "type": "string"
+        },
+        {
+          "const": "proving_ground",
+          "description": "The Proving ground binary and seed downloaded on first use by `plugin\ntest` or prepared beforehand with `browser install proving-ground`\n(ADRs 0025, 0033, 0043 and 0098).",
+          "type": "string"
         }
       ]
     },
@@ -755,6 +770,14 @@
         "details": {
           "arrived_in": "0.1",
           "description": "What its kind records, such as a Secret reference and the domain it\nwas sent to, never a secret's value."
+        },
+        "group_member": {
+          "arrived_in": "0.1",
+          "description": "The Group member whose event this entry records, in a Daemon group\n(ADR 0055); none on a single machine.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "kind": {
           "arrived_in": "0.1",
@@ -3504,8 +3527,16 @@
     },
     "ConformanceResult": {
       "additionalProperties": false,
-      "description": "One conformance suite outcome recorded for a Plugin in the index.",
+      "description": "One conformance suite outcome recorded for a Plugin in the index or by a\nlocal `plugin test` run.",
       "properties": {
+        "capabilities": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Outcome"
+          },
+          "arrived_in": "0.1",
+          "description": "Outcome of each capability the suite declares (`proved`, `unproved` or\n`failed`), in capability name order (ADR 0033).",
+          "type": "object"
+        },
         "engine_version": {
           "arrived_in": "0.1",
           "description": "The engine version the suite ran against.",
@@ -8953,6 +8984,14 @@
           "arrived_in": "0.1",
           "description": "What its kind records, such as a Secret reference and the domain it\nwas sent to, never a secret's value."
         },
+        "group_member": {
+          "arrived_in": "0.1",
+          "description": "The Group member whose event this entry records, in a Daemon group\n(ADR 0055); none on a single machine.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "hash": {
           "arrived_in": "0.1",
           "description": "`SHA-256(previous hash ‖ RFC 8785 canonical JSON of the entry)`, in\nlowercase hex; an anchor's is the last pruned entry's.",
@@ -9325,6 +9364,165 @@
       "description": "A Feature's ID, `<kind>:<id>`, such as `row:CO-18` or `story:3-18`.",
       "pattern": "^[a-z0-9]+(-[a-z0-9]+)*:[^:\\s]+$",
       "type": "string"
+    },
+    "FetchBackendUnavailableDetails": {
+      "description": "What `fetch_backend_unavailable` details (ADR 0104; spec #597).",
+      "properties": {
+        "backend": {
+          "arrived_in": "0.1",
+          "description": "The Fetch backend, as `fetch.backend` names it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "backend"
+      ],
+      "type": "object"
+    },
+    "FetchHandlerFailedDetails": {
+      "description": "What `fetch_handler_failed` details (ADRs 0104 and 0127).",
+      "properties": {
+        "backend": {
+          "arrived_in": "0.1",
+          "description": "The Fetch backend, as `fetch.backend` names it.",
+          "type": "string"
+        },
+        "exception_message": {
+          "arrived_in": "0.1",
+          "description": "The exception's message when an SDK handler raised.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_stack": {
+          "arrived_in": "0.1",
+          "description": "The frames of the program's code when an SDK handler raised; empty from\nRust.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_type": {
+          "arrived_in": "0.1",
+          "description": "The exception's type name when an SDK handler raised; `BoxError` or\n`panic` from Rust (ADR 0109).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The SDK handler's name when an SDK handler failed; absent for a process\nPlugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL of the request it was fetching.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "backend",
+        "url"
+      ],
+      "type": "object"
+    },
+    "FetchRequestParams": {
+      "description": "What `fetch.request` hands a Fetch backend Plugin or SDK handler: one HTTP\nhop to send after the engine's page-class and domain-policy checks (ADRs\n0033, 0104 and 0129). Fields a newer engine adds are ignored by the\nreceiver (ADRs 0077 and 0082).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NetFetchBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The request's body, in Base64 (RFC 4648, with padding), when it has\none."
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when the engine routes\n`fetch.request` to a Client's SDK handler; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "arrived_in": "0.1",
+          "description": "The request's headers, in order.",
+          "items": {
+            "$ref": "#/$defs/NetFetchHeader"
+          },
+          "type": "array"
+        },
+        "method": {
+          "arrived_in": "0.1",
+          "description": "The HTTP method, such as `GET` or `POST`.",
+          "type": "string"
+        },
+        "proxy": {
+          "arrived_in": "0.1",
+          "description": "The Session's proxy server URL with no credentials (such as\n`http://proxy.test:8080`), when the Session leaves through a proxy\nwithout a password.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The absolute target URL, `http` or `https`, already checked under the\npage class and the Run's domain policy.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "method"
+      ],
+      "type": "object"
+    },
+    "FetchRequestResult": {
+      "additionalProperties": false,
+      "description": "What a Fetch backend Plugin or SDK handler answers to `fetch.request`: one\nHTTP response, a 3xx returned as an answer so the engine checks and asks\nfor its redirect target as a new request (ADRs 0033 and 0129). Any unknown\nfield is refused and becomes `fetch_handler_failed`.",
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/NetFetchBody",
+          "arrived_in": "0.1",
+          "description": "The response's body, in Base64 (RFC 4648, with padding)."
+        },
+        "headers": {
+          "arrived_in": "0.1",
+          "description": "The response's headers, in order.",
+          "items": {
+            "$ref": "#/$defs/NetFetchHeader"
+          },
+          "type": "array"
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "description": "The HTTP status code, 100 to 599.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "headers",
+        "body"
+      ],
+      "type": "object"
     },
     "FetchTier": {
       "description": "A tier that fetches a crawl request's document (ADR 0020), from the\ncheapest up.",
@@ -10277,6 +10475,11 @@
         {
           "const": "session_credentials",
           "description": "A logged-in Session's credentials.",
+          "type": "string"
+        },
+        {
+          "const": "target_connections",
+          "description": "Connecting directly to a Fetch backend call's target itself (ADR 0033).",
           "type": "string"
         }
       ]
@@ -17522,6 +17725,41 @@
           "const": "quarantined",
           "description": "Code mode or a Plugin was quarantined.",
           "type": "string"
+        },
+        {
+          "const": "dataset_schema_changed",
+          "description": "A Dataset's schema changed.",
+          "type": "string"
+        },
+        {
+          "const": "records_changed",
+          "description": "A Run's Records changed against its Baseline.",
+          "type": "string"
+        },
+        {
+          "const": "sink_auth_expired",
+          "description": "A Sink's destination credential expired or was refused.",
+          "type": "string"
+        },
+        {
+          "const": "sink_behind",
+          "description": "A Sink fell behind its Run.",
+          "type": "string"
+        },
+        {
+          "const": "sink_failed",
+          "description": "A Sink failed.",
+          "type": "string"
+        },
+        {
+          "const": "sink_paused",
+          "description": "A Sink was paused.",
+          "type": "string"
+        },
+        {
+          "const": "sink_recovered",
+          "description": "A Sink recovered.",
+          "type": "string"
         }
       ],
       "open": true
@@ -19620,6 +19858,34 @@
           "properties": {
             "permission": {
               "const": "direct",
+              "type": "string"
+            }
+          },
+          "required": [
+            "permission"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Connecting directly to a Fetch backend call's target itself (for a\nthird-party backend with its own TLS stack, outside the `effects` check;\nADR 0033).",
+          "properties": {
+            "permission": {
+              "const": "target_connections",
+              "type": "string"
+            }
+          },
+          "required": [
+            "permission"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Delegating fetch calls to a remote unblocker vendor under the\noperator's vendor account and key (ADR 0033).",
+          "properties": {
+            "permission": {
+              "const": "unblocker",
               "type": "string"
             }
           },
@@ -29486,6 +29752,38 @@
         }
       ]
     },
+    "SecretProviderNotSharedDetails": {
+      "description": "What `secret_provider_not_shared` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What makes the reference work across the group: a shared Secret\nprovider.",
+          "type": "string"
+        },
+        "placeholder": {
+          "arrived_in": "0.1",
+          "description": "The Secret placeholder the value was for, or the setting's key where\nno placeholder names it (such as `run_state.key_reference` or\n`secrets.resolve_each_use`).",
+          "type": "string"
+        },
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The local-only provider, by its scheme (`keychain` or `secretfile`).",
+          "type": "string"
+        },
+        "reference": {
+          "arrived_in": "0.1",
+          "description": "The Secret reference.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "placeholder",
+        "reference",
+        "provider",
+        "fix"
+      ],
+      "type": "object"
+    },
     "SecretResolveParams": {
       "description": "What `secret.resolve` asks a Secret provider Plugin for: the Secret\nreference to resolve, under the scheme its manifest declares.",
       "properties": {
@@ -38891,6 +39189,17 @@
               "fetch": {
                 "additionalProperties": false,
                 "properties": {
+                  "backend": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it."
+                  },
                   "block_classification": {
                     "description": "Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).",
                     "type": "boolean"
@@ -40190,6 +40499,14 @@
                             "type": "string"
                           },
                           "type": "array"
+                        },
+                        "target_connections": {
+                          "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
+                          "type": "boolean"
+                        },
+                        "unblocker": {
+                          "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
+                          "type": "boolean"
                         }
                       },
                       "type": "object"
@@ -45433,6 +45750,17 @@
               "fetch": {
                 "additionalProperties": false,
                 "properties": {
+                  "backend": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it."
+                  },
                   "block_classification": {
                     "description": "Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).",
                     "type": "boolean"
@@ -46732,6 +47060,14 @@
                             "type": "string"
                           },
                           "type": "array"
+                        },
+                        "target_connections": {
+                          "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
+                          "type": "boolean"
+                        },
+                        "unblocker": {
+                          "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
+                          "type": "boolean"
                         }
                       },
                       "type": "object"
@@ -52547,6 +52883,17 @@
               "fetch": {
                 "additionalProperties": false,
                 "properties": {
+                  "backend": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it."
+                  },
                   "block_classification": {
                     "description": "Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).",
                     "type": "boolean"
@@ -53846,6 +54193,14 @@
                             "type": "string"
                           },
                           "type": "array"
+                        },
+                        "target_connections": {
+                          "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
+                          "type": "boolean"
+                        },
+                        "unblocker": {
+                          "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
+                          "type": "boolean"
                         }
                       },
                       "type": "object"
@@ -57329,6 +57684,9 @@
     },
     "init.deploy": {
       "$ref": "#/$defs/InitDeployResult"
+    },
+    "plugin.test": {
+      "$ref": "#/$defs/ResultDocument"
     },
     "recipe.digest": {
       "$ref": "#/$defs/RecipeDigestOutput"

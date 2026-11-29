@@ -13,9 +13,13 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{
     Entries, ErrorCodeDefinition, ErrorGroup, ProtocolVersion, SharedType, SharedTypeValue,
 };
-use crate::plugin::{Grant, NetworkLevel, PluginManifest};
+use crate::plugin::{Grant, NetworkLevel, PluginKindName, PluginManifest};
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
+
+/// Foxhound's Fetch backend kind name (ADR 0087 keeps `foxhound::*` out of
+/// core protocol modules).
+const FETCH: PluginKindName = PluginKindName::from_static("fetch");
 
 /// One permission a Plugin's manifest asks for, which the Operator policy
 /// approves on its own.
@@ -68,14 +72,21 @@ pub enum Permission {
     },
     /// The network directly, at the `direct` level.
     Direct,
+    /// Connecting directly to a Fetch backend call's target itself (for a
+    /// third-party backend with its own TLS stack, outside the `effects` check;
+    /// ADR 0033).
+    TargetConnections,
+    /// Delegating fetch calls to a remote unblocker vendor under the
+    /// operator's vendor account and key (ADR 0033).
+    Unblocker,
 }
 
 impl Permission {
     /// Each permission `manifest` asks for, in this order: `effects`,
     /// `page_script` and `session_credentials` for each of its domains, its
     /// Secret references, the value of each when it asks for
-    /// `secret_value`, each browser's download per platform, then
-    /// `direct`.
+    /// `secret_value`, each browser's download per platform, `direct`,
+    /// `target_connections`, then `unblocker`.
     #[must_use]
     pub fn needed_by(manifest: &PluginManifest) -> Vec<Self> {
         let mut needed = Vec::new();
@@ -84,6 +95,18 @@ impl Permission {
         Self::push_browser_permissions(manifest, &mut needed);
         if manifest.network_level == NetworkLevel::Direct {
             needed.push(Self::Direct);
+        }
+        let asks_target_connections = manifest
+            .permissions
+            .grants
+            .contains(&Grant::TargetConnections);
+        if asks_target_connections {
+            needed.push(Self::TargetConnections);
+        }
+        if manifest.kinds.contains(&FETCH)
+            && (!manifest.spend.is_empty() || !asks_target_connections)
+        {
+            needed.push(Self::Unblocker);
         }
         needed
     }
@@ -149,11 +172,13 @@ impl Permission {
             Self::SecretValue { .. } => "secret_values",
             Self::Browser { .. } => "browsers",
             Self::Direct => "direct",
+            Self::TargetConnections => "target_connections",
+            Self::Unblocker => "unblocker",
         }
     }
 
     /// What it names: its domain, Secret reference or digest, none for
-    /// `direct`.
+    /// boolean permissions (`direct`, `target_connections`, `unblocker`).
     #[must_use]
     pub fn value(&self) -> Option<&str> {
         match self {
@@ -162,7 +187,7 @@ impl Permission {
             | Self::SessionCredentials { domain } => Some(domain),
             Self::Secret { reference } | Self::SecretValue { reference } => Some(reference),
             Self::Browser { digest, .. } => Some(digest),
-            Self::Direct => None,
+            Self::Direct | Self::TargetConnections | Self::Unblocker => None,
         }
     }
 }
@@ -225,6 +250,14 @@ fn describe_permission(permission: &Permission) -> (String, String) {
             "reach the network directly rather than through the engine".to_owned(),
             "connections beyond its configured destinations, including addresses learned during the run, DNS rebinding, loopback, the local network and the cloud-metadata address (on Linux and macOS), nor its writes, which are not held to the Effects rule or the egress policy".to_owned(),
         ),
+        Permission::TargetConnections => (
+            "connect to the target of each fetch call itself (for its own TLS stack)".to_owned(),
+            "what requests it sends on those streams: such a backend can send any request to its targets outside the `effects` check; a run that needs every write journaled uses the engine's own fetch".to_owned(),
+        ),
+        Permission::Unblocker => (
+            "delegate fetch calls to a remote unblocker vendor under your vendor account and key".to_owned(),
+            "what the vendor fetches on your behalf: the vendor can send any request to any public address under your vendor account and key".to_owned(),
+        ),
     }
 }
 
@@ -262,6 +295,14 @@ pub struct Approvals {
     #[serde(skip_serializing_if = "is_false")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub direct: bool,
+    /// Whether a third-party Fetch backend may connect to its call's target itself.
+    #[serde(skip_serializing_if = "is_false")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub target_connections: bool,
+    /// Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.
+    #[serde(skip_serializing_if = "is_false")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub unblocker: bool,
 }
 
 #[expect(
@@ -274,7 +315,7 @@ pub(crate) fn is_false(flag: &bool) -> bool {
 
 impl Approvals {
     /// Whether any approved entry for `permission`'s kind satisfies `predicate`
-    /// (for [`Permission::Direct`], whether `direct` is approved).
+    /// (for boolean permissions, whether that permission is approved).
     #[must_use]
     pub fn covers_matching(
         &self,
@@ -283,11 +324,20 @@ impl Approvals {
     ) -> bool {
         match self.set(permission) {
             Some(set) => set.iter().any(|entry| predicate(entry)),
-            None => self.direct,
+            None => self.flag(permission),
         }
     }
 
-    /// The set that approves `permission`'s kind, none for `direct`.
+    fn flag(&self, permission: &Permission) -> bool {
+        match permission {
+            Permission::Direct => self.direct,
+            Permission::TargetConnections => self.target_connections,
+            Permission::Unblocker => self.unblocker,
+            _ => false,
+        }
+    }
+
+    /// The set that approves `permission`'s kind, none for boolean permissions.
     fn set(&self, permission: &Permission) -> Option<&BTreeSet<String>> {
         Some(match permission {
             Permission::Effects { .. } => &self.effects,
@@ -296,7 +346,9 @@ impl Approvals {
             Permission::Secret { .. } => &self.secrets,
             Permission::SecretValue { .. } => &self.secret_values,
             Permission::Browser { .. } => &self.browsers,
-            Permission::Direct => return None,
+            Permission::Direct | Permission::TargetConnections | Permission::Unblocker => {
+                return None;
+            }
         })
     }
 
@@ -305,11 +357,12 @@ impl Approvals {
     pub fn covers(&self, permission: &Permission) -> bool {
         match (self.set(permission), permission.value()) {
             (Some(set), Some(value)) => set.contains(value),
-            _ => self.direct,
+            _ => self.flag(permission),
         }
     }
 
-    /// The mutable set that approves `permission`'s kind, none for `direct`.
+    /// The mutable set that approves `permission`'s kind, none for boolean
+    /// permissions.
     fn set_mut(&mut self, permission: &Permission) -> Option<&mut BTreeSet<String>> {
         Some(match permission {
             Permission::Effects { .. } => &mut self.effects,
@@ -318,14 +371,21 @@ impl Approvals {
             Permission::Secret { .. } => &mut self.secrets,
             Permission::SecretValue { .. } => &mut self.secret_values,
             Permission::Browser { .. } => &mut self.browsers,
-            Permission::Direct => return None,
+            Permission::Direct | Permission::TargetConnections | Permission::Unblocker => {
+                return None;
+            }
         })
     }
 
     /// Approves `permission`, and nothing else.
     pub fn approve(&mut self, permission: &Permission) {
         let Some(value) = permission.value().map(str::to_owned) else {
-            self.direct = true;
+            match permission {
+                Permission::Direct => self.direct = true,
+                Permission::TargetConnections => self.target_connections = true,
+                Permission::Unblocker => self.unblocker = true,
+                _ => {}
+            }
             return;
         };
         if let Some(set) = self.set_mut(permission) {

@@ -1,0 +1,11 @@
+[project]
+name = "goodfetch-bench-crawl4ai-runtime"
+version = "0.0.0"
+description = "Isolated Crawl4AI runtime for bench/adapters/crawl4ai (spec #152, #183)."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "crawl4ai==0.9.6",
+]
+
+[tool.uv]
+package = false

@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 const exec = promisify(execFile);
 
 /** Folders under a source that hold no source: installs, builds and results. */
-const notSources = new Set(["node_modules", "target", "results"]);
+const notSources = new Set(["node_modules", ".venv", "__pycache__", "target", "results"]);
 
 /** Where a run came from, as its record writes it. */
 export interface Provenance {

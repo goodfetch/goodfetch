@@ -33,6 +33,8 @@ struct Refused {
     operation: Error,
     /// A Run's start setting Foxhound's `crawl.max_requests`.
     setting: Error,
+    /// A Notification subscription naming Foxhound's `sink_failed`.
+    notification: Error,
     /// The first page, whose build the engine cannot write to its cache.
     not_installed: Error,
     /// The second, whose download `egress.offline` refuses.
@@ -59,6 +61,17 @@ async fn refused_calls(endpoint: DaemonEndpoint) -> Refused {
     let operation = failure(connection.raw_call("crawl.start").params(seeds).await);
     let capped = json!({"settings": {"crawl": {"max_requests": 10}}});
     let setting = failure(connection.raw_call("run.start").params(capped).await);
+    let subscription = json!({
+        "channel": "alerts",
+        "url": "https://hooks.example.test/sink",
+        "events": ["sink_failed"],
+    });
+    let notification = failure(
+        connection
+            .raw_call("notification.subscribe")
+            .params(subscription)
+            .await,
+    );
     let run = connection.start().await.unwrap();
     let not_installed = failure(run.new_page().await);
     let offline = failure(run.new_page().await);
@@ -70,6 +83,7 @@ async fn refused_calls(endpoint: DaemonEndpoint) -> Refused {
     Refused {
         operation,
         setting,
+        notification,
         not_installed,
         offline,
         download_failed,
@@ -89,9 +103,9 @@ fn pinned_by() -> Value {
     json!([{"kind": "product", "name": "collie", "version": "0.0.0"}])
 }
 
-/// Foxhound's operation and setting fail with `not_in_product`, naming
-/// both Products and Foxhound's install command.
-fn assert_not_in_product(operation: &Error, setting: &Error) {
+/// Foxhound's operation, setting and Notification event fail with
+/// `not_in_product`, naming both Products and Foxhound's install command.
+fn assert_not_in_product(operation: &Error, setting: &Error, notification: &Error) {
     assert_eq!(
         code_group_retryable(operation),
         (ErrorCode::NOT_IN_PRODUCT, ErrorGroup::Unavailable, false)
@@ -121,6 +135,17 @@ fn assert_not_in_product(operation: &Error, setting: &Error) {
     assert_eq!(
         (details.requested.as_deref(), details.install.as_deref()),
         (Some("crawl.max_requests"), Some(INSTALL))
+    );
+
+    assert_eq!(
+        code_group_retryable(notification),
+        code_group_retryable(operation)
+    );
+    assert_eq!(notification.fix(), Some(fix.as_str()));
+    let details = notification.details::<NotInProductDetails>().unwrap();
+    assert_eq!(
+        (details.requested.as_deref(), details.install.as_deref()),
+        (Some("sink_failed"), Some(INSTALL))
     );
 }
 
@@ -228,7 +253,7 @@ fn foxhounds_operation_and_setting_and_each_missing_build_fail_with_their_code_a
     );
     let refused = goodfetch_test_support::real_time_runtime().block_on(refused_calls(endpoint));
 
-    assert_not_in_product(&refused.operation, &refused.setting);
+    assert_not_in_product(&refused.operation, &refused.setting, &refused.notification);
     assert_not_installed(&refused.not_installed);
     assert_offline(&refused.offline);
     assert_download_failed(

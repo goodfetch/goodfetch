@@ -259,7 +259,7 @@ def test_a_sync_collie_left_unclosed_keeps_no_thread_that_holds_the_process(
     )
 
 
-@pytest.mark.covers("story:11-248")
+@pytest.mark.covers("story:11-12", "story:11-248")
 def test_importing_the_sdk_loads_no_adapter_ai_provider_or_browser_driver(
     test_env: TestEnv,
 ) -> None:

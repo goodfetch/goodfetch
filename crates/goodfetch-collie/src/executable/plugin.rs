@@ -40,7 +40,9 @@ use super::engine_choice::{EngineChoice, EngineFlags};
 use super::exit_codes;
 use super::operation::run_operation;
 use super::output::{self, Human};
+use super::plugin_test;
 use super::prompts::Prompt;
+use crate::plugin_suites::PluginSuites;
 
 /// The prompt that installs and pins a Plugin.
 const ADD: Prompt = Prompt {
@@ -162,6 +164,26 @@ pub(super) enum OwnPluginCommand {
         #[command(flatten)]
         engine: EngineFlags,
     },
+    /// Runs a Plugin kind's embedded conformance suite against a process Plugin
+    /// and prints the conformance result document (ADRs 0033, 0043 and 0094).
+    Test {
+        /// Installed Plugin name in the Plugin store, or path to a local Plugin
+        /// bundle folder or `goodfetch-plugin.json` manifest file.
+        target: String,
+        /// Plugin kind whose suite to run (inferred when the manifest declares
+        /// a single kind).
+        #[arg(long)]
+        kind: Option<String>,
+        /// Optional path where the conformance result document JSON is written.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Prints the conformance result document as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Optional extra arguments passed to the Plugin executable.
+        #[arg(last = true)]
+        arguments: Vec<String>,
+    },
 }
 
 // The `plugin index` subcommands; no doc comment either.
@@ -192,12 +214,31 @@ pub(super) fn run(
     engine: &Engine,
     dependencies: Dependencies,
     machine: &Machine<'_>,
+    suites: PluginSuites,
     human: &Human,
 ) -> ExitCode {
     match command {
         PluginCommand::Generated(joining) => {
             joining.call().run(engine, dependencies, machine, human)
         }
+        PluginCommand::Own(OwnPluginCommand::Test {
+            target,
+            kind,
+            out,
+            json,
+            arguments,
+        }) => plugin_test::run(
+            plugin_test::Options {
+                target,
+                kind,
+                out,
+                json,
+                arguments,
+            },
+            machine,
+            suites,
+            human,
+        ),
         PluginCommand::Own(OwnPluginCommand::Add {
             reference,
             json,

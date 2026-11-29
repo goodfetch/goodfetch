@@ -22,7 +22,7 @@ Every example below launches `goodfetch-collie mcp --profile browser`, which exp
 
 ## OpenAI Agents SDK
 
-```python
+```python no_run
 """Connect OpenAI Agents SDK's MCPServerStdio to `goodfetch-collie mcp` without a model."""
 
 import asyncio
@@ -52,7 +52,7 @@ if __name__ == "__main__":
 
 ## Pydantic AI
 
-```python
+```python no_run
 """Connect Pydantic AI's MCPToolset to `goodfetch-collie mcp` without a model."""
 
 import asyncio
@@ -80,7 +80,7 @@ if __name__ == "__main__":
 
 ## CrewAI
 
-```python
+```python no_run
 """Connect CrewAI's MCPServerAdapter to `goodfetch-collie mcp` without a model."""
 
 import os
@@ -108,7 +108,7 @@ if __name__ == "__main__":
 
 ## Google ADK
 
-```python
+```python no_run
 """Connect Google ADK's MCPToolset to `goodfetch-collie mcp` without a model."""
 
 import asyncio
@@ -144,7 +144,7 @@ if __name__ == "__main__":
 
 ## LlamaIndex
 
-```python
+```python no_run
 """Connect LlamaIndex's BasicMCPClient to `goodfetch-collie mcp` without a model."""
 
 import asyncio
@@ -168,7 +168,7 @@ if __name__ == "__main__":
 
 ## Strands
 
-```python
+```python no_run
 """Connect Strands' MCPClient to `goodfetch-collie mcp` without a model."""
 
 import os

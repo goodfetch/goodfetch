@@ -193,22 +193,22 @@ impl Row {
     }
 
     /// How `tier` serves this row's calls.
-    pub(crate) fn on(self, tier: FetchTier) -> Service {
+    pub(crate) fn on(self, tier: &FetchTier) -> Service {
         let document = matches!(
             tier,
             FetchTier::Http | FetchTier::BrowserFetch | FetchTier::DiscoveredApi
         );
-        let rendered = tier == FetchTier::LightBrowser;
+        let rendered = *tier == FetchTier::LightBrowser;
         match self {
             Self::Question if rendered => Service::FromMarkup,
             Self::StateWait if rendered => Service::WhenAlreadyTrue,
             Self::NetworkWait | Self::Script | Self::Navigation if rendered => Service::Escalates,
             Self::Question if document => Service::FromMarkup,
             Self::StateWait if document => Service::WhenAlreadyTrue,
-            Self::NetworkWait if tier == FetchTier::DiscoveredApi => Service::FromReplayedCalls,
+            Self::NetworkWait if *tier == FetchTier::DiscoveredApi => Service::FromReplayedCalls,
             Self::NetworkWait | Self::Script if document => Service::Escalates,
             Self::Navigation if document => Service::OverTheSameTier,
-            Self::Layout | Self::Gesture if tier != FetchTier::Browser => Service::Escalates,
+            Self::Layout | Self::Gesture if *tier != FetchTier::Browser => Service::Escalates,
             Self::Question
             | Self::StateWait
             | Self::NetworkWait
@@ -237,11 +237,11 @@ impl Row {
 /// Whether `tier` serves the call `operation`, an operation's name, under
 /// `auto`: `false` for one it escalates and for any name no row holds,
 /// such as the Page check's or `fetch.encoding`'s escalation.
-pub fn serves(operation: &str, tier: FetchTier) -> bool {
+pub fn serves(operation: &str, tier: &FetchTier) -> bool {
     matches!(verdict(operation, tier, false), Some(Verdict::Serve(_)))
 }
 
-pub(crate) fn verdict(operation: &str, tier: FetchTier, forced: bool) -> Option<Verdict> {
+pub(crate) fn verdict(operation: &str, tier: &FetchTier, forced: bool) -> Option<Verdict> {
     Some(match Row::of(operation)?.on(tier) {
         Service::Escalates if forced => Verdict::BrowserRequired,
         Service::Escalates => Verdict::Escalate,

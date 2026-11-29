@@ -515,3 +515,15 @@ reason = "`Seed` gains `SyndicationSeed` for RSS and Atom syndication feed seedi
 [[announced]]
 entry = "typescript @goodfetch/foxhound/generated RunWarningCode"
 reason = "`RunWarningCode` gains the 8 Continuous crawl and WebSub warning codes (`revisit_browser_signature`, `revisit_domain_behind`, `continuous_no_sink`, `lastmod_generated`, `websub_listener_unavailable`, `websub_private_hub`, `websub_bad_signature`, `websub_lease_lapsed`, ADR 0139, spec 1836): the type stays open, and a switch over every code needs their cases."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated FetchTier"
+reason = "`FetchTier` reported by the engine is now an open union (`| (string & {})`) so a newer engine's tier reads as the string it sent (ADRs 0079 and 0095, issue 3968)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types FetchTier"
+reason = "`FetchTier` reported by the engine is now an open union (`| (string & {})`) so a newer engine's tier reads as the string it sent (ADRs 0079 and 0095, issue 3968)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated FetchTier"
+reason = "`FetchTier` reported by the engine is now an open union (`| (string & {})`) so a newer engine's tier reads as the string it sent (ADRs 0079 and 0095, issue 3968)."

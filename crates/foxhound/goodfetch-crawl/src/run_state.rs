@@ -972,8 +972,11 @@ impl RunState {
         let to_browser = self.pool.browser(&leased.waiting.key);
         // A sitemap or syndication feed's fetch runs no handler and takes no
         // tier choice: its attempt fetches it on the Run's HTTP tier.
-        let choosing =
-            (!leased.is_source()).then(|| labels.settings.choose(&request.label, drawing.run_tier));
+        let choosing = (!leased.is_source()).then(|| {
+            labels
+                .settings
+                .choose(&request.label, drawing.run_tier.clone())
+        });
         // A request keeping its URL's fragment is served only by a tier
         // that runs the page's scripts, which the engine's choice is then
         // (ADR 0120); the start refused it on any forced tier but those.

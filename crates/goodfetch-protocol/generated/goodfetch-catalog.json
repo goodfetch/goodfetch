@@ -8002,7 +8002,8 @@
           "description": "Collie's browser page.",
           "type": "string"
         }
-      ]
+      ],
+      "open": true
     },
     "FieldFilter": {
       "description": "A condition on one top-level field of a Record.",

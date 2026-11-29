@@ -2493,7 +2493,7 @@ fn preserved_revisit_row(
         changes: previous.changes,
         consecutive_gone,
         last_tier: meta
-            .and_then(|m| m.tier.map(|t| t.as_str().to_owned()))
+            .and_then(|m| m.tier.as_ref().map(|t| t.as_str().to_owned()))
             .or_else(|| prev_row.and_then(|r| r.last_tier.clone())),
         at_min_floor,
         floor_at_ms: prev_row.and_then(|r| r.floor_at_ms),
@@ -2717,7 +2717,7 @@ fn planned_revisit(
                     .or_else(|| prev_row.and_then(|r| r.last_modified.clone())),
                 meta.and_then(|m| m.signature.clone())
                     .or_else(|| prev_row.and_then(|r| r.signature.clone())),
-                meta.and_then(|m| m.tier.map(|t| t.as_str().to_owned()))
+                meta.and_then(|m| m.tier.as_ref().map(|t| t.as_str().to_owned()))
                     .or_else(|| prev_row.and_then(|r| r.last_tier.clone())),
             )
         } else {
@@ -2725,7 +2725,7 @@ fn planned_revisit(
                 meta.and_then(|m| m.etag.clone()),
                 meta.and_then(|m| m.last_modified.clone()),
                 meta.and_then(|m| m.signature.clone()),
-                meta.and_then(|m| m.tier.map(|t| t.as_str().to_owned()))
+                meta.and_then(|m| m.tier.as_ref().map(|t| t.as_str().to_owned()))
                     .or_else(|| prev_row.and_then(|r| r.last_tier.clone())),
             )
         };
@@ -3429,7 +3429,7 @@ fn drawing<'a>(run: &'a CrawlRun, pooled: &Pooled<'a>) -> Drawing<'a> {
     Drawing {
         labels: &fetching.labels,
         settings: pooled.settings,
-        run_tier: fetching.run_tier,
+        run_tier: fetching.run_tier.clone(),
         http_from: fetching.http_from,
         races: fetching.races,
         hooks: &fetching.hooks,

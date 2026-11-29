@@ -43,6 +43,13 @@ jobs:
           mkdir -p target/plugin-index-review/entries
           git diff --name-only --diff-filter=AM "$BASE_SHA" "$HEAD_SHA" -- 'plugin-index/entries/*.json' \
             > target/plugin-index-review/changed.txt
+          if [[ -s target/plugin-index-review/changed.txt ]]; then
+            cargo build --locked --profile ci \
+              -p goodfetch-collie --bin goodfetch-collie --features executable \
+              -p goodfetch-foxhound --bin goodfetch-foxhound --features executable
+            export GOODFETCH_COLLIE_BIN="$PWD/target/ci/goodfetch-collie"
+            export GOODFETCH_FOXHOUND_BIN="$PWD/target/ci/goodfetch-foxhound"
+          fi
           while IFS= read -r entry; do
             [[ -n "$entry" ]] || continue
             cargo run --quiet --locked --bin xtask -- release plugin-index validate \

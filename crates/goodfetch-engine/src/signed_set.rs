@@ -42,8 +42,7 @@ pub const MAX_SET_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_ISSUER: &str = "https://token.actions.githubusercontent.com";
 
 /// Default CI workflow signing the official Goodfetch Plugin index.
-pub const DEFAULT_INDEX_WORKFLOW: &str =
-    "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index.yml@refs/heads/main";
+pub const DEFAULT_INDEX_WORKFLOW: &str = "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index-publish.yml@refs/heads/main";
 
 /// A trust root against which a [`SignedBundle`] is verified: the expected
 /// OIDC issuer and CI workflow identity, plus the trusted Ed25519

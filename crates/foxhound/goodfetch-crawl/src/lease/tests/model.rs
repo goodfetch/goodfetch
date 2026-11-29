@@ -695,6 +695,7 @@ fn commit(
                 touch_visited: false,
                 claim_judgement: None,
                 discovered_feeds: None,
+                warc_files: Vec::new(),
                 ending: Ending::Commit {
                     commit,
                     refused: Box::new(|refused| panic!("a Record was refused: {refused:?}")),

@@ -41,6 +41,7 @@ pub mod settings;
 pub mod sink;
 pub mod sql_tab;
 pub mod usage;
+pub mod warc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

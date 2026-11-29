@@ -39146,6 +39146,17 @@
                   }
                 },
                 "type": "object"
+              },
+              "warc": {
+                "additionalProperties": false,
+                "properties": {
+                  "max_file_size": {
+                    "description": "The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
               }
             },
             "type": "object"
@@ -46718,6 +46729,46 @@
                 },
                 "type": "object"
               },
+              "warc": {
+                "additionalProperties": false,
+                "properties": {
+                  "compression": {
+                    "description": "Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.",
+                    "enum": [
+                      "gzip",
+                      "none"
+                    ]
+                  },
+                  "content": {
+                    "description": "Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.",
+                    "enum": [
+                      "all",
+                      "documents"
+                    ]
+                  },
+                  "enabled": {
+                    "description": "Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.",
+                    "type": "boolean"
+                  },
+                  "folder": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The folder a crawl writes its WARC files into when `warc.enabled` is true; `null` by default, which writes under the Run's folder (`warc/`). Set in user or project configuration or an Operator policy only."
+                  },
+                  "max_file_size": {
+                    "description": "The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
               "webhook": {
                 "additionalProperties": false,
                 "properties": {
@@ -53731,6 +53782,46 @@
                       "type": "string"
                     },
                     "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              "warc": {
+                "additionalProperties": false,
+                "properties": {
+                  "compression": {
+                    "description": "Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.",
+                    "enum": [
+                      "gzip",
+                      "none"
+                    ]
+                  },
+                  "content": {
+                    "description": "Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.",
+                    "enum": [
+                      "all",
+                      "documents"
+                    ]
+                  },
+                  "enabled": {
+                    "description": "Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.",
+                    "type": "boolean"
+                  },
+                  "folder": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The folder a crawl writes its WARC files into when `warc.enabled` is true; `null` by default, which writes under the Run's folder (`warc/`). Set in user or project configuration or an Operator policy only."
+                  },
+                  "max_file_size": {
+                    "description": "The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.",
+                    "minimum": 0,
+                    "type": "integer"
                   }
                 },
                 "type": "object"
@@ -61344,6 +61435,46 @@
                       "type": "string"
                     },
                     "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              "warc": {
+                "additionalProperties": false,
+                "properties": {
+                  "compression": {
+                    "description": "Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.",
+                    "enum": [
+                      "gzip",
+                      "none"
+                    ]
+                  },
+                  "content": {
+                    "description": "Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.",
+                    "enum": [
+                      "all",
+                      "documents"
+                    ]
+                  },
+                  "enabled": {
+                    "description": "Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.",
+                    "type": "boolean"
+                  },
+                  "folder": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The folder a crawl writes its WARC files into when `warc.enabled` is true; `null` by default, which writes under the Run's folder (`warc/`). Set in user or project configuration or an Operator policy only."
+                  },
+                  "max_file_size": {
+                    "description": "The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.",
+                    "minimum": 0,
+                    "type": "integer"
                   }
                 },
                 "type": "object"

@@ -9,7 +9,7 @@
     reason = "Tokio's test runtime runs the tests, as in the cache's own tests"
 )]
 
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -109,10 +109,7 @@ struct Recorded {
 
 impl Recording for Recorded {
     fn recorded<'a>(&'a self, request: &'a CacheRequest) -> Replaying<'a> {
-        self.asked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(request.url.clone());
+        self.asked.lock().push(request.url.clone());
         Box::pin(async {
             RecordingAnswer::Answered {
                 served: Arc::new(served("recording")),
@@ -171,7 +168,7 @@ async fn a_route_then_the_recording_then_the_cache_then_the_network_answers() {
     let routed = recorded
         .source(Some(served("route")), &ada(), &page(), None, now)
         .await;
-    let asked_after_route = recording.asked.lock().unwrap().len();
+    let asked_after_route = recording.asked.lock().len();
     let lookups_after_route = work.read(Row::CacheLookups);
     let replayed = recorded.source(None, &ada(), &page(), None, now).await;
     let lookups_after_recording = work.read(Row::CacheLookups);

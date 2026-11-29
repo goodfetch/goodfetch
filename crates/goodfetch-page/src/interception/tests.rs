@@ -3,8 +3,10 @@
 //! where a handler's failure waits; and the headers step 7 sends a request
 //! on with when its Session signs.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+
+use crate::sync::Mutex;
 
 use futures_util::FutureExt as _;
 use goodfetch_clean_up_rules::matching::ResourceKind;

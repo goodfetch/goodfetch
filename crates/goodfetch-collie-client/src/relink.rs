@@ -8,7 +8,7 @@
 
 use std::future::Future;
 use std::io;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::{OperationClass, OperationKind, Product};
@@ -87,10 +87,7 @@ impl Relinking {
     /// The `hello` a new link is greeted with: the first one's, at the
     /// level the engine was last told when a start changed it.
     pub(crate) fn greeting(&self) -> HelloParams {
-        let told = *self
-            .log_level
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let told = *self.log_level.lock();
         let mut hello = self.hello.clone();
         if told != hello.log_level.unwrap_or_default() {
             hello.log_level = Some(told);

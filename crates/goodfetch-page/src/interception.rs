@@ -95,7 +95,9 @@ pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Weak};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use data_encoding::BASE64;
 use goodfetch_clean_up_rules::matching::{Choices, ResourceKind};
@@ -985,11 +987,10 @@ impl Drop for ListsOff {
     }
 }
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl Interception {
@@ -1131,16 +1132,17 @@ impl Interception {
         (policy, blocking): (&Policy, &steps::Blocking),
         (cosmetic, on_document): (Option<Cosmetic>, Option<Arc<dyn OnDocument>>),
     ) -> (Arc<PageState>, Option<Arc<Lookups>>) {
+        let owner = run.identity().owner().state_owner();
         let state = Arc::new(PageState {
-            routes: Arc::default(),
+            routes: Arc::new(RouteTable::owned(owner.clone())),
             session: Arc::clone(&session.routes),
             pending: Arc::clone(&session.pending),
             navigation: PendingNavigation::default(),
             navigating: Some(navigating),
             failure: LeftFailure::default(),
             session_failure: Arc::clone(&session.failure),
-            files: Mutex::new(None),
-            own: Mutex::new(None),
+            files: Mutex::owned(None, owner.clone()),
+            own: Mutex::owned(None, owner.clone()),
             lists_on: blocking.lists.is_some(),
             retrying: AtomicBool::new(false),
             lists_blocked: AtomicU64::new(0),
@@ -1156,10 +1158,10 @@ impl Interception {
             hook_blocked: Mutex::new(Vec::new()),
             has_hook_blocks: AtomicBool::new(false),
             on_document,
-            discovery: Mutex::new(None),
+            discovery: Mutex::owned(None, owner.clone()),
             caching: session.caching.clone(),
-            pending_cache: Mutex::new(None),
-            set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+            pending_cache: Mutex::owned(None, owner.clone()),
+            set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner),
             blocks: self.shared.blocks(),
             navigation_cache_hit: AtomicBool::new(false),
         });
@@ -1285,8 +1287,9 @@ impl Interception {
                         tracing::warn!(%error, ?worker, "a worker's requests could not be paused, so it does not run");
                         return false;
                     }
+                    let owner = run.identity().owner().state_owner();
                     let state = Arc::new(PageState {
-                        routes: Arc::default(),
+                        routes: Arc::new(RouteTable::owned(owner.clone())),
                         session: Arc::clone(&session.routes),
                         pending: Arc::clone(&session.pending),
                         navigation: PendingNavigation::default(),
@@ -1295,8 +1298,8 @@ impl Interception {
                         // wait on its Session.
                         failure: Arc::clone(&session.failure),
                         session_failure: Arc::clone(&session.failure),
-                        files: Mutex::new(None),
-                        own: Mutex::new(None),
+                        files: Mutex::owned(None, owner.clone()),
+                        own: Mutex::owned(None, owner.clone()),
                         lists_on: blocking.lists.is_some(),
                         retrying: AtomicBool::new(false),
                         lists_blocked: AtomicU64::new(0),
@@ -1312,10 +1315,10 @@ impl Interception {
                         hook_blocked: Mutex::new(Vec::new()),
                         has_hook_blocks: AtomicBool::new(false),
                         on_document: None,
-                        discovery: Mutex::new(None),
+                        discovery: Mutex::owned(None, owner.clone()),
                         caching: session.caching.clone(),
-                        pending_cache: Mutex::new(None),
-                        set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+                        pending_cache: Mutex::owned(None, owner.clone()),
+                        set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner),
                         blocks: shared.blocks(),
                         navigation_cache_hit: AtomicBool::new(false),
                     });
@@ -1754,8 +1757,10 @@ pub(crate) struct FilesAllowed(Option<Arc<PageState>>);
 
 impl Drop for FilesAllowed {
     fn drop(&mut self) {
-        if let Some(state) = &self.0 {
-            *lock(&state.files) = None;
+        if let Some(state) = &self.0
+            && let Some(mut files) = state.files.lock_on_drop()
+        {
+            *files = None;
         }
     }
 }
@@ -1766,8 +1771,10 @@ pub(crate) struct OwnFetchSent(Option<Arc<PageState>>);
 
 impl Drop for OwnFetchSent {
     fn drop(&mut self) {
-        if let Some(state) = &self.0 {
-            *lock(&state.own) = None;
+        if let Some(state) = &self.0
+            && let Some(mut own) = state.own.lock_on_drop()
+        {
+            *own = None;
         }
     }
 }
@@ -1777,8 +1784,10 @@ pub(crate) struct DiscoveryArmed(Option<Arc<PageState>>);
 
 impl Drop for DiscoveryArmed {
     fn drop(&mut self) {
-        if let Some(state) = &self.0 {
-            *lock(&state.discovery) = None;
+        if let Some(state) = &self.0
+            && let Some(mut discovery) = state.discovery.lock_on_drop()
+        {
+            *discovery = None;
         }
     }
 }

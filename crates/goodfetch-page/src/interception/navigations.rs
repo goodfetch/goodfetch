@@ -11,12 +11,10 @@
 //! Each page holds its own pending navigation, in its side of the
 //! interception, which its owner holds (ADR 0146); the Session lists its
 //! pages, which its service workers' pipelines search.
-#![expect(
-    clippy::disallowed_types,
-    reason = "each lock guards one list or one page's navigation for one operation, never across another lock or an `.await` (ADR 0060)"
-)]
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+
+use crate::sync::Mutex;
 
 use super::{PageState, lock};
 use crate::cdp::driver::PageDriver;

@@ -1,0 +1,8 @@
+# A committed Fault plan for the group_routing Simulation scenario (ADR 0060):
+# receiver is partitioned from lead and healed, then partitioned from owner-a
+# while a Run moves to owner-b and healed, verifying run_moved cache refresh
+# and retry-once without looping.
+generator = "proptest-state-machine, scenario group_routing"
+version = 1
+seed = 24401
+command = "just simulate group_routing --plan crates/goodfetch-engine/tests/it/simulation/fixtures/fault_plans/group_routing/moved_under_partition.json"

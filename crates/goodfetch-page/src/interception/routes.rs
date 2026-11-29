@@ -4,12 +4,10 @@
 //! and its subscription ends when its handler fails, its table closes, or
 //! its page's request part, which a page's routes belong to, is replaced
 //! (ADR 0146).
-#![expect(
-    clippy::disallowed_types,
-    reason = "routes are armed and answers delivered as their call arrives, before any `.await`: each lock guards one table or map for one operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::client::Client;
@@ -102,6 +100,14 @@ impl Default for RouteTable {
 }
 
 impl RouteTable {
+    /// An empty route table whose lock notifies `owner` on panic (ADR 0148).
+    pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
+        Self {
+            routes: Mutex::owned(Vec::new(), owner),
+            closed: watch::Sender::new(false),
+        }
+    }
+
     /// Adds `route` as the latest.
     pub(super) fn arm(self: &Arc<Self>, route: Route) -> Armed {
         let route = Arc::new(route);
@@ -188,6 +194,8 @@ impl Armed {
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        self.table.remove(&self.route);
+        if let Some(mut routes) = self.table.routes.lock_on_drop() {
+            routes.retain(|armed| !Arc::ptr_eq(armed, &self.route));
+        }
     }
 }

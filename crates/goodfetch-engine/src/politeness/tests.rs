@@ -1537,3 +1537,50 @@ fn takes_of_many_keys_take_their_delegations_in_shared_transactions() {
     assert!(granted_all);
     assert_eq!((permits, delegating, delegations), (0, 1, 50));
 }
+
+/// Dropping an `OwnPoliteness` actor while a caller awaits `take` (after its
+/// job was queued) wakes the caller with `PolitenessError::Closed` instead of
+/// hanging (issue 2594).
+#[test]
+fn dropping_own_politeness_while_take_awaits_returns_closed_instead_of_hanging() {
+    let env = TestEnv::new();
+    let result = run(async |_owner| {
+        let (politeness, own) = Politeness::own(&PolitenessOptions::default());
+        let h = holder(&env, "r-closed");
+        let rule = cap(1);
+        let taking = politeness.take("shop.test", &h, rule, at(0));
+        tokio::pin!(taking);
+        // Poll once so the job is sent into `own`'s mailbox and `checked` awaits the oneshot.
+        tokio::select! {
+            biased;
+            res = &mut taking => return res,
+            () = tokio::task::yield_now() => {}
+        }
+        drop(own);
+        tokio::time::timeout(Duration::from_secs(2), taking)
+            .await
+            .expect("take must resolve with Closed rather than hanging")
+    });
+    assert!(
+        matches!(result, Err(PolitenessError::Closed)),
+        "expected PolitenessError::Closed, got {result:?}"
+    );
+}
+
+/// An in-memory `OwnPoliteness` deterministically populates `Permit::send_at`
+/// when a `PermitRule` reserves a send moment (issue 2594).
+#[test]
+fn own_politeness_reserves_permit_send_at_deterministically() {
+    let env = TestEnv::new();
+    let reserved_at = at(42);
+    let rule = SharedRule::new(Reserves(reserved_at));
+    let (politeness, mut own) = Politeness::own(&PolitenessOptions::default());
+    let h = holder(&env, "r-reserved");
+
+    let permit = run(async |_owner| {
+        let take = politeness.take("shop.test", &h, rule.clone(), at(0));
+        let (taken, ()) = tokio::join!(take, own.serve());
+        granted(taken.unwrap())
+    });
+    assert_eq!(permit.send_at(), Some(reserved_at));
+}

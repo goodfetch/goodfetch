@@ -21,12 +21,14 @@
 //! frame target's, which no reader follows yet.
 #![expect(
     clippy::disallowed_types,
-    reason = "handlers are armed and answers delivered as their call arrives, before any `.await`: each lock guards one page's handlers or the slots for one operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
+    reason = "the dialog number is one atomic counter with no lock ordering to test under loom (ADR 0060)"
 )]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::client::{Client, ClientRequestError, Sent};
@@ -44,9 +46,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::cdp::{CdpPage, DialogEvent, DialogEvents, OpenedDialog};
 use crate::errors::page_closed;
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 /// An answer to a dialog.
@@ -223,7 +226,9 @@ impl Armed {
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        self.dialogs.remove(&self.handler);
+        if let Some(mut handlers) = self.dialogs.page.handlers.lock_on_drop() {
+            handlers.retain(|armed| !Arc::ptr_eq(armed, &self.handler));
+        }
     }
 }
 
@@ -237,7 +242,9 @@ struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        lock(&self.shared.slots).remove(&self.number);
+        if let Some(mut slots) = self.shared.slots.lock_on_drop() {
+            slots.remove(&self.number);
+        }
     }
 }
 
@@ -251,11 +258,12 @@ impl Dialogs {
         cdp: CdpPage,
         run: &RunIdentity,
     ) -> PageDialogs {
+        let state_owner = run.owner().state_owner();
         let dialogs = PageDialogs {
             page: Arc::new(OfPage {
                 page_id,
-                handlers: Mutex::new(Vec::new()),
-                failure: Mutex::new(None),
+                handlers: Mutex::owned(Vec::new(), state_owner.clone()),
+                failure: Mutex::owned(None, state_owner),
                 closed: watch::Sender::new(false),
             }),
         };

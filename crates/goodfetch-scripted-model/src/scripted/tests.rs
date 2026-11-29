@@ -18,6 +18,7 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::ledger::Reservation;
 use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::sync::AsyncMutex as Mutex;
 use goodfetch_engine::tasks::BlockingPolicy;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{CallContext as EngineCallContext, Handler, Identity};
@@ -37,7 +38,6 @@ use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::{ScriptExhausted, ScriptedModel};

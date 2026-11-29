@@ -89,7 +89,11 @@ proptest! {
         on_an_exposed_daemon in any::<bool>(),
     ) {
         let configured = match layer {
-            Some(SettingsLayer::OperatorPolicy | SettingsLayer::UserConfiguration) => true,
+            Some(
+                SettingsLayer::OperatorPolicy
+                | SettingsLayer::UserConfiguration
+                | SettingsLayer::GroupMember,
+            ) => true,
             Some(SettingsLayer::ProjectConfiguration) => !for_model && !on_an_exposed_daemon,
             Some(SettingsLayer::Default | SettingsLayer::Recipe | SettingsLayer::Run) | None => false,
         };

@@ -6,14 +6,11 @@
 //! (`--ignore-certificate-errors-spki-list`); the relay presents each
 //! listed host a leaf it signs, made once per host.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "the authority's leaves are made one at a time, never across another lock or an `.await` (ADR 0060)"
-)]
-
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use data_encoding::BASE64;
 use goodfetch_engine::known_certificates::KeyHash;
@@ -102,7 +99,7 @@ impl Authority {
     ///
     /// [`Unsigned`] when the leaf cannot be made.
     pub(crate) fn leaf(&self, host: &str) -> Result<Arc<Leaf>, Unsigned> {
-        let mut leaves = self.leaves.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut leaves = self.leaves.lock();
         if let Some(leaf) = leaves.get(host) {
             return Ok(Arc::clone(leaf));
         }

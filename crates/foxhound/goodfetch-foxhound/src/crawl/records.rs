@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::future::IntoFuture as _;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::SystemTime;
 
@@ -328,7 +328,7 @@ impl<B, T> Stream for Bounded<B, T> {
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let bounded = self.get_mut();
         if let Some(asked) = bounded.asked.as_mut() {
-            let asked = asked.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let asked = asked.get_mut();
             let answer = ready!(asked.as_mut().poll(context));
             bounded.asked = None;
             let open = bounded.open.take();
@@ -480,7 +480,7 @@ where
                         .into_future(),
                 )
             });
-            let page = asked.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let page = asked.get_mut();
             let page = ready!(page.as_mut().poll(context));
             paged.asked = None;
             match page {

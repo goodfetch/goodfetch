@@ -6,18 +6,11 @@ import { createRequire } from "node:module";
 import { dirname, join, relative, sep } from "node:path";
 import { createTwoslasher, type TS, type TwoslashInstance, type TwoslashReturn } from "twoslash";
 import ts6 from "typescript-6";
-import type { MarkdownFile, MarkdownNode, RemarkPlugin } from "./language-check.ts";
+import { visit, where, type MarkdownNode, type RemarkPlugin } from "./language-check.ts";
+import { parseTwoslashHovers, type TwoslashHover } from "./twoslash-hovers.ts";
 
+export { parseTwoslashHovers, type TwoslashHover };
 export type ProductRendering = "collie" | "foxhound";
-
-export interface TwoslashHover {
-  text: string;
-  docs?: string | undefined;
-  line: number;
-  character: number;
-  length: number;
-  target: string;
-}
 
 export interface TwoslashCodeNode extends MarkdownNode {
   type: "code";
@@ -38,20 +31,10 @@ export interface TwoslashCheckOptions {
 }
 
 const require = createRequire(import.meta.url);
+const NAMES_META_PATTERN = /(?:^|\s)goodfetch-names=(collie|foxhound)(?=\s|$)/;
 
 function ts6LibDirectory(): string {
   return join(dirname(require.resolve("typescript-6/package.json")), "lib");
-}
-
-function visit(node: MarkdownNode, each: (node: MarkdownNode) => void): void {
-  each(node);
-  for (const child of node.children ?? []) {
-    visit(child, each);
-  }
-}
-
-function where(file: MarkdownFile, node: MarkdownNode): string {
-  return `${file.path}:${node.position?.start.line ?? 0}`;
 }
 
 function productForPath(docsDir: string, filePath: string): ProductRendering {
@@ -60,6 +43,24 @@ function productForPath(docsDir: string, filePath: string): ProductRendering {
     return "foxhound";
   }
   return "collie";
+}
+
+/**
+ * Reads and strips a `goodfetch-names=<product>` meta token propagated by
+ * `xtask docs-site render` for `{/* names: <product> *\/}` parts (ADR 0097).
+ */
+function takeNamedProduct(node: MarkdownNode): ProductRendering | undefined {
+  if (typeof node.meta !== "string") {
+    return undefined;
+  }
+  const match = NAMES_META_PATTERN.exec(node.meta);
+  if (match === null) {
+    return undefined;
+  }
+  const named: ProductRendering = match[1] === "foxhound" ? "foxhound" : "collie";
+  const cleaned = node.meta.replace(NAMES_META_PATTERN, " ").trim();
+  node.meta = cleaned === "" ? null : cleaned;
+  return named;
 }
 
 function productPaths(repoRoot: string, product: ProductRendering): Record<string, string[]> {
@@ -134,8 +135,9 @@ function extractHovers(result: TwoslashReturn): TwoslashHover[] {
 
 /**
  * Creates the `twoslash-check` remark plugin that type-checks every `ts` and
- * `tsx` code block against the active Product's SDK packages and attaches
- * rendered Twoslash hover data to each checked block.
+ * `tsx` code block against the active Product's SDK packages (or the named
+ * Product inside `{/* names: <product> *\/}` parts) and attaches rendered
+ * Twoslash hover data to each checked block.
  */
 export function createTwoslashCheck(options: TwoslashCheckOptions): RemarkPlugin {
   const instances = new Map<ProductRendering, TwoslashInstance>();
@@ -150,15 +152,17 @@ export function createTwoslashCheck(options: TwoslashCheckOptions): RemarkPlugin
   };
 
   return () => (tree, file) => {
-    const product = productForPath(options.docsDir, file.path);
+    const pageProduct = productForPath(options.docsDir, file.path);
     visit(tree, (node) => {
       if (node.type !== "code") {
         return;
       }
+      const namedProduct = takeNamedProduct(node);
       const lang = (node.lang ?? "").trim();
       if (lang !== "ts" && lang !== "tsx") {
         return;
       }
+      const product = namedProduct ?? pageProduct;
       const source = node.value ?? "";
       const twoslash = getInstance(product);
       let result: TwoslashReturn;

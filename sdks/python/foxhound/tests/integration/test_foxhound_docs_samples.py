@@ -9,19 +9,22 @@ import pytest
 from goodfetch_test_support.docs_samples import (
     DocsSample,
     lint_python_samples,
+    proving_ground_docs_origin,
     read_manifest,
     run_python_sample,
     select_samples,
     typecheck_foxhound_samples,
     write_runner_count,
 )
-from goodfetch_test_support.tools import Tool
+from goodfetch_test_support.environment import Product
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
+
     from goodfetch_test_support.environment import TestEnv
     from goodfetch_test_support.proving_ground import ProvingGround
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
+REPO_ROOT = Path(__file__).resolve().parents[5]
 MANIFEST_DIR = REPO_ROOT / "target" / "docs-samples"
 MANIFEST_PATH = MANIFEST_DIR / "manifest.json"
 ALL_SAMPLES: list[DocsSample] = (
@@ -35,7 +38,38 @@ STATIC_SAMPLES: list[DocsSample] = select_samples(
 )
 
 
-@pytest.mark.proving_ground(seed=1)
+@pytest.fixture
+def product() -> Product:
+    """Runs Foxhound's executable for Foxhound docs samples."""
+    return Product.FOXHOUND
+
+
+@pytest.fixture
+def proving_ground_seed() -> int | None:
+    """Starts the local Proving ground for Foxhound docs samples."""
+    return 1
+
+
+@pytest.fixture
+def with_browser() -> bool:
+    """Provides the browser cache and Proving ground resolve configuration."""
+    return True
+
+
+@pytest.fixture(scope="module", autouse=True)
+def executed_samples() -> Iterator[set[str]]:
+    """Counts executed Foxhound Python docs samples and writes the runner report."""
+    executed: set[str] = set()
+    yield executed
+    if MANIFEST_PATH.exists():
+        write_runner_count(
+            MANIFEST_DIR / "counts" / "pytest-foxhound.json",
+            runner="pytest",
+            product="foxhound",
+            count=len(executed),
+        )
+
+
 @pytest.mark.parametrize(
     "sample",
     RUN_SAMPLES,
@@ -45,36 +79,28 @@ def test_foxhound_python_docs_sample(
     sample: DocsSample,
     test_env: TestEnv,
     proving_ground: ProvingGround,
+    env: Mapping[str, str],
+    executed_samples: set[str],
 ) -> None:
     """Runs one extracted Foxhound Python docs sample against the Proving ground."""
     assert sample.file is not None
     source_path = MANIFEST_DIR / sample.file
     lint_python_samples([source_path], cwd=REPO_ROOT)
-    origin = f"http://{proving_ground.address}"
-    env = dict(test_env.env)
-    foxhound_bin = test_env.tools.paths.get(Tool.FOXHOUND)
-    if foxhound_bin is not None:
-        env["GOODFETCH_FOXHOUND_ENGINE"] = str(foxhound_bin)
+    origin = proving_ground_docs_origin(proving_ground.address)
     run_python_sample(
         source_path,
         origin=origin,
         work_dir=Path(test_env.folder) / f"sample-{sample.line}",
         cwd=REPO_ROOT,
-        env=env,
+        env=dict(env),
     )
+    executed_samples.add(f"{sample.page}:{sample.line}")
 
 
 def test_foxhound_static_python_docs_samples() -> None:
-    """Lints and type-checks Foxhound static renderings and writes runner count."""
+    """Lints and type-checks Foxhound static renderings."""
     static_paths = [
         MANIFEST_DIR / entry.file for entry in STATIC_SAMPLES if entry.file is not None
     ]
     lint_python_samples(static_paths, cwd=REPO_ROOT)
     typecheck_foxhound_samples(static_paths, cwd=REPO_ROOT)
-    if MANIFEST_PATH.exists():
-        write_runner_count(
-            MANIFEST_DIR / "counts" / "pytest-foxhound.json",
-            runner="pytest",
-            product="foxhound",
-            count=len(RUN_SAMPLES),
-        )

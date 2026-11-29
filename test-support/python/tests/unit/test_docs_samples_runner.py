@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 from goodfetch_test_support.docs_samples import (
+    DOCS_ONLINE_ORIGIN,
     DOCS_ORIGIN_PLACEHOLDER,
     lint_python_samples,
+    materialize_sample,
     read_manifest,
     run_python_sample,
     select_samples,
@@ -141,6 +144,102 @@ def test_python_docs_sample_runs_against_local_origin_and_fails_on_changed_outpu
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_python_runner_strips_ambient_goodfetch_env_and_omits_docs_origin(
+    tmp_path: Path,
+) -> None:
+    """Ambient GOODFETCH_* vars are stripped and GOODFETCH_DOCS_ORIGIN is never set."""
+    sample_path = tmp_path / "check_env.py"
+    sample_path.write_text(
+        "\n".join(
+            [
+                "import json",
+                "import os",
+                "",
+                'if __name__ == "__main__":',
+                "    gf = {",
+                "        k: v",
+                "        for k, v in os.environ.items()",
+                '        if k.startswith("GOODFETCH_")',
+                "    }",
+                "    print(json.dumps(gf, sort_keys=True))",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    previous = os.environ.get("GOODFETCH_AMBIENT_LEAK")
+    os.environ["GOODFETCH_AMBIENT_LEAK"] = "should-not-leak"
+    try:
+        result = run_python_sample(
+            sample_path,
+            origin="http://127.0.0.1:43210",
+            work_dir=tmp_path / "work",
+            cwd=REPO_ROOT,
+            env={"GOODFETCH_HOME": str(tmp_path / "home")},
+        )
+    finally:
+        if previous is None:
+            os.environ.pop("GOODFETCH_AMBIENT_LEAK", None)
+        else:
+            os.environ["GOODFETCH_AMBIENT_LEAK"] = previous
+
+    seen = json.loads(result.stdout)
+    assert seen == {"GOODFETCH_HOME": str(tmp_path / "home")}
+
+
+def test_python_pytest_snippet_runs_without_clobbering_reports(
+    tmp_path: Path,
+) -> None:
+    """Pytest snippets execute real assertions and never overwrite JUnit/case logs."""
+    sentinel_dir = tmp_path / "repo"
+    junit_path = sentinel_dir / "target" / "junit" / "pytest.xml"
+    case_log_path = sentinel_dir / "target" / "case-logs" / "pytest.jsonl"
+    junit_path.parent.mkdir(parents=True, exist_ok=True)
+    case_log_path.parent.mkdir(parents=True, exist_ok=True)
+    junit_path.write_text("outer-junit-sentinel", encoding="utf-8")
+    case_log_path.write_text("outer-case-log-sentinel", encoding="utf-8")
+
+    sample_path = tmp_path / "test_snippet.py"
+    sample_path.write_text(
+        "\n".join(
+            [
+                "def test_ok() -> None:",
+                f'    assert "{DOCS_ORIGIN_PLACEHOLDER}".startswith("http://127.0.0.1:")',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    run_python_sample(
+        sample_path,
+        origin="http://127.0.0.1:43210",
+        work_dir=tmp_path / "work-pass",
+        cwd=sentinel_dir,
+    )
+    assert junit_path.read_text(encoding="utf-8") == "outer-junit-sentinel"
+    assert case_log_path.read_text(encoding="utf-8") == "outer-case-log-sentinel"
+
+    sample_path.write_text(
+        "def test_fail() -> None:\n    assert False, 'mutated'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="failed"):
+        run_python_sample(
+            sample_path,
+            origin="http://127.0.0.1:43210",
+            work_dir=tmp_path / "work-fail",
+            cwd=sentinel_dir,
+        )
+
+
+def test_materialize_sample_refuses_online_origin(tmp_path: Path) -> None:
+    """Materializing a sample that still references the online origin raises."""
+    bad = tmp_path / "online.py"
+    bad.write_text(f'URL = "{DOCS_ONLINE_ORIGIN}/catalog"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="online origin"):
+        materialize_sample(bad, tmp_path / "out.py", "http://127.0.0.1:1")
 
 
 def test_foxhound_static_check_passes_valid_import_and_fails_wrong_import(

@@ -39,7 +39,7 @@ pub(crate) struct Line {
     /// The Products whose renderings carry it, Collie first.
     pub(super) carriers: Vec<Product>,
     /// The Product the part it sits in is marked as naming.
-    pub(super) names: Option<Product>,
+    pub(crate) names: Option<Product>,
 }
 
 #[derive(Deserialize)]

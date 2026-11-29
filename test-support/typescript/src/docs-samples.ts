@@ -1,14 +1,37 @@
 // Runs extracted TypeScript docs code samples from `target/docs-samples/`
 // against a local Proving ground origin (ADR 0068, ADR 0097).
 import { execFile } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, extname, join } from "node:path";
 import { promisify } from "node:util";
+import { afterAll, describe, expect } from "vitest";
+import { test } from "./fixtures.ts";
+import { productEnv } from "./product-env.ts";
 
 const execFileAsync = promisify(execFile);
 
 export const DOCS_ORIGIN_PLACEHOLDER = "__GOODFETCH_DOCS_ORIGIN__";
 export const DOCS_ONLINE_ORIGIN = "https://proving-ground.goodfetch.dev";
+const DOCS_PROVING_GROUND_HOST = "search.test";
+
+/**
+ * Returns the local Proving ground origin (`http://search.test:<port>`)
+ * reachable through `ProvingGroundDescription::reaching()` (`network.resolve`
+ * and `egress.private_ranges`).
+ */
+export function provingGroundDocsOrigin(address: string): string {
+  const colon = address.lastIndexOf(":");
+  const port = colon === -1 ? "" : address.slice(colon);
+  return `http://${DOCS_PROVING_GROUND_HOST}${port}`;
+}
 
 export type DocsSampleCheck = "run" | "static" | "listed";
 export type DocsSampleProduct = "collie" | "foxhound";
@@ -38,7 +61,6 @@ export interface SelectDocsSamplesOptions {
 
 export interface RunTypeScriptSampleOptions {
   readonly origin: string;
-  readonly workDir: string;
   readonly repoRoot: string;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly timeoutMs?: number | undefined;
@@ -55,6 +77,21 @@ export interface RunnerCountReport {
   readonly count: number;
   readonly check?: DocsSampleCheck | undefined;
 }
+
+export interface DocsSamplesSuiteOptions {
+  readonly product: DocsSampleProduct;
+  readonly repoRoot: string;
+}
+
+const WORKSPACE_GOODFETCH_PACKAGES: readonly (readonly [string, string])[] = [
+  ["collie", "sdks/typescript/collie"],
+  ["collie-client", "sdks/typescript/collie-client"],
+  ["foxhound", "sdks/typescript/foxhound"],
+  ["test-support", "test-support/typescript"],
+  ["collie-ai-sdk", "adapters/collie/ai-sdk"],
+  ["collie-langchain", "adapters/collie/langchain"],
+  ["collie-mastra", "adapters/collie/mastra"],
+];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -125,35 +162,109 @@ export function materializeSample(sourcePath: string, targetPath: string, origin
 }
 
 /**
+ * Builds a child process environment with all ambient `GOODFETCH_*` variables
+ * stripped before merging `extra`, so SDKs and executables only see allowlisted
+ * deployment variables (ADR 0034, ADR 0059).
+ */
+function buildChildEnv(
+  extra: Readonly<Record<string, string | undefined>> | undefined,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.startsWith("GOODFETCH_")) {
+      env[key] = value;
+    }
+  }
+  if (extra !== undefined) {
+    for (const [key, value] of Object.entries(extra)) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+/**
+ * Prepares a temporary run directory under `target/docs-samples/run/` with
+ * `"type": "module"` and symlinks to workspace `@goodfetch/*` packages and
+ * `vitest`, so Node ESM and nested Vitest resolve workspace packages even when
+ * `target/` is a symlink outside the repository root.
+ */
+function prepareRunDirectory(repoRoot: string): string {
+  const runRoot = join(repoRoot, "target/docs-samples/run");
+  mkdirSync(runRoot, { recursive: true });
+  const runDir = mkdtempSync(join(runRoot, "sample-"));
+  writeFileSync(join(runDir, "package.json"), '{\n  "type": "module"\n}\n');
+  const scopeDir = join(runDir, "node_modules/@goodfetch");
+  mkdirSync(scopeDir, { recursive: true });
+  for (const [pkgName, relDir] of WORKSPACE_GOODFETCH_PACKAGES) {
+    const absTarget = join(repoRoot, relDir);
+    if (existsSync(absTarget)) {
+      symlinkSync(absTarget, join(scopeDir, pkgName), "dir");
+    }
+  }
+  const rootVitest = join(repoRoot, "node_modules/vitest");
+  if (existsSync(rootVitest)) {
+    symlinkSync(rootVitest, join(runDir, "node_modules/vitest"), "dir");
+  }
+  return runDir;
+}
+
+function vitestFileName(sourcePath: string): string {
+  const base = basename(sourcePath);
+  if (/\.test\.[cm]?[jt]sx?$/.test(base)) {
+    return base;
+  }
+  const ext = extname(base) || ".ts";
+  const stem = base.slice(0, base.length - ext.length);
+  return `${stem}.test${ext}`;
+}
+
+/**
  * Executes one extracted TypeScript docs sample in isolation against `origin`.
  * Program samples guarded by `import.meta.main` and standalone scripts run via
- * `node <file>`; Vitest snippets run via `pnpm exec vitest run <file>`.
+ * `node <file>`; Vitest snippets run via `vitest run` with a dedicated minimal
+ * config (`passWithNoTests: false`, no JUnit/case-log clobbering).
  */
 export async function runTypeScriptSample(
   sourcePath: string,
   options: RunTypeScriptSampleOptions,
 ): Promise<SampleRunResult> {
-  const targetPath = join(options.workDir, basename(sourcePath));
-  const content = materializeSample(sourcePath, targetPath, options.origin);
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    ...options.env,
-    GOODFETCH_DOCS_ORIGIN: options.origin,
-  };
+  const runDir = prepareRunDirectory(options.repoRoot);
+  const env = buildChildEnv(options.env);
   const timeout = options.timeoutMs ?? 60_000;
-  const usesVitest = /from\s+["']vitest["']/.test(content);
 
   try {
+    const raw = readFileSync(sourcePath, "utf8");
+    const usesVitest = /from\s+["']vitest["']/.test(raw);
+    const fileName = usesVitest ? vitestFileName(sourcePath) : basename(sourcePath);
+    const targetPath = join(runDir, fileName);
+    materializeSample(sourcePath, targetPath, options.origin);
+
     if (usesVitest) {
+      const configPath = join(runDir, "vitest.config.mjs");
+      writeFileSync(
+        configPath,
+        [
+          "export default {",
+          "  test: {",
+          `    root: ${JSON.stringify(runDir)},`,
+          '    include: ["**/*.test.{ts,tsx}"],',
+          "    passWithNoTests: false,",
+          '    reporters: ["default"],',
+          "  },",
+          "};",
+          "",
+        ].join("\n"),
+      );
       const { stdout, stderr } = await execFileAsync(
         "pnpm",
-        ["exec", "vitest", "run", targetPath],
+        ["exec", "vitest", "run", "--config", configPath],
         { cwd: options.repoRoot, env, timeout },
       );
       return { stdout, stderr };
     }
     const { stdout, stderr } = await execFileAsync(process.execPath, [targetPath], {
-      cwd: options.repoRoot,
+      cwd: runDir,
       env,
       timeout,
     });
@@ -163,6 +274,8 @@ export async function runTypeScriptSample(
     throw new Error(`TypeScript docs sample ${sourcePath} exited with failure:\n${details}`, {
       cause: error,
     });
+  } finally {
+    rmSync(runDir, { recursive: true, force: true });
   }
 }
 
@@ -170,4 +283,107 @@ export async function runTypeScriptSample(
 export function writeRunnerCount(outputPath: string, report: RunnerCountReport): void {
   mkdirSync(dirname(outputPath), { recursive: true });
   writeFileSync(outputPath, `${JSON.stringify(report, null, 2)}\n`);
+}
+
+/**
+ * Registers the Vitest integration suite for a Product's extracted TypeScript
+ * docs samples, including a fixture check against a real local Proving ground
+ * and runner case-count emission for `xtask docs-samples check`.
+ */
+export function defineDocsSamplesSuite(options: DocsSamplesSuiteOptions): void {
+  const { product, repoRoot } = options;
+  const manifestDir = join(repoRoot, "target/docs-samples");
+  const manifestPath = join(manifestDir, "manifest.json");
+  const samples = existsSync(manifestPath)
+    ? selectDocsSamples(readDocsManifest(manifestPath), {
+        runner: "vitest",
+        product,
+        check: "run",
+      })
+    : [];
+  const label = product === "collie" ? "Collie" : "Foxhound";
+  const pkgName = product === "collie" ? "@goodfetch/collie" : "@goodfetch/foxhound";
+
+  describe(`${label} TypeScript docs samples`, () => {
+    test.override("provingGroundSeed", 1);
+    test.override("withBrowser", true);
+
+    let executed = 0;
+
+    afterAll(() => {
+      if (existsSync(manifestPath)) {
+        writeRunnerCount(join(manifestDir, `counts/vitest-${product}.json`), {
+          runner: "vitest",
+          product,
+          count: executed,
+        });
+      }
+    });
+
+    test("fixture sample passes against local Proving ground and fails when expected output changes", async ({
+      testEnv,
+      provingGround,
+    }) => {
+      const origin = provingGroundDocsOrigin(provingGround.address);
+      const env = productEnv(testEnv, product);
+      const fixturePath = join(testEnv.folder, `fixture-${product}.ts`);
+
+      writeFileSync(
+        fixturePath,
+        [
+          'import { notStrictEqual } from "node:assert";',
+          `import { ${label} } from "${pkgName}";`,
+          "if (import.meta.main) {",
+          `  await using sdk = await ${label}.connect();`,
+          "  const run = await sdk.start();",
+          "  const page = await run.newPage();",
+          `  await page.goto("${DOCS_ORIGIN_PLACEHOLDER}/");`,
+          '  const title = String(await page.evaluate("() => document.title"));',
+          "  await run.finish();",
+          '  notStrictEqual(title, "");',
+          "  console.log(title);",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const result = await runTypeScriptSample(fixturePath, { origin, repoRoot, env });
+      expect(result.stdout.trim()).not.toBe("");
+
+      writeFileSync(
+        fixturePath,
+        [
+          'import { strictEqual } from "node:assert";',
+          `import { ${label} } from "${pkgName}";`,
+          "if (import.meta.main) {",
+          `  await using sdk = await ${label}.connect();`,
+          "  const run = await sdk.start();",
+          "  const page = await run.newPage();",
+          `  await page.goto("${DOCS_ORIGIN_PLACEHOLDER}/");`,
+          '  const title = String(await page.evaluate("() => document.title"));',
+          "  await run.finish();",
+          '  strictEqual(title, "impossible-mutated-title");',
+          "}",
+          "",
+        ].join("\n"),
+      );
+      await expect(runTypeScriptSample(fixturePath, { origin, repoRoot, env })).rejects.toThrow(
+        /AssertionError|exited with/,
+      );
+    });
+
+    for (const sample of samples) {
+      test(`${sample.page}:${sample.line}`, async ({ testEnv, provingGround }) => {
+        expect(sample.file).not.toBeNull();
+        const sourcePath = join(manifestDir, sample.file ?? "");
+        const origin = provingGroundDocsOrigin(provingGround.address);
+        const env = productEnv(testEnv, product);
+        await runTypeScriptSample(sourcePath, {
+          origin,
+          repoRoot,
+          env,
+        });
+        executed += 1;
+      });
+    }
+  });
 }

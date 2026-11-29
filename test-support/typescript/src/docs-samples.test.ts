@@ -1,17 +1,19 @@
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import {
+  DOCS_ONLINE_ORIGIN,
   DOCS_ORIGIN_PLACEHOLDER,
+  materializeSample,
   readDocsManifest,
   runTypeScriptSample,
   selectDocsSamples,
   writeRunnerCount,
 } from "./docs-samples.ts";
 
-const repoRoot = resolve(import.meta.dirname, "../..");
+const repoRoot = resolve(import.meta.dirname, "../../..");
 const tempDirs: string[] = [];
 const servers: Server[] = [];
 
@@ -57,7 +59,7 @@ afterEach(async () => {
 });
 
 describe("docs-samples TypeScript runner", () => {
-  test("runs a main-guarded fixture sample against a local origin, fails when expected output changes, and writes its count", async () => {
+  test("runs a main-guarded fixture sample against a local origin, resolves @goodfetch/*, fails on mutation, and writes count", async () => {
     const { origin, hits } = await startLocalOrigin("hello-proving-ground");
     const dir = makeTempDir();
     const manifestDir = join(dir, "docs-samples");
@@ -68,6 +70,8 @@ describe("docs-samples TypeScript runner", () => {
       sampleAbs,
       [
         'import { strictEqual } from "node:assert";',
+        'import { Collie } from "@goodfetch/collie";',
+        "void Collie;",
         "if (import.meta.main) {",
         `  const res = await fetch("${DOCS_ORIGIN_PLACEHOLDER}/catalog");`,
         "  const text = await res.text();",
@@ -92,7 +96,7 @@ describe("docs-samples TypeScript runner", () => {
             product: "collie",
             check: "run",
             file: sampleRel,
-            origin: [3],
+            origin: [5],
           },
         ],
       }),
@@ -108,7 +112,6 @@ describe("docs-samples TypeScript runner", () => {
 
     const result = await runTypeScriptSample(sampleAbs, {
       origin,
-      workDir: join(dir, "work"),
       repoRoot,
     });
     expect(result.stdout.trim()).toBe("hello-proving-ground");
@@ -142,9 +145,101 @@ describe("docs-samples TypeScript runner", () => {
     await expect(
       runTypeScriptSample(sampleAbs, {
         origin,
-        workDir: join(dir, "work-fail"),
         repoRoot,
       }),
     ).rejects.toThrow(/AssertionError|exited with/);
+  });
+
+  test("executes Vitest snippets with passWithNoTests=false and without clobbering outer reports", async () => {
+    const dir = makeTempDir();
+    const junitPath = join(repoRoot, "target/junit/vitest.xml");
+    const caseLogPath = join(repoRoot, "target/case-logs/vitest.jsonl");
+    const hadJunit = existsSync(junitPath);
+    const hadCaseLog = existsSync(caseLogPath);
+    const beforeJunit = hadJunit ? readFileSync(junitPath, "utf8") : undefined;
+    const beforeCaseLog = hadCaseLog ? readFileSync(caseLogPath, "utf8") : undefined;
+
+    const snippetPath = join(dir, "line_58.ts");
+    writeFileSync(
+      snippetPath,
+      [
+        'import { expect as assertThat, test } from "vitest";',
+        'import { Collie } from "@goodfetch/collie";',
+        'test("runs a real vitest assertion", () => {',
+        "  assertThat(typeof Collie).toBe('function');",
+        `  assertThat("${DOCS_ORIGIN_PLACEHOLDER}").toContain("127.0.0.1");`,
+        "});",
+        "",
+      ].join("\n"),
+    );
+
+    const passed = await runTypeScriptSample(snippetPath, {
+      origin: "http://127.0.0.1:43210",
+      repoRoot,
+    });
+    expect(passed.stdout).toMatch(/1 passed/);
+    const afterJunit = existsSync(junitPath) ? readFileSync(junitPath, "utf8") : undefined;
+    const afterCaseLog = existsSync(caseLogPath) ? readFileSync(caseLogPath, "utf8") : undefined;
+    expect(afterJunit).toBe(beforeJunit);
+    expect(afterCaseLog).toBe(beforeCaseLog);
+
+    // Mutated assertion must actually fail (never vacuously exit 0).
+    writeFileSync(
+      snippetPath,
+      [
+        'import { expect as assertThat, test } from "vitest";',
+        'test("fails on mutated expectation", () => {',
+        "  assertThat(1).toBe(2);",
+        "});",
+        "",
+      ].join("\n"),
+    );
+    await expect(
+      runTypeScriptSample(snippetPath, {
+        origin: "http://127.0.0.1:43210",
+        repoRoot,
+      }),
+    ).rejects.toThrow(/exited with/);
+  });
+
+  test("strips ambient GOODFETCH_* env vars and never injects GOODFETCH_DOCS_ORIGIN", async () => {
+    const dir = makeTempDir();
+    const samplePath = join(dir, "check-env.ts");
+    writeFileSync(
+      samplePath,
+      [
+        "const gf = Object.fromEntries(",
+        '  Object.entries(process.env).filter(([k]) => k.startsWith("GOODFETCH_")),',
+        ");",
+        "console.log(JSON.stringify(gf));",
+        "",
+      ].join("\n"),
+    );
+    const prev = process.env["GOODFETCH_AMBIENT_LEAK"];
+    process.env["GOODFETCH_AMBIENT_LEAK"] = "must-be-stripped";
+    try {
+      const result = await runTypeScriptSample(samplePath, {
+        origin: "http://127.0.0.1:43210",
+        repoRoot,
+        env: { GOODFETCH_HOME: join(dir, "home") },
+      });
+      const seen: unknown = JSON.parse(result.stdout.trim());
+      expect(seen).toEqual({ GOODFETCH_HOME: join(dir, "home") });
+    } finally {
+      if (prev === undefined) {
+        delete process.env["GOODFETCH_AMBIENT_LEAK"];
+      } else {
+        process.env["GOODFETCH_AMBIENT_LEAK"] = prev;
+      }
+    }
+  });
+
+  test("materializeSample refuses online Proving ground origin", () => {
+    const dir = makeTempDir();
+    const bad = join(dir, "online.ts");
+    writeFileSync(bad, `export const url = "${DOCS_ONLINE_ORIGIN}/catalog";\n`);
+    expect(() => materializeSample(bad, join(dir, "out.ts"), "http://127.0.0.1:1")).toThrow(
+      /online origin/,
+    );
   });
 });

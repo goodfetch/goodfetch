@@ -1,14 +1,24 @@
 import { resolve } from "node:path";
 import { describe, expect, test } from "vitest";
-import { createTwoslashCheck, type TwoslashCodeNode } from "./twoslash-check.ts";
+import {
+  createTwoslashCheck,
+  parseTwoslashHovers,
+  type TwoslashCodeNode,
+} from "./twoslash-check.ts";
 
 const repoRoot = resolve(import.meta.dirname, "../..");
 const docsDir = "/site/docs";
 
-function tsNode(value: string, lang: "ts" | "tsx" = "ts", line = 10): TwoslashCodeNode {
+function tsNode(
+  value: string,
+  lang: "ts" | "tsx" = "ts",
+  line = 10,
+  meta?: string,
+): TwoslashCodeNode {
   return {
     type: "code",
     lang,
+    meta,
     value,
     position: { start: { line } },
   };
@@ -112,5 +122,63 @@ describe("twoslashCheck", () => {
 
     expect(tsx.data?.twoslashHovers?.some((hover) => hover.text.includes("string"))).toBe(true);
     expect(py.value).toBe("def f(): pass\n");
+  });
+
+  test("checks `{/* names: foxhound */}` blocks on a Collie page against Foxhound packages and strips meta", () => {
+    const node = tsNode(
+      ['import { Foxhound } from "@goodfetch/foxhound";', "export type F = Foxhound;"].join("\n"),
+      "ts",
+      15,
+      'title="Foxhound" goodfetch-names=foxhound',
+    );
+
+    plugin({ type: "root", children: [node] }, { path: `${docsDir}/collie/cross-product.md` });
+
+    expect(node.meta).toBe('title="Foxhound"');
+    const hovers = parseTwoslashHovers(node.data?.hProperties?.["data-twoslash-hovers"]);
+    expect(hovers.some((hover) => hover.text.includes("Foxhound"))).toBe(true);
+  });
+
+  test("checks `{/* names: collie */}` blocks on a Foxhound page against Collie packages and strips meta", () => {
+    const node = tsNode(
+      ['import { Collie } from "@goodfetch/collie";', "export type C = Collie;"].join("\n"),
+      "ts",
+      21,
+      "goodfetch-names=collie",
+    );
+
+    plugin({ type: "root", children: [node] }, { path: `${docsDir}/foxhound/cross-product.md` });
+
+    expect(node.meta).toBeNull();
+    const hovers = parseTwoslashHovers(node.data?.hProperties?.["data-twoslash-hovers"]);
+    expect(hovers.some((hover) => hover.text.includes("Collie"))).toBe(true);
+  });
+
+  test("parseTwoslashHovers deduplicates repeated hovers and rejects malformed payloads", () => {
+    const raw = JSON.stringify([
+      { text: "const x: string", target: "x", line: 0, character: 6, length: 1 },
+      { text: "const x: string", target: "x", line: 1, character: 0, length: 1 },
+      {
+        text: "function f(): void",
+        target: "f",
+        docs: "Runs f.",
+        line: 2,
+        character: 9,
+        length: 1,
+      },
+    ]);
+    expect(parseTwoslashHovers(raw)).toEqual([
+      { text: "const x: string", target: "x", line: 0, character: 6, length: 1 },
+      {
+        text: "function f(): void",
+        target: "f",
+        docs: "Runs f.",
+        line: 2,
+        character: 9,
+        length: 1,
+      },
+    ]);
+    expect(parseTwoslashHovers("not-json")).toEqual([]);
+    expect(parseTwoslashHovers(undefined)).toEqual([]);
   });
 });

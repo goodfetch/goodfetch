@@ -298,16 +298,14 @@ fn extract(root: &Path) -> Result<ExitCode> {
 
 /// One entry of the docs build's `language-check` list (docs pages and
 /// published package READMEs; ADR 0097, issue 150).
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct LanguageCheckEntry {
     page: String,
     rendering: String,
-    #[serde(default)]
-    line: usize,
     language: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct LanguageCheckList {
     samples: Vec<LanguageCheckEntry>,
 }
@@ -326,14 +324,13 @@ struct RunnerCountEntry {
 #[serde(untagged)]
 enum RunnerCountsFile {
     Many { counts: Vec<RunnerCountEntry> },
-    List(Vec<RunnerCountEntry>),
     One(RunnerCountEntry),
 }
 
 impl RunnerCountsFile {
     fn into_entries(self) -> Vec<RunnerCountEntry> {
         match self {
-            Self::Many { counts } | Self::List(counts) => counts,
+            Self::Many { counts } => counts,
             Self::One(entry) => vec![entry],
         }
     }
@@ -369,7 +366,6 @@ fn count_from_sources(
                 counted.push(LanguageCheckEntry {
                     page: source.path.clone(),
                     rendering: rendering.product.key().to_owned(),
-                    line: block.line,
                     language: block.language.clone(),
                 });
             }
@@ -379,13 +375,33 @@ fn count_from_sources(
 }
 
 /// Checks each runner count report against `manifest`, returning the number of
-/// runner entries checked.
+/// runner entries checked. When `runner_counts_paths` is non-empty, every
+/// `(runner, product)` with non-zero expected samples in `manifest` must appear
+/// in the supplied reports.
 fn check_runner_counts(
     manifest: &Manifest,
     runner_counts_paths: &[PathBuf],
     findings: &mut Vec<Finding>,
 ) -> Result<usize> {
+    if runner_counts_paths.is_empty() {
+        return Ok(0);
+    }
+    let mut expected_by_runner: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for sample in &manifest.samples {
+        let counts_for_runner = if sample.runner == "rustdoc" {
+            matches!(sample.check, Check::Run | Check::Static)
+        } else {
+            sample.check == Check::Run
+        };
+        if counts_for_runner {
+            *expected_by_runner
+                .entry((sample.runner.clone(), sample.product.clone()))
+                .or_default() += 1;
+        }
+    }
+
     let mut runner_checks = 0usize;
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     for path in runner_counts_paths {
         let raw =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -393,6 +409,7 @@ fn check_runner_counts(
             serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
         for entry in parsed.into_entries() {
             runner_checks += 1;
+            seen.insert((entry.runner.clone(), entry.product.clone()));
             let expected_count = manifest
                 .samples
                 .iter()
@@ -418,6 +435,17 @@ fn check_runner_counts(
                     ),
                 ));
             }
+        }
+    }
+    for ((runner, product), expected_count) in expected_by_runner {
+        if !seen.contains(&(runner.clone(), product.clone())) {
+            findings.push(Finding::new(
+                "docs-samples-runner-count",
+                format!("{runner}:{product}"),
+                format!(
+                    "{runner} ({product}) reported no count, but manifest.json expects {expected_count}"
+                ),
+            ));
         }
     }
     Ok(runner_checks)

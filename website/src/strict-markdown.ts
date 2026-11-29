@@ -6,20 +6,15 @@
 //   admonition, which Docusaurus 3.10 logs and prints as text. It runs among
 //   the `remarkPlugins`, after the admonitions plugin.
 
-import { createLanguageCheck, type MarkdownFile, type MarkdownNode } from "./language-check.ts";
+import {
+  createLanguageCheck,
+  visit,
+  where,
+  type MarkdownFile,
+  type MarkdownNode,
+} from "./language-check.ts";
 
 type Transformer = (tree: MarkdownNode, file: MarkdownFile) => void;
-
-function visit(node: MarkdownNode, each: (node: MarkdownNode) => void): void {
-  each(node);
-  for (const child of node.children ?? []) {
-    visit(child, each);
-  }
-}
-
-function where(file: MarkdownFile, node: MarkdownNode): string {
-  return `${file.path}:${node.position?.start.line ?? 0}`;
-}
 
 /** Throws on the first fenced block that names no language. */
 export function fenceLanguage(): Transformer {

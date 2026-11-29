@@ -51,14 +51,16 @@ export interface LanguageCheckController {
 
 const SAMPLE_LANGUAGES = new Set(["ts", "tsx", "python", "rust", "console"]);
 
-function visit(node: MarkdownNode, each: (node: MarkdownNode) => void): void {
+/** Walks a Markdown/MDX AST depth-first, calling `each` on every node. */
+export function visit(node: MarkdownNode, each: (node: MarkdownNode) => void): void {
   each(node);
   for (const child of node.children ?? []) {
     visit(child, each);
   }
 }
 
-function where(file: MarkdownFile, node: MarkdownNode): string {
+/** Formats a `path:line` diagnostic location for a Markdown AST node. */
+export function where(file: MarkdownFile, node: MarkdownNode): string {
   return `${file.path}:${node.position?.start.line ?? 0}`;
 }
 
@@ -181,7 +183,6 @@ export function createLanguageCheck(options: LanguageCheckOptions = {}): Languag
     });
     if (mapped !== undefined) {
       byFile.set(file.path, found);
-      write();
     }
   };
 

@@ -72,8 +72,6 @@ goodfetch-foxhound = { path = ".", features = ["executable", "test-util"] }
 connection-library = { path = "tests/libraries/connection-library" }
 goodfetch-test-client.workspace = true
 goodfetch-runtime.workspace = true
-# The MCP docs-samples runner drives `goodfetch-foxhound mcp` over stdio (ADR 0068).
-rmcp = { workspace = true, features = ["client", "transport-async-rw", "transport-child-process"] }
 goodfetch-test-support.workspace = true
 # The case log a Rust test of a Client conformance case writes
 # (tests/it/sdk/catalog.rs; ADR 0069).

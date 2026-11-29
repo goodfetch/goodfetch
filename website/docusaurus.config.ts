@@ -33,6 +33,15 @@ const languageCheck = createLanguageCheck({
 });
 const twoslashCheck = createTwoslashCheck({ docsDir, repoRoot });
 
+function languageCheckWritePlugin() {
+  return {
+    name: "goodfetch-language-check",
+    postBuild(): void {
+      languageCheck.write();
+    },
+  };
+}
+
 const config: Config = {
   title: "Goodfetch",
   tagline: "Browser automation and crawling that run on your machine",
@@ -49,6 +58,7 @@ const config: Config = {
   i18n: { defaultLocale: "en", locales: ["en"] },
   plugins: [
     llmsPlugin,
+    languageCheckWritePlugin,
     [
       "@docusaurus/plugin-content-docs",
       {

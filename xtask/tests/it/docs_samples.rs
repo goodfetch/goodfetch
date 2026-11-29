@@ -508,9 +508,15 @@ fn check_fails_when_a_runner_count_differs_from_manifest() {
     std::fs::write(
         &runner_counts,
         serde_json::to_string_pretty(&json!({
-            "runner": "vitest",
-            "product": "collie",
-            "count": 99
+            "counts": [
+                {"runner": "vitest", "product": "collie", "count": 99},
+                {"runner": "vitest", "product": "foxhound", "count": 1},
+                {"runner": "pytest", "product": "collie", "count": 2},
+                {"runner": "rustdoc", "product": "collie", "count": 1},
+                {"runner": "rustdoc", "product": "foxhound", "count": 1},
+                {"runner": "trycmd", "product": "collie", "count": 1},
+                {"runner": "rmcp", "product": "collie", "count": 1},
+            ]
         }))
         .unwrap(),
     )
@@ -526,5 +532,41 @@ fn check_fails_when_a_runner_count_differs_from_manifest() {
     assert_eq!(
         outcome.findings(),
         vec![finding("docs-samples-runner-count", "vitest:collie")]
+    );
+}
+
+#[test]
+fn check_fails_when_a_runner_with_samples_is_missing_from_runner_counts() {
+    let workspace = Workspace::from_fixture("docs-samples");
+    let extract = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(extract.code, 0, "{}", extract.stdout);
+
+    let runner_counts = workspace.path().join("target/runner-counts.json");
+    std::fs::write(
+        &runner_counts,
+        serde_json::to_string_pretty(&json!({
+            "counts": [
+                {"runner": "vitest", "product": "collie", "count": 2},
+                {"runner": "vitest", "product": "foxhound", "count": 1},
+                {"runner": "pytest", "product": "collie", "count": 2},
+                {"runner": "rustdoc", "product": "collie", "count": 1},
+                {"runner": "rustdoc", "product": "foxhound", "count": 1},
+                {"runner": "trycmd", "product": "collie", "count": 1},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let outcome = workspace.xtask(&[
+        "docs-samples",
+        "check",
+        "--runner-counts",
+        runner_counts.to_str().unwrap(),
+    ]);
+    assert_eq!(outcome.code, 1);
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("docs-samples-runner-count", "rmcp:collie")]
     );
 }

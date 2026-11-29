@@ -1,9 +1,10 @@
 //! Shared Rust helpers for running extracted docs code samples (`trycmd`
-//! console blocks and `rmcp` MCP request/answer pairs) against a local Proving
-//! ground and writing runner case-count reports (ADRs 0068 and 0097).
+//! console blocks, `rmcp` MCP request/answer pairs, and `rustdoc` fixtures)
+//! against a local Proving ground and writing runner case-count reports
+//! (ADRs 0068, 0070 and 0097).
 #![expect(
     clippy::disallowed_methods,
-    reason = "synchronous test-support helper reading manifest files and running CLI commands in temp folders"
+    reason = "synchronous test-support helper reading manifest files and running CLI/MCP commands in temp folders"
 )]
 
 use std::collections::BTreeMap;
@@ -13,6 +14,15 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod mcp;
+mod suites;
+
+pub use mcp::{json_matches_expected, play_mcp_pair, play_mcp_requests, read_mcp_pair};
+pub use suites::{
+    run_rmcp_docs_samples, run_rustdoc_proving_ground_fixture, run_rustdoc_wrong_import_fixture,
+    run_trycmd_docs_samples,
+};
+
 /// Placeholder written by `xtask docs-samples extract` in place of the online
 /// Proving ground origin.
 pub const DOCS_ORIGIN_PLACEHOLDER: &str = "__GOODFETCH_DOCS_ORIGIN__";
@@ -20,6 +30,151 @@ pub const DOCS_ORIGIN_PLACEHOLDER: &str = "__GOODFETCH_DOCS_ORIGIN__";
 /// Online Proving ground origin that no extracted or materialized sample may
 /// ever reach.
 pub const DOCS_ONLINE_ORIGIN: &str = "https://proving-ground.goodfetch.dev";
+
+/// Details of a `.trycmd` command that exited with an unexpected status code.
+#[derive(Debug)]
+pub struct TrycmdExitFailure {
+    /// Source `.trycmd` file.
+    pub source_path: PathBuf,
+    /// Zero-based step index.
+    pub step: usize,
+    /// Program name.
+    pub program: String,
+    /// Expected exit status.
+    pub expected: i32,
+    /// Actual exit status.
+    pub actual: i32,
+    /// Captured stdout.
+    pub stdout: String,
+    /// Captured stderr.
+    pub stderr: String,
+}
+
+/// Details of a `.trycmd` stdout or stderr output mismatch.
+#[derive(Debug)]
+pub struct TrycmdOutputMismatch {
+    /// Source `.trycmd` file.
+    pub source_path: PathBuf,
+    /// Zero-based step index.
+    pub step: usize,
+    /// Program name.
+    pub program: String,
+    /// Expected output text.
+    pub expected: String,
+    /// Actual output text.
+    pub actual: String,
+    /// Captured stderr (populated for stdout mismatches).
+    pub stderr: String,
+}
+
+/// Typed errors returned by the docs-samples helpers (STYLE.md).
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DocsSamplesError {
+    /// Reading, writing, or creating a file or directory failed.
+    #[error("I/O error while {context} `{}`: {source}", path.display())]
+    Io {
+        /// Short operation label (`reading`, `writing`, `creating`).
+        context: &'static str,
+        /// Path involved.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Parsing a manifest or MCP pair JSON file failed.
+    #[error("invalid JSON in `{}`: {source}", path.display())]
+    Json {
+        /// Path of the JSON file.
+        path: PathBuf,
+        /// Underlying JSON parse error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// Serializing JSON failed.
+    #[error("JSON serialization failed: {0}")]
+    Serialize(#[from] serde_json::Error),
+    /// A materialized sample still referenced the online Proving ground origin.
+    #[error("{}: still contains online origin {DOCS_ONLINE_ORIGIN}", path.display())]
+    OnlineOrigin {
+        /// Source sample path.
+        path: PathBuf,
+    },
+    /// A `.trycmd` block had malformed command or exit-status syntax.
+    #[error("invalid trycmd syntax: {message}")]
+    TrycmdParse {
+        /// Human-readable parse error.
+        message: String,
+    },
+    /// Spawning a command step failed.
+    #[error("step {step} (`{program}`): failed to spawn: {source}")]
+    Spawn {
+        /// Zero-based step index.
+        step: usize,
+        /// Program name.
+        program: String,
+        /// Underlying spawn error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A `.trycmd` command exited with an unexpected status code.
+    #[error(
+        "{} step {} (`{}`): expected exit {} but got {}\nstdout:\n{}\nstderr:\n{}",
+        .0.source_path.display(),
+        .0.step,
+        .0.program,
+        .0.expected,
+        .0.actual,
+        .0.stdout,
+        .0.stderr
+    )]
+    ExitStatus(Box<TrycmdExitFailure>),
+    /// A `.trycmd` command's stdout did not match its expected output.
+    #[error(
+        "{} step {} (`{}`): stdout mismatch\nexpected:\n{}\nactual:\n{}\nstderr:\n{}",
+        .0.source_path.display(),
+        .0.step,
+        .0.program,
+        .0.expected,
+        .0.actual,
+        .0.stderr
+    )]
+    StdoutMismatch(Box<TrycmdOutputMismatch>),
+    /// A `.trycmd` command's stderr did not match its expected output.
+    #[error(
+        "{} step {} (`{}`): stderr mismatch\nexpected:\n{}\nactual:\n{}",
+        .0.source_path.display(),
+        .0.step,
+        .0.program,
+        .0.expected,
+        .0.actual
+    )]
+    StderrMismatch(Box<TrycmdOutputMismatch>),
+    /// Playing an MCP request/answer pair failed.
+    #[error("MCP docs sample failure: {message}")]
+    Mcp {
+        /// Failure detail.
+        message: String,
+    },
+    /// Child stdout emitted non-JSON-RPC bytes during an MCP session.
+    #[error("MCP stdout framing violation: {message}")]
+    StrictStdoutViolation {
+        /// Offending line and child stderr.
+        message: String,
+    },
+    /// Starting or configuring the Proving ground / Daemon / browser cache failed.
+    #[error("test environment setup failed: {message}")]
+    Setup {
+        /// Failure detail.
+        message: String,
+    },
+    /// One or more extracted samples failed in a batch run.
+    #[error("one or more docs samples failed:\n{details}")]
+    BatchFailed {
+        /// Combined per-sample diagnostics.
+        details: String,
+    },
+}
 
 /// Parsed `target/docs-samples/manifest.json`.
 #[derive(Debug, Clone, Deserialize)]
@@ -88,6 +243,9 @@ pub struct TrycmdStep {
     /// Expected stdout lines (`...` matches zero or more lines; `[..]` matches
     /// any substring within a line).
     pub expected_stdout: Vec<String>,
+    /// Expected stderr lines when specified (`None` means stderr must be empty
+    /// when `exit_code == 0`).
+    pub expected_stderr: Option<Vec<String>>,
 }
 
 /// Parsed MCP request/answer pair from `target/docs-samples/mcp/`.
@@ -102,11 +260,17 @@ pub struct McpPair {
 /// Reads `manifest.json` from `path`.
 ///
 /// # Errors
-/// Returns an error string when the file cannot be read or parsed.
-pub fn read_manifest(path: &Path) -> Result<Manifest, String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|err| format!("reading {}: {err}", path.display()))?;
-    serde_json::from_str(&raw).map_err(|err| format!("parsing {}: {err}", path.display()))
+/// Returns [`DocsSamplesError`] when the file cannot be read or parsed.
+pub fn read_manifest(path: &Path) -> Result<Manifest, DocsSamplesError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| DocsSamplesError::Io {
+        context: "reading",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    serde_json::from_str(&raw).map_err(|source| DocsSamplesError::Json {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Selects manifest entries for `runner`, `product`, and `check`.
@@ -130,52 +294,71 @@ pub fn select_samples<'a>(
 /// `origin`, failing if the online origin still appears.
 ///
 /// # Errors
-/// Returns an error string if the file cannot be read/written or still contains
-/// the online Proving ground origin.
-pub fn materialize_sample(source: &Path, target: &Path, origin: &str) -> Result<String, String> {
-    let raw = std::fs::read_to_string(source)
-        .map_err(|err| format!("reading {}: {err}", source.display()))?;
+/// Returns [`DocsSamplesError`] if the file cannot be read/written or still
+/// contains the online Proving ground origin.
+pub fn materialize_sample(
+    source: &Path,
+    target: &Path,
+    origin: &str,
+) -> Result<String, DocsSamplesError> {
+    let raw = std::fs::read_to_string(source).map_err(|source_err| DocsSamplesError::Io {
+        context: "reading",
+        path: source.to_path_buf(),
+        source: source_err,
+    })?;
     let substituted = raw.replace(DOCS_ORIGIN_PLACEHOLDER, origin);
     if substituted.contains(DOCS_ONLINE_ORIGIN) {
-        return Err(format!(
-            "{}: still contains online origin {DOCS_ONLINE_ORIGIN}",
-            source.display()
-        ));
+        return Err(DocsSamplesError::OnlineOrigin {
+            path: source.to_path_buf(),
+        });
     }
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("creating {}: {err}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|source_err| DocsSamplesError::Io {
+            context: "creating",
+            path: parent.to_path_buf(),
+            source: source_err,
+        })?;
     }
-    std::fs::write(target, &substituted)
-        .map_err(|err| format!("writing {}: {err}", target.display()))?;
+    std::fs::write(target, &substituted).map_err(|source_err| DocsSamplesError::Io {
+        context: "writing",
+        path: target.to_path_buf(),
+        source: source_err,
+    })?;
     Ok(substituted)
 }
 
 /// Writes a runner case-count JSON file for `xtask docs-samples check`.
 ///
 /// # Errors
-/// Returns an error string if the file cannot be written.
-pub fn write_runner_count(path: &Path, report: &RunnerCountReport) -> Result<(), String> {
+/// Returns [`DocsSamplesError`] if the file cannot be serialized or written.
+pub fn write_runner_count(path: &Path, report: &RunnerCountReport) -> Result<(), DocsSamplesError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("creating {}: {err}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|source| DocsSamplesError::Io {
+            context: "creating",
+            path: parent.to_path_buf(),
+            source,
+        })?;
     }
-    let body = serde_json::to_string_pretty(report)
-        .map_err(|err| format!("serializing runner count: {err}"))?;
-    std::fs::write(path, format!("{body}\n"))
-        .map_err(|err| format!("writing {}: {err}", path.display()))
+    let body = serde_json::to_string_pretty(report)?;
+    std::fs::write(path, format!("{body}\n")).map_err(|source| DocsSamplesError::Io {
+        context: "writing",
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Parses a `.trycmd` Markdown file containing one or more ` ```console `
-/// sessions (`$ <cmd>`, optional `? <code>`, and expected stdout lines).
+/// sessions (`$ <cmd>`, optional `? <code>`, optional `? stderr`, and expected
+/// output lines).
 ///
 /// # Errors
-/// Returns an error string when a `$ ` line has no program name or an invalid
-/// `? <code>` exit status.
-pub fn parse_trycmd(contents: &str) -> Result<Vec<TrycmdStep>, String> {
+/// Returns [`DocsSamplesError::TrycmdParse`] when a `$ ` line has no program
+/// name, has invalid shell quoting, or has an invalid `? <code>` exit status.
+pub fn parse_trycmd(contents: &str) -> Result<Vec<TrycmdStep>, DocsSamplesError> {
     let mut steps = Vec::new();
     let mut in_console = false;
     let mut current: Option<TrycmdStep> = None;
+    let mut in_stderr = false;
 
     for line in contents.lines() {
         let trimmed = line.trim();
@@ -190,32 +373,51 @@ pub fn parse_trycmd(contents: &str) -> Result<Vec<TrycmdStep>, String> {
                 steps.push(step);
             }
             in_console = false;
+            in_stderr = false;
             continue;
         }
         if let Some(cmd) = line.strip_prefix("$ ") {
             if let Some(step) = current.take() {
                 steps.push(step);
             }
-            let words = split_shell_words(cmd);
+            in_stderr = false;
+            let words = split_shell_words(cmd)?;
             let Some((program, args)) = words.split_first() else {
-                return Err("empty `$ ` command in trycmd block".to_owned());
+                return Err(DocsSamplesError::TrycmdParse {
+                    message: "empty `$ ` command in trycmd block".to_owned(),
+                });
             };
             current = Some(TrycmdStep {
                 program: program.clone(),
                 args: args.to_vec(),
                 exit_code: 0,
                 expected_stdout: Vec::new(),
+                expected_stderr: None,
             });
+        } else if line == "? stderr" {
+            if let Some(step) = current.as_mut() {
+                step.expected_stderr = Some(Vec::new());
+                in_stderr = true;
+            }
         } else if let Some(code_str) = line.strip_prefix("? ") {
-            let code = code_str
-                .trim()
-                .parse::<i32>()
-                .map_err(|err| format!("invalid exit code `{code_str}`: {err}"))?;
+            let code =
+                code_str
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|err| DocsSamplesError::TrycmdParse {
+                        message: format!("invalid exit code `{code_str}`: {err}"),
+                    })?;
             if let Some(step) = current.as_mut() {
                 step.exit_code = code;
             }
         } else if let Some(step) = current.as_mut() {
-            step.expected_stdout.push(line.to_owned());
+            if in_stderr {
+                if let Some(stderr_lines) = step.expected_stderr.as_mut() {
+                    stderr_lines.push(line.to_owned());
+                }
+            } else {
+                step.expected_stdout.push(line.to_owned());
+            }
         }
     }
     if let Some(step) = current.take() {
@@ -224,26 +426,70 @@ pub fn parse_trycmd(contents: &str) -> Result<Vec<TrycmdStep>, String> {
     Ok(steps)
 }
 
-fn split_shell_words(input: &str) -> Vec<String> {
+/// Splits a shell command line into words, preserving empty quoted arguments
+/// (`""` / `''`) and supporting backslash escapes outside single quotes.
+fn split_shell_words(input: &str) -> Result<Vec<String>, DocsSamplesError> {
     let mut words = Vec::new();
     let mut current = String::new();
+    let mut has_token = false;
     let mut quote: Option<char> = None;
-    for ch in input.chars() {
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
         match (quote, ch) {
-            (Some(q), c) if c == q => quote = None,
-            (None, '"' | '\'') => quote = Some(ch),
+            (Some('\''), '\'') | (Some('"'), '"') => {
+                quote = None;
+                has_token = true;
+            }
+            (Some('"'), '\\') => {
+                match chars.peek().copied() {
+                    Some(escaped @ ('"' | '\\' | '$' | '`')) => {
+                        chars.next();
+                        current.push(escaped);
+                    }
+                    Some(_) => current.push('\\'),
+                    None => {
+                        return Err(DocsSamplesError::TrycmdParse {
+                            message: "trailing backslash inside double-quoted argument".to_owned(),
+                        });
+                    }
+                }
+                has_token = true;
+            }
+            (None, '"' | '\'') => {
+                quote = Some(ch);
+                has_token = true;
+            }
+            (None, '\\') => {
+                let Some(escaped) = chars.next() else {
+                    return Err(DocsSamplesError::TrycmdParse {
+                        message: "trailing backslash in command line".to_owned(),
+                    });
+                };
+                current.push(escaped);
+                has_token = true;
+            }
             (None, c) if c.is_whitespace() => {
-                if !current.is_empty() {
+                if has_token {
                     words.push(std::mem::take(&mut current));
+                    has_token = false;
                 }
             }
-            (_, c) => current.push(c),
+            (_, c) => {
+                current.push(c);
+                has_token = true;
+            }
         }
     }
-    if !current.is_empty() {
+    if let Some(open) = quote {
+        return Err(DocsSamplesError::TrycmdParse {
+            message: format!("unclosed `{open}` quote in command line"),
+        });
+    }
+    if has_token {
         words.push(current);
     }
-    words
+    Ok(words)
 }
 
 /// Checks whether a single actual line matches a trycmd expected line with
@@ -272,40 +518,49 @@ pub fn line_matches_trycmd(expected: &str, actual: &str) -> bool {
     remaining.ends_with(last)
 }
 
-/// Checks whether `actual` stdout matches `expected` trycmd lines (`...`
-/// matches zero or more lines, `[..]` matches any substring within a line).
+/// Checks whether `actual` output matches `expected` trycmd lines (`...`
+/// matches zero or more lines; `[..]` matches any substring within a line) in
+/// O(m * n) time via dynamic programming.
 #[must_use]
 pub fn output_matches_trycmd(expected: &[String], actual: &str) -> bool {
     let actual_lines: Vec<&str> = actual.lines().collect();
-    match_lines(expected, &actual_lines)
-}
+    let n = actual_lines.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
 
-fn match_lines(expected: &[String], actual: &[&str]) -> bool {
-    match (expected.first(), actual.first()) {
-        (None, None) => true,
-        (Some(pat), _) if pat == "..." => {
-            match_lines(&expected[1..], actual)
-                || (!actual.is_empty() && match_lines(expected, &actual[1..]))
+    for pat in expected {
+        let mut next = vec![false; n + 1];
+        if pat == "..." {
+            next[0] = dp[0];
+            for j in 1..=n {
+                next[j] = dp[j] || next[j - 1];
+            }
+        } else {
+            for j in 1..=n {
+                if dp[j - 1] && line_matches_trycmd(pat, actual_lines[j - 1]) {
+                    next[j] = true;
+                }
+            }
         }
-        (Some(pat), Some(line)) => {
-            line_matches_trycmd(pat, line) && match_lines(&expected[1..], &actual[1..])
-        }
-        _ => false,
+        dp = next;
     }
+    dp[n]
 }
 
-/// Runs one materialized `.trycmd` file, resolving command names in `binaries`
-/// (e.g. `"goodfetch-collie"` -> executable path) and passing `env`.
+/// Runs one materialized `.trycmd` file with a cleared environment (only `env`
+/// is passed; no ambient host `GOODFETCH_*` variables or `GOODFETCH_DOCS_ORIGIN`
+/// leak into the child), resolving command names in `binaries`.
 ///
 /// # Errors
-/// Returns an error describing any command, exit-code, or output mismatch.
+/// Returns [`DocsSamplesError`] describing any parse, spawn, exit-code, stdout,
+/// or stderr mismatch.
 pub fn run_trycmd_file(
     source: &Path,
     work_dir: &Path,
     origin: &str,
     binaries: &BTreeMap<String, PathBuf>,
     env: &[(String, String)],
-) -> Result<(), String> {
+) -> Result<(), DocsSamplesError> {
     let name = source
         .file_name()
         .and_then(|n| n.to_str())
@@ -319,140 +574,73 @@ pub fn run_trycmd_file(
             .cloned()
             .unwrap_or_else(|| PathBuf::from(&step.program));
         let mut cmd = Command::new(&program_path);
-        cmd.args(&step.args)
-            .current_dir(work_dir)
-            .env("GOODFETCH_DOCS_ORIGIN", origin);
+        cmd.env_clear().args(&step.args).current_dir(work_dir);
         for (key, value) in env {
             cmd.env(key, value);
         }
-        let output = cmd
-            .output()
-            .map_err(|err| format!("step {idx} (`{}`): failed to spawn: {err}", step.program))?;
+        let output = cmd.output().map_err(|err| DocsSamplesError::Spawn {
+            step: idx,
+            program: step.program.clone(),
+            source: err,
+        })?;
         let status = output.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         if status != step.exit_code {
-            return Err(format!(
-                "{} step {idx} (`{}`): expected exit {} but got {status}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-                source.display(),
-                step.program,
-                step.exit_code
-            ));
+            return Err(DocsSamplesError::ExitStatus(Box::new(TrycmdExitFailure {
+                source_path: source.to_path_buf(),
+                step: idx,
+                program: step.program.clone(),
+                expected: step.exit_code,
+                actual: status,
+                stdout,
+                stderr,
+            })));
         }
         if !output_matches_trycmd(&step.expected_stdout, &stdout) {
-            return Err(format!(
-                "{} step {idx} (`{}`): stdout mismatch\nexpected:\n{}\nactual:\n{stdout}",
-                source.display(),
-                step.program,
-                step.expected_stdout.join("\n")
-            ));
+            return Err(DocsSamplesError::StdoutMismatch(Box::new(
+                TrycmdOutputMismatch {
+                    source_path: source.to_path_buf(),
+                    step: idx,
+                    program: step.program.clone(),
+                    expected: step.expected_stdout.join("\n"),
+                    actual: stdout,
+                    stderr,
+                },
+            )));
+        }
+        match &step.expected_stderr {
+            Some(expected_err) => {
+                if !output_matches_trycmd(expected_err, &stderr) {
+                    return Err(DocsSamplesError::StderrMismatch(Box::new(
+                        TrycmdOutputMismatch {
+                            source_path: source.to_path_buf(),
+                            step: idx,
+                            program: step.program.clone(),
+                            expected: expected_err.join("\n"),
+                            actual: stderr,
+                            stderr: String::new(),
+                        },
+                    )));
+                }
+            }
+            None if step.exit_code == 0 && !stderr.is_empty() => {
+                return Err(DocsSamplesError::StderrMismatch(Box::new(
+                    TrycmdOutputMismatch {
+                        source_path: source.to_path_buf(),
+                        step: idx,
+                        program: step.program.clone(),
+                        expected: String::new(),
+                        actual: stderr,
+                        stderr: String::new(),
+                    },
+                )));
+            }
+            None => {}
         }
     }
     Ok(())
 }
 
-/// Reads and materializes one MCP request/answer pair JSON file.
-///
-/// # Errors
-/// Returns an error string if the file cannot be read, contains the online
-/// origin, or fails JSON parsing.
-pub fn read_mcp_pair(source: &Path, work_dir: &Path, origin: &str) -> Result<McpPair, String> {
-    let name = source
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("pair.json");
-    let target = work_dir.join(name);
-    let contents = materialize_sample(source, &target, origin)?;
-    serde_json::from_str(&contents).map_err(|err| format!("parsing {}: {err}", source.display()))
-}
-
-/// Checks whether `actual` JSON matches every field specified in `expected`
-/// (objects match by subset of keys; arrays and scalars match exactly).
-#[must_use]
-pub fn json_matches_expected(expected: &Value, actual: &Value) -> bool {
-    match (expected, actual) {
-        (Value::Object(exp_map), Value::Object(act_map)) => exp_map.iter().all(|(k, v)| {
-            act_map
-                .get(k)
-                .is_some_and(|act_v| json_matches_expected(v, act_v))
-        }),
-        (Value::Array(exp_arr), Value::Array(act_arr)) => {
-            exp_arr.len() == act_arr.len()
-                && exp_arr
-                    .iter()
-                    .zip(act_arr.iter())
-                    .all(|(e, a)| json_matches_expected(e, a))
-        }
-        _ => expected == actual,
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn trycmd_runner_substitutes_origin_matches_wildcards_and_fails_on_changed_output() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("sample.trycmd");
-        std::fs::write(
-            &source,
-            "```console\n$ echo __GOODFETCH_DOCS_ORIGIN__/catalog\nhttp://127.0.0.1:[..]/catalog\n```\n",
-        )
-        .unwrap();
-
-        let work = dir.path().join("work");
-        std::fs::create_dir_all(&work).unwrap();
-        let bins = BTreeMap::new();
-        run_trycmd_file(&source, &work, "http://127.0.0.1:43210", &bins, &[])
-            .expect("matching trycmd sample should pass");
-
-        // Mutate expected output so the runner fails when output changes.
-        std::fs::write(
-            &source,
-            "```console\n$ echo __GOODFETCH_DOCS_ORIGIN__/catalog\nhttp://127.0.0.1:[..]/wrong\n```\n",
-        )
-        .unwrap();
-        let err = run_trycmd_file(&source, &work, "http://127.0.0.1:43210", &bins, &[])
-            .expect_err("changed trycmd output must fail");
-        assert!(err.contains("stdout mismatch"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn materialize_sample_refuses_online_origin() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("bad.trycmd");
-        std::fs::write(
-            &source,
-            "$ collie fetch https://proving-ground.goodfetch.dev/x\n",
-        )
-        .unwrap();
-
-        let err = materialize_sample(
-            &source,
-            &dir.path().join("out.trycmd"),
-            "http://127.0.0.1:1",
-        )
-        .expect_err("online origin must be refused");
-        assert!(err.contains("online origin"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn mcp_pair_matching_passes_subset_and_fails_on_changed_answer() {
-        let expected = json!({ "result": { "content": [{ "type": "text", "text": "ok" }] } });
-        let actual_ok = json!({
-            "result": {
-                "content": [{ "type": "text", "text": "ok" }],
-                "isError": false
-            }
-        });
-        let actual_bad = json!({
-            "result": {
-                "content": [{ "type": "text", "text": "changed" }]
-            }
-        });
-        assert!(json_matches_expected(&expected, &actual_ok));
-        assert!(!json_matches_expected(&expected, &actual_bad));
-    }
-}
+mod tests;

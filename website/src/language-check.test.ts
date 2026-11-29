@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
@@ -99,6 +99,11 @@ describe("languageCheck", () => {
       },
       { path: "/site/docs/collie/reference/api.md" },
     );
+
+    // The remark plugin accumulates entries without writing synchronously on every file;
+    // the build flushes once via `write()`.
+    expect(existsSync(outputPath)).toBe(false);
+    check.write();
 
     const written: unknown = JSON.parse(readFileSync(outputPath, "utf8"));
     expect(written).toEqual({

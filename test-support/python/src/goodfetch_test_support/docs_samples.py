@@ -14,6 +14,15 @@ if TYPE_CHECKING:
 
 DOCS_ORIGIN_PLACEHOLDER = "__GOODFETCH_DOCS_ORIGIN__"
 DOCS_ONLINE_ORIGIN = "https://proving-ground.goodfetch.dev"
+DOCS_PROVING_GROUND_HOST = "search.test"
+
+
+def proving_ground_docs_origin(address: str) -> str:
+    """Returns the local Proving ground origin reachable via ``reaching()``."""
+    _, sep, port = address.rpartition(":")
+    suffix = f":{port}" if sep else ""
+    return f"http://{DOCS_PROVING_GROUND_HOST}{suffix}"
+
 
 DocsSampleProduct = Literal["collie", "foxhound"]
 DocsSampleCheck = Literal["run", "static", "listed"]
@@ -132,7 +141,7 @@ def lint_python_samples(paths: list[Path], *, cwd: Path) -> None:
             "ruff",
             "check",
             "--no-fix",
-            "--ignore=D100,T201,INP001,S101",
+            "--ignore=D100,D103,T201,INP001,S101",
             *(str(p) for p in paths),
         ],
         cwd=cwd,
@@ -180,14 +189,33 @@ def run_python_sample(
     """
     target_path = work_dir / source_path.name
     content = materialize_sample(source_path, target_path, origin)
-    run_env = dict(os.environ)
+    # Strip ambient GOODFETCH_* variables from the host/harness environment so
+    # SDKs and executables only see the allowlisted deployment variables passed
+    # in `env` (ADR 0034, ADR 0059); `__GOODFETCH_DOCS_ORIGIN__` is already
+    # substituted into the materialized file.
+    run_env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("GOODFETCH_")
+    }
     if env is not None:
         run_env.update(env)
-    run_env["GOODFETCH_DOCS_ORIGIN"] = origin
 
     is_pytest_sample = "def test_" in content or "async def test_" in content
     if is_pytest_sample and 'if __name__ == "__main__":' not in content:
-        cmd = [sys.executable, "-m", "pytest", "-q", str(target_path)]
+        # Clear pyproject.toml's addopts so nested pytest never overwrites the
+        # outer session's target/junit/pytest.xml or target/case-logs/pytest.jsonl.
+        cmd = [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:langsmith_plugin",
+            str(target_path),
+        ]
     else:
         cmd = [sys.executable, str(target_path)]
 

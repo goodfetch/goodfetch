@@ -59,7 +59,10 @@ wall_state = ["sync"]
 walls = ["blocks", "browser_run", "cdp", "interception", "page_owner", "page_reads", "proxy", "trace", "wall_state"]
 
 # The other crates only some top-level modules may name (ADR 0146): the CDP
-# crate is the CDP module's alone.
+# crate is the CDP module's alone in production `src/` code. `benches/`,
+# `tests/`, `examples/`, and `#[cfg(test)]` items are exempt (#3959) so
+# benches and test harnesses can drive a fake browser end below `Page`
+# without adding test-only seams to production code.
 [crates]
 goodfetch_cdp = ["cdp"]
 

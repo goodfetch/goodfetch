@@ -358,6 +358,7 @@ fn the_bundle_holds_each_commands_json_output() {
             "doctor": { "$ref": "#/$defs/DoctorReport" },
             "init": { "$ref": "#/$defs/InitResult" },
             "init.deploy": { "$ref": "#/$defs/InitDeployResult" },
+            "plugin.test": { "$ref": "#/$defs/ResultDocument" },
             "recipe.digest": { "$ref": "#/$defs/RecipeDigestOutput" },
             "runs.adopt": { "$ref": "#/$defs/RunsAdoptOutput" },
             "runs.reindex": { "$ref": "#/$defs/RunsReindexOutput" },
@@ -609,6 +610,25 @@ fn the_bundle_holds_the_block_cause_type_with_every_cause() {
             "rate_limit"
         ]
     );
+}
+
+#[test]
+fn the_bundle_holds_every_products_notification_events() {
+    let emitted = emit();
+
+    let values: Vec<&str> = emitted.bundle["$defs"]["NotificationEvent"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value["const"].as_str().unwrap())
+        .collect();
+    assert!(values.contains(&"run_failed"), "Collie event missing");
+    assert!(values.contains(&"sink_failed"), "Foxhound event missing");
+    assert!(
+        values.contains(&"records_changed"),
+        "Foxhound event missing"
+    );
+    assert_eq!(values.len(), 25);
 }
 
 /// The types a crawl's `run.progress` value holds, which only Foxhound's

@@ -569,10 +569,13 @@ fn request_lines(traffic: Traffic, logs: Logs, carriage: Carriage) -> Vec<u8> {
         id += 1;
         id
     };
+    // Trace context `_meta` carried in `params` so E1 (benchmark B3) measures
+    // engine-side `_meta` decoding alongside params decoding (ADR 0132, ADR 0140, issue 3406).
+    let trace_meta = r#""_meta":{"traceparent":"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01","tracestate":"vendor=value"}"#;
     for _ in 0..traffic.small {
         lines.extend_from_slice(
             format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"engine.info\",\"params\":{{}}}}\n",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"engine.info\",\"params\":{{{trace_meta}}}}}\n",
                 next()
             )
             .as_bytes(),
@@ -582,7 +585,7 @@ fn request_lines(traffic: Traffic, logs: Logs, carriage: Carriage) -> Vec<u8> {
     for _ in 0..traffic.large {
         lines.extend_from_slice(
             format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"route.fulfill\",\"params\":{{\"route_id\":\"route-1\",\"status\":200,\"body\":\"{body}\"}}}}\n",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"route.fulfill\",\"params\":{{\"route_id\":\"route-1\",\"status\":200,\"body\":\"{body}\",{trace_meta}}}}}\n",
                 next()
             )
             .as_bytes(),
@@ -591,7 +594,7 @@ fn request_lines(traffic: Traffic, logs: Logs, carriage: Carriage) -> Vec<u8> {
     for _ in 0..traffic.plugin {
         lines.extend_from_slice(
             format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"plugin.call\",\"params\":{{\"attempt\":1}}}}\n",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"plugin.call\",\"params\":{{\"attempt\":1,{trace_meta}}}}}\n",
                 next()
             )
             .as_bytes(),

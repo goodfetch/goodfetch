@@ -874,6 +874,17 @@
       ]
     },
     {
+      "id": "command:plugin.test",
+      "kind": "command",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:plugin.update",
       "kind": "command",
       "area": 7,
@@ -2045,6 +2056,26 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:fetch_backend_unavailable",
+      "kind": "error",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:fetch_handler_failed",
+      "kind": "error",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },
@@ -3435,6 +3466,17 @@
     },
     {
       "id": "error:secret_input_refused",
+      "kind": "error",
+      "area": 4,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:secret_provider_not_shared",
       "kind": "error",
       "area": 4,
       "milestone": null,
@@ -6434,6 +6476,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "plugin-kind:fetch",
+      "kind": "plugin-kind",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },
@@ -11769,6 +11821,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:fetch.backend",
+      "kind": "setting",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },

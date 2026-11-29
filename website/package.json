@@ -18,6 +18,8 @@
     "@docusaurus/theme-classic": "3.10.2",
     "@docusaurus/types": "3.10.2",
     "@easyops-cn/docusaurus-search-local": "0.55.3",
+    "@goodfetch/collie": "workspace:*",
+    "@goodfetch/foxhound": "workspace:*",
     "@goodfetch/test-support": "workspace:*",
     "@mdx-js/react": "3.1.1",
     "@playwright/test": "catalog:",
@@ -26,7 +28,9 @@
     "prism-react-renderer": "2.4.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
+    "twoslash": "0.3.9",
     "typescript": "catalog:",
+    "typescript-6": "npm:typescript@6.0.3",
     "vitest": "catalog:"
   },
   "engines": {

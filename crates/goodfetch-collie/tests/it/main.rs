@@ -58,6 +58,7 @@ mod daemon_commands;
 mod daemon_kills;
 mod daemon_log;
 mod daemon_run;
+mod docs_samples;
 mod doctor;
 mod domain_narrowing;
 mod egress_relay;
@@ -103,6 +104,7 @@ mod locator;
 mod log;
 mod mcp;
 mod mcp_matrix;
+mod mcp_stdio;
 mod navigation_egress;
 mod needs_you;
 #[cfg(all(
@@ -110,6 +112,7 @@ mod needs_you;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod no_console;
+mod no_telemetry;
 mod notification_suite;
 mod operations_guide;
 mod ops;
@@ -129,8 +132,10 @@ mod plugin_host;
 mod plugin_kinds;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod plugin_shim;
+mod plugin_test;
 mod private_endpoint;
 mod private_ranges;
+mod protocol_counts;
 mod proxy;
 #[cfg(unix)]
 mod proxy_limits;

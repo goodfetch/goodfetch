@@ -73,6 +73,11 @@ from goodfetch_test_support.play_script import (
     UnusedStep,
     play_script,
 )
+from goodfetch_test_support.protocol_counts import (
+    ProtocolBytes,
+    ProtocolCounts,
+    protocol_counts,
+)
 from goodfetch_test_support.proving_ground import (
     OracleRefused,
     ProvingGround,
@@ -144,6 +149,8 @@ __all__ = [
     "PlayedScript",
     "ProcessesAlive",
     "Product",
+    "ProtocolBytes",
+    "ProtocolCounts",
     "ProvingGround",
     "ProvingGroundFixtures",
     "ProvingGroundRoutes",
@@ -177,6 +184,7 @@ __all__ = [
     "locales",
     "play_script",
     "project_script",
+    "protocol_counts",
     "proving_ground_routes",
     "redact",
     "run_airbyte_integration_journey",

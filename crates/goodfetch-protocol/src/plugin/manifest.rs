@@ -233,6 +233,8 @@ pub enum Grant {
     PageScript,
     /// A logged-in Session's credentials.
     SessionCredentials,
+    /// Connecting directly to a Fetch backend call's target itself (ADR 0033).
+    TargetConnections,
 }
 
 /// A process Plugin's resource limits per instance, ADR 0033's defaults

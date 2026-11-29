@@ -26,18 +26,18 @@ use data_encoding::BASE64;
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::catalog::{Product, ProtocolVersion};
 use goodfetch_protocol::group::{
-    CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, GROUP_ERASURE, GROUP_ERASURE_SYNC,
+    CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, GROUP_AUDIT_APPEND, GROUP_ERASURE, GROUP_ERASURE_SYNC,
     GROUP_EVENTS_SUBSCRIBE, GROUP_HEADROOM_REPORT, GROUP_LEDGER, GROUP_LIVE_VIEW_MINT,
     GROUP_LIVE_VIEW_RELAY, GROUP_MEMBER_EXISTS, GROUP_MEMBERS_ELIGIBLE, GROUP_PEER_EXTENSION,
     GROUP_RPC_FORWARD, GROUP_RUN_HANDOFF, GROUP_RUN_INDEX_LIST_ASSIGNED, GROUP_RUN_INDEX_LOOKUP,
     GROUP_RUN_PLACE, GROUP_TOKEN_CHECK, HELLO, JOIN, JOIN_TOKEN_REFUSED, LEAVE, LeadEpoch,
-    PEER_PROTOCOL_VERSION, PeerControlStatePushParams, PeerControlStateSyncParams,
-    PeerErasureParams, PeerErasureSyncParams, PeerEventsSubscribeParams, PeerExtensionParams,
-    PeerHeadroomReportParams, PeerJoinParams, PeerJoinResult, PeerLeaveParams, PeerLedgerParams,
-    PeerLiveViewMintParams, PeerLiveViewRelayParams, PeerMembersEligibleParams, PeerRenewParams,
-    PeerRpcForwardParams, PeerRunHandoffParams, PeerRunIndexListAssignedParams,
-    PeerRunIndexLookupParams, PeerRunIndexReportParams, PeerRunPlaceParams, PeerTokenCheckParams,
-    RENEW, RUN_INDEX_REPORT,
+    PEER_PROTOCOL_VERSION, PeerAuditAppendParams, PeerControlStatePushParams,
+    PeerControlStateSyncParams, PeerErasureParams, PeerErasureSyncParams,
+    PeerEventsSubscribeParams, PeerExtensionParams, PeerHeadroomReportParams, PeerJoinParams,
+    PeerJoinResult, PeerLeaveParams, PeerLedgerParams, PeerLiveViewMintParams,
+    PeerLiveViewRelayParams, PeerMembersEligibleParams, PeerRenewParams, PeerRpcForwardParams,
+    PeerRunHandoffParams, PeerRunIndexListAssignedParams, PeerRunIndexLookupParams,
+    PeerRunIndexReportParams, PeerRunPlaceParams, PeerTokenCheckParams, RENEW, RUN_INDEX_REPORT,
 };
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, RequestId};
 use goodfetch_protocol::tls::{CertificateFailure, KnownCertificateFailure};
@@ -47,6 +47,7 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
 
 use super::errors::{internal, lead_unconfirmed, not_lead, store_failed};
 use super::identity::KeptIdentity;
@@ -54,8 +55,9 @@ use super::leadership::{ExchangeOutcome, LeadRefusal, LeadSnapshot, Leadership};
 use super::store::{self, Admission, Certified, Joining};
 use super::{
     Answer, GroupAuthority, GroupMemberName, GroupMemberPublicKey, LeadEpochs, PeerLink,
-    PeerTlsError, accepting, failure_line, opening_refusal, result_line, stale,
+    PeerTlsError, accepting, client_verifier, failure_line, opening_refusal, result_line, stale,
 };
+use crate::audit::AuditLog;
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::composition::PeerExtensionHandler;
@@ -95,6 +97,7 @@ const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 pub(super) struct PeerServices {
     /// Engine services (settings, Run index, endpoint refusals, ledger, cache).
     pub(super) engine: Option<EngineContext>,
+    pub(super) audit: Option<AuditLog>,
     pub(super) settings: Option<Settings>,
     pub(super) run_index: Option<RunIndex>,
     pub(super) refusals: Option<Refusals>,
@@ -123,6 +126,7 @@ impl Default for PeerServices {
     fn default() -> Self {
         Self {
             engine: None,
+            audit: None,
             settings: None,
             run_index: None,
             refusals: None,
@@ -148,6 +152,7 @@ impl Default for PeerServices {
 fn peer_services_from_engine(engine: &EngineContext) -> PeerServices {
     PeerServices {
         engine: Some(engine.clone()),
+        audit: Some(engine.audit().clone()),
         settings: Some(engine.settings().clone()),
         run_index: Some(engine.run_index().clone()),
         refusals: Some(engine.refusals().clone()),
@@ -204,11 +209,36 @@ pub(super) struct Peering {
     live_view_tokens: routing::LiveViewTokens,
     /// Runs that have moved off this Group member (ADR 0055).
     moved_runs: routing::MovedRuns,
+    /// Active authenticated peer links by ID, so revoking a Group member
+    /// immediately closes its existing open link(s) (ADR 0055, issue 670).
+    active_links: Mutex<ActiveLinks>,
     /// Engine services (settings, Run index, endpoint refusals, ledger, cache).
     services: PeerServices,
     /// Weak self-handle set once at `peering::start` so membership hooks can
     /// build a [`GroupPeer`] without forming a strong `Arc` cycle.
     self_peer: std::sync::OnceLock<std::sync::Weak<Self>>,
+}
+
+/// Active authenticated peer links currently served by [`Peering`].
+#[derive(Default)]
+struct ActiveLinks {
+    next_id: u64,
+    links: BTreeMap<u64, (CertificateDer<'static>, CancellationToken)>,
+}
+
+/// RAII guard removing an authenticated peer link from [`ActiveLinks`] when
+/// [`Peering::answer`] finishes.
+struct ActiveLinkGuard<'a> {
+    peering: &'a Peering,
+    id: u64,
+}
+
+impl Drop for ActiveLinkGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut active) = self.peering.active_links.lock_on_drop() {
+            active.links.remove(&self.id);
+        }
+    }
 }
 
 /// The TLS side of the listener, and the certificate and revocation list
@@ -220,6 +250,7 @@ struct Presenting {
     /// that joins or renews.
     revocations: CertificateRevocationListDer<'static>,
     acceptor: TlsAcceptor,
+    verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 }
 
 impl Presenting {
@@ -230,15 +261,72 @@ impl Presenting {
     /// [`PeerTlsError`] when the kept certificate, key or authority is
     /// unusable.
     fn of(kept: &KeptIdentity, clock: Clock) -> Result<Self, PeerTlsError> {
+        let trust = kept.trust();
+        let verifier = client_verifier(&trust)?;
         Ok(Self {
             certificate: kept.certificate.clone(),
             revocations: kept.revocations.clone(),
-            acceptor: TlsAcceptor::from(Arc::new(accepting(
-                kept.presented(),
-                &kept.trust(),
-                clock,
-            )?)),
+            acceptor: TlsAcceptor::from(Arc::new(accepting(kept.presented(), &trust, clock)?)),
+            verifier,
         })
+    }
+
+    /// Whether this snapshot already presents `kept`'s certificate and
+    /// revocation list.
+    fn matches(&self, kept: &KeptIdentity) -> bool {
+        kept.certificate == self.certificate && kept.revocations == self.revocations
+    }
+
+    /// Completes the server-side mutual TLS 1.3 handshake on `stream`,
+    /// returning the revocation list enforced during that handshake alongside
+    /// the authenticated stream.
+    async fn accept(
+        &self,
+        stream: PeerStream,
+    ) -> std::io::Result<(
+        CertificateRevocationListDer<'static>,
+        tokio_rustls::server::TlsStream<PeerStream>,
+    )> {
+        let stream = self.acceptor.accept(stream).await?;
+        Ok((self.revocations.clone(), stream))
+    }
+
+    /// Re-verifies `chain` against this snapshot if its revocation list moved
+    /// past `previous`, returning the refreshed list when it changed and still
+    /// trusts `chain`, `None` when unchanged, or the verification error.
+    fn verify_if_revocations_changed(
+        &self,
+        previous: &CertificateRevocationListDer<'_>,
+        chain: &[CertificateDer<'_>],
+        clock: Clock,
+    ) -> Result<Option<CertificateRevocationListDer<'static>>, rustls::Error> {
+        if &self.revocations == previous {
+            return Ok(None);
+        }
+        self.verify_peer_chain(chain, clock)?;
+        Ok(Some(self.revocations.clone()))
+    }
+
+    /// Re-verifies `chain` against this snapshot's authority and revocation
+    /// list at `clock`, closing the TOCTOU window between TLS accept and
+    /// active-link registration (ADR 0055, issue 670).
+    fn verify_peer_chain(
+        &self,
+        chain: &[CertificateDer<'_>],
+        clock: Clock,
+    ) -> Result<(), rustls::Error> {
+        let Some((end_entity, intermediates)) = chain.split_first() else {
+            return Ok(());
+        };
+        let now = rustls::pki_types::UnixTime::since_unix_epoch(
+            clock
+                .wall()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default(),
+        );
+        self.verifier
+            .verify_client_cert(end_entity, intermediates, now)
+            .map(|_| ())
     }
 }
 
@@ -272,7 +360,7 @@ pub(super) async fn start(
     )?);
     peering.set_self_peer(Arc::downgrade(&peering));
     peering.hydrate_control_state().await;
-    engine.settings().set_group_member(Some(kept.name.clone()));
+    engine.set_group_member(Some(kept.name.clone()));
     engine
         .ledger()
         .set_own_redirect_member(Some(kept.name.clone()));
@@ -343,6 +431,10 @@ pub(super) async fn start(
             Arc::clone(&peering),
             group.part("run index feed"),
         ));
+        group.spawn(audit::feed_audit_log(
+            Arc::clone(&peering),
+            group.part("audit log feed"),
+        ));
         group.spawn(control_state::sync_control_state(
             Arc::clone(&peering),
             group.part("control state sync"),
@@ -398,7 +490,7 @@ pub(super) async fn stop(engine: &EngineContext) {
             .blocking(move || std::fs::remove_file(token_path))
             .await;
     }
-    engine.settings().set_group_member(None);
+    engine.set_group_member(None);
     engine.settings().refresh().await;
 }
 
@@ -825,6 +917,10 @@ impl Peering {
             directory: routing::MemberDirectory::default(),
             live_view_tokens: routing::LiveViewTokens::default(),
             moved_runs: routing::MovedRuns::default(),
+            active_links: services.owner.as_ref().map_or_else(
+                || Mutex::new(ActiveLinks::default()),
+                |owner| Mutex::owned(ActiveLinks::default(), owner.state_owner()),
+            ),
             services,
             self_peer: std::sync::OnceLock::new(),
         })
@@ -921,8 +1017,11 @@ impl Peering {
         });
     }
 
-    /// Records a removed Group member once confirmed.
+    /// Records a removed Group member once confirmed and immediately closes
+    /// any existing open peer link(s) authenticated with its certificate
+    /// (ADR 0055, issue 670).
     pub(super) fn on_member_removed(&self, member: &str) {
+        self.close_links_for_member(member);
         self.directory.remove(member);
         self.leadership.lock().on_member_removed(member);
         if self.services.group_membership_hooks.is_empty() {
@@ -961,8 +1060,7 @@ impl Peering {
         };
         let mut presenting = self.presenting.lock();
         if let Some(kept) = kept
-            && (kept.certificate != presenting.certificate
-                || kept.revocations != presenting.revocations)
+            && !presenting.matches(&kept)
         {
             match Presenting::of(&kept, self.clock) {
                 Ok(current) => *presenting = current,
@@ -1030,28 +1128,94 @@ impl Peering {
         GroupAuthority::restore(kept).map_err(|error| internal(&error))
     }
 
+    /// Registers an open authenticated peer link so revocation can close it.
+    fn register_active_link(
+        &self,
+        certificate: CertificateDer<'static>,
+    ) -> (ActiveLinkGuard<'_>, CancellationToken) {
+        let token = CancellationToken::new();
+        let mut active = self.active_links.lock();
+        active.next_id = active.next_id.wrapping_add(1);
+        let id = active.next_id;
+        active.links.insert(id, (certificate, token.clone()));
+        drop(active);
+        (ActiveLinkGuard { peering: self, id }, token)
+    }
+
+    /// Cancels every currently open peer link whose presented certificate
+    /// names `member` (ADR 0055).
+    fn close_links_for_member(&self, member: &str) {
+        let Ok(name) = GroupMemberName::new(member) else {
+            return;
+        };
+        let server_name = name.server_name();
+        let tokens: Vec<CancellationToken> = {
+            let active = self.active_links.lock();
+            active
+                .links
+                .values()
+                .filter(|(cert, _)| {
+                    ParsedCertificate::try_from(cert).is_ok_and(|parsed| {
+                        rustls::client::verify_server_name(&parsed, &server_name).is_ok()
+                    })
+                })
+                .map(|(_, token)| token.clone())
+                .collect()
+        };
+        for token in tokens {
+            token.cancel();
+        }
+    }
+
+    /// Closes the TOCTOU window between the pre-handshake CRL snapshot and
+    /// `register_active_link`: `store::revoke` persists the updated CRL before
+    /// `close_links_for_member` scans `active_links`, so any revocation that
+    /// raced ahead of registration is caught here. Returns the latest
+    /// revocations when the peer stays permitted, or `None` to shut down the
+    /// link.
+    async fn reverify_registered_peer(
+        &self,
+        revocations: CertificateRevocationListDer<'static>,
+        peer_chain: &[CertificateDer<'_>],
+    ) -> Option<CertificateRevocationListDer<'static>> {
+        let current = self.presenting().await?;
+        match current.verify_if_revocations_changed(&revocations, peer_chain, self.clock) {
+            Ok(Some(updated)) => Some(updated),
+            Ok(None) => Some(revocations),
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "a peer link's certificate was revoked before active-link registration"
+                );
+                if let Some(reason) = peer_tls_refusal(&error) {
+                    self.record_refusal(reason).await;
+                }
+                None
+            }
+        }
+    }
+
     /// Answers the peer link `stream` until it closes: a Group member's
     /// messages or its one `group.renew` or `group.leave`, or a Daemon's
     /// one `group.join`.
     async fn answer(&self, stream: PeerStream) {
         let mut lines = Lines::new();
-        let opened = tokio::select! {
-            opened = async {
+        let accepted = tokio::select! {
+            accepted = async {
                 let Some(presenting) = self.presenting().await else {
                     tracing::debug!("a peer link reached a Daemon that left its group");
                     return Ok(None);
                 };
-                let mut stream = presenting.acceptor.accept(stream).await?;
-                let first = lines.next(&mut stream).await;
-                Ok::<_, std::io::Error>(first.map(|first| (presenting.revocations, stream, first)))
-            } => opened,
+                let accepted = presenting.accept(stream).await?;
+                Ok::<_, std::io::Error>(Some(accepted))
+            } => accepted,
             () = self.clock.sleep(OPENING_TIMEOUT) => {
-                tracing::debug!("a peer link sent no opening message in time");
+                tracing::debug!("a peer link did not complete its handshake in time");
                 return;
             }
         };
-        let (revocations, mut stream, first) = match opened {
-            Ok(Some(opened)) => opened,
+        let (revocations, mut stream) = match accepted {
+            Ok(Some(accepted)) => accepted,
             Ok(None) => return,
             Err(error) => {
                 tracing::debug!(%error, "a peer link's handshake failed");
@@ -1061,15 +1225,60 @@ impl Peering {
                 return;
             }
         };
-        let presented = stream
+        let peer_chain: Vec<CertificateDer<'static>> = stream
             .get_ref()
             .1
             .peer_certificates()
-            .and_then(|chain| chain.first())
-            .cloned();
-        let reply = if let Some(presented) = presented {
-            self.dispatch_authenticated(&presented, &revocations, first, &mut stream, &mut lines)
+            .map(<[CertificateDer<'static>]>::to_vec)
+            .unwrap_or_default();
+        let presented = peer_chain.first().cloned();
+        let active_link = presented
+            .as_ref()
+            .map(|cert| self.register_active_link(cert.clone()));
+        let revocations = if presented.is_some() {
+            let Some(updated) = self
+                .reverify_registered_peer(revocations, &peer_chain)
                 .await
+            else {
+                let _ = stream.shutdown().await;
+                return;
+            };
+            updated
+        } else {
+            revocations
+        };
+        let first = if let Some((_, ref link_token)) = active_link {
+            tokio::select! {
+                first = lines.next(&mut stream) => first,
+                () = link_token.cancelled() => {
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+                () = self.clock.sleep(OPENING_TIMEOUT) => {
+                    tracing::debug!("a peer link sent no opening message in time");
+                    return;
+                }
+            }
+        } else {
+            tokio::select! {
+                first = lines.next(&mut stream) => first,
+                () = self.clock.sleep(OPENING_TIMEOUT) => {
+                    tracing::debug!("a peer link sent no opening message in time");
+                    return;
+                }
+            }
+        };
+        let Some(first) = first else {
+            return;
+        };
+        let reply = if let (Some(presented), Some((_, link_token))) = (&presented, &active_link) {
+            tokio::select! {
+                reply = self.dispatch_authenticated(presented, &revocations, first, &mut stream, &mut lines) => reply,
+                () = link_token.cancelled() => {
+                    tracing::debug!("a revoked Group member's existing peer link was closed");
+                    None
+                }
+            }
         } else {
             self.join(first, &revocations).await
         };
@@ -1096,6 +1305,7 @@ impl Peering {
             Opening::RunIndexReport(request) => {
                 Some(self.run_index_report(presented, request).await)
             }
+            Opening::AuditAppend(request) => Some(self.audit_append(presented, *request).await),
             Opening::ControlStatePush(request) => {
                 Some(self.control_state_push(presented, request).await)
             }
@@ -1371,6 +1581,8 @@ enum Opening {
     Leave(Asked<PeerLeaveParams>),
     /// A `group.run_index.report`, likewise.
     RunIndexReport(Asked<PeerRunIndexReportParams>),
+    /// A `group.audit.append`, likewise.
+    AuditAppend(Box<Asked<PeerAuditAppendParams>>),
     /// A `group.control_state.push`, likewise.
     ControlStatePush(Asked<PeerControlStatePushParams>),
     /// A `group.control_state.sync`, likewise.
@@ -1433,6 +1645,10 @@ fn opening(identity: &Identity, first: Frame) -> Opening {
             (params.product, params.protocol_version)
         })
         .map(Opening::RunIndexReport),
+        GROUP_AUDIT_APPEND => asked(identity, id, call, |params: &PeerAuditAppendParams| {
+            (params.product, params.protocol_version)
+        })
+        .map(|req| Opening::AuditAppend(Box::new(req))),
         CONTROL_STATE_PUSH => asked(identity, id, call, |params: &PeerControlStatePushParams| {
             (params.product, params.protocol_version)
         })
@@ -1580,6 +1796,12 @@ fn handshake_refusal(error: &std::io::Error) -> Option<RefusalReason> {
     let inner = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<rustls::Error>())?;
+    peer_tls_refusal(inner)
+}
+
+/// Classifies a rustls verification or protocol error on the peer link into its
+/// endpoint-table Audit refusal reason (ADR 0067).
+fn peer_tls_refusal(inner: &rustls::Error) -> Option<RefusalReason> {
     if let Some(CertificateFailure::Known(known)) = crate::tls::certificate_failure(inner) {
         return match known {
             KnownCertificateFailure::UnknownIssuer | KnownCertificateFailure::SelfSigned => {
@@ -1618,6 +1840,7 @@ fn lead_refusal(refusal: LeadRefusal) -> CallError {
     }
 }
 
+mod audit;
 mod confirmation;
 mod control_state;
 mod erasure;

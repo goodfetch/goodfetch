@@ -55,6 +55,7 @@ export {
   type WireTypes,
   type WireUnion,
 } from "./wire.ts";
+export { runProductBin } from "./product-bin.ts";
 export {
   locateEngine,
   openEngine,

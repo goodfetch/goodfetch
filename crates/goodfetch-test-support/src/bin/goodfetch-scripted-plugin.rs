@@ -151,10 +151,7 @@ fn play() -> Result<(), String> {
                 sent.extend(handled);
             } else if let Some(call_back) = answer.get("call_back") {
                 let call_back_id = format!("call-back-{}", calls.len());
-                let mut params = call_back["params"].clone();
-                if params.get("call_id").is_none() {
-                    params["call_id"] = id.clone();
-                }
+                let params = call_back_params(call_back, &message["params"], id);
                 sent.push(json!({
                     "jsonrpc": "2.0",
                     "id": call_back_id,
@@ -200,6 +197,28 @@ fn play() -> Result<(), String> {
     Ok(())
 }
 
+/// Builds the `params` of a `call_back`, copying `url`, `method`, `headers`,
+/// and `body` from `request_params` when `from_request` is true and filling
+/// `call_id` with `id` when unset.
+fn call_back_params(call_back: &Value, request_params: &Value, id: &Value) -> Value {
+    let mut params = call_back["params"].clone();
+    if call_back["from_request"] == json!(true)
+        && let (Some(dst), Some(src)) = (params.as_object_mut(), request_params.as_object())
+    {
+        for key in ["url", "method", "headers", "body"] {
+            if !dst.contains_key(key)
+                && let Some(value) = src.get(key)
+            {
+                dst.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    if params.get("call_id").is_none() {
+        params["call_id"] = id.clone();
+    }
+    params
+}
+
 /// The answer to `method` with `params`, with no id yet.
 fn answer(script: &Value, method: &str, params: &Value, calls: &[Value]) -> Value {
     match method {
@@ -227,17 +246,32 @@ fn answer(script: &Value, method: &str, params: &Value, calls: &[Value]) -> Valu
             None => json!({ "result": {} }),
         },
         _ => match script["answers"].get(method).cloned() {
-            Some(Value::Object(mut scripted)) => {
-                let scripted = if scripted.remove("with_environment") == Some(json!(true)) {
-                    expanded(Value::Object(scripted))
-                } else {
-                    Value::Object(scripted)
-                };
-                written(scripted)
+            Some(Value::Array(items)) if !items.is_empty() => {
+                let seen = calls
+                    .iter()
+                    .filter(|entry| entry["method"].as_str() == Some(method))
+                    .count();
+                resolve_scripted(items[seen.min(items.len() - 1)].clone())
             }
-            Some(scripted) => scripted,
+            Some(scripted) => resolve_scripted(scripted),
             None => error(METHOD_NOT_FOUND, &format!("no answer to `{method}`")),
         },
+    }
+}
+
+/// Applies optional `with_environment` expansion and `writes` side effects to
+/// a scripted answer object.
+fn resolve_scripted(scripted: Value) -> Value {
+    match scripted {
+        Value::Object(mut members) => {
+            let scripted = if members.remove("with_environment") == Some(json!(true)) {
+                expanded(Value::Object(members))
+            } else {
+                Value::Object(members)
+            };
+            written(scripted)
+        }
+        other => other,
     }
 }
 
@@ -250,8 +284,40 @@ fn replied(call_back: &Value, reply: &Value) -> Value {
     {
         return error(INTERNAL_ERROR, &format!("cannot write {path}: {refusal}"));
     }
+    if call_back["forward_reply"] == json!(true) {
+        if let Some(result) = reply.get("result") {
+            let mut result = result.clone();
+            if let Some(header) = call_back.get("add_header")
+                && let Some(headers) = result
+                    .as_object_mut()
+                    .and_then(|object| object.get_mut("headers"))
+                    .and_then(Value::as_array_mut)
+            {
+                headers.push(header.clone());
+            }
+            return json!({ "result": result });
+        }
+        if let Some(err) = reply.get("error") {
+            return json!({ "error": err });
+        }
+    }
     match call_back.get("then") {
-        Some(then) => then.clone(),
+        Some(then) => {
+            let mut then = then.clone();
+            if let Some(header_name) = call_back["reply_in_header"].as_str()
+                && let Some(headers) = then
+                    .get_mut("result")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|result| result.get_mut("headers"))
+                    .and_then(Value::as_array_mut)
+            {
+                headers.push(json!({
+                    "name": header_name,
+                    "value": reply.to_string(),
+                }));
+            }
+            then
+        }
         None => json!({ "result": reply }),
     }
 }

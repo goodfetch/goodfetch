@@ -4,6 +4,7 @@
 // it has none: a cell that failed its gate is not measured, and a probe the
 // host lacks reads nothing.
 import type { AttemptStatus, BenchErrorCode } from "./errors.ts";
+import { oracleQualityMacroF1 } from "./extraction-quality.ts";
 import type { Measure, MetricBook, MetricId, Reading } from "./metrics.ts";
 import { quantile } from "./order.ts";
 import type { Judgement, ToolStatus } from "./proving-ground.ts";
@@ -264,6 +265,23 @@ export function summarize(input: {
           counted === 0 ? null : (counted - verified.length) / counted,
           "harness; measured attempts, aborted siblings, rejected and unsupported ones left out",
           "no measured attempt counts toward it",
+        ),
+      ),
+    ),
+    extraction_macro_f1: book.measure(
+      "extraction_macro_f1",
+      gated(() =>
+        reading(
+          quantile(
+            known(
+              measured.map((one) =>
+                one.judgement === null ? null : oracleQualityMacroF1(one.judgement),
+              ),
+            ),
+            0.5,
+          ),
+          "harness; Proving ground oracle field-level quality against seeded ground truth",
+          "no oracle field-level quality in measured attempts",
         ),
       ),
     ),

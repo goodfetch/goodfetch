@@ -916,6 +916,15 @@ form = "runtime"
 [[member]]
 package = "@goodfetch/collie-client/runtime"
 receiver = "(module)"
+member = "runProductBin"
+entry = "none"
+reason = "Runs a Product's executable for its npm package's bin entry, writing Goodfetch's error when the executable cannot run (ADR 0090)."
+words = ["run", "product", "bin"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
 member = "onWire"
 entry = "none"
 reason = "Turns a Product's generated `settings` types, written in camelCase, into the snake_case keys the wire takes, by the Product's generated spelling table, such as Foxhound's crawl and Label settings (ADRs 0083 and 0093)."

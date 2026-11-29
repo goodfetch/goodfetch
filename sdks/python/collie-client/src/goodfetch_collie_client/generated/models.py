@@ -153,6 +153,10 @@ class Approvals(BaseModel):
     """The Secret references it may use."""
     session_credentials: list[str] | None = None
     """The domains whose logged-in Session's credentials it may use."""
+    target_connections: bool | None = None
+    """Whether a third-party Fetch backend may connect to its call's target itself."""
+    unblocker: bool | None = None
+    """Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor."""
 
 
 class ArtifactKind(StrEnum):
@@ -184,6 +188,12 @@ class ArtifactKind(StrEnum):
     A Plugin's language runtime (Node.js or Python, ADR 0033), kept in
     the shared per-user cache and pinned by the installed Plugins that
     declare it.
+    """
+    proving_ground = "proving_ground"
+    """
+    The Proving ground binary and seed downloaded on first use by `plugin
+    test` or prepared beforehand with `browser install proving-ground`
+    (ADRs 0025, 0033, 0043 and 0098).
     """
 
 
@@ -734,20 +744,6 @@ class Completeness(StrEnum):
     """The Run ended early."""
     unverified = "unverified"
     """It finished, but the engine cannot vouch that nothing was missed."""
-
-
-class ConformanceResult(BaseModel):
-    """One conformance suite outcome recorded for a Plugin in the index."""
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    engine_version: str
-    """The engine version the suite ran against."""
-    passed: bool
-    """Whether the Plugin passed the suite."""
-    suite: str
-    """The conformance suite name, such as `extract`."""
 
 
 class ConsoleLocation(BaseModel):
@@ -2889,6 +2885,17 @@ class Origin(StrEnum):
     """
 
 
+class Outcome(StrEnum):
+    """A capability's outcome (ADR 0033)."""
+
+    proved = "proved"
+    """Every declared case ran and passed."""
+    unproved = "unproved"
+    """No case failed, but not every one ran, or none is declared."""
+    failed = "failed"
+    """A case failed."""
+
+
 class OverloadedBound(StrEnum):
     """
     A Connection's own bound on what it holds, as `connection_overloaded`
@@ -3496,6 +3503,31 @@ class Permission7(BaseModel):
     permission: Literal["direct"]
 
 
+class Permission8(BaseModel):
+    """
+    Connecting directly to a Fetch backend call's target itself (for a
+    third-party backend with its own TLS stack, outside the `effects` check;
+    ADR 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    permission: Literal["target_connections"]
+
+
+class Permission9(BaseModel):
+    """
+    Delegating fetch calls to a remote unblocker vendor under the
+    operator's vendor account and key (ADR 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    permission: Literal["unblocker"]
+
+
 class Permission(
     RootModel[
         Permission1
@@ -3505,6 +3537,8 @@ class Permission(
         | Permission5
         | Permission6
         | Permission7
+        | Permission8
+        | Permission9
     ]
 ):
     root: (
@@ -3515,6 +3549,8 @@ class Permission(
         | Permission5
         | Permission6
         | Permission7
+        | Permission8
+        | Permission9
     )
     """
     One permission a Plugin's manifest asks for, which the Operator policy
@@ -5599,6 +5635,24 @@ class SecretInputRefusedReason(StrEnum):
     The receiving host was reached through an invalid-certificate
     exception (ADR 0042), so whoever holds its key may not be the site.
     """
+
+
+class SecretProviderNotSharedDetails(BaseModel):
+    """What `secret_provider_not_shared` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    placeholder: str
+    """
+    The Secret placeholder the value was for, or the setting's key where
+    no placeholder names it (such as `run_state.key_reference` or
+    `secrets.resolve_each_use`).
+    """
+    provider: str
+    """The local-only provider, by its scheme (`keychain` or `secretfile`)."""
+    reference: str
+    """The Secret reference."""
 
 
 class SecretResolveParams(BaseModel):
@@ -7917,6 +7971,28 @@ class ConfinementUnavailableDetails(BaseModel):
     """
 
 
+class ConformanceResult(BaseModel):
+    """
+    One conformance suite outcome recorded for a Plugin in the index or by a
+    local `plugin test` run.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    capabilities: dict[str, Outcome] | None = None
+    """
+    Outcome of each capability the suite declares (`proved`, `unproved` or
+    `failed`), in capability name order (ADR 0033).
+    """
+    engine_version: str
+    """The engine version the suite ran against."""
+    passed: bool
+    """Whether the Plugin passed the suite."""
+    suite: str
+    """The conformance suite name, such as `extract`."""
+
+
 class ConnectionOverloadedDetails(BaseModel):
     """
     What `connection_overloaded` names: the Connection's own bound the call
@@ -8419,6 +8495,11 @@ class ExportedAuditEntry(BaseModel):
     """
     What its kind records, such as a Secret reference and the domain it
     was sent to, never a secret's value.
+    """
+    group_member: str | None = None
+    """
+    The Group member whose event this entry records, in a Daemon group
+    (ADR 0055); none on a single machine.
     """
     hash: str
     """

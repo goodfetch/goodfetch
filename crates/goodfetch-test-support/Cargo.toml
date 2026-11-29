@@ -32,6 +32,8 @@ proptest-state-machine.workspace = true
 # Local HTTPS stand-ins (such as `OciRegistryStandIn`) sign their own certificate.
 rcgen = { workspace = true, features = ["pem", "ring"] }
 regex.workspace = true
+# Shared `rmcp` docs-samples runner over `StrictStdout`-framed stdio (ADRs 0068 and 0070).
+rmcp = { workspace = true, features = ["client", "transport-async-rw"] }
 rusqlite.workspace = true
 # The endpoint table's runner reaches a listener that terminates TLS over
 # TLS, trusting only its certificate (ADR 0049).
@@ -49,8 +51,10 @@ tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
-# `test-util` pauses the runtime's clock, so callers need no feature of their own.
-tokio = { workspace = true, features = ["rt", "time", "test-util"] }
+# `test-util` pauses the runtime's clock, so callers need no feature of their own;
+# `io-util`, `process` and `sync` power the `StrictStdout`-wrapped MCP docs-samples runner.
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time", "test-util"] }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["json"] }
 # The endpoint table's runner opens a WebSocket listener's handshakes, a

@@ -917,7 +917,77 @@ test suite *packages:
             done
           fi
           if [[ ${#doc_packages[@]} -gt 0 ]]; then
-            cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} || runner_failed doctests $?
+            # Start a local Proving ground and Browser cache via `goodfetch-test-env`
+            # so Rust doctests from `docs/` compile with `GOODFETCH_DOCS_ORIGIN` and
+            # run with isolated `GOODFETCH_HOME`/`GOODFETCH_BROWSERS_PATH` while
+            # `ci/doctest-run.sh` strips non-allowlisted `GOODFETCH_*` vars at runtime
+            # (ADRs 0034, 0059, 0068).
+            doc_env_pid=""
+            doc_env_fifo=""
+            doc_env_out=""
+            doc_test_log=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-log.XXXXXX")
+            cleanup_doc_env() {
+              if [[ -n "$doc_env_pid" ]]; then
+                exec 9>&- 2>/dev/null || true
+                wait "$doc_env_pid" 2>/dev/null || true
+                doc_env_pid=""
+              fi
+              rm -f "$doc_env_fifo" "$doc_env_out" "$doc_test_log"
+              doc_env_fifo=""
+              doc_env_out=""
+            }
+            trap cleanup_doc_env EXIT
+            doc_cmd_env=()
+            if [[ -f "target/docs-samples/manifest.json" ]]; then
+              doc_cmd_env+=("GOODFETCH_DOCS_SAMPLES_DIR=${PWD}/target/docs-samples")
+            fi
+            if [[ -z "${GOODFETCH_DOCS_ORIGIN:-}" && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
+              test_env_bin=$(jq -r '.test_env // empty' "$GOODFETCH_TEST_TOOLS")
+              if [[ -n "$test_env_bin" && -x "$test_env_bin" ]]; then
+                doc_env_fifo=$(mktemp -u "${TMPDIR:-/tmp}/goodfetch-doctest-env.XXXXXX")
+                mkfifo "$doc_env_fifo"
+                doc_env_out=$(mktemp "${TMPDIR:-/tmp}/goodfetch-doctest-out.XXXXXX")
+                "$test_env_bin" --browser --proving-ground 0 < "$doc_env_fifo" > "$doc_env_out" &
+                doc_env_pid=$!
+                exec 9>"$doc_env_fifo"
+                for _ in $(seq 1 300); do
+                  if [[ $(wc -l < "$doc_env_out") -ge 1 ]]; then break; fi
+                  sleep 0.1
+                done
+                pg_addr=$(jq -r '.proving_ground.address // empty' "$doc_env_out" 2>/dev/null || true)
+                if [[ -n "$pg_addr" ]]; then
+                  pg_port="${pg_addr##*:}"
+                  doc_cmd_env+=("GOODFETCH_DOCS_ORIGIN=http://search.test:${pg_port}")
+                fi
+                while IFS= read -r kv; do
+                  [[ -n "$kv" ]] && doc_cmd_env+=("$kv")
+                done < <(jq -r '.env // {} | to_entries[] | select(.key | startswith("GOODFETCH_")) | "\(.key)=\(.value)"' "$doc_env_out" 2>/dev/null || true)
+              fi
+            fi
+            host_triple=$(rustc -vV | awk '/^host:/ { print $2 }')
+            runner_var="CARGO_TARGET_${host_triple^^}_RUNNER"
+            runner_var="${runner_var//-/_}"
+            doc_cmd_env+=("${runner_var}=${PWD}/ci/doctest-run.sh")
+            doc_status=0
+            set +e
+            env "${doc_cmd_env[@]}" cargo test "${doc_packages[@]}" --doc --profile {{ test_profile }} 2>&1 | tee "$doc_test_log"
+            doc_status=${PIPESTATUS[0]}
+            set -e
+            if [[ $doc_status -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
+              mkdir -p target/docs-samples/counts
+              for prod in collie foxhound; do
+                if grep -qF "Doc-tests goodfetch_${prod}" "$doc_test_log"; then
+                  cnt=$(grep -cE "^test .* - docs_samples::sample_[0-9]+_rust_${prod}_.* \.\.\. ok" "$doc_test_log" || true)
+                  printf '{\n  "runner": "rustdoc",\n  "product": "%s",\n  "count": %s\n}\n' "$prod" "$cnt" \
+                    > "target/docs-samples/counts/rustdoc-${prod}.json"
+                fi
+              done
+            fi
+            cleanup_doc_env
+            trap - EXIT
+            if [[ $doc_status -ne 0 ]]; then
+              runner_failed doctests "$doc_status"
+            fi
           else
             echo "Doctests: no selected package has a library target"
           fi
@@ -2642,6 +2712,14 @@ mcp-inspector artifact="all":
 # 75 on inconclusive (e.g. host-gate refusal).
 bench-release-gate-patch input:
     node bench/src/cli.ts release-gate "{{ input }}" --mode patch-correctness-only
+
+# Builds the pinned Spider competitor adapter from xtask/compare-spider (issue 181).
+bench-build-spider:
+    cargo build --manifest-path xtask/compare-spider/Cargo.toml --locked --release --target-dir "{{ compare_spider_builds }}"
+
+# Builds the pinned Colly (Go, async mode) competitor adapter (issue 181).
+bench-build-colly:
+    cd bench/adapters/colly && go build -o ../../../target/bench-colly .
 
 _skips-report:
     #!/usr/bin/env bash

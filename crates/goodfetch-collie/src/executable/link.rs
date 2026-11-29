@@ -5,7 +5,10 @@
 //! `connection_lost` errors shared by [`super::daemon`] and
 //! [`super::engine_choice`].
 
+use std::fmt;
 use std::future::Future;
+use std::io;
+use std::path::PathBuf;
 
 use goodfetch_engine::transport::{self, Connection, ConnectionReader, ConnectionWriter};
 use goodfetch_engine::{CallError, Identity};
@@ -24,6 +27,64 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 
 use super::exit_codes;
 use super::wire_record::{RECEIVED, SENT, record_wire};
+
+/// How the CLI or MCP server connects to a Daemon: either a plain local/loopback
+/// [`DaemonEndpoint`], or a TLS-wrapped newline-delimited JSON-RPC connection
+/// (`wss://` or a local TLS foreground Daemon, ADR 0049).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DaemonTarget {
+    Plain(DaemonEndpoint),
+    Tls {
+        host: String,
+        port: u16,
+        /// Display label (`wss://...`) shown in diagnostics.
+        label: String,
+        /// Extra PEM root bundle (`SSL_CERT_FILE` or `daemon.tls.cert_file`).
+        ca_file: Option<PathBuf>,
+        /// For local loopback `daemon health` probes where the self-signed
+        /// certificate names `localhost` rather than `127.0.0.1`.
+        loopback_localhost_fallback: bool,
+    },
+}
+
+impl DaemonTarget {
+    /// The underlying plain endpoint when this target is not TLS-wrapped.
+    pub(super) fn plain_endpoint(&self) -> Option<&DaemonEndpoint> {
+        match self {
+            Self::Plain(endpoint) => Some(endpoint),
+            Self::Tls { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for DaemonTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(endpoint) => write!(f, "{endpoint}"),
+            Self::Tls { label, .. } => write!(f, "{label}"),
+        }
+    }
+}
+
+/// Opens a newline-delimited JSON-RPC [`Connection`] to `target`.
+pub(super) async fn connect_target(target: &DaemonTarget) -> io::Result<Connection> {
+    match target {
+        DaemonTarget::Plain(endpoint) => transport::connect_daemon(endpoint).await,
+        DaemonTarget::Tls {
+            host,
+            port,
+            ca_file,
+            loopback_localhost_fallback,
+            ..
+        } => {
+            let first = transport::connect_daemon_tls(host, *port, host, ca_file.as_deref()).await;
+            if first.is_ok() || !*loopback_localhost_fallback || host == "localhost" {
+                return first;
+            }
+            transport::connect_daemon_tls(host, *port, "localhost", ca_file.as_deref()).await
+        }
+    }
+}
 
 /// The id of `hello`.
 const HELLO_ID: i64 = 0;
@@ -96,6 +157,12 @@ pub(crate) fn hello(
 /// dropped before `method` was answered: `connection_lost`, which exits
 /// its group's row, `8`.
 pub fn connection_lost(endpoint: &DaemonEndpoint, method: &str) -> ErrorObject {
+    connection_lost_at(endpoint, method)
+}
+
+/// Internal variant of [`connection_lost`] accepting any displayable Daemon
+/// target (including TLS `wss://` endpoints).
+pub(super) fn connection_lost_at(endpoint: &dyn std::fmt::Display, method: &str) -> ErrorObject {
     let details = json!({
         "fix": "Check whether the call took effect, then run the command again; `daemon status` shows whether the Daemon still runs.",
     });
@@ -159,15 +226,15 @@ impl Link {
         }
     }
 
-    /// A Connection to the Daemon at `endpoint`, opened with `hello`; once
+    /// A Connection to the Daemon at `target`, opened with `hello`; once
     /// connected, it listens for the interrupts `interrupts` gives, on the
     /// command's runtime.
-    pub(crate) async fn open(
-        endpoint: &DaemonEndpoint,
+    pub(super) async fn open(
+        target: &DaemonTarget,
         hello: &HelloParams,
         interrupts: fn() -> Interrupts,
     ) -> Result<Self, Opening> {
-        let connection = transport::connect_daemon(endpoint)
+        let connection = connect_target(target)
             .await
             .map_err(|_| Opening::Unreachable)?;
         let mut link = Self::of(connection, interrupts());

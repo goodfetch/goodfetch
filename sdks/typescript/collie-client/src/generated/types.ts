@@ -163,7 +163,8 @@ export type ArtifactKind =
   | "clean_up_rules"
   | "mouse_movements"
   | "plugin"
-  | "plugin_runtime";
+  | "plugin_runtime"
+  | "proving_ground";
 /**
  * What pins an artifact, as an error's details name it, by its `kind`: a
  * Product version, or an installed Plugin that uses a Plugin runtime (ADRs
@@ -518,6 +519,13 @@ export type Completeness = "complete" | "incomplete" | "unverified";
  * via the `definition` "RunOrigin".
  */
 export type RunOrigin = "argument" | "settings" | "flag" | "form" | "registered";
+/**
+ * A capability's outcome (ADR 0033).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Outcome".
+ */
+export type Outcome = "proved" | "unproved" | "failed";
 /**
  * A Connection's own bound on what it holds, as `connection_overloaded`
  * names it.
@@ -1780,6 +1788,12 @@ export type Permission =
     }
   | {
       permission: "direct";
+    }
+  | {
+      permission: "target_connections";
+    }
+  | {
+      permission: "unblocker";
     };
 /**
  * What became of a Run's new Plan versions (ADR 0091).
@@ -2473,6 +2487,14 @@ export interface Approvals {
    * The domains whose logged-in Session's credentials it may use.
    */
   sessionCredentials?: string[];
+  /**
+   * Whether a third-party Fetch backend may connect to its call's target itself.
+   */
+  targetConnections?: boolean;
+  /**
+   * Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.
+   */
+  unblocker?: boolean;
 }
 /**
  * Which Pinned artifact: its kind, its name and its build.
@@ -2562,6 +2584,11 @@ export interface ExportedAuditEntry {
   details: {
     [k: string]: unknown;
   };
+  /**
+   * The Group member whose event this entry records, in a Daemon group
+   * (ADR 0055); none on a single machine.
+   */
+  groupMember?: string | null;
   /**
    * `SHA-256(previous hash ‖ RFC 8785 canonical JSON of the entry)`, in
    * lowercase hex; an anchor's is the last pruned entry's.
@@ -3741,12 +3768,20 @@ export interface ConfinementUnavailableDetails {
   environment: SandboxEnvironment;
 }
 /**
- * One conformance suite outcome recorded for a Plugin in the index.
+ * One conformance suite outcome recorded for a Plugin in the index or by a
+ * local `plugin test` run.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ConformanceResult".
  */
 export interface ConformanceResult {
+  /**
+   * Outcome of each capability the suite declares (`proved`, `unproved` or
+   * `failed`), in capability name order (ADR 0033).
+   */
+  capabilities?: {
+    [k: string]: Outcome;
+  };
   /**
    * The engine version the suite ran against.
    */
@@ -12351,6 +12386,28 @@ export interface SecretInputRefusedDetails {
    * Why it may not go there.
    */
   reason: SecretInputRefusedReason;
+  /**
+   * The Secret reference.
+   */
+  reference: string;
+}
+/**
+ * What `secret_provider_not_shared` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SecretProviderNotSharedDetails".
+ */
+export interface SecretProviderNotSharedDetails {
+  /**
+   * The Secret placeholder the value was for, or the setting's key where
+   * no placeholder names it (such as `run_state.key_reference` or
+   * `secrets.resolve_each_use`).
+   */
+  placeholder: string;
+  /**
+   * The local-only provider, by its scheme (`keychain` or `secretfile`).
+   */
+  provider: string;
   /**
    * The Secret reference.
    */

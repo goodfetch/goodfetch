@@ -83,6 +83,35 @@
     },
     {
       "expect": {
+        "method": "notification.subscribe",
+        "params": {
+          "_meta": { "raw": true },
+          "channel": "alerts",
+          "url": "https://hooks.example.test/sink",
+          "events": ["sink_failed"]
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32006,
+          "message": "`sink_failed` is part of Foxhound, and this engine is Collie 0.0.0.",
+          "data": {
+            "code": "not_in_product",
+            "retryable": false,
+            "product": "collie",
+            "product_version": "0.0.0",
+            "needs": "foxhound",
+            "requested": "sink_failed",
+            "fix": "Run it with Foxhound, which contains everything Collie does (`cargo install goodfetch-foxhound --locked --features executable`), or connect to a Foxhound engine.",
+            "install": "cargo install goodfetch-foxhound --locked --features executable"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
         "method": "run.start",
         "params": {}
       }

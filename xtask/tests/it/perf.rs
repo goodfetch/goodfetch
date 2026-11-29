@@ -728,3 +728,69 @@ fn unreadable_pull_request_is_an_error_never_a_pass() {
 
     assert_eq!(outcome.code, 2);
 }
+
+/// Every Collie TypeScript package entry (client, browser, testing, SDK,
+/// adapters, Integrations) is declared in `.size-limit.json`, and a +5 kB
+/// brotli increase on any entry trips `xtask perf` without an accepted
+/// "Performance change" section (ADR 0071; issue 1415).
+///
+/// Covers: story:11-12
+#[test]
+fn collie_size_limit_entries_are_declared_and_trip_at_five_kb() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let config: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".size-limit.json")).expect("read .size-limit.json"),
+    )
+    .expect("parse .size-limit.json");
+    let declared: std::collections::BTreeSet<&str> = config
+        .as_array()
+        .expect(".size-limit.json array")
+        .iter()
+        .filter_map(|entry| entry.get("name").and_then(serde_json::Value::as_str))
+        .collect();
+
+    for required in [
+        "collie-client",
+        "collie-client-browser",
+        "collie-client-testing",
+        "collie",
+        "collie-testing",
+        "collie-ai-sdk",
+        "collie-langchain",
+        "collie-mastra",
+        "collie-integrations-core",
+        "n8n-nodes-collie",
+        "activepieces-collie",
+    ] {
+        assert!(
+            declared.contains(required),
+            "missing Collie size-limit entry `{required}` in .size-limit.json"
+        );
+    }
+
+    let workspace = Workspace::from_fixture("empty");
+    write_bundles(
+        &workspace,
+        &[("collie-client-browser", 20_000)],
+        &[("collie-client-browser", 25_001)],
+    );
+    let outcome = compare(&workspace, &BUNDLES);
+    assert_eq!(
+        outcome.notes(),
+        vec![finding(
+            "performance-change",
+            "size-limit/collie-client-browser brotli"
+        )]
+    );
+
+    let github = pull_request(
+        "## Performance change\n\n- size-limit/collie-client-browser brotli: +5.01 kB, browser runtime test\n",
+        &format!("Performance change accepted for {HEAD_SHA}."),
+    );
+    let accepted = compare_for_pull_request(&workspace, &github, &BUNDLES);
+    assert_eq!(accepted.notes(), vec![], "{}", accepted.stdout);
+    assert_eq!(accepted.findings(), vec![], "{}", accepted.stdout);
+    assert_eq!(accepted.code, 0, "{}", accepted.stderr);
+}

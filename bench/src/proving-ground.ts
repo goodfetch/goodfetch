@@ -43,13 +43,27 @@ export interface Submission {
 /** The oracle's judgement of a result. */
 export type Outcome = "verified" | "incomplete" | "false_success" | "failed";
 
-/** The oracle's answer: its outcome, what was missing, extra or wrong, and its own time. */
+/** Per-field count reported by the Proving ground oracle (`POST /oracle`). */
+export interface OracleFieldScore {
+  readonly expected: number;
+  readonly correct: number;
+}
+
+/** Field-level extraction quality reported by the Proving ground oracle (`POST /oracle`). */
+export interface OracleQuality {
+  readonly fields: Readonly<Record<string, OracleFieldScore>>;
+  readonly expected: number;
+  readonly correct: number;
+}
+
+/** The oracle's answer: its outcome, what was missing, extra or wrong, field quality, and its own time. */
 export interface Judgement {
   readonly task: string;
   readonly outcome: Outcome;
   readonly missing: readonly string[];
   readonly extra: readonly unknown[];
   readonly wrong: readonly unknown[];
+  readonly quality?: OracleQuality | undefined;
   readonly oracle_time_microseconds: number;
 }
 
@@ -89,6 +103,25 @@ const judgement = parserOf<Judgement>({
     missing: { type: "array", items: { type: "string" } },
     extra: { type: "array" },
     wrong: { type: "array" },
+    quality: {
+      type: "object",
+      required: ["fields", "expected", "correct"],
+      properties: {
+        fields: {
+          type: "object",
+          additionalProperties: {
+            type: "object",
+            required: ["expected", "correct"],
+            properties: {
+              expected: { type: "integer", minimum: 0 },
+              correct: { type: "integer", minimum: 0 },
+            },
+          },
+        },
+        expected: { type: "integer", minimum: 0 },
+        correct: { type: "integer", minimum: 0 },
+      },
+    },
     oracle_time_microseconds: { type: "integer", minimum: 0 },
   },
 });

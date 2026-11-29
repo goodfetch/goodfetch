@@ -92,6 +92,7 @@ use output::{ColourChoice, ColourFlag, Human};
 use settings_flags::SettingsFlags;
 
 pub use crate::deploy_templates::{DeployFile, DeployTemplateError, DeployTemplates};
+pub use crate::plugin_suites::{EmbeddedPluginSuite, PluginSuiteLoadError, PluginSuites};
 pub use command_line::printed_command_line;
 pub use init::{StarterFile, Starters};
 pub use skills::{SkillFile, Skills};
@@ -127,6 +128,7 @@ mod other_product;
 mod otlp;
 pub mod output;
 mod plugin;
+mod plugin_test;
 pub mod prompts;
 mod recipe;
 mod runs;
@@ -460,6 +462,10 @@ pub struct Start {
     /// The deployment templates it carries, which `init --deploy` writes:
     /// [`DeployTemplates::COLLIE`] for Collie's.
     pub deploy_templates: DeployTemplates,
+    /// The zstd-compressed Plugin conformance suites it embeds, which
+    /// `plugin test` runs: [`PluginSuites::COLLIE`] for Collie's, Foxhound's
+    /// own (including Foxhound-only kinds) from Foxhound's crate (ADR 0087).
+    pub plugin_suites: PluginSuites,
     /// Its command line, as the OS gave it.
     pub arguments: Vec<OsString>,
     /// Its environment, which `main` reads once (ADR 0059).
@@ -471,7 +477,9 @@ pub struct Start {
 /// # Examples
 ///
 /// ```no_run
-/// use goodfetch_collie::executable::{DeployTemplates, OwnCommands, Skills, Start, Starters, main};
+/// use goodfetch_collie::executable::{
+///     DeployTemplates, OwnCommands, PluginSuites, Skills, Start, Starters, main,
+/// };
 /// use goodfetch_protocol::catalog::Product;
 ///
 /// let exit_code = main(&Start {
@@ -483,6 +491,7 @@ pub struct Start {
 ///     skills: Skills::COLLIE,
 ///     starters: Starters::COLLIE,
 ///     deploy_templates: DeployTemplates::COLLIE,
+///     plugin_suites: PluginSuites::COLLIE,
 ///     arguments: vec!["goodfetch-collie".into(), "--version".into()],
 ///     environment: Default::default(),
 /// });
@@ -878,9 +887,14 @@ fn run(
         Command::Certs { command, .. } => {
             certs::run(command, engine, dependencies, &machine, human)
         }
-        Command::Plugin { command, .. } => {
-            plugin::run(command, engine, dependencies, &machine, human)
-        }
+        Command::Plugin { command, .. } => plugin::run(
+            command,
+            engine,
+            dependencies,
+            &machine,
+            start.plugin_suites,
+            human,
+        ),
         Command::NeedsYou { command, .. } => needs_you::run(
             command,
             (engine, dependencies),

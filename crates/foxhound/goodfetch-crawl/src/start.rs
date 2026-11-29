@@ -236,7 +236,7 @@ impl CrawlRuntime {
                 },
             ));
         };
-        live.run.state.seal().await.map_err(|error| {
+        live.run.browser.state.seal().await.map_err(|error| {
             CallError::protocol(
                 goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
                 format!("failed to flush Run state for `{run_id}`: {error}"),
@@ -258,7 +258,7 @@ impl CrawlRuntime {
         self.crawls
             .live(run_id)
             .await
-            .map(|live| live.run.state.epoch())
+            .map(|live| live.run.browser.state.epoch())
     }
 
     /// Returns the run folder of live Partition `run_id`, if live.
@@ -270,7 +270,7 @@ impl CrawlRuntime {
         self.crawls
             .live(run_id)
             .await
-            .map(|live| live.run.identity.folder().to_path_buf())
+            .map(|live| live.run.browser.identity.folder().to_path_buf())
     }
 
     /// Returns whether Partition `run_id` is currently live on this engine.
@@ -544,7 +544,9 @@ async fn drive_resumed_crawl(
             return;
         }
     };
-    let hooks = redeclared.record(run.identity.id(), &run.state).await;
+    let hooks = redeclared
+        .record(run.browser.identity.id(), &run.browser.state)
+        .await;
     // Boxed: the resumed delivery's future is large.
     Box::pin(delivery::resume(
         run,
@@ -1179,7 +1181,7 @@ async fn notify_personal_data(
         "The Run's schema marks personal-data field(s) {joined} (`\"{PERSONAL_DATA_KEYWORD}\": true`; Purpose: `{purpose}`): review your data-protection obligations (including the CNIL measures for AI training when Purpose is `ai-train`). The Run is not blocked (ADR 0016)."
     );
     tracing::warn!(
-        run_id = %run.identity.id(),
+        run_id = %run.browser.identity.id(),
         fields = %joined,
         purpose = %purpose,
         "{notice}"
@@ -1190,10 +1192,10 @@ async fn notify_personal_data(
         sessions: Vec::new(),
         folder: None,
     };
-    if let Err(error) = run.warnings.warn_once(warning).await {
+    if let Err(error) = run.browser.warnings.warn_once(warning).await {
         tracing::warn!(
             %error,
-            run_id = %run.identity.id(),
+            run_id = %run.browser.identity.id(),
             "the personal-data notice warning was not kept"
         );
     }
@@ -1205,7 +1207,7 @@ async fn notify_personal_data(
         actor: Actor::Engine,
         surface: Some(context.surface()),
         layer: None,
-        run_id: Some(run.identity.id().clone()),
+        run_id: Some(run.browser.identity.id().clone()),
     };
     if let Err(error) = context
         .engine()
@@ -1218,13 +1220,13 @@ async fn notify_personal_data(
                 "datasets": datasets_json,
                 "purpose": purpose,
             }),
-            run.identity.clock().timestamp(),
+            run.browser.identity.clock().timestamp(),
         )
         .await
     {
         tracing::error!(
             %error,
-            run_id = %run.identity.id(),
+            run_id = %run.browser.identity.id(),
             "the personal-data notice was not recorded in the Audit log"
         );
     }
@@ -1274,7 +1276,7 @@ async fn record_label_trap_links_off(
         actor: Actor::Engine,
         surface: Some(context.surface()),
         layer: Some(SettingsLayer::Run),
-        run_id: Some(run.identity.id().clone()),
+        run_id: Some(run.browser.identity.id().clone()),
     };
     if let Err(error) = context
         .engine()
@@ -1287,13 +1289,13 @@ async fn record_label_trap_links_off(
                 "value": false,
                 "default": (CRAWL_TRAP_LINKS_AVOID.default)(),
             }),
-            run.identity.clock().timestamp(),
+            run.browser.identity.clock().timestamp(),
         )
         .await
     {
         tracing::error!(
             %error,
-            run_id = %run.identity.id(),
+            run_id = %run.browser.identity.id(),
             "the Label-level trap-links switch-off was not recorded in the Audit log"
         );
     }
@@ -1359,7 +1361,7 @@ async fn start_new(
     notify_personal_data(&run, &opening, settings.resolved(), context).await;
     record_label_trap_links_off(&run, &labels, settings.resolved(), context).await;
     let started = RunStarted {
-        run_id: run.identity.id().clone(),
+        run_id: run.browser.identity.id().clone(),
         started_as: StartedAs::New,
         lifecycle: Lifecycle::Running,
         needs: Product::Foxhound,
@@ -1367,13 +1369,14 @@ async fn start_new(
     // Its Limits hold it before its driver sends a request; a
     // crawl they cannot hold ends `failed` rather than run unheld.
     if let Err(error) = limits.give(&started, context).await {
-        run.end(delivery::failed(&run.identity, &error)).await;
+        run.end(delivery::failed(&run.browser.identity, &error))
+            .await;
         return Err(error);
     }
     let seeds = new_answers.get().cloned().unwrap_or_default();
     mark_initial_idle(&run, &settings, &seeds);
-    let code_free = CodeFree::of(crawl, &crawls, &tiers, &run.identity);
-    run.identity.spawn(delivery::drive(
+    let code_free = CodeFree::of(crawl, &crawls, &tiers, &run.browser.identity);
+    run.browser.identity.spawn(delivery::drive(
         Arc::clone(&run),
         context.clone(),
         crawls

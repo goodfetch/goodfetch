@@ -782,6 +782,24 @@ class CertificateExceptionMark(BaseModel):
     """
 
 
+class CertificateExceptionUnsupportedDetails(BaseModel):
+    """What `certificate_exception_unsupported` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    setting: str
+    """
+    The setting that names the certificate exception
+    (`tls.accept_invalid_certs` or `tls.trusted_cas`).
+    """
+    source: str
+    """
+    The Session source kind that cannot honour the exception
+    (`cdp_url`, `running_browser` or `client_browser`).
+    """
+
+
 class CertsAcceptParams(BaseModel):
     """
     What `certs.accept` takes: the host, and the changed key the person

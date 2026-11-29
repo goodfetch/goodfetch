@@ -2308,6 +2308,32 @@
       ],
       "type": "object"
     },
+    "CertificateExceptionUnsupportedDetails": {
+      "description": "What `certificate_exception_unsupported` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to change so the Session can open.",
+          "type": "string"
+        },
+        "setting": {
+          "arrived_in": "0.1",
+          "description": "The setting that names the certificate exception\n(`tls.accept_invalid_certs` or `tls.trusted_cas`).",
+          "type": "string"
+        },
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The Session source kind that cannot honour the exception\n(`cdp_url`, `running_browser` or `client_browser`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "setting",
+        "source",
+        "fix"
+      ],
+      "type": "object"
+    },
     "CertificateFailure": {
       "anyOf": [
         {
@@ -31219,6 +31245,19 @@
       "group": "refused",
       "json_rpc_class": -32002,
       "name": "certificate_changed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Session with a certificate exception (`tls.accept_invalid_certs` or `tls.trusted_cas`) cannot open on a third-party CDP browser or a Borrowed browser, because the engine cannot make that browser trust its TLS relay. The exception is never silently ignored: remove it, or open the Session on a browser the engine or a Browser host launches.",
+      "details": {
+        "$ref": "#/$defs/CertificateExceptionUnsupportedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "certificate_exception_unsupported",
       "product": "collie",
       "retryable": false
     },

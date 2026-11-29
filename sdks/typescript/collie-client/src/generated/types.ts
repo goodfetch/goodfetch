@@ -3754,6 +3754,24 @@ export interface CertificateExceptionMark {
   spkiSha256: string;
 }
 /**
+ * What `certificate_exception_unsupported` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CertificateExceptionUnsupportedDetails".
+ */
+export interface CertificateExceptionUnsupportedDetails {
+  /**
+   * The setting that names the certificate exception
+   * (`tls.accept_invalid_certs` or `tls.trusted_cas`).
+   */
+  setting: string;
+  /**
+   * The Session source kind that cannot honour the exception
+   * (`cdp_url`, `running_browser` or `client_browser`).
+   */
+  source: string;
+}
+/**
  * What `certificate_invalid` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema

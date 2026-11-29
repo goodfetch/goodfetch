@@ -475,4 +475,23 @@ fn only_a_browser_launched_here_holds_a_local_address(#[case] kind: Kind, #[case
     assert_eq!(kind.launched_here(), holds);
 }
 
+/// A certificate exception is honoured by any browser launched here or on a
+/// Browser host, and refused on a Borrowed browser (`cdp_url`,
+/// `running_browser` or `client_browser`; ADRs 0042 and 0056).
+///
+/// Covers: story:4-42
+#[rstest::rstest]
+#[case::launched(Kind::Launched, true)]
+#[case::profile_directory(Kind::ProfileDirectory, true)]
+#[case::in_place_profile_directory(Kind::InPlaceProfileDirectory, true)]
+#[case::borrowed(Kind::Borrowed, false)]
+#[case::persons_browser_host(Kind::PersonsBrowserHost, true)]
+#[case::hosted_browser_host(Kind::HostedBrowserHost, true)]
+fn only_a_borrowed_browser_refuses_a_certificate_exception(
+    #[case] kind: Kind,
+    #[case] supported: bool,
+) {
+    assert_eq!(kind.supports_certificate_exception(), supported);
+}
+
 use super::Source as Kind;

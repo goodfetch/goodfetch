@@ -718,43 +718,10 @@ async fn wait_for_resolution(
                 return Ok(PauseOutcome::Condition { waited });
             }
             Some(req) = answers.recv() => {
-                match req.answer {
-                    PauseAnswer::Decline => {
-                        let _ = req.reply.send(PagePauseAnswered {
-                            accepted: true,
-                            reason: None,
-                        });
-                        let waited = millis(page.clock.now() - pause_started);
-                        return Ok(PauseOutcome::Declined {
-                            person: req.person,
-                            note: req.note,
-                            waited,
-                        });
-                    }
-                    PauseAnswer::Done | PauseAnswer::HandBack => {
-                        let holds = match compiled_until {
-                            Some(until) => until.holds_now(page, form).await,
-                            None => true,
-                        };
-                        if holds {
-                            let _ = req.reply.send(PagePauseAnswered {
-                                accepted: true,
-                                reason: None,
-                            });
-                            let waited = millis(page.clock.now() - pause_started);
-                            return Ok(PauseOutcome::Person {
-                                answer: req.answer,
-                                person: req.person,
-                                waited,
-                            });
-                        }
-                        let _ = req.reply.send(PagePauseAnswered {
-                            accepted: false,
-                            reason: Some(
-                                "the pause's `until` condition does not hold yet".to_owned(),
-                            ),
-                        });
-                    }
+                if let Some(outcome) =
+                    handle_pause_answer(req, page, compiled_until, form, pause_started).await
+                {
+                    return Ok(outcome);
                 }
             }
             () = &mut timer_fut => {
@@ -767,6 +734,54 @@ async fn wait_for_resolution(
                     waited,
                 });
             }
+        }
+    }
+}
+
+/// Handles one person's answer to an active Human pause, returning `Some`
+/// when the answer resolves the pause or `None` when `until` still fails.
+async fn handle_pause_answer(
+    req: AnswerRequest,
+    page: &OpenPage,
+    compiled_until: Option<&CompiledUntil>,
+    form: Form,
+    pause_started: tokio::time::Instant,
+) -> Option<PauseOutcome> {
+    match req.answer {
+        PauseAnswer::Decline => {
+            let _ = req.reply.send(PagePauseAnswered {
+                accepted: true,
+                reason: None,
+            });
+            let waited = millis(page.clock.now() - pause_started);
+            Some(PauseOutcome::Declined {
+                person: req.person,
+                note: req.note,
+                waited,
+            })
+        }
+        PauseAnswer::Done | PauseAnswer::HandBack => {
+            let holds = match compiled_until {
+                Some(until) => until.holds_now(page, form).await,
+                None => true,
+            };
+            if holds {
+                let _ = req.reply.send(PagePauseAnswered {
+                    accepted: true,
+                    reason: None,
+                });
+                let waited = millis(page.clock.now() - pause_started);
+                return Some(PauseOutcome::Person {
+                    answer: req.answer,
+                    person: req.person,
+                    waited,
+                });
+            }
+            let _ = req.reply.send(PagePauseAnswered {
+                accepted: false,
+                reason: Some("the pause's `until` condition does not hold yet".to_owned()),
+            });
+            None
         }
     }
 }

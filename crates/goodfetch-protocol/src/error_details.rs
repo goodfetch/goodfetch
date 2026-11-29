@@ -257,6 +257,7 @@ details! {
     crate::settings::SettingUnknownDetails => ErrorCode::SETTING_UNKNOWN,
     crate::settings::edit::PolicyConflictDetails => ErrorCode::POLICY_CONFLICT,
     crate::tls::CertificateChangedDetails => ErrorCode::CERTIFICATE_CHANGED,
+    crate::tls::CertificateExceptionUnsupportedDetails => ErrorCode::CERTIFICATE_EXCEPTION_UNSUPPORTED,
     crate::tls::CertificateInvalidDetails => ErrorCode::CERTIFICATE_INVALID,
     crate::usage::LimitNotUnderstoodDetails => ErrorCode::LIMIT_NOT_UNDERSTOOD,
     crate::usage::LimitRaiseRefusedDetails => ErrorCode::LIMIT_RAISE_REFUSED,

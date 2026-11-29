@@ -179,6 +179,22 @@ impl Source {
             Self::Borrowed | Self::PersonsBrowserHost | Self::HostedBrowserHost => false,
         }
     }
+
+    /// Whether the Session's browser can honour a per-domain certificate
+    /// exception (`tls.accept_invalid_certs` or `tls.trusted_cas`) through an
+    /// engine-owned TLS relay (ADRs 0042 and 0056). A Borrowed browser
+    /// (`cdp_url`, `running_browser`, `client_browser`) cannot be made to
+    /// trust the relay; browsers launched here or on a Browser host can.
+    pub(crate) fn supports_certificate_exception(self) -> bool {
+        match self {
+            Self::Launched
+            | Self::ProfileDirectory
+            | Self::InPlaceProfileDirectory
+            | Self::PersonsBrowserHost
+            | Self::HostedBrowserHost => true,
+            Self::Borrowed => false,
+        }
+    }
 }
 
 /// Who opened a Session, a fixed attribute.

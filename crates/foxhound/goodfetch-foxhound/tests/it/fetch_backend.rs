@@ -977,15 +977,23 @@ fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() 
     assert_eq!(calls[1]["failed"], Value::Null);
     assert_eq!(calls[2]["failed"], json!("limit_reached"));
 
-    // A crawl with no backend reserves zero plugin_units even under the same Limit.
+    assert_no_backend_reserves_nothing(&mut engine, &env, &proving_ground, port);
+}
+
+fn assert_no_backend_reserves_nothing(
+    engine: &mut goodfetch_test_client::Attached,
+    env: &TestEnv,
+    proving_ground: &ProvingGround,
+    port: u16,
+) {
     let no_backend_report = crawl_from(
-        &mut engine,
+        engine,
         &json!({
             "run_id": "fetch-spend-none",
             "seeds": [{ "url": format!("http://catalog.test:{port}/catalog/1"), "label": "catalog" }],
             "labels": { "catalog": {} },
             "settings": settings(
-                &proving_ground,
+                proving_ground,
                 &json!({
                     "fetch": { "tier": "http" },
                     "site_preferences": { "respect_robots_txt": false },
@@ -1006,70 +1014,43 @@ fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() 
             .is_none_or(|units| units.as_array().is_some_and(Vec::is_empty)),
         "{no_backend_report}"
     );
-    assert_eq!(plugin_calls(&env, "fetch-spend-none"), Vec::<Value>::new());
+    assert_eq!(plugin_calls(env, "fetch-spend-none"), Vec::<Value>::new());
 }
 
-/// A POST crawl request carried by a Fetch backend is a read, is sent again on
-/// a retry, and is never hedged or coalesced while a GET is; an Effect sent by
-/// a handler through `page.request` inside a declaration never goes through
-/// the Fetch backend (ADRs 0040, 0106; ticket #1117).
-///
-/// Covers: story:7-233
-#[test]
-fn post_crawl_request_through_fetch_backend_is_read_retried_and_not_hedged_or_coalesced_while_get_is()
- {
-    let env = TestEnv::new();
-    env.user_configuration("governor.http.floor = 2\ngovernor.http.ceiling = 2\n");
-    let proving_ground = ProvingGround::start(&env, 238).unwrap();
-    let port = proving_ground.address().port();
-    let pacing_endpoint = format!("http://pacing.test:{port}");
-
-    install_fetch_plugin(
-        env.home(),
-        "toy-pacing",
-        &json!({
-            "call_back": {
-                "method": "net.fetch",
-                "params": {},
-                "from_request": true,
-                "forward_reply": true,
-            },
-        }),
-        Some(&pacing_endpoint),
-    );
-
-    let mut engine = attached(&env);
-    let base_settings = |more: Value| {
-        let mut s = json!({
-            "fetch": { "tier": "http", "backend": "toy-pacing" },
-            "network": { "resolve": { "pacing.test": [proving_ground.address().ip().to_string()] } },
-            "egress": { "private_ranges": ["pacing.test"] },
-            "politeness": { "domain": { "concurrency": 2, "delay": 0 } },
-            "site_preferences": { "respect_robots_txt": false },
-        });
-        if let (Some(dst), Some(src)) = (s.as_object_mut(), more.as_object()) {
-            for (k, v) in src {
-                if let (Some(dst_obj), Some(src_obj)) =
-                    (dst.get_mut(k).and_then(Value::as_object_mut), v.as_object())
-                {
-                    for (ik, iv) in src_obj {
-                        dst_obj.insert(ik.clone(), iv.clone());
-                    }
-                } else {
-                    dst.insert(k.clone(), v.clone());
+fn pacing_backend_settings(proving_ground: &ProvingGround, more: &Value) -> Value {
+    let mut s = json!({
+        "fetch": { "tier": "http", "backend": "toy-pacing" },
+        "network": { "resolve": { "pacing.test": [proving_ground.address().ip().to_string()] } },
+        "egress": { "private_ranges": ["pacing.test"] },
+        "politeness": { "domain": { "concurrency": 2, "delay": 0 } },
+        "site_preferences": { "respect_robots_txt": false },
+    });
+    if let (Some(dst), Some(src)) = (s.as_object_mut(), more.as_object()) {
+        for (k, v) in src {
+            if let (Some(dst_obj), Some(src_obj)) =
+                (dst.get_mut(k).and_then(Value::as_object_mut), v.as_object())
+            {
+                for (ik, iv) in src_obj {
+                    dst_obj.insert(ik.clone(), iv.clone());
                 }
+            } else {
+                dst.insert(k.clone(), v.clone());
             }
         }
-        s
-    };
+    }
+    s
+}
 
-    // 1. POST crawl request is a read, sent again on retry, and a handler's
-    //    declared Effect `page.request` bypasses the Fetch backend.
+fn assert_post_retry_and_effect_bypass(
+    engine: &mut goodfetch_test_client::Attached,
+    env: &TestEnv,
+    proving_ground: &ProvingGround,
+) {
     let retry_post_url = proving_ground.url("pacing.test", "/articles/1?post=retry");
     let effect_post_url = proving_ground.url("pacing.test", "/articles/1?effect=order");
     let mut attempt_count = 0_u32;
     let finished_retry = crawl_declaring(
-        &mut engine,
+        engine,
         "fetch-post-retry",
         &[json!({
             "url": retry_post_url,
@@ -1078,9 +1059,10 @@ fn post_crawl_request_through_fetch_backend_is_read_retried_and_not_hedged_or_co
             "body": "cmVhZA==",
         })],
         &json!({ "article": {} }),
-        &base_settings(json!({
-            "crawl": { "handler": { "concurrency": 1 } },
-        })),
+        &pacing_backend_settings(
+            proving_ground,
+            &json!({ "crawl": { "handler": { "concurrency": 1 } } }),
+        ),
         &mut |inside: &mut Inside<'_>, handle: &Value| {
             attempt_count += 1;
             if attempt_count == 1 {
@@ -1133,23 +1115,26 @@ fn post_crawl_request_through_fetch_backend_is_read_retried_and_not_hedged_or_co
     );
     assert_eq!(attempt_count, 2);
     assert_eq!(
-        received_for(&proving_ground, "pacing.test", "/articles/1?post=retry"),
+        received_for(proving_ground, "pacing.test", "/articles/1?post=retry"),
         vec!["POST".to_owned(), "POST".to_owned()]
     );
     assert_eq!(
-        received_for(&proving_ground, "pacing.test", "/articles/1?effect=order"),
+        received_for(proving_ground, "pacing.test", "/articles/1?effect=order"),
         vec!["POST".to_owned()]
     );
-    // Only the 2 crawl attempts went through `fetch.request` (both `read`);
-    // the declared Effect's `page.request` bypassed the Fetch backend.
-    let retry_calls = plugin_calls(&env, "fetch-post-retry");
+    let retry_calls = plugin_calls(env, "fetch-post-retry");
     assert_eq!(retry_calls.len(), 2, "{retry_calls:?}");
     assert!(
         retry_calls.iter().all(|c| c["class"] == json!("read")),
         "{retry_calls:?}"
     );
+}
 
-    // 2. Hedging through a Fetch backend: slow GET is hedged, slow POST is not.
+fn assert_hedge_get_not_post(
+    engine: &mut goodfetch_test_client::Attached,
+    env: &TestEnv,
+    proving_ground: &ProvingGround,
+) {
     let mut hedge_seeds: Vec<Value> = (1..=20)
         .map(|n| {
             json!({
@@ -1171,14 +1156,17 @@ fn post_crawl_request_through_fetch_backend_is_read_retried_and_not_hedged_or_co
     }));
 
     let finished_hedge = crawl_declaring(
-        &mut engine,
+        engine,
         "fetch-post-hedge",
         &hedge_seeds,
         &json!({ "article": {} }),
-        &base_settings(json!({
-            "fetch": { "hedge": { "enabled": true, "max_percent": 100 } },
-            "crawl": { "handler": { "concurrency": 1 } },
-        })),
+        &pacing_backend_settings(
+            proving_ground,
+            &json!({
+                "fetch": { "hedge": { "enabled": true, "max_percent": 100 } },
+                "crawl": { "handler": { "concurrency": 1 } },
+            }),
+        ),
         &mut |_, handle: &Value| {
             if handle["crawl_request"]["url"] == last_quick {
                 proving_ground.set_time_step(95).unwrap();
@@ -1192,27 +1180,39 @@ fn post_crawl_request_through_fetch_backend_is_read_retried_and_not_hedged_or_co
         "{finished_hedge}"
     );
     assert_eq!(
-        received_for(&proving_ground, "pacing.test", "/articles/2?slow=get").len(),
+        received_for(proving_ground, "pacing.test", "/articles/2?slow=get").len(),
         2,
         "slow GET through Fetch backend must be hedged"
     );
     assert_eq!(
-        received_for(&proving_ground, "pacing.test", "/articles/3?slow=post").len(),
+        received_for(proving_ground, "pacing.test", "/articles/3?slow=post").len(),
         1,
         "slow POST through Fetch backend must never be hedged"
     );
-    let hedged_urls: Vec<Value> = provenance_entries(&env, "fetch-post-hedge", "hedged")
+    let hedged_urls: Vec<Value> = provenance_entries(env, "fetch-post-hedge", "hedged")
         .into_iter()
         .map(|entry| entry["url"].clone())
         .collect();
     assert_eq!(hedged_urls, vec![json!(slow_get)]);
+}
 
-    // 3. Coalescing through a Fetch backend: identical in-flight GETs from one
-    //    Session coalesce (1 request); identical in-flight POSTs never do (2).
+fn assert_coalesce_get_not_post(
+    engine: &mut goodfetch_test_client::Attached,
+    env: &TestEnv,
+    proving_ground: &ProvingGround,
+) {
     let coalesce_get = proving_ground.url("pacing.test", "/articles/4?coalesce=get");
     let coalesce_post = proving_ground.url("pacing.test", "/articles/5?coalesce=post");
-    let finished_coalesce_get = crawl_with_params(
-        &mut engine,
+    let concurrent_settings = pacing_backend_settings(
+        proving_ground,
+        &json!({
+            "crawl": { "handler": { "concurrency": 2 } },
+            "session": { "pool": { "max_size": 1 } },
+        }),
+    );
+
+    let finished_get = crawl_with_params(
+        engine,
         &json!({
             "run_id": "fetch-coalesce-get",
             "seeds": [
@@ -1220,30 +1220,26 @@ fn post_crawl_request_through_fetch_backend_is_read_retried_and_not_hedged_or_co
                 { "url": coalesce_get, "label": "article", "key": "g2" },
             ],
             "labels": { "article": {} },
-            "settings": base_settings(json!({
-                "crawl": { "handler": { "concurrency": 2 } },
-                "session": { "pool": { "max_size": 1 } },
-            })),
+            "settings": concurrent_settings,
         }),
         &mut |_| json!({ "result": { "records": [] } }),
     );
     assert_eq!(
-        finished_coalesce_get["result"]["lifecycle"],
+        finished_get["result"]["lifecycle"],
         json!("finished"),
-        "{finished_coalesce_get}"
+        "{finished_get}"
     );
     assert_eq!(
-        received_for(&proving_ground, "pacing.test", "/articles/4?coalesce=get").len(),
-        1,
-        "identical GETs through Fetch backend must coalesce"
+        received_for(proving_ground, "pacing.test", "/articles/4?coalesce=get").len(),
+        1
     );
     assert_eq!(
-        provenance_entries(&env, "fetch-coalesce-get", "response_shared").len(),
+        provenance_entries(env, "fetch-coalesce-get", "response_shared").len(),
         1
     );
 
-    let finished_coalesce_post = crawl_with_params(
-        &mut engine,
+    let finished_post = crawl_with_params(
+        engine,
         &json!({
             "run_id": "fetch-coalesce-post",
             "seeds": [
@@ -1251,26 +1247,92 @@ fn post_crawl_request_through_fetch_backend_is_read_retried_and_not_hedged_or_co
                 { "url": coalesce_post, "label": "article", "method": "POST", "body": "cmVhZA==", "key": "p2" },
             ],
             "labels": { "article": {} },
-            "settings": base_settings(json!({
-                "crawl": { "handler": { "concurrency": 2 } },
-                "session": { "pool": { "max_size": 1 } },
-            })),
+            "settings": concurrent_settings,
         }),
         &mut |_| json!({ "result": { "records": [] } }),
     );
     assert_eq!(
-        finished_coalesce_post["result"]["lifecycle"],
+        finished_post["result"]["lifecycle"],
         json!("finished"),
-        "{finished_coalesce_post}"
+        "{finished_post}"
     );
     assert_eq!(
-        received_for(&proving_ground, "pacing.test", "/articles/5?coalesce=post").len(),
-        2,
-        "identical POSTs through Fetch backend must never coalesce"
+        received_for(proving_ground, "pacing.test", "/articles/5?coalesce=post").len(),
+        2
     );
     assert_eq!(
-        provenance_entries(&env, "fetch-coalesce-post", "response_shared").len(),
+        provenance_entries(env, "fetch-coalesce-post", "response_shared").len(),
         0
+    );
+}
+
+/// A POST crawl request carried by a Fetch backend is a read, is sent again on
+/// a retry, and is never hedged or coalesced while a GET is; an Effect sent by
+/// a handler through `page.request` inside a declaration never goes through
+/// the Fetch backend (ADRs 0040, 0106; ticket #1117).
+///
+/// Covers: story:7-233
+#[test]
+fn post_crawl_request_through_fetch_backend_is_read_retried_and_not_hedged_or_coalesced_while_get_is()
+ {
+    let env = TestEnv::new();
+    env.user_configuration("governor.http.floor = 2\ngovernor.http.ceiling = 2\n");
+    let proving_ground = ProvingGround::start(&env, 238).unwrap();
+    let pacing_endpoint = format!("http://pacing.test:{}", proving_ground.address().port());
+
+    install_fetch_plugin(
+        env.home(),
+        "toy-pacing",
+        &json!({
+            "call_back": {
+                "method": "net.fetch",
+                "params": {},
+                "from_request": true,
+                "forward_reply": true,
+            },
+        }),
+        Some(&pacing_endpoint),
+    );
+
+    let mut engine = attached(&env);
+    assert_post_retry_and_effect_bypass(&mut engine, &env, &proving_ground);
+    assert_hedge_get_not_post(&mut engine, &env, &proving_ground);
+    assert_coalesce_get_not_post(&mut engine, &env, &proving_ground);
+}
+
+fn assert_hung_backend_times_out_with(
+    engine: &mut goodfetch_test_client::Attached,
+    proving_ground: &ProvingGround,
+    run_id: &str,
+    url: &str,
+    timeout: &Value,
+    expected_key: &str,
+) {
+    let finished = crawl_declaring(
+        engine,
+        run_id,
+        &[json!({ "url": url, "label": "catalog" })],
+        &json!({ "catalog": {} }),
+        &settings(
+            proving_ground,
+            &json!({
+                "fetch": { "tier": "http", "backend": "hung-fetch" },
+                "timeout": timeout,
+                "crawl": { "retry": { "max": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut |_, _| panic!("hung backend must fail before handler runs"),
+    );
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    let ran = full_outcomes(engine, run_id);
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0]["kind"], json!("failed"));
+    assert_eq!(ran[0]["error"]["code"], json!("deadline_exceeded"));
+    assert_eq!(
+        ran[0]["error"]["details"]["limit"]["key"],
+        json!(expected_key),
+        "{ran:?}"
     );
 }
 
@@ -1304,66 +1366,27 @@ fn hung_fetch_backend_fails_deadline_exceeded_naming_tier_timeout_and_never_outl
 
     let mut engine = attached(&env);
 
-    // 1. Short `timeout.navigation` fails with `deadline_exceeded` naming it.
-    let nav_finished = crawl_declaring(
+    assert_hung_backend_times_out_with(
         &mut engine,
+        &proving_ground,
         "hung-nav-timeout",
-        &[json!({ "url": url, "label": "catalog" })],
-        &json!({ "catalog": {} }),
-        &settings(
-            &proving_ground,
-            &json!({
-                "fetch": { "tier": "http", "backend": "hung-fetch" },
-                "timeout": { "navigation": 300, "first_byte": 5_000 },
-                "crawl": { "retry": { "max": 0 } },
-                "site_preferences": { "respect_robots_txt": false },
-            }),
-        ),
-        &mut |_, _| panic!("hung backend must fail before handler runs"),
+        &url,
+        &json!({ "navigation": 300, "first_byte": 5_000 }),
+        "timeout.navigation",
     );
-    assert_eq!(nav_finished["result"]["lifecycle"], json!("finished"));
-    let nav_outcomes = full_outcomes(&mut engine, "hung-nav-timeout");
-    assert_eq!(nav_outcomes.len(), 1);
-    assert_eq!(nav_outcomes[0]["kind"], json!("failed"));
-    assert_eq!(nav_outcomes[0]["error"]["code"], json!("deadline_exceeded"));
-    assert_eq!(
-        nav_outcomes[0]["error"]["details"]["limit"]["key"],
-        json!("timeout.navigation"),
-        "{nav_outcomes:?}"
-    );
-
-    // 2. Short `timeout.first_byte` fails with `deadline_exceeded` naming it.
-    let fb_finished = crawl_declaring(
+    assert_hung_backend_times_out_with(
         &mut engine,
+        &proving_ground,
         "hung-fb-timeout",
-        &[json!({ "url": url, "label": "catalog" })],
-        &json!({ "catalog": {} }),
-        &settings(
-            &proving_ground,
-            &json!({
-                "fetch": { "tier": "http", "backend": "hung-fetch" },
-                "timeout": { "first_byte": 300, "navigation": 5_000 },
-                "crawl": { "retry": { "max": 0 } },
-                "site_preferences": { "respect_robots_txt": false },
-            }),
-        ),
-        &mut |_, _| panic!("hung backend must fail before handler runs"),
-    );
-    assert_eq!(fb_finished["result"]["lifecycle"], json!("finished"));
-    let fb_outcomes = full_outcomes(&mut engine, "hung-fb-timeout");
-    assert_eq!(fb_outcomes.len(), 1);
-    assert_eq!(fb_outcomes[0]["kind"], json!("failed"));
-    assert_eq!(fb_outcomes[0]["error"]["code"], json!("deadline_exceeded"));
-    assert_eq!(
-        fb_outcomes[0]["error"]["details"]["limit"]["key"],
-        json!("timeout.first_byte"),
-        "{fb_outcomes:?}"
+        &url,
+        &json!({ "first_byte": 300, "navigation": 5_000 }),
+        "timeout.first_byte",
     );
 
-    // 3. Inside a handler whose enclosing lease (`timeout.handler` = 500 ms) is
-    //    far shorter than `timeout.navigation` / `timeout.first_byte` (30 s),
-    //    a hung `page.goto` through the Fetch backend ends at the lease's end
-    //    instead of outliving it.
+    // Inside a handler whose enclosing lease (`timeout.handler` = 500 ms) is
+    // far shorter than `timeout.navigation` / `timeout.first_byte` (30 s),
+    // a hung `page.goto` through the Fetch backend ends at the lease's end
+    // instead of outliving it.
     let mut goto_error = Value::Null;
     let lease_finished = crawl_declaring(
         &mut engine,

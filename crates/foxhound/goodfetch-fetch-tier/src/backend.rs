@@ -741,6 +741,10 @@ impl Body for WholeBody {
 
 #[cfg(test)]
 #[expect(
+    clippy::disallowed_methods,
+    reason = "tests run on the test Clock and Tokio's paused clock (ADR 0059)"
+)]
+#[expect(
     clippy::disallowed_types,
     reason = "unit-test call recorder held for one push, never across an `.await` (ADR 0060)"
 )]

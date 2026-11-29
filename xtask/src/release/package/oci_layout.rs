@@ -348,6 +348,7 @@ pub(super) fn push_layout(
         repository,
         github_token: token,
         bearer: None,
+        allow_loopback: crate::release::publish::oci::is_loopback_base_url(base),
     };
 
     let blobs_dir = effective_dir.join("blobs").join("sha256");
@@ -386,6 +387,7 @@ struct OciPushAuth<'a> {
     repository: &'a str,
     github_token: Option<&'a str>,
     bearer: Option<String>,
+    allow_loopback: bool,
 }
 
 impl OciPushAuth<'_> {
@@ -414,6 +416,7 @@ impl OciPushAuth<'_> {
             self.repository,
             &default_scope,
             self.github_token,
+            self.allow_loopback,
         )?;
         self.bearer = Some(exchanged);
         Ok(true)

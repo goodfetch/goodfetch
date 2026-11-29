@@ -367,4 +367,23 @@ fn seed_fallback_and_nightly_attestation_wiring_work_offline() {
         nightly.contains("clean-up-rules-notes.md"),
         "nightly pre-release notes must include Clean-up rules version and digests"
     );
+
+    // Release workflow also resolves the release line's Clean-up rules before
+    // `attest-build-provenance` and includes `clean-up-rules-notes.md` in notes.
+    let release = std::fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
+        .expect("read release.yml");
+    let rel_pin_pos = release
+        .find("pin-clean-up-rules")
+        .expect("pin-clean-up-rules in release.yml");
+    let rel_attest_pos = release
+        .find("actions/attest-build-provenance")
+        .expect("attest-build-provenance in release.yml");
+    assert!(
+        rel_pin_pos < rel_attest_pos,
+        "release Clean-up rules assets must be staged before attestation"
+    );
+    assert!(
+        release.contains("clean-up-rules-notes.md"),
+        "release notes must include Clean-up rules version and digests"
+    );
 }

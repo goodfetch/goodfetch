@@ -158,6 +158,14 @@ pub fn content_digest(root: &Path) -> io::Result<Digest> {
     Ok(tree_digest(files))
 }
 
+/// The Browser cache tree digest of a single placed file named `file_name`
+/// whose raw byte digest is `file_digest`, matching what [`content_digest`]
+/// computes after placing a non-ZIP single-file artifact (ADRs 0024 and 0098).
+#[must_use]
+pub fn single_file_tree_digest(file_name: &str, file_digest: Digest) -> Digest {
+    tree_digest(vec![(file_name.to_owned(), FILE, file_digest)])
+}
+
 /// A file's kind in a tree's digest.
 pub(crate) const FILE: u8 = b'f';
 

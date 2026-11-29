@@ -1,0 +1,59 @@
+#:schema ./journey.schema.json
+# Crawl configured from a prompt (AI-16), area 9's Foxhound spec (#603). The
+# variants it makes proved, and the tickets that make each one proved:
+# - cli, mcp-stdio, mcp-http: `run.crawl_from_prompt` and its CLI projection
+#   (#1717), plus its MCP projection (area 11, spec #604).
+id = "J-154"
+title = "Configure a crawl from a prompt, review it, then run it"
+goal = """
+A person asks `run.crawl_from_prompt` to compile a crawl declaration for the \
+catalog from a natural-language prompt, reviews the returned declaration and \
+its link-pattern coverage report, and only then starts the crawl explicitly. \
+`run.crawl_from_prompt` MUST sample at most `sample_pages` pages through \
+Politeness and robots.txt, MUST return a valid `CrawlDeclaration` and coverage \
+report without starting any crawl, MUST count its model calls in the program's \
+Run, and starting the reviewed declaration in a separate explicit call MUST \
+extract the catalog's products with Usage equal to the Fake model's own count."""
+area = 9
+product = "foxhound"
+status = "active"
+covers = ["story:9-217", "story:9-220", "row:AI-16"]
+
+[proving_ground]
+seed = 154
+tasks = [
+  { id = "catalog/1", digest = "a7b78e2feb9253d8ff0bf69525c9098ec50586938517174c98704606a408298a" },
+]
+
+[surfaces]
+cli = "M4"
+mcp-stdio = "M4"
+mcp-http = "M4"
+
+[[steps]]
+text = "Point the Model provider setting at the Fake model through this variant's surface: the provider's base URL at the Proving ground's `model.test`"
+
+[[steps]]
+text = "Call `run.crawl_from_prompt` with a prompt describing the catalog task (`catalog/1`) and its start URL, inside an open Run"
+
+[[steps]]
+text = "Inspect the returned `CrawlDeclaration` and its coverage `report` (seeds, Labels with link patterns and matched counts, Payload schemas, Dataset schema, extraction instructions and settings), and verify that no crawl Run has started"
+
+[[steps]]
+text = "Start the reviewed `CrawlDeclaration` explicitly in a separate call naming a Plan file, and wait for the crawl to finish"
+
+[[steps]]
+text = "Read both Runs' reports, their Usage, and the Fake model's own call count (`GET /model-calls`)"
+
+[[expect]]
+text = "The oracle verifies the products extracted by the crawl started from the reviewed declaration"
+task = "catalog/1"
+
+[[expect]]
+text = "`run.crawl_from_prompt` returned a valid `CrawlDeclaration` and a coverage `report` listing each Label's sampled link matches, fetched at most `sample_pages` pages through Politeness and robots.txt, and started no crawl"
+
+[[expect]]
+text = "Starting the reviewed declaration was an explicit separate call whose extraction instructions ran as ordinary `extract` calls learned in the crawl's Plan"
+
+[[expect]]
+text = "Both Runs' Usage equals the Fake model's own count of the calls it served during each Run (`GET /model-calls`)"

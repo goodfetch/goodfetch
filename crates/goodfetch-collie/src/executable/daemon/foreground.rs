@@ -463,8 +463,20 @@ pub(super) fn reach(machine: &Machine<'_>) -> Result<Option<Reach>, Failure> {
             "the Daemon's persistent token cannot be read: {error}"
         ))
     })?;
+    let target = match &configured.termination {
+        Terminating::Files(files) => super::remote::DaemonTarget::Tls {
+            host: configured.address.ip().to_string(),
+            port: configured.address.port(),
+            label: format!("wss://{}", configured.address),
+            ca_file: Some(files.certificate().to_path_buf()),
+            loopback_localhost_fallback: configured.address.ip().is_loopback(),
+        },
+        Terminating::Plain | Terminating::Upstream(_) => {
+            super::remote::DaemonTarget::Plain(DaemonEndpoint::Tcp(configured.address))
+        }
+    };
     Ok(token.map(|token| Reach {
-        endpoint: DaemonEndpoint::Tcp(configured.address),
+        target,
         token: DaemonToken::new(token),
         service: false,
         remote: false,

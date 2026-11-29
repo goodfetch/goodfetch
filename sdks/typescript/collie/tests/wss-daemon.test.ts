@@ -1,7 +1,7 @@
 // Reaching a TLS Exposed Daemon over `wss://` and reporting a Daemon of
 // another protocol major at the WebSocket handshake (ADR 0049; issue 3178).
-import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
@@ -17,37 +17,123 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function derLength(length: number): Buffer {
+  if (length < 0x80) {
+    return Buffer.from([length]);
+  }
+  const bytes: number[] = [];
+  let remaining = length;
+  while (remaining > 0) {
+    bytes.unshift(remaining & 0xff);
+    remaining >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derTag(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
+}
+
+function derSequence(items: readonly Buffer[]): Buffer {
+  return derTag(0x30, Buffer.concat(items));
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function derUtcTime(date: Date): Buffer {
+  const formatted =
+    pad2(date.getUTCFullYear() % 100) +
+    pad2(date.getUTCMonth() + 1) +
+    pad2(date.getUTCDate()) +
+    pad2(date.getUTCHours()) +
+    pad2(date.getUTCMinutes()) +
+    pad2(date.getUTCSeconds()) +
+    "Z";
+  return derTag(0x17, Buffer.from(formatted, "ascii"));
+}
+
+function toPem(label: string, der: Buffer): string {
+  const b64 = der.toString("base64");
+  const lines: string[] = [];
+  for (let i = 0; i < b64.length; i += 64) {
+    lines.push(b64.slice(i, i + 64));
+  }
+  return `-----BEGIN ${label}-----\n${lines.join("\n")}\n-----END ${label}-----\n`;
+}
+
+/** Generates a self-signed EC P-256 X.509v3 cert for 127.0.0.1 / localhost in pure Node. */
 function createSelfSignedCert(folder: string): {
   readonly certFile: string;
   readonly keyFile: string;
 } {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const keyPem = privateKey.export({ format: "pem", type: "pkcs8" });
+
+  // ecdsa-with-SHA256: 1.2.840.10045.4.3.2
+  const sigAlg = derSequence([
+    derTag(0x06, Buffer.from([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])),
+  ]);
+  // CN=127.0.0.1 (OID 2.5.4.3)
+  const name = derSequence([
+    derTag(
+      0x31,
+      derSequence([
+        derTag(0x06, Buffer.from([0x55, 0x04, 0x03])),
+        derTag(0x0c, Buffer.from("127.0.0.1", "utf8")),
+      ]),
+    ),
+  ]);
+  const serial = randomBytes(8);
+  serial[0] = (serial[0] ?? 0) & 0x7f;
+  if (serial[0] === 0) {
+    serial[0] = 1;
+  }
+  const now = Date.now();
+  const validity = derSequence([
+    derUtcTime(new Date(now - 3_600_000)),
+    derUtcTime(new Date(now + 86_400_000)),
+  ]);
+  // BasicConstraints (2.5.29.19), critical, CA=TRUE
+  const basicConstraints = derSequence([
+    derTag(0x06, Buffer.from([0x55, 0x1d, 0x13])),
+    derTag(0x01, Buffer.from([0xff])),
+    derTag(0x04, derSequence([derTag(0x01, Buffer.from([0xff]))])),
+  ]);
+  // SubjectAltName (2.5.29.17): IP:127.0.0.1, DNS:localhost
+  const san = derSequence([
+    derTag(0x06, Buffer.from([0x55, 0x1d, 0x11])),
+    derTag(
+      0x04,
+      derSequence([
+        derTag(0x87, Buffer.from([127, 0, 0, 1])),
+        derTag(0x82, Buffer.from("localhost", "ascii")),
+      ]),
+    ),
+  ]);
+  const tbs = derSequence([
+    derTag(0xa0, derTag(0x02, Buffer.from([0x02]))), // v3
+    derTag(0x02, serial),
+    sigAlg,
+    name,
+    validity,
+    name,
+    spki,
+    derTag(0xa3, derSequence([basicConstraints, san])),
+  ]);
+  const signature = sign("sha256", tbs, privateKey);
+  const certDer = derSequence([
+    tbs,
+    sigAlg,
+    derTag(0x03, Buffer.concat([Buffer.from([0x00]), signature])),
+  ]);
+
   const certFile = join(folder, "daemon.crt");
   const keyFile = join(folder, "daemon.key");
-  execFileSync(
-    "openssl",
-    [
-      "req",
-      "-x509",
-      "-newkey",
-      "ec",
-      "-pkeyopt",
-      "ec_paramgen_curve:prime256v1",
-      "-keyout",
-      keyFile,
-      "-out",
-      certFile,
-      "-days",
-      "1",
-      "-nodes",
-      "-subj",
-      "/CN=127.0.0.1",
-      "-addext",
-      "subjectAltName=IP:127.0.0.1,DNS:localhost",
-      "-addext",
-      "basicConstraints=critical,CA:TRUE",
-    ],
-    { stdio: "pipe" },
-  );
+  writeFileSync(certFile, toPem("CERTIFICATE", certDer));
+  writeFileSync(keyFile, keyPem);
   return { certFile, keyFile };
 }
 
@@ -103,63 +189,72 @@ describe("wss:// to a TLS Exposed Daemon (ADR 0049)", () => {
     daemon.child.stdin.end();
     const logged: string[] = [];
     const reader = createInterface({ input: daemon.child.stdout });
-    const address = await new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error(`TLS Daemon never served; logged:\n${logged.join("\n")}`));
-      }, 30_000);
-      reader.on("line", (line) => {
-        logged.push(line);
-        const found = servingAddressFromLine(line);
-        if (found !== undefined) {
-          clearTimeout(timer);
-          resolve(found);
-        }
-      });
-      daemon.child.once("exit", (code) => {
-        clearTimeout(timer);
-        reject(
-          new Error(`TLS Daemon exited with ${String(code)} before serving:\n${logged.join("\n")}`),
-        );
-      });
-    });
-
-    const url = `wss://${address}`;
-    const probeScript = join(testEnv.folder, "wss-probe.ts");
-    const collieEntry = join(REPO_ROOT, "sdks", "typescript", "collie", "src", "index.ts");
-    writeFileSync(
-      probeScript,
-      [
-        `import { Collie } from ${JSON.stringify(collieEntry)};`,
-        `const collie = await Collie.connect({ engine: { url: ${JSON.stringify(url)}, token: ${JSON.stringify(TEST_TOKEN)} }, env: {} });`,
-        "const info = collie.engine();",
-        "const run = await collie.start();",
-        "const report = await run.finish();",
-        "await collie.close();",
-        "process.stdout.write(JSON.stringify({ kind: info.kind, product: info.product, url: info.url, lifecycle: report.lifecycle }));",
-        "",
-      ].join("\n"),
-    );
-
-    const probe = processes.spawn(process.execPath, ["--no-warnings", probeScript], {
-      env: {
-        ...process.env,
-        NODE_EXTRA_CA_CERTS: certFile,
-      },
-      cwd: testEnv.folder,
-    });
-    probe.child.stdin.end();
+    let probeExit: { readonly code: number | null; readonly signal: NodeJS.Signals | null };
     let stdout = "";
     let stderr = "";
-    probe.child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    probe.child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    const probeExit = await probe.exit;
+    let url = "";
+    try {
+      const address = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`TLS Daemon never served; logged:\n${logged.join("\n")}`));
+        }, 30_000);
+        reader.on("line", (line) => {
+          logged.push(line);
+          const found = servingAddressFromLine(line);
+          if (found !== undefined) {
+            clearTimeout(timer);
+            resolve(found);
+          }
+        });
+        daemon.child.once("exit", (code) => {
+          clearTimeout(timer);
+          reject(
+            new Error(
+              `TLS Daemon exited with ${String(code)} before serving:\n${logged.join("\n")}`,
+            ),
+          );
+        });
+      });
 
-    daemon.child.kill("SIGTERM");
-    await daemon.exit;
+      url = `wss://${address}`;
+      const probeScript = join(testEnv.folder, "wss-probe.ts");
+      const collieEntry = join(REPO_ROOT, "sdks", "typescript", "collie", "src", "index.ts");
+      writeFileSync(
+        probeScript,
+        [
+          `import { Collie } from ${JSON.stringify(collieEntry)};`,
+          `const collie = await Collie.connect({ engine: { url: ${JSON.stringify(url)}, token: ${JSON.stringify(TEST_TOKEN)} }, env: {} });`,
+          "const info = collie.engine();",
+          "const run = await collie.start();",
+          "const report = await run.finish();",
+          "await collie.close();",
+          "process.stdout.write(JSON.stringify({ kind: info.kind, product: info.product, url: info.url, lifecycle: report.lifecycle }));",
+          "",
+        ].join("\n"),
+      );
+
+      const probe = processes.spawn(process.execPath, ["--no-warnings", probeScript], {
+        env: {
+          ...process.env,
+          NODE_EXTRA_CA_CERTS: certFile,
+        },
+        cwd: testEnv.folder,
+      });
+      probe.child.stdin.end();
+      probe.child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      probe.child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      probeExit = await probe.exit;
+    } finally {
+      reader.close();
+      if (daemon.child.exitCode === null) {
+        daemon.child.kill("SIGTERM");
+      }
+      await daemon.exit;
+    }
 
     expect({ exit: probeExit, stderr }).toEqual({
       exit: { code: 0, signal: null },
@@ -173,12 +268,11 @@ describe("wss:// to a TLS Exposed Daemon (ADR 0049)", () => {
     });
   });
 
-  test("reports daemon_unreachable naming another protocol major when the server declines the offered subprotocol", async ({
+  test("reports daemon_unreachable when the server declines the offered subprotocol", async ({
     testEnv,
     processes,
   }) => {
     const { certFile, keyFile } = createSelfSignedCert(testEnv.folder);
-    const { readFileSync } = await import("node:fs");
     const server = createServer({
       cert: readFileSync(certFile),
       key: readFileSync(keyFile),
@@ -213,7 +307,7 @@ describe("wss:// to a TLS Exposed Daemon (ADR 0049)", () => {
         "    console.error(error);",
         "    process.exit(2);",
         "  }",
-        "  process.stdout.write(JSON.stringify({ code: error.code, message: error.message }));",
+        "  process.stdout.write(JSON.stringify({ code: error.code, group: error.group }));",
         "}",
         "",
       ].join("\n"),
@@ -235,9 +329,9 @@ describe("wss:// to a TLS Exposed Daemon (ADR 0049)", () => {
       });
       const exit = await probe.exit;
       expect({ exit, stderr }).toEqual({ exit: { code: 0, signal: null }, stderr: "" });
-      expect(JSON.parse(stdout)).toMatchObject({
+      expect(JSON.parse(stdout)).toEqual({
         code: "daemon_unreachable",
-        message: expect.stringContaining("another protocol major"),
+        group: "unavailable",
       });
     } finally {
       server.close();

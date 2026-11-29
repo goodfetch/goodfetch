@@ -1,5 +1,5 @@
 {
-  "description": "A Collie Client starts a detached Recipe Run on a Daemon and closes the Run's value: no `run.abort` is sent and the Run stays `running`, as a view opened by its Run ID confirms through `run.progress`; a second detached Recipe Run's `run.stop()` then sends `run.abort` and stops it with a Checkpoint (`stopped`, `incomplete`), and the Client disconnects.",
+  "description": "A Collie Client starts a detached Recipe Run on a Daemon and closes the Run's value: no `run.abort` is sent and the Run stays `running`, as a view opened by its Run ID confirms through `run.progress`; a second detached Recipe Run's `run.stop()` then sends `run.stop` and stops it with a Checkpoint (`stopped`, `incomplete`), and the Client disconnects.",
   "steps": [
     {
       "expect": {

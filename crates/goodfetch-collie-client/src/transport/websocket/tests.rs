@@ -1,5 +1,3 @@
-use std::net::{Ipv4Addr, SocketAddr};
-
 use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_protocol::catalog::PROTOCOL_VERSION;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
@@ -13,8 +11,11 @@ use super::{ExposedDaemon, Link, open};
 
 fn exposed() -> ExposedDaemon {
     ExposedDaemon {
-        address: SocketAddr::from((Ipv4Addr::LOCALHOST, 7700)),
+        host: "127.0.0.1".to_owned(),
+        port: 7700,
         authority: "127.0.0.1:7700".to_owned(),
+        tls: false,
+        ca_file: None,
     }
 }
 

@@ -39,9 +39,7 @@ use goodfetch_mcp::transports::{
 use goodfetch_protocol::audit::{Actor, Listener, RefusalReason, TLS_TERMINATED_UPSTREAM};
 use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::connection::ProductVersion;
-use goodfetch_protocol::daemon::{
-    DaemonEndpoint, DaemonToken, TLS_CERT_FILE, TLS_KEY_FILE, TLS_UPSTREAM,
-};
+use goodfetch_protocol::daemon::{DaemonToken, TLS_CERT_FILE, TLS_KEY_FILE, TLS_UPSTREAM};
 use goodfetch_protocol::mcp::{OAUTH_AUDIENCE, OAUTH_ISSUER, PROFILE};
 use goodfetch_protocol::settings::SettingsLayer;
 use secrecy::SecretString;
@@ -277,7 +275,7 @@ fn parse_http_bind(raw: &str) -> Result<SocketAddr, String> {
 }
 
 struct DaemonConnector {
-    endpoint: DaemonEndpoint,
+    target: super::daemon::remote::DaemonTarget,
     config: EngineLinkConfig,
 }
 
@@ -286,12 +284,12 @@ impl EngineConnector for DaemonConnector {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>> {
         Box::pin(async move {
-            let connection = transport::connect_daemon(&self.endpoint)
+            let connection = super::daemon::remote::connect_target(&self.target)
                 .await
                 .map_err(|err| {
                     EngineLinkError::Transport(format!(
                         "the Daemon at {} does not answer: {err}",
-                        self.endpoint
+                        self.target
                     ))
                 })?;
             let (read, write) = connection.split();
@@ -516,7 +514,7 @@ pub(super) fn run(
 )]
 fn run_stdio(
     choice: Choice,
-    daemon: Option<(DaemonEndpoint, DaemonToken)>,
+    daemon: Option<(super::daemon::remote::DaemonTarget, DaemonToken)>,
     server_options: ServerOptions,
     engine: &Engine,
     dependencies: Dependencies,
@@ -527,14 +525,14 @@ fn run_stdio(
     let rt = runtime::multi_thread(Threads::of(settings));
 
     let served = rt.block_on(async {
-        if let Some((endpoint, token)) = daemon {
+        if let Some((target, token)) = daemon {
             let config = EngineLinkConfig {
                 product,
                 product_version: product_version.clone(),
                 token: Some(token.expose().to_owned()),
                 live_view_base_url: None,
             };
-            match transport::connect_daemon(&endpoint).await {
+            match super::daemon::remote::connect_target(&target).await {
                 Ok(connection) => {
                     let (read, write) = connection.split();
                     match EngineLink::connect_split(read, write, config).await {
@@ -553,10 +551,10 @@ fn run_stdio(
                     }
                 }
                 Err(error) if choice == Choice::Daemon => {
-                    return Err(format!("the Daemon at {endpoint} does not answer: {error}"));
+                    return Err(format!("the Daemon at {target} does not answer: {error}"));
                 }
                 Err(error) => {
-                    tracing::warn!(%error, %endpoint, "Daemon unreachable; running engine in-process");
+                    tracing::warn!(%error, %target, "Daemon unreachable; running engine in-process");
                 }
             }
         }
@@ -675,17 +673,17 @@ async fn activate_http_tls(
 
 async fn probe_daemon_for_http(
     choice: Choice,
-    daemon: Option<(DaemonEndpoint, DaemonToken)>,
-) -> Option<(DaemonEndpoint, DaemonToken)> {
+    daemon: Option<(super::daemon::remote::DaemonTarget, DaemonToken)>,
+) -> Option<(super::daemon::remote::DaemonTarget, DaemonToken)> {
     match daemon {
-        Some((endpoint, token)) if choice == Choice::Daemon => Some((endpoint, token)),
-        Some((endpoint, token)) => match transport::connect_daemon(&endpoint).await {
+        Some((target, token)) if choice == Choice::Daemon => Some((target, token)),
+        Some((target, token)) => match super::daemon::remote::connect_target(&target).await {
             Ok(connection) => {
                 drop(connection);
-                Some((endpoint, token))
+                Some((target, token))
             }
             Err(error) => {
-                tracing::warn!(%error, %endpoint, "Daemon unreachable; running engine in-process");
+                tracing::warn!(%error, %target, "Daemon unreachable; running engine in-process");
                 None
             }
         },
@@ -700,7 +698,7 @@ async fn probe_daemon_for_http(
 fn run_http(
     raw_bind: &str,
     choice: Choice,
-    daemon: Option<(DaemonEndpoint, DaemonToken)>,
+    daemon: Option<(super::daemon::remote::DaemonTarget, DaemonToken)>,
     server_options: ServerOptions,
     engine: &Engine,
     dependencies: Dependencies,
@@ -816,7 +814,7 @@ async fn serve_http_on_daemon(
     auth: HttpAuth,
     tls: HttpTls,
     startup_token: Option<String>,
-    endpoint: DaemonEndpoint,
+    target: super::daemon::remote::DaemonTarget,
     daemon_token: DaemonToken,
     server_options: ServerOptions,
     product: Product,
@@ -825,7 +823,7 @@ async fn serve_http_on_daemon(
     shutdown: CancellationToken,
 ) -> Result<(), String> {
     let connector = SharedEngineConnector::new(DaemonConnector {
-        endpoint,
+        target,
         config: EngineLinkConfig {
             product,
             product_version,

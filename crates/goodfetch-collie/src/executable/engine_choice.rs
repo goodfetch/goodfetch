@@ -539,7 +539,7 @@ fn on<T>(
     match answer {
         // The call in flight, the command's own or a later one on the same
         // Connection, is the one whose answer is lost.
-        Answer::Unanswered(_) => Answer::Error(connection_lost(&found.endpoint, &link.method)),
+        Answer::Unanswered(_) => Answer::Error(connection_lost_at(&found.target, &link.method)),
         answer => answer,
     }
 }
@@ -640,6 +640,12 @@ pub(crate) fn hello(
 /// dropped before `method` was answered: `connection_lost`, which exits
 /// its group's row, `8`.
 pub fn connection_lost(endpoint: &DaemonEndpoint, method: &str) -> ErrorObject {
+    connection_lost_at(endpoint, method)
+}
+
+/// Internal variant of [`connection_lost`] accepting any displayable Daemon target
+/// (including TLS `wss://` endpoints).
+pub(super) fn connection_lost_at(endpoint: &dyn std::fmt::Display, method: &str) -> ErrorObject {
     let details = json!({
         "fix": "Check whether the call took effect, then run the command again; `daemon status` shows whether the Daemon still runs.",
     });
@@ -716,15 +722,15 @@ impl Link {
         }
     }
 
-    /// A Connection to the Daemon at `endpoint`, opened with `hello`; once
+    /// A Connection to the Daemon at `target`, opened with `hello`; once
     /// connected, it listens for the interrupts `interrupts` gives, on the
     /// command's runtime.
-    pub(crate) async fn open(
-        endpoint: &DaemonEndpoint,
+    pub(super) async fn open(
+        target: &super::daemon::remote::DaemonTarget,
         hello: &HelloParams,
         interrupts: fn() -> Interrupts,
     ) -> Result<Self, Opening> {
-        let connection = transport::connect_daemon(endpoint)
+        let connection = super::daemon::remote::connect_target(target)
             .await
             .map_err(|_| Opening::Unreachable)?;
         let mut link = Self::of(connection, interrupts());

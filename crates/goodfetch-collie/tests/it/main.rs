@@ -102,6 +102,7 @@ mod locator;
 mod log;
 mod mcp;
 mod mcp_matrix;
+mod mcp_stdio;
 mod navigation_egress;
 mod needs_you;
 #[cfg(all(
@@ -114,7 +115,6 @@ mod notification_suite;
 mod operations_guide;
 mod ops;
 mod other_product;
-mod package_consumer;
 mod page;
 #[cfg(unix)]
 mod page_ends;

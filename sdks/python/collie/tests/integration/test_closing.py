@@ -10,6 +10,9 @@ that the close ended the engine's input. TypeScript's `closing.test.ts` is
 its twin.
 """
 
+from collections.abc import AsyncIterable, Iterable
+from contextlib import AbstractAsyncContextManager, AbstractContextManager
+
 import anyio
 import pytest
 from collie_calls import engine_warnings, failure, open_collie
@@ -19,6 +22,7 @@ from goodfetch_collie import (
     ClosedError,
     Collie,
     GoodfetchError,
+    RunProgress,
     RunStateUnavailableError,
     StartedAs,
 )
@@ -34,6 +38,24 @@ from goodfetch_test_support import (
 from goodfetch_test_support import Product as ToolProduct
 
 SHOP_URL = "https://shop.test/"
+
+
+async def _first_progress_lifecycle(
+    progress: AbstractAsyncContextManager[AsyncIterable[RunProgress]]
+    | AbstractContextManager[Iterable[RunProgress]],
+) -> str:
+    """Reads the first progress event's lifecycle from an async or sync sequence."""
+    if isinstance(progress, AbstractAsyncContextManager):
+        async with progress as stream:
+            return str((await anext(aiter(stream))).lifecycle)
+
+    def read_first(
+        sync_progress: AbstractContextManager[Iterable[RunProgress]],
+    ) -> str:
+        with sync_progress as stream:
+            return str(next(iter(stream)).lifecycle)
+
+    return await anyio.to_thread.run_sync(read_first, progress)
 
 
 @pytest.mark.client_case(id="children-close-with-their-parent", mode="attached")
@@ -243,17 +265,7 @@ async def test_closing_a_detached_runs_value_leaves_it_running_and_stop_stops_it
     await run.close()
     after_close = await failure(run.finish())
     view = await collie.open_run("nightly-prices")
-    progress_iter = view.progress()
-    if way is Way.SYNC:
-
-        def first_progress() -> str:
-            with progress_iter as stream:
-                return str(next(iter(stream)).lifecycle)
-
-        progress_lifecycle = await anyio.to_thread.run_sync(first_progress)
-    else:
-        async with progress_iter as stream:
-            progress_lifecycle = str((await anext(aiter(stream))).lifecycle)
+    progress_lifecycle = await _first_progress_lifecycle(view.progress())
     await view.close()
     weekly = await collie.start_recipe(
         "shop-prices", run_id="weekly-prices", detached=True

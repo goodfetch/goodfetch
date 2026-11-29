@@ -163,6 +163,10 @@ function stageSdkPackage(options: {
   writeFileSync(join(options.dest, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 function stagePlatformPackage(options: {
   readonly productKey: "collie" | "foxhound";
   readonly executable: string;
@@ -181,24 +185,23 @@ function stagePlatformPackage(options: {
     options.os === process.platform &&
     options.cpu === process.arch
   ) {
-    // Wrap the real debug binary so Verdaccio does not have to ingest a
-    // multi-hundred-megabyte unstripped debug executable twice per run, while
-    // every invocation still runs the real `goodfetch-collie` binary.
-    writeFileSync(
-      binPath,
-      [
-        "#!/usr/bin/env node",
-        'import { spawnSync } from "node:child_process";',
-        `const result = spawnSync(${JSON.stringify(options.binarySource)}, process.argv.slice(2), { stdio: "inherit" });`,
-        "process.exit(result.status ?? 1);",
-        "",
-      ].join("\n"),
-    );
-    chmodSync(binPath, 0o755);
+    if (options.os === "win32") {
+      // On Windows `CreateProcess` executes `.exe` directly, so stage the
+      // actual compiled executable rather than a text wrapper.
+      copyFileSync(options.binarySource, binPath);
+    } else {
+      // On POSIX wrap the real debug binary with `/bin/sh` so Verdaccio does
+      // not ingest multi-hundred-megabyte unstripped debug executables twice
+      // per run, while every invocation still runs the real binary directly.
+      writeFileSync(binPath, `#!/bin/sh\nexec ${shellQuote(options.binarySource)} "$@"\n`);
+      chmodSync(binPath, 0o755);
+    }
+  } else if (options.os === "win32") {
+    writeFileSync(binPath, `${options.executable} ${options.version}\n`);
   } else {
     writeFileSync(
       binPath,
-      `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(`${options.executable} ${options.version}\n`)});\n`,
+      `#!/bin/sh\nprintf '%s\\n' ${shellQuote(`${options.executable} ${options.version}`)}\n`,
     );
     chmodSync(binPath, 0o755);
   }
@@ -215,19 +218,27 @@ function stagePlatformPackage(options: {
   writeFileSync(join(options.dest, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
-function collieExecutablePath(): string {
+function productExecutablePath(product: "collie" | "foxhound"): string | null {
   const manifestPath =
     process.env["GOODFETCH_TEST_TOOLS"] ?? join(REPO_ROOT, "target", "test-tools.json");
   if (existsSync(manifestPath)) {
     const tools = readJsonRecord(manifestPath);
-    if (typeof tools["collie"] === "string" && existsSync(tools["collie"])) {
-      return tools["collie"];
+    if (typeof tools[product] === "string" && existsSync(tools[product])) {
+      return tools[product];
     }
   }
   const suffix = process.platform === "win32" ? ".exe" : "";
-  const debugBin = join(REPO_ROOT, "target", "debug", `goodfetch-collie${suffix}`);
+  const debugBin = join(REPO_ROOT, "target", "debug", `goodfetch-${product}${suffix}`);
   if (existsSync(debugBin)) {
     return debugBin;
+  }
+  return null;
+}
+
+function collieExecutablePath(): string {
+  const found = productExecutablePath("collie");
+  if (found !== null) {
+    return found;
   }
   throw new Error("goodfetch-collie executable not found; run `just _test-tools --tool collie`");
 }
@@ -242,6 +253,7 @@ function stageRelease(
   const releaseDir = join(root, `release-${version}`);
   const packages: string[] = [];
   const tarballs: Record<string, string> = {};
+  const foxhoundExe = productExecutablePath("foxhound");
 
   const clientDir = join(releaseDir, "collie-client");
   stageSdkPackage({
@@ -263,7 +275,7 @@ function stageRelease(
       key: "foxhound" as const,
       executable: "goodfetch-foxhound",
       dist: compiled.foxhoundDist,
-      bin: null,
+      bin: foxhoundExe,
     },
   ]) {
     const optionalDeps: Record<string, string> = {};

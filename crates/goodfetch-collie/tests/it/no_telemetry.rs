@@ -7,27 +7,20 @@
 //! In CI (Pre-merge and Release, #135), this test executes under
 //! `ci/egress/egress.sh deny` with the Egress canary, so any outbound
 //! connection beyond loopback fails the job immediately.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "integration test spawns the Collie MCP server over stdio"
-)]
 
 use std::collections::BTreeSet;
-use std::io::Write as _;
-use std::process::Stdio;
-use std::time::Duration;
 
 use goodfetch_collie::{Collie, ConnectOptions};
 use goodfetch_protocol::page::{Asked, FormatsRequest};
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_test_support::{
-    ProvingGround, ReceivedRequests, StrictStdout, TestEnv, browser_cache_in_home, cli,
-    real_time_runtime,
+    ProvingGround, ReceivedRequests, TestEnv, browser_cache_in_home, cli, real_time_runtime,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::COLLIE;
 use crate::daemon::StopsTheDaemon;
+use crate::mcp_stdio::McpStdioSession;
 
 const SEED: u64 = 14150;
 const TASK: &str = "catalog/2";
@@ -104,113 +97,10 @@ fn run_cli_drive(env: &TestEnv, url: &str) {
     assert_eq!(finished.exit, Some(0), "{finished}");
 }
 
-fn send_mcp(stdin: &mut std::process::ChildStdin, value: &Value) {
-    let mut bytes = serde_json::to_vec(value).unwrap();
-    bytes.push(b'\n');
-    stdin.write_all(&bytes).unwrap();
-    stdin.flush().unwrap();
-}
-
-fn call_mcp_tool(
-    stdin: &mut std::process::ChildStdin,
-    stdout: &mut StrictStdout,
-    id: i64,
-    name: &str,
-    arguments: &Value,
-) -> Value {
-    send_mcp(
-        stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": { "name": name, "arguments": arguments }
-        }),
-    );
-    let reply = stdout.try_next().unwrap().unwrap();
-    assert_eq!(reply["id"], id, "{name}: {reply}");
-    assert_ne!(reply["result"]["isError"], json!(true), "{name}: {reply}");
-    reply["result"]["structuredContent"].clone()
-}
-
 fn run_mcp_drive(env: &TestEnv, url: &str) {
-    let mut command = std::process::Command::new(COLLIE);
-    command
-        .env_clear()
-        .envs(env.env_os())
-        .args(["mcp", "--profile", "browser", "--attached"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let process = env.spawn(&mut command).unwrap();
-    let mut stdout = StrictStdout::of(&process)
-        .unwrap()
-        .within(Duration::from_secs(30));
-    let mut stdin = process.child().stdin.take().unwrap();
-
-    send_mcp(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "clientInfo": { "name": "no-telemetry-mcp", "version": "1.0.0" }
-            }
-        }),
-    );
-    assert_eq!(stdout.try_next().unwrap().unwrap()["id"], 1);
-    send_mcp(
-        &mut stdin,
-        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-    );
-
-    let run = call_mcp_tool(&mut stdin, &mut stdout, 2, "run_start", &json!({}));
-    let run_id = run["run_id"].as_str().unwrap().to_owned();
-    let session = call_mcp_tool(
-        &mut stdin,
-        &mut stdout,
-        3,
-        "run_new_session",
-        &json!({ "run_id": run_id }),
-    );
-    let session_id = session["session_id"].as_str().unwrap().to_owned();
-    let page = call_mcp_tool(
-        &mut stdin,
-        &mut stdout,
-        4,
-        "session_new_page",
-        &json!({ "session_id": session_id }),
-    );
-    let page_id = page["page_id"].as_str().unwrap().to_owned();
-    let _goto = call_mcp_tool(
-        &mut stdin,
-        &mut stdout,
-        5,
-        "page_goto",
-        &json!({ "page_id": page_id, "url": url }),
-    );
-    let formats = call_mcp_tool(
-        &mut stdin,
-        &mut stdout,
-        6,
-        "page_formats",
-        &json!({ "page_id": page_id, "formats": { "text": true } }),
-    );
-    assert!(formats["text"].as_str().is_some_and(|t| !t.is_empty()));
-    let finished = call_mcp_tool(
-        &mut stdin,
-        &mut stdout,
-        7,
-        "run_finish",
-        &json!({ "run_id": run_id }),
-    );
-    assert_eq!(finished["lifecycle"], "finished");
-
-    drop(stdin);
-    assert!(process.child().wait().unwrap().success());
+    let mut session = McpStdioSession::start(env, "no-telemetry-mcp", None);
+    session.drive_browser_page(url);
+    session.finish();
 }
 
 /// A full SDK run, a CLI run and an MCP session send nothing beyond loopback

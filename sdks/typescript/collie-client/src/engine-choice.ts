@@ -5,10 +5,11 @@
 // Goodfetch home and answers, else an Attached engine. `attached` and
 // `daemon` choose one of the two, and `{ url, token }` a remote Daemon,
 // whatever the environment says; there is no `GOODFETCH_ENGINE`. A remote
-// Daemon's address is `ws://` on loopback, reached over WebSocket with the
-// subprotocol `goodfetch.v<major>` (ADR 0049; spec #606's Transports):
-// `wss://` and addresses beyond loopback wait for the Daemon's TLS, so a
-// token never crosses the network in the clear. A token
+// Daemon's address is `wss://<host>[:<port>]` (default port 443) or `ws://`
+// on loopback with an explicit port, reached over WebSocket with the
+// subprotocol `goodfetch.v<major>` (ADR 0049; spec #606's Transports): plain
+// `ws://` stays restricted to loopback so a token never crosses the network
+// in the clear. A token
 // goes into `hello` alone, never into a log, an error or `EngineInfo`
 // (ADR 0067).
 import { spawn } from "node:child_process";
@@ -38,7 +39,7 @@ export const HOME_VARIABLE = "GOODFETCH_HOME";
 
 /** A remote Daemon: an Exposed Daemon or Goodfetch Cloud, and the token its `hello` takes. */
 export interface RemoteDaemon {
-  /** Its address, `ws://` with a loopback IP address or `localhost` and a port, such as `ws://127.0.0.1:7878`. */
+  /** Its address: `wss://<host>[:<port>]` (port 443 when omitted) or loopback `ws://<address>:<port>` (such as `ws://127.0.0.1:7878`). */
   readonly url: string;
   /** The token its `hello` takes, which nothing the SDK shows holds. */
   readonly token: string;
@@ -122,7 +123,7 @@ export interface EngineChoiceContext {
  * Chooses the engine `choice` names, reading `GOODFETCH_URL` and
  * `GOODFETCH_TOKEN` at `auto` alone, and opens the bytes to a Daemon.
  *
- * @throws {SettingInvalidError} when a remote Daemon's URL names no loopback `ws://` address, or `GOODFETCH_URL` comes without `GOODFETCH_TOKEN`.
+ * @throws {SettingInvalidError} when a remote Daemon's URL names neither a `wss://` address nor a loopback `ws://` address, or `GOODFETCH_URL` comes without `GOODFETCH_TOKEN`.
  * @throws {EngineNotFoundError} when `engine` is `daemon`, none runs, and its executable is missing.
  * @throws {DaemonUnreachableError} when nothing answers where a remote Daemon's URL says, or a Daemon cannot be started or its runtime file read.
  */

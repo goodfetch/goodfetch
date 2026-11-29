@@ -1,0 +1,81 @@
+{
+  "description": "A Collie Client opens a page and navigates to a URL that fails with `blocked` carrying an unknown Block cause (`tarpit`), which reaches the program as received (ADR 0079; issue 2389). The Run then finishes.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "log_level": "off"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    { "expect": { "method": "run.start", "params": {} } },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "running",
+          "needs": "collie",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": { "method": "run.new_page", "params": { "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc" } }
+    },
+    { "reply": { "result": { "page_id": "page-1", "session_id": "session-1" } } },
+    {
+      "expect": {
+        "method": "page.goto",
+        "params": { "page_id": "page-1", "url": "https://shop.test/tarpit" }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32003,
+          "message": "the site refused https://shop.test/tarpit with the Block cause tarpit (HTTP 429)",
+          "data": {
+            "code": "blocked",
+            "retryable": false,
+            "operation": "page.goto",
+            "call_id": "call-1",
+            "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+            "url": "https://shop.test/tarpit",
+            "cause": "tarpit",
+            "status": 429,
+            "retry_after": null
+          }
+        }
+      }
+    },
+    {
+      "expect": { "method": "run.finish", "params": { "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc" } }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "finished",
+          "completeness": "complete",
+          "verdict": "verified"
+        }
+      }
+    }
+  ]
+}

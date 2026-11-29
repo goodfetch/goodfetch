@@ -187,6 +187,8 @@ impl Collie {
     }
 }
 
+goodfetch_collie_client::impl_blocking_collie_plugin_streams!(Collie, EventIter);
+
 /// The blocking Connection both Products' blocking connections implement
 /// (ADRs 0095 and 0099), so a helper taking `&impl blocking::Connection`
 /// takes a `Collie`; its members are the inherent ones above.

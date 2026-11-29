@@ -45,6 +45,7 @@ export {
 export { idOfLocator } from "./generated/handles.ts";
 export { settingsOnWire } from "./generated/settings.ts";
 export { collieOperationClasses, collieOperationNames } from "./generated/operations.ts";
+export { SDK_HANDLER_SPECS, type SdkHandlerSpec } from "./generated/plugins.ts";
 export { collieWire, type CollieWireType } from "./generated/wire.ts";
 export {
   fromWire,

@@ -595,3 +595,23 @@ reason = "`approval` and `browser_offline` join the `EngineStep` union for Human
 [[announced]]
 entry = "typescript @goodfetch/collie-client/generated/types EngineStep"
 reason = "`approval` and `browser_offline` join the `EngineStep` union for Human pauses waiting on a person's approval or an offline personal Browser host (ADRs 0056 and 0096, issues 745 and 755): a switch over every step gains those members."
+
+[[announced]]
+entry = "typescript @goodfetch/collie ConnectOverOptions"
+reason = "Collie's connect options register the program's SDK handlers for every Plugin kind by name (ADR 0104, issue 3400): `ConnectOverOptions` now extends the generated `SdkHandlerOptions`."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client ConnectOverOptions"
+reason = "Collie's connect options register the program's SDK handlers for every Plugin kind by name (ADR 0104, issue 3400): `ConnectOverOptions` now extends the generated `SdkHandlerOptions`."
+
+[[announced]]
+entry = "typescript @goodfetch/collie/testing ConnectOverOptions"
+reason = "Collie's connect options register the program's SDK handlers for every Plugin kind by name (ADR 0104, issue 3400): `ConnectOverOptions` now extends the generated `SdkHandlerOptions`."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound ConnectOverOptions"
+reason = "Collie's connect options register the program's SDK handlers for every Plugin kind by name (ADR 0104, issue 3400): `ConnectOverOptions` now extends the generated `SdkHandlerOptions`."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/testing ConnectOverOptions"
+reason = "Collie's connect options register the program's SDK handlers for every Plugin kind by name (ADR 0104, issue 3400): `ConnectOverOptions` now extends the generated `SdkHandlerOptions`."

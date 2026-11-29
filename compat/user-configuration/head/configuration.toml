@@ -147,6 +147,7 @@ geolocation = { accuracy = 10.0, latitude = 48.8566, longitude = 2.3522 }
 has_touch = true
 is_mobile = true
 permissions = ["geolocation"]
+backend = "example"
 
 [settings.resolver]
 resolution_delay = 30000
@@ -424,6 +425,12 @@ max_crawl_delay = 30000
 
 [settings.plugin.index]
 url = "https://plugins.example/plugin-index/index.json"
+
+[settings.challenge]
+solver = "example"
+
+[settings.search]
+provider = "example"
 
 [settings.crawl]
 sample_pages = 4

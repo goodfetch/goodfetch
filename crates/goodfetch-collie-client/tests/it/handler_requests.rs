@@ -616,7 +616,14 @@ fn named_sdk_handler_streams_route_reject_duplicates_and_fail_unavailable_on_dro
 
             let call10 = alpha.next().await.unwrap().unwrap();
             call10
-                .answer(json!({"title": null, "text": "from-alpha", "markdown": "from-alpha", "metadata": {}}))
+                .answer(
+                    goodfetch_protocol::plugin::extractor::ExtractContentResult {
+                        title: None,
+                        text: "from-alpha".to_owned(),
+                        markdown: "from-alpha".to_owned(),
+                        metadata: std::collections::BTreeMap::new(),
+                    },
+                )
                 .unwrap();
 
             // Drop calls unanswered -> each kind's unavailable error.

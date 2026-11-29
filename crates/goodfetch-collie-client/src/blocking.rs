@@ -46,7 +46,7 @@ mod twins;
 /// A Connection to one engine, whose calls block. Cloning it is cheap and
 /// every clone is the same Connection.
 #[derive(Clone, Debug)]
-pub struct ClientConnection(crate::ClientConnection);
+pub struct ClientConnection(pub(crate) crate::ClientConnection);
 
 impl From<crate::ClientConnection> for ClientConnection {
     /// The blocking face of `connection`, whose runtime it owns or some
@@ -229,6 +229,8 @@ impl ClientConnection {
         self.0.wait(future)
     }
 }
+
+crate::impl_blocking_client_plugin_streams!(ClientConnection, EventIter);
 
 /// The blocking face of `run`, whose calls block: the twin a Product's
 /// blocking API hands out of a Run it holds, such as Foxhound's blocking

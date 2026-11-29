@@ -21,6 +21,11 @@ static CHOSEN_BY_ONE_SETTING: PluginKind = PluginKind {
     description: "Gives a Session's proxy.",
     methods: &[],
     chosen_by: Some(&PROXY_PROVIDER),
+    sdk_option: None,
+    sdk_builder: None,
+    sdk_stream: None,
+    handler_failed: None,
+    unavailable: None,
     stability: Stability::Experimental,
     arrived_in: ProtocolVersion { major: 0, minor: 1 },
 };
@@ -31,6 +36,11 @@ static NAMED_BY_A_REFERENCE: PluginKind = PluginKind {
     description: "Answers a Model reference's calls.",
     methods: &[],
     chosen_by: None,
+    sdk_option: None,
+    sdk_builder: None,
+    sdk_stream: None,
+    handler_failed: None,
+    unavailable: None,
     stability: Stability::Experimental,
     arrived_in: ProtocolVersion { major: 0, minor: 1 },
 };

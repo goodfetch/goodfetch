@@ -544,6 +544,7 @@ fn malformed_answers_map_to_notification_handler_failed_and_unavailable_names_ch
             event: NotificationEvent::RUN_FAILED,
             text: "failed".to_owned(),
             link: None,
+            handler: None,
         };
         let err = driver.send(&params).await.unwrap_err();
         assert!(!err.is_uncertain());

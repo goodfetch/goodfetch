@@ -176,6 +176,7 @@ impl<P: NotificationPrimitives> NotificationCall for PluginNotificationCall<P> {
             event: params.event,
             text: params.text.to_owned(),
             link: params.link.map(|url| url.as_str().to_owned()),
+            handler: None,
         };
         match driver.send(&wire).await {
             Ok(()) => Ok(()),

@@ -636,6 +636,11 @@ pub const FETCH_BACKEND_KIND: PluginKind = PluginKind {
         result: schema_of::<FetchRequestResult>,
     }],
     chosen_by: Some(&FETCH_BACKEND),
+    sdk_option: Some("fetch_backends"),
+    sdk_builder: Some("fetch_backend"),
+    sdk_stream: None,
+    handler_failed: Some(&FETCH_HANDLER_FAILED),
+    unavailable: Some(&FETCH_BACKEND_UNAVAILABLE),
     stability: Stability::Experimental,
     arrived_in: ARRIVED_IN,
 };

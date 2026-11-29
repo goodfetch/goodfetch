@@ -40,6 +40,7 @@
 mod holders;
 mod index;
 mod listeners;
+pub(crate) mod plugins;
 mod raw_call;
 mod reads;
 mod settings;
@@ -162,6 +163,11 @@ pub(super) fn generate(root: &Path, layer: &Layer) -> Result<BTreeMap<String, Ve
         format!("{FOLDER}/settings.rs"),
         rustfmt(&settings::module(HEADER, &layer.settings)?)
             .context("formatting the Rust settings' keys")?,
+    );
+    files.insert(
+        format!("{FOLDER}/plugins.rs"),
+        rustfmt(&plugins::module(HEADER, Some(&index), &layer.plugin_kinds))
+            .context("formatting the Rust plugin handler calls")?,
     );
     Ok(files)
 }

@@ -6,6 +6,10 @@
 //! the handlers of each Plugin kind, with the catalog's descriptions as `TSDoc`
 //! and its Experimental and deprecated markers. Foxhound's layer imports
 //! what Collie's client package defines.
+//!
+//! Size: one concern, emitting the generated TypeScript modules (`operations`,
+//! `events`, `errors`, `plugins`, `connection`, `shared-types`, `handles`)
+//! from one `Layer` alongside the shared `TSDoc` and import helpers.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -537,7 +541,7 @@ fn events(layer: &Layer) -> String {
     text
 }
 
-fn plugins(layer: &Layer) -> String {
+pub(super) fn plugins(layer: &Layer) -> String {
     let types: BTreeSet<String> = layer
         .plugin_kinds
         .iter()
@@ -545,34 +549,117 @@ fn plugins(layer: &Layer) -> String {
         .flat_map(|method| [method.params.0.clone(), method.result.0.clone()])
         .collect();
     let mut text = format!("{HEADER}\n");
+    if layer.product == Product::Collie && !layer.plugin_kinds.is_empty() {
+        text.push_str("import type { CallOptions } from \"../caller.ts\";\n");
+    }
+    if layer.product == Product::Foxhound && !layer.plugin_kinds.is_empty() {
+        let _ = writeln!(
+            text,
+            "import type {{ CallOptions, SdkHandlerOptions, SdkHandlerSpec }} from \"{CLIENT_PACKAGE}\";"
+        );
+    }
     text.push_str(&type_imports(layer, &types));
     if layer.plugin_kinds.is_empty() {
         text.push_str("export {};\n");
+        return text;
+    }
+    if layer.product == Product::Collie {
+        text.push_str(
+            "\n/** Generated dispatch metadata for one Plugin kind's SDK handler option. */\nexport interface SdkHandlerSpec {\n  readonly option: string;\n  readonly kind: string;\n  readonly method: string;\n  readonly wireMethod: string;\n  readonly paramsType: string;\n  readonly resultType: string;\n  readonly handlerFailedCode: string;\n  readonly unavailableCode: string;\n  readonly voidMeansDelivered: boolean;\n}\n",
+        );
     }
     for kind in &layer.plugin_kinds {
+        let handler_name = format!("{}Handler", pascal(&kind.name));
         text.push('\n');
         text.push_str(&doc("", &kind.description, kind.stability, None));
-        let _ = writeln!(
-            text,
-            "export abstract class {}Handler {{",
-            pascal(&kind.name)
-        );
-        for (index, method) in kind.methods.iter().enumerate() {
-            if index > 0 {
-                text.push('\n');
-            }
-            text.push_str(&doc("  ", &method.description, Stability::Stable, None));
+        if let [method] = kind.methods.as_slice() {
+            let return_type = if kind.name == "notification" {
+                format!(
+                    "{} | void | Promise<{} | void>",
+                    method.result.0, method.result.0
+                )
+            } else {
+                format!("{} | Promise<{}>", method.result.0, method.result.0)
+            };
             let _ = writeln!(
                 text,
-                "  abstract {}(params: {}): Promise<{}>;",
+                "export type {handler_name} = (request: {}, options: CallOptions) => {return_type};",
+                method.params.0,
+            );
+        } else {
+            let _ = writeln!(text, "export interface {handler_name} {{");
+            for (index, method) in kind.methods.iter().enumerate() {
+                if index > 0 {
+                    text.push('\n');
+                }
+                text.push_str(&doc("  ", &method.description, Stability::Stable, None));
+                let _ = writeln!(
+                    text,
+                    "  readonly {}(request: {}, options: CallOptions): {} | Promise<{}>;",
+                    camel(&method.name),
+                    method.params.0,
+                    method.result.0,
+                    method.result.0,
+                );
+            }
+            text.push_str("}\n");
+        }
+    }
+    push_plugin_options_and_specs(&mut text, layer);
+    text
+}
+
+fn push_plugin_options_and_specs(text: &mut String, layer: &Layer) {
+    let options_name = match layer.product {
+        Product::Collie => "SdkHandlerOptions",
+        Product::Foxhound => "FoxhoundSdkHandlerOptions",
+    };
+    let extends = match layer.product {
+        Product::Collie => "",
+        Product::Foxhound => " extends SdkHandlerOptions",
+    };
+    let _ = write!(
+        text,
+        "\n/** Generated `connect()` handler map options for {}'s Plugin kinds (ADR 0104). */\nexport interface {options_name}{extends} {{\n",
+        layer.product.name()
+    );
+    for kind in &layer.plugin_kinds {
+        let option = camel(&kind.option_snake());
+        let handler_name = format!("{}Handler", pascal(&kind.name));
+        text.push_str(&doc("  ", &kind.description, kind.stability, None));
+        let _ = writeln!(
+            text,
+            "  readonly {option}?: Readonly<Record<string, {handler_name}>> | undefined;"
+        );
+    }
+    text.push_str("}\n");
+    let specs_name = match layer.product {
+        Product::Collie => "SDK_HANDLER_SPECS",
+        Product::Foxhound => "FOXHOUND_SDK_HANDLER_SPECS",
+    };
+    let _ = write!(
+        text,
+        "\n/** Generated dispatch specs for {}'s Plugin kinds (ADR 0104). */\nexport const {specs_name}: readonly SdkHandlerSpec[] = [\n",
+        layer.product.name()
+    );
+    for kind in &layer.plugin_kinds {
+        if let [method] = kind.methods.as_slice() {
+            let option = camel(&kind.option_snake());
+            let wire_method = format!("{}.{}", kind.name, method.name);
+            let _ = writeln!(
+                text,
+                "  {{ option: {option:?}, kind: {:?}, method: {:?}, wireMethod: {wire_method:?}, paramsType: {:?}, resultType: {:?}, handlerFailedCode: {:?}, unavailableCode: {:?}, voidMeansDelivered: {} }},",
+                kind.name,
                 camel(&method.name),
                 method.params.0,
-                method.result.0
+                method.result.0,
+                kind.handler_failed_code(),
+                kind.unavailable_code(),
+                kind.name == "notification",
             );
         }
-        text.push_str("}\n");
     }
-    text
+    text.push_str("];\n");
 }
 
 /// The hand-written module of Collie's client package that declares what a

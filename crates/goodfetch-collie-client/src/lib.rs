@@ -81,6 +81,7 @@ pub use feed::{Feed, FeedEvent};
 pub use field_values::FieldValues;
 pub use generated::events;
 pub use generated::handles::{Locator, Page, Run, Schedule, Session, WebSocket, WebSocketEvent};
+pub use generated::plugins;
 pub use goodfetch_protocol::checkpoint::CheckpointSaved;
 pub use goodfetch_protocol::error_code::{ErrorCode, ErrorDetails};
 pub use goodfetch_protocol::run::RecordingSaved;

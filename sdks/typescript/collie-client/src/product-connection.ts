@@ -39,11 +39,14 @@ import {
   EngineNotFoundError,
   PRODUCT_VERSION,
   SettingInvalidError,
-  type ExtractHandler,
   type Product,
   type RunLimit,
+  type SdkHandlerOptions,
+  type SdkHandlerSpec,
 } from "./generated/index.ts";
 import type { Settings } from "./generated/settings.ts";
+import { hasSdkHandlers, pickSdkHandlers } from "./sdk-handlers.ts";
+import type { WireTypes } from "./wire.ts";
 import { timeoutOf } from "./handle.ts";
 import { readProject, TIMEOUT_CONNECT, type ProjectFile } from "./project-file.ts";
 import { wouldBeThePick } from "./installed-executables.ts";
@@ -68,7 +71,7 @@ import type { SettingsOnWire } from "./settings.ts";
  * transport a test holds, with `S`, the settings its Product's `connect()`
  * takes: Collie's `Settings` by default.
  */
-export interface ConnectOverOptions<S = Settings> {
+export interface ConnectOverOptions<S = Settings> extends SdkHandlerOptions {
   /**
    * Cancels the opening: it rejects with the signal's reason, once the
    * Attached engine it started has stopped and its streams are closed.
@@ -111,12 +114,6 @@ export interface ConnectOverOptions<S = Settings> {
    * SDK is silent and the engine sends no log events.
    */
   readonly logger?: Logger | undefined;
-  /**
-   * The program's own Extractor SDK handlers, registered under the names
-   * `content.extractor` chooses them by (ADR 0104). Handlers run with the
-   * program's full rights, never confined.
-   */
-  readonly extractors?: Readonly<Record<string, ExtractHandler>> | undefined;
   /**
    * Answers `caller:<name>` Secret references at the moment of use, for Runs
    * this Connection opened (ADRs 0092 and 0104). The value goes straight to
@@ -189,6 +186,10 @@ export interface ProductPackage<S = Settings> {
   readonly moduleUrl: string;
   /** Sends its `connect()`'s settings by their wire spelling, which `hello` carries. */
   readonly settingsOnWire: (settings: S | undefined) => SettingsOnWire | undefined;
+  /** The Product's generated SDK handler specs, when extending Collie's. */
+  readonly handlerSpecs?: readonly SdkHandlerSpec[] | undefined;
+  /** The Product's generated wire types for handler params/results, when extending Collie's. */
+  readonly wireTypes?: WireTypes | undefined;
 }
 
 /** Where to start a Product's engine, and what to do when it is not there. */
@@ -540,7 +541,7 @@ export function openOver<S>(
 }
 
 /** The common Connection's part of a Product's options. */
-interface Opening {
+interface Opening extends SdkHandlerOptions {
   readonly bounds: ChannelBounds;
   readonly listenerQueue: number;
   readonly signal: AbortSignal | undefined;
@@ -548,8 +549,9 @@ interface Opening {
   readonly settings: SettingsOnWire | undefined;
   readonly timeout: number | null | undefined;
   readonly logger: Logger | undefined;
-  readonly extractors: Readonly<Record<string, ExtractHandler>> | undefined;
   readonly resolveSecret: SecretResolver | undefined;
+  readonly handlerSpecs: readonly SdkHandlerSpec[] | undefined;
+  readonly wireTypes: WireTypes | undefined;
   /** The project file `connect()` read, which a Connection over a transport a test holds has none of. */
   readonly project?: ProjectFile | undefined;
 }
@@ -563,8 +565,9 @@ interface Opening {
  * is 0, negative, fractional or not finite.
  */
 function opening<S>(product: ProductPackage<S>, options: ConnectOverOptions<S>): Opening {
-  const { signal, logger, extractors, resolveSecret } = options;
-  if (extractors !== undefined && Object.keys(extractors).length > 0) {
+  const { signal, logger, resolveSecret } = options;
+  const specs = product.handlerSpecs;
+  if (hasSdkHandlers(options, specs)) {
     refuseHandlersOnEdge({
       operation: "connect",
       names: product.operationNames,
@@ -591,8 +594,10 @@ function opening<S>(product: ProductPackage<S>, options: ConnectOverOptions<S>):
     settings,
     timeout: timeoutOf(options.timeout, TIMEOUT_CONNECT),
     logger,
-    extractors,
+    ...pickSdkHandlers(options, specs),
     resolveSecret,
+    handlerSpecs: specs,
+    wireTypes: product.wireTypes,
   };
 }
 

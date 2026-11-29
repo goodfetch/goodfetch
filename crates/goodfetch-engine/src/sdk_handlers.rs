@@ -50,10 +50,14 @@ fn single_key_setting(kind: &PluginKind) -> Option<&'static Setting> {
         .filter(|setting| setting.name != NOTIFICATIONS_CHANNELS_KEY)
 }
 
+/// Built-in browser backend names that no Browser backend handler may shadow.
+const BUILT_IN_BROWSER_BACKENDS: &[&str] = &["chromium"];
+
 /// The built-in names reserved for `kind`, which no SDK handler of `kind`
 /// may shadow (ADR 0104).
 fn built_in_names(kind: &str) -> &'static [&'static str] {
     match kind {
+        "browser" => BUILT_IN_BROWSER_BACKENDS,
         "extract" => CONTENT_EXTRACTORS,
         "notification" => &BUILT_IN_TYPES,
         "secret" => BUILT_IN_SECRET_SCHEMES,
@@ -272,14 +276,24 @@ pub(crate) fn chosen_sdk_handler_key(
     if handlers.is_empty() {
         return None;
     }
-    if let Some(extractors) = handlers.get("extract") {
-        let effective = lookup_dotted(run_settings, CONTENT_EXTRACTOR.name)
-            .or_else(|| lookup_dotted(connection_settings, CONTENT_EXTRACTOR.name))
-            .or_else(|| registered.get(CONTENT_EXTRACTOR.name));
-        if let Some(name) = effective.and_then(Value::as_str)
-            && extractors.contains(name)
-        {
-            return Some(CONTENT_EXTRACTOR.name.to_owned());
+    // Single-key choosing kinds (`browser.backend`, `challenge.solver`,
+    // `content.extractor`, `fetch.backend`, `proxy.provider`, `search.provider`, …).
+    for entry in MODULES {
+        for kind in entry.plugin_kinds {
+            let Some(setting) = single_key_setting(kind) else {
+                continue;
+            };
+            let Some(names) = handlers.get(kind.name) else {
+                continue;
+            };
+            let effective = lookup_dotted(run_settings, setting.name)
+                .or_else(|| lookup_dotted(connection_settings, setting.name))
+                .or_else(|| registered.get(setting.name));
+            if let Some(name) = effective.and_then(Value::as_str)
+                && names.contains(name)
+            {
+                return Some(setting.name.to_owned());
+            }
         }
     }
     if let Some(channels) = handlers.get("notification") {
@@ -309,6 +323,36 @@ pub(crate) fn chosen_sdk_handler_key(
                         && secrets.contains(scheme)
                     {
                         return Some(format!("secrets.{secret_name}"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(code_sources) = handlers.get("code") {
+        for map in [run_settings, connection_settings] {
+            if let Some(Value::Object(entries)) = lookup_dotted(map, "secrets") {
+                for (secret_name, entry) in entries {
+                    if let Some(source) = entry
+                        .as_object()
+                        .and_then(|obj| obj.get("code_source"))
+                        .and_then(Value::as_str)
+                        && code_sources.contains(source)
+                    {
+                        return Some(format!("secrets.{secret_name}.code_source"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(models) = handlers.get("model") {
+        for map in [run_settings, connection_settings] {
+            if let Some(Value::Object(entries)) = lookup_dotted(map, "model") {
+                for (field, value) in entries {
+                    if let Some(reference) = value.as_str()
+                        && let Some((provider, _)) = reference.split_once('/')
+                        && models.contains(provider)
+                    {
+                        return Some(format!("model.{field}"));
                     }
                 }
             }

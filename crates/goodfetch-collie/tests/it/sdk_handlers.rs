@@ -25,7 +25,9 @@ use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_protocol::key_value_store::VALUE_INVALID;
 use goodfetch_protocol::page::{Asked, ExtractorName, FormatsRequest, MarkdownFormat};
-use goodfetch_protocol::plugin::extractor::{EXTRACT_CONTENT, ExtractHandlerFailedDetails};
+use goodfetch_protocol::plugin::extractor::{
+    EXTRACT_CONTENT, ExtractContentResult, ExtractHandlerFailedDetails,
+};
 use goodfetch_protocol::run::{PluginConfinement, PluginForm, RunReport};
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
@@ -89,17 +91,43 @@ fn connect_and_run_start_refuse_ambiguous_clashing_and_unknown_extractors() {
     .unwrap();
 
     real_time_runtime().block_on(async {
-        // 1. Two handlers without choosing setting -> setting_invalid on connect().
+        // 1. Duplicate name on ConnectOptions -> setting_invalid with fix naming key.
+        let duplicate = Collie::connect(env_options(&env).extractor("dup").extractor("dup"))
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.code(), ErrorCode::SETTING_INVALID, "{duplicate}");
+        assert!(
+            duplicate
+                .fix()
+                .is_some_and(|f| f.contains("content.extractor")),
+            "duplicate fix must name choosing key: {duplicate:?}"
+        );
+
+        // 1b. Two handlers without choosing setting -> setting_invalid on connect().
         let ambiguous = Collie::connect(env_options(&env).extractor("alpha").extractor("beta"))
             .await
             .unwrap_err();
         assert_eq!(ambiguous.code(), ErrorCode::SETTING_INVALID, "{ambiguous}");
+        assert!(
+            ambiguous
+                .fix()
+                .is_some_and(|f| f.contains("content.extractor")),
+            "ambiguous fix must name choosing key: {ambiguous:?}"
+        );
 
-        // 2. Built-in name clash -> setting_invalid on connect().
+        // 2. Built-in name clash -> setting_invalid on connect() (extract & browser).
         let builtin = Collie::connect(env_options(&env).extractor("dom_smoothie"))
             .await
             .unwrap_err();
         assert_eq!(builtin.code(), ErrorCode::SETTING_INVALID, "{builtin}");
+        let builtin_browser = Collie::connect(env_options(&env).browser_backend("chromium"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            builtin_browser.code(),
+            ErrorCode::SETTING_INVALID,
+            "{builtin_browser}"
+        );
 
         // 3. Installed Plugin name clash -> setting_invalid on connect().
         let installed = Collie::connect(env_options(&env).extractor("installed_ext"))
@@ -522,12 +550,12 @@ fn rust_extractor_requests_event_stream_and_drop_unavailable() {
         // 1. Drive call + EventStream concurrently on the same task (no spawn needed).
         let (formats, ()) = tokio::join!(page.formats(text_only()), async {
             let call = stream.next().await.unwrap().unwrap();
-            call.answer(json!({
-                "title": "Streamed",
-                "text": "Streamed text",
-                "markdown": "Streamed text",
-                "metadata": {},
-            }))
+            call.answer(ExtractContentResult {
+                title: Some("Streamed".to_owned()),
+                text: "Streamed text".to_owned(),
+                markdown: "Streamed text".to_owned(),
+                metadata: BTreeMap::new(),
+            })
             .unwrap();
         });
         assert_eq!(formats.unwrap().text.as_deref(), Some("Streamed text"));
@@ -572,8 +600,15 @@ fn rust_extractor_requests_event_stream_and_drop_unavailable() {
 fn rust_handler_event_stream_is_executor_free() {
     let env = TestEnv::new();
     let options = env_options(&env)
+        .browser_backend("exec_free_browser")
+        .challenge_solver("exec_free_challenge")
+        .code_source("exec_free_code")
+        .decision_provider("exec_free_decision")
         .extractor("exec_free_ext")
+        .model_provider("exec_free_model")
         .notification_channel("exec_free_notif")
+        .proxy_provider("exec_free_proxy")
+        .search_provider("exec_free_search")
         .secret_provider("exec_free_secret");
 
     let handle = std::thread::spawn(move || {
@@ -583,8 +618,32 @@ fn rust_handler_event_stream_is_executor_free() {
         );
         block_on_without_executor(async move {
             let collie = Collie::connect(options).await.unwrap();
+            let explained = collie
+                .explain_settings()
+                .keys(["content.extractor", "proxy.provider", "browser.backend"])
+                .await
+                .unwrap();
+            for key in ["content.extractor", "proxy.provider", "browser.backend"] {
+                let row = explained
+                    .settings
+                    .iter()
+                    .find(|row| row.key == key)
+                    .unwrap_or_else(|| panic!("missing explain row for {key}"));
+                assert_eq!(
+                    row.origin,
+                    Some(goodfetch_collie::RunOrigin::Registered),
+                    "expected Registered origin for {key}: {row:?}"
+                );
+            }
+            let _browser = collie.browser_requests("exec_free_browser").unwrap();
+            let _challenge = collie.challenge_requests("exec_free_challenge").unwrap();
+            let _code = collie.code_requests("exec_free_code").unwrap();
+            let _decision = collie.decision_requests("exec_free_decision").unwrap();
             let mut ext = collie.extract_requests("exec_free_ext").unwrap();
+            let _model = collie.model_requests("exec_free_model").unwrap();
             let _notif = collie.notification_requests("exec_free_notif").unwrap();
+            let _proxy = collie.proxy_requests("exec_free_proxy").unwrap();
+            let _search = collie.search_requests("exec_free_search").unwrap();
             let _secret = collie.secret_provider_requests("exec_free_secret").unwrap();
             let run = collie.start().await.unwrap();
             run.finish().await.unwrap();

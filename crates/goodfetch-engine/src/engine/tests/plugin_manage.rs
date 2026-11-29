@@ -89,6 +89,7 @@ fn seed_index_for_kettle(env: &TestEnv) {
                 suite: "extract".to_owned(),
                 passed: true,
                 engine_version: "0.1.0".to_owned(),
+                capabilities: std::collections::BTreeMap::new(),
             }],
         }],
         revocations: Vec::new(),

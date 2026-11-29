@@ -188,6 +188,14 @@ pub(super) struct Member {
 }
 
 pub(super) async fn joined(kept: &KeptIdentity, clock: Clock) -> Member {
+    joined_with_services(kept, clock, PeerServices::default()).await
+}
+
+pub(super) async fn joined_with_services(
+    kept: &KeptIdentity,
+    clock: Clock,
+    services: PeerServices,
+) -> Member {
     let env = TestEnv::new();
     let store = opened(&env);
     assert!(
@@ -202,7 +210,7 @@ pub(super) async fn joined(kept: &KeptIdentity, clock: Clock) -> Member {
         LeadEpoch::new(1),
         Vec::new(),
         clock,
-        PeerServices::default(),
+        services,
     )
     .unwrap();
     Member {

@@ -75,6 +75,7 @@ impl SecretProvider for Hanging {
 }
 
 mod files;
+mod group;
 mod keychain;
 mod placeholders;
 mod racing;

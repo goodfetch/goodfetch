@@ -363,6 +363,14 @@ impl Fetched {
     }
 }
 
+/// A page's line of `pages.jsonl` in the `bench` scenario: its URL and raw
+/// HTML, for `bench/adapters/spider` to extract the Proving ground task's
+/// records from the pages Spider actually crawled (#181).
+fn bench_page(page: &spider::page::Page) -> Line {
+    let html = String::from_utf8_lossy(page.get_html_bytes_u8());
+    Ok(serde_json::json!({ "url": page.get_url(), "html": html }))
+}
+
 struct Arguments {
     url: String,
     host: Option<String>,
@@ -371,15 +379,18 @@ struct Arguments {
     /// The page channel's capacity, at least 1: Spider reads 0 as its own
     /// default.
     capacity: usize,
+    /// Optional crawl page limit (e.g. `1` for single-page extraction tasks).
+    limit: Option<u32>,
 }
 
 fn arguments() -> Result<Arguments, String> {
-    let usage = "usage: goodfetch-compare-spider --url <url> [--host <host:port>] --concurrency <n> --scenario <name> --capacity <n>";
+    let usage = "usage: goodfetch-compare-spider --url <url> [--host <host:port>] --concurrency <n> --scenario <name> --capacity <n> [--limit <n>]";
     let mut url = None;
     let mut host = None;
     let mut concurrency = None;
     let mut scenario = None;
     let mut capacity = None;
+    let mut limit = None;
     let mut given = std::env::args().skip(1);
     while let Some(name) = given.next() {
         let value = given.next().ok_or(usage)?;
@@ -399,6 +410,15 @@ fn arguments() -> Result<Arguments, String> {
                         .ok_or("--capacity takes a count of at least 1")?,
                 );
             }
+            "--limit" => {
+                limit = Some(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|limit| *limit > 0)
+                        .ok_or("--limit takes a count of at least 1")?,
+                );
+            }
             _ => return Err(usage.to_owned()),
         }
     }
@@ -408,6 +428,7 @@ fn arguments() -> Result<Arguments, String> {
         concurrency: concurrency.ok_or(usage)?,
         scenario: scenario.ok_or(usage)?,
         capacity: capacity.ok_or(usage)?,
+        limit,
     })
 }
 
@@ -424,7 +445,7 @@ enum Mode {
 
 async fn crawl(arguments: &Arguments) -> Result<Fetched, String> {
     let mode = match arguments.scenario.as_str() {
-        "raw" | "hostile" => Mode::Http,
+        "raw" | "hostile" | "bench" => Mode::Http,
         "extraction" if cfg!(feature = "extraction") => Mode::Http,
         "extraction" => {
             return Err(
@@ -451,6 +472,9 @@ async fn crawl(arguments: &Arguments) -> Result<Fetched, String> {
         site.with_concurrency_limit(Some(arguments.concurrency))
             .with_respect_robots_txt(false);
     }
+    if let Some(limit) = arguments.limit {
+        site.with_limit(limit);
+    }
     if let Some(host) = &arguments.host {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -460,6 +484,7 @@ async fn crawl(arguments: &Arguments) -> Result<Fetched, String> {
         site.with_headers(Some(headers));
     }
     let read: Option<fn(&spider::page::Page) -> Line> = match arguments.scenario.as_str() {
+        "bench" => Some(bench_page),
         "extraction" => Some(extracted),
         "auto" => Some(records),
         "handled" => Some(handled),

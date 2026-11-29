@@ -110,6 +110,7 @@ fn index_entry(name: &str, digest: &str, origin: Origin) -> IndexEntry {
             suite: "extract".to_owned(),
             passed: true,
             engine_version: "0.1.0".to_owned(),
+            capabilities: std::collections::BTreeMap::new(),
         }],
     }
 }

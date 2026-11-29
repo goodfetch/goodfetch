@@ -1,0 +1,18 @@
+{
+  "tool": "Vercel agent-browser",
+  "version": "0.43.0",
+  "language": "typescript",
+  "packages": {
+    "agent-browser": "0.43.0"
+  },
+  "compare_side": "xtask/compare-collie-arms",
+  "configuration": {
+    "mode": "agent-browser CLI / native driver pinned in xtask/compare-collie-arms",
+    "families": ["portal", "scripted-actions", "remote-browser"]
+  },
+  "defaults": {
+    "filter_list_blocking": false,
+    "consent_prompt_handling": false
+  },
+  "notes": "Wraps xtask/compare-collie-arms's pinned agent-browser@0.43.0."
+}

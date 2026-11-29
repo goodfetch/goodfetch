@@ -1,0 +1,37 @@
+#:schema ./journey.schema.json
+id = "J-075"
+title = "Prove a process Plugin's declared capabilities with `plugin test` from the installed executable, and see them in `plugin list`"
+goal = """
+A Plugin author installs a process Plugin from a local OCI registry, provides \
+the Proving ground through `GOODFETCH_BROWSERS_PATH`, runs `plugin test` from \
+the installed executable, and inspects the installed Plugin with `plugin list`. \
+The process Plugin declares one capability it proves (`put`), one capability \
+that fails (`replace`), and leaves a third suite capability undeclared \
+(`newer_params`). `plugin test` MUST run the kind's zstd-compressed embedded \
+suite against the prepared local Proving ground without downloading, MUST \
+produce a valid `conformance` result document reporting all three capability \
+states (`proved`, `unproved`, `failed`), and MUST record the result in the \
+Plugin store so `plugin list` shows `proved`, `unproved` and `failed` for the \
+Plugin (ADRs 0033, 0043 and 0094)."""
+area = 2
+product = "collie"
+status = "active"
+covers = ["story:2-51", "story:2-52", "story:2-77", "story:7-80"]
+
+[surfaces]
+cli = "M4"
+
+[[steps]]
+text = "Install a process Plugin that proves one declared capability, fails another and omits a third from a local OCI registry"
+
+[[steps]]
+text = "Run `plugin test` from the installed executable using a Proving ground supplied through `GOODFETCH_BROWSERS_PATH` under `egress.offline`"
+
+[[steps]]
+text = "Inspect the installed Plugin with `plugin list`"
+
+[[expect]]
+text = "The `plugin test` result document is a valid conformance document showing `put` as `proved`, `replace` as `failed` and `newer_params` as `unproved`"
+
+[[expect]]
+text = "`plugin list` reports the Plugin's conformance result with all three capability states (`proved`, `unproved` and `failed`)"

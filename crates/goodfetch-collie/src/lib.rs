@@ -54,6 +54,8 @@ mod engine_choice;
 pub mod executable;
 pub mod linked;
 mod pins;
+#[cfg(feature = "executable")]
+mod plugin_suites;
 mod runtime;
 mod sample;
 #[cfg(feature = "test-util")]

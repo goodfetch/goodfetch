@@ -334,3 +334,88 @@ fn a_plugin_that_declares_no_implementation_of_the_suites_kind_is_refused() {
         "{refused:?}"
     );
 }
+
+/// `plugin test` in Collie's built executable gives the same conformance
+/// result documents as `goodfetch-conformance` for #171's conforming and
+/// broken (`--forget`) toy Plugins (ADRs 0033 and 0094; issue 212).
+///
+/// Covers: story:2-51, story:2-77, command:plugin.test
+#[rstest::rstest]
+#[case::conforming(&[])]
+#[case::broken(&["--forget"])]
+#[case::all_three_states(&["--forget", "--leave-out", "newer_params"])]
+fn collie_plugin_test_matches_harness_for_conforming_and_broken_toy_plugins(
+    #[case] toy_args: &[&str],
+) {
+    let env = TestEnv::new();
+    let seed = env.seed();
+
+    // 1. Run directly through `goodfetch-conformance`'s harness.
+    let copy = LocalCopy::start(&env, seed).unwrap();
+    let proving_ground = ProvingGround::local(&copy.address().to_string());
+    let harness_doc = run_plugin_suite(
+        &PluginSuite::sample_store(),
+        &toy(&env, toy_args),
+        &proving_ground,
+    )
+    .unwrap();
+    drop(copy);
+
+    // 2. Run through Collie's built executable (`goodfetch-collie plugin test`)
+    //    using the same seed supplied through `GOODFETCH_BROWSERS_PATH`.
+    let cache = env.folder().join("prepared-browsers");
+    let pg_binary = goodfetch_test_support::tools()
+        .unwrap()
+        .path(goodfetch_test_support::Tool::ProvingGround)
+        .unwrap()
+        .to_owned();
+    goodfetch_test_support::lay_out_proving_ground_entry(
+        &cache,
+        &pg_binary,
+        env!("CARGO_PKG_VERSION"),
+        seed,
+    );
+    let bundle = env.folder().join("toy-bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let toy_dest = bundle.join("goodfetch-toy-plugin");
+    if std::fs::hard_link(TOY_PLUGIN, &toy_dest).is_err() {
+        std::fs::copy(TOY_PLUGIN, &toy_dest).unwrap();
+    }
+    let manifest = json!({
+        "manifest_version": "0.1",
+        "name": "goodfetch-toy-plugin",
+        "version": env!("CARGO_PKG_VERSION"),
+        "kinds": ["sample_store"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "goodfetch-toy-plugin",
+        "network_level": "none",
+    });
+    std::fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
+
+    let collie = goodfetch_test_support::tools()
+        .unwrap()
+        .path(goodfetch_test_support::Tool::Collie)
+        .unwrap()
+        .to_owned();
+    let mut cmd_args = vec![
+        "plugin".to_owned(),
+        "test".to_owned(),
+        bundle.to_str().unwrap().to_owned(),
+        "--json".to_owned(),
+    ];
+    if !toy_args.is_empty() {
+        cmd_args.push("--".to_owned());
+        cmd_args.extend(toy_args.iter().map(|arg| (*arg).to_owned()));
+    }
+    let output = goodfetch_test_support::cli(&env, &collie)
+        .args(&cmd_args)
+        .env(goodfetch_test_support::BROWSERS_PATH_VARIABLE, &cache)
+        .run()
+        .unwrap();
+    assert_eq!(output.exit, Some(0), "collie plugin test failed:\n{output}");
+
+    let LoadedDocument::Conformance(cli_doc) = read(output.stdout.as_bytes()).unwrap() else {
+        panic!("expected conformance document from CLI: {}", output.stdout);
+    };
+    assert_eq!(cli_doc, harness_doc);
+}

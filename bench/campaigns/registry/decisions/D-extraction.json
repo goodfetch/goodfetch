@@ -1,0 +1,26 @@
+{
+  "id": "D-extraction",
+  "title": "Extraction speed and field-level quality: Collie vs extraction competitors (ADR 0025, ADR 0094)",
+  "question": "How does Collie compare to extraction competitors on speed and field-level quality against seeded ground truth?",
+  "status": "evidence-pending",
+  "declared_at": "2026-11-28T00:00:00.000Z",
+  "options": [
+    { "id": "collie-default", "description": "Collie default row", "adapter": "collie-default" },
+    { "id": "collie-matched", "description": "Collie matched row", "adapter": "collie-matched" },
+    { "id": "crawlee-js", "description": "Crawlee JS", "adapter": "crawlee-js" },
+    { "id": "crawlee-py", "description": "Crawlee Python", "adapter": "crawlee-py" },
+    { "id": "scrapy", "description": "Scrapy", "adapter": "scrapy" },
+    { "id": "scrapling", "description": "Scrapling", "adapter": "scrapling" },
+    { "id": "firecrawl", "description": "Firecrawl self-hosted", "adapter": "firecrawl" }
+  ],
+  "baseline": "collie-default",
+  "primary_metric": "task_p50_ms_verified",
+  "secondary_metrics": ["extraction_macro_f1", "verified_tasks_per_second", "pss_peak_bytes"],
+  "contract_gates": ["oracle_exact", "false_success_count"],
+  "delta": 0.1,
+  "rule": { "kind": "non-inferiority", "alpha": 0.05, "power": 0.8, "noisy_blocks": "exclude" },
+  "host_class": { "decision": "local-controlled", "publication": "local-controlled" },
+  "evidence": [],
+  "depends_on": [],
+  "notes": "Runs on Collie, the smallest Product carrying Extraction (ADR 0094, issue 185). Field-level quality is read beside #2191's extraction speed reading."
+}

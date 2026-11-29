@@ -1,0 +1,10 @@
+{
+  "name": "@goodfetch/bench-spider",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Spider (Rust) competitor adapter for bench/ (spec #152, #181), wrapping xtask/compare-spider.",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

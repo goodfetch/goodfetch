@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal, TypeAlias
 
-from goodfetch_collie_client.generated.shared_types import AuditKind as CollieAuditKind, BlockCause as CollieBlockCause, CompletenessReasonCode as CollieCompletenessReasonCode, LimitScope as CollieLimitScope, NotificationEvent as CollieNotificationEvent, RunWarningCode as CollieRunWarningCode, UsageKind as CollieUsageKind
+from goodfetch_collie_client.generated.shared_types import AuditKind as CollieAuditKind, BlockCause as CollieBlockCause, CompletenessReasonCode as CollieCompletenessReasonCode, LimitScope as CollieLimitScope, MCPProfile as CollieMCPProfile, NotificationEvent as CollieNotificationEvent, RunWarningCode as CollieRunWarningCode, UsageKind as CollieUsageKind
 
 AuditKind: TypeAlias = CollieAuditKind | Literal["feature_switched_off", "learning_switched_off", "run_data_erased"]
 """A `audit_kind`, a type both Products share (ADR 0095).
@@ -60,6 +60,16 @@ Collie's values and Foxhound's own below; a value this package does not know is
 kept as received (ADR 0079).
 
 - `partitioned_crawl`: Every Partition of a Partitioned crawl (ADR 0054).
+"""
+
+MCPProfile: TypeAlias = CollieMCPProfile | Literal["crawl", "data"]
+"""A `mcp_profile`, a type both Products share (ADR 0095).
+
+Collie's values and Foxhound's own below; a value this package does not know is
+kept as received (ADR 0079).
+
+- `crawl`: Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_missing_records`, `run_export`, `run_add_seed` and `run_report`.
+- `data`: Read-only Foxhound MCP profile: `run_records`, `run_rejected_records`, `run_missing_records`, `run_export`, `dataset_query`, and the Run index and Dataset reads that find a Run.
 """
 
 NotificationEvent: TypeAlias = CollieNotificationEvent | Literal["dataset_schema_changed", "records_changed", "sink_auth_expired", "sink_behind", "sink_failed", "sink_paused", "sink_recovered"]

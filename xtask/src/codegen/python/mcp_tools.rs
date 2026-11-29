@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::header;
 
-pub(super) fn file() -> Result<String> {
+pub(super) fn collie_file() -> Result<String> {
     let mut out = header(
         "Collie's MCP and Framework adapter tool projection table (ADRs 0011, 0070, 0095, 0099).",
     );
@@ -100,6 +100,91 @@ pub(super) fn file() -> Result<String> {
          def collie_mcp_tools(profile: McpProfile = \"browser\") -> tuple[McpToolSpec, ...]:\n\
          \x20   \"\"\"Returns the projected Collie tools for `profile` (default `browser`).\"\"\"\n\
          \x20   return tuple(COLLIE_MCP_TOOLS[name] for name in COLLIE_MCP_PROFILES[profile])\n",
+    );
+
+    Ok(out)
+}
+
+pub(super) fn foxhound_file() -> Result<String> {
+    let mut out = header(
+        "Foxhound's MCP and Framework adapter tool projection table (ADRs 0011, 0070, 0095).",
+    );
+    out.push_str(
+        "\n\
+         from typing import Literal, TypeAlias\n\
+         \n\
+         from goodfetch_collie_client.generated.mcp_tools import (\n\
+         \x20   COLLIE_MCP_TOOLS,\n\
+         \x20   KEPT_OFF_OPERATIONS,\n\
+         \x20   McpOperationClass,\n\
+         \x20   McpProfile,\n\
+         \x20   McpToolSpec,\n\
+         )\n\
+         \n\
+         __all__ = [\n\
+         \x20   \"FOXHOUND_MCP_PROFILES\",\n\
+         \x20   \"FOXHOUND_MCP_TOOLS\",\n\
+         \x20   \"KEPT_OFF_OPERATIONS\",\n\
+         \x20   \"FoxhoundMcpProfile\",\n\
+         \x20   \"McpOperationClass\",\n\
+         \x20   \"McpProfile\",\n\
+         \x20   \"McpToolSpec\",\n\
+         \x20   \"foxhound_mcp_tools\",\n\
+         ]\n\
+         \n\
+         FoxhoundMcpProfile: TypeAlias = Literal[\n\
+         \x20   \"crawl\", \"data\", \"browser\", \"agent\", \"run\", \"code\", \"full\"\n\
+         ]\n\
+         \"\"\"Foxhound's seven MCP and Framework adapter tool profiles (ADRs 0011, 0095).\"\"\"\n\
+         \n\
+         _FOXHOUND_ONLY_MCP_TOOLS: dict[str, McpToolSpec] = {\n",
+    );
+
+    let collie_names: std::collections::BTreeSet<String> =
+        profile_tools(Product::Collie, ProfileName::Full)
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+    let foxhound_only: Vec<McpToolSpec> = profile_tools(Product::Foxhound, ProfileName::Full)
+        .into_iter()
+        .filter(|spec| !collie_names.contains(&spec.name))
+        .collect();
+    for spec in &foxhound_only {
+        write_tool_entry(&mut out, spec)?;
+    }
+
+    out.push_str(
+        "}\n\
+         \n\
+         FOXHOUND_MCP_TOOLS: dict[str, McpToolSpec] = {\n\
+         \x20   **COLLIE_MCP_TOOLS,\n\
+         \x20   **_FOXHOUND_ONLY_MCP_TOOLS,\n\
+         }\n\
+         \"\"\"Every eligible Foxhound tool (Collie's plus Foxhound's), keyed by MCP tool name.\"\"\"\n\
+         \n\
+         FOXHOUND_MCP_PROFILES: dict[FoxhoundMcpProfile, tuple[str, ...]] = {\n",
+    );
+    for profile in ProfileName::FOXHOUND_ALL {
+        let names: Vec<String> = profile_tools(Product::Foxhound, profile)
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        writeln!(out, "    {}: (", py_str(profile.as_str()))?;
+        for name in &names {
+            writeln!(out, "        {},", py_str(name))?;
+        }
+        out.push_str("    ),\n");
+    }
+    out.push_str(
+        "}\n\
+         \"\"\"Sorted MCP tool names in each Foxhound profile.\"\"\"\n\
+         \n\
+         \n\
+         def foxhound_mcp_tools(\n\
+         \x20   profile: FoxhoundMcpProfile = \"crawl\",\n\
+         ) -> tuple[McpToolSpec, ...]:\n\
+         \x20   \"\"\"Returns the projected Foxhound tools for `profile` (default `crawl`).\"\"\"\n\
+         \x20   return tuple(FOXHOUND_MCP_TOOLS[name] for name in FOXHOUND_MCP_PROFILES[profile])\n",
     );
 
     Ok(out)

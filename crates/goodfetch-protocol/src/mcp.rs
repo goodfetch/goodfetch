@@ -11,6 +11,9 @@ const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 /// (ADRs 0090, 0095; issue 1363).
 pub const PROFILES: &[&str] = &["browser", "agent", "run", "code", "full"];
 
+/// All MCP profiles recognized across Collie and Foxhound (issues 1363 and 1516).
+pub const ALL_PROFILES: &[&str] = &["browser", "agent", "run", "code", "full", "crawl", "data"];
+
 fn browser() -> serde_json::Value {
     serde_json::Value::String("browser".to_owned())
 }
@@ -19,11 +22,11 @@ fn unset() -> serde_json::Value {
     serde_json::Value::Null
 }
 
-/// `mcp.profile` (ADRs 0070, 0090, 0095; issue 1363).
+/// `mcp.profile` (ADRs 0070, 0090, 0095; issues 1363 and 1516).
 pub const PROFILE: Setting = Setting {
     name: "mcp.profile",
-    description: "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
-    kind: ValueKind::Choice(PROFILES),
+    description: "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (Collie's default), `agent`, `run`, `code` or `full`, plus Foxhound's `crawl` (Foxhound's default) and `data`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+    kind: ValueKind::Choice(ALL_PROFILES),
     default: browser,
     clearable: false,
     authority: Authority::Configuration,

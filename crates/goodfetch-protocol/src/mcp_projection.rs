@@ -27,9 +27,23 @@ pub const OMITTED_GRANTING_PARAMS: &[(&str, &str)] = &[
     ("recipe.start", "accept_plugin_change"),
 ];
 
+/// Handler-bearing parameters omitted from `crawl_start`'s MCP input schema
+/// because no SDK handler or Hook in code crosses MCP (ADR 0104, spec #611,
+/// issue 1516).
+pub const OMITTED_HANDLER_PARAMS: &[(&str, &str)] = &[
+    ("crawl.start", "hooks"),
+    ("crawl.start", "labels"),
+    ("crawl.start", "datasets"),
+];
+
 /// Operations kept off every MCP profile and Framework adapter regardless of
-/// Product (ADRs 0011, 0029, 0041, 0042, 0089, 0092, 0099, 0101, 0106; spec #608).
+/// Product (ADRs 0011, 0029, 0041, 0042, 0089, 0092, 0099, 0101, 0106;
+/// specs #608 and #611).
 pub const KEPT_OFF_OPERATIONS: &[&str] = &[
+    // Foxhound person-only erasures and stream inputs (issue 1516)
+    "run.erase",
+    "dataset.erase",
+    "run.add_seeds",
     // Granting operations (plugin management & index import)
     "plugin.add",
     "plugin.update",
@@ -124,7 +138,7 @@ pub enum ProjectionViolation {
     },
 }
 
-/// Collie's five MCP profiles (spec #608).
+/// MCP profiles across Collie and Foxhound (specs #608 and #611).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ProfileName {
     /// Collie's default: Run lifecycle/progress/report, Session and page
@@ -141,6 +155,13 @@ pub enum ProfileName {
     Code,
     /// Every agent-surface operation of the Product.
     Full,
+    /// Foxhound's default: Collie's `browser` plus code-free crawl starts,
+    /// outcomes, failed requests, retries, Records, rejected/missing Records,
+    /// Exports, single-seed addition and Run reports (issue 1516).
+    Crawl,
+    /// Foxhound's read-only data profile: Records, rejected/missing Records,
+    /// Exports, `dataset_query`, and Run index / Dataset reads (issue 1516).
+    Data,
 }
 
 impl ProfileName {
@@ -153,6 +174,46 @@ impl ProfileName {
         Self::Full,
     ];
 
+    /// All seven profiles available in Foxhound (`crawl` and `data` plus
+    /// Collie's five) in declaration order.
+    pub const FOXHOUND_ALL: [Self; 7] = [
+        Self::Crawl,
+        Self::Data,
+        Self::Browser,
+        Self::Agent,
+        Self::Run,
+        Self::Code,
+        Self::Full,
+    ];
+
+    /// Every profile supported by `product`.
+    #[must_use]
+    pub const fn for_product(product: Product) -> &'static [Self] {
+        match product {
+            Product::Collie => &Self::ALL,
+            Product::Foxhound => &Self::FOXHOUND_ALL,
+        }
+    }
+
+    /// Default MCP profile for `product` (`browser` for Collie, `crawl` for
+    /// Foxhound; ADR 0095, issues 1363 and 1516).
+    #[must_use]
+    pub const fn default_for(product: Product) -> Self {
+        match product {
+            Product::Collie => Self::Browser,
+            Product::Foxhound => Self::Crawl,
+        }
+    }
+
+    /// The smallest [`Product`] that carries this profile.
+    #[must_use]
+    pub const fn product(self) -> Product {
+        match self {
+            Self::Crawl | Self::Data => Product::Foxhound,
+            Self::Browser | Self::Agent | Self::Run | Self::Code | Self::Full => Product::Collie,
+        }
+    }
+
     /// Its canonical wire/flag spelling.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -162,6 +223,8 @@ impl ProfileName {
             Self::Run => "run",
             Self::Code => "code",
             Self::Full => "full",
+            Self::Crawl => "crawl",
+            Self::Data => "data",
         }
     }
 
@@ -174,6 +237,8 @@ impl ProfileName {
             "run" => Some(Self::Run),
             "code" => Some(Self::Code),
             "full" => Some(Self::Full),
+            "crawl" => Some(Self::Crawl),
+            "data" => Some(Self::Data),
             _ => None,
         }
     }
@@ -289,6 +354,9 @@ pub fn is_open_world(operation: &Operation) -> bool {
     if matches!(namespace, "search" | "fetch" | "crawl" | "model") {
         return true;
     }
+    if namespace == "sink" && name != "sink.list" {
+        return true;
+    }
     if name == "run.research" || name == "catalog_run.start" || name == "recipe.start" {
         return true;
     }
@@ -365,7 +433,10 @@ pub fn input_schema_for(operation: &Operation) -> Map<String, Value> {
         object.insert("$defs".to_owned(), Value::Object(defs));
     }
 
-    for &(op_name, param) in OMITTED_GRANTING_PARAMS {
+    for &(op_name, param) in OMITTED_GRANTING_PARAMS
+        .iter()
+        .chain(OMITTED_HANDLER_PARAMS.iter())
+    {
         if operation.name == op_name {
             strip_property(&mut object, param);
         }
@@ -432,13 +503,14 @@ pub fn is_mcp_eligible(operation: &Operation) -> bool {
     {
         return false;
     }
-    matches!(
-        operation.kind,
-        OperationKind::RoundTrip
-            | OperationKind::Query
-            | OperationKind::Opener
-            | OperationKind::Followed
-    )
+    operation.name == "run.records"
+        || matches!(
+            operation.kind,
+            OperationKind::RoundTrip
+                | OperationKind::Query
+                | OperationKind::Opener
+                | OperationKind::Followed
+        )
 }
 
 /// Whether `operation` belongs to Collie's `browser` profile.
@@ -485,6 +557,49 @@ fn in_run_profile(operation: &Operation) -> bool {
         && name != "run.research"
 }
 
+/// Whether `operation` belongs to Foxhound's `crawl` profile (spec #611,
+/// issue 1516): Collie's `browser` plus code-free crawl starts, outcomes,
+/// failed requests, retries, Records, rejected/missing Records, Exports,
+/// single-seed addition and Run reports.
+#[must_use]
+fn in_crawl_profile(operation: &Operation) -> bool {
+    in_browser_profile(operation)
+        || matches!(
+            operation.name,
+            "crawl.start"
+                | "run.outcomes"
+                | "run.failed_requests"
+                | "run.retry_failed"
+                | "run.records"
+                | "run.rejected_records"
+                | "run.missing_records"
+                | "run.export"
+                | "run.add_seed"
+                | "run.report"
+        )
+}
+
+/// Whether `operation` belongs to Foxhound's read-only `data` profile (spec
+/// #611, issue 1516): Records, rejected/missing Records, Exports,
+/// `dataset.query`, and the Run index and Dataset reads that find a Run.
+#[must_use]
+fn in_data_profile(operation: &Operation) -> bool {
+    matches!(
+        operation.name,
+        "run.records"
+            | "run.rejected_records"
+            | "run.missing_records"
+            | "run.export"
+            | "dataset.query"
+            | "run.list"
+            | "run.report"
+            | "dataset.list"
+            | "dataset.page"
+            | "dataset.search"
+            | "record.search"
+    )
+}
+
 /// Projects a single catalog [`Operation`] onto its [`McpToolSpec`].
 #[must_use]
 pub fn project_operation(operation: &'static Operation) -> McpToolSpec {
@@ -502,8 +617,11 @@ pub fn project_operation(operation: &'static Operation) -> McpToolSpec {
 /// Returns the sorted catalog operations selected by `profile` for `product`.
 #[must_use]
 pub fn profile_operations(product: Product, profile: ProfileName) -> Vec<&'static Operation> {
+    if !product.contains(profile.product()) {
+        return Vec::new();
+    }
     let catalog_product = match profile {
-        ProfileName::Full => product,
+        ProfileName::Full | ProfileName::Crawl | ProfileName::Data => product,
         ProfileName::Browser | ProfileName::Agent | ProfileName::Run | ProfileName::Code => {
             Product::Collie
         }
@@ -516,6 +634,8 @@ pub fn profile_operations(product: Product, profile: ProfileName) -> Vec<&'stati
             ProfileName::Run => in_run_profile(op),
             ProfileName::Code => false,
             ProfileName::Full => true,
+            ProfileName::Crawl => in_crawl_profile(op),
+            ProfileName::Data => in_data_profile(op),
         })
         .collect();
     ops.sort_by_key(|op| tool_name(op.name));
@@ -530,4 +650,83 @@ pub fn profile_tools(product: Product, profile: ProfileName) -> Vec<McpToolSpec>
         .into_iter()
         .map(project_operation)
         .collect()
+}
+
+/// Returns the operations exposed to Code mode globals for `(product, profile)`:
+/// the `code` profile exposes every agent-surface operation of `product` (`full`),
+/// while `--code-mode` on any other profile trims declarations strictly to that
+/// profile's operations (ADRs 0011, 0051; issues 1375 and 1516).
+#[must_use]
+pub fn code_mode_operations(product: Product, profile: ProfileName) -> Vec<&'static Operation> {
+    let effective = match profile {
+        ProfileName::Code => ProfileName::Full,
+        other => other,
+    };
+    profile_operations(product, effective)
+}
+
+/// Generates TypeScript ambient declarations (`goodfetch://code-mode/declarations`)
+/// trimmed strictly to the active profile's allowed operations, excluding every
+/// kept-off, person-only and granting operation (ADRs 0011, 0051; issue 1516).
+#[must_use]
+pub fn code_mode_declarations(product: Product, profile: ProfileName) -> String {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    let ops = code_mode_operations(product, profile);
+    let mut by_namespace: BTreeMap<&str, Vec<&'static Operation>> = BTreeMap::new();
+    for op in ops {
+        let (ns, _) = op.name.split_once('.').unwrap_or(("goodfetch", op.name));
+        by_namespace.entry(ns).or_default().push(op);
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Generated Code mode declarations for `{}` (profile: `{}`).",
+        product.executable_name(),
+        profile.as_str()
+    );
+    let _ = writeln!(
+        out,
+        "// Only operations permitted by this profile are declared."
+    );
+    let _ = writeln!(out, "declare const goodfetch: {{");
+    for (ns, members) in by_namespace {
+        let ts_ns = to_camel_case(ns);
+        let _ = writeln!(out, "  readonly {ts_ns}: {{");
+        for op in members {
+            let member = op.name.split_once('.').map_or(op.name, |(_, m)| m);
+            let ts_member = to_camel_case(member);
+            let _ = writeln!(
+                out,
+                "    /** Catalog operation `{}` (`{}`). */",
+                op.name,
+                tool_name(op.name)
+            );
+            let _ = writeln!(
+                out,
+                "    {ts_member}(params?: Record<string, unknown>): Promise<unknown>;"
+            );
+        }
+        let _ = writeln!(out, "  }};");
+    }
+    let _ = writeln!(out, "}};");
+    out
+}
+
+fn to_camel_case(snake: &str) -> String {
+    let mut out = String::with_capacity(snake.len());
+    let mut capitalize = false;
+    for ch in snake.chars() {
+        if ch == '_' {
+            capitalize = true;
+        } else if capitalize {
+            out.push(ch.to_ascii_uppercase());
+            capitalize = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

@@ -207,6 +207,7 @@ mod learned_rules;
 #[cfg(not(windows))]
 mod light_browser;
 mod limits;
+mod mcp;
 mod navigation_gate;
 mod needs_you;
 #[cfg(all(

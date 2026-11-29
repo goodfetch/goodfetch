@@ -97,6 +97,31 @@ def test_python_mcp_matrix_cell(
     assert "Goodfetch Collie" in result.docs_preview
 
 
+# Covers: story:11-1134, mcp-profile:crawl
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+def test_python_mcp_matrix_foxhound(
+    test_env: TestEnv,
+    proving_ground: ProvingGround,
+    transport: McpTransportKind,
+) -> None:
+    """Python MCP client connects to `goodfetch-foxhound mcp` over stdio and HTTP."""
+    cell = MatrixCell(client="python", transport=transport, revision="2025-11-25")
+    target = _target_for(proving_ground)
+    foxhound = test_env.tools.path(Tool.FOXHOUND)
+
+    async def run() -> object:
+        return await run_python_matrix_cell(cell, target, binary=foxhound)
+
+    result = anyio.run(run)
+    from goodfetch_mcp_conformance.runner import MatrixCellResult
+
+    assert isinstance(result, MatrixCellResult)
+    assert result.negotiated_version == "2025-11-25"
+    assert result.tool_count > 0
+    assert result.cancelled_cleanly is True
+    assert "Goodfetch Foxhound" in result.docs_preview
+
+
 def test_python_mcp_negotiation_edge_cases(test_env: TestEnv) -> None:
     """Verify unsupported older, unknown newer, and 2026-07-28 missing/stale `_meta`."""
     collie = test_env.tools.path(Tool.COLLIE)

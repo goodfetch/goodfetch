@@ -2857,3 +2857,12 @@ journey = false
 not_journey = "part"
 product = "foxhound"
 status = "active"
+
+[[story]]
+id = 1134
+title = "As an agent builder, I want Foxhound's tools named from the catalog (`[a-z0-9_]`, at most 39 characters), descriptions within 2,048 characters, a deprecated tool saying so, and each profile's `tools/list` bytes held by a snapshot, so that an agent's context is spent on tools it uses (ADRs 0065, 0099, 0071; pain 3)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "reach"
+product = "foxhound"
+status = "active"

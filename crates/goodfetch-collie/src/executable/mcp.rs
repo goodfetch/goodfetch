@@ -6,6 +6,9 @@
 //! Over stdio, stdout carries only JSON-RPC lines; over `--http`, stdout
 //! carries only the single `{ address, token }` startup record printed by the
 //! CLI's writer; logs always go to stderr through `tracing`.
+//!
+//! Size: one concern, the `mcp` CLI subcommand wiring (profile resolution,
+//! embedded docs/skills loading, and stdio/Streamable HTTP startup).
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -29,7 +32,7 @@ use goodfetch_mcp::engine::{
 use goodfetch_mcp::oauth::{
     EpochSecondsClock, OAuthConfig, OAuthResourceServer, SharedOAuthMetadataFetcher,
 };
-use goodfetch_mcp::profiles::{ProfileName, ResolvedProfile};
+use goodfetch_mcp::profiles::{ProfileName, ResolvedProfile, code_mode_declarations};
 use goodfetch_mcp::resources::{EmbeddedDoc, EmbeddedSkillFile, ResourceStore};
 use goodfetch_mcp::server::{McpServer, ServerOptions};
 use goodfetch_mcp::transports::{
@@ -187,10 +190,13 @@ fn embedded_docs(product: Product) -> Vec<EmbeddedDoc> {
 /// Arguments for the `mcp` command.
 #[derive(Clone, Debug, clap::Args)]
 pub(super) struct Arguments {
-    /// Tool profile to serve (`browser`, `agent`, `run`, `code` or `full`).
-    /// Overrides `mcp.profile` (`browser` by default).
-    #[arg(long, value_name = "NAME", value_parser = ["browser", "agent", "run", "code", "full"])]
+    /// Tool profile to serve (overrides `mcp.profile`).
+    #[arg(long, value_name = "NAME")]
     pub(super) profile: Option<String>,
+    /// Enable Code mode (`code_mode_run`) alongside the active profile, with
+    /// `goodfetch://code-mode/declarations` trimmed strictly to that profile.
+    #[arg(long)]
+    pub(super) code_mode: bool,
     /// Serve MCP over Streamable HTTP instead of stdio, binding `ADDRESS`
     /// (`127.0.0.1:0` by default). Prints one `{ address, token }` JSON record
     /// on stdout before serving.
@@ -215,15 +221,52 @@ struct HttpStartupRecord {
     token: Option<String>,
 }
 
-/// Resolves the MCP profile from `--profile`, `mcp.profile`, or the `browser` default.
+/// Resolves the MCP profile from `--profile`, an explicitly configured
+/// `mcp.profile`, or the Product's default (`browser` for Collie, `crawl` for
+/// Foxhound).
 fn resolve_profile(
+    product: Product,
     flag: Option<&str>,
     settings: Option<&goodfetch_engine::settings::Resolved>,
-) -> ProfileName {
-    flag.and_then(ProfileName::parse).unwrap_or_else(|| {
+) -> Result<ProfileName, (&'static str, String, u8)> {
+    if let Some(raw) = flag {
+        let Some(parsed) = ProfileName::parse(raw) else {
+            let valid = ProfileName::for_product(product)
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err((
+                "setting_invalid",
+                format!("unknown MCP profile `{raw}` (expected one of: {valid})"),
+                2,
+            ));
+        };
+        if !product.contains(parsed.product()) {
+            return Err((
+                "not_in_product",
+                format!(
+                    "MCP profile `{raw}` requires {} (not available in {})",
+                    parsed.product().name(),
+                    product.name()
+                ),
+                10,
+            ));
+        }
+        return Ok(parsed);
+    }
+    let configured_explicit = settings
+        .and_then(|resolved| resolved.effective(&PROFILE))
+        .is_some_and(|effective| effective.layer != SettingsLayer::Default);
+    if configured_explicit {
         let configured: &str = get_or_default(settings, &PROFILE);
-        ProfileName::parse(configured).unwrap_or_default()
-    })
+        if let Some(parsed) =
+            ProfileName::parse(configured).filter(|profile| product.contains(profile.product()))
+        {
+            return Ok(parsed);
+        }
+    }
+    Ok(ProfileName::default_for(product))
 }
 
 fn build_resources(product: Product, version: &str, skills: Skills) -> ResourceStore {
@@ -243,20 +286,22 @@ fn build_server_options(
     engine: &Engine,
     settings: Option<&goodfetch_engine::settings::Resolved>,
     skills: Skills,
-) -> ServerOptions {
+) -> Result<ServerOptions, (&'static str, String, u8)> {
     let product = engine.identity().product;
     let version = engine.identity().product_version.to_string();
-    let profile = ResolvedProfile::for_product(
-        product,
-        resolve_profile(arguments.profile.as_deref(), settings),
-    );
-    let resources = build_resources(product, &version, skills);
-    ServerOptions {
+    let profile_name = resolve_profile(product, arguments.profile.as_deref(), settings)?;
+    let mut profile = ResolvedProfile::for_product(product, profile_name);
+    let mut resources = build_resources(product, &version, skills);
+    if arguments.code_mode {
+        profile = profile.with_code_mode(product, profile_name);
+        resources.insert_code_mode_declarations(code_mode_declarations(product, profile_name));
+    }
+    Ok(ServerOptions {
         product,
         version,
         profile,
         resources,
-    }
+    })
 }
 
 /// Parses an `--http` bind address (`127.0.0.1:0`, `[::1]:8080`, or `localhost:<port>`).
@@ -469,7 +514,13 @@ pub(super) fn run(
     let choice = arguments.engine.choice();
     let product = engine.identity().product;
     let product_version = engine.identity().product_version.clone();
-    let server_options = build_server_options(arguments, engine, settings, skills);
+    let server_options = match build_server_options(arguments, engine, settings, skills) {
+        Ok(options) => options,
+        Err((code, message, exit)) => {
+            tracing::error!(code, "{message}");
+            return ExitCode::from(exit);
+        }
+    };
 
     let daemon = match choice {
         Choice::Attached => None,

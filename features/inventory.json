@@ -4424,6 +4424,26 @@
       ]
     },
     {
+      "id": "mcp-profile:crawl",
+      "kind": "mcp-profile",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "mcp-profile:data",
+      "kind": "mcp-profile",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "mcp-profile:full",
       "kind": "mcp-profile",
       "area": 11,
@@ -16799,6 +16819,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:11-1134",
+      "kind": "story",
+      "area": 11,
+      "milestone": "M2 Client surfaces",
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },

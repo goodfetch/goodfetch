@@ -1,0 +1,399 @@
+---
+source: crates/goodfetch-mcp/src/tests.rs
+expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
+---
+{
+  "product": "foxhound",
+  "profile": "crawl",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "checkpoint",
+        "declaration",
+        "detached",
+        "extraction",
+        "limits",
+        "project",
+        "recording",
+        "run_id",
+        "seeds",
+        "settings",
+        "tags"
+      ],
+      "name": "crawl_start",
+      "operation": "crawl.start"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "locator"
+      ],
+      "name": "locator_click",
+      "operation": "locator.click"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "locator",
+        "value"
+      ],
+      "name": "locator_fill",
+      "operation": "locator.fill"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "key",
+        "locator"
+      ],
+      "name": "locator_press",
+      "operation": "locator.press"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "page_id",
+        "run_before_unload"
+      ],
+      "name": "page_close",
+      "operation": "page.close"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "formats",
+        "page_id"
+      ],
+      "name": "page_formats",
+      "operation": "page.formats"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "page_id"
+      ],
+      "name": "page_go_back",
+      "operation": "page.go_back"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "page_id"
+      ],
+      "name": "page_go_forward",
+      "operation": "page.go_forward"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "page_id",
+        "timeout",
+        "url",
+        "wait_until"
+      ],
+      "name": "page_goto",
+      "operation": "page.goto"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "fields",
+        "page_id"
+      ],
+      "name": "page_read",
+      "operation": "page.read"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "page_id"
+      ],
+      "name": "page_reload",
+      "operation": "page.reload"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "attempt",
+        "run_id",
+        "seed"
+      ],
+      "name": "run_add_seed",
+      "operation": "run.add_seed"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "compression",
+        "dataset",
+        "format",
+        "project",
+        "run_id",
+        "settings",
+        "wall"
+      ],
+      "name": "run_export",
+      "operation": "run.export"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "blocked",
+        "run_id"
+      ],
+      "name": "run_failed_requests",
+      "operation": "run.failed_requests"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "run_id",
+        "timeout"
+      ],
+      "name": "run_finish",
+      "operation": "run.finish"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "run_id",
+        "settings",
+        "source"
+      ],
+      "name": "run_new_session",
+      "operation": "run.new_session"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "after",
+        "codes",
+        "kinds",
+        "labels",
+        "run_id"
+      ],
+      "name": "run_outcomes",
+      "operation": "run.outcomes"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "after",
+        "run_id"
+      ],
+      "name": "run_progress",
+      "operation": "run.progress"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "after",
+        "dataset",
+        "run_id",
+        "through",
+        "wall"
+      ],
+      "name": "run_records",
+      "operation": "run.records"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "after",
+        "dataset",
+        "run_id",
+        "through"
+      ],
+      "name": "run_rejected_records",
+      "operation": "run.rejected_records"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "run_id"
+      ],
+      "name": "run_report",
+      "operation": "run.report"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "blocked",
+        "project",
+        "run_id",
+        "settings"
+      ],
+      "name": "run_retry_failed",
+      "operation": "run.retry_failed"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "limits",
+        "plan",
+        "project",
+        "recording",
+        "recording_bytes",
+        "run_id",
+        "settings",
+        "tags",
+        "timeout"
+      ],
+      "name": "run_start",
+      "operation": "run.start"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "run_id",
+        "timeout"
+      ],
+      "name": "run_stop",
+      "operation": "run.stop"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "session_id"
+      ],
+      "name": "session_close",
+      "operation": "session.close"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "session_id",
+        "settings"
+      ],
+      "name": "session_new_page",
+      "operation": "session.new_page"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "session_id"
+      ],
+      "name": "session_pages",
+      "operation": "session.pages"
+    }
+  ],
+  "tools_list_bytes": 122779
+}

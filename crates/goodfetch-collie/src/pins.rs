@@ -40,16 +40,35 @@ pub(crate) struct ProvingGroundPins {
 }
 
 /// The default Proving ground binary and seed pins for `version` on the current
-/// host platform. Until a release publishes asset digests (#144),
+/// host platform. Release builds compile with `GOODFETCH_PROVING_GROUND_DIGESTS`
+/// set (#141), pinning the signed Proving ground binary's SHA-256 into
+/// `GOODFETCH_PROVING_GROUND_BINARY_DIGEST`. Outside a release build,
 /// `archive_digest` is `None` so an unpinned build is never downloaded without
 /// verification, while `GOODFETCH_BROWSERS_PATH` can supply a prepared copy and
 /// `egress.offline` still refuses a missing copy with
 /// `artifact_unavailable_offline`.
 #[must_use]
 pub(crate) fn proving_ground_pins(version: &ProductVersion) -> ProvingGroundPins {
+    proving_ground_pins_with_digest(
+        version,
+        option_env!("GOODFETCH_PROVING_GROUND_BINARY_DIGEST"),
+    )
+}
+
+/// Builds the Proving ground pins for `version`, pinning `binary_digest`
+/// (`sha256:<64-hex>`) when supplied by the release build.
+#[must_use]
+pub(crate) fn proving_ground_pins_with_digest(
+    version: &ProductVersion,
+    binary_digest: Option<&str>,
+) -> ProvingGroundPins {
     let platform = host_platform();
     let suffix = if cfg!(windows) { ".exe" } else { "" };
     let binary_name = format!("goodfetch-proving-ground{suffix}");
+    let parsed_binary_digest = binary_digest.filter(|text| !text.is_empty()).map(|text| {
+        text.parse::<Digest>()
+            .expect("invariant: build.rs validated GOODFETCH_PROVING_GROUND_BINARY_DIGEST")
+    });
     let binary = PinnedArtifact {
         id: ArtifactId {
             kind: ArtifactKind::ProvingGround,
@@ -58,8 +77,8 @@ pub(crate) fn proving_ground_pins(version: &ProductVersion) -> ProvingGroundPins
         },
         platform: None,
         url: format!("{PROVING_GROUND_STORAGE}/v{version}/{platform}/{binary_name}"),
-        archive_digest: None,
-        digest: Digest::of(&[]),
+        archive_digest: parsed_binary_digest,
+        digest: parsed_binary_digest.unwrap_or_else(|| Digest::of(&[])),
         application_settings: BTreeMap::new(),
     };
     let seed = PinnedArtifact {

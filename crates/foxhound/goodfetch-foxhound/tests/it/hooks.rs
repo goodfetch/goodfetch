@@ -1106,3 +1106,419 @@ fn literal_authorization_and_same_origin_unbound_domain_are_refused(#[case] tier
         "unbound same-origin hop must never reach the host"
     );
 }
+
+const ROUTE_EDGE_HOST: &str = "fetch-edge.test";
+
+struct RouteOwnFetchUrls {
+    arm: String,
+    cookie: String,
+    method: String,
+    body: String,
+    literal_auth: String,
+    placeholder_auth: String,
+    rewrite_oos: String,
+    rewrite_robots: String,
+    rewrite_ok: String,
+    oos_target: String,
+    robots_target: String,
+    allowed_target: String,
+}
+
+impl RouteOwnFetchUrls {
+    fn new(proving_ground: &ProvingGround) -> Self {
+        Self {
+            arm: proving_ground.url(ROUTE_EDGE_HOST, "/arm"),
+            cookie: proving_ground.url(ROUTE_EDGE_HOST, "/case/cookie"),
+            method: proving_ground.url(ROUTE_EDGE_HOST, "/case/method"),
+            body: proving_ground.url(ROUTE_EDGE_HOST, "/case/body"),
+            literal_auth: proving_ground.url(ROUTE_EDGE_HOST, "/case/literal-auth"),
+            placeholder_auth: proving_ground.url(ROUTE_EDGE_HOST, "/case/placeholder-auth"),
+            rewrite_oos: proving_ground.url(ROUTE_EDGE_HOST, "/case/rewrite-oos"),
+            rewrite_robots: proving_ground.url(ROUTE_EDGE_HOST, "/case/rewrite-robots"),
+            rewrite_ok: proving_ground.url(ROUTE_EDGE_HOST, "/case/rewrite-ok"),
+            oos_target: proving_ground.url(HOOK_ELSEWHERE_HOST, "/rewritten-out-of-scope"),
+            robots_target: proving_ground.url(ROUTE_EDGE_HOST, "/private/disallowed"),
+            allowed_target: proving_ground.url(ROUTE_EDGE_HOST, "/rewritten-allowed"),
+        }
+    }
+
+    fn override_for(&self, req_url: &str, route_id: Value) -> Value {
+        if req_url == self.cookie {
+            json!({ "route_id": route_id, "headers": { "cookie": "injected=1" } })
+        } else if req_url == self.method {
+            json!({ "route_id": route_id, "method": "POST" })
+        } else if req_url == self.body {
+            json!({ "route_id": route_id, "post_data": "aGVsbG8=" })
+        } else if req_url == self.literal_auth {
+            json!({ "route_id": route_id, "headers": { "authorization": "Bearer literal" } })
+        } else if req_url == self.placeholder_auth {
+            json!({
+                "route_id": route_id,
+                "secret_headers": bearer_placeholder("api_token", Some("Bearer ")),
+            })
+        } else if req_url == self.rewrite_oos {
+            json!({ "route_id": route_id, "url": self.oos_target })
+        } else if req_url == self.rewrite_robots {
+            json!({ "route_id": route_id, "url": self.robots_target })
+        } else if req_url == self.rewrite_ok {
+            json!({ "route_id": route_id, "url": self.allowed_target })
+        } else {
+            json!({ "route_id": route_id })
+        }
+    }
+
+    fn enqueued(&self) -> [&str; 8] {
+        [
+            &self.cookie,
+            &self.method,
+            &self.body,
+            &self.literal_auth,
+            &self.placeholder_auth,
+            &self.rewrite_oos,
+            &self.rewrite_robots,
+            &self.rewrite_ok,
+        ]
+    }
+}
+
+fn drive_route_own_fetch_crawl(
+    engine: &mut goodfetch_test_client::Attached,
+    run_id: &str,
+    urls: &RouteOwnFetchUrls,
+    settings: Value,
+) -> std::collections::BTreeMap<String, Value> {
+    let params = json!({
+        "run_id": run_id,
+        "seeds": [{ "url": urls.arm, "label": "item" }],
+        "labels": { "item": {} },
+        "settings": settings,
+    });
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": params,
+    }));
+
+    let mut route_errors = std::collections::BTreeMap::new();
+    let mut armed = false;
+    let mut call_seq = 0u32;
+    loop {
+        let message = engine
+            .next()
+            .expect("the engine closed before the Run ended");
+        match message["method"].as_str() {
+            Some("route.handle") => {
+                let req_url = message["params"]["request"]["url"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let override_params =
+                    urls.override_for(&req_url, message["params"]["route_id"].clone());
+                call_seq += 1;
+                let cont = engine.call(
+                    &format!("route-cont-{call_seq}"),
+                    "route.continue",
+                    &override_params,
+                    &mut |_| None,
+                );
+                if let Some(code) = cont.pointer("/error/data/code") {
+                    route_errors.insert(req_url, code.clone());
+                }
+                send_reply(engine, &message["id"], &json!({}));
+            }
+            Some("crawl_request.handle") => {
+                let req_url = message["params"]["crawl_request"]["url"]
+                    .as_str()
+                    .unwrap_or_default();
+                if req_url == urls.arm && !armed {
+                    armed = true;
+                    call_seq += 1;
+                    engine.send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": format!("session-route-{call_seq}"),
+                        "method": "session.route",
+                        "params": {
+                            "session_id": format!("{run_id}.session-1"),
+                            "url": { "kind": "glob", "pattern": "**/*" },
+                        },
+                    }));
+                    for target in urls.enqueued() {
+                        call_seq += 1;
+                        let enq = engine.call(
+                            &format!("enq-{call_seq}"),
+                            "crawl_request.enqueue",
+                            &json!({
+                                "run_id": run_id,
+                                "crawl_request_id": message["params"]["crawl_request"]["id"],
+                                "lease_epoch": message["params"]["lease_epoch"],
+                                "url": target,
+                                "label": "item",
+                            }),
+                            &mut |_| None,
+                        );
+                        assert_eq!(enq["result"]["kind"], json!("added"), "{enq}");
+                    }
+                }
+                send_reply(engine, &message["id"], &json!({ "records": [] }));
+            }
+            _ if message["id"] == "start" => {
+                assert_eq!(message["result"]["run_id"], json!(run_id), "{message}");
+                engine.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "finish",
+                    "method": "run.finish",
+                    "params": { "run_id": run_id },
+                }));
+            }
+            _ if message["id"] == "finish" => {
+                assert_eq!(
+                    message["result"]["lifecycle"],
+                    json!("finished"),
+                    "{message}"
+                );
+                break;
+            }
+            _ if message["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("session-route-")) =>
+            {
+                assert!(
+                    message.get("error").is_none(),
+                    "session.route failed unexpectedly: {message}"
+                );
+            }
+            _ => {}
+        }
+    }
+    route_errors
+}
+
+fn run_collie_route_positive_control(
+    engine: &mut goodfetch_test_client::Attached,
+    proving_ground: &ProvingGround,
+) {
+    let collie_run_id = "collie-own-page-777";
+    let base_settings = hook_settings(proving_ground, "browser", &json!({}));
+    let collie_settings = json!({
+        "network": base_settings["network"],
+        "egress": base_settings["egress"],
+    });
+    let started = engine.call(
+        "collie-start",
+        "run.start",
+        &json!({ "run_id": collie_run_id, "settings": collie_settings }),
+        &mut |_| None,
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let session = engine.call(
+        "collie-session",
+        "run.new_session",
+        &json!({ "run_id": collie_run_id }),
+        &mut |_| None,
+    );
+    let collie_session_id = session["result"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{session}"))
+        .to_owned();
+    let page = engine.call(
+        "collie-page",
+        "session.new_page",
+        &json!({ "session_id": collie_session_id }),
+        &mut |_| None,
+    );
+    let collie_page_id = page["result"]["page_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{page}"))
+        .to_owned();
+    let collie_start_url = proving_ground.url(ROUTE_EDGE_HOST, "/collie-origin");
+    let collie_target_url = proving_ground.url(HOOK_ELSEWHERE_HOST, "/collie-rewritten");
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "collie-route",
+        "method": "page.route",
+        "params": {
+            "page_id": collie_page_id,
+            "url": { "kind": "glob", "pattern": "**/collie-origin" },
+        },
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "collie-goto",
+        "method": "page.goto",
+        "params": { "page_id": collie_page_id, "url": collie_start_url },
+    }));
+    let goto = loop {
+        let msg = engine
+            .next()
+            .expect("the engine closed before Collie page.goto answered");
+        if msg["method"] == "route.handle" {
+            let cont = engine.call(
+                "collie-route-cont",
+                "route.continue",
+                &json!({
+                    "route_id": msg["params"]["route_id"],
+                    "url": collie_target_url,
+                    "method": "POST",
+                    "post_data": "aGVsbG8=",
+                    "headers": {
+                        "cookie": "collie=1",
+                        "authorization": "Bearer collie-raw",
+                    },
+                }),
+                &mut |_| None,
+            );
+            assert!(
+                cont.get("result").is_some(),
+                "Collie route.continue failed: {cont}"
+            );
+            send_reply(engine, &msg["id"], &json!({}));
+        } else if msg["id"] == "collie-goto" {
+            break msg;
+        }
+    };
+    assert!(
+        goto.get("result").is_some(),
+        "Collie route override should succeed: {goto}"
+    );
+    let collie_finished = engine.call(
+        "collie-finish",
+        "run.finish",
+        &json!({ "run_id": collie_run_id }),
+        &mut |_| None,
+    );
+    assert!(collie_finished.get("result").is_some(), "{collie_finished}");
+}
+
+/// On a crawl request's own document fetch, a route is held to a Hook's rules:
+/// setting `Cookie`, changing the method or body, or setting a literal
+/// `Authorization` header fails the route with `page_value_invalid` and aborts
+/// the request unsent, while a Secret-placeholder `Authorization` succeeds; a
+/// rewritten URL is judged as a Hook's rewrite against scope, domain policy and
+/// `robots.txt`; and the same route on a Collie program's own page keeps its
+/// normal rules (ADR 0104, issue 777).
+///
+/// Covers: story:5-140, error:page_value_invalid
+#[test]
+fn route_overrides_on_crawl_own_fetch_follow_hook_rules_while_collie_page_is_unchanged() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 7770).unwrap();
+    let mut canaries = Canaries::new(env.seed());
+    let secret_value = canaries
+        .plant_through(&proving_ground, SecretKind::HeaderValue)
+        .unwrap()
+        .value()
+        .to_owned();
+    let cache = browser_cache(&env).expect("Playwright's Chrome for Testing is installed");
+    let mut engine = attached_with(&env, Some(Duration::from_secs(120)), |command| {
+        command.env(HOOK_SECRET_ENV, &secret_value);
+        command.env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+
+    let urls = RouteOwnFetchUrls::new(&proving_ground);
+    let run_id = "route-own-fetch-777";
+    let mut settings = hook_settings(
+        &proving_ground,
+        "browser",
+        &json!({
+            "api_token": {
+                "reference": format!("env:{HOOK_SECRET_ENV}"),
+                "domains": [ROUTE_EDGE_HOST],
+            },
+        }),
+    );
+    settings["session"] = json!({ "pool": { "max_size": 1 } });
+    settings["crawl"]["handler"] = json!({ "concurrency": 1 });
+    settings["crawl"]["scope"] = json!({ "strategy": "same_hostname" });
+    settings["site_preferences"] = json!({ "respect_robots_txt": true });
+
+    let route_errors = drive_route_own_fetch_crawl(&mut engine, run_id, &urls, settings);
+    let read = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    run_collie_route_positive_control(&mut engine, &proving_ground);
+    let (_, stderr) = engine.finish_with_stderr();
+
+    let by_url: Map<String, Value> = read["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{read}\n{stderr}"))
+        .iter()
+        .map(|entry| {
+            (
+                entry["request"]["url"].as_str().unwrap().to_owned(),
+                entry.clone(),
+            )
+        })
+        .collect();
+
+    for (case_url, label) in [
+        (&urls.cookie, "cookie"),
+        (&urls.method, "method"),
+        (&urls.body, "body"),
+        (&urls.literal_auth, "literal_auth"),
+    ] {
+        assert_eq!(
+            route_errors.get(case_url),
+            Some(&json!("page_value_invalid")),
+            "route.continue must fail with page_value_invalid for {label}: {route_errors:?}\n{stderr}"
+        );
+        assert_eq!(by_url[case_url]["kind"], json!("failed"), "{label}");
+        assert_eq!(
+            by_url[case_url]["error"]["code"],
+            json!("page_value_invalid"),
+            "{label}"
+        );
+    }
+    for aborted_path in [
+        "/case/cookie",
+        "/case/method",
+        "/case/body",
+        "/case/literal-auth",
+    ] {
+        assert!(
+            requests_for(&proving_ground, ROUTE_EDGE_HOST, aborted_path).is_empty(),
+            "aborted request {aborted_path} must never reach the site"
+        );
+    }
+
+    assert_eq!(by_url[&urls.placeholder_auth]["kind"], json!("succeeded"));
+    let placeholder_reqs = requests_for(&proving_ground, ROUTE_EDGE_HOST, "/case/placeholder-auth");
+    assert_eq!(placeholder_reqs.len(), 1);
+    assert_eq!(
+        placeholder_reqs[0].header("authorization"),
+        Some(format!("Bearer {secret_value}").as_str())
+    );
+
+    assert_eq!(by_url[&urls.rewrite_oos]["kind"], json!("skipped"));
+    assert_eq!(by_url[&urls.rewrite_oos]["reason"], json!("out_of_scope"));
+    assert!(
+        requests_for(
+            &proving_ground,
+            HOOK_ELSEWHERE_HOST,
+            "/rewritten-out-of-scope"
+        )
+        .is_empty()
+    );
+
+    assert_eq!(by_url[&urls.rewrite_robots]["kind"], json!("skipped"));
+    assert_eq!(by_url[&urls.rewrite_robots]["reason"], json!("robots_txt"));
+    assert!(requests_for(&proving_ground, ROUTE_EDGE_HOST, "/private/disallowed").is_empty());
+
+    assert_eq!(by_url[&urls.rewrite_ok]["kind"], json!("succeeded"));
+    assert_eq!(
+        requests_for(&proving_ground, ROUTE_EDGE_HOST, "/rewritten-allowed").len(),
+        1
+    );
+
+    let collie_reqs = requests_for(&proving_ground, HOOK_ELSEWHERE_HOST, "/collie-rewritten");
+    assert_eq!(collie_reqs.len(), 1);
+    assert_eq!(collie_reqs[0].method, "POST");
+    assert_eq!(collie_reqs[0].header("cookie"), Some("collie=1"));
+    assert_eq!(
+        collie_reqs[0].header("authorization"),
+        Some("Bearer collie-raw")
+    );
+}

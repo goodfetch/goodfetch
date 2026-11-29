@@ -2580,6 +2580,7 @@ impl On<'_> {
         filter_lists_off: bool,
     ) -> Result<(PageId, goodfetch_protocol::page::Navigated), Answer> {
         self.ensure_browser_session_open(tiers, hand_over).await?;
+        let _ = hand_over.browser_stop.take();
         tokio::select! {
             biased;
             opened = async {
@@ -2592,7 +2593,23 @@ impl On<'_> {
                         .browser(hand_over, self.in_browser, request, self.context)
                         .await
                 }
-            } => opened.map_err(|error| failed(&error)),
+            } => opened.map_err(|error| {
+                if let Some(stop) = hand_over.browser_stop.take() {
+                    return self
+                        .unfollowed_to_unserved(
+                            Unfollowed {
+                                stop,
+                                redirects: Arc::from([]),
+                            },
+                            FetchTier::Browser,
+                        )
+                        .answer;
+                }
+                if error.code() == goodfetch_protocol::egress::EGRESS_REFUSED.name {
+                    return Answer::Refused(SkipReason::DomainPolicy);
+                }
+                failed(&error)
+            }),
             _ = self.lease.ended() => Err(Answer::LeaseEnded),
         }
     }

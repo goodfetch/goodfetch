@@ -78,6 +78,72 @@ pub fn is_forbidden_request_header(name: &str) -> bool {
     ) || lower.starts_with("proxy-")
 }
 
+/// Whether `byte` is an RFC 9110 `tchar` token byte.
+const fn is_http_token_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z'
+    )
+}
+
+/// Whether `(name, header)` is allowed in a crawl request's `secret_headers`
+/// or a route override on a crawl request's own document fetch (ADRs 0033,
+/// 0092 and 0104): any non-forbidden header is allowed, and `Authorization` is
+/// the one exception to ADR 0033's forbidden headers when its whole value is a
+/// Secret placeholder, optionally after an HTTP auth scheme followed by a
+/// single space (such as `Bearer `). Every other forbidden header (`Host`,
+/// `Cookie`, `Proxy-*`, method overrides) and every other `Authorization` form
+/// is refused.
+#[must_use]
+pub fn is_allowed_crawl_secret_header(
+    name: &str,
+    header: &crate::page::request::SecretHeader,
+) -> bool {
+    if !is_forbidden_request_header(name) {
+        return true;
+    }
+    if !name.trim().eq_ignore_ascii_case("authorization") {
+        return false;
+    }
+    match header {
+        crate::page::request::SecretHeader::Value {
+            prefix: None,
+            placeholder,
+        } => !placeholder.is_empty(),
+        crate::page::request::SecretHeader::Value {
+            prefix: Some(prefix),
+            placeholder,
+        } => {
+            if placeholder.is_empty() {
+                return false;
+            }
+            if prefix.is_empty() {
+                return true;
+            }
+            prefix
+                .strip_suffix(' ')
+                .is_some_and(|scheme| !scheme.is_empty() && scheme.bytes().all(is_http_token_byte))
+        }
+        crate::page::request::SecretHeader::Basic { .. } => false,
+    }
+}
+
 /// The stage a Hook that raised ran at, as `hook_failed` reports it, by
 /// the catalog's name (ADR 0104): a crawl's Hooks in code run at the stages
 /// whose answer changes the work, and Plugins and Script Hooks also at the

@@ -1921,6 +1921,7 @@ impl Fetching<'_> {
             conditional_revisit,
             label_settings: self.labels.settings.session_values(label),
             secret_headers: BTreeMap::new(),
+            browser_stop: goodfetch_fetch_tier::BrowserStop::default(),
         })
     }
 

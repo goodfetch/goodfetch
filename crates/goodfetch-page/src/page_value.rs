@@ -727,6 +727,10 @@ pub enum NavigationKind {
     ServiceWorker,
     /// The first request of a `page.request`.
     Request,
+    /// A route rewrote the URL of a crawl request's own document fetch
+    /// (ADR 0104): judged as a Hook's rewrite against scope, domain policy,
+    /// robots.txt and Site preferences.
+    RouteRewrite,
 }
 
 /// The right a navigation gate gives one admitted request to go on, held
@@ -786,6 +790,14 @@ pub enum Refusal {
     /// The Run's egress policy refused the request's URL or an address its
     /// host resolved to: it raises `egress_refused` with the URL and rule.
     Egress(EgressRefused),
+    /// A crawl-level rule refused the navigation (such as a route rewrite or
+    /// redirect hop leaving scope or duplicating another request): the browser
+    /// aborts the request with `navigation_failed` carrying `message` while
+    /// the crawl records its own stop reason (ADRs 0104 and 0118).
+    Aborted {
+        /// What the error's message says of the refusal.
+        message: String,
+    },
 }
 
 /// A document's response, as the navigation gate's second method judges

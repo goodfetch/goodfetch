@@ -99,8 +99,8 @@ use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_frontier::DomainKeys;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{
-    Admission, DocumentJudgment, DocumentResponse, Navigation, NavigationGate, Permit, Refusal,
-    Sending,
+    Admission, DocumentJudgment, DocumentResponse, Navigation, NavigationGate, NavigationKind,
+    Permit, Refusal, Sending,
 };
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::crawl::{
@@ -225,6 +225,10 @@ pub struct HandOver {
     /// Hooks (ADRs 0092 and 0104), bound and checked at every hop.
     pub secret_headers:
         std::collections::BTreeMap<String, goodfetch_protocol::page::request::SecretHeader>,
+    /// Crawl-level stop reason recorded when the browser tier's navigation
+    /// gate refuses a crawl request's own document fetch (such as a route
+    /// rewrite leaving scope or hitting robots.txt, ADR 0104).
+    pub browser_stop: BrowserStop,
 }
 
 /// A redirect hop of a crawl request, as the actor that owns its crawl's
@@ -256,6 +260,11 @@ pub trait HopChecks: Send + Sync {
     /// host the domain policy refuses, to a key another request holds, or
     /// on.
     fn check(&self, hop: ChainHop) -> HopAnswer<'_>;
+
+    /// Where `hop` leads its request when rewritten by a route or Hook,
+    /// judged against the Run's scope and domain policy without checking
+    /// duplicate visits (`goodfetch_frontier::rewrite`, ADR 0104).
+    fn rewrite(&self, hop: ChainHop) -> HopAnswer<'_>;
 
     /// Records `hop`'s URL, its chain's final one, under its key as
     /// visited, as the Frontier does (`goodfetch_frontier::redirect_reached`):
@@ -309,6 +318,25 @@ pub struct RunHandOver {
     /// its robots.txt is read; `None` without the tier, the URL alone then
     /// judged.
     pub addresses: Option<AddressCheck>,
+}
+
+/// Crawl-level stop reason recorded when the browser tier's navigation gate
+/// refuses a crawl request's own document fetch (ADRs 0104 and 0118). Clones
+/// share the cell; the first recorded stop wins until taken.
+#[derive(Clone, Debug, Default)]
+pub struct BrowserStop(Arc<crate::sync::Mutex<Option<Stop>>>);
+
+impl BrowserStop {
+    /// Records `stop` if none is already recorded.
+    pub fn record(&self, stop: Stop) {
+        self.0.lock().get_or_insert(stop);
+    }
+
+    /// Takes the recorded stop reason, if any.
+    #[must_use]
+    pub fn take(&self) -> Option<Stop> {
+        self.0.lock().take()
+    }
 }
 
 /// The HTTP admission the Resource governor gave an attempt (ADR 0040),
@@ -676,12 +704,25 @@ impl NavigationGate for Gate {
         Box::pin(async move {
             match Url::parse(&navigation.url) {
                 Ok(url) if matches!(url.scheme(), "http" | "https") => {
-                    self.0
-                        .of_run
-                        .address_check(&url)
-                        .await
-                        .map_err(Refusal::Egress)?;
-                    self.admitted(&url).await.map_err(refusal)
+                    if navigation.kind == NavigationKind::RouteRewrite {
+                        self.check_route_rewrite(&url, &navigation.method).await?;
+                    }
+                    if let Err(refused) = self.0.of_run.address_check(&url).await {
+                        self.0.browser_stop.record(Stop::Skipped(Skip {
+                            reason: SkipReason::DomainPolicy,
+                            message: format!(
+                                "A navigation to `{url}` is refused by the Run's egress policy: {refused}."
+                            ),
+                        }));
+                        return Err(Refusal::Egress(refused));
+                    }
+                    match self.admitted(&url).await {
+                        Ok(permit) => Ok(permit),
+                        Err(not_allowed) => {
+                            self.record_site_preference_stop(&url, &not_allowed);
+                            Err(refusal(not_allowed))
+                        }
+                    }
                 }
                 _ => Ok(Permit::unlimited()),
             }
@@ -741,13 +782,87 @@ impl NavigationGate for Gate {
                     self.0.site_file(location)
                 })
                 .await
-                .map_err(refusal)
+                .map_err(|refused| {
+                    let not_allowed = site_preferences::NotAllowed::from(refused);
+                    if let Ok(url) = Url::parse(response.url) {
+                        self.record_site_preference_stop(&url, &not_allowed);
+                    }
+                    refusal(not_allowed)
+                })
         })
     }
 
     /// Only while the Run honours AI-use signals, whose `<meta>` it reads.
     fn reads_document_body(&self) -> bool {
         self.0.of_run.site_preferences.honours_use_signals()
+    }
+}
+
+impl Gate {
+    /// Checks a route's rewritten URL on a crawl request's own document fetch
+    /// against the Run's scope and domain policy using the Run invariants
+    /// built at start (ADR 0104, issue 777).
+    async fn check_route_rewrite(&self, url: &Url, method: &str) -> Result<(), Refusal> {
+        let hop = ChainHop {
+            crawl_request: self.0.crawl_request.clone(),
+            url: url.clone(),
+            method: HttpMethod::parse(method).unwrap_or_else(|_| HttpMethod::get()),
+            body: None,
+        };
+        let run = &self.0.run().identity;
+        let judged = self
+            .0
+            .of_run
+            .hops
+            .rewrite(hop)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, run_id = %run.id(), "a route rewrite was not checked by the Frontier");
+                goodfetch_frontier::Hop::Follow
+            });
+        match judged {
+            goodfetch_frontier::Hop::OutOfScope => {
+                let message = format!("A route rewrite to `{url}` leaves the crawl's scope.");
+                self.0.browser_stop.record(Stop::Skipped(Skip {
+                    reason: SkipReason::OutOfScope,
+                    message: message.clone(),
+                }));
+                Err(Refusal::Aborted { message })
+            }
+            goodfetch_frontier::Hop::DomainPolicy => {
+                let message = format!(
+                    "A route rewrite to `{url}` goes to a host the Run's domain policy refuses."
+                );
+                self.0.browser_stop.record(Stop::Skipped(Skip {
+                    reason: SkipReason::DomainPolicy,
+                    message: message.clone(),
+                }));
+                Err(Refusal::Aborted { message })
+            }
+            goodfetch_frontier::Hop::Follow | goodfetch_frontier::Hop::Duplicate => Ok(()),
+        }
+    }
+
+    fn record_site_preference_stop(&self, url: &Url, not_allowed: &site_preferences::NotAllowed) {
+        match not_allowed {
+            site_preferences::NotAllowed::Refused(refused)
+                if refused.by == RefusedBy::UnreachableRobotsTxt =>
+            {
+                self.0.browser_stop.record(Stop::RobotsTxtUnreachable {
+                    message: refused.message.clone(),
+                    on_own_domain: self.0.of_run.keys.key(url.as_str()) == self.0.domain_key,
+                });
+            }
+            site_preferences::NotAllowed::Refused(refused) => {
+                self.0.browser_stop.record(Stop::Skipped(Skip {
+                    reason: refused.by.skip_reason(),
+                    message: refused.message.clone(),
+                }));
+            }
+            site_preferences::NotAllowed::PastALimit(limit) => {
+                self.0.browser_stop.record(Stop::failed(limit.error()));
+            }
+        }
     }
 }
 

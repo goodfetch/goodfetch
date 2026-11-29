@@ -830,6 +830,12 @@ impl PageState {
         Some(overrides)
     }
 
+    /// Whether this page is currently loading a crawl request's own document
+    /// fetch (ADRs 0093 and 0104).
+    pub(super) fn is_own_fetch(&self) -> bool {
+        lock(&self.own).is_some()
+    }
+
     /// Secret placeholder headers active on the current crawl request's own
     /// main-frame navigation, without advancing cross-origin state (used to
     /// hide secret header names from route views).
@@ -2125,15 +2131,13 @@ impl PageInterception {
     /// Has its page's main frame fetch `own`'s document with its method and
     /// body, until the [`OwnFetchSent`] answered goes: each request for its
     /// URL that no redirect sent, the load once more with blocking off
-    /// included. A bodiless `GET` changes nothing.
+    /// included, and holding routes on the crawl request's own document fetch
+    /// to Hook rules (ADR 0104).
     pub(crate) fn send_own(
         &self,
         own: OwnFetch<'_>,
         secret_headers: Option<HeaderPlaceholders>,
     ) -> OwnFetchSent {
-        if own.is_bodiless_get() && secret_headers.is_none() {
-            return OwnFetchSent(None);
-        }
         let Ok(mut url) = url::Url::parse(own.url) else {
             // Its navigation fails on the URL, sending nothing.
             return OwnFetchSent(None);

@@ -33,8 +33,12 @@ use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::tasks;
 use goodfetch_protocol::connection::CLOSED;
+use goodfetch_protocol::hook::is_allowed_crawl_secret_header;
 use goodfetch_protocol::jsonrpc::ErrorData;
 use goodfetch_protocol::page::events::RequestFailure;
+use goodfetch_protocol::page::functions::{
+    PAGE_VALUE_INVALID, PageValueDirection, PageValueInvalidDetails, PageValueKind,
+};
 use goodfetch_protocol::page::route::{
     AbortReason, PAGE_HANDLER_FAILED, PageHandler, PageHandlerFailedDetails, ROUTE_HANDLE,
     RouteFetched, RouteHandleParams, RouteHandled, RouteId, RouteRequest,
@@ -426,6 +430,9 @@ struct Held {
     /// Whether it loads the document of the page's main frame, so the
     /// navigation waits on it.
     navigation: bool,
+    /// Whether this main-frame document fetch belongs to a crawl request's own
+    /// document load (ADR 0104), holding routes to Hook rules.
+    own_fetch: bool,
 }
 
 impl Held {
@@ -438,6 +445,13 @@ impl Held {
             .method
             .as_deref()
             .unwrap_or(self.paused.method())
+    }
+
+    fn body_base64(&self) -> Option<String> {
+        self.overrides
+            .post_data
+            .clone()
+            .or_else(|| self.paused.body().map(|body| BASE64.encode(&body)))
     }
 
     /// Takes `overrides` over its own, part by part.
@@ -667,10 +681,12 @@ impl PageContext {
                 return;
             }
         }
+        let own_fetch = navigation && self.state.is_own_fetch();
         let mut held = Held {
             paused,
             overrides: Overrides::default(),
             navigation,
+            own_fetch,
         };
         // Step 1: a crawl request's own document fetch has its Hooks
         // applied already (ADR 0104); nothing here runs a Hook. Its method
@@ -752,6 +768,9 @@ impl PageContext {
         answer: Answer,
     ) -> (Result<Reply, CallError>, Option<Routed>) {
         let id = held.paused.id().clone();
+        if let Some(rejected) = self.reject_own_fetch_override(held, stage, &answer).await {
+            return (Err(rejected), Some(Routed::Ended));
+        }
         match (answer, &*stage) {
             (Answer::Fallback(overrides), Stage::Unanswered) => {
                 (Ok(Reply::Answered), Some(Routed::Fallback(overrides)))
@@ -836,6 +855,35 @@ impl PageContext {
             }
             (Answer::Fetch(_), Stage::Fetched(_)) => (Err(already_handled(route_id)), None),
         }
+    }
+
+    /// Holds a route's overrides on a crawl request's own document fetch to a
+    /// Hook's rules (ADR 0104, issue 777): fails the route with
+    /// `page_value_invalid` and aborts the request when the route changes the
+    /// method or body, sets `Cookie`, sets literal `Authorization`, or sets
+    /// any forbidden header outside allowed Secret-placeholder `Authorization`.
+    async fn reject_own_fetch_override(
+        &self,
+        held: &Held,
+        stage: &Stage,
+        answer: &Answer,
+    ) -> Option<CallError> {
+        if !held.own_fetch || !matches!(stage, Stage::Unanswered) {
+            return None;
+        }
+        let overrides = match answer {
+            Answer::Continue(overrides)
+            | Answer::Fallback(overrides)
+            | Answer::Fetch(overrides) => overrides,
+            Answer::Fulfill(_) | Answer::Abort(_) => return None,
+        };
+        let error =
+            validate_own_fetch_overrides(held.method(), held.body_base64().as_deref(), overrides)
+                .err()?;
+        self.state.leave(error.clone());
+        record_outcome(self.run.identity(), error.code());
+        self.fail(held.paused.id(), AbortReason::Failed).await;
+        Some(error)
     }
 
     /// The response a `fetch` got, its body read under the Run's limits
@@ -1667,7 +1715,9 @@ impl PageContext {
         let navigation = Navigation {
             url: held.url().to_owned(),
             method: held.method().to_owned(),
-            kind: if redirect {
+            kind: if held.own_fetch && held.overrides.url.is_some() {
+                NavigationKind::RouteRewrite
+            } else if redirect {
                 NavigationKind::Redirect
             } else {
                 NavigationKind::Document
@@ -2282,6 +2332,101 @@ fn gone(url: &str) -> CallError {
     )
 }
 
+/// Validates a route's overrides on a crawl request's own document fetch
+/// against Hook rules (ADR 0104, issue 777): no method change, no body change,
+/// no `Cookie` or literal `Authorization` (nor `Proxy-*` / method-override
+/// headers), and `secret_headers` must satisfy [`is_allowed_crawl_secret_header`].
+fn validate_own_fetch_overrides(
+    current_method: &str,
+    current_body_base64: Option<&str>,
+    overrides: &Overrides,
+) -> Result<(), CallError> {
+    if overrides
+        .method
+        .as_deref()
+        .is_some_and(|method| method != current_method)
+    {
+        return Err(own_fetch_override_invalid(
+            "$.method",
+            "a route cannot change the method of a crawl request's own document fetch",
+            "Enqueue the request with the method you need instead of changing it in a route.",
+        ));
+    }
+    if overrides
+        .post_data
+        .as_deref()
+        .is_some_and(|body| Some(body) != current_body_base64)
+    {
+        return Err(own_fetch_override_invalid(
+            "$.post_data",
+            "a route cannot change the body of a crawl request's own document fetch",
+            "Enqueue the request with the body you need instead of changing it in a route.",
+        ));
+    }
+    if let Some(headers) = &overrides.headers {
+        for (name, _) in headers {
+            let trimmed = name.trim();
+            if trimmed.eq_ignore_ascii_case("cookie") {
+                return Err(own_fetch_override_invalid(
+                    "$.headers.cookie",
+                    "a route cannot set `Cookie` on a crawl request's own document fetch",
+                    "Manage cookies through the Session API instead of overriding `Cookie` in a route.",
+                ));
+            }
+            if trimmed.eq_ignore_ascii_case("authorization") {
+                return Err(own_fetch_override_invalid(
+                    "$.headers.authorization",
+                    "a route cannot set a literal `Authorization` header on a crawl request's own document fetch",
+                    "Pass a Secret placeholder through `secret_headers` instead of a literal `Authorization` header.",
+                ));
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "x-http-method-override" | "x-http-method" | "x-method-override"
+            ) || lower.starts_with("proxy-")
+            {
+                return Err(own_fetch_override_invalid(
+                    &format!("$.headers.{lower}"),
+                    &format!(
+                        "a route cannot set `{trimmed}` on a crawl request's own document fetch"
+                    ),
+                    "Remove the forbidden header and use the engine's session, proxy or method APIs instead.",
+                ));
+            }
+        }
+    }
+    if let Some(secret_headers) = &overrides.secret_headers {
+        for (name, header) in secret_headers {
+            if !is_allowed_crawl_secret_header(name, header) {
+                let lower = name.trim().to_ascii_lowercase();
+                return Err(own_fetch_override_invalid(
+                    &format!("$.secret_headers.{lower}"),
+                    &format!(
+                        "a route cannot set `{name}` in `secret_headers` on a crawl request's own document fetch"
+                    ),
+                    "Use `Authorization` with a Secret placeholder value (optionally prefixed with an HTTP auth scheme such as `Bearer `) or a non-forbidden header.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn own_fetch_override_invalid(path: &str, message: &str, fix: &str) -> CallError {
+    CallError::new(
+        &PAGE_VALUE_INVALID,
+        message,
+        &PageValueInvalidDetails {
+            direction: PageValueDirection::Argument,
+            path: path.to_owned(),
+            kind: PageValueKind::Object,
+            constructor: None,
+            fix: fix.to_owned(),
+        },
+    )
+}
+
 /// `page_handler_failed` for a route's handler that failed on a request to
 /// `url`, saying `message`.
 fn handler_failed(url: &str, message: &str) -> CallError {
@@ -2411,5 +2556,98 @@ mod charset_completeness_tests {
             charset_completeness("HEAD", 200, &gzip, 0),
             CharsetCompleteness::Whole
         );
+    }
+
+    #[test]
+    fn own_fetch_overrides_reject_forbidden_changes_and_allow_bearer_placeholder() {
+        use std::collections::BTreeMap;
+
+        use goodfetch_protocol::page::functions::PAGE_VALUE_INVALID;
+        use goodfetch_protocol::page::request::SecretHeader;
+
+        use super::{Overrides, validate_own_fetch_overrides};
+
+        let empty = Overrides::default();
+        assert!(validate_own_fetch_overrides("GET", None, &empty).is_ok());
+
+        let same_method = Overrides {
+            method: Some("GET".to_owned()),
+            ..Overrides::default()
+        };
+        assert!(validate_own_fetch_overrides("GET", None, &same_method).is_ok());
+
+        let changed_method = Overrides {
+            method: Some("POST".to_owned()),
+            ..Overrides::default()
+        };
+        assert_eq!(
+            validate_own_fetch_overrides("GET", None, &changed_method)
+                .unwrap_err()
+                .code(),
+            PAGE_VALUE_INVALID.name
+        );
+
+        let changed_body = Overrides {
+            post_data: Some("aGVsbG8=".to_owned()),
+            ..Overrides::default()
+        };
+        assert_eq!(
+            validate_own_fetch_overrides("GET", None, &changed_body)
+                .unwrap_err()
+                .code(),
+            PAGE_VALUE_INVALID.name
+        );
+        assert!(validate_own_fetch_overrides("POST", Some("aGVsbG8="), &changed_body).is_ok());
+
+        let cookie = Overrides {
+            headers: Some(vec![("Cookie".to_owned(), "a=b".to_owned())]),
+            ..Overrides::default()
+        };
+        assert_eq!(
+            validate_own_fetch_overrides("GET", None, &cookie)
+                .unwrap_err()
+                .code(),
+            PAGE_VALUE_INVALID.name
+        );
+
+        let literal_auth = Overrides {
+            headers: Some(vec![("Authorization".to_owned(), "Bearer raw".to_owned())]),
+            ..Overrides::default()
+        };
+        assert_eq!(
+            validate_own_fetch_overrides("GET", None, &literal_auth)
+                .unwrap_err()
+                .code(),
+            PAGE_VALUE_INVALID.name
+        );
+
+        let secret_cookie = Overrides {
+            secret_headers: Some(BTreeMap::from([(
+                "Cookie".to_owned(),
+                SecretHeader::Value {
+                    placeholder: "tok".to_owned(),
+                    prefix: None,
+                },
+            )])),
+            ..Overrides::default()
+        };
+        assert_eq!(
+            validate_own_fetch_overrides("GET", None, &secret_cookie)
+                .unwrap_err()
+                .code(),
+            PAGE_VALUE_INVALID.name
+        );
+
+        let bearer_placeholder = Overrides {
+            secret_headers: Some(BTreeMap::from([(
+                "Authorization".to_owned(),
+                SecretHeader::Value {
+                    placeholder: "api_token".to_owned(),
+                    prefix: Some("Bearer ".to_owned()),
+                },
+            )])),
+            ..Overrides::default()
+        };
+        assert!(validate_own_fetch_overrides("GET", None, &bearer_placeholder).is_ok());
     }
 }

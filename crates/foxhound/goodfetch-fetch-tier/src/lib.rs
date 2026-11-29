@@ -77,8 +77,8 @@ pub use driver::{
     Transport, TransportFailure, fetch, met,
 };
 pub use gate::{
-    ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HopAnswer, HopChecks, ReservedSend,
-    RobotsTxtFetch, RunHandOver, room_taken,
+    BrowserStop, ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HopAnswer, HopChecks,
+    ReservedSend, RobotsTxtFetch, RunHandOver, room_taken,
 };
 pub use goodfetch_extractor::BuiltIn;
 pub use goodfetch_page::BrowserRun;

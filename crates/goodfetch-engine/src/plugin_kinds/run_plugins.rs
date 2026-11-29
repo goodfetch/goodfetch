@@ -567,6 +567,13 @@ impl RunPlugins {
     /// Resolves a registered SDK handler of `kind` named `name` on this Run's
     /// owning Connection, recording it once into `RunReport::plugins` as an
     /// unconfined SDK handler (ADR 0104).
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe: once `recorded_sdk_handlers` records `(kind, name)`
+    /// before awaiting `record_sdk_handler`, dropping the future skips the
+    /// persistence write and suppresses recording on later calls for the same
+    /// handler in this Run.
     pub async fn sdk_handler(&self, kind: &str, name: &str) -> Option<(Client, Clock)> {
         let handlers = self.sdk_handlers.as_ref()?;
         if !handlers.has(kind, name) {

@@ -113,6 +113,22 @@ impl Error {
         self.text(key)
     }
 
+    /// Clones this error's identity, message and wire details without its
+    /// in-process `source`, for propagating a cancellation error out of a
+    /// custom error wrapper in `run.effect` (ADR 0106).
+    #[must_use]
+    pub(crate) fn clone_without_source(&self) -> Self {
+        Self(Box::new(Inner {
+            code: self.0.code,
+            group: self.0.group,
+            retryable: self.0.retryable,
+            message: self.0.message.clone(),
+            data: self.0.data.clone(),
+            answered: self.0.answered,
+            source: None,
+        }))
+    }
+
     /// The same failure whose `fix` is `fix`, as an SDK that knows more
     /// of the remedy than the engine words it, such as the refusal of a
     /// Daemon that cannot hand over (ADR 0098).

@@ -109,6 +109,46 @@ export function serveSdkHandlers(
   return served;
 }
 
+function unavailableDetails(
+  kind: string,
+  handlerName: string,
+  fields: Record<string, unknown>,
+): Record<string, unknown> {
+  switch (kind) {
+    case "extract":
+      return { extractor: handlerName };
+    case "notification":
+      return { channel: handlerName };
+    case "secret":
+      return {
+        placeholder: "",
+        reference: typeof fields["reference"] === "string" ? fields["reference"] : "",
+        provider: handlerName,
+        failure: "provider_failed",
+        fix: `Register a \`secret\` SDK handler named \`${handlerName}\` on connect().`,
+      };
+    case "proxy":
+      return {
+        provider: handlerName,
+        proxy: "",
+        failure: "unrecognized",
+      };
+    case "browser":
+      return { backend: handlerName };
+    case "model":
+      return { reason: "unreachable" };
+    case "decision":
+    case "search":
+      return { provider: handlerName };
+    case "challenge":
+      return { solver: handlerName };
+    case "code":
+      return { source: handlerName };
+    default:
+      return { handler: handlerName };
+  }
+}
+
 function serveKind(
   spec: SdkHandlerSpec,
   registered: Readonly<Record<string, GenericHandler>>,
@@ -124,8 +164,7 @@ function serveKind(
     if (handler === undefined) {
       const UnavailableClass = errorClasses[spec.unavailableCode];
       const message = `no \`${spec.kind}\` SDK handler named \`${handlerName}\` is registered on this Connection`;
-      const details =
-        spec.kind === "extract" ? { extractor: handlerName } : { handler: handlerName };
+      const details = unavailableDetails(spec.kind, handlerName, fields);
       if (UnavailableClass !== undefined) {
         throw new UnavailableClass(message, { details });
       }
@@ -161,6 +200,9 @@ function serveKind(
         if (spec.kind === "extract") {
           details["extractor"] = handlerName;
           details["url"] = typeof fields["url"] === "string" ? fields["url"] : "";
+        } else if (spec.kind === "notification") {
+          details["channel"] = handlerName;
+          details["event_id"] = typeof fields["event_id"] === "string" ? fields["event_id"] : "";
         }
         const FailedClass = errorClasses[spec.handlerFailedCode];
         const message = `\`${spec.kind}\` SDK handler \`${handlerName}\` failed with ${thrown.type}: ${thrown.message}`;

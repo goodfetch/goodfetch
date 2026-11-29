@@ -120,7 +120,7 @@ def _serve_async_kind(
             handler_name = str(getattr(params, "handler", None) or "")
             handler = registered.get(handler_name)
             if handler is None:
-                raise _kind_unavailable(spec, handler_name, error_classes)
+                raise _kind_unavailable(spec, handler_name, params, error_classes)
             with with_trace_context(meta):
                 try:
                     answer = await handler(params)
@@ -151,7 +151,7 @@ def _serve_sync_kind(
             handler_name = str(getattr(params, "handler", None) or "")
             handler = registered.get(handler_name)
             if handler is None:
-                raise _kind_unavailable(spec, handler_name, error_classes)
+                raise _kind_unavailable(spec, handler_name, params, error_classes)
             answer = await anyio.to_thread.run_sync(
                 _invoke_sync,
                 spec,
@@ -198,20 +198,55 @@ def _encode_answer(spec: SdkHandlerSpec, answer: BaseModel | None) -> dict[str, 
     return answer.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
+def _unavailable_details(
+    kind: str,
+    handler_name: str,
+    params: BaseModel,
+) -> dict[str, object]:
+    if kind == "extract":
+        return {"extractor": handler_name}
+    if kind == "notification":
+        return {"channel": handler_name}
+    if kind == "secret":
+        return {
+            "placeholder": "",
+            "reference": str(getattr(params, "reference", "") or ""),
+            "provider": handler_name,
+            "failure": "provider_failed",
+            "fix": (
+                f"Register a `secret` SDK handler named `{handler_name}` on connect()."
+            ),
+        }
+    if kind == "proxy":
+        return {
+            "provider": handler_name,
+            "proxy": "",
+            "failure": "unrecognized",
+        }
+    if kind == "browser":
+        return {"backend": handler_name}
+    if kind == "model":
+        return {"reason": "unreachable"}
+    if kind in ("decision", "search"):
+        return {"provider": handler_name}
+    if kind == "challenge":
+        return {"solver": handler_name}
+    if kind == "code":
+        return {"source": handler_name}
+    return {"handler": handler_name}
+
+
 def _kind_unavailable(
     spec: SdkHandlerSpec,
     handler_name: str,
+    params: BaseModel,
     error_classes: Mapping[str, ErrorClass],
 ) -> BaseGoodfetchError:
     message = (
         f"no `{spec.kind}` SDK handler named `{handler_name}` is registered "
         "on this Connection"
     )
-    details: dict[str, object] = (
-        {"extractor": handler_name}
-        if spec.kind == "extract"
-        else {"handler": handler_name}
-    )
+    details = _unavailable_details(spec.kind, handler_name, params)
     error_cls = error_classes.get(spec.unavailable_code)
     if error_cls is not None:
         return error_cls(message, details=details)
@@ -244,6 +279,9 @@ def _kind_handler_failed(
     if spec.kind == "extract":
         details["extractor"] = handler_name
         details["url"] = str(getattr(params, "url", ""))
+    elif spec.kind == "notification":
+        details["channel"] = handler_name
+        details["event_id"] = str(getattr(params, "event_id", ""))
     message = (
         f"`{spec.kind}` SDK handler `{handler_name}` failed with "
         f"{exc_type}: {exc_message}"

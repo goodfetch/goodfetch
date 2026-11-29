@@ -11,7 +11,7 @@ from typing import Final, Literal, Unpack
 
 from goodfetch_collie_client.caller import details_of
 from goodfetch_collie_client.goodfetch_error import ErrorClass, ErrorFields, GoodfetchError, retry_after_duration_of, retry_after_of
-from .models import AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateInvalidDetails, CheckpointBehindDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails
+from .models import AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails
 
 ErrorGroup = Literal["program", "refused", "page", "model", "deadline_exceeded", "unavailable", "internal"]
 """The seven groups of Error codes, named for their remedy."""
@@ -144,9 +144,13 @@ class BorrowRequiresCDPError(ProgramError):
 class BrowserBackendUnavailableError(UnavailableError):
     """No one answers for the Browser backend `browser.backend` names: its Plugin cannot start, or its SDK handler left the call unanswered."""
 
+    typed_details: BrowserBackendUnavailableDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="browser_backend_unavailable", group="unavailable", retryable=True, **fields)
+        self.typed_details = details_of(BrowserBackendUnavailableDetails, self.details)
 
 
 class BrowserBorrowedError(RefusedError):
@@ -160,9 +164,13 @@ class BrowserBorrowedError(RefusedError):
 class BrowserHandlerFailedError(ProgramError):
     """The Browser backend SDK handler `browser.backend` names raised an exception or answered `browser.launch` with an invalid shape. Fix the handler, or choose another Browser backend."""
 
+    typed_details: PluginHandlerFailedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="browser_handler_failed", group="program", retryable=False, **fields)
+        self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
 class BrowserHostOutdatedError(UnavailableError):
@@ -340,17 +348,25 @@ class CertificateInvalidError(PageError):
 class ChallengeHandlerFailedError(ProgramError):
     """The Challenge solver SDK handler `challenge.solver` names raised an exception or answered `challenge.solve` with an invalid shape. Fix the handler."""
 
+    typed_details: PluginHandlerFailedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="challenge_handler_failed", group="program", retryable=False, **fields)
+        self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
 class ChallengeSolverUnavailableError(UnavailableError):
     """No one answers for the Challenge solver `challenge.solver` names: its Plugin cannot start, or its SDK handler left the call unanswered."""
 
+    typed_details: ChallengeSolverUnavailableDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="challenge_solver_unavailable", group="unavailable", retryable=True, **fields)
+        self.typed_details = details_of(ChallengeSolverUnavailableDetails, self.details)
 
 
 class ChallengeUnsolvedError(PageError):
@@ -384,17 +400,25 @@ class ClosedError(ProgramError):
 class CodeHandlerFailedError(ProgramError):
     """The Code source SDK handler raised an exception or answered `code.read` with an invalid shape. Fix the handler."""
 
+    typed_details: PluginHandlerFailedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="code_handler_failed", group="program", retryable=False, **fields)
+        self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
 class CodeSourceUnavailableError(UnavailableError):
     """No one answers for the named Code source: its Plugin cannot start, or its SDK handler left the call unanswered."""
 
+    typed_details: CodeSourceUnavailableDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="code_source_unavailable", group="unavailable", retryable=True, **fields)
+        self.typed_details = details_of(CodeSourceUnavailableDetails, self.details)
 
 
 class ConfinementUnavailableError(RefusedError):
@@ -464,17 +488,25 @@ class DaemonUnreachableError(UnavailableError):
 class DecisionHandlerFailedError(ProgramError):
     """The Decision provider SDK handler raised an exception or answered `decision.decide` with an invalid shape. Fix the handler."""
 
+    typed_details: PluginHandlerFailedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="decision_handler_failed", group="program", retryable=False, **fields)
+        self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
 class DecisionProviderUnavailableError(UnavailableError):
     """No one answers for the named Decision provider: its Plugin cannot start, or its SDK handler left the call unanswered."""
 
+    typed_details: DecisionProviderUnavailableDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="decision_provider_unavailable", group="unavailable", retryable=True, **fields)
+        self.typed_details = details_of(DecisionProviderUnavailableDetails, self.details)
 
 
 class DetachUnsupportedError(ProgramError):
@@ -920,9 +952,13 @@ class LoggedOutError(PageError):
 class ModelHandlerFailedError(ProgramError):
     """The Model provider SDK handler raised an exception or answered `model.complete` with an invalid shape. Fix the handler, or choose another model."""
 
+    typed_details: PluginHandlerFailedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="model_handler_failed", group="program", retryable=False, **fields)
+        self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
 class ModelUnavailableError(UnavailableError):
@@ -1472,9 +1508,13 @@ class ProxyAuthFailedError(RefusedError):
 class ProxyHandlerFailedError(ProgramError):
     """The Proxy provider SDK handler `proxy.provider` names raised an exception or answered `proxy.acquire` with an invalid shape. Fix the handler, or choose another Proxy provider."""
 
+    typed_details: PluginHandlerFailedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="proxy_handler_failed", group="program", retryable=False, **fields)
+        self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
 class ProxyProviderUnavailableError(UnavailableError):
@@ -1888,17 +1928,25 @@ class SchemaValidatorFailedError(ProgramError):
 class SearchHandlerFailedError(ProgramError):
     """The Search provider SDK handler `search.provider` names raised an exception or answered `search.query` with an invalid shape. Fix the handler."""
 
+    typed_details: PluginHandlerFailedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="search_handler_failed", group="program", retryable=False, **fields)
+        self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
 class SearchProviderUnavailableError(UnavailableError):
     """No one answers for the Search provider `search.provider` names: its Plugin cannot start, or its SDK handler left the call unanswered."""
 
+    typed_details: SearchProviderUnavailableDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="search_provider_unavailable", group="unavailable", retryable=True, **fields)
+        self.typed_details = details_of(SearchProviderUnavailableDetails, self.details)
 
 
 class SecretDomainNotAllowedError(RefusedError):
@@ -1916,9 +1964,13 @@ class SecretDomainNotAllowedError(RefusedError):
 class SecretHandlerFailedError(ProgramError):
     """A named Secret provider SDK handler raised an exception or answered `secret.resolve` with an invalid shape. Fix the handler."""
 
+    typed_details: PluginHandlerFailedDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="secret_handler_failed", group="program", retryable=False, **fields)
+        self.typed_details = details_of(PluginHandlerFailedDetails, self.details)
 
 
 class SecretInputRefusedError(RefusedError):

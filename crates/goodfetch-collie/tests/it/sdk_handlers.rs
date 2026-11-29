@@ -764,3 +764,47 @@ fn rust_proxy_provider_sdk_handler_answers_proving_ground_proxy_with_credentials
         "Proving ground must observe the request relayed through the authenticated datacenter proxy"
     );
 }
+
+/// An SDK Proxy provider returning an `https://` server URL is refused with
+/// `proxy_handler_failed` (since the Session's loopback relay speaks no TLS)
+/// and never leaks its returned `password` unmasked (ADRs 0015, 0021, 0067).
+///
+/// Covers: plugin-kind:proxy, error:proxy_handler_failed
+#[test]
+fn rust_proxy_provider_sdk_handler_rejects_https_and_masks_password() {
+    let env = TestEnv::new();
+    let canary = "sdk-proxy-https-canary-secret-9917";
+
+    let err = real_time_runtime().block_on(async {
+        let collie = Collie::connect(env_options(&env).proxy_provider("https_proxy"))
+            .await
+            .unwrap();
+        let mut proxy_stream = collie.proxy_requests("https_proxy").unwrap();
+        let run = collie.start().await.unwrap();
+
+        let (page_res, ()) = tokio::join!(run.new_page(), async {
+            let call = proxy_stream.next().await.unwrap().unwrap();
+            call.answer(goodfetch_protocol::plugin::kinds::ProxyAcquireResult {
+                server: "https://proxy.example:8443".to_owned(),
+                username: Some("alice".to_owned()),
+                password: Some(canary.to_owned()),
+            })
+            .unwrap();
+        });
+        let err = page_res.unwrap_err();
+        let _ = run.finish().await.unwrap();
+        collie.close().await.unwrap();
+        err
+    });
+
+    assert_eq!(err.code(), ErrorCode::PROXY_HANDLER_FAILED, "{err}");
+    let details: goodfetch_protocol::plugin::kinds::ProxyHandlerFailedDetails = err
+        .details()
+        .expect("proxy_handler_failed must carry typed details");
+    assert_eq!(details.handler, "https_proxy");
+    assert!(!err.message().contains(canary), "canary leaked in message");
+    assert!(
+        !format!("{details:?}").contains(canary),
+        "canary leaked in details"
+    );
+}

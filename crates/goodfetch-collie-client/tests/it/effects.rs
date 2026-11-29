@@ -323,3 +323,95 @@ fn effects_declared_and_journalled_over_daemon() {
     let exit = process.child().wait().unwrap();
     verify(&mut case, &played, exit);
 }
+
+/// A panic unwinding out of a `blocking::Run::effect` body arms `CutShortGuard`
+/// and sends `effect.close` with `ended: "cut_short"` so the Effect entry is
+/// never left stuck open when the unwind is caught (ADRs 0081 and 0106).
+#[test]
+fn blocking_effect_unwind_sends_cut_short() {
+    use std::num::NonZeroUsize;
+
+    use tokio::io::AsyncWriteExt as _;
+    use tokio_util::task::TaskTracker;
+
+    let (network, mut lines, mut writer) = crate::connection::scripted();
+    let one = NonZeroUsize::MIN;
+    let server_rt = goodfetch_runtime::named(goodfetch_runtime::Threads {
+        workers: Some(one),
+        blocking: one,
+    })
+    .unwrap();
+    let conn_rt = goodfetch_runtime::named(goodfetch_runtime::Threads {
+        workers: Some(one),
+        blocking: one,
+    })
+    .unwrap();
+    let tasks = TaskTracker::new();
+    let server = tasks.spawn_on(
+        async move {
+            let hello_line = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(&crate::connection::reply(
+                    &hello_line,
+                    &serde_json::json!({
+                        "protocol_version": "0.1",
+                        "product": "collie",
+                        "product_version": "0.0.0",
+                        "engine_instance": "01J0000000000000000000000",
+                    }),
+                ))
+                .await
+                .unwrap();
+            let start_line = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(&crate::connection::reply(
+                    &start_line,
+                    &serde_json::json!({ "run_id": RUN_ID }),
+                ))
+                .await
+                .unwrap();
+            let open_line = lines.next_line().await.unwrap().unwrap();
+            let open_msg: serde_json::Value = serde_json::from_str(&open_line).unwrap();
+            assert_eq!(open_msg["method"], "effect.open");
+            writer
+                .write_all(&crate::connection::reply(
+                    &open_line,
+                    &serde_json::json!({
+                        "answer": "perform",
+                        "entry": "entry-panic-1",
+                        "idempotency_key": "idem-panic-1",
+                    }),
+                ))
+                .await
+                .unwrap();
+            let close_line = lines.next_line().await.unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(&close_line).unwrap()
+        },
+        server_rt.handle(),
+    );
+
+    let (conn, _said) = server_rt
+        .block_on(ClientConnection::open(
+            ConnectionRuntime::owned(conn_rt),
+            &network,
+            &Endpoint::InMemory,
+            crate::connection::hello(),
+        ))
+        .unwrap();
+    let blocking = goodfetch_collie_client::blocking::ClientConnection::from(conn);
+    let run = blocking.start().send().unwrap();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = run
+            .effect("panic-1", |_effect: Effect| -> Result<(), Error> {
+                panic!("blocking body boom");
+            })
+            .send();
+    }));
+    assert!(panicked.is_err(), "expected blocking body panic to unwind");
+    let close_msg = server_rt.block_on(server).unwrap();
+    assert_eq!(close_msg["method"], "effect.close");
+    assert_eq!(close_msg["params"]["entry"], "entry-panic-1");
+    assert_eq!(close_msg["params"]["outcome"]["ended"], "cut_short");
+    tasks.close();
+    server_rt.block_on(tasks.wait());
+}

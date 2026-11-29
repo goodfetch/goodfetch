@@ -281,10 +281,16 @@ pub(crate) fn settle_error<T, E: From<Error> + Into<BoxError>>(
         return Err(error);
     }
     match close_result.map_err(E::from)? {
-        EffectClosed::Uncertain { effect, .. } => Err(E::from(Error::effect_uncertain(
-            &effect,
-            Some(error.into()),
-        ))),
+        EffectClosed::Uncertain { effect, .. } => {
+            let boxed: BoxError = error.into();
+            // Custom error wrappers (e.g. `thiserror` enums or `anyhow::Error`)
+            // cannot be downcast to `dyn Error` before `error.into()`, so check
+            // their source chain here before wrapping in `effect_uncertain`.
+            if let Some(cancel) = find_cut_short_error(boxed.as_ref()) {
+                return Err(E::from(cancel.clone_without_source()));
+            }
+            Err(E::from(Error::effect_uncertain(&effect, Some(boxed))))
+        }
         EffectClosed::Dropped { .. } | EffectClosed::Done { .. } => Err(error),
     }
 }
@@ -383,19 +389,21 @@ pub(crate) fn decode_opened<T: DeserializeOwned>(raw: Value) -> Result<OpenedAct
 pub(crate) fn is_cut_short<E: 'static>(error: &E) -> bool {
     let any = error as &dyn Any;
     if let Some(sdk_error) = any.downcast_ref::<Error>() {
-        return is_cut_short_code(sdk_error.code());
+        return find_cut_short_error(sdk_error).is_some();
     }
     if let Some(boxed) = any.downcast_ref::<BoxError>() {
-        return is_cut_short_dyn(boxed.as_ref());
+        return find_cut_short_error(boxed.as_ref()).is_some();
     }
     false
 }
 
-fn is_cut_short_dyn(error: &(dyn std::error::Error + 'static)) -> bool {
-    if let Some(sdk_error) = error.downcast_ref::<Error>() {
-        return is_cut_short_code(sdk_error.code());
+fn find_cut_short_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Error> {
+    if let Some(sdk_error) = error.downcast_ref::<Error>()
+        && is_cut_short_code(sdk_error.code())
+    {
+        return Some(sdk_error);
     }
-    error.source().is_some_and(is_cut_short_dyn)
+    error.source().and_then(find_cut_short_error)
 }
 
 fn is_cut_short_code(code: ErrorCode) -> bool {
@@ -403,19 +411,19 @@ fn is_cut_short_code(code: ErrorCode) -> bool {
 }
 
 /// Sends `effect.close` with `cut_short` if the enclosing `DeclareEffect`
-/// future is dropped while the body is still running.
-struct CutShortGuard {
+/// future is dropped or a blocking body unwinds while the Effect is open.
+pub(crate) struct CutShortGuard {
     armed: Option<(Host<RunId>, RunId, String)>,
 }
 
 impl CutShortGuard {
-    fn armed(host: Host<RunId>, run_id: RunId, entry: String) -> Self {
+    pub(crate) fn armed(host: Host<RunId>, run_id: RunId, entry: String) -> Self {
         Self {
             armed: Some((host, run_id, entry)),
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = None;
     }
 }
@@ -505,9 +513,49 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
+    use goodfetch_protocol::effect::EffectClosed;
+    use goodfetch_protocol::error_code::ErrorCode;
+    use goodfetch_protocol::run::UncertainEffect;
     use serde_json::json;
 
-    use super::{EffectResult, OpenedAction, decode_opened};
+    use super::{EffectResult, OpenedAction, decode_opened, is_cut_short, settle_error};
+    use crate::error::{BoxError, Error};
+    use crate::testing::FakeError as _;
+
+    #[derive(Debug, thiserror::Error)]
+    enum AppError {
+        #[error("sdk: {0}")]
+        Sdk(#[from] Error),
+        #[error("other: {0}")]
+        Other(&'static str),
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("outer: {0}")]
+    struct OuterError(#[source] AppError);
+
+    impl From<Error> for OuterError {
+        fn from(error: Error) -> Self {
+            Self(AppError::from(error))
+        }
+    }
+
+    fn uncertain_close() -> EffectClosed {
+        EffectClosed::Uncertain {
+            effect: Box::new(UncertainEffect {
+                entry: "1".to_owned(),
+                key: Some("charge-1".to_owned()),
+                instruction: None,
+                request: None,
+                reason: "failed_after_send".to_owned(),
+                first_command: Some("page.goto".to_owned()),
+                since: SystemTime::UNIX_EPOCH,
+            }),
+            cause: None,
+        }
+    }
 
     #[test]
     fn decode_opened_preserves_unknown_source_from_newer_engine() {
@@ -523,5 +571,66 @@ mod tests {
                 matches!(other, OpenedAction::Perform { .. })
             ),
         }
+    }
+
+    #[test]
+    fn cut_short_detects_direct_boxed_and_custom_wrapped_cancellation_errors() {
+        let cancelled = Error::fake(ErrorCode::CALL_CANCELLED, "cancelled");
+        assert!(is_cut_short(&cancelled));
+
+        let boxed: BoxError = Box::new(Error::fake(ErrorCode::CALL_CANCELLED, "cancelled"));
+        assert!(is_cut_short(&boxed));
+
+        let boxed_wrapped: BoxError = Box::new(OuterError(AppError::from(Error::fake(
+            ErrorCode::CALL_CANCELLED,
+            "cancelled",
+        ))));
+        assert!(is_cut_short(&boxed_wrapped));
+
+        // Custom `thiserror` enum wrapping CALL_CANCELLED propagates cancellation
+        // rather than turning into `effect_uncertain`.
+        let app_cancelled = AppError::from(Error::fake(ErrorCode::CALL_CANCELLED, "cancelled"));
+        let settled =
+            settle_error::<(), _>(app_cancelled, false, Ok(uncertain_close())).unwrap_err();
+        match settled {
+            AppError::Sdk(err) => assert_eq!(err.code(), ErrorCode::CALL_CANCELLED),
+            other @ AppError::Other(_) => {
+                panic!("expected AppError::Sdk(CALL_CANCELLED), got {other:?}")
+            }
+        }
+
+        // Nested custom error wrapping `attempt_ended` also propagates cancellation.
+        let nested_ended = OuterError(AppError::from(Error::fake(
+            ErrorCode::new("attempt_ended").unwrap(),
+            "attempt ended",
+        )));
+        let settled_nested =
+            settle_error::<(), _>(nested_ended, false, Ok(uncertain_close())).unwrap_err();
+        match settled_nested.0 {
+            AppError::Sdk(err) => assert_eq!(err.code().as_str(), "attempt_ended"),
+            other @ AppError::Other(_) => {
+                panic!("expected OuterError(Sdk(attempt_ended)), got {other:?}")
+            }
+        }
+
+        // Non-cancellation custom error turns into `effect_uncertain` after send.
+        let settled_other =
+            settle_error::<(), _>(AppError::Other("business"), false, Ok(uncertain_close()))
+                .unwrap_err();
+        match settled_other {
+            AppError::Sdk(err) => assert_eq!(err.code(), ErrorCode::EFFECT_UNCERTAIN),
+            other @ AppError::Other(_) => {
+                panic!("expected AppError::Sdk(EFFECT_UNCERTAIN), got {other:?}")
+            }
+        }
+
+        // Non-cancellation custom error with `Dropped` returns original variant unchanged.
+        let settled_dropped = settle_error::<(), _>(
+            AppError::Other("business"),
+            false,
+            Ok(EffectClosed::Dropped { sent: false }),
+        )
+        .unwrap_err();
+        assert!(matches!(settled_dropped, AppError::Other("business")));
     }
 }

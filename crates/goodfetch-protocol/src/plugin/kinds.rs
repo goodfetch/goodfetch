@@ -445,7 +445,7 @@ pub struct ProxyAcquireParams {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyAcquireResult {
-    /// The proxy server URL (`http://`, `https://`, or `socks5://`).
+    /// The proxy server URL (`http://`, `socks5://`, or `socks5h://`).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub server: String,
     /// Optional proxy username.

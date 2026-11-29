@@ -149,6 +149,11 @@ impl BrowserCall {
     }
 
     /// Resolves once the engine cancels this call with `$/cancel`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting without altering the call's
+    /// cancellation state.
     pub async fn cancelled(&self) {
         self.inner.cancelled().await;
     }
@@ -217,6 +222,11 @@ impl ChallengeCall {
     }
 
     /// Resolves once the engine cancels this call with `$/cancel`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting without altering the call's
+    /// cancellation state.
     pub async fn cancelled(&self) {
         self.inner.cancelled().await;
     }
@@ -285,6 +295,11 @@ impl CodeCall {
     }
 
     /// Resolves once the engine cancels this call with `$/cancel`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting without altering the call's
+    /// cancellation state.
     pub async fn cancelled(&self) {
         self.inner.cancelled().await;
     }
@@ -353,6 +368,11 @@ impl DecisionCall {
     }
 
     /// Resolves once the engine cancels this call with `$/cancel`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting without altering the call's
+    /// cancellation state.
     pub async fn cancelled(&self) {
         self.inner.cancelled().await;
     }
@@ -421,6 +441,11 @@ impl ExtractCall {
     }
 
     /// Resolves once the engine cancels this call with `$/cancel`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting without altering the call's
+    /// cancellation state.
     pub async fn cancelled(&self) {
         self.inner.cancelled().await;
     }
@@ -489,6 +514,11 @@ impl ModelCall {
     }
 
     /// Resolves once the engine cancels this call with `$/cancel`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting without altering the call's
+    /// cancellation state.
     pub async fn cancelled(&self) {
         self.inner.cancelled().await;
     }
@@ -568,6 +598,11 @@ impl NotificationCall {
     }
 
     /// Resolves once the engine cancels this call with `$/cancel`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting without altering the call's
+    /// cancellation state.
     pub async fn cancelled(&self) {
         self.inner.cancelled().await;
     }
@@ -636,6 +671,11 @@ impl ProxyCall {
     }
 
     /// Resolves once the engine cancels this call with `$/cancel`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting without altering the call's
+    /// cancellation state.
     pub async fn cancelled(&self) {
         self.inner.cancelled().await;
     }
@@ -704,6 +744,11 @@ impl SampleStoreCall {
     }
 
     /// Resolves once the engine cancels this call with `$/cancel`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting without altering the call's
+    /// cancellation state.
     pub async fn cancelled(&self) {
         self.inner.cancelled().await;
     }
@@ -772,6 +817,11 @@ impl SearchCall {
     }
 
     /// Resolves once the engine cancels this call with `$/cancel`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting without altering the call's
+    /// cancellation state.
     pub async fn cancelled(&self) {
         self.inner.cancelled().await;
     }
@@ -840,6 +890,11 @@ impl SecretCall {
     }
 
     /// Resolves once the engine cancels this call with `$/cancel`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting without altering the call's
+    /// cancellation state.
     pub async fn cancelled(&self) {
         self.inner.cancelled().await;
     }

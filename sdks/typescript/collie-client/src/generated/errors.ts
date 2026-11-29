@@ -11,7 +11,7 @@ import {
   type ErrorIdentity,
   type ErrorLimit,
 } from "../goodfetch-error.ts";
-import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateInvalidDetails, CheckpointBehindDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
+import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, DaemonDrainingDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
 import { collieWire } from "./wire.ts";
 
 export {
@@ -292,8 +292,15 @@ export class BorrowRequiresCDPError extends ProgramError<"borrow_requires_cdp"> 
  * No one answers for the Browser backend `browser.backend` names: its Plugin cannot start, or its SDK handler left the call unanswered.
  */
 export class BrowserBackendUnavailableError extends UnavailableError<"browser_backend_unavailable"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<BrowserBackendUnavailableDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "BrowserBackendUnavailableError", code: "browser_backend_unavailable", group: "unavailable", retryable: true });
+    this.typedDetails = detailsOf<BrowserBackendUnavailableDetails>(fields.details, ["backend"]);
   }
 }
 
@@ -310,8 +317,15 @@ export class BrowserBorrowedError extends RefusedError<"browser_borrowed"> {
  * The Browser backend SDK handler `browser.backend` names raised an exception or answered `browser.launch` with an invalid shape. Fix the handler, or choose another Browser backend.
  */
 export class BrowserHandlerFailedError extends ProgramError<"browser_handler_failed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "BrowserHandlerFailedError", code: "browser_handler_failed", group: "program", retryable: false });
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types });
   }
 }
 
@@ -545,8 +559,15 @@ export class CertificateInvalidError extends PageError<"certificate_invalid"> {
  * The Challenge solver SDK handler `challenge.solver` names raised an exception or answered `challenge.solve` with an invalid shape. Fix the handler.
  */
 export class ChallengeHandlerFailedError extends ProgramError<"challenge_handler_failed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ChallengeHandlerFailedError", code: "challenge_handler_failed", group: "program", retryable: false });
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types });
   }
 }
 
@@ -554,8 +575,15 @@ export class ChallengeHandlerFailedError extends ProgramError<"challenge_handler
  * No one answers for the Challenge solver `challenge.solver` names: its Plugin cannot start, or its SDK handler left the call unanswered.
  */
 export class ChallengeSolverUnavailableError extends UnavailableError<"challenge_solver_unavailable"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<ChallengeSolverUnavailableDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ChallengeSolverUnavailableError", code: "challenge_solver_unavailable", group: "unavailable", retryable: true });
+    this.typedDetails = detailsOf<ChallengeSolverUnavailableDetails>(fields.details, ["solver"]);
   }
 }
 
@@ -597,8 +625,15 @@ export class ClosedError extends ProgramError<"closed"> {
  * The Code source SDK handler raised an exception or answered `code.read` with an invalid shape. Fix the handler.
  */
 export class CodeHandlerFailedError extends ProgramError<"code_handler_failed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "CodeHandlerFailedError", code: "code_handler_failed", group: "program", retryable: false });
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types });
   }
 }
 
@@ -606,8 +641,15 @@ export class CodeHandlerFailedError extends ProgramError<"code_handler_failed"> 
  * No one answers for the named Code source: its Plugin cannot start, or its SDK handler left the call unanswered.
  */
 export class CodeSourceUnavailableError extends UnavailableError<"code_source_unavailable"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<CodeSourceUnavailableDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "CodeSourceUnavailableError", code: "code_source_unavailable", group: "unavailable", retryable: true });
+    this.typedDetails = detailsOf<CodeSourceUnavailableDetails>(fields.details, ["source"]);
   }
 }
 
@@ -697,8 +739,15 @@ export class DaemonUnreachableError extends UnavailableError<"daemon_unreachable
  * The Decision provider SDK handler raised an exception or answered `decision.decide` with an invalid shape. Fix the handler.
  */
 export class DecisionHandlerFailedError extends ProgramError<"decision_handler_failed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "DecisionHandlerFailedError", code: "decision_handler_failed", group: "program", retryable: false });
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types });
   }
 }
 
@@ -706,8 +755,15 @@ export class DecisionHandlerFailedError extends ProgramError<"decision_handler_f
  * No one answers for the named Decision provider: its Plugin cannot start, or its SDK handler left the call unanswered.
  */
 export class DecisionProviderUnavailableError extends UnavailableError<"decision_provider_unavailable"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<DecisionProviderUnavailableDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "DecisionProviderUnavailableError", code: "decision_provider_unavailable", group: "unavailable", retryable: true });
+    this.typedDetails = detailsOf<DecisionProviderUnavailableDetails>(fields.details, ["provider"]);
   }
 }
 
@@ -1275,8 +1331,15 @@ export class LoggedOutError extends PageError<"logged_out"> {
  * The Model provider SDK handler raised an exception or answered `model.complete` with an invalid shape. Fix the handler, or choose another model.
  */
 export class ModelHandlerFailedError extends ProgramError<"model_handler_failed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ModelHandlerFailedError", code: "model_handler_failed", group: "program", retryable: false });
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types });
   }
 }
 
@@ -1987,8 +2050,15 @@ export class ProxyAuthFailedError extends RefusedError<"proxy_auth_failed"> {
  * The Proxy provider SDK handler `proxy.provider` names raised an exception or answered `proxy.acquire` with an invalid shape. Fix the handler, or choose another Proxy provider.
  */
 export class ProxyHandlerFailedError extends ProgramError<"proxy_handler_failed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ProxyHandlerFailedError", code: "proxy_handler_failed", group: "program", retryable: false });
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types });
   }
 }
 
@@ -2530,8 +2600,15 @@ export class SchemaValidatorFailedError extends ProgramError<"schema_validator_f
  * The Search provider SDK handler `search.provider` names raised an exception or answered `search.query` with an invalid shape. Fix the handler.
  */
 export class SearchHandlerFailedError extends ProgramError<"search_handler_failed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "SearchHandlerFailedError", code: "search_handler_failed", group: "program", retryable: false });
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types });
   }
 }
 
@@ -2539,8 +2616,15 @@ export class SearchHandlerFailedError extends ProgramError<"search_handler_faile
  * No one answers for the Search provider `search.provider` names: its Plugin cannot start, or its SDK handler left the call unanswered.
  */
 export class SearchProviderUnavailableError extends UnavailableError<"search_provider_unavailable"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<SearchProviderUnavailableDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "SearchProviderUnavailableError", code: "search_provider_unavailable", group: "unavailable", retryable: true });
+    this.typedDetails = detailsOf<SearchProviderUnavailableDetails>(fields.details, ["provider"]);
   }
 }
 
@@ -2564,8 +2648,15 @@ export class SecretDomainNotAllowedError extends RefusedError<"secret_domain_not
  * A named Secret provider SDK handler raised an exception or answered `secret.resolve` with an invalid shape. Fix the handler.
  */
 export class SecretHandlerFailedError extends ProgramError<"secret_handler_failed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "SecretHandlerFailedError", code: "secret_handler_failed", group: "program", retryable: false });
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types });
   }
 }
 

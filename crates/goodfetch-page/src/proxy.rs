@@ -44,6 +44,7 @@ use goodfetch_engine::egress::{EndpointPolicy, Gate};
 use goodfetch_engine::endpoint::Refusals;
 use goodfetch_engine::http_client;
 use goodfetch_engine::ledger::RunCharging;
+use goodfetch_engine::mask::Reach;
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::plugin_kinds::run_plugins::RunPlugins;
 use goodfetch_engine::plugin_kinds::{Failure as PluginFailure, call_sdk_handler};
@@ -372,48 +373,45 @@ fn configured_driver(
     Ok((configuration, driver))
 }
 
+/// Parses and validates an SDK Proxy provider's `server` URL, refusing
+/// `https://` because the Session's loopback relay speaks no TLS to it.
+fn parse_sdk_proxy_server(
+    name: &str,
+    raw: &str,
+    handler_failed: &impl Fn(&str) -> CallError,
+) -> Result<ProxyServer, CallError> {
+    let server = ProxyServer::parse(raw).map_err(|error| {
+        tracing::warn!(provider = name, %error, "SDK proxy.acquire returned an invalid server URL");
+        handler_failed(&format!("invalid proxy server URL: {error}"))
+    })?;
+    if server.scheme == ProxyScheme::Https {
+        tracing::warn!(
+            provider = name,
+            "SDK proxy.acquire returned an https:// server, which the loopback relay cannot speak TLS to"
+        );
+        return Err(handler_failed(
+            "an SDK Proxy provider's `server` is `http://`, `socks5://` or `socks5h://`: the Session's loopback relay speaks no TLS to it, so its credentials would cross in clear",
+        ));
+    }
+    Ok(server)
+}
+
 /// How the relay reaches the proxy a Proxy provider chose: SOCKS5 or HTTP,
-/// with its credentials.
+/// with its optional credentials.
 ///
 /// # Errors
 ///
 /// `setting_invalid` for credentials too long for a SOCKS5 proxy.
-fn provided_mode(
+fn relay_mode(
     settings: &Resolved,
-    chosen: &Chosen,
-    password: Option<&SecretString>,
-) -> Result<Mode, CallError> {
-    Ok(match (&chosen.username, chosen.server.scheme.is_socks()) {
-        (Some(username), true) => {
-            fits_socks5(settings, Some(&PROXY_PROVIDERS), username, password)?;
-            Mode::Socks5 {
-                credentials: Some(Credentials {
-                    username: username.clone(),
-                    password: password.cloned().unwrap_or_else(|| SecretString::from("")),
-                }),
-            }
-        }
-        (None, true) => Mode::Socks5 { credentials: None },
-        (username, false) => Mode::Http {
-            authorization: username.as_deref().map(|username| {
-                let password = password.map_or("", |password| password.expose_secret());
-                SecretString::from(basic(username, password))
-            }),
-        },
-    })
-}
-
-/// How the relay reaches the proxy an SDK Proxy provider returned: SOCKS5 or
-/// HTTP, with its optional credentials.
-fn sdk_proxy_mode(
-    settings: &Resolved,
+    setting: &Setting,
     server: &ProxyServer,
     username: Option<&str>,
     password: Option<&SecretString>,
 ) -> Result<Mode, CallError> {
     Ok(match (username, server.scheme.is_socks()) {
         (Some(username), true) => {
-            fits_socks5(settings, Some(&PROXY_PROVIDER), username, password)?;
+            fits_socks5(settings, Some(setting), username, password)?;
             Mode::Socks5 {
                 credentials: Some(Credentials {
                     username: username.to_owned(),
@@ -611,7 +609,13 @@ impl SessionProxy {
             lookup(&chosen.server, settings)
         })
         .await?;
-        let mode = provided_mode(settings, &chosen, password.as_ref())?;
+        let mode = relay_mode(
+            settings,
+            &PROXY_PROVIDERS,
+            &chosen.server,
+            chosen.username.as_deref(),
+            password.as_ref(),
+        )?;
         let usage = Arc::new(ProxyUsage::new(
             run.identity.clone(),
             run.charging.clone(),
@@ -721,16 +725,19 @@ impl SessionProxy {
             tracing::warn!(provider = name, %error, "SDK proxy.acquire returned an invalid shape");
             handler_failed("invalid `proxy.acquire` answer shape")
         })?;
-        let server = ProxyServer::parse(&acquired.server).map_err(|error| {
-            tracing::warn!(provider = name, %error, "SDK proxy.acquire returned an invalid server URL");
-            handler_failed(&format!("invalid proxy server URL: {error}"))
-        })?;
         let password = acquired.password.map(SecretString::from);
+        if let Some(secret) = password.as_ref() {
+            run.secrets
+                .mask()
+                .join(PROXY_PASSWORD.name, secret, Reach::Value);
+        }
+        let server = parse_sdk_proxy_server(name, &acquired.server, &handler_failed)?;
         let judged = EndpointPolicy::of(settings);
         let addresses =
             proxy_addresses(&server, judged, true, || lookup(&server, settings)).await?;
-        let mode = sdk_proxy_mode(
+        let mode = relay_mode(
             settings,
+            &PROXY_PROVIDER,
             &server,
             acquired.username.as_deref(),
             password.as_ref(),

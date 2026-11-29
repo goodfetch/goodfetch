@@ -11,6 +11,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use goodfetch_collie_client::transport::Endpoint;
 use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, ErrorCode};
 use goodfetch_protocol::connection::HelloParams;
+use goodfetch_protocol::error_code::ErrorDetails;
+use goodfetch_protocol::model::ModelUnavailableDetails;
+use goodfetch_protocol::page::proxy::ProxyProviderUnavailableDetails;
+use goodfetch_protocol::plugin::extractor::{
+    ExtractHandlerFailedDetails, ExtractorUnavailableDetails,
+};
+use goodfetch_protocol::plugin::kinds::{
+    BrowserBackendUnavailableDetails, BrowserHandlerFailedDetails, ChallengeHandlerFailedDetails,
+    ChallengeSolverUnavailableDetails, CodeHandlerFailedDetails, CodeSourceUnavailableDetails,
+    DecisionHandlerFailedDetails, DecisionProviderUnavailableDetails, ModelHandlerFailedDetails,
+    ProxyHandlerFailedDetails, SearchHandlerFailedDetails, SearchProviderUnavailableDetails,
+};
+use goodfetch_protocol::plugin::notification::{
+    NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails,
+};
+use goodfetch_protocol::plugin::secret::SecretHandlerFailedDetails;
+use goodfetch_protocol::secrets::SecretUnavailableDetails;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt as _, Lines};
 
@@ -80,7 +97,9 @@ macro_rules! verify_kind_stream {
         $wire_method:expr,
         $params:expr,
         $failed_code:expr,
-        $unavailable_code:expr
+        $failed_details:ty,
+        $unavailable_code:expr,
+        $unavailable_details:ty
     ) => {{
         // 1. Undeclared name fails setting_invalid.
         let undeclared = $connection.$stream_method("not_declared").unwrap_err();
@@ -95,7 +114,7 @@ macro_rules! verify_kind_stream {
         let second = $connection.$stream_method("h1").unwrap_err();
         assert_eq!(second.code(), ErrorCode::SETTING_INVALID, "{second}");
 
-        // 3. fail(BoxError) raises <kind>_handler_failed with type and message.
+        // 3. fail(BoxError) raises <kind>_handler_failed with type, message and schema-valid details.
         let fail_id = $next_id;
         $next_id += 1;
         $writer
@@ -113,8 +132,17 @@ macro_rules! verify_kind_stream {
             json!("boom from box error"),
             "{failed}"
         );
+        assert!(
+            <$failed_details as ErrorDetails>::CODES
+                .iter()
+                .any(|code| code.as_str() == $failed_code),
+            "expected {} to be registered in ErrorDetails::CODES",
+            $failed_code
+        );
+        let _: $failed_details = serde_json::from_value(failed.clone())
+            .unwrap_or_else(|err| panic!("failed details did not match schema for {}: {err} ({failed})", $failed_code));
 
-        // 4. Dropped unanswered call fails as kind's unreachable code.
+        // 4. Dropped unanswered call fails as kind's unreachable code with schema-valid details.
         let drop_id = $next_id;
         $next_id += 1;
         $writer
@@ -126,6 +154,15 @@ macro_rules! verify_kind_stream {
         drop(dropped_call);
         let dropped = read_error_data($lines, drop_id).await;
         assert_eq!(dropped["code"], json!($unavailable_code), "{dropped}");
+        assert!(
+            <$unavailable_details as ErrorDetails>::CODES
+                .iter()
+                .any(|code| code.as_str() == $unavailable_code),
+            "expected {} to be registered in ErrorDetails::CODES",
+            $unavailable_code
+        );
+        let _: $unavailable_details = serde_json::from_value(dropped.clone())
+            .unwrap_or_else(|err| panic!("dropped details did not match schema for {}: {err} ({dropped})", $unavailable_code));
 
         // 5. Stream dropped mid-Run fails subsequent calls with kind's unreachable code.
         drop(stream);
@@ -138,6 +175,8 @@ macro_rules! verify_kind_stream {
         $writer.flush().await.unwrap();
         let after_drop = read_error_data($lines, after_drop_id).await;
         assert_eq!(after_drop["code"], json!($unavailable_code), "{after_drop}");
+        let _: $unavailable_details = serde_json::from_value(after_drop.clone())
+            .unwrap_or_else(|err| panic!("after-drop details did not match schema for {}: {err} ({after_drop})", $unavailable_code));
     }};
 }
 
@@ -159,7 +198,9 @@ async fn verify_first_five_kinds<
         "browser.launch",
         json!({ "session_id": "s1", "handler": "h1" }),
         "browser_handler_failed",
-        "browser_backend_unavailable"
+        BrowserHandlerFailedDetails,
+        "browser_backend_unavailable",
+        BrowserBackendUnavailableDetails
     );
     verify_kind_stream!(
         connection,
@@ -170,7 +211,9 @@ async fn verify_first_five_kinds<
         "challenge.solve",
         json!({ "url": "https://example.test", "kind": "turnstile", "handler": "h1" }),
         "challenge_handler_failed",
-        "challenge_solver_unavailable"
+        ChallengeHandlerFailedDetails,
+        "challenge_solver_unavailable",
+        ChallengeSolverUnavailableDetails
     );
     verify_kind_stream!(
         connection,
@@ -181,7 +224,9 @@ async fn verify_first_five_kinds<
         "code.read",
         json!({ "source": "sms", "handler": "h1" }),
         "code_handler_failed",
-        "code_source_unavailable"
+        CodeHandlerFailedDetails,
+        "code_source_unavailable",
+        CodeSourceUnavailableDetails
     );
     verify_kind_stream!(
         connection,
@@ -192,7 +237,9 @@ async fn verify_first_five_kinds<
         "decision.decide",
         json!({ "prompt": "pick", "options": ["a", "b"], "handler": "h1" }),
         "decision_handler_failed",
-        "decision_provider_unavailable"
+        DecisionHandlerFailedDetails,
+        "decision_provider_unavailable",
+        DecisionProviderUnavailableDetails
     );
     verify_kind_stream!(
         connection,
@@ -203,7 +250,9 @@ async fn verify_first_five_kinds<
         "extract.content",
         json!({ "url": "https://example.test", "html": "<p>x</p>", "handler": "h1" }),
         "extract_handler_failed",
-        "extractor_unavailable"
+        ExtractHandlerFailedDetails,
+        "extractor_unavailable",
+        ExtractorUnavailableDetails
     );
 }
 
@@ -225,7 +274,9 @@ async fn verify_last_five_kinds<
         "model.complete",
         json!({ "model": "fast", "prompt": "hi", "handler": "h1" }),
         "model_handler_failed",
-        "model_unavailable"
+        ModelHandlerFailedDetails,
+        "model_unavailable",
+        ModelUnavailableDetails
     );
     verify_kind_stream!(
         connection,
@@ -236,7 +287,9 @@ async fn verify_last_five_kinds<
         "notification.send",
         json!({ "event_id": "e1", "event": "run_failed", "text": "stopped", "handler": "h1" }),
         "notification_handler_failed",
-        "notification_channel_unavailable"
+        NotificationHandlerFailedDetails,
+        "notification_channel_unavailable",
+        NotificationChannelUnavailableDetails
     );
     verify_kind_stream!(
         connection,
@@ -247,7 +300,9 @@ async fn verify_last_five_kinds<
         "proxy.acquire",
         json!({ "session_id": "s1", "handler": "h1" }),
         "proxy_handler_failed",
-        "proxy_provider_unavailable"
+        ProxyHandlerFailedDetails,
+        "proxy_provider_unavailable",
+        ProxyProviderUnavailableDetails
     );
     verify_kind_stream!(
         connection,
@@ -258,7 +313,9 @@ async fn verify_last_five_kinds<
         "search.query",
         json!({ "query": "goodfetch", "handler": "h1" }),
         "search_handler_failed",
-        "search_provider_unavailable"
+        SearchHandlerFailedDetails,
+        "search_provider_unavailable",
+        SearchProviderUnavailableDetails
     );
     verify_kind_stream!(
         connection,
@@ -269,7 +326,9 @@ async fn verify_last_five_kinds<
         "secret.resolve",
         json!({ "reference": "plugin:h1:key", "handler": "h1" }),
         "secret_handler_failed",
-        "secret_unavailable"
+        SecretHandlerFailedDetails,
+        "secret_unavailable",
+        SecretUnavailableDetails
     );
 }
 

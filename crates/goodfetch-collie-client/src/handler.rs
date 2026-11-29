@@ -27,11 +27,19 @@ use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::jsonrpc::{
     ErrorData, ErrorObject, ErrorResponse, ProtocolFailure, Request, RequestId, Response, Version,
 };
+use goodfetch_protocol::model::{
+    MODEL_UNAVAILABLE, ModelUnavailableDetails, ModelUnavailableReason,
+};
 use goodfetch_protocol::page::proxy::{
     PROXY_PROVIDER_UNAVAILABLE, ProxyProviderFailure, ProxyProviderUnavailableDetails,
 };
 use goodfetch_protocol::plugin::extractor::{EXTRACTOR_UNAVAILABLE, ExtractorUnavailableDetails};
-use goodfetch_protocol::plugin::kinds::PluginHandlerUnavailableDetails;
+use goodfetch_protocol::plugin::kinds::{
+    BROWSER_BACKEND_UNAVAILABLE, BrowserBackendUnavailableDetails, CHALLENGE_SOLVER_UNAVAILABLE,
+    CODE_SOURCE_UNAVAILABLE, ChallengeSolverUnavailableDetails, CodeSourceUnavailableDetails,
+    DECISION_PROVIDER_UNAVAILABLE, DecisionProviderUnavailableDetails,
+    PluginHandlerUnavailableDetails, SEARCH_PROVIDER_UNAVAILABLE, SearchProviderUnavailableDetails,
+};
 use goodfetch_protocol::plugin::notification::{
     NOTIFICATION_CHANNEL_UNAVAILABLE, NotificationChannelUnavailableDetails,
 };
@@ -514,6 +522,23 @@ fn plugin_kind_for_method(method: &str) -> Option<&'static str> {
         .map(|kind| kind.name)
 }
 
+/// Builds one `<kind>_unavailable` error object from a serializable details struct.
+fn unavailable_object(
+    def: &ErrorCodeDefinition,
+    label: &str,
+    handler: &str,
+    details: impl Serialize,
+) -> ErrorObject {
+    let map: Map<String, Value> = serde_json::to_value(details)
+        .and_then(serde_json::from_value)
+        .expect("invariant: unavailable details serialize as an object");
+    error_object_from_def(
+        def,
+        format!("SDK {label} handler `{handler}` left its call unanswered"),
+        map,
+    )
+}
+
 /// Builds the `<kind>_unavailable` error object for a Collie built-in
 /// Plugin-kind SDK handler call dropped unanswered (ADR 0104).
 fn kind_unavailable_error(
@@ -522,32 +547,27 @@ fn kind_unavailable_error(
     reference: Option<&str>,
 ) -> ErrorObject {
     match kind {
-        "extract" => {
-            let details = serde_json::to_value(ExtractorUnavailableDetails {
+        "extract" => unavailable_object(
+            &EXTRACTOR_UNAVAILABLE,
+            "extractor",
+            handler,
+            ExtractorUnavailableDetails {
                 extractor: handler.to_owned(),
-            })
-            .and_then(serde_json::from_value)
-            .expect("invariant: extractor_unavailable details serialize as an object");
-            return error_object_from_def(
-                &EXTRACTOR_UNAVAILABLE,
-                format!("SDK extractor handler `{handler}` left its call unanswered"),
-                details,
-            );
-        }
-        "notification" => {
-            let details = serde_json::to_value(NotificationChannelUnavailableDetails {
+            },
+        ),
+        "notification" => unavailable_object(
+            &NOTIFICATION_CHANNEL_UNAVAILABLE,
+            "notification channel",
+            handler,
+            NotificationChannelUnavailableDetails {
                 channel: handler.to_owned(),
-            })
-            .and_then(serde_json::from_value)
-            .expect("invariant: notification_channel_unavailable details serialize as an object");
-            return error_object_from_def(
-                &NOTIFICATION_CHANNEL_UNAVAILABLE,
-                format!("SDK notification channel handler `{handler}` left its call unanswered"),
-                details,
-            );
-        }
-        "secret" => {
-            let details = serde_json::to_value(SecretUnavailableDetails {
+            },
+        ),
+        "secret" => unavailable_object(
+            &SECRET_UNAVAILABLE,
+            "secret provider",
+            handler,
+            SecretUnavailableDetails {
                 placeholder: String::new(),
                 reference: reference.unwrap_or_default().to_owned(),
                 provider: handler.to_owned(),
@@ -555,32 +575,73 @@ fn kind_unavailable_error(
                 fix: format!(
                     "Answer `secret.resolve` calls from `{handler}`'s secret_provider_requests stream."
                 ),
-            })
-            .and_then(serde_json::from_value)
-            .expect("invariant: secret_unavailable details serialize as an object");
-            return error_object_from_def(
-                &SECRET_UNAVAILABLE,
-                format!("SDK secret provider handler `{handler}` left its call unanswered"),
-                details,
-            );
-        }
-        "proxy" => {
-            let details = serde_json::to_value(ProxyProviderUnavailableDetails {
+            },
+        ),
+        "proxy" => unavailable_object(
+            &PROXY_PROVIDER_UNAVAILABLE,
+            "proxy provider",
+            handler,
+            ProxyProviderUnavailableDetails {
                 provider: handler.to_owned(),
                 proxy: String::new(),
                 url: None,
                 failure: ProxyProviderFailure::Unrecognized,
-            })
-            .and_then(serde_json::from_value)
-            .expect("invariant: proxy_provider_unavailable details serialize as an object");
-            return error_object_from_def(
-                &PROXY_PROVIDER_UNAVAILABLE,
-                format!("SDK proxy provider handler `{handler}` left its call unanswered"),
-                details,
-            );
-        }
-        _ => {}
+            },
+        ),
+        "browser" => unavailable_object(
+            &BROWSER_BACKEND_UNAVAILABLE,
+            "browser backend",
+            handler,
+            BrowserBackendUnavailableDetails {
+                backend: handler.to_owned(),
+            },
+        ),
+        "model" => unavailable_object(
+            &MODEL_UNAVAILABLE,
+            "model provider",
+            handler,
+            ModelUnavailableDetails {
+                reason: ModelUnavailableReason::Unreachable,
+                retry_after: None,
+            },
+        ),
+        "decision" => unavailable_object(
+            &DECISION_PROVIDER_UNAVAILABLE,
+            "decision provider",
+            handler,
+            DecisionProviderUnavailableDetails {
+                provider: handler.to_owned(),
+            },
+        ),
+        "challenge" => unavailable_object(
+            &CHALLENGE_SOLVER_UNAVAILABLE,
+            "challenge solver",
+            handler,
+            ChallengeSolverUnavailableDetails {
+                solver: handler.to_owned(),
+            },
+        ),
+        "search" => unavailable_object(
+            &SEARCH_PROVIDER_UNAVAILABLE,
+            "search provider",
+            handler,
+            SearchProviderUnavailableDetails {
+                provider: handler.to_owned(),
+            },
+        ),
+        "code" => unavailable_object(
+            &CODE_SOURCE_UNAVAILABLE,
+            "code source",
+            handler,
+            CodeSourceUnavailableDetails {
+                source: handler.to_owned(),
+            },
+        ),
+        _ => fallback_unavailable_error(kind, handler),
     }
+}
+
+fn fallback_unavailable_error(kind: &'static str, handler: &str) -> ErrorObject {
     let unavailable_def = entries::MODULES
         .iter()
         .flat_map(|entry| entry.plugin_kinds)
@@ -850,6 +911,7 @@ impl HandlerCall {
         }
         let handler_name = self.param_str("handler").unwrap_or("").to_owned();
         let url = self.param_str("url").map(str::to_owned);
+        let event_id = self.param_str("event_id").map(str::to_owned);
         let error_object = match error.downcast::<Error>() {
             Ok(gf_error) => gf_error.to_object(),
             Err(other) => {
@@ -878,11 +940,17 @@ impl HandlerCall {
                     obj.data
                         .details
                         .insert("extractor".to_owned(), Value::String(handler_name));
-                    if let Some(url) = url {
-                        obj.data
-                            .details
-                            .insert("url".to_owned(), Value::String(url));
-                    }
+                    obj.data
+                        .details
+                        .insert("url".to_owned(), Value::String(url.unwrap_or_default()));
+                } else if kind == "notification" {
+                    obj.data
+                        .details
+                        .insert("channel".to_owned(), Value::String(handler_name));
+                    obj.data.details.insert(
+                        "event_id".to_owned(),
+                        Value::String(event_id.unwrap_or_default()),
+                    );
                 }
                 obj
             }

@@ -130,6 +130,11 @@ pub trait TestEngine<C> {
     ///
     /// `run_not_found` when the temporary home holds no Run file for `run_id`,
     /// or `value_invalid` when `key` is not an uncertain Effect of that Run.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe once polled: the reconciliation write may still commit
+    /// if the returned future is dropped.
     fn reconcile(
         &self,
         run_id: &RunId,

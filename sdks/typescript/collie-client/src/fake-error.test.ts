@@ -4,6 +4,8 @@
 import { describe, expect, it } from "vitest";
 import {
   BlockedError,
+  CDPURLNotBrowserError,
+  CDPURLUnauthorizedError,
   EffectUncertainError,
   GoodfetchError,
   NavigationFailedError,
@@ -114,4 +116,32 @@ describe("fakeError", () => {
       expect(blocked.typedDetails?.cause).toBe("rate_limited");
     },
   );
+
+  it("preserves initialisms via wire metadata and leaves user-data map keys untouched", () => {
+    const notBrowser = fakeError(CDPURLNotBrowserError, {
+      details: { layer: "run", browserURL: "http://127.0.0.1:9222" },
+    });
+    expect(notBrowser.details["browser_url"]).toBe("http://127.0.0.1:9222");
+    expect(notBrowser.details["browser_u_r_l"]).toBeUndefined();
+    expect(notBrowser.typedDetails?.browserURL).toBe("http://127.0.0.1:9222");
+
+    const unauthorized = fakeError(CDPURLUnauthorizedError, {
+      details: {
+        layer: "run",
+        status: 401,
+        headers: {
+          Authorization: "Bearer token",
+          "X-API-Key": "secret-key",
+        },
+      },
+    });
+    expect(unauthorized.typedDetails?.headers).toEqual({
+      Authorization: "Bearer token",
+      "X-API-Key": "secret-key",
+    });
+    expect(unauthorized.details["headers"]).toEqual({
+      Authorization: "Bearer token",
+      "X-API-Key": "secret-key",
+    });
+  });
 });

@@ -17,7 +17,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::future::{Future, ready};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -28,6 +27,7 @@ use goodfetch_engine::browser_cache::CacheLocation;
 use goodfetch_engine::effect::{Reconciliation, reconcile_run_file};
 use goodfetch_engine::home::Home;
 use goodfetch_engine::settings::deployment_variable;
+use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{
@@ -91,59 +91,26 @@ impl TestEngine {
     ///
     /// `run_not_found` when the temporary home holds no Run file for `run_id`,
     /// or `value_invalid` when `key` is not an uncertain Effect of that Run.
-    pub fn reconcile(
-        &self,
-        run_id: &RunId,
-        key: &str,
-        answer: ReconciliationAnswer,
-    ) -> impl Future<Output = Result<(), Error>> + Send {
-        ready(self.reconcile_file(run_id, key, answer))
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the testing kit reconciles its own temporary home's Run file directly, with no SDK or engine RPC operation (ADR 0106)"
-    )]
-    fn reconcile_file(
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe once polled: the SQLite reconciliation runs on the
+    /// connection's blocking thread pool and may still commit if the returned
+    /// future is dropped. Calling `reconcile` without polling performs no I/O.
+    pub async fn reconcile(
         &self,
         run_id: &RunId,
         key: &str,
         answer: ReconciliationAnswer,
     ) -> Result<(), Error> {
-        let run_file = Home::new(self.home.path().to_path_buf())
-            .runs(&self.connection.engine().version)
-            .join(run_id.as_str())
-            .join("run.sqlite");
-        if !run_file.exists() {
-            return Err(Error::fake(
-                ErrorCode::RUN_NOT_FOUND,
-                format!("TestEngine.reconcile: no Run file found for Run `{run_id}`"),
-            ));
-        }
-        let reconciliation = match answer {
-            ReconciliationAnswer::Happened => Reconciliation::Happened,
-            ReconciliationAnswer::DidNotHappen => Reconciliation::DidNotHappen,
-        };
-        let answered = reconcile_run_file(
-            &run_file,
-            key,
-            reconciliation,
-            "test-engine",
-            SystemTime::now(),
-        )
-        .map_err(|error| {
-            Error::fake(
-                ErrorCode::RUN_STATE_UNAVAILABLE,
-                format!("TestEngine.reconcile: failed to update `{run_id}`: {error}"),
-            )
-        })?;
-        if !answered {
-            return Err(Error::fake(
-                ErrorCode::VALUE_INVALID,
-                format!("TestEngine.reconcile: Effect `{key}` in Run `{run_id}` is not uncertain"),
-            ));
-        }
-        Ok(())
+        let home = self.home.path().to_path_buf();
+        let version = self.connection.engine().version.clone();
+        let run_id = run_id.clone();
+        let key = key.to_owned();
+        self.connection
+            .as_ref()
+            .run_blocking_in_test(move || reconcile_file(&home, &version, &run_id, &key, answer))
+            .await
     }
 
     /// Closes the connection, then removes the temporary Goodfetch home.
@@ -158,18 +125,65 @@ impl TestEngine {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the testing kit reconciles its own temporary home's Run file directly on a blocking thread with wall-clock `SystemTime::now()`, since `TestEngine` holds no test `Clock` handle and exposes no SDK or engine RPC operation (ADR 0106)"
+)]
+fn reconcile_file(
+    home: &Path,
+    version: &ProductVersion,
+    run_id: &RunId,
+    key: &str,
+    answer: ReconciliationAnswer,
+) -> Result<(), Error> {
+    let run_file = Home::new(home.to_path_buf())
+        .runs(version)
+        .join(run_id.as_str())
+        .join("run.sqlite");
+    if !run_file.exists() {
+        return Err(Error::fake(
+            ErrorCode::RUN_NOT_FOUND,
+            format!("TestEngine.reconcile: no Run file found for Run `{run_id}`"),
+        ));
+    }
+    let reconciliation = match answer {
+        ReconciliationAnswer::Happened => Reconciliation::Happened,
+        ReconciliationAnswer::DidNotHappen => Reconciliation::DidNotHappen,
+    };
+    let answered = reconcile_run_file(
+        &run_file,
+        key,
+        reconciliation,
+        "test-engine",
+        SystemTime::now(),
+    )
+    .map_err(|error| {
+        Error::fake(
+            ErrorCode::RUN_STATE_UNAVAILABLE,
+            format!("TestEngine.reconcile: failed to update `{run_id}`: {error}"),
+        )
+    })?;
+    if !answered {
+        return Err(Error::fake(
+            ErrorCode::VALUE_INVALID,
+            format!("TestEngine.reconcile: Effect `{key}` in Run `{run_id}` is not uncertain"),
+        ));
+    }
+    Ok(())
+}
+
 impl goodfetch_collie_client::testing::TestEngine<Collie> for TestEngine {
     fn connection(&self) -> &Collie {
         Self::connection(self)
     }
 
-    fn reconcile(
+    async fn reconcile(
         &self,
         run_id: &RunId,
         key: &str,
         answer: ReconciliationAnswer,
-    ) -> impl Future<Output = Result<(), Error>> + Send {
-        Self::reconcile(self, run_id, key, answer)
+    ) -> Result<(), Error> {
+        Self::reconcile(self, run_id, key, answer).await
     }
 
     async fn close(self) -> Result<(), Error> {

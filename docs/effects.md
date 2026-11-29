@@ -18,7 +18,7 @@ Undeclared calls run again whenever the code runs again (ADR 0003). Name the Run
 
 ## Naming the Run and choosing keys
 
-- **Name your Run:** a Collie program that starts without a fixed Run ID gets a new Run on each start, so its Effects are found only within that Run. Pass a fixed Run ID so a restart resumes the same Run and reads its Effect journal.
+- **Name your Run:** a Goodfetch Collie program that starts without a fixed Run ID gets a new Run on each start, so its Effects are found only within that Run. Pass a fixed Run ID so a restart resumes the same Run and reads its Effect journal.
 - **Key bounds:** an Effect key is a non-empty string of at most 255 Unicode code points (`effect_key_invalid` otherwise). Reusing a key in the same attempt raises `effect_key_reused`.
 - **Borrowed pages in another crawler:** when a Run borrows pages from another crawler (`run.borrow(page)`, ADR 0089), that crawler retries handlers as new calls in the same Run. Put the crawler's request key (such as Crawlee's `request.uniqueKey`) in the Effect key so retries match their own Effect rather than colliding across requests.
 - **Output size:** the body returns JSON up to `effect.output.max_size` (64 KiB by default). A non-JSON value or one over the limit raises `effect_output_invalid` when nothing was sent, and `effect_uncertain` with `effect_output_invalid` as its cause after a send.

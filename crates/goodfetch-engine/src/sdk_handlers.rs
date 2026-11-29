@@ -331,15 +331,17 @@ pub(crate) fn chosen_sdk_handler_key(
     }
     if let Some(code_sources) = handlers.get("code") {
         for map in [run_settings, connection_settings] {
-            if let Some(Value::Object(entries)) = lookup_dotted(map, "secrets") {
-                for (secret_name, entry) in entries {
+            if let Some(Value::Object(entries)) = lookup_dotted(map, "secrets.placeholders") {
+                for (placeholder_name, entry) in entries {
                     if let Some(source) = entry
                         .as_object()
                         .and_then(|obj| obj.get("code_source"))
                         .and_then(Value::as_str)
                         && code_sources.contains(source)
                     {
-                        return Some(format!("secrets.{secret_name}.code_source"));
+                        return Some(format!(
+                            "secrets.placeholders.{placeholder_name}.code_source"
+                        ));
                     }
                 }
             }

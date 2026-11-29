@@ -979,6 +979,20 @@
       ],
       "type": "object"
     },
+    "BrowserBackendUnavailableDetails": {
+      "description": "What `browser_backend_unavailable` details.",
+      "properties": {
+        "backend": {
+          "arrived_in": "0.1",
+          "description": "The Browser backend's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "backend"
+      ],
+      "type": "object"
+    },
     "BrowserExit": {
       "description": "How a browser process ended (ADR 0113).",
       "properties": {
@@ -2449,6 +2463,20 @@
       ],
       "type": "object"
     },
+    "ChallengeSolverUnavailableDetails": {
+      "description": "What `challenge_solver_unavailable` details.",
+      "properties": {
+        "solver": {
+          "arrived_in": "0.1",
+          "description": "The Challenge solver's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "solver"
+      ],
+      "type": "object"
+    },
     "Checkpoint": {
       "description": "A Checkpoint as the engine reports it (ADRs 0002, 0102 and 0116): a\nconsistent, self-contained copy of a Run's state, complete at its\nlocation before it is reported, from which the Run resumes on this\nmachine or another one.",
       "properties": {
@@ -2909,6 +2937,20 @@
       },
       "required": [
         "code"
+      ],
+      "type": "object"
+    },
+    "CodeSourceUnavailableDetails": {
+      "description": "What `code_source_unavailable` details.",
+      "properties": {
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The Code source's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
       ],
       "type": "object"
     },
@@ -3744,6 +3786,20 @@
       },
       "required": [
         "choice"
+      ],
+      "type": "object"
+    },
+    "DecisionProviderUnavailableDetails": {
+      "description": "What `decision_provider_unavailable` details.",
+      "properties": {
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The Decision provider's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
       ],
       "type": "object"
     },
@@ -13283,6 +13339,44 @@
         }
       ]
     },
+    "PluginHandlerFailedDetails": {
+      "description": "Shared detail payload for a Plugin kind's `<kind>_handler_failed` Error\ncode when an SDK handler raises a non-`GoodfetchError` (ADR 0104).",
+      "properties": {
+        "exception_message": {
+          "arrived_in": "0.1",
+          "description": "The exception's message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_stack": {
+          "arrived_in": "0.1",
+          "description": "The stack trace frames in the program's code; empty from Rust.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_type": {
+          "arrived_in": "0.1",
+          "description": "The exception's type name (`BoxError` or `panic` from Rust, ADR 0109).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "handler"
+      ],
+      "type": "object"
+    },
     "PluginIndex": {
       "additionalProperties": false,
       "description": "The Plugin index document (`plugin-index/index.json`, ADRs 0033, 0052\nand 0066): no `major.minor` format version, carrying only its monotonic\nfreshness `version`, signing and expiry timestamps, listed Plugins and\nrevocation list.",
@@ -14851,7 +14945,7 @@
         },
         "server": {
           "arrived_in": "0.1",
-          "description": "The proxy server URL (`http://`, `https://`, or `socks5://`).",
+          "description": "The proxy server URL (`http://`, `socks5://`, or `socks5h://`).",
           "type": "string"
         },
         "username": {
@@ -19481,6 +19575,20 @@
       ],
       "type": "object"
     },
+    "SearchProviderUnavailableDetails": {
+      "description": "What `search_provider_unavailable` details.",
+      "properties": {
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The Search provider's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
     "SearchQueryParams": {
       "description": "What `search.query` sends a Search provider Plugin or SDK handler.",
       "properties": {
@@ -23650,6 +23758,9 @@
     {
       "arrived_in": "0.1",
       "description": "No one answers for the Browser backend `browser.backend` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/BrowserBackendUnavailableDetails"
+      },
       "exit_code": null,
       "group": "unavailable",
       "json_rpc_class": -32006,
@@ -23670,6 +23781,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Browser backend SDK handler `browser.backend` names raised an exception or answered `browser.launch` with an invalid shape. Fix the handler, or choose another Browser backend.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -23869,6 +23983,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Challenge solver SDK handler `challenge.solver` names raised an exception or answered `challenge.solve` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -23879,6 +23996,9 @@
     {
       "arrived_in": "0.1",
       "description": "No one answers for the Challenge solver `challenge.solver` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/ChallengeSolverUnavailableDetails"
+      },
       "exit_code": null,
       "group": "unavailable",
       "json_rpc_class": -32006,
@@ -23922,6 +24042,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Code source SDK handler raised an exception or answered `code.read` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -23932,6 +24055,9 @@
     {
       "arrived_in": "0.1",
       "description": "No one answers for the named Code source: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/CodeSourceUnavailableDetails"
+      },
       "exit_code": null,
       "group": "unavailable",
       "json_rpc_class": -32006,
@@ -24027,6 +24153,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Decision provider SDK handler raised an exception or answered `decision.decide` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -24037,6 +24166,9 @@
     {
       "arrived_in": "0.1",
       "description": "No one answers for the named Decision provider: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/DecisionProviderUnavailableDetails"
+      },
       "exit_code": null,
       "group": "unavailable",
       "json_rpc_class": -32006,
@@ -24558,6 +24690,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Model provider SDK handler raised an exception or answered `model.complete` with an invalid shape. Fix the handler, or choose another model.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -25173,6 +25308,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Proxy provider SDK handler `proxy.provider` names raised an exception or answered `proxy.acquire` with an invalid shape. Fix the handler, or choose another Proxy provider.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -25633,6 +25771,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Search provider SDK handler `search.provider` names raised an exception or answered `search.query` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -25643,6 +25784,9 @@
     {
       "arrived_in": "0.1",
       "description": "No one answers for the Search provider `search.provider` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/SearchProviderUnavailableDetails"
+      },
       "exit_code": null,
       "group": "unavailable",
       "json_rpc_class": -32006,
@@ -25666,6 +25810,9 @@
     {
       "arrived_in": "0.1",
       "description": "A named Secret provider SDK handler raised an exception or answered `secret.resolve` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,

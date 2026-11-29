@@ -140,6 +140,8 @@ async def test_async_sdk_handler_routes_errors_cancel_and_trace_context() -> Non
     delivered: list[str] = []
 
     async def custom_notification(params: NotificationSendParams) -> None:
+        if params.event_id == "e-boom":
+            raise RuntimeError("smtp down")
         delivered.append(f"{params.event_id}:{params.text}")
 
     async def engine_driver() -> None:
@@ -212,6 +214,59 @@ async def test_async_sdk_handler_routes_errors_cancel_and_trace_context() -> Non
         notif_reply = await peer.next_from_client()
         assert notif_reply["id"] == 206
         assert notif_reply["result"] == {"delivered": True}
+
+        # 1c. Notification handler failure includes required channel & event_id,
+        # and missing handlers emit schema-matching unavailable details.
+        await peer.send_from_engine(
+            {
+                "id": 207,
+                "method": "notification.send",
+                "params": {
+                    "event_id": "e-boom",
+                    "event": "run_failed",
+                    "text": "Stopped",
+                    "handler": "ops",
+                },
+            }
+        )
+        notif_boom = await peer.next_from_client()
+        assert notif_boom["id"] == 207
+        assert notif_boom["error"]["data"]["code"] == "notification_handler_failed"
+        assert notif_boom["error"]["data"]["channel"] == "ops"
+        assert notif_boom["error"]["data"]["event_id"] == "e-boom"
+        assert notif_boom["error"]["data"]["exception_type"] == "RuntimeError"
+
+        await peer.send_from_engine(
+            {
+                "id": 208,
+                "method": "notification.send",
+                "params": {
+                    "event_id": "e-missing",
+                    "event": "run_failed",
+                    "text": "Stopped",
+                    "handler": "missing-chan",
+                },
+            }
+        )
+        notif_missing = await peer.next_from_client()
+        assert notif_missing["id"] == 208
+        assert (
+            notif_missing["error"]["data"]["code"] == "notification_channel_unavailable"
+        )
+        assert notif_missing["error"]["data"]["channel"] == "missing-chan"
+
+        await peer.send_from_engine(
+            {
+                "id": 209,
+                "method": "proxy.acquire",
+                "params": {"session_id": "s-missing", "handler": "missing-proxy"},
+            }
+        )
+        proxy_missing = await peer.next_from_client()
+        assert proxy_missing["id"] == 209
+        assert proxy_missing["error"]["data"]["code"] == "proxy_provider_unavailable"
+        assert proxy_missing["error"]["data"]["provider"] == "missing-proxy"
+        assert proxy_missing["error"]["data"]["failure"] == "unrecognized"
 
         # 2. GoodfetchError keeps its code.
         await peer.send_from_engine(

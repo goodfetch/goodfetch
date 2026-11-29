@@ -649,3 +649,70 @@ fn notification_handler_non_goodfetch_error_is_transient_and_retried() {
         owner.stop().await;
     });
 }
+
+/// A Plugin or SDK handler answering `{ delivered: false }` becomes
+/// `PluginFailure::Malformed(notification_handler_failed)` without
+/// `exception_type` and fails permanently on attempt 0 without retrying
+/// (ADRs 0027, 0127 and 0129; issue 1354).
+///
+/// Covers: story:7-96, error:notification_handler_failed
+#[test]
+fn plugin_notification_call_delivered_false_fails_permanently_without_retrying() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let env = TestEnv::in_memory();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let accounts = Arc::new(RecordedAccounts::default());
+        let attempts: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
+
+        let (plugin, peer) = start_toy_plugin(&owner, clock);
+        let attempts_for_peer = Arc::clone(&attempts);
+        owner.spawn(async move {
+            let mut reader = BufReader::new(peer.from_engine);
+            let mut writer = peer.to_engine;
+            complete_hello(&mut reader, &mut writer).await;
+            while let Some(msg) = read_json_line(&mut reader).await {
+                if msg["method"] == json!("notification.send") {
+                    *attempts_for_peer.lock().await += 1;
+                    write_json_line(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": { "delivered": false },
+                        }),
+                    )
+                    .await;
+                }
+            }
+        });
+
+        let deadline = Deadline::given(&TIMEOUT_PLUGIN, 5_000, SettingsLayer::Default);
+        let call = PluginNotificationCall::new(
+            "pager",
+            plugin,
+            Arc::clone(&accounts) as Arc<dyn Accounts>,
+            clock,
+            deadline,
+        );
+        let channel = PluginChannel::new("pager", "plugin:pager", call);
+        let driver = driver(&env, &owner, clock).await;
+
+        let entry = driver.deliver(&channel, &message()).await.unwrap();
+        assert_eq!(
+            entry,
+            Entry::Failed {
+                attempt: 0,
+                failure: "rejected".to_owned(),
+            }
+        );
+        assert_eq!(
+            *attempts.lock().await,
+            1,
+            "malformed / delivered:false answers must fail permanently on attempt 0"
+        );
+
+        drop(driver);
+        owner.stop().await;
+    });
+}

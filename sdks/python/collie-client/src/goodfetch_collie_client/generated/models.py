@@ -379,6 +379,16 @@ class BorrowRequiresCdpDetails(BaseModel):
     """The browser family refused (for example `firefox` or `webkit`)."""
 
 
+class BrowserBackendUnavailableDetails(BaseModel):
+    """What `browser_backend_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    backend: str
+    """The Browser backend's name."""
+
+
 class BrowserExit(BaseModel):
     """How a browser process ended (ADR 0113)."""
 
@@ -878,6 +888,16 @@ class ChallengeSolveResult(BaseModel):
     """Optional token produced by solving the challenge."""
 
 
+class ChallengeSolverUnavailableDetails(BaseModel):
+    """What `challenge_solver_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    solver: str
+    """The Challenge solver's name."""
+
+
 class CheckpointSaved(BaseModel):
     """What `checkpoint.save_as` answers once the file is whole."""
 
@@ -975,6 +995,16 @@ class CodeReadResult(BaseModel):
     )
     code: str
     """The one-time code value; held as a zeroizing secret by the engine."""
+
+
+class CodeSourceUnavailableDetails(BaseModel):
+    """What `code_source_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    source: str
+    """The Code source's name."""
 
 
 class Completeness(StrEnum):
@@ -1177,6 +1207,16 @@ class DecisionDecideResult(BaseModel):
     """The chosen option."""
     reason: str | None = None
     """Optional explanation of the choice."""
+
+
+class DecisionProviderUnavailableDetails(BaseModel):
+    """What `decision_provider_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    provider: str
+    """The Decision provider's name."""
 
 
 class Declared1(RootModel[int]):
@@ -4425,6 +4465,25 @@ class PluginForm(StrEnum):
     """
 
 
+class PluginHandlerFailedDetails(BaseModel):
+    """
+    Shared detail payload for a Plugin kind's `<kind>_handler_failed` Error
+    code when an SDK handler raises a non-`GoodfetchError` (ADR 0104).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    exception_message: str | None = None
+    """The exception's message."""
+    exception_stack: str | None = None
+    """The stack trace frames in the program's code; empty from Rust."""
+    exception_type: str | None = None
+    """The exception's type name (`BoxError` or `panic` from Rust, ADR 0109)."""
+    handler: str
+    """The registered SDK handler's name."""
+
+
 class PluginIndexImported(BaseModel):
     """
     What `plugin.index_import` answers once the signed Plugin index is
@@ -4931,7 +4990,7 @@ class ProxyAcquireResult(BaseModel):
     never logged.
     """
     server: str
-    """The proxy server URL (`http://`, `https://`, or `socks5://`)."""
+    """The proxy server URL (`http://`, `socks5://`, or `socks5h://`)."""
     username: str | None = None
     """Optional proxy username."""
 
@@ -6411,6 +6470,16 @@ class SearchHit(BaseModel):
     """Optional title."""
     url: str
     """The hit's URL."""
+
+
+class SearchProviderUnavailableDetails(BaseModel):
+    """What `search_provider_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    provider: str
+    """The Search provider's name."""
 
 
 class SearchQueryParams(BaseModel):

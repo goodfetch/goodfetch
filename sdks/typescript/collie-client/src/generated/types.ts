@@ -3051,6 +3051,18 @@ export interface BorrowRequiresCdpDetails {
   browser: string;
 }
 /**
+ * What `browser_backend_unavailable` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "BrowserBackendUnavailableDetails".
+ */
+export interface BrowserBackendUnavailableDetails {
+  /**
+   * The Browser backend's name.
+   */
+  backend: string;
+}
+/**
  * How a browser process ended (ADR 0113).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -3945,6 +3957,18 @@ export interface ChallengeSolveResult {
   token?: string | null;
 }
 /**
+ * What `challenge_solver_unavailable` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ChallengeSolverUnavailableDetails".
+ */
+export interface ChallengeSolverUnavailableDetails {
+  /**
+   * The Challenge solver's name.
+   */
+  solver: string;
+}
+/**
  * A Checkpoint as the engine reports it (ADRs 0002, 0102 and 0116): a
  * consistent, self-contained copy of a Run's state, complete at its
  * location before it is reported, from which the Run resumes on this
@@ -4267,6 +4291,18 @@ export interface CodeReadResult {
    * The one-time code value; held as a zeroizing secret by the engine.
    */
   code: string;
+}
+/**
+ * What `code_source_unavailable` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CodeSourceUnavailableDetails".
+ */
+export interface CodeSourceUnavailableDetails {
+  /**
+   * The Code source's name.
+   */
+  source: string;
 }
 /**
  * Every kind's concurrency.
@@ -5160,6 +5196,18 @@ export interface DecisionDecideResult {
    * Optional explanation of the choice.
    */
   reason?: string | null;
+}
+/**
+ * What `decision_provider_unavailable` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DecisionProviderUnavailableDetails".
+ */
+export interface DecisionProviderUnavailableDetails {
+  /**
+   * The Decision provider's name.
+   */
+  provider: string;
 }
 /**
  * What `detach_unsupported`'s details hold.
@@ -10543,6 +10591,31 @@ export interface PluginDigestMismatchDetails {
   name: string;
 }
 /**
+ * Shared detail payload for a Plugin kind's `<kind>_handler_failed` Error
+ * code when an SDK handler raises a non-`GoodfetchError` (ADR 0104).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginHandlerFailedDetails".
+ */
+export interface PluginHandlerFailedDetails {
+  /**
+   * The exception's message.
+   */
+  exceptionMessage?: string | null;
+  /**
+   * The stack trace frames in the program's code; empty from Rust.
+   */
+  exceptionStack?: string | null;
+  /**
+   * The exception's type name (`BoxError` or `panic` from Rust, ADR 0109).
+   */
+  exceptionType?: string | null;
+  /**
+   * The registered SDK handler's name.
+   */
+  handler: string;
+}
+/**
  * The Plugin index document (`plugin-index/index.json`, ADRs 0033, 0052
  * and 0066): no `major.minor` format version, carrying only its monotonic
  * freshness `version`, signing and expiry timestamps, listed Plugins and
@@ -11518,7 +11591,7 @@ export interface ProxyAcquireResult {
    */
   password?: string | null;
   /**
-   * The proxy server URL (`http://`, `https://`, or `socks5://`).
+   * The proxy server URL (`http://`, `socks5://`, or `socks5h://`).
    */
   server: string;
   /**
@@ -13988,6 +14061,18 @@ export interface SearchHit {
    * The hit's URL.
    */
   url: string;
+}
+/**
+ * What `search_provider_unavailable` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SearchProviderUnavailableDetails".
+ */
+export interface SearchProviderUnavailableDetails {
+  /**
+   * The Search provider's name.
+   */
+  provider: string;
 }
 /**
  * What `search.query` sends a Search provider Plugin or SDK handler.

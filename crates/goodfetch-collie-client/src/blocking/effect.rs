@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::effect::{
-    Effect, EffectResult, OpenedAction, close_outcome_for_error, decode_opened, finish_returned,
-    is_cut_short, settle_error, settle_non_json,
+    CutShortGuard, Effect, EffectResult, OpenedAction, close_outcome_for_error, decode_opened,
+    finish_returned, is_cut_short, settle_error, settle_non_json,
 };
 use crate::error::{BoxError, Error};
 
@@ -73,7 +73,9 @@ where
             } => (entry, idempotency_key),
             OpenedAction::Done(result) => return Ok(result),
         };
+        let mut guard = CutShortGuard::armed(self.run.host.clone(), run_id.clone(), entry.clone());
         let body_result = (self.body)(Effect::new(self.key.clone(), idempotency_key));
+        guard.disarm();
         settle_blocking(self.run, run_id, &self.key, entry, body_result)
     }
 }

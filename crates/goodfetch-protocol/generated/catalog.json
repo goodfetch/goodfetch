@@ -114,6 +114,9 @@
     {
       "arrived_in": "0.1",
       "description": "No one answers for the Browser backend `browser.backend` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/BrowserBackendUnavailableDetails"
+      },
       "exit_code": null,
       "group": "unavailable",
       "json_rpc_class": -32006,
@@ -134,6 +137,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Browser backend SDK handler `browser.backend` names raised an exception or answered `browser.launch` with an invalid shape. Fix the handler, or choose another Browser backend.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -346,6 +352,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Challenge solver SDK handler `challenge.solver` names raised an exception or answered `challenge.solve` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -356,6 +365,9 @@
     {
       "arrived_in": "0.1",
       "description": "No one answers for the Challenge solver `challenge.solver` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/ChallengeSolverUnavailableDetails"
+      },
       "exit_code": null,
       "group": "unavailable",
       "json_rpc_class": -32006,
@@ -409,6 +421,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Code source SDK handler raised an exception or answered `code.read` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -419,6 +434,9 @@
     {
       "arrived_in": "0.1",
       "description": "No one answers for the named Code source: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/CodeSourceUnavailableDetails"
+      },
       "exit_code": null,
       "group": "unavailable",
       "json_rpc_class": -32006,
@@ -566,6 +584,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Decision provider SDK handler raised an exception or answered `decision.decide` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -576,6 +597,9 @@
     {
       "arrived_in": "0.1",
       "description": "No one answers for the named Decision provider: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/DecisionProviderUnavailableDetails"
+      },
       "exit_code": null,
       "group": "unavailable",
       "json_rpc_class": -32006,
@@ -1238,6 +1262,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Model provider SDK handler raised an exception or answered `model.complete` with an invalid shape. Fix the handler, or choose another model.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -1899,6 +1926,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Proxy provider SDK handler `proxy.provider` names raised an exception or answered `proxy.acquire` with an invalid shape. Fix the handler, or choose another Proxy provider.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -2477,6 +2507,9 @@
     {
       "arrived_in": "0.1",
       "description": "The Search provider SDK handler `search.provider` names raised an exception or answered `search.query` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -2487,6 +2520,9 @@
     {
       "arrived_in": "0.1",
       "description": "No one answers for the Search provider `search.provider` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/SearchProviderUnavailableDetails"
+      },
       "exit_code": null,
       "group": "unavailable",
       "json_rpc_class": -32006,
@@ -2510,6 +2546,9 @@
     {
       "arrived_in": "0.1",
       "description": "A named Secret provider SDK handler raised an exception or answered `secret.resolve` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,

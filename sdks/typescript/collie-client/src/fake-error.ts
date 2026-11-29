@@ -1,7 +1,14 @@
 // `fakeError` (ADRs 0069 and 0105): builds a generated GoodfetchError instance
 // with its group, retryable flag and typed details for a program's own unit
 // tests, with no engine.
-import type { ErrorFields, GoodfetchError } from "./goodfetch-error.ts";
+import { isRecord } from "./framing.ts";
+import {
+  detailsWireOf,
+  type ErrorClass,
+  type ErrorFields,
+  type GoodfetchError,
+} from "./goodfetch-error.ts";
+import { toWireJson } from "./wire.ts";
 
 /** The typed details property of error class `E`, or a plain object when it has none. */
 type TypedDetailsOf<E> = E extends { readonly typedDetails: infer D }
@@ -18,44 +25,38 @@ export interface FakeErrorOptions<
   readonly details?: Details | Readonly<Record<string, unknown>> | undefined;
 }
 
-/** Converts a camelCase identifier into wire snake_case; leaves snake_case intact. */
-function camelToSnake(key: string): string {
-  return key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
-}
-
-/**
- * Converts typed details (camelCase keys, `Date` points in time) into wire
- * format so generated error constructors populate both `details` and
- * `typedDetails` / `retryAfter`.
- */
-function detailsToWire(value: unknown): unknown {
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  if (Array.isArray(value)) {
-    return value.map(detailsToWire);
-  }
-  if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      if (entry !== undefined) {
-        out[camelToSnake(key)] = detailsToWire(entry);
-      }
-    }
-    return out;
-  }
-  return value;
-}
-
-/** Converts a plain details object to a wire-keyed record. */
-function detailsRecordToWire(details: object): Readonly<Record<string, unknown>> {
+/** Copies own defined properties without renaming keys (preserving user-data maps). */
+function copyDefined(details: object): Readonly<Record<string, unknown>> {
   const out: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(details)) {
     if (entry !== undefined) {
-      out[camelToSnake(key)] = detailsToWire(entry);
+      Object.defineProperty(out, key, {
+        value: entry,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
   }
   return out;
+}
+
+/**
+ * Converts typed details into wire format using the error class's generated
+ * wire-table mapping so initialisms (`browserURL` -> `browser_url`) and points
+ * in time (`Date` -> RFC 3339) convert accurately while user-data map keys
+ * stay untouched (ADR 0099).
+ */
+function detailsRecordToWire(
+  ErrorCtor: ErrorClass,
+  details: object,
+): Readonly<Record<string, unknown>> {
+  const wire = detailsWireOf(ErrorCtor);
+  if (wire === undefined) {
+    return copyDefined(details);
+  }
+  const converted = toWireJson(details, wire.path, wire.types);
+  return isRecord(converted) ? converted : copyDefined(details);
 }
 
 /**
@@ -69,6 +70,6 @@ export function fakeError<E extends GoodfetchError>(
 ): E {
   const { message, details, ...rest } = options;
   const fields: ErrorFields =
-    details === undefined ? rest : { ...rest, details: detailsRecordToWire(details) };
+    details === undefined ? rest : { ...rest, details: detailsRecordToWire(ErrorCtor, details) };
   return new ErrorCtor(message ?? ErrorCtor.name, fields);
 }

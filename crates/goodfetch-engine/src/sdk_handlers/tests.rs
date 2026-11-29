@@ -246,4 +246,47 @@ fn chosen_sdk_handler_key_detects_single_key_and_map_valued_handlers() {
             .as_deref(),
         Some("notifications.channels.alerts")
     );
+
+    // Code source SDK handlers live under `secrets.placeholders.<name>.code_source`
+    // (both nested and flat dotted forms).
+    let code_only = handlers(&[("code", &["own-otp"])]);
+    let mut nested_placeholders = Map::new();
+    nested_placeholders.insert(
+        "secrets".to_owned(),
+        json!({
+            "placeholders": {
+                "otp": { "code_source": "own-otp", "domains": ["example.com"] }
+            }
+        }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &code_only,
+            kinds,
+            &Map::new(),
+            &nested_placeholders,
+            &Map::new()
+        )
+        .as_deref(),
+        Some("secrets.placeholders.otp.code_source")
+    );
+
+    let mut flat_placeholders = Map::new();
+    flat_placeholders.insert(
+        "secrets.placeholders".to_owned(),
+        json!({
+            "otp": { "code_source": "own-otp", "domains": ["example.com"] }
+        }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &code_only,
+            kinds,
+            &Map::new(),
+            &flat_placeholders,
+            &Map::new()
+        )
+        .as_deref(),
+        Some("secrets.placeholders.otp.code_source")
+    );
 }

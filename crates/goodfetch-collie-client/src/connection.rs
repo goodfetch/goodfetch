@@ -747,6 +747,27 @@ impl ClientConnection {
         self.0.0.default_empty_replay.store(true, Ordering::Relaxed);
     }
 
+    /// Runs blocking test-kit work on this Connection's blocking thread pool,
+    /// tracked by the Connection's task tracker (ADR 0105).
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by `work`, `connection_forked` in a child
+    /// process, or `internal` if the blocking task failed to join.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future stops awaiting the result while the
+    /// already-started closure finishes on the blocking pool.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub async fn run_blocking_in_test<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        self.0.run_blocking(work).await
+    }
+
     /// The project file it carries (ADR 0083), the one its program read,
     /// as layer 3 of each Run it starts and of its own `config.explain`,
     /// if it read one.

@@ -182,6 +182,9 @@ describe("SDK handlers in TypeScript", () => {
     });
     const deliveredEvents: string[] = [];
     const notificationChannel: NotificationHandler = (request) => {
+      if (request.eventId === "evt-boom") {
+        throw new Error("smtp down");
+      }
       deliveredEvents.push(`${request.eventId}:${request.text}`);
     };
 
@@ -261,6 +264,54 @@ describe("SDK handlers in TypeScript", () => {
     expect(notifReply.id).toBe(106);
     expect(notifReply.result).toEqual({ delivered: true });
     expect(deliveredEvents).toEqual(["evt-1:Run stopped"]);
+
+    // 1d. Notification handler failure includes required channel & event_id details,
+    // and missing handler emits schema-matching unavailable details.
+    peer.sendFromEngine({
+      id: 107,
+      method: "notification.send",
+      params: {
+        event_id: "evt-boom",
+        event: "run_failed",
+        text: "Run stopped",
+        handler: "ops",
+      },
+    });
+    const notifBoomReply = await peer.nextFromClient();
+    expect(notifBoomReply.id).toBe(107);
+    expect(notifBoomReply.error?.data?.["code"]).toBe("notification_handler_failed");
+    expect(notifBoomReply.error?.data?.["channel"]).toBe("ops");
+    expect(notifBoomReply.error?.data?.["event_id"]).toBe("evt-boom");
+    expect(notifBoomReply.error?.data?.["exception_type"]).toBe("Error");
+
+    peer.sendFromEngine({
+      id: 108,
+      method: "notification.send",
+      params: {
+        event_id: "evt-missing",
+        event: "run_failed",
+        text: "Run stopped",
+        handler: "missing-chan",
+      },
+    });
+    const notifMissingReply = await peer.nextFromClient();
+    expect(notifMissingReply.id).toBe(108);
+    expect(notifMissingReply.error?.data?.["code"]).toBe("notification_channel_unavailable");
+    expect(notifMissingReply.error?.data?.["channel"]).toBe("missing-chan");
+
+    peer.sendFromEngine({
+      id: 109,
+      method: "proxy.acquire",
+      params: {
+        session_id: "sess-missing",
+        handler: "missing-proxy",
+      },
+    });
+    const proxyMissingReply = await peer.nextFromClient();
+    expect(proxyMissingReply.id).toBe(109);
+    expect(proxyMissingReply.error?.data?.["code"]).toBe("proxy_provider_unavailable");
+    expect(proxyMissingReply.error?.data?.["provider"]).toBe("missing-proxy");
+    expect(proxyMissingReply.error?.data?.["failure"]).toBe("unrecognized");
 
     // 2. GoodfetchError keeps its code.
     peer.sendFromEngine({

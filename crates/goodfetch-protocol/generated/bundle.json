@@ -1232,6 +1232,20 @@
       ],
       "type": "object"
     },
+    "BrowserBackendUnavailableDetails": {
+      "description": "What `browser_backend_unavailable` details.",
+      "properties": {
+        "backend": {
+          "arrived_in": "0.1",
+          "description": "The Browser backend's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "backend"
+      ],
+      "type": "object"
+    },
     "BrowserCacheEntry": {
       "additionalProperties": false,
       "description": "One Pinned artifact's entry in the Browser cache, `entry.json` beside its\nfiles: what it is, the digest its files have, and when it was installed\nand last used, which the clean-up reads (ADR 0098).",
@@ -3150,6 +3164,20 @@
       ],
       "type": "object"
     },
+    "ChallengeSolverUnavailableDetails": {
+      "description": "What `challenge_solver_unavailable` details.",
+      "properties": {
+        "solver": {
+          "arrived_in": "0.1",
+          "description": "The Challenge solver's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "solver"
+      ],
+      "type": "object"
+    },
     "Check": {
       "additionalProperties": false,
       "description": "One check of a Journey's outcome.",
@@ -3788,6 +3816,20 @@
       },
       "required": [
         "code"
+      ],
+      "type": "object"
+    },
+    "CodeSourceUnavailableDetails": {
+      "description": "What `code_source_unavailable` details.",
+      "properties": {
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The Code source's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
       ],
       "type": "object"
     },
@@ -7377,6 +7419,20 @@
       },
       "required": [
         "choice"
+      ],
+      "type": "object"
+    },
+    "DecisionProviderUnavailableDetails": {
+      "description": "What `decision_provider_unavailable` details.",
+      "properties": {
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The Decision provider's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
       ],
       "type": "object"
     },
@@ -22819,6 +22875,44 @@
         }
       ]
     },
+    "PluginHandlerFailedDetails": {
+      "description": "Shared detail payload for a Plugin kind's `<kind>_handler_failed` Error\ncode when an SDK handler raises a non-`GoodfetchError` (ADR 0104).",
+      "properties": {
+        "exception_message": {
+          "arrived_in": "0.1",
+          "description": "The exception's message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_stack": {
+          "arrived_in": "0.1",
+          "description": "The stack trace frames in the program's code; empty from Rust.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_type": {
+          "arrived_in": "0.1",
+          "description": "The exception's type name (`BoxError` or `panic` from Rust, ADR 0109).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "handler"
+      ],
+      "type": "object"
+    },
     "PluginHelloParams": {
       "description": "What the starter of a Plugin says in its `hello`. A field a newer\nstarter adds is read as absent.",
       "properties": {
@@ -24839,7 +24933,7 @@
         },
         "server": {
           "arrived_in": "0.1",
-          "description": "The proxy server URL (`http://`, `https://`, or `socks5://`).",
+          "description": "The proxy server URL (`http://`, `socks5://`, or `socks5h://`).",
           "type": "string"
         },
         "username": {
@@ -32248,6 +32342,20 @@
       },
       "required": [
         "url"
+      ],
+      "type": "object"
+    },
+    "SearchProviderUnavailableDetails": {
+      "description": "What `search_provider_unavailable` details.",
+      "properties": {
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The Search provider's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
       ],
       "type": "object"
     },

@@ -386,10 +386,11 @@ struct Session {
     /// Keeps the Run's Effect window aware when this Session runs on a shared
     /// Borrowed browser (`running_browser` or non-exclusive `cdp_url`; ADR 0106).
     external_driver: std::sync::OnceLock<goodfetch_engine::runs::ExternalDriverGuard>,
-    /// Domains on which a consent wall was accepted during this Session
-    /// (ADR 0048; #2380): dropped on `save_identity` if outside the saving
-    /// Run's `consent.domains`.
-    accepted_consent_domains: Arc<Mutex<BTreeSet<String>>>,
+    /// Consent-set cookies and `localStorage` entries recorded per registrable
+    /// domain during this Session (ADR 0048; #2380): dropped on `save_identity`
+    /// if outside the saving Run's `consent.domains` without touching login
+    /// cookies or other session state.
+    accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
     /// Re-importable source metadata (`state_file`, `cookie_header`,
     /// `saved_identity`, or `installed_browser`) kept for lost-login recovery
     /// Step 2 (ADR 0006; ticket #747).
@@ -503,6 +504,19 @@ pub(crate) struct OpenPage {
     pub(crate) human_input: Option<human_input::PageHumanInput>,
     /// The browser family this page's Session runs on.
     pub(crate) browser_family: BrowserFamily,
+    /// Consent-set cookies and `localStorage` entries recorded for this
+    /// Session, shared with `consent_verdict` for `consent.on_wall: ask`
+    /// Human pauses (ADR 0048; #2380).
+    pub(crate) accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
+    /// The Session's proxy, when any, used to check sticky-exit stability for
+    /// Wall refetch eligibility (ADR 0052).
+    pub(crate) proxy: Option<Arc<SessionProxy>>,
+    /// Whether the Session opened in `access_mode: identified` (ADR 0052).
+    pub(crate) identified: bool,
+    /// Whether the Session runs on a Profile directory in place or a Borrowed
+    /// browser, which counts as logged in to every site for Wall refetch
+    /// eligibility (ADRs 0052 and 0056).
+    pub(crate) always_logged_in: bool,
     /// Its admission of the governor's `browser_page` kind, given back once
     /// the page leaves and no call holds it.
     _admission: Arc<Permit>,
@@ -511,6 +525,18 @@ pub(crate) struct OpenPage {
 }
 
 impl OpenPage {
+    /// Live Wall refetch eligibility computed from Session state (ADR 0052).
+    pub(crate) fn refetch_eligibility(
+        &self,
+        holds_login: bool,
+    ) -> crate::wall_state::RefetchEligibility {
+        crate::wall_state::RefetchEligibility {
+            logged_in: holds_login || self.always_logged_in,
+            identified: self.identified,
+            exit_kept: self.proxy.as_deref().is_none_or(SessionProxy::keeps_exit),
+        }
+    }
+
     /// Its lease, when a handler's page: the attempt whose commands it
     /// sends for the request it serves now (ADR 0106's window).
     pub(crate) fn lease(&self) -> Option<Arc<dyn LeaseCheck>> {
@@ -949,7 +975,9 @@ impl Sessions {
                 machine_binding,
                 was_lent: std::sync::OnceLock::new(),
                 external_driver: std::sync::OnceLock::new(),
-                accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
+                accepted_consent: Arc::new(Mutex::new(
+                    crate::consent_walls::ConsentAcceptedState::default(),
+                )),
                 reimport_source: resolved_source.reimport_source.clone(),
                 saved_state,
             });
@@ -1316,7 +1344,9 @@ impl Sessions {
                 }
                 lock
             },
-            accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
+            accepted_consent: Arc::new(Mutex::new(
+                crate::consent_walls::ConsentAcceptedState::default(),
+            )),
             reimport_source: resolved.reimport_source.clone(),
             saved_state,
         });
@@ -1519,7 +1549,9 @@ impl Sessions {
                 machine_binding: None,
                 was_lent: std::sync::OnceLock::new(),
                 external_driver: std::sync::OnceLock::new(),
-                accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
+                accepted_consent: Arc::new(Mutex::new(
+                    crate::consent_walls::ConsentAcceptedState::default(),
+                )),
                 reimport_source: None,
                 saved_state: Arc::default(),
             });
@@ -1910,10 +1942,11 @@ impl Sessions {
     }
 }
 
-/// Drops cookies and storage from consent-wall acceptances on domains outside
-/// the saving Run's `consent.domains` (ADR 0048; #2380).
+/// Drops only cookies and `localStorage` entries set by consent-wall
+/// acceptances on domains outside the saving Run's `consent.domains`, keeping
+/// login cookies and other session state intact (ADR 0048; #2380).
 async fn drop_unapproved_consent_domains(open: &Session, carried: &mut Carried) {
-    let accepted = open.accepted_consent_domains.lock().await.clone();
+    let accepted = open.accepted_consent.lock().await.clone();
     if accepted.is_empty() {
         return;
     }
@@ -1924,14 +1957,12 @@ async fn drop_unapproved_consent_domains(open: &Session, carried: &mut Carried) 
         .map(goodfetch_engine::settings::RunSettings::resolved)
         .and_then(|r| r.effective(&goodfetch_protocol::settings::CONSENT_DOMAINS))
         .and_then(|e| crate::consent_walls::Approval::of(&e.value, e.layer));
-    let excluded: BTreeSet<String> = accepted
-        .into_iter()
-        .filter(|domain| {
-            let probe = format!("https://{domain}/");
-            approval.as_ref().and_then(|a| a.covers(&probe)).is_none()
-        })
-        .collect();
-    carried.drop_domains(&excluded);
+    for (domain, items) in accepted.iter() {
+        let probe = format!("https://{domain}/");
+        if approval.as_ref().and_then(|a| a.covers(&probe)).is_none() {
+            carried.drop_consent_items(items);
+        }
+    }
 }
 
 /// Drops cached entries under a Saved identity's partition fetched under a
@@ -3402,7 +3433,9 @@ async fn reopened_session(
         machine_binding: reopened_source.machine_binding,
         was_lent: std::sync::OnceLock::new(),
         external_driver: std::sync::OnceLock::new(),
-        accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
+        accepted_consent: Arc::new(Mutex::new(
+            crate::consent_walls::ConsentAcceptedState::default(),
+        )),
         reimport_source,
         saved_state,
     })

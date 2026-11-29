@@ -186,7 +186,10 @@ pub(crate) struct Judging<'a> {
     pub(crate) session: &'a SessionId,
     pub(crate) page_id: &'a PageId,
     pub(crate) driver: &'a PageDriver,
+    pub(crate) owner: &'a crate::page_owner::PageOwner,
+    pub(crate) blocks: &'a dyn crate::blocks::BlockClassifier,
     pub(crate) checking: &'a Checking,
+    pub(crate) refetch_eligibility: RefetchEligibility,
     pub(crate) requested: Option<&'a str>,
     /// The operation that waited for the judged navigation, which names a
     /// failure to read the document; none for the page's next call, for
@@ -245,7 +248,8 @@ async fn by_page_check(
         .flatten()
         .filter(|matcher| !is_url(matcher))
         .collect();
-    let read = if in_document.is_empty() {
+    let needs_wall_read = wall_detection_active(judging.run);
+    let read = if in_document.is_empty() && !needs_wall_read {
         Read::default()
     } else {
         read(judging, &in_document).await?
@@ -275,11 +279,12 @@ async fn by_page_check(
     };
     let login = login_page.as_ref().map(&mut matches).transpose()?;
     if login == Some(true) {
+        stop_refetch_if_cleared(judging, response, "login_page").await;
         return Err(logged_out(response, JudgedBy::PageCheck));
     }
     let expected = expected_page.as_ref().map(&mut matches).transpose()?;
     if expected == Some(false) {
-        let robots = if in_document.is_empty() {
+        let robots = if in_document.is_empty() && !needs_wall_read {
             self::read(judging, &[]).await?.robots
         } else {
             read.robots
@@ -297,6 +302,17 @@ async fn by_page_check(
             },
         ));
     }
+    if let Some(wall) = read.wall.as_ref() {
+        let ctx = walls::WallContext {
+            run: judging.run,
+            session: judging.session,
+            page_id: judging.page_id,
+            driver: judging.driver,
+            owner: judging.owner,
+            blocks: judging.blocks,
+        };
+        walls::handle_detected_wall(&ctx, response, wall, judging.refetch_eligibility).await;
+    }
     Ok(())
 }
 
@@ -304,7 +320,7 @@ async fn by_page_check(
 /// check.
 async fn by_built_in(judging: &Judging<'_>, response: &PageResponse) -> Result<(), CallError> {
     let holds_login = judging.checking.login.holds_login();
-    let needs_wall_read = wall_allowance_active(judging.run);
+    let needs_wall_read = wall_detection_active(judging.run);
     let read_result = if login_path(&response.url) {
         None
     } else if holds_login || needs_wall_read {
@@ -331,32 +347,77 @@ async fn by_built_in(judging: &Judging<'_>, response: &PageResponse) -> Result<(
         }),
     )
     .await;
+    if login {
+        stop_refetch_if_cleared(judging, response, "login_page").await;
+    }
     if login && holds_login {
         return Err(logged_out(response, JudgedBy::BuiltIn));
     }
     if let Some(wall) = read_result.as_ref().and_then(|r| r.wall.as_ref()) {
-        walls::handle_detected_wall(
-            judging.run,
-            judging.session,
-            judging.page_id,
-            judging.driver,
-            response,
-            wall,
-            RefetchEligibility {
-                logged_in: holds_login,
-                identified: false,
-                exit_kept: true,
-            },
-        )
-        .await;
+        let ctx = walls::WallContext {
+            run: judging.run,
+            session: judging.session,
+            page_id: judging.page_id,
+            driver: judging.driver,
+            owner: judging.owner,
+            blocks: judging.blocks,
+        };
+        walls::handle_detected_wall(&ctx, response, wall, judging.refetch_eligibility).await;
     }
     Ok(())
 }
 
-fn wall_allowance_active(run: &BrowserRun) -> bool {
+/// Ends Wall refetching for `response`'s domain when this Session previously
+/// cleared site data for that domain and later hit a login page (ADR 0052).
+async fn stop_refetch_if_cleared(judging: &Judging<'_>, response: &PageResponse, cause: &str) {
+    let Some(domain) = crate::interception::domain_key(&response.url) else {
+        return;
+    };
+    if judging.run.walls.session_cleared(judging.session, &domain)
+        && !judging.run.walls.is_stopped(&domain)
+    {
+        walls::record_refetch_stop(
+            judging.run,
+            judging.session,
+            judging.page_id,
+            &response.url,
+            &domain,
+            cause,
+        )
+        .await;
+    }
+}
+
+/// Checks whether a document returned by a Wall refetch is a login page
+/// (either a redirect to a login path or a document carrying a login password
+/// input), without triggering lost-login recovery (ADR 0052:91-92).
+pub(crate) async fn is_login_page_for_refetch(
+    driver: &PageDriver,
+    response: &PageResponse,
+    original_url: &str,
+    work: &goodfetch_counted_work::CountedWork,
+) -> bool {
+    if login_path(&response.url) && !same_document(original_url, &response.url) {
+        return true;
+    }
+    work.count(Row::NavigationDetectionReads);
+    let argument = json!({
+        "matches": [],
+        "wall_rules": Value::Null,
+    });
+    let Ok(Some(value)) = Reads::of(CdpPage::of(driver))
+        .in_page(READ, argument, "wall.refetch_login_check")
+        .await
+    else {
+        return false;
+    };
+    serde_json::from_value::<Read>(value).is_ok_and(|read| read.password)
+}
+
+fn wall_detection_active(run: &BrowserRun) -> bool {
     run.identity
         .settings()
-        .is_some_and(|settings| WallPolicy::of(settings.resolved()).has_any_allowance())
+        .is_some_and(|settings| WallPolicy::of(settings.resolved()).needs_detection())
 }
 
 /// Whether `matcher` matches the document's URL rather than its content.
@@ -373,7 +434,7 @@ async fn read(judging: &Judging<'_>, matches: &[&PageMatch]) -> Result<Read, Cal
         .metrics()
         .counted_work()
         .count(Row::NavigationDetectionReads);
-    let wall_rules = wall_allowance_active(judging.run).then(|| {
+    let wall_rules = wall_detection_active(judging.run).then(|| {
         let walls = &judging.run.walls;
         json!({
             "paywall_selectors": walls.paywall_selectors(),

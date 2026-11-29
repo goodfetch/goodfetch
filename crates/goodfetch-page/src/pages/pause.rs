@@ -126,7 +126,7 @@ pub(super) fn with_pause_handlers(contribution: Contribution, pages: &Pages) -> 
             &NEEDS_YOU_ANSWER_APPROVAL,
             move |params: NeedsYouAnswerApprovalParams, context: CallContext| {
                 let pages = approving.clone();
-                async move { Ok(pages.answer_approval(params, &context)) }
+                async move { pages.answer_approval(params, &context) }
             },
         ))
 }
@@ -520,6 +520,13 @@ impl Pages {
         params: PagePauseAnswerParams,
         context: CallContext,
     ) -> Result<PagePauseAnswered, CallError> {
+        if params.note.as_deref().is_some_and(|note| {
+            note.contains(goodfetch_protocol::settings::WALL_REFETCH_DOMAINS.name)
+        }) {
+            return Err(crate::walls::refuse_refetch_answer_widening(
+                SettingsLayer::Run,
+            ));
+        }
         if let Some(answered) = self.approvals.answer_for_page(
             &params.page_id,
             params.answer,
@@ -561,9 +568,17 @@ impl Pages {
         &self,
         params: NeedsYouAnswerApprovalParams,
         context: &CallContext,
-    ) -> ApprovalAnswered {
-        self.approvals
-            .answer(&params.id, params.approve, context.person(), params.note)
+    ) -> Result<ApprovalAnswered, CallError> {
+        if params.note.as_deref().is_some_and(|note| {
+            note.contains(goodfetch_protocol::settings::WALL_REFETCH_DOMAINS.name)
+        }) {
+            return Err(crate::walls::refuse_refetch_answer_widening(
+                SettingsLayer::Run,
+            ));
+        }
+        Ok(self
+            .approvals
+            .answer(&params.id, params.approve, context.person(), params.note))
     }
 }
 

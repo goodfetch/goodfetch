@@ -30,7 +30,9 @@ use bytes::Bytes;
 use data_encoding::BASE64;
 use goodfetch_engine::CallError;
 use goodfetch_engine::mask::Scope;
-use goodfetch_engine::response_cache::{CacheRequest, KeptOut, ResponseHead, Source, Stale};
+use goodfetch_engine::response_cache::{
+    CacheRequest, EntryScope, KeptOut, ResponseHead, Source, Stale,
+};
 use goodfetch_engine::response_limits::{Decoding, Limits};
 use goodfetch_engine::response_recording::not_recorded_error;
 use goodfetch_protocol::page::PageResponse;
@@ -60,6 +62,8 @@ pub(super) struct Storing {
     stale: Option<Stale>,
     /// Whether this request is a document navigation.
     navigation: bool,
+    /// Scope tag to store the response under (e.g. `EntryScope::wall_refetch`).
+    scope: EntryScope,
 }
 
 impl Storing {
@@ -284,6 +288,29 @@ impl PageContext {
             }
             return Ok(false);
         };
+        let refetch_domain = self.state.wall_refetch_domain();
+        if let Some(domain) = refetch_domain
+            && !replaying
+        {
+            // ADR 0052:123: a Wall refetch never reads the Response cache so it
+            // never replays the copy that was withheld; if storable, tag it
+            // with `EntryScope::wall_refetch(&domain)`.
+            if caching.may_store(&asked.request, asked.kept_out) {
+                command.intercept_response = true;
+                lock(&self.storing).insert(
+                    held.paused.id().clone(),
+                    Storing {
+                        network_id: held.paused.network_id().cloned(),
+                        request: asked.request,
+                        kept_out: asked.kept_out,
+                        stale: None,
+                        navigation: held.navigation,
+                        scope: EntryScope::wall_refetch(&domain),
+                    },
+                );
+            }
+            return Ok(false);
+        }
         let stale = match caching.source(&asked.request, asked.kept_out).await {
             Source::Routed(served) => {
                 return Ok(self.serve(held, served.head, &served.body).await);
@@ -343,6 +370,7 @@ impl PageContext {
                 kept_out: asked.kept_out,
                 stale,
                 navigation: held.navigation,
+                scope: EntryScope::default(),
             },
         );
         Ok(false)
@@ -569,6 +597,9 @@ impl PageContext {
                 on_document.received(held.url(), &self.state.engine_requests);
             }
             *lock(&self.document) = Arc::from(held.url());
+            self.state
+                .prepare_page_scriptlets(&self.cdp, held.url())
+                .await;
         }
         self.fulfill_whole(held.paused.id(), status, headers, &decoded)
             .await;
@@ -664,10 +695,16 @@ impl PageContext {
                             request: storing.request,
                             head: decoded_head,
                             body: body_bytes,
+                            scope: storing.scope,
                         });
                     } else {
                         caching
-                            .store(&storing.request, &decoded_head, body_bytes)
+                            .store_scoped(
+                                &storing.request,
+                                &decoded_head,
+                                body_bytes,
+                                &storing.scope,
+                            )
                             .await;
                     }
                 }

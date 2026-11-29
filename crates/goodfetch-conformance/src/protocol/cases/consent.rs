@@ -729,14 +729,17 @@ fn cookie_leftover(
         PAGE_EVALUATE.name,
         &json!(page.page_id),
         &json!({
-            "function": "() => ({ display: getComputedStyle(document.querySelector('.gdpr-cookie-notice')).display, script: window.__cookieBannerScriptLoaded === true })",
+            "function": "() => { const frame = document.querySelector('.gdpr-cookie-notice iframe'); const inner = frame && frame.contentDocument && frame.contentDocument.querySelector('.gdpr-cookie-notice'); return { display: getComputedStyle(document.querySelector('.gdpr-cookie-notice')).display, frameDisplay: inner ? getComputedStyle(inner).display : null, script: window.__cookieBannerScriptLoaded === true }; }",
         }),
     )?;
     checks.check(
-        "no cookie-section rule hides the notice on the live page",
+        "no cookie-section rule hides the notice on the live page or inside its iframe",
         observed["result"]["value"]["display"]
             .as_str()
-            .is_some_and(|display| display != "none"),
+            .is_some_and(|display| display != "none")
+            && observed["result"]["value"]["frameDisplay"]
+                .as_str()
+                .is_some_and(|display| display != "none"),
     );
     let script_loaded = observed["result"]["value"]["script"] == json!(true)
         && site.received_requests().of_the_case().any(|request| {

@@ -619,6 +619,27 @@ impl SessionProxy {
         })
     }
 
+    /// Whether this proxy keeps a stable exit address across a refetch
+    /// (ADR 0052): true for a fixed proxy (`proxy.server`), a `list` provider
+    /// server, or a hosted provider within its sticky lifetime; false once a
+    /// sticky lifetime has elapsed or when a hosted provider gives no sticky
+    /// session.
+    pub(crate) fn keeps_exit(&self) -> bool {
+        let Some(provided) = &self.provided else {
+            return true;
+        };
+        match provided.chosen.lifetime {
+            Some(lifetime) => {
+                provided
+                    .clock
+                    .now()
+                    .saturating_duration_since(provided.opened)
+                    <= lifetime
+            }
+            None => provided.driver.name() == "list",
+        }
+    }
+
     /// Returns the non-secret proxy binding metadata carried by a Saved
     /// identity (ADR 0035): server URL without credentials, plus provider,
     /// country and kind when chosen through a Proxy provider.

@@ -35,6 +35,9 @@ use crate::clean_up_versions::failures::Unobtained;
 pub(super) struct ExtraAsked {
     pub(super) entries: Vec<String>,
     pub(super) layer: SettingsLayer,
+    pub(super) for_model: bool,
+    pub(super) exposed: bool,
+    pub(super) accounts: bool,
     pub(super) timeout: Duration,
 }
 
@@ -51,20 +54,51 @@ pub(super) struct FetchedExtra {
 
 /// Whether `filter_lists.extra` set at `layer` may contribute `+js(...)`
 /// scriptlets (ADR 0047: Operator policy, user or project configuration only;
-/// never Recipe, Run, Session or agent surfaces).
-pub(crate) const fn scriptlets_allowed(layer: SettingsLayer) -> bool {
-    matches!(
-        layer,
-        SettingsLayer::OperatorPolicy
-            | SettingsLayer::UserConfiguration
-            | SettingsLayer::ProjectConfiguration
-    )
+/// on a Daemon with accounts, Operator policy only; never Recipe, Run, Session
+/// or agent surfaces).
+pub(crate) const fn scriptlets_allowed(layer: SettingsLayer, accounts_enabled: bool) -> bool {
+    if accounts_enabled {
+        matches!(layer, SettingsLayer::OperatorPolicy)
+    } else {
+        matches!(
+            layer,
+            SettingsLayer::OperatorPolicy
+                | SettingsLayer::UserConfiguration
+                | SettingsLayer::ProjectConfiguration
+        )
+    }
+}
+
+/// Whether `filter_lists.extra` may read local filesystem paths (ADR 0047):
+/// only Operator policy, user or project configuration on a local engine; on a
+/// remote or accounts Daemon, Operator policy only; never from a Recipe, a
+/// Run, or a Client acting for a model.
+pub(crate) const fn local_file_allowed(
+    layer: SettingsLayer,
+    for_model: bool,
+    exposed: bool,
+    accounts_enabled: bool,
+) -> bool {
+    if for_model {
+        return false;
+    }
+    if exposed || accounts_enabled {
+        matches!(layer, SettingsLayer::OperatorPolicy)
+    } else {
+        matches!(
+            layer,
+            SettingsLayer::OperatorPolicy
+                | SettingsLayer::UserConfiguration
+                | SettingsLayer::ProjectConfiguration
+        )
+    }
 }
 
 /// Reads `filter_lists.extra` from resolved `settings`; returns `None` when
 /// unset or empty.
 pub(super) fn asked(settings: Option<&Resolved>) -> Option<ExtraAsked> {
-    let effective = settings?.effective(&FILTER_LISTS_EXTRA)?;
+    let resolved = settings?;
+    let effective = resolved.effective(&FILTER_LISTS_EXTRA)?;
     let entries: Vec<String> = effective
         .value
         .as_array()?
@@ -74,9 +108,14 @@ pub(super) fn asked(settings: Option<&Resolved>) -> Option<ExtraAsked> {
     if entries.is_empty() {
         return None;
     }
+    let exposed = resolved.on_an_exposed_daemon();
+    let accounts = goodfetch_engine::accounts::enabled(Some(resolved), exposed);
     Some(ExtraAsked {
         entries,
         layer: effective.layer,
+        for_model: effective.for_model,
+        exposed,
+        accounts,
         timeout: get_or_default(settings, &CLEAN_UP_FETCH_TIMEOUT),
     })
 }
@@ -117,6 +156,13 @@ pub(super) async fn fetch(
                 "uses an unsupported URL scheme (expected `https://`, `http://`, or a file path)",
             ));
         } else {
+            if !local_file_allowed(asked.layer, asked.for_model, asked.exposed, asked.accounts) {
+                return Err(invalid_entry(
+                    asked.layer,
+                    entry,
+                    "local file paths are only allowed in Operator policy, user or project configuration (and Operator policy only on a remote or accounts Daemon; never from a Recipe, Run, or model Client)",
+                ));
+            }
             read_file(entry, asked.layer, sources).await?
         };
         files.push((format!("extra-{index}.txt"), text.as_bytes().to_vec()));
@@ -200,30 +246,21 @@ async fn fetch_url(
         .map_err(|_| invalid_entry(asked.layer, url, "is not valid UTF-8 Filter-list text"))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "reads a configured extra Filter-list file on the tasks module's blocking policy"
-)]
 async fn read_file(
     path: &str,
     layer: SettingsLayer,
     sources: &Sources,
 ) -> Result<String, CallError> {
     let owned = PathBuf::from(path);
+    let max_bytes = u64::try_from(FILE_LIMIT).unwrap_or(u64::MAX);
     let read = sources
         .kept
         .owner
-        .blocking(move || std::fs::read(&owned))
+        .blocking(move || {
+            goodfetch_engine::saved_identities::read_file_capped_blocking(&owned, max_bytes)
+        })
         .await;
-    let bytes =
-        read.map_err(|error| invalid_entry(layer, path, &format!("could not be read: {error}")))?;
-    if bytes.len() > FILE_LIMIT {
-        return Err(invalid_entry(
-            layer,
-            path,
-            &format!("exceeds the {FILE_LIMIT}-byte Filter-list limit"),
-        ));
-    }
+    let bytes = read.map_err(|error| invalid_entry(layer, path, &error))?;
     String::from_utf8(bytes)
         .map_err(|_| invalid_entry(layer, path, "is not valid UTF-8 Filter-list text"))
 }
@@ -322,4 +359,102 @@ fn download_failed(
             fix: "Point `filter_lists.extra` at a reachable HTTP(S) URL or a local file path, or leave it empty.".to_owned(),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    use super::{local_file_allowed, scriptlets_allowed};
+
+    #[test]
+    fn scriptlets_require_operator_policy_when_accounts_are_enabled() {
+        assert!(scriptlets_allowed(SettingsLayer::OperatorPolicy, false));
+        assert!(scriptlets_allowed(SettingsLayer::UserConfiguration, false));
+        assert!(scriptlets_allowed(
+            SettingsLayer::ProjectConfiguration,
+            false
+        ));
+        assert!(!scriptlets_allowed(SettingsLayer::Recipe, false));
+        assert!(!scriptlets_allowed(SettingsLayer::Run, false));
+
+        assert!(scriptlets_allowed(SettingsLayer::OperatorPolicy, true));
+        assert!(!scriptlets_allowed(SettingsLayer::UserConfiguration, true));
+        assert!(!scriptlets_allowed(
+            SettingsLayer::ProjectConfiguration,
+            true
+        ));
+        assert!(!scriptlets_allowed(SettingsLayer::Recipe, true));
+        assert!(!scriptlets_allowed(SettingsLayer::Run, true));
+    }
+
+    #[test]
+    fn local_files_are_refused_for_recipes_runs_models_and_remote_or_accounts_daemons() {
+        assert!(local_file_allowed(
+            SettingsLayer::OperatorPolicy,
+            false,
+            false,
+            false
+        ));
+        assert!(local_file_allowed(
+            SettingsLayer::UserConfiguration,
+            false,
+            false,
+            false
+        ));
+        assert!(local_file_allowed(
+            SettingsLayer::ProjectConfiguration,
+            false,
+            false,
+            false
+        ));
+        assert!(!local_file_allowed(
+            SettingsLayer::Recipe,
+            false,
+            false,
+            false
+        ));
+        assert!(!local_file_allowed(SettingsLayer::Run, false, false, false));
+
+        // Model clients never read local files at any layer that came from them.
+        assert!(!local_file_allowed(
+            SettingsLayer::ProjectConfiguration,
+            true,
+            false,
+            false
+        ));
+        assert!(!local_file_allowed(SettingsLayer::Run, true, false, false));
+
+        // Exposed or accounts Daemons permit local files only in Operator policy.
+        assert!(local_file_allowed(
+            SettingsLayer::OperatorPolicy,
+            false,
+            true,
+            false
+        ));
+        assert!(!local_file_allowed(
+            SettingsLayer::UserConfiguration,
+            false,
+            true,
+            false
+        ));
+        assert!(!local_file_allowed(
+            SettingsLayer::ProjectConfiguration,
+            false,
+            true,
+            false
+        ));
+        assert!(local_file_allowed(
+            SettingsLayer::OperatorPolicy,
+            false,
+            false,
+            true
+        ));
+        assert!(!local_file_allowed(
+            SettingsLayer::UserConfiguration,
+            false,
+            false,
+            true
+        ));
+    }
 }

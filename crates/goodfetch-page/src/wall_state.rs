@@ -13,6 +13,35 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use goodfetch_clean_up_rules::walls::WallRules;
 use goodfetch_protocol::page::SessionId;
+use goodfetch_protocol::wall::WallKind;
+
+/// Pending `wall.on_wall: ask` Human pause left by Wall detection for the page
+/// call to raise (ADR 0052; ticket #757).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WallAsk {
+    pub(crate) domain: String,
+    pub(crate) kind: WallKind,
+    pub(crate) url: String,
+}
+
+/// Per-page slot holding a pending `wall.on_wall: ask` Human pause, owned by
+/// [`crate::page_owner::RequestPart`].
+#[derive(Clone, Default)]
+pub(crate) struct WallAskSlot(Arc<Mutex<Option<WallAsk>>>);
+
+impl WallAskSlot {
+    pub(crate) fn put(&self, ask: WallAsk) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(ask);
+    }
+
+    pub(crate) fn take(&self) -> Option<WallAsk> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
 
 /// Reason a paywall refetch without site data was skipped (ADR 0052).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,15 +152,14 @@ impl RunWalls {
     }
 
     /// Whether `domain` is already stopped for refetching in this Run.
-    #[cfg(test)]
     pub(crate) fn is_stopped(&self, domain: &str) -> bool {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.stopped_domains.contains(domain)
     }
 
     /// Whether `session` previously cleared site data for `domain` in this Run
-    /// (ADR 0052: a later Challenge on that site also stops refetching).
-    #[cfg(test)]
+    /// (ADR 0052: a later Challenge, Block cause, or login page on that site
+    /// also stops refetching).
     pub(crate) fn session_cleared(&self, session: &SessionId, domain: &str) -> bool {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard

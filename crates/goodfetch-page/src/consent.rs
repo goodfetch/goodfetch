@@ -115,7 +115,17 @@ pub(crate) struct RunPowers {
     pub(crate) trace: RunTrace,
     pub(crate) run_index: RunIndex,
     pub(crate) audit: AuditLog,
-    pub(crate) accepted_domains: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    pub(crate) accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
+}
+
+/// Captures the page's current cookies and main-frame `localStorage` so a
+/// consent-wall acceptance can diff and record only the items it set
+/// (ADR 0048; ticket #2380).
+pub(crate) async fn snapshot_consent_state(
+    driver: &PageDriver,
+) -> Option<crate::cdp::carried::Carried> {
+    let mut storage = std::collections::BTreeMap::new();
+    driver.capture_page_state(&mut storage).await.ok()
 }
 
 impl Consent {
@@ -131,9 +141,7 @@ impl Consent {
     ///
     /// # Errors
     ///
-    /// `capability_unavailable` for a Run whose `consent.on_wall` is
-    /// `ask` and whose `consent.handling` is not `off`, until the Human pause takes a person's answer; the code of
-    /// opening a page when the browser refuses a command.
+    /// The code of opening a page when the browser refuses a command.
     pub(crate) async fn start(
         &self,
         page_id: &PageId,
@@ -176,7 +184,8 @@ impl Consent {
             trace: run.trace,
             run_index: run.run_index,
             audit: run.audit,
-            accepted_domains: run.accepted_domains,
+            accepted_consent: run.accepted_consent,
+            pending_accept_snapshot: Mutex::new(None),
             runner: Arc::clone(runner),
             frames: Mutex::new(Frames::new(
                 driver.session().clone(),
@@ -245,8 +254,13 @@ struct Shared {
     run_index: RunIndex,
     /// Audit log recording each accepted consent wall (ADR 0048; #2380).
     audit: AuditLog,
-    /// Domains on which a consent wall was accepted in this Session (#2380).
-    accepted_domains: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// Consent-set cookies and `localStorage` entries recorded per registrable
+    /// domain in this Session (#2380).
+    accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
+    /// Pre-acceptance cookies and `localStorage` snapshot captured right before
+    /// answering `"accept"` to a consent wall, diffed once `Action::Accepted`
+    /// arrives (#2380).
+    pending_accept_snapshot: Mutex<Option<crate::cdp::carried::Carried>>,
     clock: Clock,
     runner: Arc<Runner>,
     frames: Mutex<Frames>,
@@ -453,7 +467,14 @@ async fn answer(shared: &Shared, frame: &Frame, message: Message) {
             }
             (id, json!(true))
         }
-        Message::Wall { id, .. } => (id, json!(wall_answer(shared, frame).await)),
+        Message::Wall { id, .. } => {
+            let reply = wall_answer(shared, frame).await;
+            if reply == "accept" {
+                let before = snapshot_consent_state(&shared.driver).await;
+                *shared.pending_accept_snapshot.lock().await = before;
+            }
+            (id, json!(reply))
+        }
         Message::Outcome(outcome) => {
             tracing::debug!(action = ?outcome.action, rule = %outcome.rule, "Consent prompt");
             recorded(shared, frame, &outcome).await;
@@ -530,11 +551,18 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
                 entry["domain"] = json!(domain);
                 entry["approval"] = json!({ "key": CONSENT_DOMAINS.name, "layer": approval.layer });
                 if let Some(domain_name) = domain {
-                    shared
-                        .accepted_domains
-                        .lock()
-                        .await
-                        .insert(domain_name.clone());
+                    let before = shared.pending_accept_snapshot.lock().await.take();
+                    if let Some(before) = before
+                        && let Some(after) = snapshot_consent_state(&shared.driver).await
+                    {
+                        let diff =
+                            crate::cdp::carried::Carried::diff_consent_items(&before, &after);
+                        shared
+                            .accepted_consent
+                            .lock()
+                            .await
+                            .record(&domain_name, diff);
+                    }
                     let origin = Origin {
                         actor: Actor::Engine,
                         surface: None,

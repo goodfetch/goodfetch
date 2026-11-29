@@ -46,13 +46,25 @@ use crate::session_counts::session::{Page, RUN, Wire, answered, dependencies, en
 
 const TOKEN: &str = "b2-launch-token";
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 struct Observed {
     cleared_origins: Arc<Mutex<Vec<String>>>,
     uncached_reloads: Arc<Mutex<usize>>,
     wall_unlocks: Arc<Mutex<usize>>,
-    fail_reload: Arc<Mutex<bool>>,
+    reload_status: Arc<Mutex<u16>>,
     methods: Arc<Mutex<Vec<String>>>,
+}
+
+impl Default for Observed {
+    fn default() -> Self {
+        Self {
+            cleared_origins: Arc::new(Mutex::new(Vec::new())),
+            uncached_reloads: Arc::new(Mutex::new(0)),
+            wall_unlocks: Arc::new(Mutex::new(0)),
+            reload_status: Arc::new(Mutex::new(200)),
+            methods: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
 }
 
 async fn scripted_browser(mut launched: ScriptedBrowsers, observed: Observed) {
@@ -61,6 +73,9 @@ async fn scripted_browser(mut launched: ScriptedBrowsers, observed: Observed) {
     };
     let mut wire = Wire::pipe(pipe);
     let mut page = Page::blank();
+    let mut last_url = String::from("https://paper.test/article-1");
+    let mut last_frame_id = String::from("wall-frame-1");
+    let mut reload_seq: u64 = 0;
     loop {
         let Some(text) = wire.next().await else {
             return;
@@ -118,11 +133,7 @@ async fn scripted_browser(mut launched: ScriptedBrowsers, observed: Observed) {
             if command["params"]["ignoreCache"] == json!(true) {
                 *observed.uncached_reloads.lock().unwrap() += 1;
             }
-            if *observed.fail_reload.lock().unwrap() {
-                json!({ "error": { "code": -32000, "message": "HTTP 403 Forbidden" } })
-            } else {
-                json!({ "result": {} })
-            }
+            json!({ "result": {} })
         } else {
             match answered(method, &command["params"], &mut page) {
                 Ok((result, events)) => {
@@ -151,87 +162,27 @@ async fn scripted_browser(mut launched: ScriptedBrowsers, observed: Observed) {
             && let Some(url) = command["params"]["url"].as_str()
             && let Some(session) = command.get("sessionId")
         {
+            last_url = url.to_owned();
             let loader_id = answer["result"]["loaderId"]
                 .as_str()
                 .unwrap_or("wall-loader-1");
             let frame_id = answer["result"]["frameId"]
                 .as_str()
                 .unwrap_or("wall-frame-1");
-            let events = [
-                json!({
-                    "method": "Network.requestWillBeSent",
-                    "sessionId": session,
-                    "params": {
-                        "requestId": loader_id,
-                        "loaderId": loader_id,
-                        "documentURL": url,
-                        "request": {
-                            "url": url,
-                            "method": "GET",
-                            "headers": {},
-                            "initialPriority": "VeryHigh",
-                            "referrerPolicy": "strict-origin-when-cross-origin"
-                        },
-                        "timestamp": 0.9,
-                        "wallTime": 0.9,
-                        "initiator": { "type": "other" },
-                        "type": "Document",
-                        "frameId": frame_id
-                    }
-                }),
-                json!({
-                    "method": "Network.responseReceived",
-                    "sessionId": session,
-                    "params": {
-                        "requestId": loader_id,
-                        "loaderId": loader_id,
-                        "timestamp": 1.0,
-                        "type": "Document",
-                        "hasExtraInfo": false,
-                        "frameId": frame_id,
-                        "response": {
-                            "url": url,
-                            "status": 200,
-                            "statusText": "OK",
-                            "headers": { "content-type": "text/html" },
-                            "mimeType": "text/html",
-                            "charset": "utf-8",
-                            "connectionReused": false,
-                            "connectionId": 1,
-                            "encodedDataLength": 128,
-                            "securityState": "secure"
-                        }
-                    }
-                }),
-                json!({
-                    "method": "Page.frameNavigated",
-                    "sessionId": session,
-                    "params": {
-                        "frame": {
-                            "id": frame_id,
-                            "loaderId": loader_id,
-                            "url": url,
-                            "domainAndRegistry": "paper.test",
-                            "securityOrigin": "https://paper.test",
-                            "mimeType": "text/html",
-                            "secureContextType": "Secure",
-                            "crossOriginIsolatedContextType": "NotIsolated",
-                            "gatedAPIFeatures": []
-                        },
-                        "type": "Navigation"
-                    }
-                }),
-                json!({
-                    "method": "Page.lifecycleEvent",
-                    "sessionId": session,
-                    "params": {
-                        "frameId": frame_id,
-                        "loaderId": loader_id,
-                        "name": "load",
-                        "timestamp": 1.1
-                    }
-                }),
-            ];
+            last_frame_id = frame_id.to_owned();
+            let events = navigation_events(session, frame_id, loader_id, url, 200);
+            for event in events {
+                if !wire.send(event.to_string()).await {
+                    return;
+                }
+            }
+        } else if method == "Page.reload"
+            && let Some(session) = command.get("sessionId")
+        {
+            reload_seq += 1;
+            let loader_id = format!("wall-reload-{reload_seq}");
+            let status = *observed.reload_status.lock().unwrap();
+            let events = navigation_events(session, &last_frame_id, &loader_id, &last_url, status);
             for event in events {
                 if !wire.send(event.to_string()).await {
                     return;
@@ -239,6 +190,90 @@ async fn scripted_browser(mut launched: ScriptedBrowsers, observed: Observed) {
             }
         }
     }
+}
+
+fn navigation_events(
+    session: &Value,
+    frame_id: &str,
+    loader_id: &str,
+    url: &str,
+    status: u16,
+) -> [Value; 4] {
+    [
+        json!({
+            "method": "Network.requestWillBeSent",
+            "sessionId": session,
+            "params": {
+                "requestId": loader_id,
+                "loaderId": loader_id,
+                "documentURL": url,
+                "request": {
+                    "url": url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin"
+                },
+                "timestamp": 0.9,
+                "wallTime": 0.9,
+                "initiator": { "type": "other" },
+                "type": "Document",
+                "frameId": frame_id
+            }
+        }),
+        json!({
+            "method": "Network.responseReceived",
+            "sessionId": session,
+            "params": {
+                "requestId": loader_id,
+                "loaderId": loader_id,
+                "timestamp": 1.0,
+                "type": "Document",
+                "hasExtraInfo": false,
+                "frameId": frame_id,
+                "response": {
+                    "url": url,
+                    "status": status,
+                    "statusText": if status == 200 { "OK" } else { "Forbidden" },
+                    "headers": { "content-type": "text/html" },
+                    "mimeType": "text/html",
+                    "charset": "utf-8",
+                    "connectionReused": false,
+                    "connectionId": 1,
+                    "encodedDataLength": 128,
+                    "securityState": "secure"
+                }
+            }
+        }),
+        json!({
+            "method": "Page.frameNavigated",
+            "sessionId": session,
+            "params": {
+                "frame": {
+                    "id": frame_id,
+                    "loaderId": loader_id,
+                    "url": url,
+                    "domainAndRegistry": "paper.test",
+                    "securityOrigin": "https://paper.test",
+                    "mimeType": "text/html",
+                    "secureContextType": "Secure",
+                    "crossOriginIsolatedContextType": "NotIsolated",
+                    "gatedAPIFeatures": []
+                },
+                "type": "Navigation"
+            }
+        }),
+        json!({
+            "method": "Page.lifecycleEvent",
+            "sessionId": session,
+            "params": {
+                "frameId": frame_id,
+                "loaderId": loader_id,
+                "name": "load",
+                "timestamp": 1.1
+            }
+        }),
+    ]
 }
 
 struct RpcClient {
@@ -332,7 +367,7 @@ fn wall_allowance_reads_past_refetches_uncached_and_records_refetch_stop_in_need
     let engine =
         engine(Metrics::none(), launcher).with_governor(goodfetch_engine::governor::System::os());
     let observed = Observed::default();
-    *observed.fail_reload.lock().unwrap() = true;
+    *observed.reload_status.lock().unwrap() = 403;
 
     runtime().block_on(async {
         let (network, dialer) = transport::in_memory();

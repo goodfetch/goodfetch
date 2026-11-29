@@ -449,20 +449,36 @@ fn pay_or_accept() -> String {
     )
 }
 
-/// An inline cookie notice from an unknown vendor that the Consent prompt
-/// runner leaves alone, carrying an EasyList Cookie cosmetic selector
-/// (`.gdpr-cookie-notice`) and loading a script matching an EasyList Cookie
-/// network rule (`-cookie-banner-$script`): the script must load and the
-/// notice must stay visible on the live page, while extraction-side removal
-/// removes the notice from `page.formats` (ADR 0047, issue 2379).
+/// A framed cookie notice from an unknown vendor that the Consent prompt
+/// runner leaves alone (ADR 0048: a framed prompt with no refusal is left),
+/// carrying an EasyList Cookie cosmetic selector (`.gdpr-cookie-notice`) and
+/// loading a script matching an EasyList Cookie network rule
+/// (`-cookie-banner-$script`): the script must load and the notice must stay
+/// visible on the live page, while extraction-side removal removes the notice
+/// from `page.formats` (ADR 0047, issue 2379).
 fn cookie_leftover() -> String {
     page(
         "cookie-leftover",
         "A cookie notice left by the runner",
         "<script src=\"/js/site-cookie-banner-notice.js\"></script>",
         "<div class=\"gdpr-cookie-notice\" style=\"padding:12px;border:1px solid #333;margin-top:16px\">\
-<p>Unknown vendor cookie notice left by the runner.</p></div>",
+<p>Unknown vendor cookie notice left by the runner.</p>\
+<iframe src=\"/cookie-leftover/frame\" title=\"Cookie notice\" style=\"border:0;width:100%;height:110px\"></iframe>\
+</div>",
     )
+}
+
+/// The framed unknown-vendor notice loaded inside `/cookie-leftover`'s
+/// `<iframe>`, with an acknowledgement button and no refusal so the Consent
+/// prompt runner leaves it (ADR 0048, issue 2379).
+fn cookie_leftover_frame() -> String {
+    "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Cookie notice</title>\n\
+<script src=\"/consent/common.js\" data-vendor=\"cookie-leftover-frame\"></script>\n</head>\n<body>\
+<div class=\"gdpr-cookie-notice\" style=\"padding:8px\">\
+<p>This website uses cookies to ensure you get the best experience. By continuing to browse you agree to our use of cookies.</p>\
+<button>Got it</button>\
+</div></body>\n</html>\n"
+        .to_owned()
 }
 
 /// A page that reports `navigator.globalPrivacyControl` and whether the
@@ -535,6 +551,7 @@ pub(crate) fn respond(name: &str, request: &Request<'_>) -> Option<Reply> {
         (false, "/hidden-wall") => Some(hidden_wall()),
         (false, "/pay-or-accept") => Some(pay_or_accept()),
         (false, "/cookie-leftover") => Some(cookie_leftover()),
+        (false, "/cookie-leftover/frame") => Some(cookie_leftover_frame()),
         (false, "/gpc") => Some(gpc()),
         _ => None,
     };

@@ -254,33 +254,62 @@ impl Carried {
             .collect()
     }
 
-    /// Drops cookies and storage belonging to any domain in `excluded`
-    /// (matched by exact host or subdomain suffix, ADR 0048; ticket #2380).
-    pub(crate) fn drop_domains(&mut self, excluded: &BTreeSet<String>) {
-        if excluded.is_empty() {
+    /// Computes the specific cookies and `localStorage` items created or
+    /// changed between `before` and `after` a consent-wall acceptance
+    /// (ADR 0048; ticket #2380). Pre-existing login cookies and storage items
+    /// whose values did not change are excluded.
+    pub(crate) fn diff_consent_items(
+        before: &Self,
+        after: &Self,
+    ) -> crate::consent_walls::ConsentAcceptedItems {
+        let mut items = crate::consent_walls::ConsentAcceptedItems::default();
+        let before_cookies: BTreeMap<(String, String, String), &str> = before
+            .cookies
+            .iter()
+            .map(|c| (cookie_identity_key(c), c.value.as_str()))
+            .collect();
+        for cookie in &after.cookies {
+            let key = cookie_identity_key(cookie);
+            if before_cookies.get(&key).copied() != Some(cookie.value.as_str()) {
+                items.cookies.insert(key);
+            }
+        }
+        let mut before_storage: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+        for (origin, pairs) in &before.storage {
+            for (k, v) in pairs {
+                before_storage.insert((origin.as_str(), k.as_str()), v.as_str());
+            }
+        }
+        for (origin, pairs) in &after.storage {
+            for (k, v) in pairs {
+                if before_storage.get(&(origin.as_str(), k.as_str())).copied() != Some(v.as_str()) {
+                    items.storage.insert((origin.clone(), k.clone()));
+                }
+            }
+        }
+        items
+    }
+
+    /// Drops only the specific cookies and `localStorage` entries recorded in
+    /// `items`, leaving login cookies, other storage keys, IndexedDB, and OPFS
+    /// intact (ADR 0048; ticket #2380).
+    pub(crate) fn drop_consent_items(
+        &mut self,
+        items: &crate::consent_walls::ConsentAcceptedItems,
+    ) {
+        if items.is_empty() {
             return;
         }
-        let matches_excluded = |host: &str| {
-            let h = host.trim_start_matches('.').to_ascii_lowercase();
-            excluded.iter().any(|ex| {
-                h == *ex
-                    || (h.len() > ex.len()
-                        && h.ends_with(ex.as_str())
-                        && h.as_bytes()[h.len() - ex.len() - 1] == b'.')
-            })
-        };
-        let origin_excluded = |origin: &str| {
-            url::Url::parse(origin)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .is_some_and(|h| matches_excluded(&h))
-        };
-        self.cookies
-            .retain(|c| !c.domain.as_deref().is_some_and(matches_excluded));
-        self.storage.retain(|(origin, _)| !origin_excluded(origin));
-        self.indexed_db
-            .retain(|(origin, _)| !origin_excluded(origin));
-        self.opfs.retain(|(origin, _)| !origin_excluded(origin));
+        if !items.cookies.is_empty() {
+            self.cookies
+                .retain(|c| !items.cookies.contains(&cookie_identity_key(c)));
+        }
+        if !items.storage.is_empty() {
+            for (origin, pairs) in &mut self.storage {
+                pairs.retain(|(k, _)| !items.storage.contains(&(origin.clone(), k.clone())));
+            }
+            self.storage.retain(|(_, pairs)| !pairs.is_empty());
+        }
     }
 
     /// Converts this carried state into a `session-export` document (ADR 0015)
@@ -406,5 +435,98 @@ impl Carried {
             root.insert("virtualAuthenticators".to_owned(), authenticators.clone());
         }
         serde_json::to_string_pretty(&Value::Object(root))
+    }
+}
+
+fn cookie_identity_key(cookie: &network::CookieParam) -> (String, String, String) {
+    let domain = cookie
+        .domain
+        .as_deref()
+        .unwrap_or("")
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let path = cookie.path.as_deref().unwrap_or("/").to_owned();
+    (domain, path, cookie.name.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_cdp::generated::network::CookieParam;
+
+    use super::Carried;
+
+    fn cookie(name: &str, value: &str, domain: &str, path: &str) -> CookieParam {
+        CookieParam {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            url: None,
+            domain: Some(domain.to_owned()),
+            path: Some(path.to_owned()),
+            secure: None,
+            http_only: None,
+            same_site: None,
+            expires: None,
+            priority: None,
+            source_scheme: None,
+            source_port: None,
+            partition_key: None,
+        }
+    }
+
+    #[test]
+    fn consent_diff_drops_only_consent_items_and_keeps_login_state() {
+        let before = Carried::from_captured(
+            vec![cookie("session", "login_tok", ".consent.test", "/")],
+            vec![(
+                "https://consent.test".to_owned(),
+                vec![("auth_token".to_owned(), "keep_me".to_owned())],
+            )],
+        );
+        let mut after = Carried::from_captured(
+            vec![
+                cookie("session", "login_tok", ".consent.test", "/"),
+                cookie("consent_ok", "1", "consent.test", "/"),
+            ],
+            vec![(
+                "https://consent.test".to_owned(),
+                vec![
+                    ("auth_token".to_owned(), "keep_me".to_owned()),
+                    ("consent_pref".to_owned(), "accepted".to_owned()),
+                ],
+            )],
+        );
+
+        let diff = Carried::diff_consent_items(&before, &after);
+        assert!(diff.cookies.contains(&(
+            "consent.test".to_owned(),
+            "/".to_owned(),
+            "consent_ok".to_owned(),
+        )));
+        assert!(!diff.cookies.contains(&(
+            "consent.test".to_owned(),
+            "/".to_owned(),
+            "session".to_owned(),
+        )));
+        assert!(
+            diff.storage
+                .contains(&("https://consent.test".to_owned(), "consent_pref".to_owned()))
+        );
+        assert!(
+            !diff
+                .storage
+                .contains(&("https://consent.test".to_owned(), "auth_token".to_owned()))
+        );
+
+        after.drop_consent_items(&diff);
+        let json: serde_json::Value =
+            serde_json::from_str(&after.to_storage_state_json().unwrap()).unwrap();
+        let cookies = json["cookies"].as_array().unwrap();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0]["name"], "session");
+        assert_eq!(cookies[0]["value"], "login_tok");
+        let storage = json["origins"][0]["localStorage"].as_array().unwrap();
+        assert_eq!(storage.len(), 1);
+        assert_eq!(storage[0]["name"], "auth_token");
+        assert_eq!(storage[0]["value"], "keep_me");
     }
 }

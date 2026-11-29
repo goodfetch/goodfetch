@@ -876,7 +876,7 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
             let action = if argument["answering"] == json!(false) {
                 "left"
             } else {
-                "hidden"
+                "wall"
             };
             [
                 json!({ "kind": "detected" }),

@@ -9,8 +9,8 @@
 //! accepted through a trusted click and Provenance records the acceptance
 //! and the approval it came from, while a prompt with a refusal is still
 //! refused. A run that widens `consent.domains` is refused with
-//! `setting_locked`, and `consent.on_wall: ask` is `capability_unavailable`
-//! until the Human pause can take a person's answer.
+//! `setting_locked`, and `consent.on_wall: ask` opens a page and raises a
+//! Human pause naming the domain on a consent wall (ADR 0048, ticket #2380).
 //! A domain whose consent wall a Run left is offered in "Needs you" for
 //! `consent.domains` (ticket #859).
 
@@ -20,10 +20,11 @@ use std::time::Duration;
 use goodfetch_protocol::block::BlockCause;
 use goodfetch_protocol::home::{RUN_TRACE_PROVENANCE, RUNS, USER_CONFIGURATION_FILE};
 use goodfetch_protocol::needs_you::{CONSENT_WALL, NEEDS_YOU_ALLOW_CONSENT_DOMAIN, NEEDS_YOU_LIST};
+use goodfetch_protocol::page::events::PAGE_CLOSE;
 use goodfetch_protocol::page::functions::PAGE_EVALUATE;
 use goodfetch_protocol::page::{BLOCKED, BlockedDetails, PAGE_GOTO, PageOpened, RUN_NEW_PAGE};
-use goodfetch_protocol::run::RUN_START;
-use goodfetch_protocol::settings::{CAPABILITY_UNAVAILABLE, SETTING_LOCKED};
+use goodfetch_protocol::run::{RUN_PROGRESS, RUN_START};
+use goodfetch_protocol::settings::SETTING_LOCKED;
 use serde_json::{Value, json};
 
 use super::super::navigation::call;
@@ -533,9 +534,50 @@ pub(super) fn settings(
         checks,
     )?;
     let asked = connection.call(RUN_NEW_PAGE.name, &json!({ "run_id": run_id }))?;
-    checks.check(
-        "`consent.on_wall: ask` opens no page, `capability_unavailable`, until the Human pause takes a person's answer",
-        code_of(&asked) == &json!(CAPABILITY_UNAVAILABLE.name),
-    );
+    let page: Option<PageOpened> = asked
+        .get("result")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    checks.check("`consent.on_wall: ask` opens a page", page.is_some());
+    if let Some(page) = page {
+        let goto_id = connection.request(
+            PAGE_GOTO.name,
+            &json!({
+                "page_id": page.page_id,
+                "url": site.named_url(HOST, "/wall"),
+            }),
+        )?;
+        let mut paused_reason: Option<String> = None;
+        let mut after: Option<Value> = None;
+        for _ in 0..32 {
+            let params = match &after {
+                Some(pos) => json!({ "run_id": run_id, "after": pos }),
+                None => json!({ "run_id": run_id }),
+            };
+            let progress_id = connection.request(RUN_PROGRESS.name, &params)?;
+            let reply = connection.browser_answer(progress_id)?.message;
+            if let Some(pauses) = reply["result"]["pauses"].as_array()
+                && let Some(found) = pauses.iter().find(|p| p["page"] == json!(page.page_id))
+            {
+                paused_reason = found["reason"].as_str().map(ToOwned::to_owned);
+                break;
+            }
+            after = reply["result"].get("position").cloned();
+        }
+        checks.check(
+            "`consent.on_wall: ask` raises a Human pause naming the domain on `/wall`",
+            paused_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains(HOST)),
+        );
+        if paused_reason.is_some() {
+            let close_id =
+                connection.request(PAGE_CLOSE.name, &json!({ "page_id": page.page_id }))?;
+            let (closed, _goto) = connection.both(close_id, goto_id)?;
+            checks.check(
+                "closing the paused page ends the `consent.on_wall: ask` Human pause",
+                closed.get("result").is_some(),
+            );
+        }
+    }
     finish(connection, run_id)
 }

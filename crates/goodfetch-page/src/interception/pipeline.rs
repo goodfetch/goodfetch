@@ -1361,6 +1361,9 @@ impl PageContext {
     ) -> Result<(), CallError> {
         if held.navigation {
             *lock(&self.document) = Arc::from(held.url());
+            self.state
+                .prepare_page_scriptlets(&self.cdp, held.url())
+                .await;
         }
         if let Err(failure) = self.cdp.continue_request(command).await {
             tracing::debug!(?failure, "a paused request went before it was sent on");

@@ -148,16 +148,20 @@ impl CdpPage {
             .await
     }
 
-    /// Clears stored site data for `origin` and reloads the page bypassing the
-    /// browser cache (`Storage.clearDataForOrigin` + `Page.reload` with
-    /// `ignore_cache: true`, ADR 0052).
+    /// Clears stored site data for `origin` and performs a tracked reload
+    /// bypassing the browser cache (`Storage.clearDataForOrigin` + `Page.reload`
+    /// with `ignore_cache: true`), returning the reloaded document's
+    /// [`PageResponse`] so the caller can observe HTTP 401/403, Block causes,
+    /// and login pages without escalating or recovering (ADR 0052).
     pub(crate) async fn clear_site_data_and_reload_uncached(
         &self,
         origin: &str,
-    ) -> Result<Option<u16>, CallError> {
+        url: &str,
+    ) -> Result<Option<goodfetch_protocol::page::PageResponse>, CallError> {
         let call = Call::Navigation {
-            url: origin.to_owned(),
+            url: url.to_owned(),
         };
+        let mut events = self.navigation_events();
         if !origin.is_empty() {
             self.page
                 .command_for(
@@ -169,17 +173,34 @@ impl CdpPage {
                 )
                 .await?;
         }
-        self.page
-            .command_for(
-                &page::ReloadParams {
-                    ignore_cache: Some(true),
-                    script_to_evaluate_on_load: None,
-                    loader_id: None,
+        let command = async {
+            self.page
+                .command_for(
+                    &page::ReloadParams {
+                        ignore_cache: Some(true),
+                        script_to_evaluate_on_load: None,
+                        loader_id: None,
+                    },
+                    &call,
+                )
+                .await?;
+            Ok(Ok(Some(Expected::FirstStarted)))
+        };
+        match self
+            .follow(command, &mut events.0, &call, WaitUntil::Load, &|| false)
+            .await?
+        {
+            Ok(Arrived::Document(response)) => Ok(response),
+            Ok(Arrived::Download { .. }) => Ok(None),
+            Err(ended) => Err(CallError::new(
+                &goodfetch_protocol::page::NAVIGATION_FAILED,
+                format!("wall refetch reload of `{url}` did not finish ({ended:?})"),
+                &goodfetch_protocol::page::NavigationFailedDetails {
+                    url: Some(url.to_owned()),
+                    error: Some(format!("{ended:?}")),
                 },
-                &call,
-            )
-            .await?;
-        Ok(None)
+            )),
+        }
     }
 
     /// The encoding the document of the world whose context is `context`

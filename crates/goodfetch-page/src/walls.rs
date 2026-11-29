@@ -14,7 +14,6 @@
 //!   `RunIndex::record_refetch_stop` so `needs-you list` shows
 //!   `wall_refetch_stopped`.
 use goodfetch_clean_up_rules::walls::withholds_content;
-#[cfg(test)]
 use goodfetch_engine::CallError;
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::needs_you::consent::ConsentDomains;
@@ -22,25 +21,25 @@ use goodfetch_engine::settings::Resolved;
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::needs_you::WALL_ALLOWANCE_USED;
 use goodfetch_protocol::page::{PageId, PageResponse, SessionId};
-#[cfg(test)]
-use goodfetch_protocol::settings::{SETTING_LOCKED, SettingLimit, SettingLockedDetails};
 use goodfetch_protocol::settings::{
-    SettingsLayer, WALL_DENIED_DOMAINS, WALL_DOMAINS, WALL_ON_WALL, WALL_REFETCH_DOMAINS,
+    SETTING_LOCKED, SettingLimit, SettingLockedDetails, SettingsLayer, WALL_DENIED_DOMAINS,
+    WALL_DOMAINS, WALL_ON_WALL, WALL_REFETCH_DOMAINS,
 };
 use goodfetch_protocol::wall::{WallKind, WallMarker};
 use serde::Deserialize;
-#[cfg(test)]
-use serde_json::Value;
-use serde_json::json;
+use serde_json::{Value, json};
 use url::Url;
 
+use crate::blocks::BlockClassifier;
 use crate::browser_run::BrowserRun;
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
 use crate::interception::domain_key;
+use crate::page_owner::PageOwner;
 use crate::page_reads::Reads;
+use crate::pages::blocked;
 use crate::trace;
-pub(crate) use crate::wall_state::RefetchEligibility;
+pub(crate) use crate::wall_state::{RefetchEligibility, WallAsk};
 #[cfg(test)]
 pub(crate) use crate::wall_state::{RefetchSkipReason, RunWalls};
 
@@ -130,12 +129,17 @@ impl WallPolicy {
     pub(crate) fn has_any_allowance(&self) -> bool {
         !self.allowed.is_empty()
     }
+
+    /// Whether Wall detection must run on pages in this Run: whenever any
+    /// domain is allowed OR `wall.on_wall` is `ask` (ADR 0052).
+    pub(crate) fn needs_detection(&self) -> bool {
+        self.has_any_allowance() || self.on_wall == OnWall::Ask
+    }
 }
 
 /// Refusal when an interactive answer attempts to widen `wall.refetch_domains`,
 /// which is only set in Operator policy or user/project configuration, never
 /// by an answer (ADR 0052).
-#[cfg(test)]
 pub(crate) fn refuse_refetch_answer_widening(layer: SettingsLayer) -> CallError {
     CallError::new(
         &SETTING_LOCKED,
@@ -182,12 +186,20 @@ impl WallObservation {
     }
 }
 
+/// Page context needed to handle a detected Wall and, if eligible, run one
+/// uncached refetch without site data (ADR 0052).
+pub(crate) struct WallContext<'a> {
+    pub(crate) run: &'a BrowserRun,
+    pub(crate) session: &'a SessionId,
+    pub(crate) page_id: &'a PageId,
+    pub(crate) driver: &'a PageDriver,
+    pub(crate) owner: &'a PageOwner,
+    pub(crate) blocks: &'a dyn BlockClassifier,
+}
+
 /// Applies the Wall allowance after `recovery`'s composed read detects a Wall.
 pub(crate) async fn handle_detected_wall(
-    run: &BrowserRun,
-    session: &SessionId,
-    page_id: &PageId,
-    driver: &PageDriver,
+    ctx: &WallContext<'_>,
     response: &PageResponse,
     observation: &WallObservation,
     eligibility: RefetchEligibility,
@@ -198,7 +210,8 @@ pub(crate) async fn handle_detected_wall(
     let Some(domain) = domain_key(&response.url) else {
         return;
     };
-    let Some(settings) = run
+    let Some(settings) = ctx
+        .run
         .identity
         .settings()
         .map(goodfetch_engine::settings::RunSettings::resolved)
@@ -209,11 +222,11 @@ pub(crate) async fn handle_detected_wall(
     if !policy.is_allowed(&domain) {
         let mode = policy.on_wall_for(&domain);
         trace::provenance(
-            &run.trace,
+            &ctx.run.trace,
             json!({
                 "action": "left",
-                "page_id": page_id,
-                "session_id": session,
+                "page_id": ctx.page_id,
+                "session_id": ctx.session,
                 "url": response.url,
                 "domain": domain,
                 "wall": WallMarker { kind, vendor: None },
@@ -224,12 +237,20 @@ pub(crate) async fn handle_detected_wall(
             }),
         )
         .await;
+        if mode == OnWall::Ask {
+            ctx.owner.put_wall_ask(WallAsk {
+                domain,
+                kind,
+                url: response.url.clone(),
+            });
+        }
         return;
     }
 
+    ctx.owner.interception().tag_pending_cache_wall(&domain);
     let mut actions = vec!["read_served"];
     if let Some(selector) = observation.overlay_selector.as_deref() {
-        let _ = Reads::of(CdpPage::of(driver))
+        let _ = Reads::of(CdpPage::of(ctx.driver))
             .in_page(UNLOCK_WALL, json!(selector), "wall.hide")
             .await;
         actions.push("hidden");
@@ -237,11 +258,11 @@ pub(crate) async fn handle_detected_wall(
 
     let marker = WallMarker { kind, vendor: None };
     trace::provenance(
-        &run.trace,
+        &ctx.run.trace,
         json!({
             "action": "wall_allowance",
-            "page_id": page_id,
-            "session_id": session,
+            "page_id": ctx.page_id,
+            "session_id": ctx.session,
             "url": response.url,
             "domain": domain,
             "wall": marker,
@@ -250,14 +271,18 @@ pub(crate) async fn handle_detected_wall(
     )
     .await;
 
-    if run.walls.mark_audited(&domain) {
+    if ctx.run.walls.mark_audited(&domain) {
+        let layer = settings
+            .effective(&WALL_DOMAINS)
+            .map(|effective| effective.layer);
         let origin = Origin {
             actor: Actor::Engine,
             surface: None,
-            layer: Some(SettingsLayer::UserConfiguration),
-            run_id: Some(run.identity.id().clone()),
+            layer,
+            run_id: Some(ctx.run.identity.id().clone()),
         };
-        let _ = run
+        let _ = ctx
+            .run
             .engine
             .audit()
             .record(
@@ -268,7 +293,7 @@ pub(crate) async fn handle_detected_wall(
                     "kind": kind,
                     "actions": actions,
                 }),
-                run.identity.clock().timestamp(),
+                ctx.run.identity.clock().timestamp(),
             )
             .await;
     }
@@ -279,43 +304,27 @@ pub(crate) async fn handle_detected_wall(
     {
         return;
     }
-    attempt_refetch(
-        run,
-        session,
-        page_id,
-        driver,
-        response,
-        &domain,
-        kind,
-        eligibility,
-    )
-    .await;
+    attempt_refetch(ctx, response, &domain, kind, eligibility).await;
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper carries the page's navigation context for one uncached refetch"
-)]
 async fn attempt_refetch(
-    run: &BrowserRun,
-    session: &SessionId,
-    page_id: &PageId,
-    driver: &PageDriver,
+    ctx: &WallContext<'_>,
     response: &PageResponse,
     domain: &str,
     kind: WallKind,
     eligibility: RefetchEligibility,
 ) {
-    if let Err(reason) = run
-        .walls
-        .try_begin_refetch(&response.url, domain, session, eligibility)
+    if let Err(reason) =
+        ctx.run
+            .walls
+            .try_begin_refetch(&response.url, domain, ctx.session, eligibility)
     {
         trace::provenance(
-            &run.trace,
+            &ctx.run.trace,
             json!({
                 "action": "refetch_skipped",
-                "page_id": page_id,
-                "session_id": session,
+                "page_id": ctx.page_id,
+                "session_id": ctx.session,
                 "url": response.url,
                 "domain": domain,
                 "reason": reason.as_str(),
@@ -328,22 +337,83 @@ async fn attempt_refetch(
     let origin = Url::parse(&response.url)
         .map(|parsed| parsed.origin().ascii_serialization())
         .unwrap_or_default();
-    let refetch_status = CdpPage::of(driver)
-        .clear_site_data_and_reload_uncached(&origin)
+    let _bypass_cache = ctx.owner.interception().wall_refetch(domain);
+    let refetch_outcome = CdpPage::of(ctx.driver)
+        .clear_site_data_and_reload_uncached(&origin, &response.url)
         .await;
 
-    match refetch_status {
-        Ok(Some(status)) if status == 401 || status == 403 => {
-            let cause = format!("http_{status}");
-            record_refetch_stop(run, session, page_id, &response.url, domain, &cause).await;
-        }
-        Ok(_) => {
+    match refetch_outcome {
+        Ok(Some(reloaded)) => {
+            if reloaded.status == 401 || reloaded.status == 403 {
+                ctx.owner.interception().discard_cached_navigation();
+                let cause = format!("http_{}", reloaded.status);
+                record_refetch_stop(
+                    ctx.run,
+                    ctx.session,
+                    ctx.page_id,
+                    &response.url,
+                    domain,
+                    &cause,
+                )
+                .await;
+                return;
+            }
+            let work = ctx.run.identity.metrics().counted_work();
+            if let Ok(Some(block)) =
+                blocked::block_of(ctx.driver, work, ctx.blocks, &reloaded, None).await
+            {
+                ctx.owner.interception().discard_cached_navigation();
+                record_refetch_stop(
+                    ctx.run,
+                    ctx.session,
+                    ctx.page_id,
+                    &response.url,
+                    domain,
+                    block.cause.as_str(),
+                )
+                .await;
+                return;
+            }
+            if crate::recovery::is_login_page_for_refetch(
+                ctx.driver,
+                &reloaded,
+                &response.url,
+                work,
+            )
+            .await
+            {
+                ctx.owner.interception().discard_cached_navigation();
+                record_refetch_stop(
+                    ctx.run,
+                    ctx.session,
+                    ctx.page_id,
+                    &response.url,
+                    domain,
+                    "login_page",
+                )
+                .await;
+                return;
+            }
             trace::provenance(
-                &run.trace,
+                &ctx.run.trace,
                 json!({
                     "action": "refetched_without_site_data",
-                    "page_id": page_id,
-                    "session_id": session,
+                    "page_id": ctx.page_id,
+                    "session_id": ctx.session,
+                    "url": response.url,
+                    "domain": domain,
+                    "wall": WallMarker { kind, vendor: None },
+                }),
+            )
+            .await;
+        }
+        Ok(None) => {
+            trace::provenance(
+                &ctx.run.trace,
+                json!({
+                    "action": "refetched_without_site_data",
+                    "page_id": ctx.page_id,
+                    "session_id": ctx.session,
                     "url": response.url,
                     "domain": domain,
                     "wall": WallMarker { kind, vendor: None },
@@ -352,10 +422,11 @@ async fn attempt_refetch(
             .await;
         }
         Err(_) => {
+            ctx.owner.interception().discard_cached_navigation();
             record_refetch_stop(
-                run,
-                session,
-                page_id,
+                ctx.run,
+                ctx.session,
+                ctx.page_id,
                 &response.url,
                 domain,
                 "refetch_failed",

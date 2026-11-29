@@ -718,7 +718,7 @@ impl Pages {
                     request_id: format!("recovery-{}", page_id.0),
                 };
                 return match recovery::judge(
-                    &arrival::judging(page, page_id, destination),
+                    &arrival::judging(page, page_id, destination, self.blocks.as_ref()),
                     &response,
                 )
                 .await
@@ -766,7 +766,12 @@ impl Pages {
         if let Ok(page_events) = self.events(page_id) {
             page_events.judged(&response.request_id);
         }
-        match recovery::judge(&arrival::judging(page, page_id, reload_target), &response).await {
+        match recovery::judge(
+            &arrival::judging(page, page_id, reload_target, self.blocks.as_ref()),
+            &response,
+        )
+        .await
+        {
             Ok(()) => Ok(Navigated {
                 response: Some(response),
             }),

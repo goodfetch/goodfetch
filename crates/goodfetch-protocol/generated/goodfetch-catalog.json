@@ -44766,6 +44766,13 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "Extra Filter-list scriptlets from `filter_lists.extra` ran on a page, recorded under the configuration layer that set the list rather than as the engine's own acceptance (ADR 0047).",
+        "name": "filter_list_extra_scriptlets",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "A filter list flags a vendor the Run used.",
         "name": "filter_vendor_flagged",
         "product": "collie",

@@ -135,7 +135,7 @@ use crate::trace;
 use crate::url_pattern::UrlPattern;
 
 mod arrival;
-mod blocked;
+pub(crate) mod blocked;
 mod blocking_off;
 mod borrow;
 mod cdp_session;
@@ -1787,14 +1787,18 @@ impl Pages {
         )
         .await?;
         let touched = page.owner.interception().lists_blocked() > blocked_before;
-        if let Some(block) = &block
-            && !(touched && block.checks_the_browser())
-        {
-            page.owner.interception().discard_cached_navigation();
-            return Err(blocked::blocked(block.clone(), &response, received));
+        if let Some(block) = &block {
+            stop_wall_refetch_on_block(&page, page_id, &response.url, block.cause.as_str()).await;
+            if !(touched && block.checks_the_browser()) {
+                page.owner.interception().discard_cached_navigation();
+                return Err(blocked::blocked(block.clone(), &response, received));
+            }
         }
-        let judged =
-            recovery::judge(&arrival::judging(&page, page_id, destination), &response).await;
+        let judged = recovery::judge(
+            &arrival::judging(&page, page_id, destination, self.blocks.as_ref()),
+            &response,
+        )
+        .await;
         let first = blocking_off::FirstLoad {
             destination,
             wait_until,
@@ -1827,12 +1831,13 @@ impl Pages {
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
         if let Err(error) = self
-            .consent_verdict(page_id, &page, true, context.form())
+            .consent_verdict(page_id, &page, true, Some(context))
             .await
         {
             page.owner.interception().discard_cached_navigation();
             return Err(error);
         }
+        self.wall_ask_verdict(page_id, &page, Some(context)).await?;
         page.owner.interception().commit_cached_navigation().await;
         record_navigation_provenance(
             page_id,
@@ -2206,10 +2211,66 @@ impl Pages {
         if let Some(failure) = Self::left_failure(&page) {
             return Err(failure);
         }
-        let form = context.map_or(Form::Catalog, CallContext::form);
-        self.consent_verdict(page_id, &page, false, form).await?;
+        self.consent_verdict(page_id, &page, false, context).await?;
         self.judge_unjudged(&page, page_id, None, context).await?;
+        self.wall_ask_verdict(page_id, &page, context).await?;
         Ok(page)
+    }
+
+    /// Raises a Human pause when `wall.on_wall: ask` detected a Wall on a
+    /// domain outside `wall.domains` (ADR 0052; ticket #757).
+    async fn wall_ask_verdict(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        context: Option<&CallContext>,
+    ) -> Result<(), CallError> {
+        let Some(ask) = page.owner.take_wall_ask() else {
+            return Ok(());
+        };
+        let form = context.map_or(Form::Catalog, CallContext::form);
+        match Box::pin(self.pause_with_origin(
+            goodfetch_protocol::page::pause::PagePauseParams {
+                page_id: page_id.clone(),
+                reason: Some(format!(
+                    "wall ({:?}) on {}: approve reading past or decline",
+                    ask.kind, ask.domain
+                )),
+                until: None,
+                timeout: None,
+            },
+            form,
+            goodfetch_protocol::run::PauseOrigin::Engine {
+                step: goodfetch_protocol::run::EngineStep::Approval,
+            },
+        ))
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(error)
+                if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name
+                    || error.code()
+                        == goodfetch_protocol::page::pause::HUMAN_PAUSE_DECLINED.name =>
+            {
+                trace::provenance(
+                    &page.run.trace,
+                    serde_json::json!({
+                        "action": "wall_ask_declined",
+                        "page_id": page_id,
+                        "session_id": &page.session,
+                        "url": ask.url,
+                        "domain": ask.domain,
+                        "wall": goodfetch_protocol::wall::WallMarker {
+                            kind: ask.kind,
+                            vendor: None,
+                        },
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Raises the consent wall the Consent prompt runner left in the main
@@ -2223,8 +2284,9 @@ impl Pages {
         page_id: &PageId,
         page: &OpenPage,
         navigated: bool,
-        form: Form,
+        context: Option<&CallContext>,
     ) -> Result<(), CallError> {
+        let form = context.map_or(Form::Catalog, CallContext::form);
         let walls = page.owner.consent_walls();
         // With `consent.handling: off` no runner looks, so there is nothing
         // to ask (#2434).
@@ -2243,7 +2305,8 @@ impl Pages {
             tracing::debug!(page_id = %page_id.0, "the Consent prompt runner gave no verdict on a prompt it found within the action deadline");
         }
         if let Some((domain, wall)) = walls.take_ask() {
-            if let Err(error) = Box::pin(self.pause_with_origin(
+            let before = crate::consent::snapshot_consent_state(&page.driver).await;
+            let paused = match Box::pin(self.pause_with_origin(
                 goodfetch_protocol::page::pause::PagePauseParams {
                     page_id: page_id.clone(),
                     reason: Some(format!(
@@ -2259,16 +2322,68 @@ impl Pages {
             ))
             .await
             {
-                if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name
-                    || error.code() == goodfetch_protocol::page::pause::HUMAN_PAUSE_DECLINED.name
-                {
-                    if let Some(wall) = wall {
-                        walls.put(wall);
+                Ok(paused) => paused,
+                Err(error) => {
+                    if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name
+                        || error.code()
+                            == goodfetch_protocol::page::pause::HUMAN_PAUSE_DECLINED.name
+                    {
+                        if let Some(wall) = wall {
+                            walls.put(wall);
+                        }
+                        self.consent_wall(page_id)?;
                     }
-                    self.consent_wall(page_id)?;
+                    return Err(error);
                 }
-                return Err(error);
+            };
+            if let Some(before) = before
+                && let Some(after) = crate::consent::snapshot_consent_state(&page.driver).await
+            {
+                let diff = crate::cdp::carried::Carried::diff_consent_items(&before, &after);
+                page.accepted_consent.lock().await.record(&domain, diff);
             }
+            let url = CdpPage::of(&page.driver)
+                .document_url(&crate::errors::Call::Document)
+                .await
+                .unwrap_or_else(|_| format!("https://{domain}/"));
+            trace::provenance(
+                &page.run.trace,
+                serde_json::json!({
+                    "action": "consent",
+                    "page_id": page_id,
+                    "url": url,
+                    "answer": "accepted_by_person",
+                    "domain": domain,
+                }),
+            )
+            .await;
+            let origin = goodfetch_engine::audit::Origin {
+                actor: paused
+                    .person
+                    .map_or(goodfetch_protocol::audit::Actor::Engine, |name| {
+                        goodfetch_protocol::audit::Actor::Person { name }
+                    }),
+                surface: context.map(CallContext::surface),
+                layer: Some(goodfetch_protocol::settings::SettingsLayer::Run),
+                run_id: Some(page.run.identity.id().clone()),
+            };
+            let _ = page
+                .run
+                .engine
+                .audit()
+                .record(
+                    &origin,
+                    &goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED,
+                    serde_json::json!({
+                        "domain": domain,
+                        "key": goodfetch_protocol::settings::CONSENT_ON_WALL.name,
+                        "layer": goodfetch_protocol::settings::SettingsLayer::Run,
+                        "by": "person",
+                        "url": url,
+                    }),
+                    page.run.identity.clock().timestamp(),
+                )
+                .await;
             return Ok(());
         }
         self.consent_wall(page_id)
@@ -2302,6 +2417,7 @@ impl Pages {
         else {
             return Ok(());
         };
+        record_scriptlets_for_url(page_id, page, &response.url, None).await;
         if let Some(block) = blocked::block_of(
             &page.driver,
             page.run.identity.metrics().counted_work(),
@@ -2312,11 +2428,12 @@ impl Pages {
         .await
         .map_err(|error| (error, None))?
         {
+            stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
             page.owner.interception().discard_cached_navigation();
             return Err((blocked::blocked(block, &response, received), None));
         }
         match recovery::judge(
-            &arrival::judging_unsent(page, page_id, &requested, waiting),
+            &arrival::judging_unsent(page, page_id, &requested, waiting, self.blocks.as_ref()),
             &response,
         )
         .await
@@ -2579,6 +2696,20 @@ impl Pages {
     }
 }
 
+/// Ends Wall refetching for `url`'s domain when this Session previously
+/// cleared site data for that domain and later hit any Block cause or
+/// Challenge (ADR 0052:91-94).
+async fn stop_wall_refetch_on_block(page: &OpenPage, page_id: &PageId, url: &str, cause: &str) {
+    let Some(domain) = crate::interception::domain_key(url) else {
+        return;
+    };
+    if page.run.walls.session_cleared(&page.session, &domain) && !page.run.walls.is_stopped(&domain)
+    {
+        crate::walls::record_refetch_stop(&page.run, &page.session, page_id, url, &domain, cause)
+            .await;
+    }
+}
+
 /// Installs matching Filter-list scriptlets for `destination` when
 /// `filter_lists.page_scriptlets` is enabled on `page`.
 async fn prepare_navigation_scriptlets(
@@ -2642,16 +2773,38 @@ async fn record_page_blocking(
     .await;
 }
 
-/// Records in Provenance the Filter-list scriptlets installed for `navigated`'s
-/// document, attributing extra-list scriptlets to the configuration layer that
-/// set `filter_lists.extra` (ADR 0047).
+/// Records in Provenance (and the Audit log for extra-list scriptlets) the
+/// Filter-list scriptlets installed for `navigated`'s document, attributing
+/// extra-list scriptlets to the configuration layer that set
+/// `filter_lists.extra` (ADR 0047).
 async fn record_page_scriptlets(
     page_id: &PageId,
     page: &OpenPage,
     navigated: &Navigated,
     applied: Option<crate::interception::AppliedScriptlets>,
 ) {
-    let (Some(response), Some(applied)) = (&navigated.response, applied) else {
+    let Some(response) = &navigated.response else {
+        return;
+    };
+    record_scriptlets_for_url(page_id, page, &response.url, applied).await;
+}
+
+/// Records Provenance and Audit entries for the scriptlets that applied to
+/// `url`, preferring any scriptlets prepared during intercepted navigation
+/// (redirects, reloads, history, link clicks) over `fallback`.
+async fn record_scriptlets_for_url(
+    page_id: &PageId,
+    page: &OpenPage,
+    url: &str,
+    fallback: Option<crate::interception::AppliedScriptlets>,
+) {
+    let applied = page
+        .owner
+        .interception()
+        .take_pending_scriptlets()
+        .map(|(_, applied)| applied)
+        .or(fallback);
+    let Some(applied) = applied else {
         return;
     };
     if !applied.built_in.is_empty() {
@@ -2661,7 +2814,7 @@ async fn record_page_scriptlets(
                 "action": "page_scriptlets",
                 "page_id": page_id,
                 "session_id": &applied.session_id,
-                "url": &response.url,
+                "url": url,
                 "source": "filter_lists",
                 "invocations": applied.built_in,
             }),
@@ -2677,7 +2830,7 @@ async fn record_page_scriptlets(
                 "action": "page_scriptlets",
                 "page_id": page_id,
                 "session_id": &applied.session_id,
-                "url": &response.url,
+                "url": url,
                 "source": "extra",
                 "configured_by": layer.as_str(),
                 "layer": layer,
@@ -2685,5 +2838,28 @@ async fn record_page_scriptlets(
             }),
         )
         .await;
+        let origin = goodfetch_engine::audit::Origin {
+            actor: goodfetch_protocol::audit::Actor::Engine,
+            surface: None,
+            layer: Some(layer),
+            run_id: Some(page.run.identity.id().clone()),
+        };
+        let _ = page
+            .run
+            .engine
+            .audit()
+            .record(
+                &origin,
+                &goodfetch_protocol::audit::FILTER_LIST_EXTRA_SCRIPTLETS,
+                serde_json::json!({
+                    "page_id": page_id,
+                    "session_id": &applied.session_id,
+                    "url": url,
+                    "layer": layer,
+                    "invocations": applied.extra,
+                }),
+                page.run.identity.clock().timestamp(),
+            )
+            .await;
     }
 }

@@ -71,6 +71,7 @@ fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> Page
         discovery: Mutex::new(None),
         caching: None,
         pending_cache: Mutex::new(None),
+        wall_refetch_domain: Mutex::new(None),
         set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
         blocks: Arc::new(crate::blocks::NoBlocks),
     }

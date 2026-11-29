@@ -577,6 +577,10 @@ pub(super) struct PageState {
     /// Response cache so `page.goto` settles its `requests` reservation at 0
     /// and counts only `cache_hits` (ADR 0046, issue 803).
     navigation_cache_hit: AtomicBool,
+    /// When `Some(domain)`, this page is performing a Wall refetch without
+    /// site data on `domain`: Response cache reads are bypassed and any stored
+    /// entry is tagged `EntryScope::wall_refetch(&domain)` (ADR 0052:123).
+    wall_refetch_domain: Mutex<Option<String>>,
 }
 
 /// A main-frame navigation response waiting for post-load checks (Block
@@ -587,6 +591,7 @@ pub(super) struct PendingCacheStore {
     pub(super) request: goodfetch_engine::response_cache::CacheRequest,
     pub(super) head: goodfetch_engine::response_cache::ResponseHead,
     pub(super) body: bytes::Bytes,
+    pub(super) scope: goodfetch_engine::response_cache::EntryScope,
 }
 
 /// Whether `method` is a safe read-only HTTP method allowed during discovery
@@ -706,13 +711,28 @@ struct ScriptletsState {
     session_id: SessionId,
     /// The layer that set `filter_lists.extra`, when non-empty.
     extra_layer: Option<SettingsLayer>,
-    /// The init-script identifier installed for the previous document, so the
-    /// next navigation removes it before installing its own.
-    installed: Mutex<Option<InitScriptId>>,
+    /// Whether `filter_lists.extra` was supplied by a Client acting for a model.
+    extra_for_model: bool,
+    /// Whether the Daemon has accounts enabled (`accounts::enabled`).
+    accounts_enabled: bool,
+    /// The init-script installed for the current document's host, so a later
+    /// navigation to another host removes it before installing its own, and
+    /// same-host navigations avoid redundant CDP round-trips.
+    installed: Mutex<Option<InstalledScriptlets>>,
+    /// The most recent scriptlets applied for a main-frame navigation, waiting
+    /// to be recorded in Provenance and the Audit log once the document arrives.
+    pending_record: Mutex<Option<(String, AppliedScriptlets)>>,
+}
+
+struct InstalledScriptlets {
+    host: Option<String>,
+    id: InitScriptId,
+    applied: AppliedScriptlets,
 }
 
 /// Filter-list scriptlets installed for an upcoming navigation, to record in
 /// Provenance once the document arrives (ADR 0047).
+#[derive(Clone)]
 pub(crate) struct AppliedScriptlets {
     pub(crate) session_id: SessionId,
     pub(crate) extra_layer: Option<SettingsLayer>,
@@ -814,6 +834,115 @@ impl PageState {
     /// request inline on the reader task (zero tasks spawned, `C5.spawns`).
     pub(super) fn discovery_handles(&self, method: &str, navigation: bool) -> bool {
         lock(&self.discovery).is_some() && (navigation || !is_safe_discovery_method(method))
+    }
+
+    /// Installs matching Filter-list scriptlets for `url` when
+    /// `filter_lists.page_scriptlets` is enabled on this page, replacing any
+    /// prior host's scriptlet while reusing an already-installed scriptlet for
+    /// the same host.
+    pub(super) async fn prepare_page_scriptlets(
+        &self,
+        cdp: &CdpPage,
+        url: &str,
+    ) -> Option<AppliedScriptlets> {
+        let scriptlets = self.scriptlets.as_ref()?;
+        let target_host = url::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(|host| host.to_ascii_lowercase()));
+        if self.lists_off(url) {
+            let previous = lock(&scriptlets.installed).take();
+            if let Some(previous) = previous {
+                cdp.remove_init_script(previous.id).await;
+            }
+            *lock(&scriptlets.pending_record) = None;
+            return None;
+        }
+        if let Some(reused) = lock(&scriptlets.installed)
+            .as_ref()
+            .filter(|installed| installed.host == target_host)
+            .map(|installed| installed.applied.clone())
+        {
+            *lock(&scriptlets.pending_record) = Some((url.to_owned(), reused.clone()));
+            return Some(reused);
+        }
+        let previous = lock(&scriptlets.installed).take();
+        if let Some(previous) = previous {
+            cdp.remove_init_script(previous.id).await;
+        }
+        let lists = self.engine_requests.blocking.lists.as_ref()?;
+        let allow_extra = !scriptlets.extra_for_model
+            && scriptlets.extra_layer.is_some_and(|layer| {
+                crate::clean_up_versions::scriptlets_allowed(layer, scriptlets.accounts_enabled)
+            });
+        let matched = goodfetch_clean_up_rules::cosmetic::PageScriptlets::of(
+            lists,
+            &self.engine_requests.blocking.choices,
+            url,
+            allow_extra,
+        );
+        if matched.is_empty() {
+            *lock(&scriptlets.pending_record) = None;
+            return None;
+        }
+        let mut combined = String::new();
+        if !matched.built_in.is_empty() {
+            combined.push_str(&matched.built_in.script);
+            combined.push('\n');
+        }
+        if !matched.extra.is_empty() {
+            combined.push_str(&matched.extra.script);
+            combined.push('\n');
+        }
+        let source = match target_host
+            .as_deref()
+            .and_then(|host| serde_json::to_string(host).ok())
+        {
+            Some(host_json) => {
+                format!(
+                    "(() => {{ if (location.hostname.toLowerCase() !== {host_json}) return;\n{combined}}})();"
+                )
+            }
+            None => format!("(() => {{\n{combined}}})();"),
+        };
+        match cdp
+            .add_init_script(source, "filter_lists.page_scriptlets")
+            .await
+        {
+            Ok(id) => {
+                let applied = AppliedScriptlets {
+                    session_id: scriptlets.session_id.clone(),
+                    extra_layer: scriptlets.extra_layer,
+                    built_in: matched.built_in.invocations,
+                    extra: matched.extra.invocations,
+                };
+                *lock(&scriptlets.installed) = Some(InstalledScriptlets {
+                    host: target_host,
+                    id,
+                    applied: applied.clone(),
+                });
+                *lock(&scriptlets.pending_record) = Some((url.to_owned(), applied.clone()));
+                Some(applied)
+            }
+            Err(failure) => {
+                tracing::debug!(
+                    %failure,
+                    "the page went before its Filter-list scriptlets were installed"
+                );
+                None
+            }
+        }
+    }
+
+    /// Takes the most recently prepared scriptlets waiting for Provenance /
+    /// Audit recording.
+    pub(super) fn take_pending_scriptlets(&self) -> Option<(String, AppliedScriptlets)> {
+        let scriptlets = self.scriptlets.as_ref()?;
+        lock(&scriptlets.pending_record).take()
+    }
+
+    /// The registrable domain of an active Wall refetch on this page, if any.
+    pub(super) fn wall_refetch_domain(&self) -> Option<String> {
+        lock(&self.wall_refetch_domain).clone()
     }
 }
 
@@ -1111,10 +1240,19 @@ impl Interception {
         if page_scriptlets {
             Self::warn_of_page_scriptlets(session, run).await;
         }
+        let exposed =
+            resolved.is_some_and(goodfetch_engine::settings::Resolved::on_an_exposed_daemon);
+        let accounts_enabled = goodfetch_engine::accounts::enabled(resolved, exposed);
+        let extra_for_model = resolved
+            .and_then(|r| r.effective(&goodfetch_protocol::settings::FILTER_LISTS_EXTRA))
+            .is_some_and(|effective| effective.for_model);
         let scriptlets = page_scriptlets.then(|| ScriptletsState {
             session_id: session.id.clone(),
             extra_layer,
+            extra_for_model,
+            accounts_enabled,
             installed: Mutex::new(None),
+            pending_record: Mutex::new(None),
         });
         let (state, lookups) = self.page_state(
             session,
@@ -1242,6 +1380,7 @@ impl Interception {
             discovery: Mutex::new(None),
             caching: session.caching.clone(),
             pending_cache: Mutex::new(None),
+            wall_refetch_domain: Mutex::new(None),
             set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
             blocks: self.shared.blocks(),
             navigation_cache_hit: AtomicBool::new(false),
@@ -1400,6 +1539,7 @@ impl Interception {
                         discovery: Mutex::new(None),
                         caching: session.caching.clone(),
                         pending_cache: Mutex::new(None),
+                        wall_refetch_domain: Mutex::new(None),
                         set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
                         blocks: shared.blocks(),
                         navigation_cache_hit: AtomicBool::new(false),
@@ -1668,9 +1808,37 @@ impl PageInterception {
                 pending.head.headers.push(("set-cookie".to_owned(), value));
             }
             caching
-                .store(&pending.request, &pending.head, pending.body)
+                .store_scoped(
+                    &pending.request,
+                    &pending.head,
+                    pending.body,
+                    &pending.scope,
+                )
                 .await;
         }
+    }
+
+    /// Marks the pending main-frame navigation cache entry as fetched under
+    /// `wall.domains` for `domain` (ADR 0052:123), preserving a stricter
+    /// `wall_refetch` tag if already set.
+    pub(crate) fn tag_pending_cache_wall(&self, domain: &str) {
+        if let Some(state) = self.held()
+            && let Some(pending) = lock(&state.pending_cache).as_mut()
+            && !pending.scope.wall_refetch
+        {
+            pending.scope = goodfetch_engine::response_cache::EntryScope::wall(domain);
+        }
+    }
+
+    /// Bypasses Response cache reads and tags stored responses as
+    /// `EntryScope::wall_refetch(domain)` for the lifetime of the returned
+    /// guard (ADR 0052:123).
+    pub(crate) fn wall_refetch(&self, domain: &str) -> WallRefetchGuard {
+        let state = self.held().cloned();
+        if let Some(state) = &state {
+            *lock(&state.wall_refetch_domain) = Some(domain.to_owned());
+        }
+        WallRefetchGuard(state)
     }
 
     /// Drops any main-frame navigation response held in memory when Block
@@ -1708,80 +1876,25 @@ impl PageInterception {
         self.held()?.cosmetic.clone()
     }
 
-    /// When `filter_lists.page_scriptlets` is enabled on this page, replaces
-    /// any scriptlet installed for a prior navigation with the `+js(...)`
-    /// scriptlets matching `url` (ADR 0047). Runs before `Page.navigate` so
-    /// Chromium's renderer answers `Page.addScriptToEvaluateOnNewDocument`
-    /// without blocking on an in-flight navigation.
+    /// When `filter_lists.page_scriptlets` is enabled on this page, installs
+    /// the `+js(...)` scriptlets matching `url` (ADR 0047), replacing any
+    /// prior host's scriptlet. Called before `Page.navigate` and on every
+    /// intercepted main-frame navigation (redirects, reloads, back/forward,
+    /// and link clicks) so cross-host navigations evaluate the target host's
+    /// scriptlets.
     pub(crate) async fn prepare_page_scriptlets(
         &self,
         cdp: &CdpPage,
         url: &str,
     ) -> Option<AppliedScriptlets> {
         let state = self.held()?;
-        let scriptlets = state.scriptlets.as_ref()?;
-        let previous = lock(&scriptlets.installed).take();
-        if let Some(previous) = previous {
-            cdp.remove_init_script(previous).await;
-        }
-        if state.lists_off(url) {
-            return None;
-        }
-        let lists = state.engine_requests.blocking.lists.as_ref()?;
-        let allow_extra = scriptlets
-            .extra_layer
-            .is_some_and(crate::clean_up_versions::scriptlets_allowed);
-        let matched = goodfetch_clean_up_rules::cosmetic::PageScriptlets::of(
-            lists,
-            &state.engine_requests.blocking.choices,
-            url,
-            allow_extra,
-        );
-        if matched.is_empty() {
-            return None;
-        }
-        let mut combined = String::new();
-        if !matched.built_in.is_empty() {
-            combined.push_str(&matched.built_in.script);
-            combined.push('\n');
-        }
-        if !matched.extra.is_empty() {
-            combined.push_str(&matched.extra.script);
-            combined.push('\n');
-        }
-        let source = match url::Url::parse(url)
-            .ok()
-            .and_then(|parsed| parsed.host_str().map(str::to_owned))
-            .and_then(|host| serde_json::to_string(&host).ok())
-        {
-            Some(host_json) => {
-                format!(
-                    "(() => {{ if (location.hostname !== {host_json}) return;\n{combined}}})();"
-                )
-            }
-            None => format!("(() => {{\n{combined}}})();"),
-        };
-        match cdp
-            .add_init_script(source, "filter_lists.page_scriptlets")
-            .await
-        {
-            Ok(id) => {
-                *lock(&scriptlets.installed) = Some(id);
-                Some(AppliedScriptlets {
-                    session_id: scriptlets.session_id.clone(),
-                    extra_layer: scriptlets.extra_layer,
-                    built_in: matched.built_in.invocations,
-                    extra: matched.extra.invocations,
-                })
-            }
-            Err(failure) => {
-                tracing::debug!(
-                    %failure,
-                    "the page went before its Filter-list scriptlets were installed"
-                );
-                None
-            }
-        }
+        state.prepare_page_scriptlets(cdp, url).await
+    }
+
+    /// Takes the scriptlets most recently applied by interception or
+    /// navigation preparation, together with the URL they matched.
+    pub(crate) fn take_pending_scriptlets(&self) -> Option<(String, AppliedScriptlets)> {
+        self.held()?.take_pending_scriptlets()
     }
 
     /// Steps 3 to 8 of its page's pipeline, for a request the engine sends
@@ -1918,6 +2031,18 @@ impl PageInterception {
             state.routes.replace_request();
             lock(&state.failure).take();
             state.navigation.ended();
+        }
+    }
+}
+
+/// Clears the page's active Wall refetch cache-bypass flag when dropped
+/// (ADR 0052:123).
+pub(crate) struct WallRefetchGuard(Option<Arc<PageState>>);
+
+impl Drop for WallRefetchGuard {
+    fn drop(&mut self) {
+        if let Some(state) = &self.0 {
+            *lock(&state.wall_refetch_domain) = None;
         }
     }
 }

@@ -11,6 +11,7 @@
     reason = "a page's walls' one lock guards one read or write, never held across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
 )]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -168,6 +169,63 @@ impl Walls {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Page> {
         self.0.page.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Specific cookies and `localStorage` entries created or changed by a consent
+/// acceptance, so `session.save_identity` can drop only consent state for
+/// unapproved domains while keeping login cookies and other session state
+/// (ADR 0048; ticket #2380).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ConsentAcceptedItems {
+    /// `(normalized_domain, path, name)` of cookies set during acceptance.
+    pub(crate) cookies: BTreeSet<(String, String, String)>,
+    /// `(origin, key)` of `localStorage` items set during acceptance.
+    pub(crate) storage: BTreeSet<(String, String)>,
+}
+
+impl ConsentAcceptedItems {
+    /// Whether no cookies or `localStorage` entries were recorded.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cookies.is_empty() && self.storage.is_empty()
+    }
+
+    /// Merges `other`'s consent-set items into `self`.
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.cookies.extend(other.cookies);
+        self.storage.extend(other.storage);
+    }
+}
+
+/// Per-Session record of consent-set cookies and `localStorage` entries, keyed
+/// by registrable domain (ADR 0048; ticket #2380).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ConsentAcceptedState {
+    by_domain: BTreeMap<String, ConsentAcceptedItems>,
+}
+
+impl ConsentAcceptedState {
+    /// Records `items` set by a consent acceptance on registrable `domain`.
+    pub(crate) fn record(&mut self, domain: &str, items: ConsentAcceptedItems) {
+        if items.is_empty() {
+            return;
+        }
+        self.by_domain
+            .entry(domain.to_ascii_lowercase())
+            .or_default()
+            .extend(items);
+    }
+
+    /// Whether no domain has recorded consent-set items.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_domain.is_empty()
+    }
+
+    /// Iterates `(registrable_domain, items)` pairs.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &ConsentAcceptedItems)> {
+        self.by_domain
+            .iter()
+            .map(|(domain, items)| (domain.as_str(), items))
     }
 }
 

@@ -541,6 +541,13 @@ pub const CONSENT_WALL_ACCEPTED: SharedTypeValue = kind(
     "A consent wall was accepted under an explicit `consent.domains` approval (ADR 0048), naming the domain and the settings layer that approved it.",
 );
 
+/// Extra Filter-list scriptlets from `filter_lists.extra` ran on a page
+/// (ADR 0047; ticket #2377).
+pub const FILTER_LIST_EXTRA_SCRIPTLETS: SharedTypeValue = kind(
+    "filter_list_extra_scriptlets",
+    "Extra Filter-list scriptlets from `filter_lists.extra` ran on a page, recorded under the configuration layer that set the list rather than as the engine's own acceptance (ADR 0047).",
+);
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -576,5 +583,6 @@ pub const ENTRIES: Entries = Entries {
         RUN_ROLLED_BACK,
         HUMAN_PAUSE_ENDED,
         CONSENT_WALL_ACCEPTED,
+        FILTER_LIST_EXTRA_SCRIPTLETS,
     ],
 };

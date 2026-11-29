@@ -120,6 +120,9 @@ pub(crate) struct RequestPart {
     /// (ADRs 0006, 0146; ticket #747). Reset when a pooled page is handed to a
     /// new request and dropped when the page closes.
     pub(crate) recovery: PageRecovery,
+    /// Pending `wall.on_wall: ask` Human pause left by Wall detection for the
+    /// page call to raise (ADR 0052; ticket #757).
+    pub(crate) wall_ask: crate::wall_state::WallAskSlot,
 }
 
 /// Per-page lost-login recovery attempt count and re-entrancy lock, owned by
@@ -194,6 +197,7 @@ impl RequestPart {
         self.init_scripts.replace_request();
         self.interception.replace_request();
         self.recovery.reset();
+        self.wall_ask.clear();
     }
 }
 
@@ -320,6 +324,17 @@ impl PageOwner {
     /// Its Run's identity that starts tasks on it, which its end waits for.
     pub(crate) fn tasks(&self) -> &RunIdentity {
         &self.parts.tasks
+    }
+
+    /// Records a pending `wall.on_wall: ask` Human pause on this Page.
+    pub(crate) fn put_wall_ask(&self, ask: crate::wall_state::WallAsk) {
+        self.parts.request.wall_ask.put(ask);
+    }
+
+    /// Takes any pending `wall.on_wall: ask` Human pause left by Wall
+    /// detection.
+    pub(crate) fn take_wall_ask(&self) -> Option<crate::wall_state::WallAsk> {
+        self.parts.request.wall_ask.take()
     }
 
     /// The reads of a call of the Page API on the page `cdp` drives,

@@ -557,6 +557,10 @@ covers = ["story:5-98", "operation:locator.click"]
 id = "live-hiding-off-leaves-the-page-as-served-and-always-hides"
 covers = ["story:5-98", "setting:live_view.hiding"]
 
+[[capability.case]]
+id = "paywall-overlay-paid-section-and-short-preview-follow-wall-domains"
+covers = ["story:5-102", "setting:wall.domains"]
+
 [[capability]]
 name = "clean_up.consent"
 

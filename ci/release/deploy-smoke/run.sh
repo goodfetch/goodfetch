@@ -3,18 +3,19 @@
 # `foxhound`) against the local Proving ground under ADR 0043's outbound deny
 # (ADRs 0049, 0061, 0069, 0076 and 0094; issue 206).
 #
-# Required deployment targets (all five of ADR 0049 minus Cloud Run #209 run for
-# both Products; any skipped or failed target fails the job):
-#   1. compose  Docker Compose with each Product's OCI image
-#   2. kind     kind cluster installing each Product's Helm chart + drain on pod delete
-#   3. systemd  systemd system unit running each Product executable's `daemon run`
-#   4. lambda   AWS Lambda container image under AWS Runtime Interface Emulator
-#   5. edge     TypeScript SDK across edge runtimes against local Daemon / Proving ground
-# Optional opt-in targets: `cloud-run`, `browser-host`.
+# Required deployment targets (all seven of ADR 0049 + issue 206's 2026-10-17
+# amendment run for both Products; any skipped or failed target fails the job):
+#   1. compose      Docker Compose with each Product's OCI image
+#   2. kind         kind cluster installing each Product's Helm chart + drain on pod delete
+#   3. systemd      systemd system unit running each Product executable's `daemon run`
+#   4. lambda       AWS Lambda container image under AWS Runtime Interface Emulator
+#   5. edge         TypeScript SDK across edge runtimes against local Daemon / Proving ground
+#   6. cloud-run    Cloud Run contract (PORT, plain HTTP behind TLS-terminating proxy, K_SERVICE, SIGTERM -> SIGKILL 10s)
+#   7. browser-host Browser host (`browser-host --listen`) readiness + clean shutdown
 #
 # Usage:
 #   ci/release/deploy-smoke/run.sh [--junit <path>] [--products collie,foxhound]
-#                                  [--targets compose,kind,systemd,lambda,edge]
+#                                  [--targets compose,kind,systemd,lambda,edge,cloud-run,browser-host]
 #                                  [--runner <executable>]
 set -euo pipefail
 
@@ -23,7 +24,7 @@ cd "$root"
 
 junit_out="target/junit/deploy-smoke.xml"
 products_csv="collie,foxhound"
-targets_csv="compose,kind,systemd,lambda,edge"
+targets_csv="compose,kind,systemd,lambda,edge,cloud-run,browser-host"
 custom_runner=""
 
 while [[ $# -gt 0 ]]; do
@@ -76,8 +77,8 @@ start_proving_ground() {
 IFS=',' read -r -a products <<<"$products_csv"
 IFS=',' read -r -a targets <<<"$targets_csv"
 
-# All five targets of issue 206 must be present; omitting any fails the job.
-required_targets=(compose kind systemd lambda edge)
+# All seven targets of issue 206 must be present; omitting any fails the job.
+required_targets=(compose kind systemd lambda edge cloud-run browser-host)
 
 run_compose() {
   local product=$1
@@ -185,20 +186,54 @@ run_edge() {
 
 run_cloud_run() {
   local product=$1
-  # Opt-in Cloud Run contract check (ADR 0076 / issue 209): PORT, K_SERVICE,
-  # SIGTERM followed by SIGKILL after 10s.
+  # Cloud Run contract check (ADR 0049, ADR 0076; issue 206 amendment):
+  # PORT, plain HTTP behind a TLS-terminating proxy (`daemon.tls.upstream`),
+  # K_SERVICE, `/livez` readiness, and SIGTERM followed by SIGKILL after 10s.
   command -v docker >/dev/null 2>&1 || return 77
   local image="goodfetch/${product}:deploy-smoke"
   docker image inspect "$image" >/dev/null 2>&1 || return 77
+  start_proving_ground
+  local version major
+  version=$(awk -F'"' '/^version = / {print $2; exit}' "$root/Cargo.toml")
+  major="${version%%.*}"
+  local policy="$scratch/cloud-run-${product}-policy.toml"
+  cat >"$policy" <<EOF
+version = "0.1"
+
+[settings.daemon]
+address = "0.0.0.0:8080"
+
+[settings.daemon.tls]
+upstream = true
+
+[settings.ops]
+address = "0.0.0.0:8081"
+EOF
   local k_service="goodfetch-${product}-smoke"
   local k_revision="goodfetch-${product}-smoke-00001"
   local cid
   cid=$(docker run -d \
+    -p 127.0.0.1::8081 \
+    -v "${policy}:/home/goodfetch/.goodfetch/v${major}/operator-policy.toml:ro" \
     -e PORT=8080 \
     -e "K_SERVICE=${k_service}" \
     -e "K_REVISION=${k_revision}" \
+    -e "GOODFETCH_DAEMON_ADDRESS=0.0.0.0:8080" \
+    -e "GOODFETCH_OPS_ADDRESS=0.0.0.0:8081" \
+    -e "GOODFETCH_PROVING_GROUND_URL=${pg_url}" \
     "$image" daemon run)
   trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' RETURN
+  local ops_port
+  ops_port=$(docker port "$cid" 8081/tcp | head -n 1)
+  local ready=0
+  for _ in $(seq 40); do
+    if curl -fsS -H "X-Forwarded-Proto: https" "http://${ops_port}/livez" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.25
+  done
+  [[ $ready -eq 1 ]]
   docker stop --signal SIGTERM --time 10 "$cid" >/dev/null
   local exit_code
   exit_code=$(docker inspect -f '{{.State.ExitCode}}' "$cid")
@@ -209,7 +244,26 @@ run_browser_host() {
   local product=$1
   local exe="$root/target/x86_64-unknown-linux-gnu/ci/goodfetch-${product}"
   [[ -x "$exe" ]] || return 77
-  "$exe" --version >/dev/null
+  local token_file="$scratch/browser-host-${product}.token"
+  printf 'deploy-smoke-token-%s\n' "$product" >"$token_file"
+  chmod 600 "$token_file"
+  local ready_json="$scratch/browser-host-${product}.json"
+  local bh_log="$scratch/browser-host-${product}.log"
+  "$exe" browser-host --listen ws://127.0.0.1:0 --token-file "$token_file" \
+    >"$ready_json" 2>"$bh_log" &
+  local bh_pid=$!
+  trap 'kill "'"$bh_pid"'" 2>/dev/null || true; wait "'"$bh_pid"'" 2>/dev/null || true' RETURN
+  local listening=0
+  for _ in $(seq 40); do
+    if [[ -s "$ready_json" ]] && jq -e '.address | type == "string" and length > 0' "$ready_json" >/dev/null 2>&1; then
+      listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [[ $listening -eq 1 ]]
+  kill -TERM "$bh_pid" 2>/dev/null || true
+  wait "$bh_pid" 2>/dev/null || true
 }
 
 run_target() {

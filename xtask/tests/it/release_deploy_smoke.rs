@@ -48,11 +48,19 @@ fn deploy_smoke_covers_all_targets_for_both_products_and_fails_on_skip_or_failur
     );
     let xml = std::fs::read_to_string(&pass_junit).expect("read JUnit XML");
     assert!(
-        xml.contains(r#"tests="10" failures="0" skipped="0""#),
+        xml.contains(r#"tests="14" failures="0" skipped="0""#),
         "{xml}"
     );
     for product in ["collie", "foxhound"] {
-        for target in ["compose", "kind", "systemd", "lambda", "edge"] {
+        for target in [
+            "compose",
+            "kind",
+            "systemd",
+            "lambda",
+            "edge",
+            "cloud-run",
+            "browser-host",
+        ] {
             assert!(
                 xml.contains(&format!(
                     r#"classname="deploy-smoke.{product}" name="{target}""#
@@ -86,24 +94,29 @@ fn deploy_smoke_covers_all_targets_for_both_products_and_fails_on_skip_or_failur
         "{skip_xml}"
     );
 
-    // 3. Omitting a required target from `--targets` also fails the job.
-    let omitted_junit = workspace.path().join("omitted.xml");
-    let omitted = Command::new("bash")
-        .arg(&script)
-        .args([
-            "--junit",
-            &omitted_junit.to_string_lossy(),
-            "--targets",
-            "compose,kind,systemd,lambda",
-            "--runner",
-            &pass_runner.to_string_lossy(),
-        ])
-        .output()
-        .expect("run deploy-smoke omitted");
-    assert!(
-        !omitted.status.success(),
-        "omitting a required target must fail the job"
-    );
+    // 3. Omitting any required target (including `cloud-run` or `browser-host`) fails the job.
+    for omitted_csv in [
+        "compose,kind,systemd,lambda,edge,cloud-run",
+        "compose,kind,systemd,lambda,edge,browser-host",
+    ] {
+        let omitted_junit = workspace.path().join("omitted.xml");
+        let omitted = Command::new("bash")
+            .arg(&script)
+            .args([
+                "--junit",
+                &omitted_junit.to_string_lossy(),
+                "--targets",
+                omitted_csv,
+                "--runner",
+                &pass_runner.to_string_lossy(),
+            ])
+            .output()
+            .expect("run deploy-smoke omitted");
+        assert!(
+            !omitted.status.success(),
+            "omitting a required target ({omitted_csv}) must fail the job"
+        );
+    }
 
     // 4. A failed target on Foxhound fails the job.
     let fail_runner = workspace.path().join("fail.sh");
@@ -164,8 +177,12 @@ fn release_suite_wires_deploy_smoke_under_deny_and_covers_cloud_run_and_browser_
         "edge-runtime.test.ts",
         "PORT=8080",
         "K_SERVICE=",
+        "daemon.tls.upstream",
+        "/livez",
         "SIGTERM",
         "--time 10",
+        "browser-host --listen",
+        "--token-file",
         "run_browser_host",
     ] {
         assert!(

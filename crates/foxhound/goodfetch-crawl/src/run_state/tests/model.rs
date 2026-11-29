@@ -1618,6 +1618,7 @@ impl Subject {
             touch_visited: false,
             claim_judgement: None,
             discovered_feeds: None,
+            warc_files: Vec::new(),
             ending,
         };
         let stored = crawl.stored();
@@ -2012,6 +2013,7 @@ fn a_work_item_readmitted_before_its_failed_attempt_settles_stays_pending() {
         touch_visited: false,
         claim_judgement: None,
         discovered_feeds: None,
+        warc_files: Vec::new(),
         ending: Ending::End {
             work_item: leased.crawl_request.id.clone(),
             lease_epoch: leased.lease_epoch,

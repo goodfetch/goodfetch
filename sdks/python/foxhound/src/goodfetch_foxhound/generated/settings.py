@@ -3114,6 +3114,34 @@ class ConnectionWallSettings(TypedDict):
     """
 
 
+class ConnectionWarcSettings(TypedDict):
+    """The `warc` settings of `FoxhoundSettings`."""
+
+    compression: NotRequired[Literal["gzip", "none"]]
+    """Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.
+
+    `warc.compression`.
+    """
+
+    content: NotRequired[Literal["all", "documents"]]
+    """Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.
+
+    `warc.content`.
+    """
+
+    enabled: NotRequired[bool]
+    """Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.
+
+    `warc.enabled`.
+    """
+
+    max_file_size: NotRequired[int]
+    """The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.
+
+    `warc.max_file_size`.
+    """
+
+
 class FoxhoundSettings(TypedDict):
     """The settings of a Foxhound Connection, Collie's and Foxhound's, which every Run it starts inherits (ADR 0083).
 
@@ -3232,6 +3260,8 @@ class FoxhoundSettings(TypedDict):
     tls: NotRequired[ConnectionTlsSettings]
 
     wall: NotRequired[ConnectionWallSettings]
+
+    warc: NotRequired[ConnectionWarcSettings]
 
 
 class RunAdmissionSettings(TypedDict):
@@ -5280,6 +5310,34 @@ class RunWallSettings(TypedDict):
     """
 
 
+class RunWarcSettings(TypedDict):
+    """The `warc` settings of `CrawlSettings`."""
+
+    compression: NotRequired[Literal["gzip", "none"]]
+    """Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.
+
+    `warc.compression`.
+    """
+
+    content: NotRequired[Literal["all", "documents"]]
+    """Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.
+
+    `warc.content`.
+    """
+
+    enabled: NotRequired[bool]
+    """Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.
+
+    `warc.enabled`.
+    """
+
+    max_file_size: NotRequired[int]
+    """The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.
+
+    `warc.max_file_size`.
+    """
+
+
 class CrawlSettings(TypedDict):
     """The settings starting a crawl takes, Collie's and Foxhound's, which its Labels and requests inherit (ADRs 0083 and 0093).
 
@@ -5396,6 +5454,8 @@ class CrawlSettings(TypedDict):
     tls: NotRequired[RunTlsSettings]
 
     wall: NotRequired[RunWallSettings]
+
+    warc: NotRequired[RunWarcSettings]
 
 
 class LabelContentSettings(TypedDict):

@@ -21,8 +21,8 @@ use serde::Deserialize;
 use super::entry::{Carriers, Entry, unreadable};
 use super::files::{self, Kind, Status};
 
-const INTEGRATIONS: &str = "integrations";
-const MANIFEST: &str = "integration.toml";
+pub(crate) const INTEGRATIONS: &str = "integrations";
+pub(crate) const MANIFEST: &str = "integration.toml";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

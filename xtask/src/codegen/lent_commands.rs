@@ -21,7 +21,7 @@ use serde::Deserialize;
 
 use super::cdp::PROTOCOL;
 
-const TABLE: &str = "crates/goodfetch-page/src/lending/command_table.json";
+pub(super) const TABLE: &str = "crates/goodfetch-page/src/lending/command_table.json";
 const DOC: &str = "docs/lent-page-commands.md";
 
 #[derive(Deserialize)]

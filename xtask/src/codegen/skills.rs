@@ -44,7 +44,7 @@ use crate::products::{self, Product};
 use crate::{product_version, tree, wording};
 
 /// The folder of the skills' sources.
-const SOURCES: &str = "skills";
+pub(super) const SOURCES: &str = "skills";
 /// The folder, in [`SOURCES`], of Foxhound's own topics.
 const FOXHOUND_TOPICS: &str = "foxhound";
 /// The file that makes a folder a skill.

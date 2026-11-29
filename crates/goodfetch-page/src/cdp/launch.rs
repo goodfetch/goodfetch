@@ -52,9 +52,10 @@ use goodfetch_protocol::browser_cache::{
     BROWSER_EXECUTABLE_PATH, BROWSER_NOT_INSTALLED, BrowserNotInstalledDetails, MissingBrowser,
     READ_ONLY,
 };
+#[cfg(target_os = "linux")]
+use goodfetch_protocol::page::BROWSER_HEADLESS;
 use goodfetch_protocol::page::{
-    BROWSER_HEADLESS, BROWSER_HEADLESS_SHELL, BROWSER_LAUNCH_FAILED, BrowserExit,
-    BrowserLaunchFailedDetails,
+    BROWSER_HEADLESS_SHELL, BROWSER_LAUNCH_FAILED, BrowserExit, BrowserLaunchFailedDetails,
 };
 use goodfetch_protocol::security::{SECURITY_BROWSER_SANDBOX, SECURITY_RAW_CDP_EGRESS_PROXY};
 use goodfetch_protocol::settings::{

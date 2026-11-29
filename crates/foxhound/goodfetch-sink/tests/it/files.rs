@@ -8,9 +8,12 @@
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "container test helper spawns podman/docker and polls loopback TCP on the real clock"
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "container test helper spawns podman/docker and polls loopback TCP on the real clock"
+    )
 )]
 #![expect(
     clippy::disallowed_types,
@@ -19,22 +22,32 @@
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
+#[cfg(target_os = "linux")]
 use std::net::TcpStream;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use flate2::read::GzDecoder;
+#[cfg(target_os = "linux")]
 use futures_util::TryStreamExt as _;
 use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::foxhound::export::{ExportCompression, ExportFormat};
 use goodfetch_sink::{
     Driver, Failure, FailureKind, FileDestination, FileProbe, FilesConfig, FilesSink,
-    GuaranteeClass, ObjectStoreBackend, ObjectStoreDestination, PutOutcome, RunCopy, Status,
+    GuaranteeClass, PutOutcome, RunCopy, Status,
 };
+#[cfg(target_os = "linux")]
+use goodfetch_sink::{ObjectStoreBackend, ObjectStoreDestination};
+#[cfg(target_os = "linux")]
 use goodfetch_test_support::unicode_record;
+#[cfg(target_os = "linux")]
 use object_store::ObjectStoreExt as _;
 use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
 use tempfile::TempDir;
 
 use crate::run_files::{commit, copy, items, run_file};

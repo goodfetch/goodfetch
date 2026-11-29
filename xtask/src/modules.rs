@@ -168,7 +168,41 @@ impl Level {
         roots: &[Source],
         findings: &mut Vec<Finding>,
     ) {
-        walled_crates(name, crates, &self.modules, roots, findings);
+        for (walled, allowed) in crates {
+            let message = format!(
+                "{MODULES_FILE}'s [crates] lets only {} name `{walled}`",
+                allowed.join(", ")
+            );
+            for (module, files) in &self.modules {
+                let names = files.iter().any(|(source, _)| {
+                    non_test_items(&source.syntax.items).any(|item| names_crate(item, walled))
+                });
+                if names && !allowed.contains(module) {
+                    findings.push(Finding::new(
+                        "forbidden-crate",
+                        format!("{name}/{module}->{walled}"),
+                        message.clone(),
+                    ));
+                }
+            }
+            for source in roots {
+                let names = non_test_items(&source.syntax.items)
+                    .filter(|item| !matches!(item, syn::Item::Mod(_)))
+                    .any(|item| names_crate(item, walled));
+                if names {
+                    let file = source
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    findings.push(Finding::new(
+                        "forbidden-crate",
+                        format!("{name}/{file}->{walled}"),
+                        message.clone(),
+                    ));
+                }
+            }
+        }
     }
 
     /// Checks a crate's top-level modules against its `modules.toml` rules.
@@ -387,53 +421,6 @@ fn top_level(
         roots.push(source);
     }
     Ok((top_level, roots))
-}
-
-/// ADR 0146's boundary: a crate `crates` names is named by the top-level
-/// modules it lists alone, never by another module's non-test code nor by a
-/// root's items other than its module declarations.
-fn walled_crates(
-    name: &str,
-    crates: &BTreeMap<String, Vec<String>>,
-    modules: &BTreeMap<String, Vec<(Source, usize)>>,
-    roots: &[Source],
-    findings: &mut Vec<Finding>,
-) {
-    for (walled, allowed) in crates {
-        let message = format!(
-            "{MODULES_FILE}'s [crates] lets only {} name `{walled}`",
-            allowed.join(", ")
-        );
-        for (module, files) in modules {
-            let names = files.iter().any(|(source, _)| {
-                non_test_items(&source.syntax.items).any(|item| names_crate(item, walled))
-            });
-            if names && !allowed.contains(module) {
-                findings.push(Finding::new(
-                    "forbidden-crate",
-                    format!("{name}/{module}->{walled}"),
-                    message.clone(),
-                ));
-            }
-        }
-        for source in roots {
-            let names = non_test_items(&source.syntax.items)
-                .filter(|item| !matches!(item, syn::Item::Mod(_)))
-                .any(|item| names_crate(item, walled));
-            if names {
-                let file = source
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                findings.push(Finding::new(
-                    "forbidden-crate",
-                    format!("{name}/{file}->{walled}"),
-                    message.clone(),
-                ));
-            }
-        }
-    }
 }
 
 /// Whether an item's non-test code, macro invocations' included, names the

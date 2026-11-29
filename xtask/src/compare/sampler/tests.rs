@@ -78,8 +78,9 @@ fn held_tree(executable_pages: bool) -> Sample {
     for _ in 0..2 * HELD_BYTES / block.len() as u64 {
         input.write_all(&block).unwrap();
     }
-    let sampler = Sampler::for_process(std::time::Instant::now(), shell.id(), executable_pages);
+    let sampler = Sampler::start(std::time::Instant::now(), executable_pages);
 
+    sampler.follow(shell.id());
     std::thread::sleep(std::time::Duration::from_millis(
         4 * super::INTERVAL_MILLISECONDS,
     ));
@@ -247,6 +248,40 @@ fn an_exited_process_not_yet_waited_for_gives_no_sample() {
     child.wait().unwrap();
 
     assert_eq!(taken, Some(0));
+}
+
+/// Following a new process switches the sampler onto it, as a trial does
+/// when a killed tool resumes under a fresh pid.
+#[cfg(target_os = "linux")]
+#[test]
+fn follow_switches_to_a_resumed_process() {
+    let mut exited = std::process::Command::new("true").spawn().unwrap();
+    let gone_pid = exited.id();
+    exited.wait().unwrap();
+
+    let sampler = Sampler::start(std::time::Instant::now(), false);
+    sampler.follow(gone_pid);
+    std::thread::sleep(std::time::Duration::from_millis(
+        2 * super::INTERVAL_MILLISECONDS,
+    ));
+
+    let mut resumed = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    sampler.follow(resumed.id());
+    std::thread::sleep(std::time::Duration::from_millis(
+        4 * super::INTERVAL_MILLISECONDS,
+    ));
+
+    let taken = sampler.finish().unwrap();
+    resumed.kill().unwrap();
+    resumed.wait().unwrap();
+
+    assert!(
+        taken.last().is_some_and(|sample| sample.resident_bytes > 0),
+        "{taken:?}"
+    );
 }
 
 /// A shell that spends a few tenths of a second in a subshell it waits

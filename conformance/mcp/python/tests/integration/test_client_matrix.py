@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tomllib
 from pathlib import Path
@@ -72,6 +73,7 @@ def _target_for(proving_ground: ProvingGround) -> ProvingGroundTarget:
     )
 
 
+@pytest.mark.covers("story:11-233")
 @pytest.mark.parametrize(("transport", "revision"), PYTHON_CELLS)
 def test_python_mcp_matrix_cell(
     test_env: TestEnv,
@@ -80,6 +82,12 @@ def test_python_mcp_matrix_cell(
     revision: McpRevision,
 ) -> None:
     """Every Python client matrix cell passes against `goodfetch-collie mcp`."""
+    # ADR 0070 (#1369): Pre-merge runs the newest revision on TS v2 only; Release
+    # runs every cell on Linux and the stdio cells on every OS.
+    if os.environ.get("GOODFETCH_TEST_SUITE") == "pre-merge":
+        return
+    if sys.platform != "linux" and transport != "stdio":
+        return
     cell = MatrixCell(client="python", transport=transport, revision=revision)
     target = _target_for(proving_ground)
     collie = test_env.tools.path(Tool.COLLIE)
@@ -131,6 +139,7 @@ def test_python_mcp_matrix_foxhound(
     assert "Goodfetch Foxhound" in result.docs_preview
 
 
+@pytest.mark.covers("story:11-233")
 def test_python_mcp_negotiation_edge_cases(test_env: TestEnv) -> None:
     """Verify unsupported older, unknown newer, and 2026-07-28 missing/stale `_meta`."""
     collie = test_env.tools.path(Tool.COLLIE)

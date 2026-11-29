@@ -3835,3 +3835,127 @@ fn code_mode_flag_adds_code_mode_run_and_trims_declarations_to_profile() {
     assert!(!code_decls.contains("page.lend"));
     assert!(!code_decls.contains("plugin.add"));
 }
+
+async fn make_negotiation_server(tasks: &TaskTracker) -> McpServer {
+    let (mcp_engine_side, fake_engine_side) = tokio::io::duplex(64 * 1024);
+    tasks.spawn(hello_only_engine(fake_engine_side));
+    let (link, _hello) = EngineLink::connect(
+        mcp_engine_side,
+        EngineLinkConfig {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            token: None,
+            live_view_base_url: None,
+        },
+    )
+    .await
+    .expect("engine link hello succeeded");
+    McpServer::new(
+        ServerOptions {
+            product: Product::Collie,
+            version: "0.1.0".to_owned(),
+            profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
+            resources: crate::resources::ResourceStore::default(),
+        },
+        link,
+    )
+}
+
+/// Covers: story:11-233
+#[test]
+fn four_mcp_revisions_and_negotiation_in_memory() {
+    use rmcp::ServerHandler as _;
+
+    let supported: Vec<&str> = crate::revisions::SUPPORTED
+        .iter()
+        .map(rmcp::model::ProtocolVersion::as_str)
+        .collect();
+    assert_eq!(
+        supported,
+        vec!["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
+    );
+
+    let rt = test_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+
+        let server = make_negotiation_server(&tasks).await;
+        assert_eq!(
+            server.supported_protocol_versions().as_ref(),
+            crate::revisions::SUPPORTED
+        );
+        server.shutdown().await;
+
+        // Older unsupported (`2024-11-05`) and unknown newer (`2099-01-01`)
+        // `initialize` requests both receive `DEFAULT_HANDSHAKE_VERSION` (`2025-11-25`).
+        for requested in ["2024-11-05", "2099-01-01"] {
+            let server = make_negotiation_server(&tasks).await;
+            let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+            let (server_read, mut client_write) = tokio::io::duplex(64 * 1024);
+            tasks.spawn(async move {
+                let _ = transports::serve_io(server, server_read, server_write).await;
+            });
+
+            write_line(
+                &mut client_write,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": requested,
+                        "capabilities": {},
+                        "clientInfo": { "name": "test-negotiation", "version": "1.0.0" }
+                    }
+                }),
+            )
+            .await;
+
+            let mut lines = BufReader::new(client_read).lines();
+            let reply_line = lines.next_line().await.unwrap().expect("initialize reply");
+            let reply: Value = serde_json::from_str(&reply_line).unwrap();
+            assert_eq!(
+                reply["result"]["protocolVersion"],
+                crate::revisions::DEFAULT_HANDSHAKE_VERSION.as_str(),
+                "requested {requested}: {reply}"
+            );
+            drop(client_write);
+        }
+
+        // `2026-07-28` request with a missing or stale `_meta` version is rejected.
+        for bad_params in [
+            json!({}),
+            json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": "2024-11-05" } }),
+        ] {
+            let server = make_negotiation_server(&tasks).await;
+            let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+            let (server_read, mut client_write) = tokio::io::duplex(64 * 1024);
+            tasks.spawn(async move {
+                let _ = transports::serve_io(server, server_read, server_write).await;
+            });
+
+            write_line(
+                &mut client_write,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/list",
+                    "params": bad_params,
+                }),
+            )
+            .await;
+
+            let mut lines = BufReader::new(client_read).lines();
+            let reply_line = lines.next_line().await.unwrap().expect("error reply");
+            let reply: Value = serde_json::from_str(&reply_line).unwrap();
+            assert!(
+                reply.get("error").is_some(),
+                "expected JSON-RPC error for missing/stale _meta: {reply}"
+            );
+            drop(client_write);
+        }
+
+        tasks.close();
+        tasks.wait().await;
+    });
+}

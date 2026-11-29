@@ -34,7 +34,6 @@ use super::proxies::server;
 use super::{Checks, Site, finish_run, new_page, start_run};
 use crate::protocol::connection::{Connection, Gone};
 use crate::protocol::target::EngineTarget;
-use crate::proving_ground::ProvingGround;
 
 /// How long concurrent navigations may take to answer together, a wait
 /// for a Permit included.
@@ -140,20 +139,20 @@ fn meeting(
     gotos: &[(&PageOpened, String)],
     checks: &mut Checks,
 ) -> Result<Vec<Value>, Gone> {
-    let held = site.proving_ground.set_limited_proxy_hold(true).is_ok();
+    let held = site.set_limited_proxy_hold(true).is_ok();
     checks.check(
         "the Proving ground holds the limited proxy's first request",
         held,
     );
     let release = || {
-        if let Err(why) = site.proving_ground.set_limited_proxy_hold(false) {
+        if let Err(why) = site.set_limited_proxy_hold(false) {
             site.unread(format!(
                 "the Proving ground releases the limited proxy's hold ({why})"
             ));
         }
     };
     let answers = answers_of(connection, gotos, release);
-    let released = site.proving_ground.set_limited_proxy_hold(false).is_ok();
+    let released = site.set_limited_proxy_hold(false).is_ok();
     checks.check(
         "the Proving ground releases the limited proxy's hold",
         released,
@@ -232,15 +231,7 @@ fn relays(site: &Site, prefix: &str) -> Vec<(String, u64)> {
 /// The Proving ground's microsecond now or a little before: the stamp of
 /// the latest connection it accepted, after a fresh client opened one.
 fn now(site: &Site) -> Option<u64> {
-    let fresh = ProvingGround::local(site.proving_ground.address());
-    let observations = fresh
-        .observations()
-        .map_err(|why| {
-            site.unread(format!(
-                "the Proving ground's observations can be read ({why})"
-            ));
-        })
-        .ok()?;
+    let observations = site.fresh_observations()?;
     observations["connections"]
         .as_array()?
         .iter()

@@ -22,7 +22,17 @@ use self::interface::ROUTES;
 pub(crate) use self::interface::{ObservedRequest, ReceivedRequests};
 use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::result_document::{OracleAnswer, ProvingGroundCopy};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+/// A mutable test-control knob on a running Proving ground.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Control {
+    /// Sets the Proving ground's time step, which its `pacing` pages follow.
+    TimeStep(u64),
+    /// Turns the `limited` proxy's first-request hold on or off.
+    LimitedProxyHold(bool),
+}
 
 /// A running Proving ground.
 #[derive(Clone, Debug)]
@@ -73,38 +83,38 @@ pub struct TaskAccount {
 /// The network fixtures a local copy serves beside its pages, as far as the
 /// harness reaches them.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct NetworkFixtures {
+pub(crate) struct NetworkFixtures {
     /// Each forward proxy's address (`host:port`), by name: `open`,
     /// `refusing_tunnels`, `down`, `socks5` and one per proxy kind.
-    pub proxies: std::collections::BTreeMap<String, String>,
+    pub(crate) proxies: std::collections::BTreeMap<String, String>,
     /// The credentials its proxies that ask for them take, when it serves
     /// any.
     #[serde(default)]
-    pub proxy_credentials: Option<ProxyCredentials>,
+    pub(crate) proxy_credentials: Option<ProxyCredentials>,
 }
 
 /// A Secret canary the Proving ground planted (ADR 0067): its value, the
 /// task whose login flow uses it, and the account that logs in there.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct PlantedCanary {
+pub(crate) struct PlantedCanary {
     /// Its ID among the Proving ground's plants.
-    pub id: String,
+    pub(crate) id: String,
     /// The task of its login flow, such as `canaries/3`.
-    pub task: String,
+    pub(crate) task: String,
     /// The fake secret.
-    pub value: String,
+    pub(crate) value: String,
     /// The account its flow logs in with, when it has one.
     #[serde(default)]
-    pub account: Option<CanaryAccount>,
+    pub(crate) account: Option<CanaryAccount>,
 }
 
 /// The account a canary's login flow logs in with.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct CanaryAccount {
+pub(crate) struct CanaryAccount {
     /// Its username.
-    pub username: String,
+    pub(crate) username: String,
     /// Its password.
-    pub password: String,
+    pub(crate) password: String,
 }
 
 /// A result submitted to the oracle: the task, the status the tool reported
@@ -122,27 +132,32 @@ pub struct Submission<'a, R> {
 impl ProvingGround {
     /// The local copy `serve` reported at `address` (`host:port`).
     pub fn local(address: &str) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .build()
-            .into();
         Self {
             address: address.to_owned(),
             online: false,
-            agent,
+            agent: build_agent(),
         }
-    }
-
-    /// The address it answers on (`host:port`), to which a target maps the
-    /// host names of its pages (the `resolve` setting, ADR 0059).
-    pub fn address(&self) -> &str {
-        &self.address
     }
 
     /// Whether it is the online copy, whose results report and never block
     /// a release; the local copy is not.
     pub fn is_online(&self) -> bool {
         self.online
+    }
+
+    /// The Proving ground's `(ip, port, network_fixtures)` for setting up a
+    /// suite's [`Site`](crate::protocol::cases::Site).
+    ///
+    /// # Errors
+    ///
+    /// When the Proving ground cannot be reached, answers another status
+    /// than 200 or 404, or serves no JSON.
+    pub(crate) fn site_bootstrap(
+        &self,
+    ) -> Result<(String, String, Option<NetworkFixtures>), ProvingGroundError> {
+        let fixtures = self.get_optional_json("/network-fixtures")?;
+        let (ip, port) = split_address(&self.address);
+        Ok((ip, port, fixtures))
     }
 
     /// The task list.
@@ -152,9 +167,7 @@ impl ProvingGround {
     /// When the Proving ground cannot be reached, answers another status
     /// than 200 or serves no task list.
     pub fn task_list(&self) -> Result<TaskList, ProvingGroundError> {
-        let url = format!("http://{}{}", self.address, ROUTES.tasks);
-        let body = Self::answer(&url, self.agent.get(&url).call())?;
-        serde_json::from_str(&body).map_err(|source| ProvingGroundError::Unreadable { url, source })
+        self.get_json(ROUTES.tasks)
     }
 
     /// A page's body, for a URL on one of the Proving ground's host names.
@@ -164,31 +177,29 @@ impl ProvingGround {
     /// When the URL is not an `http` URL, or the page cannot be fetched or
     /// answers another status than 200.
     pub fn page(&self, url: &str) -> Result<String, ProvingGroundError> {
-        let rest = url
-            .strip_prefix("http://")
-            .ok_or_else(|| ProvingGroundError::NotHttp {
-                url: url.to_owned(),
-            })?;
-        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        let response = self
-            .agent
-            .get(format!("http://{}{path}", self.address))
-            .header("host", host)
-            .call();
+        let (host, path) = split_http_url(url)?;
+        let response = self.agent.get(self.url(path)).header("host", host).call();
         Self::answer(url, response)
     }
 
     /// Its own observations (`GET /observations`): every request its page
-    /// hosts received and what their pages' scripts reported.
+    /// hosts received and what their pages' scripts reported. When `fresh`
+    /// is true, opens a fresh HTTP client so the server records a current
+    /// accepted-connection timestamp.
     ///
     /// # Errors
     ///
     /// When the Proving ground cannot be reached, answers another status
     /// than 200 or serves no JSON.
-    pub fn observations(&self) -> Result<serde_json::Value, ProvingGroundError> {
-        let url = format!("http://{}{}", self.address, ROUTES.observations);
-        let body = Self::answer(&url, self.agent.get(&url).call())?;
-        serde_json::from_str(&body).map_err(|source| ProvingGroundError::Unreadable { url, source })
+    pub(crate) fn observations(
+        &self,
+        fresh: bool,
+    ) -> Result<serde_json::Value, ProvingGroundError> {
+        if fresh {
+            Self::local(&self.address).get_json(ROUTES.observations)
+        } else {
+            self.get_json(ROUTES.observations)
+        }
     }
 
     /// Its seed's certificate authority as PEM (`GET
@@ -199,9 +210,8 @@ impl ProvingGround {
     ///
     /// When the Proving ground cannot be reached or answers another status
     /// than 200.
-    pub fn certificate_authority(&self) -> Result<String, ProvingGroundError> {
-        let url = format!("http://{}/certificate-authority", self.address);
-        Self::answer(&url, self.agent.get(&url).call())
+    pub(crate) fn certificate_authority(&self) -> Result<String, ProvingGroundError> {
+        self.get_text("/certificate-authority")
     }
 
     /// The requests of its [`observations`](Self::observations).
@@ -211,66 +221,27 @@ impl ProvingGround {
     /// As [`observations`](Self::observations), and when they hold no list
     /// of requests the Proving ground's format describes.
     pub(crate) fn received_requests(&self) -> Result<ReceivedRequests, ProvingGroundError> {
-        let observations = self.observations()?;
+        let observations = self.observations(false)?;
         ReceivedRequests::read(&observations).map_err(|source| ProvingGroundError::Unreadable {
-            url: format!("http://{}{}", self.address, ROUTES.observations),
+            url: self.url(ROUTES.observations),
             source,
         })
     }
 
-    /// Its network fixtures (`GET /network-fixtures`): each forward proxy's
-    /// address by name; none for a copy that serves none, such as the
-    /// online one.
+    /// Applies a test-control [`Control`] on the Proving ground.
     ///
     /// # Errors
     ///
-    /// When the Proving ground cannot be reached, answers another status
-    /// than 200 or 404, or serves no JSON.
-    pub fn network_fixtures(&self) -> Result<Option<NetworkFixtures>, ProvingGroundError> {
-        let url = format!("http://{}/network-fixtures", self.address);
-        let body = match Self::answer(&url, self.agent.get(&url).call()) {
-            Ok(body) => body,
-            Err(ProvingGroundError::Status { status: 404, .. }) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        serde_json::from_str(&body)
-            .map(Some)
-            .map_err(|source| ProvingGroundError::Unreadable { url, source })
-    }
-
-    /// Sets the Proving ground's time step, which its time-dependent pages
-    /// follow: the `pacing` family holds each answer longer at each step.
-    ///
-    /// # Errors
-    ///
-    /// When the Proving ground cannot be reached or refuses the step.
-    pub fn set_time_step(&self, step: u64) -> Result<(), ProvingGroundError> {
-        let url = format!("http://{}{}", self.address, ROUTES.time_step);
-        Self::answer(
-            &url,
-            self.agent
-                .put(&url)
-                .send_json(serde_json::json!({ "step": step })),
-        )
-        .map(drop)
-    }
-
-    /// Turns the `limited` proxy's hold on or off: while it is on, the
-    /// proxy holds the first request it counts until it is turned off, so
-    /// two requests sent at once meet there however late the second comes.
-    ///
-    /// # Errors
-    ///
-    /// When the Proving ground cannot be reached or refuses the hold.
-    pub fn set_limited_proxy_hold(&self, held: bool) -> Result<(), ProvingGroundError> {
-        let url = format!("http://{}/limited-proxy-hold", self.address);
-        Self::answer(
-            &url,
-            self.agent
-                .put(&url)
-                .send_json(serde_json::json!({ "held": held })),
-        )
-        .map(drop)
+    /// When the Proving ground cannot be reached or refuses the control.
+    pub(crate) fn apply(&self, control: Control) -> Result<(), ProvingGroundError> {
+        match control {
+            Control::TimeStep(step) => {
+                self.put_json(ROUTES.time_step, &serde_json::json!({ "step": step }))
+            }
+            Control::LimitedProxyHold(held) => {
+                self.put_json("/limited-proxy-hold", &serde_json::json!({ "held": held }))
+            }
+        }
     }
 
     /// Plants a Secret canary of `kind`, such as `session_cookie`, through
@@ -281,15 +252,8 @@ impl ProvingGround {
     ///
     /// When the Proving ground cannot be reached, refuses the kind or
     /// answers no plant.
-    pub fn plant_canary(&self, kind: &str) -> Result<PlantedCanary, ProvingGroundError> {
-        let url = format!("http://{}/canaries", self.address);
-        let body = Self::answer(
-            &url,
-            self.agent
-                .post(&url)
-                .send_json(serde_json::json!({ "kind": kind })),
-        )?;
-        serde_json::from_str(&body).map_err(|source| ProvingGroundError::Unreadable { url, source })
+    pub(crate) fn plant_canary(&self, kind: &str) -> Result<PlantedCanary, ProvingGroundError> {
+        self.post_json("/canaries", &serde_json::json!({ "kind": kind }))
     }
 
     /// The oracle's answer for a submitted result.
@@ -302,19 +266,64 @@ impl ProvingGround {
         &self,
         submission: &Submission<'_, R>,
     ) -> Result<OracleAnswer, ProvingGroundError> {
-        let url = format!("http://{}{}", self.address, ROUTES.oracle);
-        let body = Self::answer(&url, self.agent.post(&url).send_json(submission))?;
-        serde_json::from_str(&body).map_err(|source| ProvingGroundError::Unreadable { url, source })
+        self.post_json(ROUTES.oracle, submission)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    fn get_text(&self, path: &str) -> Result<String, ProvingGroundError> {
+        let url = self.url(path);
+        Self::answer(&url, self.agent.get(&url).call())
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ProvingGroundError> {
+        let url = self.url(path);
+        let body = Self::answer(&url, self.agent.get(&url).call())?;
+        Self::parse_json(&url, &body)
+    }
+
+    fn get_optional_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<Option<T>, ProvingGroundError> {
+        let url = self.url(path);
+        let body = match Self::answer(&url, self.agent.get(&url).call()) {
+            Ok(body) => body,
+            Err(ProvingGroundError::Status { status: 404, .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Self::parse_json(&url, &body).map(Some)
+    }
+
+    fn put_json<B: Serialize>(&self, path: &str, body: &B) -> Result<(), ProvingGroundError> {
+        let url = self.url(path);
+        Self::answer(&url, self.agent.put(&url).send_json(body)).map(drop)
+    }
+
+    fn post_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ProvingGroundError> {
+        let url = self.url(path);
+        let response = Self::answer(&url, self.agent.post(&url).send_json(body))?;
+        Self::parse_json(&url, &response)
+    }
+
+    fn parse_json<T: DeserializeOwned>(url: &str, body: &str) -> Result<T, ProvingGroundError> {
+        serde_json::from_str(body).map_err(|source| ProvingGroundError::Unreadable {
+            url: url.to_owned(),
+            source,
+        })
     }
 
     fn answer(
         url: &str,
         response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<String, ProvingGroundError> {
-        let mut response = response.map_err(|source| ProvingGroundError::Unreachable {
-            url: url.to_owned(),
-            source: Box::new(source),
-        })?;
+        let mut response = response.map_err(|source| unreachable(url, source))?;
         let status = response.status().as_u16();
         if status != 200 {
             return Err(ProvingGroundError::Status {
@@ -325,35 +334,49 @@ impl ProvingGround {
         response
             .body_mut()
             .read_to_string()
-            .map_err(|source| ProvingGroundError::Unreachable {
-                url: url.to_owned(),
-                source: Box::new(source),
-            })
+            .map_err(|source| unreachable(url, source))
     }
 }
 
-/// The vendors whose verdict an online copy's oracle judged by in
-/// `answers` was inconclusive, each as `<vendor> (<reason>)`: the vendor
-/// could not say, being unreachable or out of quota, so the case neither
-/// passes nor fails (ADR 0064). An answer that carries no verdict, or a
-/// verdict that passed or failed, names none.
-pub(crate) fn inconclusive_vendors(answers: &[OracleAnswer]) -> Vec<String> {
-    answers
-        .iter()
-        .filter_map(|answer| {
-            let verdict = answer.details.get("verdict")?;
-            if verdict.get("outcome")?.as_str()? != "inconclusive" {
-                return None;
-            }
-            let vendor = verdict.get("vendor")?.as_str()?;
-            Some(
-                match verdict.get("reason").and_then(|reason| reason.as_str()) {
-                    Some(reason) => format!("{vendor} ({reason})"),
-                    None => vendor.to_owned(),
-                },
-            )
-        })
-        .collect()
+/// Builds the HTTP client used to reach a Proving ground.
+fn build_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+/// Wraps a transport or body-read error from `ureq`.
+fn unreachable(url: &str, source: ureq::Error) -> ProvingGroundError {
+    ProvingGroundError::Unreachable {
+        url: url.to_owned(),
+        source: Box::new(source),
+    }
+}
+
+/// Splits a `host:port` (or bracketed `[ipv6]:port`) address into `(ip, port)`.
+fn split_address(address: &str) -> (String, String) {
+    let ip = address
+        .rsplit_once(':')
+        .map_or(address, |(ip, _)| ip)
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = address
+        .rsplit_once(':')
+        .map_or("80", |(_, port)| port)
+        .to_owned();
+    (ip, port)
+}
+
+/// Splits an `http://host[:port]/path` URL into its `(host, path)` parts.
+fn split_http_url(url: &str) -> Result<(&str, &str), ProvingGroundError> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| ProvingGroundError::NotHttp {
+            url: url.to_owned(),
+        })?;
+    Ok(rest.split_at(rest.find('/').unwrap_or(rest.len())))
 }
 
 /// Why the Proving ground gave no usable answer.

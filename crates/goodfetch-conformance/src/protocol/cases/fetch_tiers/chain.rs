@@ -80,7 +80,7 @@ fn crawl(
     checks: &mut Checks,
 ) -> Result<Option<Crawled>, Gone> {
     settings["fetch"]["tier"] = json!("http");
-    let settings = site.mapped(&settings, connection.acts_for_model());
+    let settings = site.mapped(&settings, connection);
     let id = connection.request(
         CRAWL_START,
         &json!({
@@ -554,7 +554,7 @@ pub(super) fn refused_hops(
             },
             "egress": { "blocked_domains": ["bücher.test"] },
         }),
-        connection.acts_for_model(),
+        connection,
     );
     handled_page(connection, run_id, &control, &settings, checks)?;
     let urls: Vec<&str> = refused.iter().map(|(url, _)| url.as_str()).collect();

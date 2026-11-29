@@ -521,7 +521,7 @@ fn owners(
             super::consent::walls::configure(major, before.as_deref()),
         );
     }
-    connection.keep(agent.take_exchanged());
+    connection.absorb(&mut agent);
     agent.close();
     met
 }

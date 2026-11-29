@@ -240,10 +240,7 @@ fn http_tier(connection: &mut Connection, site: &Site, checks: &mut Checks) -> R
     let Some(url) = url else {
         return Ok(());
     };
-    let settings = site.mapped(
-        &json!({ "fetch": { "tier": "http" } }),
-        connection.acts_for_model(),
-    );
+    let settings = site.mapped(&json!({ "fetch": { "tier": "http" } }), connection);
     let id = connection.request(
         CRAWL_START,
         &json!({

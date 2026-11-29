@@ -58,7 +58,7 @@ use serde_json::json;
 use url::Url;
 
 use crate::driver::{FetchFailure, Fetched, Hop};
-use crate::redirects::{self, Next};
+pub(crate) use crate::redirects::{self, Next, next as next_redirect};
 use crate::refresh::{self, Refresh};
 
 /// What a crawl request's chain follows under: its crawl's settings.
@@ -566,14 +566,14 @@ async fn next_hop<R: Reading>(
 /// URL other than the document's own. The browser refreshes only to an
 /// HTTP(S) URL: to `javascript:`, `data:` or another scheme, it keeps the
 /// stub as the document.
-fn follows(refresh: &Refresh, max_delay: Option<Duration>, url: &Url) -> bool {
+pub(crate) fn follows(refresh: &Refresh, max_delay: Option<Duration>, url: &Url) -> bool {
     let within = max_delay.is_none_or(|max| refresh.delay <= max);
     let fetchable = matches!(refresh.url.scheme(), "http" | "https");
     within && fetchable && !refresh.reloads(url)
 }
 
 /// What a redirect's `Retry-After` asks of its next hop.
-enum Asked<'f> {
+pub(crate) enum Asked<'f> {
     /// No wait: none was sent, it asks for none, or the crawl waits for
     /// none.
     Nothing,
@@ -590,60 +590,74 @@ enum Asked<'f> {
 ///
 /// `response_unavailable` with the redirect's status and the time, when it
 /// is further away than the crawl waits.
-fn retry_after<'f>(
-    fetched: &'f Fetched,
+pub(crate) fn retry_after_of<'f>(
+    url: &str,
+    status: u16,
+    retry_after_header: Option<&'f str>,
+    date_header: Option<&str>,
     following: &Following,
     clock: &Clock,
 ) -> Result<Asked<'f>, Stop> {
-    let (Some(value), Some(bound)) = (
-        fetched.headers.get("retry-after"),
-        following.retry_after_max,
-    ) else {
+    let (Some(value), Some(bound)) = (retry_after_header, following.retry_after_max) else {
         return Ok(Asked::Nothing);
     };
     let now = clock.wall();
-    let until = match retry_after::read(value, fetched.headers.get("date"), now) {
+    let until = match retry_after::read(value, date_header, now) {
         RetryAfter::Until(until) => until,
         RetryAfter::NoWait => return Ok(Asked::Nothing),
         RetryAfter::Unparsable => return Ok(Asked::Unparsable(value)),
     };
     if until.duration_since(now).is_ok_and(|wait| wait > bound) {
-        return Err(Stop::failed(unavailable(fetched, until)));
+        return Err(Stop::failed(unavailable_error(url, status, until)));
     }
     Ok(Asked::Until(until))
+}
+
+fn retry_after<'f>(
+    fetched: &'f Fetched,
+    following: &Following,
+    clock: &Clock,
+) -> Result<Asked<'f>, Stop> {
+    retry_after_of(
+        fetched.url.as_str(),
+        fetched.status,
+        fetched.headers.get("retry-after"),
+        fetched.headers.get("date"),
+        following,
+        clock,
+    )
 }
 
 /// The `fix` of a 3xx that is not followed.
 const NOT_OK_FIX: &str =
     "List the status in `crawl.handle_statuses` for the handler to be given the response as it is.";
 
-/// `response_not_ok` for `fetched`, a 3xx not followed for `reason`.
-fn not_ok(fetched: &Fetched, reason: &str) -> CallError {
-    let url = fetched.url.as_str();
+/// `response_not_ok` for a 3xx at `url` with `status` not followed for `reason`.
+pub(crate) fn not_ok_error(url: &str, status: u16, reason: &str) -> CallError {
     CallError::new(
         &RESPONSE_NOT_OK,
-        format!(
-            "{url} answered a {} that is not followed: {reason}.",
-            fetched.status
-        ),
-        &json!({ "url": url, "status": fetched.status, "fix": NOT_OK_FIX }),
+        format!("{url} answered a {status} that is not followed: {reason}."),
+        &json!({ "url": url, "status": status, "fix": NOT_OK_FIX }),
     )
 }
 
-/// `response_unavailable` for `fetched`, a redirect whose `Retry-After`
-/// asks for `until`, further away than the crawl waits (ADR 0118).
-fn unavailable(fetched: &Fetched, until: SystemTime) -> CallError {
-    let url = fetched.url.as_str();
+/// `response_not_ok` for `fetched`, a 3xx not followed for `reason`.
+fn not_ok(fetched: &Fetched, reason: &str) -> CallError {
+    not_ok_error(fetched.url.as_str(), fetched.status, reason)
+}
+
+/// `response_unavailable` for a redirect at `url` with `status` whose
+/// `Retry-After` asks for `until`, further away than the crawl waits (ADR 0118).
+pub(crate) fn unavailable_error(url: &str, status: u16, until: SystemTime) -> CallError {
     CallError::new(
         &RESPONSE_UNAVAILABLE,
         format!(
-            "{url} answered a {} whose `Retry-After` asks for no request before {}, further away than `politeness.retry_after.max`.",
-            fetched.status,
+            "{url} answered a {status} whose `Retry-After` asks for no request before {}, further away than `politeness.retry_after.max`.",
             retry_after::detail(until)
         ),
         &json!({
             "url": url,
-            "status": fetched.status,
+            "status": status,
             "retry_after": retry_after::detail(until),
         }),
     )
@@ -651,7 +665,7 @@ fn unavailable(fetched: &Fetched, until: SystemTime) -> CallError {
 
 /// `too_many_redirects` for the chain from `url` past `max` redirects,
 /// each of `hops` followed.
-fn too_many_redirects(url: &str, hops: Vec<String>, max: u32) -> CallError {
+pub(crate) fn too_many_redirects(url: &str, hops: Vec<String>, max: u32) -> CallError {
     CallError::new(
         &TOO_MANY_REDIRECTS,
         format!(

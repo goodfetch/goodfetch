@@ -2544,6 +2544,7 @@ impl FetchTiers {
         } else {
             Arc::clone(hand_over)
         };
+        hand_over.browser_chain.start(&request.url);
         let run_id = hand_over.run().identity.id();
         let own = OwnFetch {
             url: &request.url,
@@ -2942,16 +2943,9 @@ impl HandlerPages for FetchTiers {
         let Some(hand_over) = self.handed_over(run) else {
             return ProgramPages.reader(run, session);
         };
-        let handled = hand_over
-            .run()
-            .identity
-            .settings()
-            .map(|settings| Following::of(settings.resolved()).handled)
-            .unwrap_or_default();
         Some(Reader::new(reading::BrowserReader {
             served: Arc::clone(&self.served),
             hand_over,
-            handled,
         }))
     }
 

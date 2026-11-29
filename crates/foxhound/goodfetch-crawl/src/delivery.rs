@@ -1979,6 +1979,7 @@ impl Fetching<'_> {
             label_settings: self.labels.settings.session_values(label),
             secret_headers: BTreeMap::new(),
             browser_stop: goodfetch_fetch_tier::BrowserStop::default(),
+            browser_chain: goodfetch_fetch_tier::BrowserChain::default(),
         })
     }
 

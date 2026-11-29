@@ -562,6 +562,7 @@ pub(super) async fn run_hand_over(
         egress: Arc::clone(egress),
         hops,
         addresses: http.map(HttpTier::address_check),
+        following: goodfetch_fetch_tier::Following::of(settings),
     })
 }
 
@@ -2588,6 +2589,48 @@ impl On<'_> {
         opened
     }
 
+    fn note_browser_redirects(&self, hand_over: &HandOver, how: Chosen) {
+        if matches!(how, Chosen::Sample(_)) || self.leased.is_revisit {
+            return;
+        }
+        let redirects = hand_over.browser_chain.redirects();
+        if !redirects.is_empty() {
+            self.lessons.skipped(&redirects);
+        }
+    }
+
+    /// Records the final URL of a redirected browser navigation via
+    /// [`HopChecks::reached`] (ADR 0120) and teaches the Frontier any followed
+    /// redirect hops; closes `page_id` and returns `Some(Answer::Refused(Duplicate))`
+    /// when another request reached the final URL's key first.
+    async fn record_browser_redirects(
+        &self,
+        tiers: &FetchTiers,
+        hand_over: &Arc<HandOver>,
+        page_id: &PageId,
+        request: &goodfetch_protocol::foxhound::crawl::CrawlRequest,
+        navigated: &goodfetch_protocol::page::Navigated,
+        how: Chosen,
+    ) -> Option<Answer> {
+        let redirects = hand_over.browser_chain.redirects();
+        if redirects.is_empty() {
+            return None;
+        }
+        self.note_browser_redirects(hand_over, how);
+        if let Some(response) = &navigated.response
+            && let Some(hop) = goodfetch_fetch_tier::BrowserChain::final_hop(
+                &hand_over.crawl_request,
+                &response.url,
+                request.method.clone(),
+            )
+            && let Ok(goodfetch_frontier::Hop::Duplicate) = hand_over.of_run.hops.reached(hop).await
+        {
+            tiers.close_browser(page_id).await;
+            return Some(Answer::Refused(SkipReason::Duplicate));
+        }
+        None
+    }
+
     /// Opens this attempt's browser page under its lease, with Filter-list
     /// blocking disabled when `filter_lists_off` (issue 1637).
     async fn open_browser_page(
@@ -2617,7 +2660,7 @@ impl On<'_> {
                         .unfollowed_to_unserved(
                             Unfollowed {
                                 stop,
-                                redirects: Arc::from([]),
+                                redirects: hand_over.browser_chain.redirects(),
                             },
                             FetchTier::Browser,
                         )
@@ -2680,8 +2723,17 @@ impl On<'_> {
             .await
         {
             Ok(opened) => opened,
-            Err(answer) => return ended(answer),
+            Err(answer) => {
+                self.note_browser_redirects(&hand_over, how);
+                return ended(answer);
+            }
         };
+        if let Some(answer) = self
+            .record_browser_redirects(tiers, &hand_over, &page_id, &request, &navigated, how)
+            .await
+        {
+            return ended(answer);
+        }
         if let Some(refused) = refused_type(tiers, &page_id, &run.identity, leased).await {
             return ended(refused);
         }

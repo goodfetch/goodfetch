@@ -843,6 +843,57 @@ impl PageState {
         Some(overrides)
     }
 
+    /// Extra headers carried across a redirect hop of the crawl request's own
+    /// document fetch (ADR 0118): preserves `Content-Type` and other request
+    /// headers when a 307/308 keeps the method and body, drops request-body
+    /// headers once a 301/302/303 turns the hop into `GET`/`HEAD`, and drops
+    /// `Authorization` permanently once the chain goes cross-origin.
+    fn own_redirect(
+        &self,
+        url: &str,
+        method: &str,
+        paused_headers: RequestHeaders<'_>,
+    ) -> Option<Overrides> {
+        let mut own = lock(&self.own);
+        let own = own.as_mut()?;
+        if let Ok(parsed) = url::Url::parse(url) {
+            let origin = parsed.origin();
+            if origin != own.last_origin {
+                own.authorization_dropped = true;
+                own.last_origin = origin;
+            }
+        }
+        if own.extra_headers.is_empty() {
+            return None;
+        }
+        let drop_body = matches!(method, "GET" | "HEAD");
+        let mut merged = paused_headers.by_name();
+        let mut changed = false;
+        for (name, value) in &own.extra_headers {
+            let is_body_header = [
+                "content-encoding",
+                "content-language",
+                "content-location",
+                "content-type",
+                "content-length",
+            ]
+            .iter()
+            .any(|header| name.eq_ignore_ascii_case(header));
+            if (drop_body && is_body_header)
+                || (own.authorization_dropped && name.eq_ignore_ascii_case("authorization"))
+            {
+                continue;
+            }
+            merged.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+            merged.insert(name.clone(), value.clone());
+            changed = true;
+        }
+        changed.then(|| Overrides {
+            headers: Some(merged.into_iter().collect()),
+            ..Overrides::default()
+        })
+    }
+
     /// Whether this page is currently loading a crawl request's own document
     /// fetch (ADRs 0093 and 0104).
     pub(super) fn is_own_fetch(&self) -> bool {

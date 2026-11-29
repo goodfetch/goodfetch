@@ -100,7 +100,7 @@ use goodfetch_frontier::DomainKeys;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{
     Admission, DocumentJudgment, DocumentResponse, Navigation, NavigationGate, NavigationKind,
-    Permit, Refusal, Sending,
+    Permit, RedirectAction, RedirectJudgment, RedirectResponse, Refusal, Sending,
 };
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::crawl::{
@@ -112,10 +112,11 @@ use goodfetch_protocol::settings::page_check::PageCheck;
 use serde_json::json;
 use url::Url;
 
-use crate::chain::{Gating, HopGate, Skip, Stop};
+use crate::chain::{self, Following, Gating, HopGate, Next, Redirected, Skip, Stop};
 use crate::content_types::ContentTypes;
 use crate::discovered_api::Capture;
 use crate::driver::{Hop, judged};
+use crate::headers::Headers;
 use crate::site_preferences::{
     self, AfterRobotsTxt, Reading, RefusedBy, Request, RobotsTxtCopies, SitePreferences,
 };
@@ -236,6 +237,10 @@ pub struct HandOver {
     /// gate refuses a crawl request's own document fetch (such as a route
     /// rewrite leaving scope or hitting robots.txt, ADR 0104).
     pub browser_stop: BrowserStop,
+    /// Redirect hops followed by a crawl request's own browser navigation
+    /// (ADR 0118), enforcing `fetch.redirect.max` and reporting hops to the
+    /// Frontier.
+    pub browser_chain: BrowserChain,
 }
 
 /// A redirect hop of a crawl request, as the actor that owns its crawl's
@@ -325,6 +330,9 @@ pub struct RunHandOver {
     /// its robots.txt is read; `None` without the tier, the URL alone then
     /// judged.
     pub addresses: Option<AddressCheck>,
+    /// Redirect and refresh-following settings compiled once at crawl start
+    /// (ADRs 0118 and 0138).
+    pub following: Following,
 }
 
 /// Crawl-level stop reason recorded when the browser tier's navigation gate
@@ -343,6 +351,82 @@ impl BrowserStop {
     #[must_use]
     pub fn take(&self) -> Option<Stop> {
         self.0.lock().take()
+    }
+}
+
+#[derive(Debug, Default)]
+struct BrowserChainState {
+    first_url: String,
+    redirects: Vec<Redirected>,
+}
+
+/// Redirect chain state shared across the interception callbacks of one
+/// browser crawl navigation (ADR 0118).
+#[derive(Clone, Debug, Default)]
+pub struct BrowserChain(Arc<crate::sync::Mutex<BrowserChainState>>);
+
+impl BrowserChain {
+    /// Resets the chain for a new browser navigation starting at `first_url`.
+    pub fn start(&self, first_url: &str) {
+        let mut state = self.0.lock();
+        first_url.clone_into(&mut state.first_url);
+        state.redirects.clear();
+    }
+
+    /// Records a redirect hop from `from` to `to`, or returns
+    /// `too_many_redirects` if `max` hops have already been followed.
+    ///
+    /// # Errors
+    ///
+    /// `too_many_redirects` carrying `RedirectLimit::Setting` for
+    /// `fetch.redirect.max` when `max` redirects were already followed.
+    pub(crate) fn push_or_limit(
+        &self,
+        from: Url,
+        to: Url,
+        method: http::Method,
+        max: u32,
+    ) -> Result<(), CallError> {
+        let mut state = self.0.lock();
+        if state.redirects.len() >= usize::try_from(max).unwrap_or(usize::MAX) {
+            let hops: Vec<String> = state
+                .redirects
+                .iter()
+                .map(|hop| hop.to.to_string())
+                .collect();
+            let first = if state.first_url.is_empty() {
+                from.as_str()
+            } else {
+                state.first_url.as_str()
+            };
+            return Err(chain::too_many_redirects(first, hops, max));
+        }
+        state.redirects.push(Redirected {
+            from,
+            to,
+            method,
+            body: None,
+        });
+        Ok(())
+    }
+
+    /// Snapshots the redirect hops followed during this navigation.
+    #[must_use]
+    pub fn redirects(&self) -> Arc<[Redirected]> {
+        Arc::from(self.0.lock().redirects.as_slice())
+    }
+
+    /// Builds the final [`ChainHop`] for [`HopChecks::reached`] when `final_url`
+    /// parses as a URL.
+    #[must_use]
+    pub fn final_hop(crawl_request: &str, final_url: &str, method: HttpMethod) -> Option<ChainHop> {
+        let url = Url::parse(final_url).ok()?;
+        Some(ChainHop {
+            crawl_request: crawl_request.to_owned(),
+            url,
+            method,
+            body: None,
+        })
     }
 }
 
@@ -731,7 +815,9 @@ impl NavigationGate for Gate {
             match Url::parse(&navigation.url) {
                 Ok(url) if matches!(url.scheme(), "http" | "https") => {
                     if navigation.kind == NavigationKind::RouteRewrite {
-                        self.check_route_rewrite(&url, &navigation.method).await?;
+                        self.check_hop(&url, &navigation.method, true).await?;
+                    } else if navigation.kind == NavigationKind::OwnRedirect {
+                        self.check_hop(&url, &navigation.method, false).await?;
                     }
                     if let Err(refused) = self.0.of_run.address_check(&url).await {
                         self.0.browser_stop.record(Stop::Skipped(Skip {
@@ -822,13 +908,100 @@ impl NavigationGate for Gate {
     fn reads_document_body(&self) -> bool {
         self.0.of_run.site_preferences.honours_use_signals()
     }
+
+    /// Judges a 3xx response on the crawl request's own browser navigation
+    /// (ADR 0118): enforces `crawl.handle_statuses`, unfollowed 3xx
+    /// (`response_not_ok`), `fetch.redirect.max`, and 3xx `Retry-After`.
+    fn judge_redirect<'a>(&'a self, response: &'a RedirectResponse<'a>) -> RedirectJudgment<'a> {
+        Box::pin(async move {
+            let following = &self.0.of_run.following;
+            if following.handled.contains(&response.status) {
+                return RedirectAction::Handle;
+            }
+            let Ok(url) = Url::parse(response.url) else {
+                return RedirectAction::Follow;
+            };
+            let method =
+                http::Method::from_bytes(response.method.as_bytes()).unwrap_or(http::Method::GET);
+            let location = response
+                .headers
+                .iter()
+                .find(|(name, _)| name == "location")
+                .map(|(_, value)| value.as_str());
+            let hop = Hop {
+                url: url.clone(),
+                method: method.clone(),
+                headers: Headers::new(),
+                body: None,
+                read: true,
+            };
+            let next = match chain::next_redirect(&hop, response.status, location) {
+                Next::Follow(next) => next,
+                Next::Answer => return RedirectAction::Handle,
+                Next::NotOk(reason) => {
+                    let error = chain::not_ok_error(response.url, response.status, &reason);
+                    let message = error.message().to_owned();
+                    self.0.browser_stop.record(Stop::failed(error));
+                    return RedirectAction::Abort(message);
+                }
+            };
+            if let Err(error) =
+                self.0
+                    .browser_chain
+                    .push_or_limit(url, next.url.clone(), method, following.max)
+            {
+                let message = error.message().to_owned();
+                self.0.browser_stop.record(Stop::failed(error));
+                return RedirectAction::Abort(message);
+            }
+            let retry_after_header = response
+                .headers
+                .iter()
+                .find(|(name, _)| name == "retry-after")
+                .map(|(_, value)| value.as_str());
+            let date_header = response
+                .headers
+                .iter()
+                .find(|(name, _)| name == "date")
+                .map(|(_, value)| value.as_str());
+            let clock = self.0.run().identity.clock();
+            match chain::retry_after_of(
+                response.url,
+                response.status,
+                retry_after_header,
+                date_header,
+                following,
+                &clock,
+            ) {
+                Ok(chain::Asked::Nothing) => {}
+                Ok(chain::Asked::Unparsable(value)) => {
+                    self.0
+                        .unparsable_retry_after(response.url, response.status, value)
+                        .await;
+                }
+                Ok(chain::Asked::Until(until)) => {
+                    self.0.wait_until(next.url.as_str(), until).await;
+                }
+                Err(stop) => {
+                    let message = format!(
+                        "{} answered a {} whose `Retry-After` is past `politeness.retry_after.max`.",
+                        response.url, response.status
+                    );
+                    self.0.browser_stop.record(stop);
+                    return RedirectAction::Abort(message);
+                }
+            }
+            RedirectAction::Follow
+        })
+    }
 }
 
 impl Gate {
-    /// Checks a route's rewritten URL on a crawl request's own document fetch
-    /// against the Run's scope and domain policy using the Run invariants
-    /// built at start (ADR 0104, issue 777).
-    async fn check_route_rewrite(&self, url: &Url, method: &str) -> Result<(), Refusal> {
+    /// Checks a redirect hop or route rewrite of a crawl request's own browser
+    /// navigation against scope, domain policy, and (for redirects) duplicate
+    /// visits via [`HopChecks`] (ADRs 0104, 0118, 0120 and 0142;
+    /// `F3.hop_round_trips` <= 1 per hop).
+    async fn check_hop(&self, url: &Url, method: &str, rewrite: bool) -> Result<(), Refusal> {
         let hop = ChainHop {
             crawl_request: self.0.crawl_request.clone(),
             url: url.clone(),
@@ -836,37 +1009,39 @@ impl Gate {
             body: None,
         };
         let run = &self.0.run().identity;
-        let judged = self
-            .0
-            .of_run
-            .hops
-            .rewrite(hop)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, run_id = %run.id(), "a route rewrite was not checked by the Frontier");
-                goodfetch_frontier::Hop::Follow
-            });
-        match judged {
-            goodfetch_frontier::Hop::OutOfScope => {
-                let message = format!("A route rewrite to `{url}` leaves the crawl's scope.");
-                self.0.browser_stop.record(Stop::Skipped(Skip {
-                    reason: SkipReason::OutOfScope,
-                    message: message.clone(),
-                }));
-                Err(Refusal::Aborted { message })
-            }
-            goodfetch_frontier::Hop::DomainPolicy => {
-                let message = format!(
-                    "A route rewrite to `{url}` goes to a host the Run's domain policy refuses."
-                );
-                self.0.browser_stop.record(Stop::Skipped(Skip {
-                    reason: SkipReason::DomainPolicy,
-                    message: message.clone(),
-                }));
-                Err(Refusal::Aborted { message })
-            }
-            goodfetch_frontier::Hop::Follow | goodfetch_frontier::Hop::Duplicate => Ok(()),
+        let judged = if rewrite {
+            self.0.of_run.hops.rewrite(hop).await
+        } else {
+            self.0.of_run.hops.check(hop).await
         }
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, run_id = %run.id(), "a browser navigation hop was not checked by the Frontier");
+            goodfetch_frontier::Hop::Follow
+        });
+        let label = if rewrite { "route rewrite" } else { "redirect" };
+        let skipped = match judged {
+            goodfetch_frontier::Hop::OutOfScope => Some((
+                SkipReason::OutOfScope,
+                format!("A {label} to `{url}` leaves the crawl's scope."),
+            )),
+            goodfetch_frontier::Hop::DomainPolicy => Some((
+                SkipReason::DomainPolicy,
+                format!("A {label} to `{url}` goes to a host the Run's domain policy refuses."),
+            )),
+            goodfetch_frontier::Hop::Duplicate if !rewrite => Some((
+                SkipReason::Duplicate,
+                format!("A {label} to `{url}` reaches a URL already admitted for another request."),
+            )),
+            goodfetch_frontier::Hop::Follow | goodfetch_frontier::Hop::Duplicate => None,
+        };
+        if let Some((reason, message)) = skipped {
+            self.0.browser_stop.record(Stop::Skipped(Skip {
+                reason,
+                message: message.clone(),
+            }));
+            return Err(Refusal::Aborted { message });
+        }
+        Ok(())
     }
 
     fn record_site_preference_stop(&self, url: &Url, not_allowed: &site_preferences::NotAllowed) {

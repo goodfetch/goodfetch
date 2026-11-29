@@ -20,18 +20,20 @@
 //!
 //! A handler's own navigations are not judged by `crawl.content_types`.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use goodfetch_encoding::Kind;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{DocumentReader, ReadDocument, Reading};
+use url::Url;
 
 use super::{Served, lock};
+use crate::chain::{self, Stop};
 use crate::charset::{self, Read, Source};
 use crate::content_types::{Accepts, declared, is_document, typed};
 use crate::gate::HandOver;
+use crate::refresh::{self, Refresh};
 
 /// What the document reader learned of one browser page's documents.
 #[derive(Clone, Default)]
@@ -69,9 +71,6 @@ pub(super) struct NotDocument {
 pub(super) struct BrowserReader {
     pub(super) served: Arc<Served>,
     pub(super) hand_over: Arc<HandOver>,
-    /// `crawl.handle_statuses`: the statuses besides the 2xx whose
-    /// response reaches the handler, and so is judged by its type.
-    pub(super) handled: BTreeSet<u16>,
 }
 
 impl std::fmt::Debug for BrowserReader {
@@ -79,7 +78,6 @@ impl std::fmt::Debug for BrowserReader {
         formatter
             .debug_struct("BrowserReader")
             .field("run", self.hand_over.run().identity.id())
-            .field("handled", &self.handled)
             .finish_non_exhaustive()
     }
 }
@@ -90,6 +88,29 @@ impl BrowserReader {
         let mut pages = lock(&self.served.pages);
         change(pages.browser.entry(document.page_id.clone()).or_default());
     }
+
+    /// Turns a followable refresh directive on the crawl request's own document
+    /// into [`Reading::Redirect`] (or [`Reading::Abort`] when `fetch.redirect.max`
+    /// is exceeded, ADR 0118).
+    fn follow_refresh(&self, url: &Url, refresh: &Refresh) -> Option<Reading> {
+        let following = &self.hand_over.of_run.following;
+        if !chain::follows(refresh, following.refresh_max_delay, url) {
+            return None;
+        }
+        match self.hand_over.browser_chain.push_or_limit(
+            url.clone(),
+            refresh.url.clone(),
+            http::Method::GET,
+            following.max,
+        ) {
+            Ok(()) => Some(Reading::Redirect(refresh.url.to_string())),
+            Err(error) => {
+                let message = error.message().to_owned();
+                self.hand_over.browser_stop.record(Stop::failed(error));
+                Some(Reading::Abort(message))
+            }
+        }
+    }
 }
 
 impl DocumentReader for BrowserReader {
@@ -97,12 +118,29 @@ impl DocumentReader for BrowserReader {
         self.learn(document, |read| {
             read.ended_at = Some(document.url.to_owned());
         });
+        let following = &self.hand_over.of_run.following;
+        let parsed_url = Url::parse(document.url).ok();
+        let refresh_allowed =
+            document.own && following.refresh && !following.handled.contains(&document.status);
+        if refresh_allowed
+            && body.is_none()
+            && let Some(url) = &parsed_url
+            && let Some(refresh) = document
+                .headers
+                .iter()
+                .filter(|(name, _)| name == "refresh")
+                .find_map(|(_, value)| refresh::parse(value, url))
+            && let Some(action) = self.follow_refresh(url, &refresh)
+        {
+            return action;
+        }
         let header = document
             .headers
             .iter()
             .find(|(name, _)| name == "content-type")
             .map(|(_, value)| value.as_str());
-        let path = url::Url::parse(document.url)
+        let path = parsed_url
+            .as_ref()
             .map(|url| url.path().to_owned())
             .unwrap_or_default();
         let (essence, charset) = match (declared(header), body) {
@@ -116,7 +154,7 @@ impl DocumentReader for BrowserReader {
             }
             let accepts = Accepts {
                 types: self.hand_over.content_types.clone(),
-                handled: self.handled.clone(),
+                handled: following.handled.clone(),
             };
             if let Some(refused) = accepts.refused(document.status, &essence) {
                 self.learn(document, |read| read.refused = Some(refused));
@@ -138,6 +176,20 @@ impl DocumentReader for BrowserReader {
         }
         let forced = self.hand_over.encoding.filter(|_| document.own);
         let found = charset::read(body, Kind::of(&essence), charset.as_deref(), forced);
+        if refresh_allowed && let Some(url) = &parsed_url {
+            let html: std::borrow::Cow<'_, str> = match found {
+                Some(Read { encoding, .. }) if encoding != encoding_rs::UTF_8 => {
+                    encoding.decode(body).0
+                }
+                _ => String::from_utf8_lossy(body),
+            };
+            let work = self.hand_over.run().identity.metrics().counted_work();
+            if let Some(refresh) = self.hand_over.untouched.markup_refresh(url, &html, work)
+                && let Some(action) = self.follow_refresh(url, &refresh)
+            {
+                return action;
+            }
+        }
         self.learn(document, |read| {
             read.not_document = None;
             if document.own {

@@ -731,6 +731,10 @@ pub enum NavigationKind {
     /// (ADR 0104): judged as a Hook's rewrite against scope, domain policy,
     /// robots.txt and Site preferences.
     RouteRewrite,
+    /// A redirect or refresh-stub hop of a crawl request's own document fetch
+    /// (ADR 0118): judged against scope, domain policy, duplicate visits,
+    /// robots.txt, Site preferences, and Politeness.
+    OwnRedirect,
 }
 
 /// The right a navigation gate gives one admitted request to go on, held
@@ -822,6 +826,40 @@ pub type Admission<'a> = Pin<Box<dyn Future<Output = Result<Permit, Refusal>> + 
 /// The boxed future [`NavigationGate::sending`] answers.
 pub type Sending<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
+/// A 3xx response on a crawl request's own main-frame navigation, paused
+/// before the browser follows it (ADR 0118).
+#[derive(Clone, Copy, Debug)]
+pub struct RedirectResponse<'a> {
+    /// The URL that answered with the 3xx.
+    pub url: &'a str,
+    /// The HTTP method of the request that answered.
+    pub method: &'a str,
+    /// Its 3xx status.
+    pub status: u16,
+    /// Its headers, their names lower-cased, as the site sent them.
+    pub headers: &'a [(String, String)],
+}
+
+/// How [`NavigationGate::judge_redirect`] tells the browser to act on a 3xx
+/// response of a crawl request's own navigation (ADR 0118).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedirectAction {
+    /// Let the browser follow the redirect (after any `Retry-After` wait
+    /// completed inside `judge_redirect`).
+    Follow,
+    /// Deliver this 3xx response unfollowed as the document (`crawl.handle_statuses`),
+    /// stripping `Location` from the browser's response while keeping the site's
+    /// original headers on the navigation's answer.
+    Handle,
+    /// Stop the navigation at once without sending another hop (e.g.
+    /// `too_many_redirects`, `response_not_ok`, or `response_unavailable`),
+    /// failing the browser navigation with `message`.
+    Abort(String),
+}
+
+/// The boxed future [`NavigationGate::judge_redirect`] answers.
+pub type RedirectJudgment<'a> = Pin<Box<dyn Future<Output = RedirectAction> + Send + 'a>>;
+
 /// The boxed future [`NavigationGate::judge_document`] answers.
 pub type DocumentJudgment<'a> = Pin<Box<dyn Future<Output = Result<(), Refusal>> + Send + 'a>>;
 
@@ -860,6 +898,14 @@ pub trait NavigationGate: Debug + Send + Sync {
     /// body: a gate that does not is handed an empty one, and the page
     /// takes no body from the browser for it.
     fn reads_document_body(&self) -> bool;
+
+    /// Judges a 3xx response on a crawl request's own main-frame navigation
+    /// before the browser follows it (ADR 0118): enforces `fetch.redirect.max`,
+    /// `crawl.handle_statuses`, unfollowed 3xx (`response_not_ok`), and 3xx
+    /// `Retry-After` waits.
+    fn judge_redirect<'a>(&'a self, _response: &'a RedirectResponse<'a>) -> RedirectJudgment<'a> {
+        Box::pin(std::future::ready(RedirectAction::Follow))
+    }
 }
 
 /// What a page carries for Foxhound (ADR 0087): its navigation gate and its
@@ -1055,6 +1101,13 @@ pub enum Reading {
     /// on a blank document, so nothing renders or downloads it; the
     /// handler's response keeps the site's status and headers.
     Stop,
+    /// Follow a declarative refresh stub at once as a `303 See Other`
+    /// redirect to this resolved HTTP(S) URL, keeping `own` armed for the
+    /// next hop (ADR 0118).
+    Redirect(String),
+    /// Fail the navigation at once (e.g. a refresh stub that exceeds
+    /// `fetch.redirect.max`) with `message`.
+    Abort(String),
 }
 
 /// Foxhound's document reader (ADR 0119), which Foxhound registers through

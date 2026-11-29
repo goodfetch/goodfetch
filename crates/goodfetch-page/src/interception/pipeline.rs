@@ -69,8 +69,8 @@ use crate::cdp::{
 use crate::errors::{gate_failure, gate_refused};
 use crate::page_events::Refusals;
 use crate::page_value::{
-    DocumentResponse, Navigation, NavigationKind, Permit, ReadDocument, Reader, Reading, Refusal,
-    SiteResponse,
+    DocumentResponse, Navigation, NavigationKind, Permit, ReadDocument, Reader, Reading,
+    RedirectAction, RedirectResponse, Refusal, SiteResponse,
 };
 use crate::paused_body;
 use crate::proxy::{self, PROXY_STATUS, ProxyPermit};
@@ -693,11 +693,18 @@ impl PageContext {
         // and body replace the browser's `GET` on the main frame's request
         // for its URL, unless a redirect sent it, so the routes see the
         // request it is (issue 2471).
-        if held.navigation
-            && !held.paused.redirected()
-            && let Some(own) = self.state.own(held.paused.url(), held.paused.headers())
-        {
-            held.apply(own);
+        if held.navigation {
+            if !held.paused.redirected() {
+                if let Some(own) = self.state.own(held.paused.url(), held.paused.headers()) {
+                    held.apply(own);
+                }
+            } else if let Some(own) = self.state.own_redirect(
+                held.paused.url(),
+                held.paused.method(),
+                held.paused.headers(),
+            ) {
+                held.apply(own);
+            }
         }
         // Step 2: page routes, the latest first, then Session routes.
         let routes = self
@@ -1708,15 +1715,18 @@ impl PageContext {
         }
         let network_id = held.paused.network_id().cloned();
         let before = lock(&self.permit).take();
-        let redirect = before
-            .as_ref()
-            .is_some_and(|(id, _)| id.is_some() && *id == network_id);
+        let redirect = held.paused.redirected()
+            || before
+                .as_ref()
+                .is_some_and(|(id, _)| id.is_some() && *id == network_id);
         drop(before);
         let navigation = Navigation {
             url: held.url().to_owned(),
             method: held.method().to_owned(),
             kind: if held.own_fetch && held.overrides.url.is_some() {
                 NavigationKind::RouteRewrite
+            } else if held.own_fetch && redirect {
+                NavigationKind::OwnRedirect
             } else if redirect {
                 NavigationKind::Redirect
             } else {
@@ -1888,6 +1898,49 @@ impl PageContext {
         if document {
             self.proxy_answered(paused, status).await;
         }
+        if document
+            && paused.responded()
+            && self.state.is_own_fetch()
+            && (300..400).contains(&status)
+            && let Some(gate) = self.driver.value().gate()
+        {
+            let headers = paused.response_header_list();
+            let redirect = RedirectResponse {
+                url: paused.url(),
+                method: paused.method(),
+                status,
+                headers: &headers,
+            };
+            match gate.judge_redirect(&redirect).await {
+                RedirectAction::Follow => {
+                    self.stored_or_sent_on(paused, storing).await;
+                    return;
+                }
+                RedirectAction::Handle => {
+                    if let Some(reader) = self.driver.reader() {
+                        self.read_document(reader, paused, status, true).await;
+                    } else {
+                        let read = self.body(paused.id()).await;
+                        let entries = paused.response_headers_without(&[
+                            "location",
+                            "content-encoding",
+                            "content-length",
+                        ]);
+                        self.fulfill_whole(paused.id(), status, entries, &read)
+                            .await;
+                    }
+                    return;
+                }
+                RedirectAction::Abort(message) => {
+                    self.fail_navigation(
+                        paused,
+                        gate_refused(paused.url(), &Refusal::Aborted { message }),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
         if let Some(refused) = hops::redirect(
             paused.url(),
             status,
@@ -1904,7 +1957,7 @@ impl PageContext {
             && !cdp_response::redirects(status)
             && let Some(reader) = self.driver.reader()
         {
-            self.read_document(reader, paused, status).await;
+            self.read_document(reader, paused, status, false).await;
             return;
         }
         // A response that never came (an error-stage pause) has no document
@@ -1928,7 +1981,13 @@ impl PageContext {
     /// on as it came, in the charset the reader names, or not at all, the
     /// page then left on a blank document and no download started. The
     /// navigation it answers keeps the site's own headers.
-    async fn read_document(&self, reader: &Reader, paused: &PausedRequest, status: u16) {
+    async fn read_document(
+        &self,
+        reader: &Reader,
+        paused: &PausedRequest,
+        status: u16,
+        strip_location: bool,
+    ) {
         let Some(page_id) = self.sender.page_id() else {
             return;
         };
@@ -1952,6 +2011,30 @@ impl PageContext {
             reading = reader.read(&document, Some(&read));
             body = Some(read);
         }
+        match reading {
+            Reading::Redirect(target) => {
+                reader.expect_own();
+                self.fulfill(
+                    paused.id(),
+                    Fulfillment {
+                        status: 303,
+                        headers: BTreeMap::from([("location".to_owned(), target)]),
+                        body: String::new(),
+                    },
+                )
+                .await;
+                return;
+            }
+            Reading::Abort(message) => {
+                self.fail_navigation(
+                    paused,
+                    gate_refused(paused.url(), &Refusal::Aborted { message }),
+                )
+                .await;
+                return;
+            }
+            _ => {}
+        }
         // A response read no further is judged by its headers alone.
         let judged = body.as_deref().unwrap_or_default();
         if self
@@ -1961,6 +2044,35 @@ impl PageContext {
         {
             return;
         }
+        self.apply_reading(
+            reader,
+            paused,
+            status,
+            &headers,
+            request_id,
+            body.as_deref(),
+            reading,
+            strip_location,
+        )
+        .await;
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "finishes one paused main-frame document read with the parts already extracted by `read_document`"
+    )]
+    async fn apply_reading(
+        &self,
+        reader: &Reader,
+        paused: &PausedRequest,
+        status: u16,
+        headers: &[(String, String)],
+        request_id: &str,
+        body: Option<&[u8]>,
+        reading: Reading,
+        strip_location: bool,
+    ) {
+        let judged = body.unwrap_or_default();
         let site = |stopped| SiteResponse {
             headers: headers.iter().cloned().collect(),
             stopped,
@@ -1987,7 +2099,7 @@ impl PageContext {
             }
             Reading::Charset(charset) => {
                 if !self
-                    .verify_charset_body(paused, status, &headers, judged.len())
+                    .verify_charset_body(paused, status, headers, judged.len())
                     .await
                 {
                     return;
@@ -2000,14 +2112,17 @@ impl PageContext {
                     .map(str::trim)
                     .filter(|essence| !essence.is_empty())
                     .unwrap_or("text/html");
-                // The body was read, after its content codings, so it is
-                // answered whole: the browser takes a charset only from
-                // the response it decodes.
-                let mut entries = paused.response_headers_without(&[
-                    "content-type",
-                    "content-encoding",
-                    "content-length",
-                ]);
+                let drop_headers: &[&str] = if strip_location {
+                    &[
+                        "content-type",
+                        "content-encoding",
+                        "content-length",
+                        "location",
+                    ]
+                } else {
+                    &["content-type", "content-encoding", "content-length"]
+                };
+                let mut entries = paused.response_headers_without(drop_headers);
                 entries.push(Header {
                     name: "Content-Type".to_owned(),
                     value: format!("{essence}; charset={charset}"),
@@ -2016,8 +2131,27 @@ impl PageContext {
                     .await;
             }
             Reading::AsItCame | Reading::Body => {
-                self.continue_response(paused.id()).await;
+                if strip_location {
+                    let read;
+                    let body_bytes = if let Some(read) = body {
+                        read
+                    } else {
+                        read = self.body(paused.id()).await;
+                        &read
+                    };
+                    reader.keep(request_id, site(false));
+                    let entries = paused.response_headers_without(&[
+                        "location",
+                        "content-encoding",
+                        "content-length",
+                    ]);
+                    self.fulfill_whole(paused.id(), status, entries, body_bytes)
+                        .await;
+                } else {
+                    self.continue_response(paused.id()).await;
+                }
             }
+            Reading::Redirect(_) | Reading::Abort(_) => {}
         }
     }
 

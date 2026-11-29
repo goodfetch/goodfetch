@@ -78,9 +78,8 @@ fn held_tree(executable_pages: bool) -> Sample {
     for _ in 0..2 * HELD_BYTES / block.len() as u64 {
         input.write_all(&block).unwrap();
     }
-    let sampler = Sampler::start(std::time::Instant::now(), executable_pages);
+    let sampler = Sampler::for_process(std::time::Instant::now(), shell.id(), executable_pages);
 
-    sampler.follow(shell.id());
     std::thread::sleep(std::time::Duration::from_millis(
         4 * super::INTERVAL_MILLISECONDS,
     ));
@@ -210,9 +209,8 @@ fn a_tree_with_no_live_process_gives_no_sample() {
     let mut child = std::process::Command::new("true").spawn().unwrap();
     let pid = child.id();
     child.wait().unwrap();
-    let sampler = Sampler::start(std::time::Instant::now(), false);
+    let sampler = Sampler::for_process(std::time::Instant::now(), pid, false);
 
-    sampler.follow(pid);
     std::thread::sleep(std::time::Duration::from_millis(
         4 * super::INTERVAL_MILLISECONDS,
     ));
@@ -240,9 +238,8 @@ fn an_exited_process_not_yet_waited_for_gives_no_sample() {
     while !std::fs::read_to_string(&gone).is_ok_and(|stat| stat.contains(") Z ")) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let sampler = Sampler::start(std::time::Instant::now(), false);
+    let sampler = Sampler::for_process(std::time::Instant::now(), pid, false);
 
-    sampler.follow(pid);
     std::thread::sleep(std::time::Duration::from_millis(
         4 * super::INTERVAL_MILLISECONDS,
     ));

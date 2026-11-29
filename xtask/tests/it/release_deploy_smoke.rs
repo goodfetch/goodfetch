@@ -14,6 +14,26 @@ fn repo_root() -> &'static Path {
         .expect("workspace root")
 }
 
+#[cfg(unix)]
+fn run_deploy_smoke(
+    script: &Path,
+    junit: &Path,
+    runner: &Path,
+    targets: Option<&str>,
+) -> std::process::Output {
+    let mut cmd = Command::new("bash");
+    cmd.arg(script).args([
+        "--junit",
+        &junit.to_string_lossy(),
+        "--runner",
+        &runner.to_string_lossy(),
+    ]);
+    if let Some(csv) = targets {
+        cmd.args(["--targets", csv]);
+    }
+    cmd.output().expect("run deploy-smoke")
+}
+
 /// Covers: story:1-15
 /// The deployment-target smoke runner exercises all seven required targets
 /// (`compose`, `kind`, `systemd`, `lambda`, `edge`, `cloud-run`,
@@ -30,16 +50,7 @@ fn deploy_smoke_covers_all_targets_for_both_products_and_fails_on_skip_or_failur
     let pass_runner = workspace.path().join("pass.sh");
     write_executable(&pass_runner, "#!/usr/bin/env bash\nexit 0\n");
     let pass_junit = workspace.path().join("pass.xml");
-    let pass = Command::new("bash")
-        .arg(&script)
-        .args([
-            "--junit",
-            &pass_junit.to_string_lossy(),
-            "--runner",
-            &pass_runner.to_string_lossy(),
-        ])
-        .output()
-        .expect("run deploy-smoke pass");
+    let pass = run_deploy_smoke(&script, &pass_junit, &pass_runner, None);
     assert!(
         pass.status.success(),
         "stdout:\n{}\nstderr:\n{}",
@@ -77,16 +88,7 @@ fn deploy_smoke_covers_all_targets_for_both_products_and_fails_on_skip_or_failur
         "#!/usr/bin/env bash\n[[ \"$2\" == \"kind\" ]] && exit 77\nexit 0\n",
     );
     let skip_junit = workspace.path().join("skip.xml");
-    let skip = Command::new("bash")
-        .arg(&script)
-        .args([
-            "--junit",
-            &skip_junit.to_string_lossy(),
-            "--runner",
-            &skip_runner.to_string_lossy(),
-        ])
-        .output()
-        .expect("run deploy-smoke skip");
+    let skip = run_deploy_smoke(&script, &skip_junit, &skip_runner, None);
     assert!(!skip.status.success(), "a skipped target must fail the job");
     let skip_xml = std::fs::read_to_string(&skip_junit).expect("read skip JUnit");
     assert!(
@@ -100,18 +102,7 @@ fn deploy_smoke_covers_all_targets_for_both_products_and_fails_on_skip_or_failur
         "compose,kind,systemd,lambda,edge,browser-host",
     ] {
         let omitted_junit = workspace.path().join("omitted.xml");
-        let omitted = Command::new("bash")
-            .arg(&script)
-            .args([
-                "--junit",
-                &omitted_junit.to_string_lossy(),
-                "--targets",
-                omitted_csv,
-                "--runner",
-                &pass_runner.to_string_lossy(),
-            ])
-            .output()
-            .expect("run deploy-smoke omitted");
+        let omitted = run_deploy_smoke(&script, &omitted_junit, &pass_runner, Some(omitted_csv));
         assert!(
             !omitted.status.success(),
             "omitting a required target ({omitted_csv}) must fail the job"
@@ -125,16 +116,7 @@ fn deploy_smoke_covers_all_targets_for_both_products_and_fails_on_skip_or_failur
         "#!/usr/bin/env bash\n[[ \"$1\" == \"foxhound\" && \"$2\" == \"lambda\" ]] && exit 1\nexit 0\n",
     );
     let fail_junit = workspace.path().join("fail.xml");
-    let fail = Command::new("bash")
-        .arg(&script)
-        .args([
-            "--junit",
-            &fail_junit.to_string_lossy(),
-            "--runner",
-            &fail_runner.to_string_lossy(),
-        ])
-        .output()
-        .expect("run deploy-smoke fail");
+    let fail = run_deploy_smoke(&script, &fail_junit, &fail_runner, None);
     assert!(!fail.status.success(), "a red smoke run must fail the job");
 }
 

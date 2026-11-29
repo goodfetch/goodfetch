@@ -841,7 +841,7 @@ export type PanicEnded = "call" | "attempt" | "page" | "session" | "browser" | "
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EngineStep".
  */
-export type EngineStep = "login_recovery" | "challenge_ladder" | "approval";
+export type EngineStep = "login_recovery" | "challenge_ladder" | "approval" | "browser_offline";
 /**
  * The Frontier's answer to a seed or an enqueue (ADRs 0079 and 0093): a
  * value, never an error, since a request is one among many.

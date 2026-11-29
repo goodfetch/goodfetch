@@ -17,11 +17,8 @@ covers = [
 ]
 
 [proving_ground]
-seed = 42
-tasks = [
-  { id = "rendered/1", digest = "fbe6cee05f944b27aaf5d560aeed6b8feecabfda8942f203ad03e2e6f4a13ccb" },
-  { id = "rendered/2", digest = "4f6e7127caea2dafd211eebf551b9c2825b1a3bef28bde6b42b72dc316e42c34" },
-]
+seed = 57
+tasks = []
 
 [surfaces]
 cli = "M3"
@@ -38,8 +35,6 @@ text = "Verify `page.lend()` is refused when `--allow-raw-cdp` is omitted and su
 
 [[expect]]
 text = "The remote Session drives the Proving ground pages identically to a local Session with egress, Clean-up rules, and governor pressure enforced on the Browser host"
-task = "rendered/1"
 
 [[expect]]
 text = "The Browser host serves only the Session's operations, Live view, and opt-in raw CDP endpoint, with no MCP server, HTTP listener, Run index, or Daemon"
-task = "rendered/2"

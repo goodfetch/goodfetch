@@ -7904,6 +7904,11 @@
           "const": "approval",
           "description": "A person's approval of a model's or Recipe's unlisted domain or login action (ADR 0056).",
           "type": "string"
+        },
+        {
+          "const": "browser_offline",
+          "description": "A person's own Browser host went offline while serving a Session (ADR 0056).",
+          "type": "string"
         }
       ]
     },
@@ -34537,12 +34542,36 @@
                     "anyOf": [
                       {
                         "additionalProperties": false,
-                        "description": "What `browser.host` holds: the Browser host a Run's Sessions drive their\nbrowsers through (ADRs 0022 and 0096).",
+                        "description": "What `browser.host` holds: the Browser host a Run's Sessions drive their\nbrowsers through (ADRs 0022, 0056 and 0096).",
                         "properties": {
                           "address": {
                             "arrived_in": "0.1",
-                            "description": "The Browser host's address, such as `127.0.0.1:9444`,\n`ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. A\nnon-loopback address without TLS (`wss://`) is refused, as `daemon run`\nrefuses one (ADRs 0017 and 0022).",
+                            "description": "The Browser host's address, such as `127.0.0.1:9444`,\n`ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. Under\n`mode = \"personal\"`, the engine listens here for the person's\n`browser-host --connect` process. A non-loopback address without TLS\n(`wss://`) is refused, as `daemon run` refuses one (ADRs 0017 and 0022).",
                             "type": "string"
+                          },
+                          "mode": {
+                            "anyOf": [
+                              {
+                                "description": "Whether a Browser host is operated by an operator (`hosted`, listening via\n`browser-host --listen`) or by a person on their own machine (`personal`,\nconnecting out via `browser-host --connect`, ADR 0056).",
+                                "oneOf": [
+                                  {
+                                    "const": "hosted",
+                                    "description": "Operator-hosted Browser host: the engine dials `address`; link loss\nfails calls with retryable `browser_host_unreachable` while the Session\nstays `Open`.",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "personal",
+                                    "description": "Person's own Browser host: the Browser host connects out to `address`;\nlink loss puts the Session `Offline` in a `\"your browser is offline\"`\nHuman pause and resumes when the host reconnects (ADR 0056; issue 756).",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "arrived_in": "0.1",
+                            "description": "Whether this Browser host is operator-hosted (`hosted`, default) or a\nperson's own outbound host (`personal`, ADR 0056)."
                           },
                           "token": {
                             "arrived_in": "0.1",
@@ -40148,12 +40177,36 @@
                     "anyOf": [
                       {
                         "additionalProperties": false,
-                        "description": "What `browser.host` holds: the Browser host a Run's Sessions drive their\nbrowsers through (ADRs 0022 and 0096).",
+                        "description": "What `browser.host` holds: the Browser host a Run's Sessions drive their\nbrowsers through (ADRs 0022, 0056 and 0096).",
                         "properties": {
                           "address": {
                             "arrived_in": "0.1",
-                            "description": "The Browser host's address, such as `127.0.0.1:9444`,\n`ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. A\nnon-loopback address without TLS (`wss://`) is refused, as `daemon run`\nrefuses one (ADRs 0017 and 0022).",
+                            "description": "The Browser host's address, such as `127.0.0.1:9444`,\n`ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. Under\n`mode = \"personal\"`, the engine listens here for the person's\n`browser-host --connect` process. A non-loopback address without TLS\n(`wss://`) is refused, as `daemon run` refuses one (ADRs 0017 and 0022).",
                             "type": "string"
+                          },
+                          "mode": {
+                            "anyOf": [
+                              {
+                                "description": "Whether a Browser host is operated by an operator (`hosted`, listening via\n`browser-host --listen`) or by a person on their own machine (`personal`,\nconnecting out via `browser-host --connect`, ADR 0056).",
+                                "oneOf": [
+                                  {
+                                    "const": "hosted",
+                                    "description": "Operator-hosted Browser host: the engine dials `address`; link loss\nfails calls with retryable `browser_host_unreachable` while the Session\nstays `Open`.",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "personal",
+                                    "description": "Person's own Browser host: the Browser host connects out to `address`;\nlink loss puts the Session `Offline` in a `\"your browser is offline\"`\nHuman pause and resumes when the host reconnects (ADR 0056; issue 756).",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "arrived_in": "0.1",
+                            "description": "Whether this Browser host is operator-hosted (`hosted`, default) or a\nperson's own outbound host (`personal`, ADR 0056)."
                           },
                           "token": {
                             "arrived_in": "0.1",
@@ -45775,12 +45828,36 @@
                     "anyOf": [
                       {
                         "additionalProperties": false,
-                        "description": "What `browser.host` holds: the Browser host a Run's Sessions drive their\nbrowsers through (ADRs 0022 and 0096).",
+                        "description": "What `browser.host` holds: the Browser host a Run's Sessions drive their\nbrowsers through (ADRs 0022, 0056 and 0096).",
                         "properties": {
                           "address": {
                             "arrived_in": "0.1",
-                            "description": "The Browser host's address, such as `127.0.0.1:9444`,\n`ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. A\nnon-loopback address without TLS (`wss://`) is refused, as `daemon run`\nrefuses one (ADRs 0017 and 0022).",
+                            "description": "The Browser host's address, such as `127.0.0.1:9444`,\n`ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. Under\n`mode = \"personal\"`, the engine listens here for the person's\n`browser-host --connect` process. A non-loopback address without TLS\n(`wss://`) is refused, as `daemon run` refuses one (ADRs 0017 and 0022).",
                             "type": "string"
+                          },
+                          "mode": {
+                            "anyOf": [
+                              {
+                                "description": "Whether a Browser host is operated by an operator (`hosted`, listening via\n`browser-host --listen`) or by a person on their own machine (`personal`,\nconnecting out via `browser-host --connect`, ADR 0056).",
+                                "oneOf": [
+                                  {
+                                    "const": "hosted",
+                                    "description": "Operator-hosted Browser host: the engine dials `address`; link loss\nfails calls with retryable `browser_host_unreachable` while the Session\nstays `Open`.",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "personal",
+                                    "description": "Person's own Browser host: the Browser host connects out to `address`;\nlink loss puts the Session `Offline` in a `\"your browser is offline\"`\nHuman pause and resumes when the host reconnects (ADR 0056; issue 756).",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "arrived_in": "0.1",
+                            "description": "Whether this Browser host is operator-hosted (`hosted`, default) or a\nperson's own outbound host (`personal`, ADR 0056)."
                           },
                           "token": {
                             "arrived_in": "0.1",

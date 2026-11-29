@@ -606,10 +606,7 @@ fn build_engine(
 ) -> Result<Engine, ()> {
     let (engine_identity, composition) = match parsed {
         Parsed::HandWritten(Command::BrowserHost(arguments)) => (
-            Identity {
-                product: Product::Collie,
-                ..identity
-            },
+            identity,
             crate::composition::browser_host_composition(
                 arguments.listen.is_some(),
                 arguments.allow_raw_cdp,

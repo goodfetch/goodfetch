@@ -1395,6 +1395,8 @@ class EngineStep(StrEnum):
     """The Challenge ladder (ADR 0035)."""
     approval = "approval"
     """A person's approval of a model's or Recipe's unlisted domain or login action (ADR 0056)."""
+    browser_offline = "browser_offline"
+    """A person's own Browser host went offline while serving a Session (ADR 0056)."""
 
 
 class Enqueued1(BaseModel):

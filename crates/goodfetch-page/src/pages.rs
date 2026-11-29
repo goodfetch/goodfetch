@@ -250,7 +250,7 @@ impl RunOfCall for PageRuns {
             if let Some(run_id) = self.sessions.page_run(page_id).await {
                 return Some(run_id);
             }
-            self.remote.page_run(&PageId(page_id.to_owned())).await
+            self.remote.page_run(&PageId(page_id.to_owned()))
         })
     }
 

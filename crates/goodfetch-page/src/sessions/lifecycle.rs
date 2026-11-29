@@ -109,13 +109,6 @@ pub(crate) enum Suspended {
 
 /// What happens to a Session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "lending, Browser hosts and the Session pool wire their events with their tickets (spec #594)"
-    )
-)]
 pub(crate) enum SessionEvent {
     /// The opening call finished.
     SourceReady,

@@ -16,7 +16,6 @@ use clap::Args;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Dependencies, Engine};
-use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::daemon::DaemonEndpoint;
 use goodfetch_protocol::page::browser_host::{BrowserHostAddress, BrowserHostReady};
 use tokio_util::sync::CancellationToken;
@@ -79,89 +78,122 @@ pub(super) fn run(
         }
     };
 
-    let (ephemeral, ephemeral_home) = match create_ephemeral_home(machine) {
-        Ok(pair) => pair,
-        Err(message) => {
-            tracing::error!("{message}");
-            return ExitCode::FAILURE;
+    // Under `--listen` (operator-hosted), run in an ephemeral home that is wiped
+    // on exit (ADR 0022). Under `--connect` (person's own machine), serve their
+    // Profile directory or running browser in place with nothing copied back and
+    // nothing wiped (ADR 0056; issue 756).
+    let ephemeral = match &mode {
+        Mode::Listen(_) => {
+            let (ephemeral, ephemeral_home) = match create_ephemeral_home(machine) {
+                Ok(pair) => pair,
+                Err(message) => {
+                    tracing::error!("{message}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            dependencies.home = ephemeral_home;
+            dependencies.run_state_location = RunStateLocation::PerMajor;
+            Some(ephemeral)
         }
+        Mode::Connect(_) => None,
     };
-    dependencies.home = ephemeral_home;
-    dependencies.run_state_location = RunStateLocation::PerMajor;
 
     let threads = runtime::Threads::of(machine.settings.as_ref().ok());
     let runtime = runtime::multi_thread(threads);
-    let exit = runtime.block_on(async move {
-        let shutdown = CancellationToken::new();
-        let signal_cancel = shutdown.clone();
-        match mode {
-            Mode::Listen(socket_addr) => {
-                let (listener, endpoint) = match Network::Os.listen_at(socket_addr).await {
-                    Ok(bound) => bound,
-                    Err(error) => {
-                        tracing::error!(address = %socket_addr, %error, "the Browser host cannot listen on the requested address");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let bound_address = match &endpoint {
-                    DaemonEndpoint::Tcp(addr) => addr.to_string(),
-                    DaemonEndpoint::Unix(path) => path.display().to_string(),
-                };
-                let ready = BrowserHostReady {
-                    address: bound_address,
-                    pid: std::process::id(),
-                    product: Product::Collie,
-                    version: engine.identity().product_version.clone(),
-                };
-                output::json(&ready);
-                tokio::select! {
-                    result = engine.run_browser_host_listen(listener, token, dependencies, shutdown) => {
-                        match result {
-                            Ok(()) => ExitCode::SUCCESS,
-                            Err(error) => {
-                                tracing::error!(%error, "the Browser host listener failed");
-                                ExitCode::FAILURE
-                            }
-                        }
-                    }
-                    () = wait_for_shutdown_signal() => {
-                        signal_cancel.cancel();
-                        ExitCode::SUCCESS
-                    }
-                }
-            }
-            Mode::Connect(socket_addr) => {
-                let connection = match transport::connect_daemon(&DaemonEndpoint::Tcp(socket_addr)).await {
-                    Ok(connection) => connection,
-                    Err(error) => {
-                        tracing::error!(address = %socket_addr, %error, "the Browser host could not connect to the engine");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                tokio::select! {
-                    result = engine.run_browser_host_connect(connection, token, dependencies, shutdown) => {
-                        match result {
-                            Ok(()) => ExitCode::SUCCESS,
-                            Err(message) => {
-                                tracing::error!("{message}");
-                                ExitCode::FAILURE
-                            }
-                        }
-                    }
-                    () = wait_for_shutdown_signal() => {
-                        signal_cancel.cancel();
-                        ExitCode::SUCCESS
-                    }
-                }
-            }
-        }
-    });
+    let exit = runtime.block_on(run_async(mode, engine, token, dependencies));
     runtime.shutdown_background();
-    // Explicitly wipe the ephemeral profile directory before exiting (ADR 0022).
-    if let Err(error) = ephemeral.close() {
+    // Explicitly wipe the ephemeral profile directory for `--listen` only (ADR 0022).
+    if let Some(ephemeral) = ephemeral
+        && let Err(error) = ephemeral.close()
+    {
         tracing::warn!(%error, "could not remove the Browser host ephemeral profile folder");
     }
     exit
+}
+
+async fn run_async(
+    mode: Mode,
+    engine: &Engine,
+    token: String,
+    dependencies: Dependencies,
+) -> ExitCode {
+    let shutdown = CancellationToken::new();
+    let signal_cancel = shutdown.clone();
+    let finished = CancellationToken::new();
+    let signal_done = finished.clone();
+    let watch_signal = async move {
+        tokio::select! {
+            () = signal_done.cancelled() => {}
+            () = wait_for_shutdown_signal() => {
+                signal_cancel.cancel();
+            }
+        }
+    };
+    match mode {
+        Mode::Listen(socket_addr) => {
+            let (listener, endpoint) = match Network::Os.listen_at(socket_addr).await {
+                Ok(bound) => bound,
+                Err(error) => {
+                    tracing::error!(address = %socket_addr, %error, "the Browser host cannot listen on the requested address");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let bound_address = match &endpoint {
+                DaemonEndpoint::Tcp(addr) => addr.to_string(),
+                DaemonEndpoint::Unix(path) => path.display().to_string(),
+            };
+            let ready = BrowserHostReady {
+                address: bound_address,
+                pid: std::process::id(),
+                product: engine.identity().product,
+                version: engine.identity().product_version.clone(),
+            };
+            output::json(&ready);
+            // Always run `run_browser_host_listen` to completion so every
+            // launched browser stops cleanly before `ephemeral.close()`.
+            let serve = async {
+                let result = engine
+                    .run_browser_host_listen(listener, token, dependencies, shutdown)
+                    .await;
+                finished.cancel();
+                result
+            };
+            let (result, ()) = tokio::join!(serve, watch_signal);
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    tracing::error!(%error, "the Browser host listener failed");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Mode::Connect(socket_addr) => {
+            let connection = match transport::connect_daemon(&DaemonEndpoint::Tcp(socket_addr))
+                .await
+            {
+                Ok(connection) => connection,
+                Err(error) => {
+                    tracing::error!(address = %socket_addr, %error, "the Browser host could not connect to the engine");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let serve = async {
+                let result = engine
+                    .run_browser_host_connect(connection, token, dependencies, shutdown)
+                    .await;
+                finished.cancel();
+                result
+            };
+            let (result, ()) = tokio::join!(serve, watch_signal);
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    tracing::error!("{message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
 }
 
 enum Mode {

@@ -35,14 +35,20 @@ class BrowserGeolocation(TypedDict):
 
 class BrowserHost(TypedDict):
     """What `browser.host` holds: the Browser host a Run's Sessions drive their
-    browsers through (ADRs 0022 and 0096).
+    browsers through (ADRs 0022, 0056 and 0096).
     """
 
     address: str
     """The Browser host's address, such as `127.0.0.1:9444`,
-    `ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. A
-    non-loopback address without TLS (`wss://`) is refused, as `daemon run`
-    refuses one (ADRs 0017 and 0022).
+    `ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. Under
+    `mode = "personal"`, the engine listens here for the person's
+    `browser-host --connect` process. A non-loopback address without TLS
+    (`wss://`) is refused, as `daemon run` refuses one (ADRs 0017 and 0022).
+    """
+
+    mode: NotRequired[Literal["hosted", "personal"] | None]
+    """Whether this Browser host is operator-hosted (`hosted`, default) or a
+    person's own outbound host (`personal`, ADR 0056).
     """
 
     token: NotRequired[str | None]

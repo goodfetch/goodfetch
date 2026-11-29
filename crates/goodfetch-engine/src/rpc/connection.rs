@@ -782,6 +782,11 @@ async fn serve_carried(
     let trace_mirror = access.trace_mirror();
     if let Some(mirror) = &trace_mirror {
         mirror.attach(outgoing.clone()).await;
+        connection
+            .engine
+            .known_certificates()
+            .attach_mirror(outgoing.clone())
+            .await;
     }
     let mut session = Session {
         dispatch,
@@ -806,6 +811,12 @@ async fn serve_carried(
     let ended = session.run(&mut reading).await;
     if let Some(mirror) = &trace_mirror {
         mirror.detach().await;
+        session
+            .connection
+            .engine
+            .known_certificates()
+            .detach_mirror()
+            .await;
     }
     let authenticated = session.connection.surface.get().is_some();
     logging.cancel();
@@ -1217,7 +1228,13 @@ impl Session<'_> {
             (ConnectionEffect::Handshake, Message::Hello(id, call)) => self.open(id, &call).await,
             (ConnectionEffect::Serve, Message::Request(id, call)) => self.request(id, &call).await,
             (ConnectionEffect::Serve, Message::Notification(notification)) => {
-                self.notification(notification);
+                if notification.method() == crate::known_certificates::CERT_PINS_NOTIFICATION
+                    && self.access.trace_mirror().is_some()
+                {
+                    self.seed_cert_pins(&notification).await;
+                } else {
+                    self.notification(notification);
+                }
                 Flow::Continue
             }
             (ConnectionEffect::Serve, Message::Reply { id, answer }) => {
@@ -1778,6 +1795,48 @@ impl Session<'_> {
                 self.in_flight.remove(&id);
             }
             Told::OwnTaskPanicked => self.own_task_panicked = true,
+        }
+    }
+
+    /// Imports certificate pins synced from the driving engine into this
+    /// Browser host's known-certificates store before `run.start` runs
+    /// (ADR 0042; ticket #754).
+    async fn seed_cert_pins(&self, notification: &Call) {
+        #[derive(serde::Deserialize)]
+        struct SeededPin {
+            host: String,
+            spki_sha256: String,
+            pinned_at: String,
+            run_id: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Params {
+            person: String,
+            pins: Vec<SeededPin>,
+        }
+        let Some(Params { person, pins }) = read_params(notification) else {
+            tracing::debug!("a `$/cert_pins` notification was unreadable");
+            return;
+        };
+        let store = self.connection.engine.known_certificates();
+        for entry in pins {
+            let Some(key) = crate::known_certificates::KeyHash::from_text(&entry.spki_sha256)
+            else {
+                continue;
+            };
+            let Ok(pinned_at) = entry.pinned_at.parse::<jiff::Timestamp>() else {
+                continue;
+            };
+            let run_id = entry
+                .run_id
+                .as_deref()
+                .and_then(|raw| goodfetch_protocol::run::RunId::parse(raw).ok());
+            if let Err(error) = store
+                .seed_pin(&person, &entry.host, &key, run_id.as_ref(), pinned_at)
+                .await
+            {
+                tracing::warn!(host = %entry.host, %error, "could not seed synced certificate pin on Browser host");
+            }
         }
     }
 

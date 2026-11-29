@@ -15,15 +15,33 @@ use crate::catalog::{Authority, Product, Setting, ValueKind, ValueShape};
 use crate::connection::ProductVersion;
 use crate::secret_reference::SecretReference;
 
+/// Whether a Browser host is operated by an operator (`hosted`, listening via
+/// `browser-host --listen`) or by a person on their own machine (`personal`,
+/// connecting out via `browser-host --connect`, ADR 0056).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserHostMode {
+    /// Operator-hosted Browser host: the engine dials `address`; link loss
+    /// fails calls with retryable `browser_host_unreachable` while the Session
+    /// stays `Open`.
+    #[default]
+    Hosted,
+    /// Person's own Browser host: the Browser host connects out to `address`;
+    /// link loss puts the Session `Offline` in a `"your browser is offline"`
+    /// Human pause and resumes when the host reconnects (ADR 0056; issue 756).
+    Personal,
+}
+
 /// What `browser.host` holds: the Browser host a Run's Sessions drive their
-/// browsers through (ADRs 0022 and 0096).
+/// browsers through (ADRs 0022, 0056 and 0096).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserHostSetting {
     /// The Browser host's address, such as `127.0.0.1:9444`,
-    /// `ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. A
-    /// non-loopback address without TLS (`wss://`) is refused, as `daemon run`
-    /// refuses one (ADRs 0017 and 0022).
+    /// `ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. Under
+    /// `mode = "personal"`, the engine listens here for the person's
+    /// `browser-host --connect` process. A non-loopback address without TLS
+    /// (`wss://`) is refused, as `daemon run` refuses one (ADRs 0017 and 0022).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub address: String,
     /// Path to the file holding the Browser host's authentication token (what
@@ -36,6 +54,19 @@ pub struct BrowserHostSetting {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub token: Option<String>,
+    /// Whether this Browser host is operator-hosted (`hosted`, default) or a
+    /// person's own outbound host (`personal`, ADR 0056).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub mode: Option<BrowserHostMode>,
+}
+
+impl BrowserHostSetting {
+    /// Effective mode of this Browser host (`Hosted` when `mode` is omitted).
+    #[must_use]
+    pub fn effective_mode(&self) -> BrowserHostMode {
+        self.mode.unwrap_or_default()
+    }
 }
 
 impl crate::catalog::SettingJson for BrowserHostSetting {
@@ -182,10 +213,12 @@ pub const BROWSER_HOST_SHAPE: ValueShape = ValueShape {
             json!({
                 "address": "127.0.0.1:9444",
                 "token_file": "/run/goodfetch/browser-host.token",
+                "mode": "hosted",
             }),
             json!({
                 "address": "wss://browser-host.example:9444",
                 "token": "env:BROWSER_HOST_TOKEN",
+                "mode": "personal",
             }),
         ]
     },

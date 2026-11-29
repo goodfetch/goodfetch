@@ -84,7 +84,7 @@ export interface FoxhoundSettings {
      *
      * `browser.host`.
      */
-    readonly host?: { readonly address: string; readonly token?: string | null; readonly tokenFile?: string | null } | null;
+    readonly host?: { readonly address: string; readonly mode?: "hosted" | "personal" | null; readonly token?: string | null; readonly tokenFile?: string | null } | null;
     /**
      * Whether the Session's pages emulate a mobile viewport (`meta viewport` tag and mobile layout): `false` by default (Playwright's `isMobile`). Chromium only: `true` outside Chromium raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.
      *
@@ -1614,7 +1614,7 @@ export interface CrawlSettings {
      *
      * `browser.host`.
      */
-    readonly host?: { readonly address: string; readonly token?: string | null; readonly tokenFile?: string | null } | null;
+    readonly host?: { readonly address: string; readonly mode?: "hosted" | "personal" | null; readonly token?: string | null; readonly tokenFile?: string | null } | null;
     /**
      * Whether the Session's pages emulate a mobile viewport (`meta viewport` tag and mobile layout): `false` by default (Playwright's `isMobile`). Chromium only: `true` outside Chromium raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.
      *

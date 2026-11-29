@@ -39,6 +39,19 @@ use crate::sqlite_store::{
     StoreFile, Wait,
 };
 use crate::tasks::{ActorStopped, TaskOwner};
+use crate::wire;
+
+/// JSON-RPC notification from the engine to a Browser host syncing existing
+/// known-certificate pins before `run.start` (ADR 0042; ticket #754).
+pub const CERT_PINS_NOTIFICATION: &str = "$/cert_pins";
+
+/// JSON-RPC notification from a Browser host back to its engine reporting a
+/// newly pinned certificate (ADR 0042; ticket #754).
+pub const CERT_PINNED_NOTIFICATION: &str = "$/cert_pinned";
+
+/// JSON-RPC notification from a Browser host back to its engine reporting a
+/// changed certificate waiting for a person (ADR 0042; ticket #754).
+pub const CERT_CHANGED_NOTIFICATION: &str = "$/cert_changed";
 
 /// The kind of exception a host was reached through, as Provenance marks
 /// what was fetched under it.
@@ -225,6 +238,7 @@ pub enum KnownCertificatesError {
 #[derive(Clone, Debug)]
 pub struct KnownCertificates {
     store: Arc<KeptStore<CertificatesFile>>,
+    mirror: Arc<tokio::sync::RwLock<Option<tokio::sync::mpsc::Sender<wire::Line>>>>,
 }
 
 /// The store's file and the VFS it opens through.
@@ -335,31 +349,25 @@ impl KnownCertificates {
         };
         Self {
             store: Arc::new(KeptStore::of(file, "known-certificates-writer", owner)),
+            mirror: Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
 
-    /// What the store holds for `person`'s `host`. A store never written
-    /// holds nothing, and is not created.
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot be read or is of another major.
-    pub async fn find(&self, person: &str, host: &str) -> Result<Found, KnownCertificatesError> {
-        let (person, host) = (person.to_owned(), host.to_owned());
-        self.read(Found::Unpinned, move |connection| {
-            find_in(connection, &person, &host)
-        })
-        .await
+    /// Attaches a Browser host outgoing connection so first pins and changed
+    /// keys are reported back to the driving engine before the RPC reply
+    /// (ADR 0042; ticket #754).
+    pub(crate) async fn attach_mirror(&self, outgoing: tokio::sync::mpsc::Sender<wire::Line>) {
+        *self.mirror.write().await = Some(outgoing);
     }
 
-    /// Pins `key` for `person`'s `host`, at `now`, by `run_id`, unless the
-    /// host already has a row, which is kept.
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot be written, is of another major, or its writer
-    /// stopped.
-    pub async fn pin(
+    /// Detaches the Browser host outgoing mirror when its connection ends.
+    pub(crate) async fn detach_mirror(&self) {
+        *self.mirror.write().await = None;
+    }
+
+    /// Seeds a pin synced from the driving engine into this Browser host's
+    /// local store without echoing a `$/cert_pinned` notification back.
+    pub(crate) async fn seed_pin(
         &self,
         person: &str,
         host: &str,
@@ -392,6 +400,52 @@ impl KnownCertificates {
         .await
     }
 
+    /// What the store holds for `person`'s `host`. A store never written
+    /// holds nothing, and is not created.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read or is of another major.
+    pub async fn find(&self, person: &str, host: &str) -> Result<Found, KnownCertificatesError> {
+        let (person, host) = (person.to_owned(), host.to_owned());
+        self.read(Found::Unpinned, move |connection| {
+            find_in(connection, &person, &host)
+        })
+        .await
+    }
+
+    /// Pins `key` for `person`'s `host`, at `now`, by `run_id`, unless the
+    /// host already has a row, which is kept.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be written, is of another major, or its writer
+    /// stopped.
+    pub async fn pin(
+        &self,
+        person: &str,
+        host: &str,
+        key: &KeyHash,
+        run_id: Option<&RunId>,
+        now: Timestamp,
+    ) -> Result<Pinned, KnownCertificatesError> {
+        let outcome = self.seed_pin(person, host, key, run_id, now).await?;
+        if outcome == Pinned::First
+            && let Some(sender) = self.mirror.read().await.clone()
+        {
+            let payload = serde_json::json!({
+                "person": person,
+                "host": host,
+                "spki_sha256": key.to_string(),
+                "run_id": run_id.map(RunId::as_str),
+                "pinned_at": now.to_string(),
+            });
+            let bytes = wire::notification_line(CERT_PINNED_NOTIFICATION, &payload);
+            let _ = sender.send(wire::Line::from(bytes)).await;
+        }
+        Ok(outcome)
+    }
+
     /// Records `key`, which `person`'s pinned `host` presented at `now` in
     /// `run_id` and was stopped for, as the change waiting for a person; it
     /// replaces any change recorded before.
@@ -408,8 +462,8 @@ impl KnownCertificates {
         run_id: Option<&RunId>,
         now: Timestamp,
     ) -> Result<(), KnownCertificatesError> {
-        let (person, host, key) = (person.to_owned(), host.to_owned(), *key);
-        let run_id = run_id.cloned();
+        let (person_owned, host_owned, key_copy) = (person.to_owned(), host.to_owned(), *key);
+        let run_id_owned = run_id.cloned();
         self.write(None, move |connection| {
             connection
                 .prepare_cached(
@@ -418,16 +472,28 @@ impl KnownCertificates {
                 )
                 .and_then(|mut statement| {
                     statement.execute((
-                        &person,
-                        &host,
-                        key.stored(),
+                        &person_owned,
+                        &host_owned,
+                        key_copy.stored(),
                         now.to_string(),
-                        run_id.as_ref().map(RunId::as_str),
+                        run_id_owned.as_ref().map(RunId::as_str),
                     ))
                 })
                 .map(drop)
         })
-        .await
+        .await?;
+        if let Some(sender) = self.mirror.read().await.clone() {
+            let payload = serde_json::json!({
+                "person": person,
+                "host": host,
+                "spki_sha256": key.to_string(),
+                "run_id": run_id.map(RunId::as_str),
+                "seen_at": now.to_string(),
+            });
+            let bytes = wire::notification_line(CERT_CHANGED_NOTIFICATION, &payload);
+            let _ = sender.send(wire::Line::from(bytes)).await;
+        }
+        Ok(())
     }
 
     /// Pins `key` for `person`'s `host` in place of its pin, dated `now`

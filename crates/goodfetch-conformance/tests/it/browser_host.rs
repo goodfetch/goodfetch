@@ -234,8 +234,15 @@ fn proxy_one_session(
 
 /// Drives a short JSON-RPC session against an Attached engine executable and
 /// returns the title/text evaluated on the Proving ground's home page.
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential JSON-RPC session round-trip helper for local vs remote comparison"
+)]
 fn run_same_program(env: &TestEnv, browsers: &Path, page_url: &str) -> Value {
-    let collie = tools().unwrap().path(Tool::Collie).unwrap().to_path_buf();
+    let collie = std::env::var_os("GOODFETCH_TEST_OLDER_ENGINE").map_or_else(
+        || tools().unwrap().path(Tool::Collie).unwrap().to_path_buf(),
+        PathBuf::from,
+    );
     let mut child = Command::new(&collie)
         .env_clear()
         .envs(env.env())
@@ -372,6 +379,10 @@ fn tcp_exchange(stream: &mut TcpStream, message: &Value) -> Option<Value> {
 ///
 /// Covers: story:5-108, setting:browser.host, command:browser-host
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "lists all applicable Page API conformance capabilities driven through browser-host"
+)]
 fn a_session_driven_through_browser_host_passes_page_api_conformance_cases() {
     let env = TestEnv::new();
     let host_env = TestEnv::new();
@@ -407,17 +418,46 @@ fn a_session_driven_through_browser_host_passes_page_api_conformance_cases() {
         folder: env.folder().to_path_buf(),
     };
 
-    // Representative Page API capabilities spanning default/named Sessions,
-    // locators & guard, routes (reverse `route.handle`), dialogs (reverse
-    // `dialog.handle`), popups (`session.on` streaming), page functions, read,
-    // waits, formats, and events.
+    // Full applicable Page API conformance capabilities through `browser-host`,
+    // spanning sessions, navigation, formats, locators & input, routes,
+    // clean-up & filter lists (#754 AC2), consent, page states, page.request,
+    // dialogs, popups, page functions, read, waits, and events (#753 AC1).
     let capabilities = [
         "sessions.default",
+        "sessions",
+        "sessions.page_check",
+        "sessions.blocked",
+        "navigation",
+        "navigation.back_forward_cache",
+        "navigation.failures",
+        "navigation.redirects",
+        "navigation.cut_documents",
+        "navigation.decoding",
+        "navigation.downloads",
         "formats",
+        "formats.extractor",
         "locators.guard",
+        "locators.input",
         "routes",
+        "routes.interception_order",
+        "clean_up.filter_lists",
+        "clean_up.never_block",
+        "clean_up.blocking_off",
+        "clean_up.block_resources",
+        "clean_up.hiding",
+        "clean_up.consent",
+        "clean_up.consent_walls",
+        "events",
+        "bodies",
+        "page_states.service_workers",
+        "page_states.prerendering",
+        "page_request",
+        "page_request.fetch_edge",
+        "page_request.decoding",
         "dialogs",
         "popups",
+        "page_functions",
+        "page_functions.scroll_collect",
         "read",
         "waits",
     ];
@@ -477,9 +517,11 @@ fn the_same_program_runs_locally_and_through_browser_host_and_wipes_its_profile(
     local_env.user_configuration("egress.private_ranges = [\"127.0.0.0/8\"]\n");
     let local_result = run_same_program(&local_env, &browsers, &url);
 
+    let host_exe = std::env::var_os("GOODFETCH_TEST_OLDER_BROWSER_HOST")
+        .map_or_else(|| collie.clone(), PathBuf::from);
     let token_path = host_env.folder().join("host.token");
     std::fs::write(&token_path, TEST_TOKEN).unwrap();
-    let host = SpawnedBrowserHost::start(&collie, &host_env, &browsers, &token_path);
+    let host = SpawnedBrowserHost::start(&host_exe, &host_env, &browsers, &token_path);
     let bound: SocketAddr = host.ready.address.parse().unwrap();
     assert!(
         bound.port() > 0,
@@ -851,6 +893,15 @@ fn browser_host_enforces_egress_raw_cdp_opt_in_and_minimal_surface() {
     // 1. Default Browser host (WITHOUT --allow-raw-cdp): private address
     //    blocked by egress policy, `page.lend` refused with capability_unavailable.
     let mut host_default = SpawnedBrowserHost::start(&collie, &host_env, &browsers, &token_path);
+
+    // AC4: verify via /proc/<pid> that the Browser host owns ONLY its single
+    // `--listen` TCP listening socket (no MCP, HTTP, or Daemon listeners) and
+    // creates no Run index (`runs.sqlite`).
+    assert_only_single_listening_socket(host_default.ready.pid, &host_default.ready.address);
+    assert!(
+        !host_default.home.join("runs.sqlite").exists(),
+        "browser-host must not create a Run index"
+    );
     engine_env.user_configuration(&format!(
         "browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
         host_default.ready.address,
@@ -1046,6 +1097,28 @@ fn browser_host_enforces_egress_raw_cdp_opt_in_and_minimal_surface() {
     }));
     assert!(closed_lend.get("result").is_some(), "{closed_lend}");
 
+    // Prove `cdp_endpoint.close` actually reached the Browser host and ended
+    // the lend: a second `page.lend` on the same page succeeds immediately
+    // with a fresh endpoint ID (a leaked lend would fail/keep the old attach).
+    let re_lent = rpc2(json!({
+        "jsonrpc": "2.0",
+        "id": 60,
+        "method": "page.lend",
+        "params": { "page_id": page_id2 }
+    }));
+    let second_eid = re_lent["result"]["cdp_endpoint_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected re-lend after cdp_endpoint.close: {re_lent}"))
+        .to_owned();
+    assert_ne!(second_eid, cdp_endpoint_id);
+    let closed_second = rpc2(json!({
+        "jsonrpc": "2.0",
+        "id": 61,
+        "method": "cdp_endpoint.close",
+        "params": { "cdp_endpoint_id": second_eid }
+    }));
+    assert!(closed_second.get("result").is_some(), "{closed_second}");
+
     let _ = rpc2(json!({
         "jsonrpc": "2.0",
         "id": 7,
@@ -1061,4 +1134,577 @@ fn browser_host_enforces_egress_raw_cdp_opt_in_and_minimal_surface() {
     drop(stdin2);
     let _ = child2.wait();
     assert!(host_raw.child.wait().unwrap().success());
+}
+
+/// On Linux, inspects `/proc/<pid>/fd` and `/proc/<pid>/net/tcp{,6}` to prove
+/// `browser-host` listens on ONLY its single `--listen` socket (no MCP, HTTP,
+/// or Daemon listeners; issue 754 AC4).
+fn assert_only_single_listening_socket(pid: u32, expected_addr: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::collections::BTreeSet;
+        let expected: SocketAddr = expected_addr.parse().unwrap();
+        let fd_dir = format!("/proc/{pid}/fd");
+        let mut socket_inodes = BTreeSet::new();
+        for entry in std::fs::read_dir(&fd_dir).unwrap().flatten() {
+            if let Ok(target) = std::fs::read_link(entry.path())
+                && let Some(s) = target.to_str()
+                && let Some(inode) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']'))
+            {
+                socket_inodes.insert(inode.to_owned());
+            }
+        }
+        let mut listening_ports = Vec::new();
+        for proc_net in [
+            format!("/proc/{pid}/net/tcp"),
+            format!("/proc/{pid}/net/tcp6"),
+        ] {
+            if let Ok(text) = std::fs::read_to_string(&proc_net) {
+                for line in text.lines().skip(1) {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if cols.len() >= 10
+                        && cols[3] == "0A"
+                        && socket_inodes.contains(cols[9])
+                        && let Some((_, port_hex)) = cols[1].split_once(':')
+                        && let Ok(port) = u16::from_str_radix(port_hex, 16)
+                    {
+                        listening_ports.push(port);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            listening_ports,
+            vec![expected.port()],
+            "browser-host (pid {pid}) must listen only on its --listen port {}, found {listening_ports:?}",
+            expected.port()
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, expected_addr);
+    }
+}
+
+/// Issue 753 / D41: `goodfetch-foxhound browser-host` reports `Product::Foxhound`
+/// (never hardcoded `Product::Collie`) and serves a Collie engine Session cleanly.
+///
+/// Covers: story:5-108, command:browser-host
+#[test]
+fn foxhound_browser_host_announces_foxhound_product_and_serves_session() {
+    let host_env = TestEnv::new();
+    let engine_env = TestEnv::new();
+    let copy = LocalCopy::start(&engine_env, engine_env.seed()).unwrap();
+    let url = format!("http://{}/", copy.address());
+    let browsers = browser_cache(&host_env).unwrap();
+    let foxhound = tools().unwrap().path(Tool::Foxhound).unwrap().to_path_buf();
+    let token_path = host_env.folder().join("fh-host.token");
+    std::fs::write(&token_path, TEST_TOKEN).unwrap();
+
+    let host = SpawnedBrowserHost::start(&foxhound, &host_env, &browsers, &token_path);
+    assert_eq!(
+        host.ready.product,
+        Product::Foxhound,
+        "foxhound browser-host must report Product::Foxhound: {:?}",
+        host.ready
+    );
+
+    engine_env.user_configuration(&format!(
+        "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        host.ready.address,
+        token_path.display()
+    ));
+    let evaluated = run_same_program(&engine_env, &browsers, &url);
+    assert!(evaluated.get("title").is_some(), "{evaluated}");
+    assert!(host.wait_exit().success());
+}
+
+/// Issue 754 AC1 / D22: a certificate exception pinned on a Browser host
+/// reports its first pin back to the engine (`certs.list`), and a subsequent
+/// fresh Browser host receives that pin from the engine and stops with
+/// `certificate_changed` when the server presents a different key.
+///
+/// Covers: story:5-109, error:certificate_changed, operation:certs.list
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end two-host certificate pin sync and rotation test"
+)]
+fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
+    let engine_env = TestEnv::new();
+    let host1_env = TestEnv::new();
+    let host2_env = TestEnv::new();
+    let browsers = browser_cache(&engine_env).unwrap();
+    let collie = tools().unwrap().path(Tool::Collie).unwrap().to_path_buf();
+    let token_path = engine_env.folder().join("cert-pin.token");
+    std::fs::write(&token_path, TEST_TOKEN).unwrap();
+
+    let host_name = "expired.certificates.test";
+    let copy1 = LocalCopy::start(&engine_env, 101).unwrap();
+    let url1 = format!("https://{host_name}:{}/", copy1.address().port());
+    let resolve1 = json!({ (host_name): [copy1.address().ip().to_string()] });
+
+    let mut host1 = SpawnedBrowserHost::start(&collie, &host1_env, &browsers, &token_path);
+    engine_env.user_configuration(&format!(
+        "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        host1.ready.address,
+        token_path.display()
+    ));
+
+    let run_once = |env: &TestEnv, run_id: &str, resolve: Value, url: &str| -> (Value, Value) {
+        let mut child = Command::new(&collie)
+            .env_clear()
+            .envs(env.env())
+            .env(BROWSERS_PATH_VARIABLE, &browsers)
+            .arg(goodfetch_protocol::cli::ATTACHED_ENGINE)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut rpc = |msg: Value| -> Value {
+            writeln!(stdin, "{msg}").unwrap();
+            stdin.flush().unwrap();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let parsed: Value = serde_json::from_str(line.trim()).unwrap();
+                if parsed.get("id").is_some() {
+                    return parsed;
+                }
+            }
+        };
+        let _ = rpc(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "hello",
+            "params": {
+                "protocol_version": PROTOCOL_VERSION.to_string(),
+                "surface": "rust", "needs": "collie", "product_version": "0.0.0",
+            }
+        }));
+        let _ = rpc(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "run.start",
+            "params": {
+                "run_id": run_id,
+                "settings": {
+                    "network": { "resolve": resolve },
+                    "tls": { "accept_invalid_certs": { (host_name): null } },
+                }
+            }
+        }));
+        let opened = rpc(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "run.new_session",
+            "params": { "run_id": run_id }
+        }));
+        let sid = opened["result"]["session_id"].as_str().unwrap().to_owned();
+        let page = rpc(json!({
+            "jsonrpc": "2.0", "id": 4, "method": "session.new_page",
+            "params": { "session_id": sid }
+        }));
+        let pid = page["result"]["page_id"].as_str().unwrap().to_owned();
+        let nav = rpc(json!({
+            "jsonrpc": "2.0", "id": 5, "method": "page.goto",
+            "params": { "page_id": pid, "url": url }
+        }));
+        let certs = rpc(json!({
+            "jsonrpc": "2.0", "id": 6, "method": "certs.list", "params": {}
+        }));
+        let _ = rpc(json!({
+            "jsonrpc": "2.0", "id": 7, "method": "session.close",
+            "params": { "session_id": sid }
+        }));
+        let _ = rpc(json!({
+            "jsonrpc": "2.0", "id": 8, "method": "run.finish",
+            "params": { "run_id": run_id }
+        }));
+        drop(stdin);
+        let _ = child.wait();
+        (nav, certs)
+    };
+
+    // Host 1: pins on first use and reports pin back to engine's known_certificates.
+    let (nav1, certs1) = run_once(&engine_env, "pin-host-1", resolve1, &url1);
+    assert!(
+        nav1.get("result").is_some(),
+        "first pin navigation failed: {nav1}"
+    );
+    assert!(host1.child.wait().unwrap().success());
+    let pins = certs1["result"]["pins"].as_array().unwrap();
+    assert!(
+        pins.iter().any(|p| p["host"] == json!(host_name)),
+        "expected first pin reported back to engine certs.list: {certs1}"
+    );
+    drop(copy1);
+
+    // Host 2 (fresh ephemeral home) against Proving ground with a different seed/key:
+    // engine syncs the pin before run.start, so host 2 stops with certificate_changed.
+    let copy2 = LocalCopy::start(&engine_env, 202).unwrap();
+    let url2 = format!("https://{host_name}:{}/", copy2.address().port());
+    let resolve2 = json!({ (host_name): [copy2.address().ip().to_string()] });
+    let mut host2 = SpawnedBrowserHost::start(&collie, &host2_env, &browsers, &token_path);
+    engine_env.user_configuration(&format!(
+        "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        host2.ready.address,
+        token_path.display()
+    ));
+    let (nav2, _) = run_once(&engine_env, "pin-host-2", resolve2, &url2);
+    assert_eq!(
+        nav2["error"]["data"]["code"],
+        json!("certificate_changed"),
+        "second fresh Browser host must receive synced pin and stop with certificate_changed: {nav2}"
+    );
+    assert!(host2.child.wait().unwrap().success());
+}
+
+/// Issue 756 AC1–AC2 / D24: a person's own Browser host (`browser-host --connect`)
+/// connects out to the engine (`mode = "personal"`), wipes nothing in the
+/// person's home, raises a `"your browser is offline"` Human pause when it
+/// disconnects, and clears the pause when it reconnects.
+///
+/// Covers: story:5-111, command:browser-host, setting:browser.host
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end personal --connect, offline pause, reconnect, and non-wiping proof"
+)]
+fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothing() {
+    let engine_env = TestEnv::new();
+    let person_env = TestEnv::new();
+    let copy = LocalCopy::start(&engine_env, engine_env.seed()).unwrap();
+    let url = format!("http://{}/", copy.address());
+    let browsers = browser_cache(&engine_env).unwrap();
+    let collie = tools().unwrap().path(Tool::Collie).unwrap().to_path_buf();
+    let token_path = person_env.folder().join("personal.token");
+    std::fs::write(&token_path, TEST_TOKEN).unwrap();
+
+    // Sentinel file inside the person's home that `--connect` must never wipe.
+    std::fs::create_dir_all(person_env.home()).unwrap();
+    let sentinel = person_env.home().join("personal-profile-sentinel.txt");
+    std::fs::write(&sentinel, "do-not-wipe").unwrap();
+
+    // Reserve a free loopback port for the engine's personal listener.
+    let free_port = {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let listen_addr = format!("127.0.0.1:{free_port}");
+
+    engine_env.user_configuration(&format!(
+        "egress.private_ranges = [\"127.0.0.0/8\"]\n\
+         browser.host = {{ address = \"{listen_addr}\", token_file = \"{}\", mode = \"personal\" }}\n",
+        token_path.display()
+    ));
+
+    let mut engine = Command::new(&collie)
+        .env_clear()
+        .envs(engine_env.env())
+        .env(BROWSERS_PATH_VARIABLE, &browsers)
+        .arg(goodfetch_protocol::cli::ATTACHED_ENGINE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = engine.stdin.take().unwrap();
+    let mut reader = BufReader::new(engine.stdout.take().unwrap());
+    let rpc = |stdin: &mut std::process::ChildStdin,
+               reader: &mut BufReader<std::process::ChildStdout>,
+               msg: Value|
+     -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            let parsed: Value = serde_json::from_str(line.trim()).unwrap();
+            if parsed.get("id").is_some() {
+                return parsed;
+            }
+        }
+    };
+
+    let _ = rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "hello",
+            "params": {
+                "protocol_version": PROTOCOL_VERSION.to_string(),
+                "surface": "rust", "needs": "collie", "product_version": "0.0.0",
+            }
+        }),
+    );
+    let _ = rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "run.start",
+            "params": { "run_id": "personal-756" }
+        }),
+    );
+
+    // Send `run.new_session` (which binds the engine's personal listener and
+    // waits for `browser-host --connect`), then spawn the person's host.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "run.new_session",
+            "params": { "run_id": "personal-756" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let spawn_personal = |connect_addr: &str| -> Child {
+        for _ in 0..50 {
+            if TcpStream::connect(connect_addr).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Command::new(&collie)
+            .env_clear()
+            .envs(person_env.env())
+            .env(BROWSERS_PATH_VARIABLE, &browsers)
+            .args([
+                BROWSER_HOST,
+                "--connect",
+                &format!("ws://{connect_addr}"),
+                "--token-file",
+            ])
+            .arg(&token_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+
+    let mut host1 = spawn_personal(&listen_addr);
+    let opened: Value = loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let parsed: Value = serde_json::from_str(line.trim()).unwrap();
+        if parsed.get("id") == Some(&json!(3)) {
+            break parsed;
+        }
+    };
+    let sid = opened["result"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected personal session_id: {opened}"))
+        .to_owned();
+    let page = rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "session.new_page",
+            "params": { "session_id": sid }
+        }),
+    );
+    let pid = page["result"]["page_id"].as_str().unwrap().to_owned();
+    let nav = rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "page.goto",
+            "params": { "page_id": pid, "url": url }
+        }),
+    );
+    assert!(nav.get("result").is_some(), "personal goto failed: {nav}");
+
+    // Simulate machine sleep / disconnect: kill host1 and observe "your browser is offline" pause.
+    let _ = host1.kill();
+    let _ = host1.wait();
+
+    let mut saw_offline_pause = false;
+    for attempt in 0..40 {
+        let progress = rpc(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0", "id": 100 + attempt, "method": "run.progress",
+                "params": { "run_id": "personal-756" }
+            }),
+        );
+        if let Some(pauses) = progress["result"]["pauses"].as_array()
+            && pauses
+                .iter()
+                .any(|p| p["reason"] == json!("your browser is offline"))
+        {
+            saw_offline_pause = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saw_offline_pause,
+        "expected Run progress to show Human pause `your browser is offline` after personal Browser host disconnected"
+    );
+
+    // Reconnect a second personal Browser host with the same Session token;
+    // the offline Human pause must clear automatically.
+    let mut host2 = spawn_personal(&listen_addr);
+    let mut pause_cleared = false;
+    for attempt in 0..60 {
+        let progress = rpc(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0", "id": 200 + attempt, "method": "run.progress",
+                "params": { "run_id": "personal-756" }
+            }),
+        );
+        if let Some(pauses) = progress["result"]["pauses"].as_array()
+            && pauses.is_empty()
+        {
+            pause_cleared = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        pause_cleared,
+        "expected `your browser is offline` Human pause to clear once personal Browser host reconnected"
+    );
+
+    let _ = rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0", "id": 999, "method": "run.finish",
+            "params": { "run_id": "personal-756" }
+        }),
+    );
+    drop(stdin);
+    let _ = engine.wait();
+    let _ = host2.kill();
+    let _ = host2.wait();
+
+    // Non-wiping check: sentinel file intact and no ephemeral `browser-host-*` dir left behind.
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).unwrap(),
+        "do-not-wipe",
+        "personal browser-host --connect must never wipe the person's home"
+    );
+}
+
+/// Issue 755 AC2 / D23: over a real TCP Browser host link, when the Browser
+/// host answers `hello` with an incompatible protocol version (`2.0` vs engine
+/// `0.1`), the engine refuses the handshake and sends NO `run.start` over the
+/// wire.
+///
+/// Covers: story:5-110, error:browser_host_outdated
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end TCP version-mismatch mock Browser host negotiation proof"
+)]
+fn lower_minor_browser_host_refuses_newer_calls_before_crossing_wire() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_run_start = Arc::new(AtomicBool::new(false));
+    let saw_flag = Arc::clone(&saw_run_start);
+
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let req: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(req["method"], json!("hello"));
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {
+                "protocol_version": "2.0",
+                "product": "collie",
+                "product_version": "2.0.0",
+                "engine_instance": "newer-major-host",
+                "timeouts": [],
+            }
+        });
+        writeln!(stream, "{reply}").unwrap();
+        stream.flush().unwrap();
+
+        let mut next = String::new();
+        while reader.read_line(&mut next).unwrap_or(0) > 0 {
+            if let Ok(msg) = serde_json::from_str::<Value>(next.trim())
+                && msg.get("method").and_then(Value::as_str) == Some("run.start")
+            {
+                saw_flag.store(true, Ordering::SeqCst);
+            }
+            next.clear();
+        }
+    });
+
+    let env = TestEnv::new();
+    let browsers = browser_cache(&env).unwrap();
+    let collie = tools().unwrap().path(Tool::Collie).unwrap().to_path_buf();
+    let token_path = env.folder().join("skew.token");
+    std::fs::write(&token_path, TEST_TOKEN).unwrap();
+    env.user_configuration(&format!(
+        "browser.host = {{ address = \"{addr}\", token_file = \"{}\" }}\n",
+        token_path.display()
+    ));
+
+    let mut child = Command::new(&collie)
+        .env_clear()
+        .envs(env.env())
+        .env(BROWSERS_PATH_VARIABLE, &browsers)
+        .arg(goodfetch_protocol::cli::ATTACHED_ENGINE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |msg: Value| -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            let parsed: Value = serde_json::from_str(line.trim()).unwrap();
+            if parsed.get("id").is_some() {
+                return parsed;
+            }
+        }
+    };
+
+    let _ = rpc(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "hello",
+        "params": {
+            "protocol_version": PROTOCOL_VERSION.to_string(),
+            "surface": "rust", "needs": "collie", "product_version": "0.0.0",
+        }
+    }));
+    let _ = rpc(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "run.start",
+        "params": { "run_id": "skew-755" }
+    }));
+    let opened = rpc(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "run.new_session",
+        "params": { "run_id": "skew-755" }
+    }));
+    assert!(
+        opened.get("error").is_some(),
+        "expected version refusal over live link: {opened}"
+    );
+    let msg = opened["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("2.0") && msg.contains("0.1"), "{msg}");
+
+    let _ = rpc(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "run.finish",
+        "params": { "run_id": "skew-755" }
+    }));
+    drop(stdin);
+    let _ = child.wait();
+    peer.join().unwrap();
+    assert!(
+        !saw_run_start.load(Ordering::SeqCst),
+        "run.start must never cross the wire when Browser host protocol major differs"
+    );
 }

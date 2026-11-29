@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use goodfetch_engine::CallError;
+use goodfetch_engine::runs::PauseHeld;
 use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::page::BROWSER_HOST_UNREACHABLE;
 use serde_json::json;
@@ -18,13 +19,6 @@ use crate::sessions::lifecycle::{
 /// sleeps, goes `Offline` with a Human pause) or hosted by an operator (stays
 /// `Open` and fails calls with retryable `browser_host_unreachable`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by Browser host offline/reconnect coordination and conformance cases (#756)"
-    )
-)]
 pub(crate) enum HostKind {
     Hosted,
     Personal,
@@ -56,14 +50,8 @@ pub(crate) const OFFLINE_PAUSE_REASON: &str = "your browser is offline";
 
 /// Tracks one Browser host Session's online/offline lifecycle across link drops
 /// and reconnects (rows S10, S18, S23, S25, S26 of #594).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "exercised by Browser host offline/reconnect coordination and conformance cases (#756)"
-    )
-)]
 pub(crate) struct OfflineSessionTracker {
+    kind: HostKind,
     attributes: Attributes,
     state: Mutex<TrackerState>,
     changed: Notify,
@@ -72,20 +60,15 @@ pub(crate) struct OfflineSessionTracker {
 struct TrackerState {
     lifecycle: SessionState,
     pause_reason: Option<&'static str>,
+    pause_held: Option<PauseHeld>,
     last_effect: Option<SessionEffect>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "exercised by Browser host offline/reconnect coordination and conformance cases (#756)"
-    )
-)]
 impl OfflineSessionTracker {
     /// Creates a tracker starting in `initial` (`Opening`, `Open`, or `Lent`).
     pub(crate) fn new(kind: HostKind, initial: SessionState) -> Self {
         Self {
+            kind,
             attributes: Attributes {
                 source: kind.source(),
                 owner: Owner::Program,
@@ -93,10 +76,15 @@ impl OfflineSessionTracker {
             state: Mutex::new(TrackerState {
                 lifecycle: initial,
                 pause_reason: None,
+                pause_held: None,
                 last_effect: None,
             }),
             changed: Notify::new(),
         }
+    }
+
+    pub(crate) fn kind(&self) -> HostKind {
+        self.kind
     }
 
     /// Current lifecycle state.
@@ -104,7 +92,30 @@ impl OfflineSessionTracker {
         self.state.lock().await.lifecycle
     }
 
+    /// Updates the tracked lifecycle state when a Session opens, lends, ends a
+    /// lend, or closes cleanly.
+    pub(crate) async fn set_lifecycle(&self, lifecycle: SessionState) {
+        let mut guard = self.state.lock().await;
+        guard.lifecycle = lifecycle;
+        if lifecycle == SessionState::Closed {
+            guard.pause_reason = None;
+            guard.pause_held = None;
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Attaches a live Run [`PauseHeld`] guard for the active offline Human
+    /// pause so the Run stays paused while the Browser host is offline and
+    /// unpauses automatically when it reconnects or closes.
+    pub(crate) async fn hold_pause(&self, held: PauseHeld) {
+        let mut guard = self.state.lock().await;
+        if matches!(guard.lifecycle, SessionState::Offline(_)) {
+            guard.pause_held = Some(held);
+        }
+    }
+
     /// Active Human pause reason when the person's Browser host is offline.
+    #[cfg(test)]
     pub(crate) async fn pause_reason(&self) -> Option<&'static str> {
         self.state.lock().await.pause_reason
     }
@@ -164,6 +175,7 @@ impl OfflineSessionTracker {
         .map_err(|_| browser_host_unreachable("unexpected HostBack transition"))?;
         guard.lifecycle = next;
         guard.pause_reason = None;
+        guard.pause_held = None;
         guard.last_effect = Some(effect);
         self.changed.notify_waiters();
         Ok(match effect {

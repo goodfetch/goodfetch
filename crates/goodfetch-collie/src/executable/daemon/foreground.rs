@@ -444,17 +444,13 @@ fn configured(machine: &Machine<'_>) -> Result<Configured, Refused> {
         .get::<Option<&str>>(&OTLP_METRICS_ENDPOINT)
         .map(str::to_owned);
     let setup_token = settings
-        .get::<Option<&str>>(&SETUP_TOKEN)
-        .map(|text| {
-            let reference = SecretReference::parse(text).map_err(|error| {
-                Source::setting(&settings, &SETUP_TOKEN).invalid(error.to_string())
-            })?;
+        .get::<Option<SecretReference>>(&SETUP_TOKEN)
+        .map(|reference| {
             let layer = settings
                 .effective(&SETUP_TOKEN)
                 .map(|effective| effective.layer);
-            Ok::<_, Refused>((reference, layer))
-        })
-        .transpose()?;
+            (reference, layer)
+        });
     Ok(Configured {
         address,
         drain_grace,

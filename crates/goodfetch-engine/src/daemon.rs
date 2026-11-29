@@ -38,6 +38,7 @@
 //! share its state; the machine's side is in [`files`] and [`service`].
 
 pub mod files;
+mod program_tokens;
 pub mod service;
 pub mod setup;
 
@@ -83,6 +84,7 @@ use crate::tasks::{OwnerKind, TaskOwner};
 use crate::transition::engine::{self as table, EngineEvent, EngineState, InvalidEngineTransition};
 use crate::transport::{Connection, DaemonListener, TransportError};
 
+use self::program_tokens::ProgramTokens;
 use self::setup::{DaemonSetup, SetupConfig, setup_required_error};
 
 /// How long a Daemon asked to stop waits for the asking Client to read the
@@ -368,6 +370,8 @@ struct Shared {
     state: watch::Receiver<EngineState>,
     /// One-time setup gate for an Exposed Daemon, if any (ADR 0049).
     setup: Option<DaemonSetup>,
+    /// Live program tokens declared in `daemon.program_tokens` (ADR 0049).
+    program_tokens: ProgramTokens,
 }
 
 impl Shared {
@@ -394,6 +398,16 @@ impl Shared {
                 serving.dispatch.masks.for_run(Redaction::On),
             )
         });
+        let per_major = serving
+            .engine
+            .home()
+            .per_major(&serving.dispatch.identity.product_version);
+        let program_tokens = ProgramTokens::new(
+            &per_major,
+            serving.engine.clone(),
+            blocking.child(),
+            serving.dispatch.masks.for_run(Redaction::On),
+        );
         Self {
             identity: Arc::clone(&serving.dispatch.identity),
             token: options.token,
@@ -418,6 +432,7 @@ impl Shared {
             asks,
             state,
             setup,
+            program_tokens,
         }
     }
 
@@ -574,11 +589,15 @@ impl DaemonSide for ConnectionSide {
             if same_token(&token, &self.shared.token) {
                 return TokenAcceptance::Program;
             }
-            if exposed
-                && let Some(setup) = &self.shared.setup
-                && setup.accepts_setup_code_at_hello(&token)
-            {
-                return TokenAcceptance::SetupOnly;
+            if exposed {
+                if self.shared.program_tokens.authenticates(&token).await {
+                    return TokenAcceptance::Program;
+                }
+                if let Some(setup) = &self.shared.setup
+                    && setup.accepts_setup_code_at_hello(&token)
+                {
+                    return TokenAcceptance::SetupOnly;
+                }
             }
             TokenAcceptance::Rejected
         })

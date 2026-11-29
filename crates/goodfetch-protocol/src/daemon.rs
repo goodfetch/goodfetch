@@ -354,6 +354,22 @@ pub const SETUP_TOKEN: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `daemon.program_tokens` (ADR 0049; ticket #669): program tokens declared in
+/// configuration as Secret references.
+pub const PROGRAM_TOKENS: Setting = Setting {
+    name: "daemon.program_tokens",
+    description: "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+    kind: ValueKind::List(&ValueKind::SecretReference),
+    default: none_listed,
+    clearable: false,
+    authority: Authority::Machine,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// An Exposed Daemon has not completed setup yet, or refused a setup code
 /// (ADR 0049; ticket #668).
 pub const SETUP_REQUIRED: ErrorCodeDefinition = ErrorCodeDefinition {
@@ -793,6 +809,7 @@ pub const ENTRIES: Entries = Entries {
         TRUSTED_PROXIES,
         ADVERTISE_URL,
         SETUP_TOKEN,
+        PROGRAM_TOKENS,
     ],
     hook_stages: &[],
     shared_type_values: &[],

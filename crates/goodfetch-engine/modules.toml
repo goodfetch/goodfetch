@@ -179,6 +179,7 @@ storage = []
 # Which of `daemon`'s own modules may import which.
 [submodules.daemon]
 files = []
+program_tokens = []
 service = []
 setup = []
 

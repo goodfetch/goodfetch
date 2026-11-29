@@ -56,6 +56,17 @@ async fn call(client: &mut Client, id: i64, method: &str, params: Value) -> Valu
     }
 }
 
+fn assert_setup_refused(reply: &Value, reason: Option<&str>) {
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("setup_required"),
+        "{reply}"
+    );
+    if let Some(reason) = reason {
+        assert_eq!(reply["error"]["data"]["reason"], json!(reason), "{reply}");
+    }
+}
+
 /// Before setup, every request other than `daemon.setup` is refused with
 /// `setup_required` even with a valid Daemon token; a wrong code is refused
 /// without completing setup; submitting the valid code completes setup once
@@ -74,11 +85,7 @@ fn exposed_daemon_refuses_requests_with_setup_required_until_one_time_code_is_us
 
     let (_, results) = served(&engine, &env, exposed(), |dialer| async move {
         let (mut program, hello_reply) = open_lines(&dialer, TOKEN).await;
-        assert!(
-            hello_reply
-                .as_ref()
-                .is_some_and(|r| r.get("result").is_some())
-        );
+        assert!(hello_reply.is_some_and(|r| r.get("result").is_some()));
 
         let status_before = call(&mut program, 1, "daemon.status", json!({})).await;
         let run_before = call(&mut program, 2, "run.start", json!({ "run_id": "pre" })).await;
@@ -90,14 +97,8 @@ fn exposed_daemon_refuses_requests_with_setup_required_until_one_time_code_is_us
         )
         .await;
 
-        // A Connection opened with the setup code itself can run `daemon.setup`
-        // but nothing else.
         let (mut setup_client, setup_hello) = open_lines(&dialer, TEST_SETUP_CODE).await;
-        assert!(
-            setup_hello
-                .as_ref()
-                .is_some_and(|r| r.get("result").is_some())
-        );
+        assert!(setup_hello.is_some_and(|r| r.get("result").is_some()));
         let setup_client_status = call(&mut setup_client, 1, "daemon.status", json!({})).await;
         let completed = call(
             &mut setup_client,
@@ -106,10 +107,8 @@ fn exposed_daemon_refuses_requests_with_setup_required_until_one_time_code_is_us
             json!({ "code": TEST_SETUP_CODE }),
         )
         .await;
-        // Setup-only Connection still cannot escalate after setup completes.
         let setup_client_after = call(&mut setup_client, 3, "daemon.status", json!({})).await;
 
-        // Second use of the setup code is refused.
         let second_use = call(
             &mut program,
             4,
@@ -117,79 +116,51 @@ fn exposed_daemon_refuses_requests_with_setup_required_until_one_time_code_is_us
             json!({ "code": TEST_SETUP_CODE }),
         )
         .await;
-        // Program Connection now succeeds.
         let status_after = call(&mut program, 5, "daemon.status", json!({})).await;
-
-        // Opening a new Connection with the consumed setup code is rejected.
         let (_, consumed_hello) = open_lines(&dialer, TEST_SETUP_CODE).await;
 
         (
-            status_before,
-            run_before,
-            wrong_code,
-            setup_client_status,
-            completed,
-            setup_client_after,
-            second_use,
-            status_after,
+            [
+                status_before,
+                run_before,
+                wrong_code,
+                setup_client_status,
+                completed,
+                setup_client_after,
+                second_use,
+                status_after,
+            ],
             consumed_hello,
         )
     });
 
-    let (
-        status_before,
-        run_before,
-        wrong_code,
-        setup_client_status,
-        completed,
-        setup_client_after,
-        second_use,
-        status_after,
-        consumed_hello,
-    ) = results;
-
-    assert_eq!(
-        status_before["error"]["data"]["code"],
-        json!("setup_required")
-    );
-    assert_eq!(status_before["error"]["data"]["reason"], json!("pending"));
-    assert_eq!(run_before["error"]["data"]["code"], json!("setup_required"));
-    assert_eq!(wrong_code["error"]["data"]["code"], json!("setup_required"));
-    assert_eq!(wrong_code["error"]["data"]["reason"], json!("code_wrong"));
-    assert_eq!(
-        setup_client_status["error"]["data"]["code"],
-        json!("setup_required")
-    );
+    let ([sb, rb, wc, scs, completed, sca, su, sa], consumed_hello) = results;
+    assert_setup_refused(&sb, Some("pending"));
+    assert_setup_refused(&rb, None);
+    assert_setup_refused(&wc, Some("code_wrong"));
+    assert_setup_refused(&scs, None);
     assert!(
         completed["result"]["completed_at"].is_string(),
         "{completed}"
     );
-    assert_eq!(
-        setup_client_after["error"]["data"]["code"],
-        json!("setup_required")
-    );
-    assert_eq!(second_use["error"]["data"]["code"], json!("setup_required"));
-    assert_eq!(
-        second_use["error"]["data"]["reason"],
-        json!("already_completed")
-    );
-    assert_eq!(status_after["result"]["product"], json!("collie"));
+    assert_setup_refused(&sca, None);
+    assert_setup_refused(&su, Some("already_completed"));
+    assert_eq!(sa["result"]["product"], json!("collie"));
     assert_eq!(consumed_hello, None);
 
-    // Setup wrote an `exposed_daemon_set_up` entry to the Audit log.
     let entries = audit_entries(&env);
     assert!(
         entries
             .iter()
-            .any(|entry| entry["kind"] == json!("exposed_daemon_set_up")),
-        "expected exposed_daemon_set_up in Audit log: {entries:#?}"
+            .any(|e| e["kind"] == json!("exposed_daemon_set_up")),
+        "{entries:#?}"
     );
     assert!(
-        entries.iter().any(|entry| {
-            entry["kind"] == json!("endpoint_authentication_failed")
-                && entry["details"]["reason"] == json!("setup_required")
+        entries.iter().any(|e| {
+            e["kind"] == json!("endpoint_authentication_failed")
+                && e["details"]["reason"] == json!("setup_required")
         }),
-        "expected setup_required refusal in Audit log: {entries:#?}"
+        "{entries:#?}"
     );
 }
 

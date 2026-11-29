@@ -66,7 +66,7 @@ pub use goodfetch_collie_client::{
     ErrorDetails, EventStream, Exchange, FieldValues, HandlerlessStart, KeyValueStore,
     KeyValueStoreView, Limits, Locator, Money, MoneyError, Page, Query, RawCall, Response, Run,
     RunTrace, RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, Session, Start,
-    StoredBytes, UsageKind, VerifyWebhookOptions, events, schemars, verify_webhook,
+    StoredBytes, UsageKind, VerifyWebhookOptions, events, logging, schemars, verify_webhook,
     verify_webhook_with,
 };
 pub use goodfetch_protocol::foxhound::crawl::CrawlExtraction;
@@ -122,3 +122,8 @@ pub use goodfetch_protocol::schedule::{
 pub use goodfetch_protocol::settings::{
     ExplainedSetting, RunOrigin, SettingsExplanation, SettingsLayer,
 };
+
+#[cfg(doctest)]
+mod docs_samples {
+    include!(concat!(env!("OUT_DIR"), "/docs_samples.rs"));
+}

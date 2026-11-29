@@ -471,3 +471,32 @@ fn a_read_that_passes_none_of_their_members_leaves_dispatch_its_own_read(
     );
     assert_eq!(work.read(Row::MessageDecodes), 2);
 }
+
+/// Decoding `_meta` (`traceparent` and `tracestate`) happens in the single
+/// params pass with zero deep copies (`E1.decodes = 1`, `E1.deep_copies = 0`,
+/// ADR 0132, ADR 0140, issue 3406).
+/// Covers: story:11-138
+#[test]
+fn meta_decode_counts_one_decode_and_zero_deep_copies_on_e1() {
+    let work = CountedWork::default();
+    let arrived = Arrived::new(
+        Some(
+            r#"{"url":"https://a.test/","_meta":{"traceparent":"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01","tracestate":"vendor=value"}}"#,
+        ),
+        &work,
+    );
+    let params = arrived.params();
+
+    let goto = params.read::<Goto>().unwrap();
+    let preamble = arrived.preamble().unwrap();
+
+    assert_eq!(goto.url, "https://a.test/");
+    let meta = preamble.meta.as_ref().expect("_meta present");
+    assert_eq!(
+        meta.traceparent.as_deref(),
+        Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+    );
+    assert_eq!(meta.tracestate.as_deref(), Some("vendor=value"));
+    assert_eq!(work.read(Row::MessageDecodes), 1);
+    assert_eq!(work.read(Row::MessageDeepCopies), 0);
+}

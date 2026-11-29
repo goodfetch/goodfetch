@@ -35,7 +35,7 @@ use goodfetch_protocol::plugin::approvals::{
 use goodfetch_protocol::plugin::index::{PluginIndex, SignerIdentity};
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::plugin::{
-    HookStageName, NetworkLevel, PluginKindName, PluginManifest, Runtime,
+    Grant, HookStageName, NetworkLevel, PluginKindName, PluginManifest, Runtime,
 };
 use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginRun, RunId};
 use serde_json::{Value, json};
@@ -48,6 +48,7 @@ use super::secret::ProcessSecretProvider;
 use crate::audit::{AuditLog, Origin as AuditOrigin};
 use crate::browser_cache::{BrowserCache, CacheLocation, HeldArtifact};
 use crate::call_error::CallError;
+use crate::client::Client;
 use crate::clock::Clock;
 use crate::governor::Governor;
 use crate::home::Home;
@@ -83,6 +84,34 @@ pub trait PluginRunRecorder: Send + Sync {
     /// Records `plugin` in the Run's state.
     fn record(&self, plugin: PluginRun) -> BoxFuture<'_, ()>;
 }
+
+/// What a Run resolved for a Plugin kind owned by another crate (such as
+/// Foxhound's `fetch` or `sink`, ADR 0087): either an SDK handler on the
+/// Run's owning Connection or a lazily started process Plugin instance.
+#[derive(Clone, Debug)]
+pub enum RunKindPlugin {
+    /// A process Plugin instance started from the Plugin store.
+    Process {
+        /// Its running instance.
+        instance: PluginInstance,
+        /// How it was confined (`full` or `reduced`).
+        confinement: PluginConfinement,
+    },
+    /// An SDK handler registered on the Run's owning Connection (ADR 0104).
+    Sdk {
+        /// The owning Connection's Client handle.
+        client: Client,
+        /// The Run's clock.
+        clock: Clock,
+    },
+}
+
+/// One lazily started process Plugin of a kind owned by another crate, together
+/// with its confinement level.
+type StartedKindCell = Arc<tokio::sync::OnceCell<(PluginInstance, PluginConfinement)>>;
+
+/// One lazily computed target-connections fallback flag for a `(kind, name)`.
+type LacksTargetCell = Arc<tokio::sync::OnceCell<bool>>;
 
 /// One Run's process Plugins, started as its calls name them.
 pub struct RunPlugins {
@@ -135,6 +164,15 @@ pub struct RunPlugins {
     notification_channels: crate::sync::AsyncMutex<
         BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessNotificationChannel>>>,
     >,
+    /// Process Plugins of kinds owned by other crates (ADR 0087), keyed by
+    /// `(kind, plugin_name)`, each set once its instance started.
+    other_kinds: crate::sync::AsyncMutex<BTreeMap<(PluginKindName, String), StartedKindCell>>,
+    /// Cached answers to [`Self::plugin_lacks_target_connections`], keyed by
+    /// `(kind, plugin_name)`. Every input (bundle manifest, index origin, and
+    /// the Run's `plugins` setting) is fixed for the Run; entries for a
+    /// revoked Plugin are removed in [`Self::stop_revoked`].
+    lacks_target_connections:
+        crate::sync::AsyncMutex<BTreeMap<(PluginKindName, String), LacksTargetCell>>,
     /// The SDK handlers declared by the Connection that owns this Run (ADR
     /// 0104): only this Run's Connection's handlers are visible here.
     sdk_handlers: Option<SdkHandlers>,
@@ -188,6 +226,11 @@ impl RunPlugins {
             secret_providers: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
             hooks: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
             notification_channels: crate::sync::AsyncMutex::owned(
+                BTreeMap::new(),
+                owner.state_owner(),
+            ),
+            other_kinds: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
+            lacks_target_connections: crate::sync::AsyncMutex::owned(
                 BTreeMap::new(),
                 owner.state_owner(),
             ),
@@ -251,6 +294,260 @@ impl RunPlugins {
             .expect("invariant: RunPlugins created for a live Run carries its SandboxProbe");
         self.hook(plugin_name, hook_name, stage, settings, secrets, probe)
             .await
+    }
+
+    /// Starts or reuses a Plugin or SDK handler of `kind` named `name` using
+    /// the Run's attached [`SandboxProbe`] (ADRs 0033, 0087 and 0104).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::plugin_of_kind`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe. Calls naming one `(kind, name)` wait on one start;
+    /// dropping the call that starts it leaves the Plugin unstarted, and the
+    /// next call starts it.
+    pub async fn plugin_of_kind_for_run(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+        secrets: &RunSecrets,
+        unavailable_error: impl Fn(&str) -> CallError,
+    ) -> Result<RunKindPlugin, StartError> {
+        let probe = self
+            .sandbox_probe
+            .as_ref()
+            .expect("invariant: RunPlugins created for a live Run carries its SandboxProbe");
+        self.plugin_of_kind(name, kind, settings, secrets, probe, unavailable_error)
+            .await
+    }
+
+    /// Returns `true` when `name` resolves to an allowed third-party (or
+    /// Private) process Plugin of `kind` whose manifest requests
+    /// [`Grant::TargetConnections`], but Operator policy has not approved
+    /// `target_connections` for it (ADR 0033, issue 1108). In that case the
+    /// engine fetches the target itself rather than starting or calling the
+    /// backend.
+    ///
+    /// First-party Plugins, SDK handlers, Plugins that do not request
+    /// `target_connections`, and Plugins that would fail admission or lookup
+    /// return `false` so normal dispatch or refusal runs unchanged.
+    ///
+    /// The result is cached per `(kind, name)` for the Run because the bundle
+    /// manifest, index origin, and the Run's `plugins` setting are fixed for
+    /// the Run (ADR 0140); entries for a revoked Plugin are cleared by
+    /// [`Self::stop_revoked`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe. Calls naming one `(kind, name)` share one resolution cell;
+    /// dropping the future before resolution completes leaves the cell unset
+    /// so the next call resolves it.
+    pub async fn plugin_lacks_target_connections(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+    ) -> bool {
+        if let Some(handlers) = &self.sdk_handlers
+            && handlers.has(kind.as_str(), name)
+        {
+            return false;
+        }
+        let cell = Arc::clone(
+            self.lacks_target_connections
+                .lock()
+                .await
+                .entry((*kind, name.to_owned()))
+                .or_default(),
+        );
+        *cell
+            .get_or_init(|| self.compute_lacks_target_connections(name, kind, settings))
+            .await
+    }
+
+    async fn compute_lacks_target_connections(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+    ) -> bool {
+        let store = self.store.clone();
+        let named = name.to_owned();
+        let expected_kind = *kind;
+        let Ok(installed) = self
+            .owner
+            .blocking(move || store.resolve(&named, &expected_kind))
+            .await
+        else {
+            return false;
+        };
+        if !installed
+            .manifest
+            .permissions
+            .grants
+            .contains(&Grant::TargetConnections)
+        {
+            return false;
+        }
+        let Ok((origin, _)) = self
+            .check_index(name, installed.digest.as_deref(), installed.signer.as_ref())
+            .await
+        else {
+            return false;
+        };
+        if origin == Origin::FirstParty {
+            return false;
+        }
+        let defaults;
+        let resolved = if let Some(settings) = settings {
+            settings
+        } else {
+            defaults = resolve(&Layers::default(), self.product, self.product)
+                .expect("invariant: the built-in defaults resolve");
+            &defaults
+        };
+        let Some(entry) = resolved
+            .value(&PLUGINS)
+            .get(name)
+            .and_then(|value| PluginEntry::read(value).ok())
+        else {
+            return false;
+        };
+        if admit(
+            origin,
+            entry.allow,
+            entry.digest.as_deref(),
+            installed.digest.as_deref(),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        !entry.approved.target_connections
+    }
+
+    /// Starts or reuses a Plugin or SDK handler of `kind` named `name`,
+    /// resolving SDK handlers on the owning Connection first and otherwise
+    /// launching the installed process Plugin under confinement.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::Secret`] for an unresolved secret field; otherwise
+    /// [`StartError::Refused`] for `not_in_product`, policy, confinement,
+    /// settings, or `unavailable_error(name)` when no Plugin of `kind` is
+    /// installed under `name` or cannot start.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe. Calls naming one `(kind, name)` wait on one start;
+    /// dropping the call that starts it leaves the Plugin unstarted.
+    pub async fn plugin_of_kind(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+        secrets: &RunSecrets,
+        probe: &SandboxProbe,
+        unavailable_error: impl Fn(&str) -> CallError,
+    ) -> Result<RunKindPlugin, StartError> {
+        if let Some(handlers) = &self.sdk_handlers
+            && handlers.has(kind.as_str(), name)
+        {
+            if self
+                .recorded_sdk_handlers
+                .lock()
+                .await
+                .insert((kind.as_str().to_owned(), name.to_owned()))
+            {
+                self.record_sdk_handler(kind.as_str(), name).await;
+            }
+            return Ok(RunKindPlugin::Sdk {
+                client: handlers.client().clone(),
+                clock: self.clock,
+            });
+        }
+        let started = Arc::clone(
+            self.other_kinds
+                .lock()
+                .await
+                .entry((*kind, name.to_owned()))
+                .or_default(),
+        );
+        let (instance, confinement) = started
+            .get_or_try_init(|| {
+                self.start_other_kind(name, kind, settings, secrets, probe, &unavailable_error)
+            })
+            .await
+            .cloned()?;
+        Ok(RunKindPlugin::Process {
+            instance,
+            confinement,
+        })
+    }
+
+    async fn start_other_kind(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+        secrets: &RunSecrets,
+        probe: &SandboxProbe,
+        unavailable_error: &impl Fn(&str) -> CallError,
+    ) -> Result<(PluginInstance, PluginConfinement), StartError> {
+        let store = self.store.clone();
+        let named = name.to_owned();
+        let expected_kind = *kind;
+        let product = self.product;
+        let installed = match self
+            .owner
+            .blocking(move || match store.resolve(&named, &expected_kind) {
+                Ok(installed) => Ok(installed),
+                Err(StoreError::Kind { .. }) => match store.installed(&named) {
+                    Ok(other)
+                        if !other
+                            .manifest
+                            .kinds
+                            .iter()
+                            .any(|declared| declared.in_product(product)) =>
+                    {
+                        let kinds: Vec<PluginKindName> = other.manifest.kinds.into_iter().collect();
+                        Err(Err(kinds))
+                    }
+                    _ => Err(Ok(StoreError::Kind {
+                        name: named,
+                        kind: expected_kind,
+                    })),
+                },
+                Err(error) => Err(Ok(error)),
+            })
+            .await
+        {
+            Ok(installed) => installed,
+            Err(Ok(error)) => {
+                tracing::warn!(
+                    plugin = name,
+                    kind = kind.as_str(),
+                    %error,
+                    "a Plugin cannot start"
+                );
+                return Err(StartError::Refused(unavailable_error(name)));
+            }
+            Err(Err(kinds)) => {
+                return Err(StartError::Refused(plugin_not_in_product(
+                    self.product,
+                    &self.product_version,
+                    name,
+                    &kinds,
+                )));
+            }
+        };
+        let (instance, _, confinement) = self
+            .start_instance(installed, settings, secrets, probe, unavailable_error)
+            .await?;
+        Ok((instance, confinement))
     }
 
     /// Attaches the owning Connection's declared [`SdkHandlers`] so this Run
@@ -480,6 +777,14 @@ impl RunPlugins {
             self.extractors.lock().await.remove(&name);
             self.hooks.lock().await.remove(&name);
             self.notification_channels.lock().await.remove(&name);
+            self.other_kinds
+                .lock()
+                .await
+                .retain(|(_, plugin_name), _| plugin_name != &name);
+            self.lacks_target_connections
+                .lock()
+                .await
+                .retain(|(_, plugin_name), _| plugin_name != &name);
             self.secret_providers.lock().await.retain(|_, cell| {
                 cell.get()
                     .is_none_or(|provider| provider.name() != name.as_str())
@@ -910,6 +1215,7 @@ impl RunPlugins {
         let entry = admitted(origin, resolved, &name, &installed, &unavailable_error)?;
         let network_level = installed.manifest.network_level;
         check_direct_approval(&name, network_level, origin, &entry)?;
+        check_unblocker_approval(&name, &installed.manifest, origin, &entry)?;
         let (confinement, confinement_missing, reduced_confinement) = self
             .check_confinement(&name, network_level, origin, &entry, probe)
             .await?;
@@ -1192,7 +1498,7 @@ impl RunPlugins {
         let checked_settings = PluginSettings::checked(name, manifest, given, layer)
             .map_err(|invalid| StartError::Refused(invalid.into()))?;
         let (fetch, effects) = self
-            .build_fetch(name, manifest, approved, resolved, secrets)
+            .build_fetch(name, manifest, approved, origin, resolved, secrets)
             .map_err(|invalid| cannot_start(&invalid))?;
         let direct_destinations = if manifest.network_level == NetworkLevel::Direct {
             fetch
@@ -1320,10 +1626,12 @@ impl RunPlugins {
         name: &str,
         manifest: &PluginManifest,
         approved: &goodfetch_protocol::plugin::approvals::Approvals,
+        origin: Origin,
         resolved: &Resolved,
         secrets: &RunSecrets,
     ) -> Result<(PluginFetch, Option<EffectsGate>), crate::egress::InvalidEntry> {
         let mut fetch = PluginFetch::of(resolved, name, self.clock, self.owner.blocking_threads())?
+            .with_target_connections(origin == Origin::FirstParty || approved.target_connections)
             .inserting(Inserting::new(
                 name,
                 (manifest, approved),
@@ -1563,6 +1871,27 @@ fn check_direct_approval(
         return Err(StartError::Refused(permission_denied(
             name,
             Permission::Direct,
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a non-first-party `fetch` Plugin whose manifest requires
+/// [`Permission::Unblocker`] when Operator policy has not approved it
+/// (ADR 0033, issue 1108).
+fn check_unblocker_approval(
+    name: &str,
+    manifest: &PluginManifest,
+    origin: Origin,
+    entry: &PluginEntry,
+) -> Result<(), StartError> {
+    if origin != Origin::FirstParty
+        && Permission::needed_by(manifest).contains(&Permission::Unblocker)
+        && !entry.approved.covers(&Permission::Unblocker)
+    {
+        return Err(StartError::Refused(permission_denied(
+            name,
+            Permission::Unblocker,
         )));
     }
     Ok(())

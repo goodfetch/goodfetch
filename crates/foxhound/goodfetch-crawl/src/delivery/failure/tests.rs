@@ -4,12 +4,16 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
-use goodfetch_fetch_tier::{FetchFailure, TransportFailure};
+use goodfetch_engine::CallError;
+use goodfetch_fetch_tier::{CallFailure, FetchFailure, TransportFailure};
 use goodfetch_frontier::Url;
+use goodfetch_protocol::connection::DEADLINE_EXCEEDED;
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::HANDLER_FAILED;
+use goodfetch_protocol::foxhound::fetch::FETCH_HANDLER_FAILED;
 use goodfetch_protocol::page::proxy::{PROXY_AUTH_FAILED, PROXY_UNAVAILABLE};
 use goodfetch_protocol::page::{BLOCKED, NAVIGATION_FAILED};
+use goodfetch_protocol::usage::LIMIT_REACHED;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 
@@ -121,5 +125,59 @@ fn the_time_a_site_asked_for_is_read_as_the_error_enters() {
     assert_eq!(
         failure.retry_after(),
         Some(UNIX_EPOCH + Duration::from_hours(491_001) + Duration::from_mins(1))
+    );
+}
+
+/// A Fetch backend's own error is classed as an error object entering the
+/// crawl, never overwritten as a generic site transport failure (spec #597).
+#[rstest]
+#[case::handler_failed(
+    CallError::new(&FETCH_HANDLER_FAILED, "backend failed".to_owned(), &json!({})),
+    Why::Handler,
+    FETCH_HANDLER_FAILED.name,
+    false,
+)]
+#[case::navigation_timeout(
+    CallError::new(
+        &DEADLINE_EXCEEDED,
+        "timed out".to_owned(),
+        &json!({ "limit": { "key": "timeout.navigation" } }),
+    ),
+    Why::TimedOut,
+    DEADLINE_EXCEEDED.name,
+    true,
+)]
+#[case::first_byte_timeout(
+    CallError::new(
+        &DEADLINE_EXCEEDED,
+        "timed out".to_owned(),
+        &json!({ "limit": { "key": "timeout.first_byte" } }),
+    ),
+    Why::TimedOut,
+    DEADLINE_EXCEEDED.name,
+    true,
+)]
+#[case::limit_reached(
+    CallError::new(&LIMIT_REACHED, "limit reached".to_owned(), &json!({})),
+    Why::Other,
+    LIMIT_REACHED.name,
+    false,
+)]
+fn a_fetch_backends_own_failure_keeps_its_entered_classification(
+    #[case] error: CallError,
+    #[case] why: Why,
+    #[case] code: &str,
+    #[case] retryable: bool,
+) {
+    let failure = AttemptFailure::of_fetch(&FetchFailure::of(
+        TransportFailure::Backend(CallFailure(error)),
+        URL,
+        None,
+    ));
+
+    assert_eq!(failure.why(), &why);
+    assert_eq!(
+        (failure.code.as_str(), failure.retryable),
+        (code, retryable)
     );
 }

@@ -10,7 +10,7 @@ Projects Collie's canonical MCP tool profiles (`browser`, `agent`, `run`, `code`
 
 ## Usage
 
-```ts
+```ts no_run
 import { Collie } from "@goodfetch/collie";
 import { collieTools } from "@goodfetch/collie-mastra";
 import { Agent } from "@mastra/core/agent";

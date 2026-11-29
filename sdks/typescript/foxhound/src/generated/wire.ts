@@ -41,6 +41,7 @@ export type FoxhoundWireType =
   | "ExportStreamParams"
   | "ExportStreamed"
   | "FailedRequests"
+  | "FetchHandlerFailedDetails"
   | "FoundRecord"
   | "FreshnessReport"
   | "HandlerFailedDetails"
@@ -126,6 +127,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "ExportStreamParams": { fields: { "export_id": "exportId" } },
     "ExportStreamed": { fields: { "run_epoch": "runEpoch" } },
     "FailedRequests": { fields: { "requests": ["requests", { items: { type: "CrawlRequestOutcome" } }] } },
+    "FetchHandlerFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_stack": "exceptionStack", "exception_type": "exceptionType" } },
     "FoundRecord": { fields: { "run_id": "runId" } },
     "FreshnessReport": { fields: { "domains": ["domains", { items: { type: "DomainFreshness" } }], "largest_lag": "largestLag", "lastmod_trust": ["lastmodTrust", { items: { type: "LastmodTrustHost" } }], "median_lag": "medianLag", "news_false_claims": "newsFalseClaims", "trusted_lastmod_hosts": "trustedLastmodHosts" } },
     "HandlerFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_stack": "exceptionStack", "exception_type": "exceptionType" } },

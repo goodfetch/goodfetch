@@ -1,0 +1,30 @@
+# The Fetch backend's suite (spec #597, ticket 1103): the Plugin kind `fetch`,
+# whose one primitive, `fetch.request`, sends one HTTP hop and answers
+# `{ status, headers, body }` (ADRs 0033, 0104 and 0129). The harness runs it
+# against a process Plugin (`run_plugin_suite`) and against an implementation
+# called in process (`PluginSuite::checks_in_process`). `product` is
+# `foxhound`, the smallest Product that carries the kind (ADR 0094). Each case
+# ID names an exchange the harness runs. Bump the version whenever a case
+# changes.
+
+product = "foxhound"
+kind = "fetch"
+
+[suite]
+name = "fetch-backend"
+version = "1"
+
+[[capability]]
+name = "transport"
+
+[[capability.case]]
+# `fetch.request` for a GET answers `{ status, headers, body }` and no other
+# field, with a valid HTTP status and Base64 body.
+id = "a-request-is-answered-in-the-kinds-shape"
+covers = ["story:7-201", "story:7-229"]
+
+[[capability.case]]
+# `fetch.request` whose params carry a field a newer engine adds is answered as
+# without it (ADRs 0077 and 0082).
+id = "params-from-a-newer-engine-are-read-without-their-unknown-field"
+covers = ["story:7-201", "story:7-229"]

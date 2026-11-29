@@ -153,6 +153,10 @@ class Approvals(BaseModel):
     """The Secret references it may use."""
     session_credentials: list[str] | None = None
     """The domains whose logged-in Session's credentials it may use."""
+    target_connections: bool | None = None
+    """Whether a third-party Fetch backend may connect to its call's target itself."""
+    unblocker: bool | None = None
+    """Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor."""
 
 
 class ArtifactKind(StrEnum):
@@ -3496,6 +3500,31 @@ class Permission7(BaseModel):
     permission: Literal["direct"]
 
 
+class Permission8(BaseModel):
+    """
+    Connecting directly to a Fetch backend call's target itself (for a
+    third-party backend with its own TLS stack, outside the `effects` check;
+    ADR 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    permission: Literal["target_connections"]
+
+
+class Permission9(BaseModel):
+    """
+    Delegating fetch calls to a remote unblocker vendor under the
+    operator's vendor account and key (ADR 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    permission: Literal["unblocker"]
+
+
 class Permission(
     RootModel[
         Permission1
@@ -3505,6 +3534,8 @@ class Permission(
         | Permission5
         | Permission6
         | Permission7
+        | Permission8
+        | Permission9
     ]
 ):
     root: (
@@ -3515,6 +3546,8 @@ class Permission(
         | Permission5
         | Permission6
         | Permission7
+        | Permission8
+        | Permission9
     )
     """
     One permission a Plugin's manifest asks for, which the Operator policy

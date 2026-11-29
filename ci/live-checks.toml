@@ -89,8 +89,20 @@ area = 11
 job = "nightly.yml#releases"
 run = "node ci/live/n8n-scanner.ts"
 
-# Benchmark release-gate Live check (ADRs 0025, 0064 and 0076; issue 176).
-# Exit 75 marks inconclusive (e.g. host-gate refusal), never a pass.
+# Benchmark release-gate Live check (ADRs 0025, 0064 and 0076; issues 147 and 176).
+# Exit 75 marks inconclusive (e.g. host-gate refusal or missing campaign input),
+# never a pass.
 [[live-check]]
 id = "release-gate"
 area = 2
+job = "benchmark-release-candidate.yml#benchmark"
+run = "ci/release/rc-benchmark.sh"
+
+# Release-candidate Google Cloud Run gen2 deploy and smoke run (ADRs 0043, 0049,
+# 0064 and 0076; issue 209). Exit 75 marks inconclusive while the GCP project
+# prerequisite is declined under ADR 0076.
+[[live-check]]
+id = "cloud-run-deploy"
+area = 1
+job = "cloud-run-deploy.yml#deploy"
+run = "ci/release/cloud-run-deploy.sh"

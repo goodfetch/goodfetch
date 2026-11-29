@@ -10,6 +10,9 @@ that the close ended the engine's input. TypeScript's `closing.test.ts` is
 its twin.
 """
 
+from collections.abc import AsyncIterable, Iterable
+from contextlib import AbstractAsyncContextManager, AbstractContextManager
+
 import anyio
 import pytest
 from collie_calls import engine_warnings, failure, open_collie
@@ -19,19 +22,40 @@ from goodfetch_collie import (
     ClosedError,
     Collie,
     GoodfetchError,
+    RunProgress,
     RunStateUnavailableError,
+    StartedAs,
 )
 from goodfetch_test_support import (
     ClientCaseRecord,
     TestEnv,
     Way,
     scripted_engine_env,
+    start_scripted_daemon,
     three_ways,
     until_scripted_engine_read,
 )
 from goodfetch_test_support import Product as ToolProduct
 
 SHOP_URL = "https://shop.test/"
+
+
+async def _first_progress_lifecycle(
+    progress: AbstractAsyncContextManager[AsyncIterable[RunProgress]]
+    | AbstractContextManager[Iterable[RunProgress]],
+) -> str:
+    """Reads the first progress event's lifecycle from an async or sync sequence."""
+    if isinstance(progress, AbstractAsyncContextManager):
+        async with progress as stream:
+            return str((await anext(aiter(stream))).lifecycle)
+
+    def read_first(
+        sync_progress: AbstractContextManager[Iterable[RunProgress]],
+    ) -> str:
+        with sync_progress as stream:
+            return str(next(iter(stream)).lifecycle)
+
+    return await anyio.to_thread.run_sync(read_first, progress)
 
 
 @pytest.mark.client_case(id="children-close-with-their-parent", mode="attached")
@@ -219,3 +243,81 @@ async def test_fails_its_close_with_the_engines_typed_error_chained_to_the_unwou
         "both scripts played to their end, so no engine wrote a failure"
     ):
         assert engine_warnings(caplog) == []
+
+
+@pytest.mark.covers("story:11-18")
+@pytest.mark.client_case(id="close-leaves-a-detached-run-running", mode="daemon")
+@three_ways
+async def test_closing_a_detached_runs_value_leaves_it_running_and_stop_stops_it(
+    way: Way,
+    test_env: TestEnv,
+    client_case: ClientCaseRecord,
+) -> None:
+    """Closing a detached Run's value sends no abort; `run.stop()` stops it."""
+    daemon = start_scripted_daemon(
+        test_env, "sdk-python/run/detached-closed-then-stopped.json", "socket"
+    )
+    collie = await open_collie(way, test_env.env, engine="daemon")
+    run = await collie.start_recipe(
+        "shop-prices", run_id="nightly-prices", detached=True
+    )
+
+    await run.close()
+    after_close = await failure(run.finish())
+    view = await collie.open_run("nightly-prices")
+    progress_lifecycle = await _first_progress_lifecycle(view.progress())
+    await view.close()
+    weekly = await collie.start_recipe(
+        "shop-prices", run_id="weekly-prices", detached=True
+    )
+    stopped = await weekly.stop()
+    await weekly.close()
+    await collie.close()
+    code = await anyio.to_thread.run_sync(daemon.wait)
+
+    with client_case.check(
+        "closing the detached Run's value sends no abort and closes the handle"
+    ):
+        assert isinstance(after_close, ClosedError)
+        assert (after_close.code, after_close.group) == ("closed", "program")
+    with client_case.check("the detached Run stays running until run.stop() stops it"):
+        assert progress_lifecycle == "running"
+        assert (stopped.run_id.root, stopped.lifecycle, stopped.completeness) == (
+            "weekly-prices",
+            "stopped",
+            "incomplete",
+        )
+    with client_case.check("the Daemon played the whole script cleanly"):
+        assert code == 0
+
+
+@pytest.mark.covers("story:11-19")
+@pytest.mark.client_case(id="connection-close-stops-its-engine", mode="daemon")
+@pytest.mark.parametrize("with_daemon", [True])
+@three_ways
+async def test_connection_close_only_disconnects_from_a_daemon(
+    way: Way,
+    test_env: TestEnv,
+    client_case: ClientCaseRecord,
+) -> None:
+    """Closing a Connection only disconnects from the Daemon, which outlives it."""
+    collie = await open_collie(way, test_env.env, engine="daemon")
+    run = await collie.start(run_id="nightly")
+
+    await collie.close()
+    after_close = await failure(run.finish())
+    again = await open_collie(way, test_env.env, engine="daemon")
+    resumed = await again.start(run_id="nightly")
+    await resumed.finish()
+    await again.close()
+
+    with client_case.check(
+        "the closed Connection's Run refuses later calls with closed"
+    ):
+        assert isinstance(after_close, ClosedError)
+        assert (after_close.code, after_close.group) == ("closed", "program")
+    with client_case.check(
+        "the Daemon outlived close(), accepted a new Connection, and resumed the Run"
+    ):
+        assert again.engine.kind == "daemon"
+        assert resumed.started_as == StartedAs.resumed

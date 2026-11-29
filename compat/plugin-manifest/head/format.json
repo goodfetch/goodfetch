@@ -45,6 +45,11 @@
             "const": "session_credentials",
             "description": "A logged-in Session's credentials.",
             "type": "string"
+          },
+          {
+            "const": "target_connections",
+            "description": "Connecting directly to a Fetch backend call's target itself (ADR 0033).",
+            "type": "string"
           }
         ]
       },

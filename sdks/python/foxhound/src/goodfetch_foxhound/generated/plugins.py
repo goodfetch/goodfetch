@@ -7,7 +7,18 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from .models import SamplePageFilterAdmitParams, SamplePageFilterAdmitResult
+from .models import FetchRequestParams, FetchRequestResult, SamplePageFilterAdmitParams, SamplePageFilterAdmitResult
+
+
+class FetchHandler(ABC):
+    """Carries the HTTP tiers' requests of a crawl, each hop checked under the page class and the Run's domain policy before the backend receives it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    @abstractmethod
+    async def request(self, params: FetchRequestParams) -> FetchRequestResult:
+        """Sends one HTTP hop and answers its status, headers and body, returning 3xx responses unfollowed."""
 
 
 class SamplePageFilterHandler(ABC):

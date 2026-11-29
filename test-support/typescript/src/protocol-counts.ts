@@ -1,7 +1,8 @@
 // A play's protocol counts, for an SDK test's snapshot of what a program
-// cost on the wire: what the Client sent and what the engine sent, by kind.
-// Bytes join with the SDKs' protocol-count seam (issue 1706).
+// cost on the wire: what the Client sent and what the engine sent, by kind,
+// and their UTF-8 byte lengths after the shared snapshot redactions (ADR 0071).
 import type { PlayedMessage } from "./play-script.ts";
+import { redact, type SnapshotValues } from "./snapshot.ts";
 
 /** What each side of a play sent, by kind. */
 export interface ProtocolCounts {
@@ -15,6 +16,15 @@ export interface ProtocolCounts {
   readonly served: string[];
   /** How many answers the Client sent to the engine's requests. */
   readonly replies: number;
+}
+
+/** A play's protocol counts with UTF-8 byte totals after the shared redactions. */
+export interface ProtocolByteCounts extends ProtocolCounts {
+  /** UTF-8 bytes after the shared snapshot redactions, by direction. */
+  readonly bytes: {
+    readonly sent: number;
+    readonly received: number;
+  };
 }
 
 /** The play's protocol counts. */
@@ -42,6 +52,34 @@ export function protocolCounts(messages: readonly PlayedMessage[]): ProtocolCoun
     }
   }
   return counts;
+}
+
+/**
+ * The play's protocol counts together with the UTF-8 byte lengths of all
+ * client-sent and engine-received messages after applying the shared snapshot
+ * redactions (`snapshot-filters.json`, ADR 0062 / ADR 0071).
+ */
+export function protocolCountsWithBytes(
+  messages: readonly PlayedMessage[],
+  values: SnapshotValues = {},
+): ProtocolByteCounts {
+  const base = protocolCounts(messages);
+  let sent = 0;
+  let received = 0;
+  for (const played of messages) {
+    const serialized = "message" in played ? JSON.stringify(played.message) : played.raw;
+    const redacted = redact(serialized, values);
+    const length = Buffer.byteLength(redacted, "utf8");
+    if (played.from === "client") {
+      sent += length;
+    } else {
+      received += length;
+    }
+  }
+  return {
+    ...base,
+    bytes: { sent, received },
+  };
 }
 
 function isObject(value: unknown): value is Readonly<Record<string, unknown>> {

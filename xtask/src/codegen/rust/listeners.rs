@@ -211,7 +211,8 @@ impl ListenerModel {
     pub(super) fn member(&self, twin: Twin) -> String {
         let trait_name = &self.trait_name;
         let sealed = format!("<E as crate::events::sealed::{trait_name}>");
-        let (returns, body) = match twin {
+        let blocking_sealed = format!("<E as crate::blocking::events::sealed::{trait_name}>");
+        let (bound, returns, body) = match twin {
             Twin::Async => {
                 let warning = format!(
                     "{}{sealed}::warn();\n        ",
@@ -236,17 +237,28 @@ impl ListenerModel {
                         self.method
                     )
                 };
-                ("crate::EventStream<E::Data>".to_owned(), body)
+                (
+                    format!("crate::events::{trait_name}"),
+                    "crate::EventStream<E::Data>".to_owned(),
+                    body,
+                )
             }
             Twin::Blocking if self.published.is_some() => (
+                format!("crate::blocking::events::{trait_name}"),
                 "crate::blocking::EventIter<E::BlockingData>".to_owned(),
-                format!("crate::blocking::EventIter::new(self.inner.events(event).map({sealed}::blocking), self.inner.host.runtime())"),
+                format!(
+                    "crate::blocking::EventIter::new(self.inner.events(event).map({blocking_sealed}::blocking), self.inner.host.runtime())"
+                ),
             ),
             Twin::Blocking if self.opening.is_some() => (
+                format!("crate::blocking::events::{trait_name}"),
                 "crate::blocking::EventIter<E::BlockingData>".to_owned(),
-                format!("let runtime = self.inner.host.runtime();\n        crate::blocking::EventIter::new(self.inner.events(event).map(move |data| {sealed}::blocking(data, &runtime)), self.inner.host.runtime())"),
+                format!(
+                    "let runtime = self.inner.host.runtime();\n        crate::blocking::EventIter::new(self.inner.events(event).map(move |data| {blocking_sealed}::blocking(data, &runtime)), self.inner.host.runtime())"
+                ),
             ),
             Twin::Blocking => (
+                format!("crate::events::{trait_name}"),
                 "crate::blocking::EventIter<E::Data>".to_owned(),
                 "crate::blocking::EventIter::new(self.inner.events(event), self.inner.host.runtime())".to_owned(),
             ),
@@ -256,7 +268,7 @@ impl ListenerModel {
             Twin::Blocking => "event",
         };
         format!(
-            "\n{}    pub fn events<E: crate::events::{trait_name}>(&self, {event}: E) -> {returns} {{\n        {body}\n    }}\n",
+            "\n{}    pub fn events<E: {bound}>(&self, {event}: E) -> {returns} {{\n        {body}\n    }}\n",
             indent(&self.doc)
         )
     }
@@ -411,7 +423,7 @@ pub(super) fn module(header: &str, listeners: &[ListenerModel]) -> String {
         return text;
     }
     text.push_str(
-        "#![expect(\n    private_interfaces,\n    reason = \"sealed listener traits live in a pub(crate) module; Host and BlockingRuntime stay crate-internal\"\n)]\n",
+        "#![expect(\n    private_interfaces,\n    reason = \"sealed listener traits live in a pub(crate) module; Host stays crate-internal\"\n)]\n",
     );
     text.push_str(
         "\n/// What the markers' traits build on, which only the crate implements:\n/// the value that names each event to the engine, its name in the\n/// engine's batches, and what a stream builds of an event the engine\n/// publishes.\npub(crate) mod sealed {\n",
@@ -429,14 +441,14 @@ pub(super) fn module(header: &str, listeners: &[ListenerModel]) -> String {
         if listener.published.is_some() {
             let _ = write!(
                 text,
-                "\n        /// What a stream hands of the event.\n        type Built: Send + 'static;\n        /// What a blocking iterator hands of it.\n        type BlockingBuilt: Send + 'static;\n\n        /// What a stream of `host`'s events hands of the event's\n        /// `data`.\n        ///\n        /// # Errors\n        ///\n        /// `internal` when `data` does not fit the event's payload.\n        fn build(\n            host: &crate::host::Host<{}>,\n            data: ::serde_json::Value,\n        ) -> Result<Self::Built, crate::Error>;\n\n        /// The blocking twin of what a stream hands.\n        fn blocking(data: Self::Built) -> Self::BlockingBuilt;\n",
+                "\n        /// What a stream hands of the event.\n        type Built: Send + 'static;\n\n        /// What a stream of `host`'s events hands of the event's\n        /// `data`.\n        ///\n        /// # Errors\n        ///\n        /// `internal` when `data` does not fit the event's payload.\n        fn build(\n            host: &crate::host::Host<{}>,\n            data: ::serde_json::Value,\n        ) -> Result<Self::Built, crate::Error>;\n",
                 listener.id_type
             );
         }
         if listener.opening.is_some() {
             let _ = write!(
                 text,
-                "\n        /// What a stream hands of the event.\n        type Built: Send + 'static;\n        /// What a blocking iterator hands of it.\n        type BlockingBuilt: Send + 'static;\n\n        /// The stream of what `host`'s call with `params`, sent now,\n        /// hands of the event.\n        fn listen(\n            host: &crate::host::Host<{}>,\n            params: {},\n        ) -> crate::EventStream<Self::Built>;\n\n        /// The blocking twin of what a stream hands, whose own events are\n        /// read on `runtime`.\n        fn blocking(\n            data: Self::Built,\n            runtime: &crate::connection::BlockingRuntime,\n        ) -> Self::BlockingBuilt;\n",
+                "\n        /// What a stream hands of the event.\n        type Built: Send + 'static;\n\n        /// The stream of what `host`'s call with `params`, sent now,\n        /// hands of the event.\n        fn listen(\n            host: &crate::host::Host<{}>,\n            params: {},\n        ) -> crate::EventStream<Self::Built>;\n",
                 listener.id_type, listener.params
             );
         }
@@ -447,17 +459,13 @@ pub(super) fn module(header: &str, listeners: &[ListenerModel]) -> String {
         let trait_name = &listener.trait_name;
         let (sealed_bound, carries) = if listener.published.is_some() {
             (
-                format!(
-                    "sealed::{trait_name}<Built = Self::Data, BlockingBuilt = Self::BlockingData>"
-                ),
-                "    /// What a stream hands of the event: the handle it tells of, or\n    /// its payload.\n    type Data: Send + 'static;\n    /// What a blocking iterator hands of it.\n    type BlockingData: Send + 'static;\n",
+                format!("sealed::{trait_name}<Built = Self::Data>"),
+                "    /// What a stream hands of the event: the handle it tells of, or\n    /// its payload.\n    type Data: Send + 'static;\n",
             )
         } else if listener.opening.is_some() {
             (
-                format!(
-                    "sealed::{trait_name}<Built = Self::Data, BlockingBuilt = Self::BlockingData>"
-                ),
-                "    /// What a stream hands of the event: the value it opens, or its\n    /// payload.\n    type Data: Send + 'static;\n    /// What a blocking iterator hands of it.\n    type BlockingData: Send + 'static;\n",
+                format!("sealed::{trait_name}<Built = Self::Data>"),
+                "    /// What a stream hands of the event: the value it opens, or its\n    /// payload.\n    type Data: Send + 'static;\n",
             )
         } else {
             (
@@ -477,6 +485,87 @@ pub(super) fn module(header: &str, listeners: &[ListenerModel]) -> String {
             text.push_str(&marker_text(listener, marker));
         }
     }
+    text
+}
+
+/// The `events` submodule of `generated/blocking.rs`: blocking conversions
+/// for the event markers whose async streams hand handles or opened values,
+/// kept inside `blocking` so `generated/events.rs` never imports `blocking`
+/// (ADR 0126).
+pub(super) fn blocking_module(listeners: &[ListenerModel]) -> String {
+    let wrapped: Vec<&ListenerModel> = listeners
+        .iter()
+        .filter(|listener| listener.published.is_some() || listener.opening.is_some())
+        .collect();
+    if wrapped.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from(
+        "\n/// Blocking faces of the event markers in [`crate::events`], implemented\n/// only for this crate's markers.\n#[expect(\n    private_interfaces,\n    reason = \"sealed blocking event traits live in a pub(super) module; BlockingRuntime stays crate-internal\"\n)]\npub mod events {\n    pub(super) mod sealed {\n",
+    );
+    for (index, listener) in wrapped.iter().enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        let trait_name = &listener.trait_name;
+        if listener.published.is_some() {
+            let _ = write!(
+                text,
+                "        /// Blocking twin conversion for a `{trait_name}`.\n        pub trait {trait_name}: crate::events::{trait_name} {{\n            /// What a blocking iterator hands of it.\n            type BlockingBuilt: Send + 'static;\n\n            /// The blocking twin of what a stream hands.\n            fn blocking(data: Self::Data) -> Self::BlockingBuilt;\n        }}\n"
+            );
+        } else {
+            let _ = write!(
+                text,
+                "        /// Blocking twin conversion for a `{trait_name}`.\n        pub trait {trait_name}: crate::events::{trait_name} {{\n            /// What a blocking iterator hands of it.\n            type BlockingBuilt: Send + 'static;\n\n            /// The blocking twin of what a stream hands, whose own events are\n            /// read on `runtime`.\n            fn blocking(\n                data: Self::Data,\n                runtime: &crate::connection::BlockingRuntime,\n            ) -> Self::BlockingBuilt;\n        }}\n"
+            );
+        }
+    }
+    text.push_str("    }\n");
+    for listener in wrapped {
+        let trait_name = &listener.trait_name;
+        let _ = write!(
+            text,
+            "\n    /// Blocking face of [`crate::events::{trait_name}`]; only this crate's\n    /// markers implement it.\n    pub trait {trait_name}:\n        crate::events::{trait_name} + sealed::{trait_name}<BlockingBuilt = Self::BlockingData>\n    {{\n        /// What a blocking iterator hands of the event.\n        type BlockingData: Send + 'static;\n    }}\n"
+        );
+        for marker in &listener.markers {
+            let name = &marker.name;
+            let payload = &marker.payload;
+            if listener.published.is_some() {
+                let (data, blocking_data, blocking) = match &marker.builds {
+                    Some(built) => (
+                        format!("crate::{}", built.type_name),
+                        format!("crate::blocking::{}", built.type_name),
+                        format!("crate::blocking::{} {{ inner: data }}", built.type_name),
+                    ),
+                    None => (payload.clone(), payload.clone(), "data".to_owned()),
+                };
+                let _ = write!(
+                    text,
+                    "\n    impl {trait_name} for crate::events::{name} {{\n        type BlockingData = {blocking_data};\n    }}\n\n    impl sealed::{trait_name} for crate::events::{name} {{\n        type BlockingBuilt = {blocking_data};\n\n        fn blocking(data: {data}) -> {blocking_data} {{\n            {blocking}\n        }}\n    }}\n"
+                );
+            } else {
+                let (data, blocking_data, blocking, runtime) = match &marker.opens {
+                    Some(value) => (
+                        format!("crate::{}", value.type_name),
+                        format!("crate::blocking::{}", value.type_name),
+                        format!("crate::blocking::{}::new(data, runtime)", value.type_name),
+                        "runtime",
+                    ),
+                    None => (
+                        payload.clone(),
+                        payload.clone(),
+                        "data".to_owned(),
+                        "_runtime",
+                    ),
+                };
+                let _ = write!(
+                    text,
+                    "\n    impl {trait_name} for crate::events::{name} {{\n        type BlockingData = {blocking_data};\n    }}\n\n    impl sealed::{trait_name} for crate::events::{name} {{\n        type BlockingBuilt = {blocking_data};\n\n        fn blocking(\n            data: {data},\n            {runtime}: &crate::connection::BlockingRuntime,\n        ) -> {blocking_data} {{\n            {blocking}\n        }}\n    }}\n"
+                );
+            }
+        }
+    }
+    text.push_str("}\n");
     text
 }
 
@@ -508,10 +597,9 @@ fn marker_text(listener: &ListenerModel, marker: &Marker) -> String {
     };
     let payload = &marker.payload;
     let id_type = &listener.id_type;
-    let (data, blocking_data, build, blocking) = match &marker.builds {
+    let (data, build) = match &marker.builds {
         Some(built) => (
             format!("crate::{}", built.type_name),
-            format!("crate::blocking::{}", built.type_name),
             format!(
                 "let payload: {payload} = ::serde_json::from_value(data).map_err(crate::Error::shape)?;\n        Ok(crate::{} {{ host: host.reached(payload.{}){} }})",
                 built.type_name,
@@ -523,13 +611,10 @@ fn marker_text(listener: &ListenerModel, marker: &Marker) -> String {
                         ", {holder}: crate::{handle} {{ host: host.clone() }}"
                     ))
             ),
-            format!("crate::blocking::{} {{ inner: data }}", built.type_name),
         ),
         None => (
             payload.clone(),
-            payload.clone(),
             "::serde_json::from_value(data).map_err(crate::Error::shape)".to_owned(),
-            "data".to_owned(),
         ),
     };
     let unused = if marker.builds.is_some() {
@@ -539,7 +624,7 @@ fn marker_text(listener: &ListenerModel, marker: &Marker) -> String {
     };
     let _ = write!(
         text,
-        "\nimpl {trait_name} for {name} {{\n    type Data = {data};\n    type BlockingData = {blocking_data};\n}}\n\nimpl sealed::{trait_name} for {name} {{\n{constants}\n    type Built = {data};\n    type BlockingBuilt = {blocking_data};\n\n    fn build({unused}: &crate::host::Host<{id_type}>, data: ::serde_json::Value) -> Result<{data}, crate::Error> {{\n        {build}\n    }}\n\n    fn blocking(data: {data}) -> {blocking_data} {{\n        {blocking}\n    }}\n}}\n"
+        "\nimpl {trait_name} for {name} {{\n    type Data = {data};\n}}\n\nimpl sealed::{trait_name} for {name} {{\n{constants}\n    type Built = {data};\n\n    fn build({unused}: &crate::host::Host<{id_type}>, data: ::serde_json::Value) -> Result<{data}, crate::Error> {{\n        {build}\n    }}\n}}\n"
     );
     text
 }
@@ -557,7 +642,7 @@ fn opening_impls(
     let params = &listener.params;
     let method = &listener.method;
     let id_type = &listener.id_type;
-    let (data, blocking_data, listen, blocking) = match &marker.opens {
+    let (data, listen) = match &marker.opens {
         Some(value) => {
             let value_name = &value.type_name;
             let idents = value.fields.iter().fold(String::new(), |mut text, field| {
@@ -570,28 +655,19 @@ fn opening_impls(
             });
             (
                 format!("crate::{value_name}"),
-                format!("crate::blocking::{value_name}"),
                 format!(
                     "let opens = crate::event_stream::Opens {{ opener: Self::NAME, namespace: {:?}, id: {:?}, events: &[{own}] }};\n        host.listen_opening({method:?}, params, opens, |opened: {payload}, events| crate::{value_name} {{ {idents}events }})",
                     value.namespace, value.id
                 ),
-                format!("crate::blocking::{value_name}::new(data, runtime)"),
             )
         }
         None => (
             payload.clone(),
-            payload.clone(),
             format!("host.listen({method:?}, params, Self::NAME)"),
-            "data".to_owned(),
         ),
     };
-    let runtime = if marker.opens.is_some() {
-        "runtime"
-    } else {
-        "_runtime"
-    };
     format!(
-        "\nimpl {trait_name} for {name} {{\n    type Data = {data};\n    type BlockingData = {blocking_data};\n}}\n\nimpl sealed::{trait_name} for {name} {{\n{constants}\n    type Built = {data};\n    type BlockingBuilt = {blocking_data};\n\n    fn listen(host: &crate::host::Host<{id_type}>, params: {params}) -> crate::EventStream<{data}> {{\n        {listen}\n    }}\n\n    fn blocking(data: {data}, {runtime}: &crate::connection::BlockingRuntime) -> {blocking_data} {{\n        {blocking}\n    }}\n}}\n"
+        "\nimpl {trait_name} for {name} {{\n    type Data = {data};\n}}\n\nimpl sealed::{trait_name} for {name} {{\n{constants}\n    type Built = {data};\n\n    fn listen(host: &crate::host::Host<{id_type}>, params: {params}) -> crate::EventStream<{data}> {{\n        {listen}\n    }}\n}}\n"
     )
 }
 

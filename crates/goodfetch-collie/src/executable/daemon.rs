@@ -67,7 +67,7 @@ use goodfetch_protocol::connection::{
 };
 use goodfetch_protocol::daemon::{
     DaemonEndpoint, DaemonHealth, DaemonHealthOutput, DaemonRuntimeFile, DaemonState, DaemonStatus,
-    DaemonStopping, DaemonToken, HealthProbe, Unready,
+    DaemonStopping, DaemonToken, HealthProbe, InstalledService, ServiceManager, Unready,
 };
 use goodfetch_protocol::executables::{ExecutableKind, InstalledExecutable};
 use goodfetch_protocol::jsonrpc::ErrorObject;
@@ -76,8 +76,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::engine_choice::{Interrupt, Interrupts, Link, Opening, hello, unreachable};
 use super::exit_codes;
+use super::link::{Interrupt, Interrupts, Link, Opening, connection_lost, hello, unreachable};
 use super::output::{self, Human};
 
 mod for_attached;
@@ -945,10 +945,7 @@ impl Connected {
                     "The Daemon answered `{method}` with no result of it: {error}."
                 )))
             }),
-            Err(None) => Err(failed(super::engine_choice::connection_lost(
-                &self.endpoint,
-                method,
-            ))),
+            Err(None) => Err(failed(connection_lost(&self.endpoint, method))),
             Err(Some(error)) => Err(failed(error)),
         }
     }
@@ -1055,7 +1052,7 @@ pub(super) fn status(machine: &Machine<'_>, json: bool, human: &Human) -> ExitCo
             None => output::line(&format!("No Daemon of major {} runs", machine.major())),
         }
         if let Some(service) = &service {
-            output::line(&super::service::describe(service));
+            output::line(&describe_service(service));
         }
     }
     ExitCode::SUCCESS
@@ -1139,6 +1136,26 @@ fn describe(status: &DaemonState) -> String {
         status.clients,
         status.live_runs,
     )
+}
+
+/// What `daemon status` and `daemon install` say of `service`.
+pub(super) fn describe_service(service: &InstalledService) -> String {
+    match (&service.socket, service.manager) {
+        (Some(socket), ServiceManager::Launchd) => format!(
+            "Installed as the launch agent {}: the first connection to {} starts the Daemon",
+            service.name,
+            socket.display()
+        ),
+        (Some(socket), _) => format!(
+            "Installed as the systemd user units {}: the first connection to {} starts the Daemon",
+            service.name,
+            socket.display()
+        ),
+        (None, _) => format!(
+            "Installed as the logon task {}, which starts the Daemon at each logon",
+            service.name
+        ),
+    }
 }
 
 /// Wall time now on `clock`.

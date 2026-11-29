@@ -289,22 +289,21 @@ pub(super) async fn start(
     ))));
     engine.set_group_router(Some(Arc::new(GroupRouterImpl::new(Arc::clone(&peering)))));
     engine.set_group_peer(Some(Arc::new(GroupPeerImpl::new(Arc::clone(&peering)))));
-    let erasure_sync_deferred = if !kept.is_lead() {
+    let erasure_sync_hold = if kept.is_lead() {
+        None
+    } else {
         // Pull and apply any erasures queued while this Group member was
         // unreachable before accepting peer calls, pushing headroom, or
         // serving cached entries (ADRs 0046 and 0055).
         if let Err(error) = peering.sync_pending_erasures_once().await {
-            engine.response_cache().set_erasure_sync_pending(true);
             tracing::warn!(
                 %error,
                 "initial group erasure sync deferred; pausing Response cache reads while retrying in background"
             );
-            true
+            Some(engine.response_cache().hold_reads_until_erasure_sync())
         } else {
-            false
+            None
         }
-    } else {
-        false
     };
     let local_redirect = limits::start_local_redirect(&peering).await;
     let group = engine.owner().part("daemon group");
@@ -348,9 +347,10 @@ pub(super) async fn start(
             Arc::clone(&peering),
             group.part("control state sync"),
         ));
-        if erasure_sync_deferred {
+        if let Some(hold) = erasure_sync_hold {
             group.spawn(erasure::sync_pending_erasures(
                 Arc::clone(&peering),
+                hold,
                 group.part("group erasure sync"),
             ));
         }
@@ -372,7 +372,6 @@ pub(super) async fn stop(engine: &EngineContext) {
     let member = engine.ledger().own_redirect_member();
     let version = running(engine).map(|p| p.identity.product_version.clone());
     engine.stop_peer_link().await;
-    engine.response_cache().set_erasure_sync_pending(false);
     engine.set_group_router(None);
     engine.set_group_peer(None);
     engine.set_erasure_broadcaster(None);

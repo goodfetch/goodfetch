@@ -313,6 +313,21 @@ pub enum ResponseCacheError {
     },
 }
 
+/// Holds Response cache reads paused while a non-lead Group member finishes
+/// deferred startup erasure sync; dropping the hold resumes reads (ADRs 0046
+/// and 0055).
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct ErasureSyncHold {
+    pending: Arc<AtomicBool>,
+}
+
+impl Drop for ErasureSyncHold {
+    fn drop(&mut self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
 /// The Response cache of one user and one major, as one engine opens it:
 /// its writer and the connection its lookups keep, which its clones share,
 /// under the bounds of the Run that uses it.
@@ -438,10 +453,14 @@ impl ResponseCache {
         self.without.get().is_some()
     }
 
-    /// Pauses or resumes serving cached entries while a non-lead Group member
-    /// finishes deferred startup erasure sync (ADRs 0046 and 0055).
-    pub(crate) fn set_erasure_sync_pending(&self, pending: bool) {
-        self.erasure_sync_pending.store(pending, Ordering::Release);
+    /// Pauses serving cached entries until the returned [`ErasureSyncHold`] is
+    /// dropped (when deferred startup erasure sync finishes or the Daemon
+    /// leaves its group, ADRs 0046 and 0055).
+    pub(crate) fn hold_reads_until_erasure_sync(&self) -> ErasureSyncHold {
+        self.erasure_sync_pending.store(true, Ordering::Release);
+        ErasureSyncHold {
+            pending: Arc::clone(&self.erasure_sync_pending),
+        }
     }
 
     /// Whether startup erasure sync is still pending, so cache reads must fail

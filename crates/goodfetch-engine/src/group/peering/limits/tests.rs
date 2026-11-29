@@ -34,7 +34,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use sha2::{Digest as _, Sha256};
 
 use super::super::control_state::{replicate_control_state, sync_control_state};
-use super::super::erasure::retry_pending_erasures;
+use super::super::erasure::{retry_pending_erasures, sync_pending_erasures};
 use super::super::loopback::{clock_at, identity, name, now};
 use super::super::{PeerServices, Peering};
 use super::{
@@ -1305,7 +1305,7 @@ fn deferred_erasure_sync_pauses_cache_reads_until_sync_completes() {
             Arc::clone(&rejoined_owner),
             group_member_b.work.clone(),
         );
-        rejoined_cache.set_erasure_sync_pending(true);
+        let hold = rejoined_cache.hold_reads_until_erasure_sync();
         assert!(matches!(
             rejoined_cache.lookup(&alice, &req_erased, now()).await,
             Lookup::Miss
@@ -1321,8 +1321,8 @@ fn deferred_erasure_sync_pauses_cache_reads_until_sync_completes() {
                 .is_none()
         );
 
-        // Once erasure sync succeeds, cache reads resume for non-erased entries
-        // while the erased entry remains gone.
+        // Once deferred erasure sync finishes and releases its hold, cache
+        // reads resume for non-erased entries while the erased entry stays gone.
         let rejoined_store = UserStore::open(
             group_member_b
                 .home
@@ -1347,7 +1347,12 @@ fn deferred_erasure_sync_pauses_cache_reads_until_sync_completes() {
             )
             .unwrap(),
         );
-        rejoined_peering.sync_pending_erasures_once().await.unwrap();
+        sync_pending_erasures(
+            Arc::clone(&rejoined_peering),
+            hold,
+            rejoined_owner.part("group erasure sync"),
+        )
+        .await;
 
         assert!(matches!(
             rejoined_cache.lookup(&alice, &req_erased, now()).await,

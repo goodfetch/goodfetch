@@ -25,6 +25,7 @@ use crate::call_error::CallError;
 use crate::engine_context::ErasureBroadcaster;
 use crate::group::errors::{internal, not_lead, store_failed};
 use crate::group::{failure_line, result_line, store};
+use crate::response_cache::ErasureSyncHold;
 use crate::tasks::TaskOwner;
 
 /// How often the Lead Daemon retries erasures for Group members that were
@@ -374,9 +375,6 @@ impl Peering {
             .map_err(|error| store_failed(&error))?
             .ok_or_else(|| internal(&"this Daemon is not in a group"))?;
         if kept.is_lead() {
-            if let Some(cache) = &self.services.response_cache {
-                cache.set_erasure_sync_pending(false);
-            }
             return Ok(());
         }
         let mut acknowledged = Vec::new();
@@ -395,9 +393,6 @@ impl Peering {
                     .await?;
             let _ = self.admit_epoch(answered.lead_epoch).await?;
             if answered.pending.is_empty() {
-                if let Some(cache) = &self.services.response_cache {
-                    cache.set_erasure_sync_pending(false);
-                }
                 return Ok(());
             }
             for target in &answered.pending {
@@ -418,13 +413,18 @@ pub(super) async fn retry_pending_erasures(peering: Arc<Peering>, owner: TaskOwn
 }
 
 /// Retries pulling pending erasures on a non-lead Group member when the Lead
-/// Daemon was unreachable during startup.
-pub(super) async fn sync_pending_erasures(peering: Arc<Peering>, owner: TaskOwner) {
-    peering.run_sync_pending_erasures(owner).await;
+/// Daemon was unreachable during startup, holding Response cache reads paused
+/// via `hold` until sync completes or the Daemon leaves its group.
+pub(super) async fn sync_pending_erasures(
+    peering: Arc<Peering>,
+    hold: ErasureSyncHold,
+    owner: TaskOwner,
+) {
+    peering.run_sync_pending_erasures(hold, owner).await;
 }
 
 impl Peering {
-    async fn run_sync_pending_erasures(self: Arc<Self>, owner: TaskOwner) {
+    async fn run_sync_pending_erasures(self: Arc<Self>, _hold: ErasureSyncHold, owner: TaskOwner) {
         loop {
             tokio::select! {
                 () = owner.token().cancelled() => return,

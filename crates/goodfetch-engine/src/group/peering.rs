@@ -1677,6 +1677,15 @@ fn opening(identity: &Identity, first: Frame) -> Opening {
             (params.product, params.protocol_version)
         })
         .map(Opening::HeadroomReport),
+        _ => return opening_routing(identity, id, call, line),
+    };
+    read.unwrap_or_else(Opening::Refused)
+}
+
+/// Parses the run-routing, streaming, and extension peer opening messages
+/// delegated from [`opening`].
+fn opening_routing(identity: &Identity, id: RequestId, call: Call, line: Vec<u8>) -> Opening {
+    let read = match call.method() {
         GROUP_RUN_INDEX_LOOKUP => asked(identity, id, call, |params: &PeerRunIndexLookupParams| {
             (params.product, params.protocol_version)
         })

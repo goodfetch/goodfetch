@@ -19,6 +19,9 @@
 //!   matching the changed `tests/` path (`crates/*/tests/…`, excluding
 //!   unrooted `**/tests/**` and git exclude pathspecs), and Markdown table
 //!   rows pairing the crate and `tests/` path across columns.
+//!
+//! Size: one cohesive concern — path-literal, glob, folder-walk, and local-import
+//! reader discovery over the repository tree for `xtask affected`.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -179,20 +182,29 @@ impl<'a> TestsFile<'a> {
             let a_segment = matches!(previous, Some('/' | '\\' | '='))
                 || next == Some('/')
                 || (quoted(previous) && quoted(next));
-            if !a_segment || !self.holds(after) {
+            if !a_segment {
                 return false;
             }
             let line = before.rsplit('\n').next().unwrap_or_default();
             if naming.xtasks && !naming.own && !line.contains("../") {
                 return false;
             }
+            let line_end = after
+                .find('\n')
+                .map_or(code.len(), |end| start + TESTS_FOLDER.len() + end);
+            if !naming.prose
+                && !naming.own
+                && self.glob_matches_at(code, start, line.len(), line_end)
+            {
+                return true;
+            }
+            if !self.holds(after) {
+                return false;
+            }
             let (piece, joined, expression) = preceding(before);
             if self.names.contains(&piece) {
                 return true;
             }
-            let line_end = after
-                .find('\n')
-                .map_or(code.len(), |end| start + TESTS_FOLDER.len() + end);
             let whole_line = &code[start - line.len()..line_end];
             let from_tests = joined == Joined::Start || (joined == Joined::Slash && piece == ".");
             if naming.prose {
@@ -203,9 +215,6 @@ impl<'a> TestsFile<'a> {
             if naming.own {
                 let another_folder = joined == Joined::Slash && !matches!(piece, "" | "." | "..");
                 return !another_folder;
-            }
-            if self.glob_matches_at(code, start, line.len(), line_end) {
-                return true;
             }
             if from_tests {
                 return names_the_crate(whole_line, &self.names)
@@ -261,7 +270,9 @@ impl<'a> TestsFile<'a> {
             }
             let first_wild = pattern.find(['*', '?']).unwrap_or(pattern.len());
             let prefix = &pattern[..first_wild];
-            if prefix.is_empty() || !self.folder.starts_with(prefix) {
+            if prefix.is_empty()
+                || (!self.folder.starts_with(prefix) && !self.path.as_str().starts_with(prefix))
+            {
                 return false;
             }
             glob_matches(pattern, self.path.as_str())
@@ -909,8 +920,7 @@ fn js_import_candidates(file: &RepoPath, code: &str, ident: &str) -> Vec<RepoPat
 }
 
 /// Resolves local Rust `use crate::...::<ident>`, `use super::...::<ident>`,
-/// `use self::...::<ident>`, and `mod <ident>;` references to candidate repo
-/// paths.
+/// and `use self::...::<ident>` references to candidate repo paths.
 fn rust_import_candidates(
     file: &RepoPath,
     owner_folder: Option<&str>,
@@ -918,8 +928,18 @@ fn rust_import_candidates(
     ident: &str,
 ) -> Vec<RepoPath> {
     let mut out = Vec::new();
-    let Some(parent) = Path::new(file.as_str()).parent() else {
+    let file_path = Path::new(file.as_str());
+    let Some(parent) = file_path.parent() else {
         return out;
+    };
+    let is_dir_module = matches!(
+        file_path.file_name().and_then(|n| n.to_str()),
+        Some("lib.rs" | "main.rs" | "mod.rs")
+    );
+    let self_dir = if is_dir_module {
+        parent.to_path_buf()
+    } else {
+        file_path.with_extension("")
     };
     for line in code.lines() {
         let trimmed = line.trim();
@@ -945,13 +965,36 @@ fn rust_import_candidates(
                     (Path::new(folder).join("src"), &segments[1..])
                 }
                 "super" => {
+                    let super_count = segments.iter().take_while(|&&s| s == "super").count();
                     let mut b = parent.to_path_buf();
-                    b.pop();
-                    (b, &segments[1..])
+                    let pops = if is_dir_module {
+                        super_count
+                    } else {
+                        super_count.saturating_sub(1)
+                    };
+                    for _ in 0..pops {
+                        b.pop();
+                    }
+                    (b, &segments[super_count..])
                 }
-                "self" => (parent.to_path_buf(), &segments[1..]),
-                _ => (parent.to_path_buf(), &segments[..]),
+                "self" => (self_dir.clone(), &segments[1..]),
+                _ => (self_dir.clone(), &segments[..]),
             };
+            if rest_segs.is_empty() {
+                continue;
+            }
+            if rest_segs.len() == 1 && rest_segs[0] == ident && segments[0] == "super" {
+                out.push(RepoPath::new(
+                    base.with_extension("rs").to_string_lossy().as_ref(),
+                ));
+                out.push(RepoPath::new(
+                    base.join("lib.rs").to_string_lossy().as_ref(),
+                ));
+                out.push(RepoPath::new(
+                    base.join("mod.rs").to_string_lossy().as_ref(),
+                ));
+                continue;
+            }
             // Drop trailing item name when it matches `ident` (e.g. `paths::COLLIE` -> `paths`).
             let mod_segs = if rest_segs.last().copied() == Some(ident) && rest_segs.len() > 1 {
                 &rest_segs[..rest_segs.len() - 1]

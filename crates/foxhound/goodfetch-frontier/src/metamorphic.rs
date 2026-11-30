@@ -91,6 +91,9 @@ fn graph_strategy() -> impl Strategy<Value = CrawlGraph> {
             if !seeds.contains(&nodes[0]) {
                 seeds.push(nodes[0].clone());
             }
+            if !seeds.contains(&nodes[1]) {
+                seeds.push(nodes[1].clone());
+            }
             CrawlGraph {
                 nodes,
                 edges,

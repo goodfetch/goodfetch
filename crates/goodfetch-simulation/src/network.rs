@@ -10,17 +10,14 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
+use goodfetch_engine::sync::Mutex;
 use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_engine::transport::{self, Connection, Network};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use turmoil::ToSocketAddrs;
 use turmoil::net::{TcpListener, TcpStream};
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "single-threaded simulation transport drop registry shared with Send copy tasks (ADR 0060)"
-)]
-pub(crate) type SharedDrops = Arc<std::sync::Mutex<DropRegistry>>;
+pub(crate) type SharedDrops = Arc<Mutex<DropRegistry>>;
 
 /// Deterministic per-directed-link packet-drop state scoped to one
 /// [`crate::Simulation`].
@@ -197,11 +194,7 @@ async fn copy_with_drops(
         match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(bytes) => {
-                let dropped = drops
-                    .lock()
-                    .expect("invariant: simulation drop registry lock is never poisoned")
-                    .take_drop(local_ip, peer_ip);
-                if dropped {
+                if drops.lock().take_drop(local_ip, peer_ip) {
                     continue;
                 }
                 if writer.write_all(&buffer[..bytes]).await.is_err() {

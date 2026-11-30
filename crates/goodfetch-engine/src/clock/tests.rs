@@ -74,38 +74,51 @@ fn a_clocks_point_in_time_is_its_wall_time_to_the_millisecond() {
 #[test]
 fn jump_wall_perturbs_wall_time_forward_and_backward_without_moving_monotonic_time() {
     goodfetch_test_support::runtime().block_on(async {
-        let host_a = WallClockControl::new();
-        let host_b = WallClockControl::new();
-        let clock_a = Clock::paused_with_jump(start(), &host_a);
-        let clock_a_copy = clock_a;
-        let clock_b = Clock::paused_with_jump(start(), &host_b);
-        let mono_before = clock_a.now();
+        let (clock_a, clock_a_copy) = {
+            let host_a = WallClockControl::new();
+            let host_b = WallClockControl::new();
+            let clock_a = Clock::paused_with_jump(start(), &host_a);
+            let clock_a_copy = clock_a;
+            let clock_b = Clock::paused_with_jump(start(), &host_b);
+            let mono_before = clock_a.now();
 
-        host_a.jump_wall(5_000);
-        assert_eq!(clock_a.wall(), start() + Duration::from_secs(5));
-        assert_eq!(clock_a_copy.wall(), start() + Duration::from_secs(5));
-        assert_eq!(clock_b.wall(), start());
-        assert_eq!(clock_a.now(), mono_before);
-        assert_eq!(host_a.offset_millis(), 5_000);
+            host_a.jump_wall(5_000);
+            assert_eq!(clock_a.wall(), start() + Duration::from_secs(5));
+            assert_eq!(clock_a_copy.wall(), start() + Duration::from_secs(5));
+            assert_eq!(clock_b.wall(), start());
+            assert_eq!(clock_a.now(), mono_before);
+            assert_eq!(host_a.offset_millis(), 5_000);
 
-        // Sleep advances monotonic time and both wall clocks by 2 s.
-        clock_a.sleep(Duration::from_secs(2)).await;
-        assert_eq!(
-            clock_a.now().duration_since(mono_before),
-            Duration::from_secs(2)
-        );
-        assert_eq!(clock_a.wall(), start() + Duration::from_secs(7));
-        assert_eq!(clock_b.wall(), start() + Duration::from_secs(2));
+            // Sleep advances monotonic time and both wall clocks by 2 s.
+            clock_a.sleep(Duration::from_secs(2)).await;
+            assert_eq!(
+                clock_a.now().duration_since(mono_before),
+                Duration::from_secs(2)
+            );
+            assert_eq!(clock_a.wall(), start() + Duration::from_secs(7));
+            assert_eq!(clock_b.wall(), start() + Duration::from_secs(2));
 
-        // Backward wall jump moves only host A's wall clock backward; monotonic stays at +2 s.
-        host_a.jump_wall(-10_000);
+            // Backward wall jump moves only host A's wall clock backward; monotonic stays at +2 s.
+            host_a.jump_wall(-10_000);
+            assert_eq!(clock_a.wall(), start() - Duration::from_secs(3));
+            assert_eq!(clock_a_copy.wall(), start() - Duration::from_secs(3));
+            assert_eq!(clock_b.wall(), start() + Duration::from_secs(2));
+            assert_eq!(
+                clock_a.now().duration_since(mono_before),
+                Duration::from_secs(2)
+            );
+            assert_eq!(host_a.offset_millis(), -5_000);
+            (clock_a, clock_a_copy)
+        };
+
+        // Leaving the controller's scope keeps surviving Copy clocks frozen at
+        // the last applied offset instead of snapping back to 0.
         assert_eq!(clock_a.wall(), start() - Duration::from_secs(3));
         assert_eq!(clock_a_copy.wall(), start() - Duration::from_secs(3));
-        assert_eq!(clock_b.wall(), start() + Duration::from_secs(2));
-        assert_eq!(
-            clock_a.now().duration_since(mono_before),
-            Duration::from_secs(2)
+        assert!(
+            std::mem::size_of::<Clock>() <= 32,
+            "Clock grew beyond 32 bytes: {}",
+            std::mem::size_of::<Clock>()
         );
-        assert_eq!(host_a.offset_millis(), -5_000);
     });
 }

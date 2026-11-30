@@ -9,11 +9,14 @@
 //! record it, and a point in time to the millisecond, as a Run and "Needs
 //! you" write theirs; both are RFC 3339 in UTC.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::point_in_time;
 use jiff::Timestamp;
 use tokio::time::Instant;
+
+use crate::sync::StaticMutex;
 
 /// Where the engine reads time.
 #[derive(Clone, Copy, Debug)]
@@ -25,11 +28,25 @@ enum Source {
     Paused {
         wall: SystemTime,
         since: Instant,
-        /// Optional slot ID in the wall-clock jump table (ADR 0060); `None`
-        /// for plain [`Clock::paused`].
-        jump: Option<u64>,
     },
+    /// Slot ID in [`WALL_JUMPS`] for a jumpable paused test clock (ADR 0060);
+    /// keeps `size_of::<Clock>()` unchanged at 32 bytes.
+    PausedJump(u64),
 }
+
+struct WallJumpTable {
+    next_control_id: u64,
+    next_clock_id: u64,
+    offsets: BTreeMap<u64, i64>,
+    clocks: BTreeMap<u64, (SystemTime, Instant, u64)>,
+}
+
+static WALL_JUMPS: StaticMutex<WallJumpTable> = StaticMutex::new(WallJumpTable {
+    next_control_id: 1,
+    next_clock_id: 1,
+    offsets: BTreeMap::new(),
+    clocks: BTreeMap::new(),
+});
 
 /// Controller for deterministic forward and backward wall-clock jumps
 /// (`jump_wall`) on a paused [`Clock`] (ADRs 0059 and 0060). Monotonic time
@@ -49,27 +66,31 @@ impl WallClockControl {
     )]
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            id: crate::sync::wall_offset_alloc(),
-        }
+        let mut table = WALL_JUMPS.lock();
+        let id = table.next_control_id;
+        table.next_control_id = table.next_control_id.saturating_add(1);
+        table.offsets.insert(id, 0);
+        Self { id }
     }
 
     /// Perturbs wall time by `delta_millis` milliseconds (positive jumps
     /// forward, negative jumps backward) without affecting monotonic time.
     pub fn jump_wall(&self, delta_millis: i64) {
-        crate::sync::wall_offset_add(self.id, delta_millis);
+        let mut table = WALL_JUMPS.lock();
+        if let Some(offset) = table.offsets.get_mut(&self.id) {
+            *offset = offset.saturating_add(delta_millis);
+        }
     }
 
     /// Cumulative wall-clock offset in milliseconds applied by this controller.
     #[must_use]
     pub fn offset_millis(&self) -> i64 {
-        crate::sync::wall_offset_get(self.id)
-    }
-}
-
-impl Drop for WallClockControl {
-    fn drop(&mut self) {
-        crate::sync::wall_offset_free(self.id);
+        WALL_JUMPS
+            .lock()
+            .offsets
+            .get(&self.id)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -93,7 +114,6 @@ impl Clock {
         Self(Source::Paused {
             wall: start,
             since: monotonic(),
-            jump: None,
         })
     }
 
@@ -109,11 +129,12 @@ impl Clock {
     pub fn paused_with_jump(start: SystemTime, control: &WallClockControl) -> Self {
         tokio::runtime::Handle::try_current()
             .expect("invariant: a paused Clock is made on the runtime it runs on");
-        Self(Source::Paused {
-            wall: start,
-            since: monotonic(),
-            jump: Some(control.id),
-        })
+        let since = monotonic();
+        let mut table = WALL_JUMPS.lock();
+        let clock_id = table.next_clock_id;
+        table.next_clock_id = table.next_clock_id.saturating_add(1);
+        table.clocks.insert(clock_id, (start, since, control.id));
+        Self(Source::PausedJump(clock_id))
     }
 
     /// Wall time, in UTC.
@@ -124,9 +145,19 @@ impl Clock {
                 reason = "the Clock is the one reader of wall time (ADR 0059)"
             )]
             Source::System => SystemTime::now(),
-            Source::Paused { wall, since, jump } => {
+            Source::Paused { wall, since } => wall + monotonic().duration_since(since),
+            Source::PausedJump(clock_id) => {
+                let (wall, since, offset) = {
+                    let table = WALL_JUMPS.lock();
+                    let (wall, since, control_id) = table
+                        .clocks
+                        .get(&clock_id)
+                        .copied()
+                        .expect("invariant: jumpable clock entry stays registered");
+                    let offset = table.offsets.get(&control_id).copied().unwrap_or(0);
+                    (wall, since, offset)
+                };
                 let base = wall + monotonic().duration_since(since);
-                let offset = jump.map_or(0, crate::sync::wall_offset_get);
                 if offset >= 0 {
                     base + Duration::from_millis(offset.unsigned_abs())
                 } else {

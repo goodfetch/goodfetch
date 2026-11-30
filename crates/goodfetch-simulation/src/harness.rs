@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::clock::{Clock, WallClockControl};
 use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::sync::Mutex;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 
 use crate::network::{DropRegistry, SharedDrops, with_active_drops};
@@ -48,11 +49,7 @@ impl Simulation {
             .rng_seed(seeds.turmoil)
             .epoch(start)
             .build();
-        #[expect(
-            clippy::disallowed_types,
-            reason = "single-threaded simulation transport drop registry shared with Send copy tasks (ADR 0060)"
-        )]
-        let drops = Arc::new(std::sync::Mutex::new(DropRegistry::default()));
+        let drops = Arc::new(Mutex::new(DropRegistry::default()));
         Self {
             world,
             start,
@@ -77,10 +74,7 @@ impl Simulation {
     /// Simulation run.
     #[must_use]
     pub fn dropped_packets(&self) -> u64 {
-        self.drops
-            .lock()
-            .expect("invariant: simulation drop registry lock is never poisoned")
-            .dropped()
+        self.drops.lock().dropped()
     }
 
     /// Cumulative wall-clock jump offset in milliseconds currently applied to
@@ -174,10 +168,7 @@ impl Simulation {
             Fault::Drop { peer } => {
                 let from = self.world.lookup(host);
                 let to = self.world.lookup(peer.as_str());
-                self.drops
-                    .lock()
-                    .expect("invariant: simulation drop registry lock is never poisoned")
-                    .schedule_drop(from, to);
+                self.drops.lock().schedule_drop(from, to);
             }
             Fault::JumpWall { delta_millis } => {
                 let control = self.wall_clocks.get(host).unwrap_or_else(|| {

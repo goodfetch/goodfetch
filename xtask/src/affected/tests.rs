@@ -1411,6 +1411,34 @@ fn selection_with_readers(files: &[(&str, &str)], changed: &str) -> (Selection, 
     "crates/goodfetch-collie/tests/it/log.rs",
     true
 )]
+#[case::blind_spot_2_rust_super_import_in_non_mod_rs_module(
+    &[
+        (
+            "crates/goodfetch-conformance/src/paths.rs",
+            "pub const COLLIE: &str = \"crates/goodfetch-collie\";\n",
+        ),
+        (
+            "crates/goodfetch-conformance/src/cases.rs",
+            "use super::paths::COLLIE;\nfn cases() -> std::path::PathBuf { std::path::Path::new(COLLIE).join(\"tests/it\") }\n",
+        ),
+    ],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::blind_spot_2_rust_self_import_in_non_mod_rs_module(
+    &[
+        (
+            "crates/goodfetch-conformance/src/cases/paths.rs",
+            "pub const COLLIE: &str = \"crates/goodfetch-collie\";\n",
+        ),
+        (
+            "crates/goodfetch-conformance/src/cases.rs",
+            "mod paths;\nuse self::paths::COLLIE;\nfn cases() -> std::path::PathBuf { std::path::Path::new(COLLIE).join(\"tests/it\") }\n",
+        ),
+    ],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
 #[case::blind_spot_2_ts_cross_file_import(
     &[
         (
@@ -1444,6 +1472,30 @@ fn selection_with_readers(files: &[(&str, &str)], changed: &str) -> (Selection, 
     &[(
         "crates/goodfetch-conformance/web/cases.ts",
         r#"const cases = globSync("crates/**/tests/it/*.rs");"#,
+    )],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::blind_spot_3_mid_segment_wildcard_after_tests(
+    &[(
+        "crates/goodfetch-conformance/web/cases.ts",
+        r#"const cases = globSync("crates/*/tests/it/log*.rs");"#,
+    )],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::blind_spot_3_mid_segment_wildcard_non_matching_does_not_overselect(
+    &[(
+        "crates/goodfetch-conformance/web/cases.ts",
+        r#"const cases = globSync("crates/*/tests/it/other*.rs");"#,
+    )],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    false
+)]
+#[case::blind_spot_3_crate_named_glob_with_wildcard_after_tests(
+    &[(
+        "crates/goodfetch-conformance/web/cases.ts",
+        r#"const cases = globSync("crates/goodfetch-collie/tests/it/log*.rs");"#,
     )],
     "crates/goodfetch-collie/tests/it/log.rs",
     true

@@ -174,6 +174,8 @@ enum PolitenessEvent {
     SiteEnter { daemon: String, request: usize },
     SiteLeave { daemon: String, request: usize },
     StaleGrantDropped { daemon: String },
+    WallJumpClamped { host: String, skew_ms: i64 },
+    DaemonSkewObserved { daemon: String, skew_ms: i64 },
 }
 
 /// Physical-time safety & progress metrics gathered during one Simulation run.
@@ -186,6 +188,8 @@ struct Tracker {
     max_in_flight_sends: u64,
     site_in_flight: u64,
     max_site_in_flight: u64,
+    wall_jumps_clamped: u64,
+    daemon_skew_observed: u64,
     log: ObservationLog<PolitenessEvent>,
 }
 
@@ -202,24 +206,14 @@ impl Tracker {
     }
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "single-threaded simulation scenario state shared with Send tasks (ADR 0060)"
-)]
-type Shared<T> = Arc<std::sync::Mutex<T>>;
+type Shared<T> = Arc<goodfetch_engine::sync::Mutex<T>>;
 
 fn shared<T>(value: T) -> Shared<T> {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "single-threaded simulation scenario state shared with Send tasks (ADR 0060)"
-    )]
-    Arc::new(std::sync::Mutex::new(value))
+    Arc::new(goodfetch_engine::sync::Mutex::new(value))
 }
 
-fn lock<T>(shared: &Shared<T>) -> std::sync::MutexGuard<'_, T> {
-    shared
-        .lock()
-        .expect("invariant: simulation mutex is never poisoned")
+fn lock<T>(shared: &Shared<T>) -> goodfetch_engine::sync::MutexGuard<'_, T> {
+    shared.lock()
 }
 
 struct PolitenessRun {
@@ -230,14 +224,22 @@ struct PolitenessRun {
     max_in_flight_sends: u64,
     max_site_in_flight: u64,
     dropped_packets: u64,
+    wall_jumps_clamped: u64,
+    daemon_skew_observed: u64,
     wall_offsets: BTreeMap<String, i64>,
+}
+
+struct WallSample {
+    guarded_wall: SystemTime,
+    mono: Instant,
+    raw_offset_ms: i64,
 }
 
 #[derive(Clone)]
 struct StoreContext {
     clock: goodfetch_engine::clock::Clock,
-    start: SystemTime,
-    boot_mono: Instant,
+    wall_sample: Shared<WallSample>,
+    tracker: Shared<Tracker>,
     politeness: Politeness,
     pace_rule: SharedRule,
     active_leases: Shared<BTreeMap<u64, (Permit, Instant)>>,
@@ -245,8 +247,32 @@ struct StoreContext {
 }
 
 impl StoreContext {
-    fn monotonic_now(&self) -> SystemTime {
-        self.start + self.clock.now().duration_since(self.boot_mono)
+    /// Reads `clock.wall()` for `Politeness` pacing and clamps forward or
+    /// backward wall-clock jumps against monotonic elapsed time so `jump_wall`
+    /// perturbations cannot compress crawl delay or stall admission.
+    fn guarded_wall_now(&self) -> SystemTime {
+        let raw_wall = self.clock.wall();
+        let now_mono = self.clock.now();
+        let mut sample = lock(&self.wall_sample);
+        let mono_step = now_mono.duration_since(sample.mono);
+        let expected_wall = sample.guarded_wall + mono_step;
+        let skew_ms = milliseconds(raw_wall).saturating_sub(milliseconds(expected_wall));
+        if skew_ms != sample.raw_offset_ms {
+            sample.raw_offset_ms = skew_ms;
+            let mut state = lock(&self.tracker);
+            state.wall_jumps_clamped += 1;
+            state.push(
+                STORE,
+                PolitenessEvent::WallJumpClamped {
+                    host: STORE.to_owned(),
+                    skew_ms,
+                },
+            );
+            tracing::warn!(host = STORE, skew_ms, "wall_jump_clamped");
+        }
+        sample.guarded_wall = expected_wall;
+        sample.mono = now_mono;
+        expected_wall
     }
 
     async fn reclaim_expired(&self, now_mono: Instant, now_wall: SystemTime) {
@@ -277,7 +303,21 @@ async fn handle_store_connection(
         match parts.next() {
             Some("TAKE") => {
                 let daemon = parts.next().unwrap_or("unknown");
-                let now_wall = ctx.monotonic_now();
+                let now_wall = ctx.guarded_wall_now();
+                if let Some(daemon_wall_ms) = parts.next().and_then(|raw| raw.parse::<i64>().ok()) {
+                    let skew_ms = daemon_wall_ms.saturating_sub(milliseconds(now_wall));
+                    if skew_ms.abs() >= 500 {
+                        let mut state = lock(&ctx.tracker);
+                        state.daemon_skew_observed += 1;
+                        state.push(
+                            STORE,
+                            PolitenessEvent::DaemonSkewObserved {
+                                daemon: daemon.to_owned(),
+                                skew_ms,
+                            },
+                        );
+                    }
+                }
                 ctx.reclaim_expired(ctx.clock.now(), now_wall).await;
                 let holder = Holder {
                     run_id: daemon.to_owned(),
@@ -325,14 +365,10 @@ async fn handle_store_connection(
                 if let Some(id) = parts.next().and_then(|raw| raw.parse::<u64>().ok()) {
                     let removed = lock(&ctx.active_leases).remove(&id);
                     if let Some((permit, _)) = removed {
+                        let now_wall = ctx.guarded_wall_now();
                         let _ = ctx
                             .politeness
-                            .give_back(
-                                permit,
-                                ctx.pace_rule.clone(),
-                                Ending::Done,
-                                ctx.monotonic_now(),
-                            )
+                            .give_back(permit, ctx.pace_rule.clone(), Ending::Done, now_wall)
                             .await;
                         tracing::info!(lease = id, "permit_returned");
                     }
@@ -346,20 +382,24 @@ async fn handle_store_connection(
     }
 }
 
-/// Shared Politeness coordinator host: serves `TAKE <daemon>` and
+/// Shared Politeness coordinator host: serves `TAKE <daemon> <wall_ms>` and
 /// `GIVE_BACK <lease_id>` over `transport`, enforcing concurrency and crawl
-/// delay through `goodfetch_engine::politeness::Politeness` on the
-/// coordinator's strictly monotonic elapsed clock (immune to `jump_wall`),
-/// with automatic lease expiry reclaim when a holder crashes, partitions, or
-/// drops a `GIVE_BACK` packet.
-async fn serve_store(host: Host, start: SystemTime) -> turmoil::Result {
+/// delay through `goodfetch_engine::politeness::Politeness` using skew-guarded
+/// `clock.wall()` readings (rejecting forward/backward `jump_wall` skew on
+/// both the coordinator and Daemons), with automatic lease expiry reclaim when
+/// a holder crashes, partitions, or drops a `GIVE_BACK` packet.
+async fn serve_store(host: Host, tracker: Shared<Tracker>) -> turmoil::Result {
     let clock = *host.clock();
     let politeness = Politeness::in_memory(&PolitenessOptions::default(), host.owner())
         .map_err(|error| error.to_string())?;
     let ctx = StoreContext {
         clock,
-        start,
-        boot_mono: clock.now(),
+        wall_sample: shared(WallSample {
+            guarded_wall: clock.wall(),
+            mono: clock.now(),
+            raw_offset_ms: 0,
+        }),
+        tracker,
         politeness,
         pace_rule: SharedRule::new(SitePaceRule {
             max_concurrency: MAX_CONCURRENCY,
@@ -376,8 +416,9 @@ async fn serve_store(host: Host, start: SystemTime) -> turmoil::Result {
         host.owner().spawn(async move {
             loop {
                 reclaimer.clock.sleep(Duration::from_millis(20)).await;
+                let now_wall = reclaimer.guarded_wall_now();
                 reclaimer
-                    .reclaim_expired(reclaimer.clock.now(), reclaimer.monotonic_now())
+                    .reclaim_expired(reclaimer.clock.now(), now_wall)
                     .await;
             }
         });
@@ -641,8 +682,9 @@ async fn request_permit(
     .map_err(|_| ())?;
     let (reader, mut writer) = conn.split();
     let rpc_started = clock.now();
+    let daemon_wall_ms = milliseconds(clock.wall());
     writer
-        .write_all(format!("TAKE {daemon}\n").as_bytes())
+        .write_all(format!("TAKE {daemon} {daemon_wall_ms}\n").as_bytes())
         .await
         .map_err(|_| ())?;
     let mut lines = BufReader::new(reader).lines();
@@ -746,7 +788,10 @@ fn run_politeness_sim(
         } else {
             Simulation::new(seed, start)
         };
-        simulation.host(STORE, move |host| serve_store(host, start));
+        let store_tracker = Arc::clone(&tracker);
+        simulation.host(STORE, move |host| {
+            serve_store(host, Arc::clone(&store_tracker))
+        });
         let site_tracker = Arc::clone(&tracker);
         simulation.host(SITE, move |host| {
             serve_site(host, Arc::clone(&site_tracker))
@@ -800,19 +845,20 @@ fn run_politeness_sim(
     let Ok(mutex) = Arc::try_unwrap(tracker) else {
         panic!("invariant: simulation finished with tracker");
     };
-    let state = mutex
-        .into_inner()
-        .expect("invariant: simulation mutex is never poisoned");
+    let mut state = mutex.lock();
     let run = PolitenessRun {
-        log: state.log,
+        log: std::mem::take(&mut state.log),
         tracing: captured.written(),
-        completed: state.completed,
-        send_starts_ms: state.send_starts_ms,
+        completed: std::mem::take(&mut state.completed),
+        send_starts_ms: std::mem::take(&mut state.send_starts_ms),
         max_in_flight_sends: state.max_in_flight_sends,
         max_site_in_flight: state.max_site_in_flight,
         dropped_packets,
+        wall_jumps_clamped: state.wall_jumps_clamped,
+        daemon_skew_observed: state.daemon_skew_observed,
         wall_offsets,
     };
+    drop(state);
     verify_politeness_invariants(&run)?;
     Ok(run)
 }
@@ -1132,6 +1178,16 @@ fn multi_daemon_shared_politeness_respects_concurrency_and_delay_under_faults() 
     assert_eq!(run.wall_offsets.get(DAEMONS[0]), Some(&5_000));
     assert_eq!(run.wall_offsets.get(DAEMONS[2]), Some(&-7_500));
     assert_eq!(run.wall_offsets.get(STORE), Some(&-3_000));
+    assert!(
+        run.wall_jumps_clamped >= 1,
+        "expected STORE jump_wall to hit guarded clock.wall() pacing path, got {}",
+        run.wall_jumps_clamped
+    );
+    assert!(
+        run.daemon_skew_observed >= 1,
+        "expected Daemon jump_wall skew to be observed on TAKE RPCs, got {}",
+        run.daemon_skew_observed
+    );
     assert!(
         run.send_starts_ms.len() >= DAEMONS.len() * REQUESTS_PER_DAEMON,
         "expected every Daemon to send at least {REQUESTS_PER_DAEMON} requests"

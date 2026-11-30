@@ -130,6 +130,10 @@ reason = "It builds the hosted tier's CI image from the tree's Containerfile, wh
 job = "codeql.yml#analyze"
 reason = "CodeQL reads the sources without building them (`build-mode: none`) and runs none of the product (ADR 0067); it is skipped while the repository is private."
 
+[[outside]]
+job = "proving-ground-online.yml#deploy"
+reason = "It builds the Proving ground at a release tag and ships it, with Anubis and cloudflared, to the online copy's host over SSH and BotID's page to Vercel (#168, ADR 0032); it runs none of the product."
+
 # The nightly tier (ADRs 0061 and 0064). The Release suite's rerun is its own
 # release-suite.yml run; this job only dispatches and watches it.
 [[outside]]

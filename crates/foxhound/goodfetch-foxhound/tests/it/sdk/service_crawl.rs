@@ -33,51 +33,23 @@ use goodfetch_test_support::{
     BROWSERS_PATH_VARIABLE, DAEMON_DEADLINE, Daemon, ProvingGround, TestEnv, ToolStatus,
     browser_cache, capturing, real_time_runtime,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::Level;
 use tracing::subscriber::with_default;
 
-use super::catalog::{Product, SEED, TASK as LISTING_TASK, crawl_listing, products_json};
+use super::catalog::{
+    PRODUCT_TASK, Product, ProductPage, SEED, TASK as LISTING_TASK, crawl_listing, product_fields,
+    products_json,
+};
 use super::crawl::options;
 
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
-const PRODUCT_TASK: &str = "catalog/2";
-
-#[derive(Debug, Deserialize, Serialize)]
-struct ProductPage {
-    id: Option<String>,
-    name: Option<String>,
-    price: Option<String>,
-}
-
 #[derive(Debug, Deserialize)]
 struct CookieEcho {
     text: Option<String>,
-}
-
-fn product_fields() -> BTreeMap<String, PageField> {
-    let text = |selector: &str, attribute: Option<&str>| {
-        PageField::Value(ValueField {
-            locator: FieldLocator::Css {
-                selector: selector.to_owned(),
-            },
-            fallbacks: Vec::new(),
-            attribute: attribute.map(str::to_owned),
-            matched: None,
-            transform: FieldTransform::Text,
-        })
-    };
-    BTreeMap::from([
-        ("id".to_owned(), text("article.product", Some("data-id"))),
-        ("name".to_owned(), text("article.product h1.name", None)),
-        (
-            "price".to_owned(),
-            text("article.product span.price", Some("data-price")),
-        ),
-    ])
 }
 
 fn cookie_echo_fields() -> BTreeMap<String, PageField> {

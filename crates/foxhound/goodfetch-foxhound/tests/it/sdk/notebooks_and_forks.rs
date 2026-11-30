@@ -7,13 +7,6 @@
 //!   or [`CrawlRun`] fails at once with `connection_forked` and a `fix` telling
 //!   it to connect in the child process, while opening its own connection works
 //!   and the parent finishes cleanly (`story:11-1125`).
-#![cfg_attr(
-    unix,
-    expect(
-        unsafe_code,
-        reason = "the fork test forks its own process with `libc::fork` and ends the child with `libc::_exit` (STYLE.md, `unsafe`)"
-    )
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -21,57 +14,25 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use goodfetch_foxhound::settings::{Settings, egress, fetch, network, politeness};
-use goodfetch_foxhound::{
-    ConnectOptions, Crawl, CrawlContext, FieldLocator, FieldTransform, Foxhound, PageField, Seed,
-    ValueField, blocking,
-};
+use goodfetch_foxhound::{ConnectOptions, Crawl, CrawlContext, Foxhound, Seed, blocking};
 use goodfetch_protocol::result_document::{OracleAnswer, OracleOutcome};
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_test_support::{
     ProvingGround, TestEnv, ToolStatus, real_time_runtime, run_host_test,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::catalog::{Product, crawl_listing, products_json};
+use super::catalog::{
+    PRODUCT_TASK, Product, ProductPage, crawl_listing, product_fields, products_json,
+};
 
 const SEED: u64 = 1506;
 const LISTING_TASK: &str = "catalog/1";
-const PRODUCT_TASK: &str = "catalog/2";
 
 const HOST_RESOLVE: &str = "GF_TEST_1506_RESOLVE";
 const HOST_LISTING_URL: &str = "GF_TEST_1506_LISTING_URL";
 const HOST_PRODUCT_URL: &str = "GF_TEST_1506_PRODUCT_URL";
 const HOST_OUT: &str = "GF_TEST_1506_OUT";
-
-#[derive(Debug, Deserialize, Serialize)]
-struct ProductPage {
-    id: Option<String>,
-    name: Option<String>,
-    price: Option<String>,
-}
-
-fn product_fields() -> BTreeMap<String, PageField> {
-    let text = |selector: &str, attribute: Option<&str>| {
-        PageField::Value(ValueField {
-            locator: FieldLocator::Css {
-                selector: selector.to_owned(),
-            },
-            fallbacks: Vec::new(),
-            attribute: attribute.map(str::to_owned),
-            matched: None,
-            transform: FieldTransform::Text,
-        })
-    };
-    BTreeMap::from([
-        ("id".to_owned(), text("article.product", Some("data-id"))),
-        ("name".to_owned(), text("article.product h1.name", None)),
-        (
-            "price".to_owned(),
-            text("article.product span.price", Some("data-price")),
-        ),
-    ])
-}
 
 fn settings_from_resolve(raw: &BTreeMap<String, String>) -> Settings {
     let needed = ["1.catalog.test", "2.catalog.test"];
@@ -250,112 +211,29 @@ fn plain_script_crawl_host() {
 
 #[cfg(unix)]
 mod unix_fork {
-    use std::future::{Future as _, IntoFuture};
-    use std::path::Path;
-    use std::pin::pin;
     use std::sync::Arc;
-    use std::task::{Context, Poll, Waker};
-    use std::time::Duration;
 
     use goodfetch_foxhound::{
         ConnectOptions, Crawl, CrawlContext, Error, Foxhound, Seed, blocking,
     };
     use goodfetch_protocol::run::Lifecycle;
-    use goodfetch_test_support::{ProvingGround, TestEnv, real_time_runtime};
+    use goodfetch_test_support::{
+        ForkErrorFields, ProvingGround, TestEnv, fork_outcome_json, forked_error_json as forked,
+        in_a_forked_child, poll_at_once as at_once, real_time_runtime,
+    };
     use serde_json::{Value, json};
     use tokio::sync::Notify;
 
     use super::{PRODUCT_TASK, ProductPage, SEED, product_fields, settings_from_resolve};
 
-    const PATIENCE: Duration = Duration::from_secs(60);
-    const FIX: &str = "Connect in the child process: a Connection and every Run, Session or page under it belong to the process that opened them.";
-
-    fn forked(operation: Option<&str>) -> Value {
-        json!({
-            "code": "connection_forked",
-            "group": "Program",
-            "retryable": false,
-            "operation": operation,
-            "fix": FIX,
-        })
-    }
-
     fn failure(used: Result<(), Error>) -> Value {
-        match used {
-            Ok(()) => json!("succeeded"),
-            Err(error) => json!({
-                "code": error.code().as_str(),
-                "group": format!("{:?}", error.group()),
-                "retryable": error.retryable(),
-                "operation": error.operation(),
-                "fix": error.fix(),
-            }),
-        }
-    }
-
-    fn at_once<F: IntoFuture>(future: F) -> F::Output {
-        let mut future = pin!(future.into_future());
-        match future
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-        {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("the use waits for the parent's tasks"),
-        }
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the child writes its report, and the parent reads it, outside any async worker"
-    )]
-    fn in_a_forked_child(report: &Path, child: impl FnOnce() -> Value) -> Value {
-        // SAFETY: the child runs only `child`, catching panics, then calls
-        // `_exit` so nothing of the parent's runtime or destructors runs.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "{}", std::io::Error::last_os_error());
-        if pid == 0 {
-            let reported = std::panic::catch_unwind(std::panic::AssertUnwindSafe(child))
-                .unwrap_or_else(|panic| {
-                    let message = panic
-                        .downcast_ref::<&str>()
-                        .map(ToString::to_string)
-                        .or_else(|| panic.downcast_ref::<String>().cloned());
-                    json!({ "panicked": message })
-                });
-            let written = std::fs::write(report, reported.to_string());
-            // SAFETY: `_exit` ends the child immediately without running parent destructors.
-            unsafe { libc::_exit(i32::from(written.is_err())) }
-        }
-        let status = waited(pid);
-        assert_eq!(status, Some(0), "the child ended with {status:?}");
-        serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap()
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the parent waits for its forked child on its own thread, outside any async worker"
-    )]
-    fn waited(pid: libc::pid_t) -> Option<i32> {
-        let mut status = 0;
-        let mut elapsed = Duration::ZERO;
-        loop {
-            // SAFETY: `status` outlives the call, which writes one `c_int`.
-            let ended = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
-            assert!(ended >= 0, "{}", std::io::Error::last_os_error());
-            if ended == pid {
-                return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
-            }
-            if elapsed >= PATIENCE {
-                // SAFETY: `pid` is the child this test forked, not yet reaped.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                    libc::waitpid(pid, &raw mut status, 0);
-                }
-                panic!("the forked child did not report within {PATIENCE:?}");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            elapsed += Duration::from_millis(10);
-        }
+        fork_outcome_json(used, |error| ForkErrorFields {
+            code: error.code().as_str().to_owned(),
+            group: format!("{:?}", error.group()),
+            retryable: error.retryable(),
+            operation: error.operation(),
+            fix: error.fix(),
+        })
     }
 
     fn run_own_product_crawl(

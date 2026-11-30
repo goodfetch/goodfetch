@@ -24,11 +24,8 @@ from __future__ import annotations
 
 import json
 import os
-import select
-import signal
 import sys
 import threading
-import warnings
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import TYPE_CHECKING, Protocol, cast
@@ -36,12 +33,11 @@ from typing import TYPE_CHECKING, Protocol, cast
 import anyio
 import anyio.to_thread
 import pytest
-from foxhound_catalog import LISTING_FIELDS
+from collie_calls import seen_fork_error
+from foxhound_catalog import LISTING_FIELDS, PRODUCT_FIELDS, product_record
 from goodfetch_collie_client.generated.errors import (
     EventLoopMismatchError,
 )
-from goodfetch_collie_client.generated.models import PageField
-from goodfetch_collie_client.goodfetch_error import GoodfetchError
 from goodfetch_foxhound import (
     AsyncCrawl,
     AsyncFoxhound,
@@ -50,37 +46,16 @@ from goodfetch_foxhound import (
     seed,
 )
 from goodfetch_test_support import Product as ToolProduct
-from goodfetch_test_support import judge_task
+from goodfetch_test_support import judge_task, run_in_forked_child
 from goodfetch_test_support.ways import ASYNC_BACKENDS
 from jupyter_client.manager import KernelManager
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
-    from goodfetch_collie_client.generated.models import PageRead
-    from goodfetch_collie_client.json_values import JSONObject
     from goodfetch_foxhound import AsyncCrawlContext, CrawlContext, CrawlRun
     from goodfetch_foxhound.generated.settings import CrawlSettings
     from goodfetch_test_support import ProvingGround, TestEnv
-
-PRODUCT_FIELDS: dict[str, PageField] = {
-    "id": PageField.model_validate(
-        {
-            "locator": {"kind": "css", "selector": "article.product"},
-            "attribute": "data-id",
-        }
-    ),
-    "name": PageField.model_validate(
-        {"locator": {"kind": "css", "selector": "article.product h1.name"}}
-    ),
-    "price": PageField.model_validate(
-        {
-            "locator": {"kind": "css", "selector": "article.product span.price"},
-            "attribute": "data-price",
-        }
-    ),
-}
-"""Fields read from a `catalog/2` single-product page."""
 
 
 def _site_settings(proving_ground: ProvingGround) -> CrawlSettings:
@@ -94,14 +69,8 @@ def _site_settings(proving_ground: ProvingGround) -> CrawlSettings:
     }
 
 
-FORK_FIX = "connect in the child process"
-"""What `connection_forked`'s fix says to do, in its own words."""
-
 OTHER_LOOP_DEADLINE_SECONDS = 15.0
 """How long a cross-loop or cross-thread check may take before failing."""
-
-CHILD_DEADLINE_SECONDS = 60.0
-"""How long a forked child process may take before being killed."""
 
 KERNEL_TIMEOUT_SECONDS = 90.0
 """How long a Jupyter kernel cell execution may take."""
@@ -117,14 +86,6 @@ def product() -> ToolProduct:
 def proving_ground_seed() -> int:
     """Deterministic Proving ground seed for notebook and pre-fork tests."""
     return 1506
-
-
-def _extract_product(read: PageRead) -> JSONObject:
-    return {
-        "id": str(read.values.get("id") or ""),
-        "name": str(read.values.get("name") or ""),
-        "price": str(read.values.get("price") or ""),
-    }
 
 
 def _from_another_loop(backend: str, call: Callable[[], Awaitable[object]]) -> object:
@@ -193,7 +154,7 @@ async def test_async_foxhound_event_loop_mismatch_and_sync_across_threads(
         entered.set()
         await release.wait()
         read = await context.page.read(PRODUCT_FIELDS)
-        await context.push(products, _extract_product(read))
+        await context.push(products, product_record(read))
 
     del _handle
 
@@ -254,7 +215,7 @@ async def test_async_foxhound_event_loop_mismatch_and_sync_across_threads(
     @sync_crawl.handle(sync_label)
     def _handle_sync(context: CrawlContext[None]) -> None:
         read = context.page.read(PRODUCT_FIELDS)
-        context.push(sync_products, _extract_product(read))
+        context.push(sync_products, product_record(read))
 
     del _handle_sync
 
@@ -291,53 +252,6 @@ async def test_async_foxhound_event_loop_mismatch_and_sync_across_threads(
         judge_task, proving_ground, "catalog/2", sync_recs
     )
     assert sync_answer.outcome == "verified", sync_answer
-
-
-def _seen_fork_error(error: BaseException | None) -> list[object] | None:
-    if error is None:
-        return None
-    if not isinstance(error, GoodfetchError):
-        return [type(error).__name__, str(error)]
-    return [
-        type(error).__name__,
-        error.code,
-        error.group,
-        error.retryable,
-        FORK_FIX in (error.fix or "").lower(),
-    ]
-
-
-def _forked_report(work: Callable[[], dict[str, object]]) -> dict[str, object]:
-    """Runs `work` in a forked child and returns its JSON report."""
-    reading, writing = os.pipe()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        pid = os.fork()
-    if pid == 0:
-        os.close(reading)
-        try:
-            report: object = work()
-        except BaseException as error:
-            report = {"child_failed": repr(error)}
-        os.write(writing, json.dumps(report).encode("utf-8"))
-        os._exit(0)
-    os.close(writing)
-    data = b""
-    try:
-        while True:
-            ready, _, _ = select.select([reading], [], [], CHILD_DEADLINE_SECONDS)
-            if not ready:
-                os.kill(pid, signal.SIGKILL)
-                msg = "forked child did not report within its deadline"
-                raise TimeoutError(msg)
-            chunk = os.read(reading, 65536)
-            if not chunk:
-                break
-            data += chunk
-    finally:
-        os.close(reading)
-        os.waitpid(pid, 0)
-    return cast("dict[str, object]", json.loads(data.decode("utf-8")))
 
 
 @pytest.mark.covers("story:11-1125")
@@ -379,7 +293,7 @@ def test_forked_child_fails_connection_forked_and_connects_on_its_own(
                 entered.set()
                 await release.wait()
                 read = await context.page.read(PRODUCT_FIELDS)
-                await context.push(products, _extract_product(read))
+                await context.push(products, product_record(read))
 
             del _handle
 
@@ -401,7 +315,7 @@ def test_forked_child_fails_connection_forked_and_connects_on_its_own(
                                 try:
                                     await fn()
                                 except Exception as err:
-                                    return _seen_fork_error(err)
+                                    return seen_fork_error(err)
                                 return None
 
                             def _sync_outcome(
@@ -410,7 +324,7 @@ def test_forked_child_fails_connection_forked_and_connects_on_its_own(
                                 try:
                                     fn()
                                 except Exception as err:
-                                    return _seen_fork_error(err)
+                                    return seen_fork_error(err)
                                 return None
 
                             out: dict[str, object] = {
@@ -443,7 +357,7 @@ def test_forked_child_fails_connection_forked_and_connects_on_its_own(
                                 ctx: AsyncCrawlContext[None],
                             ) -> None:
                                 r = await ctx.page.read(PRODUCT_FIELDS)
-                                await ctx.push(own_products, _extract_product(r))
+                                await ctx.push(own_products, product_record(r))
 
                             del _own_handle
 
@@ -464,7 +378,9 @@ def test_forked_child_fails_connection_forked_and_connects_on_its_own(
 
                         return anyio.run(_probe, backend="asyncio")
 
-                    seen = await anyio.to_thread.run_sync(_forked_report, _child_work)
+                    seen = await anyio.to_thread.run_sync(
+                        run_in_forked_child, _child_work
+                    )
                     release.set()
                     parent_report = await run.finish()
                     async with run.records(products) as stream:
@@ -486,7 +402,7 @@ def test_forked_child_fails_connection_forked_and_connects_on_its_own(
             entered_t.set()
             release_t.wait(timeout=30.0)
             read = context.page.read(PRODUCT_FIELDS)
-            context.push(sync_products, _extract_product(read))
+            context.push(sync_products, product_record(read))
 
         del _handle_sync
 
@@ -504,7 +420,7 @@ def test_forked_child_fails_connection_forked_and_connects_on_its_own(
                         try:
                             fn()
                         except Exception as err:
-                            return _seen_fork_error(err)
+                            return seen_fork_error(err)
                         return None
 
                     out: dict[str, object] = {
@@ -534,7 +450,7 @@ def test_forked_child_fails_connection_forked_and_connects_on_its_own(
                     @own_crawl.handle(own_label)
                     def _own_handle(ctx: CrawlContext[None]) -> None:
                         r = ctx.page.read(PRODUCT_FIELDS)
-                        ctx.push(own_products, _extract_product(r))
+                        ctx.push(own_products, product_record(r))
 
                     del _own_handle
 
@@ -551,7 +467,7 @@ def test_forked_child_fails_connection_forked_and_connects_on_its_own(
                     out["own_records"] = own_recs
                     return out
 
-                seen = _forked_report(_child_sync)
+                seen = run_in_forked_child(_child_sync)
                 release_t.set()
                 parent_report = sync_run.finish()
                 with sync_run.records(sync_products) as stream:

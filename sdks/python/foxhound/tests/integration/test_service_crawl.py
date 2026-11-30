@@ -28,7 +28,7 @@ import anyio
 import anyio.to_thread
 import pytest
 from collie_calls import exit_code
-from foxhound_catalog import LISTING_FIELDS
+from foxhound_catalog import LISTING_FIELDS, PRODUCT_FIELDS, product_record
 from goodfetch_collie_client.generated.errors import ClosedError, SettingInvalidError
 from goodfetch_collie_client.generated.models import PageField
 from goodfetch_collie_client.limits import Limits
@@ -47,25 +47,6 @@ if TYPE_CHECKING:
     from goodfetch_foxhound.generated.models import CrawlRunReport
     from goodfetch_foxhound.generated.settings import CrawlSettings
     from goodfetch_test_support import ProvingGround, TestEnv
-
-PRODUCT_FIELDS: dict[str, PageField] = {
-    "id": PageField.model_validate(
-        {
-            "locator": {"kind": "css", "selector": "article.product"},
-            "attribute": "data-id",
-        }
-    ),
-    "name": PageField.model_validate(
-        {"locator": {"kind": "css", "selector": "article.product h1.name"}}
-    ),
-    "price": PageField.model_validate(
-        {
-            "locator": {"kind": "css", "selector": "article.product span.price"},
-            "attribute": "data-price",
-        }
-    ),
-}
-"""Fields read from a `catalog/2` single-product page."""
 
 COOKIE_FIELDS: dict[str, PageField] = {
     "text": PageField.model_validate({"locator": {"kind": "css", "selector": "main"}}),
@@ -125,12 +106,7 @@ async def _handle_listing(context: AsyncCrawlContext[None]) -> None:
 @SERVICE_CRAWL.handle(PRODUCT_LABEL)
 async def _handle_product(context: AsyncCrawlContext[None]) -> None:
     read = await context.page.read(PRODUCT_FIELDS)
-    record: JSONObject = {
-        "id": str(read.values.get("id") or ""),
-        "name": str(read.values.get("name") or ""),
-        "price": str(read.values.get("price") or ""),
-    }
-    await context.push(PRODUCTS_DATASET, record)
+    await context.push(PRODUCTS_DATASET, product_record(read))
 
 
 @SERVICE_CRAWL.handle(COOKIE_LABEL)

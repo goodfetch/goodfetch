@@ -106,7 +106,7 @@ use crate::retry;
 use crate::run_state;
 use crate::seeding;
 use crate::servable;
-use crate::serving::Crawls;
+use crate::serving::{Crawls, OpeningGuard};
 use crate::tier_choice::{self, TierChoices};
 use crate::work_items::{self, CheckedSeed};
 
@@ -505,10 +505,8 @@ async fn drive_resumed_crawl(
     settings: RunSettings,
     sinks: Sinks,
     redeclared: Redeclared,
-    crawls: Crawls,
-    tiers: FetchTiers,
+    (crawls, tiers, opening): (Crawls, FetchTiers, OpeningGuard),
 ) {
-    let _finish_opening = crawls.finish_opening_on_drop(run.identity.id().clone());
     // A resumed copy probes its Sinks again (ADR 0026): one that no longer
     // meets the Run's minimum ends it. Read the Run's declared Datasets so
     // inherited Sinks that were inactive for undeclared Datasets stay inactive
@@ -555,7 +553,7 @@ async fn drive_resumed_crawl(
         run,
         context,
         settings,
-        (crawls, tiers),
+        (crawls, tiers, opening),
         hooks,
     ))
     .await;
@@ -658,8 +656,14 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
             Arc::new(move |run, context, settings| {
                 let (redeclared, crawls, tiers) =
                     (redeclaring.clone(), resuming.clone(), tiers.clone());
+                let opening = crawls.begin_opening(run.identity.id().clone());
                 Box::pin(drive_resumed_crawl(
-                    run, context, settings, sinks, redeclared, crawls, tiers,
+                    run,
+                    context,
+                    settings,
+                    sinks,
+                    redeclared,
+                    (crawls, tiers, opening),
                 ))
             }),
             DRIVING,
@@ -1550,9 +1554,12 @@ async fn resume_started(
     .await
     {
         Ok(resumed) => {
-            if resumed.started_as == StartedAs::Resumed {
-                opening_guard.disarm();
-            }
+            // `with_driver` already installed the driver's own token-keyed
+            // opening barrier synchronously before `resume_run` returned
+            // `StartedAs::Resumed`, so finishing this caller's guard leaves
+            // the driver's barrier armed until `Crawls::open` (or early exit)
+            // while releasing immediately on `Ended`.
+            opening_guard.finish();
             if let Some(pending) = pending {
                 match resumed.started_as {
                     StartedAs::Resumed => pending.commit(),
@@ -1563,6 +1570,7 @@ async fn resume_started(
             resumed
         }
         Err(error) => {
+            opening_guard.finish();
             if let Some(pending) = pending {
                 pending.cancel();
             }

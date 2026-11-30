@@ -876,6 +876,7 @@ class AsyncRun(AsyncRunMembers):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("recording.save_as", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        self._connection.ensure_owner("recording.save_as")
         self._scope.ensure_open("recording.save_as")
         target = os.fspath(path)
         raw = await save_file(

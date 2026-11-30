@@ -933,6 +933,8 @@ class ClientConnection:
         """
         warn_entry("recipe.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
+        self.ensure_owner("recipe.start")
+        self.ensure_open("recipe.start")
         prepared_recording, recording_bytes = await _prepare_recording(
             recording, self._default_empty_replay
         )
@@ -991,6 +993,8 @@ class ClientConnection:
         """
         warn_entry("catalog_run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
+        self.ensure_owner("catalog_run.start")
+        self.ensure_open("catalog_run.start")
         prepared_recording, recording_bytes = await _prepare_recording(
             recording, self._default_empty_replay
         )

@@ -17,6 +17,7 @@ import anyio.to_thread
 import pytest
 from goodfetch_collie import AsyncCollie, Collie, GoodfetchError
 from goodfetch_collie_client.handle import NotGiven, not_given
+from goodfetch_test_support import FORK_FIX
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -148,3 +149,18 @@ async def failure(call: Awaitable[object]) -> GoodfetchError:
 async def exit_code(wait: Callable[[], int]) -> int:
     """The exit code `wait`, a process's blocking wait, returns, off the event loop."""
     return await anyio.to_thread.run_sync(wait)
+
+
+def seen_fork_error(error: BaseException | None) -> list[object] | None:
+    """What a forked child reports of the error a call raised: none when it passed."""
+    if error is None:
+        return None
+    if not isinstance(error, GoodfetchError):
+        return [type(error).__name__, str(error)]
+    return [
+        type(error).__name__,
+        error.code,
+        error.group,
+        error.retryable,
+        FORK_FIX in (error.fix or "").lower(),
+    ]

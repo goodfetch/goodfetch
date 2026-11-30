@@ -168,7 +168,7 @@ use crate::run_state::{
     Asking, Chosen, Drawing, Drawn, DrawnSession, Local, Message, Opening, PartitionCommand,
     PermitAsk, QueuedEnd, Ran, RunState, StateError, Stored, Unkeyed, Within,
 };
-use crate::serving::{Crawls, Opened, Server};
+use crate::serving::{Crawls, Opened, OpeningGuard, Server};
 use crate::tier_choice::{self, AttemptPlan, ForcedWallTest, Sampling, TierChoices, Unit};
 use crate::tier_race::Raced;
 use crate::work_items::{self, Again, AttemptKey, Changed, Failure, Leased, Unsuccessful};
@@ -1663,7 +1663,7 @@ pub(crate) async fn resume(
     run: std::sync::Arc<CrawlRun>,
     context: CallContext,
     settings: RunSettings,
-    (crawls, tiers): (Crawls, FetchTiers),
+    (crawls, tiers, opening): (Crawls, FetchTiers, OpeningGuard),
     hooks: Vec<CrawlHookDeclaration>,
 ) {
     let browser = &run.browser;
@@ -1741,6 +1741,7 @@ pub(crate) async fn resume(
     let egress = resumed_domain_policy(settings.resolved(), browser.identity.id());
     let invariants = invariants.with_partition_router(crawls.router(browser.identity.id()));
     let opened = crawls.open(&run, egress, invariants, datasets).await;
+    opening.finish();
     let code_free = CodeFree::of(code_free, &crawls, &tiers, &browser.identity);
     Box::pin(drive(
         run,

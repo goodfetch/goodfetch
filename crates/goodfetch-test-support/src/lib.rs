@@ -71,6 +71,8 @@ mod exercise;
 mod facts;
 mod fault_plan;
 mod foreground;
+#[cfg(unix)]
+mod fork;
 mod fuzz;
 mod held_vfs;
 mod host_test;
@@ -191,6 +193,11 @@ pub use fault_plan::{
     FaultPlanFailure, FaultPlanGenerator, FaultPlanStep,
 };
 pub use foreground::Foreground;
+#[cfg(unix)]
+pub use fork::{
+    CONNECTION_FORKED_FIX, FORK_PATIENCE, ForkErrorFields, fork_outcome_json, forked_error_json,
+    in_a_forked_child, poll_at_once,
+};
 pub use fuzz::{CRASHERS_FOLDER, FuzzReplayError, Replayed, SEEDS_FOLDER, replay_fuzz_target};
 pub use held_vfs::{HeldAccess, HeldVfs, LONGEST_HOLD};
 pub use host_test::{HOST_DEADLINE, HostRun, past_the_harness, run_host_test};

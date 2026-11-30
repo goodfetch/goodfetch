@@ -25,6 +25,7 @@ chacha20.workspace = true
 clap.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
+futures-util = { workspace = true, features = ["alloc", "std", "sink"] }
 goodfetch-counted-work.workspace = true
 goodfetch-encoding.workspace = true
 goodfetch-extractor.workspace = true
@@ -39,6 +40,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "net", "macros"] }
+tokio-tungstenite.workspace = true
 url.workspace = true
 goodfetch-workspace-hack.workspace = true
 

@@ -3,7 +3,10 @@
 
 pub mod frontier;
 pub mod http_fetch;
+pub mod ipc_runtime;
+pub mod memory;
 pub mod parse_extract;
+pub mod politeness;
 pub mod storage_sqlite;
 pub mod synthetic;
 
@@ -76,6 +79,9 @@ pub fn all_bricks() -> Vec<&'static BrickSpec> {
     bricks.extend(parse_extract::BRICKS.iter());
     bricks.extend(frontier::BRICKS.iter());
     bricks.extend(storage_sqlite::BRICKS.iter());
+    bricks.extend(memory::BRICKS.iter());
+    bricks.extend(politeness::BRICKS.iter());
+    bricks.extend(ipc_runtime::BRICKS.iter());
     bricks
 }
 

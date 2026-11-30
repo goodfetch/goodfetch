@@ -2809,6 +2809,7 @@ dependencies = [
  "clap",
  "encoding_rs",
  "flate2",
+ "futures-util",
  "goodfetch-counted-work",
  "goodfetch-dev-workspace-hack",
  "goodfetch-encoding",
@@ -2826,6 +2827,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "url",
  "windows-sys 0.61.2",
 ]

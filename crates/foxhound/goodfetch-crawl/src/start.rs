@@ -904,7 +904,7 @@ async fn start_with_options(
     if let Some(checkpoint) = checkpoint {
         let run_id = run_id.expect("invariant: checkpoint requires run_id, checked above");
         return resume_from_start(
-            (&context, run_id, Some(checkpoint)),
+            (&context, run_id, Some(checkpoint), params.detached),
             (replayed, record_path, software_label(&context)),
             (settings, limits),
             (redeclared, &crawls),
@@ -939,7 +939,7 @@ async fn start_with_options(
     )
     .await?;
     Box::pin(finish_started(
-        started,
+        (started, params.detached),
         (replayed, record_path),
         (unpacked.router, unpacked.initial_held_domains),
         context,
@@ -1076,7 +1076,7 @@ async fn open_replay(
     reason = "internal helper splitting start's post-RunStarted branch"
 )]
 async fn finish_started(
-    started: Started,
+    (started, detached): (Started, bool),
     (replayed, record_path): (
         Option<goodfetch_engine::response_recording::Replayed>,
         Option<String>,
@@ -1135,7 +1135,7 @@ async fn finish_started(
         // checked (ADR 0102), its driver recording them.
         Started::Interrupted(run_id) => {
             resume_from_start(
-                (&context, run_id, None),
+                (&context, run_id, None, detached),
                 (replayed, record_path, software),
                 (settings, limits),
                 (redeclared, &crawls),
@@ -1435,7 +1435,7 @@ fn mark_initial_idle(run: &CrawlRun, settings: &RunSettings, seeds: &[Enqueued])
 /// Run (from its local run file or `checkpoint`), and detaches the recording
 /// if the resume fails.
 async fn resume_from_start(
-    (context, run_id, checkpoint): (&CallContext, RunId, Option<PathBuf>),
+    (context, run_id, checkpoint, detached): (&CallContext, RunId, Option<PathBuf>, bool),
     (replayed, record_path, software): (
         Option<goodfetch_engine::response_recording::Replayed>,
         Option<String>,
@@ -1471,7 +1471,7 @@ async fn resume_from_start(
             .attach_recorder(run_id.clone(), recorder);
     }
     match resume_started(
-        (context, run_id.clone(), checkpoint),
+        (context, run_id.clone(), checkpoint, detached),
         (settings, limits),
         (redeclared, crawls),
         kept,
@@ -1490,7 +1490,7 @@ async fn resume_from_start(
 
 /// Resumes an interrupted crawl under the declarations checked by `crawl.start`.
 async fn resume_started(
-    (context, run_id, checkpoint): (&CallContext, RunId, Option<PathBuf>),
+    (context, run_id, checkpoint, detached): (&CallContext, RunId, Option<PathBuf>, bool),
     (settings, limits): (RunSettings, StartLimits),
     (redeclared, crawls): (Redeclared, &Crawls),
     kept: (
@@ -1528,6 +1528,7 @@ async fn resume_started(
         timeout,
         ResumeSource::Start {
             redeclared: redeclared_hooks,
+            detached,
         },
         Vec::new(),
     )

@@ -11,7 +11,7 @@ product = "foxhound"
 
 [suite]
 name = "fetch"
-version = "10"
+version = "11"
 
 [[capability]]
 name = "fetch.tier.http"
@@ -144,3 +144,7 @@ covers = ["story:6-44", "operation:cache.clear", "operation:cache.stats"]
 [[capability.case]]
 id = "cache-clear-of-a-domain-leaves-the-other-domains-entries-served"
 covers = ["story:6-44", "operation:cache.clear"]
+
+[[capability.case]]
+id = "erasing-a-domain-deletes-its-entries-and-subdomains-and-leaves-no-canary"
+covers = ["story:6-45", "operation:run.erase", "operation:cache.stats"]

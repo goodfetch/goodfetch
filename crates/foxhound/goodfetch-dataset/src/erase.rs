@@ -4,6 +4,11 @@
 //! to a person's surface, before these handlers run. Each erase writes a
 //! `run_data_erased` Audit log entry without repeating any erased personal
 //! value.
+//!
+//! Size: one cohesive erasure concern (Dataset erasure and Run erasure across
+//! SQLite tables, Checkpoint, run folder files, and Response cache) kept in
+//! one module so every erasure path shares the same matching and scrubbing
+//! rules.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -11,9 +16,10 @@ use std::path::Path;
 
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::durable;
-use goodfetch_engine::response_cache::ResponseCacheError;
+use goodfetch_engine::host_name;
+use goodfetch_engine::response_cache::{Clearing, ResponseCacheError};
 use goodfetch_engine::run::{format_refusal, run_error};
-use goodfetch_engine::{CallContext, CallError, Handler};
+use goodfetch_engine::{CALLER, CallContext, CallError, Handler};
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::formats::RESPONSE_CACHE;
 use goodfetch_protocol::foxhound::erase::{
@@ -222,6 +228,18 @@ fn response_cache_error(error: ResponseCacheError) -> CallError {
     }
 }
 
+/// If `criteria` is a value-only erasure naming a host or domain (a
+/// normalized host containing `.` or an IP address), returns its normalized
+/// [`host_name::key`] for domain-scoped Response cache clearing (ADR 0046).
+fn domain_target(criteria: &MatchCriteria) -> Option<String> {
+    if criteria.key.is_some() {
+        return None;
+    }
+    let value = criteria.value.as_deref()?;
+    let key = host_name::key(value)?;
+    (key.contains('.') || key.parse::<std::net::IpAddr>().is_ok()).then_some(key)
+}
+
 async fn erase_run(params: RunEraseParams, context: CallContext) -> Result<RunErased, CallError> {
     let criteria = MatchCriteria::from_params(&params)?;
     let run_criteria = criteria.clone();
@@ -245,13 +263,27 @@ async fn erase_run(params: RunEraseParams, context: CallContext) -> Result<RunEr
         )
         .await
         .map_err(|error| run_error(error, &context))?;
-    let needles: Vec<String> = db_erased.value_needles.into_iter().collect();
-    let response_cache_entries = context
-        .engine()
-        .response_cache()
-        .erase_matching(&params.run_id, &needles)
-        .await
-        .map_err(response_cache_error)?;
+    let response_cache_entries = if let Some(domain) = domain_target(&criteria) {
+        context
+            .engine()
+            .response_cache()
+            .clear(Clearing {
+                person: Some(CALLER.to_owned()),
+                domain: Some(domain),
+                ..Clearing::default()
+            })
+            .await
+            .map_err(response_cache_error)?
+            .entries
+    } else {
+        let needles: Vec<String> = db_erased.value_needles.into_iter().collect();
+        context
+            .engine()
+            .response_cache()
+            .erase_matching(&params.run_id, &needles)
+            .await
+            .map_err(response_cache_error)?
+    };
     record_audit(
         &context,
         &params.run_id,

@@ -9,15 +9,21 @@
 
 use std::path::Path;
 
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::Surface;
+use goodfetch_protocol::home::RESPONSE_CACHE;
 use goodfetch_protocol::response_cache::{CACHE_CLEAR, CACHE_STATS, CACHE_VERIFY};
 use serde_json::{Value, json};
 
 use super::bounded::body_files;
 use super::cached::{HOST, crawl, crawl_seed, is_answer, requests_for, settings};
 use super::{Checks, Connection, Gone, Site};
+use crate::canaries;
 use crate::protocol::cases::consent::walls::major_of;
 use crate::protocol::cases::reset::discard as discard_run;
 use crate::protocol::cases::routes::received;
+use crate::protocol::hello_as;
+use crate::protocol::target::EngineTarget;
 
 /// Another domain than the cache host, and its page the site sends fresh
 /// for an hour, the query naming the case that crawls it.
@@ -373,6 +379,161 @@ pub(super) fn domain_clear(
     checks.check(
         format!("the page of `{OTHER_HOST}` is still served: its site saw no new request"),
         kept == 1,
+    );
+    Ok(())
+}
+
+/// Crawls `path` on `host` under `replay` as `run_id`, answering how many
+/// requests `site` has received for `(host, path)`.
+fn crawled_replay_on(
+    connection: &mut Connection,
+    site: &Site,
+    run_id: &str,
+    host: &str,
+    path: &str,
+    checks: &mut Checks,
+) -> Result<usize, Gone> {
+    let seed = json!({ "url": site.named_url(host, path), "label": "page" });
+    let replay = settings(Some("replay"));
+    crawl_seed(connection, site, run_id, &seed, &replay, checks)?;
+    Ok(received(site, host, path))
+}
+
+/// Crawls the four hosts (domain, subdomain, sister host, other domain) under
+/// `replay` and returns the received request count for each.
+fn crawl_erasure_targets(
+    connection: &mut Connection,
+    site: &Site,
+    suffix: &str,
+    (domain_path, sub_path): (&str, &str),
+    checks: &mut Checks,
+) -> Result<(usize, usize, usize, usize), Gone> {
+    let domain_hits = crawled_replay_on(
+        connection,
+        site,
+        &format!("conformance-cache-erase-domain{suffix}"),
+        OTHER_HOST,
+        domain_path,
+        checks,
+    )?;
+    let sub_hits = crawled_replay_on(
+        connection,
+        site,
+        &format!("conformance-cache-erase-sub{suffix}"),
+        "shop.scope.test",
+        sub_path,
+        checks,
+    )?;
+    let sister_hits = crawled_replay_on(
+        connection,
+        site,
+        &format!("conformance-cache-erase-sister{suffix}"),
+        "scope-sister.test",
+        "/sister",
+        checks,
+    )?;
+    let other_hits = crawled_replay_on(
+        connection,
+        site,
+        &format!("conformance-cache-erase-other{suffix}"),
+        HOST,
+        "/fresh/kept-past-domain-erasure",
+        checks,
+    )?;
+    Ok((domain_hits, sub_hits, sister_hits, other_hits))
+}
+
+/// Erasing a domain via `run.erase` (normalized with `host_name::key`) deletes
+/// the Response cache entries of that domain and its subdomains with zero
+/// canary bytes remaining on disk, while non-subdomain hosts and other domains
+/// stay served (`story:6-45`, ADRs 0016 and 0046, #3887).
+pub(super) fn domain_erasure(
+    connection: &mut Connection,
+    target: &EngineTarget,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let Ok(planted) = site.proving_ground.plant_canary("endpoint_token") else {
+        checks.check(
+            "the Proving ground plants a canary for domain erasure",
+            false,
+        );
+        return Ok(());
+    };
+    let canary = planted.value;
+    let domain_path = format!("/cached?erase={canary}");
+    let sub_path = format!("/cart?erase={canary}");
+    let run_domain = "conformance-cache-erase-domain";
+
+    let before_counts =
+        crawl_erasure_targets(connection, site, "", (&domain_path, &sub_path), checks)?;
+    checks.check(
+        "initial crawls of the domain, its subdomain, a sister host, and another domain reach the site once each",
+        before_counts == (1, 1, 1, 1),
+    );
+
+    let cache_dir = target
+        .environment
+        .get("GOODFETCH_HOME")
+        .and_then(|home| major_of(home, run_domain))
+        .map(|major| major.join(RESPONSE_CACHE));
+    if let Some(cache_dir) = &cache_dir {
+        let before = checks.needs(
+            "canary search runs on Response cache before domain erasure",
+            canaries::held_under(cache_dir, &[("erased_domain", &canary)]),
+        );
+        checks.check(
+            "the erased domain's canary is present in the Response cache before erasure",
+            before.is_some_and(|hits| !hits.is_empty()),
+        );
+    } else {
+        checks.check(
+            "the Response cache folder is found in GOODFETCH_HOME",
+            false,
+        );
+    }
+
+    let mut person = connection
+        .another(target)
+        .map_err(|error| Gone::Failed(error.to_string()))?;
+    let opened = hello_as(&mut person, Product::Foxhound, Surface::Cli).is_ok();
+    checks.check("a person Connection opens for `run.erase`", opened);
+    if opened {
+        let erased = asked(
+            &mut person,
+            "run.erase",
+            &json!({ "run_id": run_domain, "value": "SCOPE.TEST." }),
+            checks,
+        )?;
+        checks.check(
+            "`run.erase` deletes the Response cache entries of the domain and its subdomain",
+            erased["response_cache_entries"].as_u64().unwrap_or(0) >= 2,
+        );
+    }
+    connection.keep(person.take_exchanged());
+    person.close();
+
+    if let Some(cache_dir) = &cache_dir {
+        let after = checks.needs(
+            "canary search runs on Response cache after domain erasure",
+            canaries::held_under(cache_dir, &[("erased_domain", &canary)]),
+        );
+        checks.check(
+            "no canary of the erased domain remains in the Response cache's files",
+            after == Some(Vec::new()),
+        );
+    }
+
+    let after_counts = crawl_erasure_targets(
+        connection,
+        site,
+        "-after",
+        (&domain_path, &sub_path),
+        checks,
+    )?;
+    checks.check(
+        "the erased domain and its subdomain miss the cache while the sister host and other domain stay served",
+        after_counts == (2, 2, 1, 1),
     );
     Ok(())
 }

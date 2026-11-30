@@ -360,6 +360,116 @@ async fn cookie_expiry_notifications_deduplicate_until_identity_refreshes_or_del
     );
 }
 
+#[tokio::test]
+async fn deleting_a_saved_identity_clears_its_response_cache_partition_and_leaves_others_and_no_canary()
+ {
+    use bytes::Bytes;
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_test_support::{Canaries, Output, SecretKind};
+
+    use crate::engine_context::CALLER;
+    use crate::response_cache::{
+        CacheRequest, Keeper, Lookup, Partition, ResponseCache, ResponseHead,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let cache_dir = home.response_cache(&version);
+    let cache = ResponseCache::of(
+        cache_dir.clone(),
+        None,
+        Arc::clone(&owner),
+        CountedWork::default(),
+    );
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        owner,
+    )
+    .with_response_cache(cache.clone(), CALLER);
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let age = Some(Duration::from_hours(720));
+    for name in ["shop-account", "other-account"] {
+        let id = sample_identity(name, "tok");
+        store
+            .save(id, "secretfile:k".to_owned(), kek("k"), now, age)
+            .await
+            .unwrap();
+    }
+
+    let mut canaries = Canaries::new(0x3887);
+    let secret_body = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+    let req = |url: &str, cookie: bool| {
+        let headers = if cookie {
+            vec![("cookie".to_owned(), "sid=1".to_owned())]
+        } else {
+            Vec::new()
+        };
+        CacheRequest::new("GET", &url.parse().unwrap(), &headers, Bytes::new())
+    };
+    let (request, public_request) = (
+        req("https://shop.test/account", true),
+        req("https://shop.test/public", false),
+    );
+    let head = ResponseHead {
+        status: 200,
+        headers: vec![("cache-control".to_owned(), "max-age=3600".to_owned())],
+    };
+    let part = |keeper| Partition {
+        person: CALLER.to_owned(),
+        keeper,
+        ..Partition::default()
+    };
+    let (shop_part, other_part, public_part) = (
+        part(Some(Keeper::SavedIdentity("shop-account".to_owned()))),
+        part(Some(Keeper::SavedIdentity("other-account".to_owned()))),
+        part(None),
+    );
+    for (p, r, body) in [
+        (&shop_part, &request, format!("<html>{secret_body}</html>")),
+        (
+            &other_part,
+            &request,
+            "<html>other-account-kept</html>".to_owned(),
+        ),
+        (
+            &public_part,
+            &public_request,
+            "<html>public-kept</html>".to_owned(),
+        ),
+    ] {
+        assert!(cache.store(p, r, &head, Bytes::from(body), None, now).await);
+    }
+    assert!(
+        !canaries
+            .search(&[Output::Path(&cache_dir)])
+            .unwrap()
+            .is_empty(),
+        "expected canary in cache before delete"
+    );
+
+    assert!(store.delete("shop-account".to_owned()).await.unwrap());
+    assert!(matches!(
+        cache.lookup(&shop_part, &request, now).await,
+        Lookup::Miss
+    ));
+    assert!(matches!(
+        cache.lookup(&other_part, &request, now).await,
+        Lookup::Fresh(_)
+    ));
+    assert!(matches!(
+        cache.lookup(&public_part, &public_request, now).await,
+        Lookup::Fresh(_)
+    ));
+    let after_hits = canaries.search(&[Output::Path(&cache_dir)]).unwrap();
+    assert!(after_hits.is_empty(), "canary remained: {after_hits:?}");
+}
+
 fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];

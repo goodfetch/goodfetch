@@ -36,6 +36,7 @@ use sha2::Sha256;
 use tokio::sync::watch;
 
 use crate::lowest_minor::{self, Opener};
+use crate::response_cache::{Clearing, ResponseCache, ResponseCacheError};
 use crate::run_key::KeyError;
 use crate::run_state::RunStateError;
 use crate::sqlite_store::{
@@ -129,6 +130,9 @@ pub enum StoreError {
         /// Parse error message.
         message: String,
     },
+    /// Clearing the deleted Saved identity's Response cache partition failed.
+    #[error("could not clear the Saved identity's Response cache partition: {0}")]
+    ResponseCache(#[from] ResponseCacheError),
 }
 
 /// Metadata + opaque secret payload bytes to save into the store.
@@ -251,6 +255,7 @@ pub struct SavedIdentityStore {
     locked_out: Arc<watch::Sender<bool>>,
     changed: Arc<watch::Sender<u64>>,
     owner: Arc<TaskOwner>,
+    response_cache: Option<(ResponseCache, String)>,
 }
 
 impl SavedIdentityStore {
@@ -282,6 +287,46 @@ impl SavedIdentityStore {
             locked_out,
             changed,
             owner,
+            response_cache: None,
+        }
+    }
+
+    /// Attaches the Response cache of the same major and the owning `person`
+    /// so deleting or expiring a Saved identity clears its cache partition
+    /// (ADR 0046).
+    #[must_use]
+    pub fn with_response_cache(
+        mut self,
+        response_cache: ResponseCache,
+        person: impl Into<String>,
+    ) -> Self {
+        self.response_cache = Some((response_cache, person.into()));
+        self
+    }
+
+    /// Clears the Response cache partition owned by the deleted Saved identity
+    /// `name`, if a Response cache is attached (ADR 0046). A cache of a format
+    /// version this engine cannot read keeps its entries with a warning.
+    async fn clear_cache_partition(&self, name: &str) -> Result<(), StoreError> {
+        let Some((cache, person)) = &self.response_cache else {
+            return Ok(());
+        };
+        let clearing = Clearing {
+            person: Some(person.clone()),
+            partition: Some(name.to_owned()),
+            ..Clearing::default()
+        };
+        match cache.clear(clearing).await {
+            Ok(_) => Ok(()),
+            Err(error @ ResponseCacheError::Format { .. }) => {
+                tracing::warn!(
+                    saved_identity = name,
+                    %error,
+                    "the deleted Saved identity's entries stay in a Response cache this engine cannot read"
+                );
+                Ok(())
+            }
+            Err(error) => Err(StoreError::ResponseCache(error)),
         }
     }
 
@@ -463,6 +508,15 @@ impl SavedIdentityStore {
             .await?;
         if !deleted.is_empty() {
             self.notify_changed();
+            for name in &deleted {
+                if let Err(error) = self.clear_cache_partition(name).await {
+                    tracing::warn!(
+                        saved_identity = %name,
+                        %error,
+                        "the expired Saved identity's Response cache partition was not cleared"
+                    );
+                }
+            }
         }
         Ok(deleted)
     }
@@ -603,6 +657,7 @@ impl SavedIdentityStore {
         if !self.exists(&name).await? {
             return Ok(false);
         }
+        let partition = name.clone();
         let deleted = self
             .store
             .write(None, move |file, connection| {
@@ -622,6 +677,7 @@ impl SavedIdentityStore {
             .await?;
         if deleted {
             self.notify_changed();
+            self.clear_cache_partition(&partition).await?;
         }
         Ok(deleted)
     }

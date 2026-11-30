@@ -58,11 +58,11 @@ const ALL_HOST_CALLS: [&str; 20] = [
     "fuzz-check",
     "proofs",
     "msrv",
+    "journeys-tasks --check",
+    "features-tests clients-tests",
     "_suite pre-merge all",
     "features-audit",
     "stress",
-    "journeys-tasks --check",
-    "features-tests clients-tests",
     "_kennel all",
 ];
 
@@ -82,11 +82,11 @@ const CHANGED_HOST_CALLS: [&str; 20] = [
     "fuzz-check",
     "proofs",
     "msrv",
+    "journeys-tasks --check",
+    "features-tests clients-tests",
     "_suite pre-merge",
     "features-audit",
     "stress",
-    "journeys-tasks --check",
-    "features-tests clients-tests",
     "_kennel",
 ];
 
@@ -167,9 +167,8 @@ fn plan(
     unowned: &str,
     actions: &[(&str, &str, &str, &str)],
 ) -> String {
-    let mut text = format!(
-        "previous={previous}\nhead={head}\nmembers={members}\nunowned={unowned}\nstress.base=-\n"
-    );
+    let mut text =
+        format!("previous={previous}\nhead={head}\nmembers={members}\nunowned={unowned}\n");
     let mut seen = std::collections::BTreeSet::new();
     for step in listed(workspace, "all")
         .into_iter()
@@ -236,6 +235,10 @@ fi
 if [ "$1" = _gate-steps ]; then
   if [ -f "{listing}" ]; then cat "{listing}"; exit 0; fi
   exec "{xtask}" gate steps --form "$2"
+fi
+if [ "$1" = _gate-circuit-breaker ]; then
+  shift
+  exec "{xtask}" gate circuit-breaker "$@"
 fi
 if [ "$1" = _gate-plan ]; then
   if [ -f "{plan}" ]; then cat "{plan}"; else cat "{default_plan}"; fi
@@ -324,6 +327,8 @@ struct Run {
     /// The incremental gate's calls: `_gate-plan`, `_gate-record <layer> <head> <step> <status>`;
     /// the step list's, `_gate-steps <form>`, are in neither.
     gate: Vec<String>,
+    /// Local JUnit history ingest calls (`_gate-ingest-results <form> <status>`).
+    ingest: Vec<String>,
     /// Each call as `<arguments>|<session bus>|<GOODFETCH_OS_SERVICES>|<GOODFETCH_TEST_DNS_NAMESPACE>`.
     variables: Vec<String>,
     stdout: String,
@@ -378,14 +383,25 @@ fn pre_merge_with_env(
             .collect()
     };
     let is_gate = |call: &String| call.starts_with("_gate-");
-    let (gate, calls) = read("calls")
+    let raw_calls = read("calls");
+    let ingest: Vec<String> = raw_calls
+        .iter()
+        .filter(|call| call.starts_with("_gate-ingest-results "))
+        .cloned()
+        .collect();
+    let (gate, calls) = raw_calls
         .into_iter()
-        .filter(|call| !call.starts_with("_gate-steps "))
+        .filter(|call| {
+            !call.starts_with("_gate-steps ")
+                && !call.starts_with("_gate-circuit-breaker ")
+                && !call.starts_with("_gate-ingest-results ")
+        })
         .partition(is_gate);
     Run {
         code: status.code(),
         calls,
         gate,
+        ingest,
         variables: read("variables")
             .into_iter()
             .filter(|call| !is_gate(call))
@@ -659,7 +675,14 @@ fn a_red_check_leaves_every_other_check_of_the_quick_and_docs_forms_running(
     let stand_in = stand_in_just(&workspace);
     std::fs::write(stand_in.join("failing"), "floor-guard").unwrap();
 
-    let run = pre_merge(&workspace, &stand_in, &[form]);
+    // Under `GOODFETCH_GATE_FAIL_FAST=0` (T3 / diagnostic keep-going mode),
+    // every check still runs across stages.
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &[form],
+        &[("GOODFETCH_GATE_FAIL_FAST", "0")],
+    );
 
     assert_eq!(run.code, Some(3), "{}", run.stderr);
     assert_eq!(run.calls, calls_between(setup, calls, &["_skips-report"]));
@@ -690,10 +713,10 @@ const RECORDED_STEPS: [&str; 28] = [
     "fuzz-check",
     "proofs",
     "msrv",
-    "pre-merge",
-    "stress",
     "journeys-tasks",
     "features-tests",
+    "pre-merge",
+    "stress",
     "kennel",
     "perf",
     "counts",
@@ -724,10 +747,10 @@ const HOST_CALLS_WITHOUT_THE_AUDIT: [&str; 19] = [
     "fuzz-check",
     "proofs",
     "msrv",
-    "_suite pre-merge all",
-    "stress",
     "journeys-tasks --check",
     "features-tests clients-tests",
+    "_suite pre-merge all",
+    "stress",
     "_kennel all",
 ];
 
@@ -798,7 +821,14 @@ fn one_red_step(call: &str, step: &str, recorded_red: &[&str], host_calls: &[&st
     std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
     std::fs::write(stand_in.join("failing"), call).unwrap();
 
-    let run = pre_merge(&workspace, &stand_in, &["all"]);
+    // T3 full keep-going mode (`GOODFETCH_GATE_FAIL_FAST=0`) keeps every step
+    // running and recorded across all stages.
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["all"],
+        &[("GOODFETCH_GATE_FAIL_FAST", "0")],
+    );
 
     assert_eq!(run.code, Some(3), "{}", run.stderr);
     let (mut beside, host): (Vec<String>, Vec<String>) = run
@@ -903,7 +933,12 @@ fn the_gates_end_names_every_red_step_and_fails_with_the_first_ones_status() {
     )
     .unwrap();
 
-    let run = pre_merge(&workspace, &stand_in, &["all"]);
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["all"],
+        &[("GOODFETCH_GATE_FAIL_FAST", "0")],
+    );
 
     assert_eq!(run.code, Some(4), "{}", run.stderr);
     assert!(
@@ -974,7 +1009,7 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part(
     "pre-merge.action=run\npre-merge.members=-\n",
     "pre-merge.action=part\n",
-    14,
+    16,
     "`pre-merge.members=`"
 )]
 #[case::no_reason_for_a_reuse(
@@ -986,10 +1021,10 @@ fn on_the_host(run: Run) -> Vec<String> {
 #[case::no_members_for_a_part_of_the_stress_run(
     "stress.action=run\nstress.members=-\n",
     "stress.action=part\n",
-    16,
+    18,
     "`stress.members=`"
 )]
-#[case::no_action_for_a_step_beside("perf.action=run\n", "", 6, "`perf.action=`")]
+#[case::no_action_for_a_step_beside("perf.action=run\n", "", 16, "`perf.action=`")]
 fn a_plan_without_a_key_or_with_it_twice_ends_the_gate_at_the_step_that_needs_it(
     #[case] from: &str,
     #[case] to: &str,
@@ -1014,7 +1049,6 @@ fn a_plan_without_a_key_or_with_it_twice_ends_the_gate_at_the_step_that_needs_it
 #[rstest]
 #[case::no_previous("previous=none\n", "`previous=`")]
 #[case::no_head("head=none\n", "`head=`")]
-#[case::no_stress_base("stress.base=-\n", "`stress.base=`")]
 fn a_plan_without_its_earlier_run_or_head_starts_no_step(#[case] line: &str, #[case] key: &str) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
@@ -1059,10 +1093,26 @@ fn a_plan_action_the_step_cannot_take_ends_the_gate_at_that_step(#[case] line: &
     "steps=dco\nsteps=notices\ndco.kind=step\ndco.just=dco\n",
     "`steps=`"
 )]
-#[case::all_without_a_kind("all", "steps=dco\ndco.just=dco\n", "`dco.kind=`")]
-#[case::all_without_a_command("all", "steps=dco\ndco.kind=step\n", "`dco.just=`")]
-#[case::quick_without_a_command("quick", "steps=dco\ndco.kind=step\n", "`dco.just=`")]
-#[case::docs_without_a_command("docs", "steps=dco\ndco.kind=step\n", "`dco.just=`")]
+#[case::all_without_a_kind(
+    "all",
+    "steps=dco\ndco.stage=pre-filter\ndco.just=dco\n",
+    "`dco.kind=`"
+)]
+#[case::all_without_a_command(
+    "all",
+    "steps=dco\ndco.stage=pre-filter\ndco.kind=step\n",
+    "`dco.just=`"
+)]
+#[case::quick_without_a_command(
+    "quick",
+    "steps=dco\ndco.stage=pre-filter\ndco.kind=step\n",
+    "`dco.just=`"
+)]
+#[case::docs_without_a_command(
+    "docs",
+    "steps=dco\ndco.stage=pre-filter\ndco.kind=step\n",
+    "`dco.just=`"
+)]
 fn a_step_list_without_a_key_or_with_it_twice_fails_the_gate(
     #[case] form: &str,
     #[case] listing: &str,
@@ -1091,7 +1141,7 @@ fn a_step_of_a_kind_the_script_does_not_know_fails_the_gate_without_running() {
     let stand_in = stand_in_just(&workspace);
     std::fs::write(
         stand_in.join("listing"),
-        "steps=dco\ndco.kind=later\ndco.just=dco\n",
+        "steps=dco\ndco.stage=pre-filter\ndco.kind=later\ndco.just=dco\n",
     )
     .unwrap();
 
@@ -1129,24 +1179,26 @@ fn the_windows_step_starts_once_every_other_step_has_ended_and_been_recorded() {
         [
             "windows",
             "_gate-record merge planned windows pass",
+            "_gate-ingest-results all pass",
             "_skips-report"
         ],
         "{calls}"
     );
 }
 
-/// The gate's forms run every step with every thread, whatever thread or job
-/// cap the shell that started them exported, and say which they removed
-/// (the test-gate audit's F1); a run over what changed keeps the caller's.
+/// The gate's forms dynamically size `NEXTEST_TEST_THREADS` and
+/// `CARGO_BUILD_JOBS` from the allocated core and RAM budget instead of
+/// blindly unsetting them (spec #4186, #4201); a run over what changed keeps
+/// the caller's caps.
 #[rstest]
-#[case::all("all", "|unset|unset", true)]
-#[case::quick("quick", "|unset|unset", true)]
-#[case::docs("docs", "|unset|unset", true)]
+#[case::all("all", "|6|6", true)]
+#[case::quick("quick", "|6|6", true)]
+#[case::docs("docs", "|6|6", true)]
 #[case::what_changed("", "|4|4", false)]
 fn the_gate_forms_run_without_the_callers_thread_and_job_caps(
     #[case] form: &str,
     #[case] seen: &str,
-    #[case] removed: bool,
+    #[case] sized: bool,
 ) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
@@ -1156,7 +1208,14 @@ fn the_gate_forms_run_without_the_callers_thread_and_job_caps(
         &workspace,
         &stand_in,
         args,
-        &[("NEXTEST_TEST_THREADS", "4"), ("CARGO_BUILD_JOBS", "4")],
+        &[
+            ("NEXTEST_TEST_THREADS", "4"),
+            ("CARGO_BUILD_JOBS", "4"),
+            ("GOODFETCH_GATE_CORES", "6"),
+            ("GOODFETCH_GATE_MEMORY_HIGH_GB", "24"),
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
     );
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
@@ -1165,10 +1224,14 @@ fn the_gate_forms_run_without_the_callers_thread_and_job_caps(
         assert!(call.ends_with(seen), "{call}");
     }
     assert_ne!(caps.lines().count(), 0, "no step ran");
-    assert_eq!(
+    assert!(
+        !run.stdout.contains("The gate removed NEXTEST_TEST_THREADS"),
+        "blind unset must be gone:\n{}",
         run.stdout
-            .contains("The gate removed NEXTEST_TEST_THREADS=4 CARGO_BUILD_JOBS=4"),
-        removed,
+    );
+    assert_eq!(
+        run.stdout.contains("NEXTEST_TEST_THREADS=6") && run.stdout.contains("CARGO_BUILD_JOBS=6"),
+        sized,
         "{}",
         run.stdout
     );
@@ -1461,17 +1524,12 @@ fn stress_calls(run: &Run) -> Vec<&str> {
         .collect()
 }
 
-/// A full gate's stress run covers what merged on the quick gate since the
-/// last full gate (ADR 0135's amendment of 2026-11-10, #2455). `main` took two
-/// quick merges, each adding a test, since the head whose full gate `just
-/// merge` recorded, so the next full gate's stress run compares its head with
-/// that head: its own base holds both tests already, and would leave them
-/// without their 20 runs. The plan is the one the repository's `xtask gate
-/// plan` makes from that record, made before the stand-in's files are in the
-/// tree, since a plan on a tree with uncommitted changes reads no record.
+/// With cumulative `stress.base` walkback retired (spec #4186, #4205), a full
+/// gate runs `just stress` against the current PR's own merge-base instead of
+/// walking back to an older full gate across unrelated quick merges.
 #[test]
-fn a_full_gates_stress_run_compares_its_head_with_the_last_full_gates() {
-    let (workspace, _folder, records, full_gate) = crate::gate::quick_merges_since_a_full_gate();
+fn a_full_gates_stress_run_uses_the_pull_requests_own_merge_base() {
+    let (workspace, _folder, records, _full_gate) = crate::gate::quick_merges_since_a_full_gate();
     let plan = crate::gate::plan_text(&workspace, &records);
     let stand_in = stand_in_just(&workspace);
     std::fs::write(stand_in.join("plan"), plan).unwrap();
@@ -1479,17 +1537,16 @@ fn a_full_gates_stress_run_compares_its_head_with_the_last_full_gates() {
     let run = pre_merge(&workspace, &stand_in, &["all"]);
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert_eq!(stress_calls(&run), [format!("stress {full_gate}")]);
+    assert_eq!(stress_calls(&run), ["stress"]);
 }
 
-/// A part of the stress run keeps that head as what it compares with: the
-/// pull request gated again after a fix reruns the members the fix reaches,
-/// and their tests the quick merges added are still theirs to run.
+/// A part of the stress run likewise uses an empty base (current PR merge-base)
+/// rather than a cumulative `stress.base` walkback (#4205).
 #[test]
-fn a_part_of_the_stress_run_compares_its_head_with_the_last_full_gates_too() {
+fn a_part_of_the_stress_run_uses_the_pull_requests_own_merge_base_too() {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
-    let plan = incremental_plan(&workspace).replacen("stress.base=-", "stress.base=full-gated", 1);
+    let plan = incremental_plan(&workspace);
     std::fs::write(stand_in.join("plan"), plan).unwrap();
 
     let run = pre_merge(&workspace, &stand_in, &["all"]);
@@ -1497,7 +1554,7 @@ fn a_part_of_the_stress_run_compares_its_head_with_the_last_full_gates_too() {
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(
         stress_calls(&run),
-        ["stress full-gated earlier records/planned.earned  a :unowned"]
+        ["stress  earlier records/planned.earned  a :unowned"]
     );
 }
 
@@ -1706,16 +1763,16 @@ fn a_step_beside_still_running_when_a_host_step_fails_runs_to_its_end_and_is_rec
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
     std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
-    std::fs::write(stand_in.join("failing"), "lint").unwrap();
-    // `perf` ends, green, only once `lint` has failed.
+    std::fs::write(stand_in.join("failing"), "_suite pre-merge all").unwrap();
+    // `perf` ends, green, only once `pre-merge` has failed inside `t2-integration`.
     std::fs::write(stand_in.join("slow"), "perf").unwrap();
-    std::fs::write(stand_in.join("awaiting"), "Gate step lint: ended at").unwrap();
+    std::fs::write(stand_in.join("awaiting"), "Gate step pre-merge: ended at").unwrap();
 
     let run = pre_merge(&workspace, &stand_in, &["all"]);
 
     assert_eq!(run.code, Some(3), "{}", run.stderr);
     for recorded in [
-        "_gate-record merge planned lint fail",
+        "_gate-record merge planned pre-merge fail",
         "_gate-record merge planned perf pass",
     ] {
         assert!(
@@ -1734,7 +1791,8 @@ fn a_step_beside_still_running_when_a_host_step_fails_runs_to_its_end_and_is_rec
 fn a_step_beside_still_running_when_the_gate_cannot_go_on_records_nothing() {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
-    let unreadable = no_earlier_run(&workspace, "planned").replacen("lint.action=run\n", "", 1);
+    let unreadable =
+        no_earlier_run(&workspace, "planned").replacen("pre-merge.action=run\n", "", 1);
     std::fs::write(stand_in.join("plan"), unreadable).unwrap();
     std::fs::write(stand_in.join("lingering"), "perf").unwrap();
 
@@ -1973,12 +2031,12 @@ fn a_gate_that_cannot_go_on_stops_every_process_a_step_beside_started() {
     let stand_in = stand_in_just(&workspace);
     std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
     std::fs::write(stand_in.join("lingering"), "perf").unwrap();
-    // `lint` fails once `perf`'s child has started, and its red result is
-    // the one that cannot be recorded.
-    std::fs::write(stand_in.join("failing"), "lint").unwrap();
+    // `pre-merge` fails once `perf`'s child has started inside `t2-integration`,
+    // and its red result is the one that cannot be recorded.
+    std::fs::write(stand_in.join("failing"), "_suite pre-merge all").unwrap();
     std::fs::write(
         stand_in.join("statuses"),
-        "_gate-record merge planned lint fail=3\n",
+        "_gate-record merge planned pre-merge fail=3\n",
     )
     .unwrap();
 
@@ -2017,7 +2075,7 @@ fn a_second_sigterm_does_not_cut_the_suites_end_short() {
     std::fs::write(stand_in.join("hold"), "").unwrap();
     std::fs::write(
         stand_in.join("holding"),
-        "lint\n_gate-record merge planned perf pass\n",
+        "_suite pre-merge all\n_gate-record merge planned perf pass\n",
     )
     .unwrap();
     workspace.write(
@@ -2047,7 +2105,7 @@ fn a_second_sigterm_does_not_cut_the_suites_end_short() {
         assert!(sent.success());
     };
     until("the host step and `perf`'s end", || {
-        held("lint")
+        held("_suite pre-merge all")
             && std::fs::read_to_string(&stdout)
                 .is_ok_and(|output| output.contains("Gate step perf: ended"))
     });
@@ -2063,5 +2121,453 @@ fn a_second_sigterm_does_not_cut_the_suites_end_short() {
     assert!(
         !workspace.path().join("target/gate-lock").exists(),
         "the gate's records stayed locked"
+    );
+}
+
+#[test]
+fn pre_merge_fails_closed_when_free_disk_is_below_floor() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "1000000000"),
+            ("GOODFETCH_GATE_CGROUP", "off"),
+        ],
+    );
+
+    assert_eq!(
+        run.code,
+        Some(1),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("under the 1000000000 GB"),
+        "expected disk floor diagnostic in stderr:\n{}",
+        run.stderr
+    );
+    assert!(run.calls.is_empty(), "no step may run: {:?}", run.calls);
+}
+
+#[test]
+fn pre_merge_fails_closed_when_shared_quiet_share_lock_is_held() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let lock_path = workspace.path().join("goodfetch-bench-host.lock");
+    let holder_path = workspace.path().join("goodfetch-bench-host.lock.holder");
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    file.try_lock().unwrap();
+    std::fs::write(&holder_path, "pid=99999 owner=bench-strict-exclusive\n").unwrap();
+
+    let lock_arg = lock_path.to_str().unwrap();
+    let blocked = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_QUIET_SHARE_LOCK", lock_arg),
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(
+        blocked.code,
+        Some(1),
+        "stdout:\n{}\nstderr:\n{}",
+        blocked.stdout,
+        blocked.stderr
+    );
+    assert!(
+        blocked.stderr.contains("quiet-share") && blocked.stderr.contains("bench-strict-exclusive"),
+        "expected quiet-share lock holder diagnostic in stderr:\n{}",
+        blocked.stderr
+    );
+    assert!(
+        blocked.calls.iter().all(|call| call == "_skips-report"),
+        "no step may run while quiet-share lock is held: {:?}",
+        blocked.calls
+    );
+
+    drop(file);
+    let _ = std::fs::remove_file(&holder_path);
+
+    let unblocked = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_QUIET_SHARE_LOCK", lock_arg),
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(
+        unblocked.code,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        unblocked.stdout,
+        unblocked.stderr
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pre_merge_wraps_t1_and_t2_in_linux_cgroup_v2_scope_with_12_cores_and_memory_high() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let systemd_log = stand_in.join("systemd-run.log");
+    let fake_systemd = stand_in.join("systemd-run");
+    std::fs::write(
+        &fake_systemd,
+        format!(
+            "#!/bin/sh\necho \"$*\" >>\"{log}\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n",
+            log = systemd_log.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake_systemd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_GATE_CORES", "12"),
+            ("GOODFETCH_GATE_MEMORY_HIGH_GB", "45"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let logged = std::fs::read_to_string(&systemd_log).unwrap();
+    assert!(
+        logged.contains("--user")
+            && logged.contains("--scope")
+            && logged.contains("AllowedCPUs=0-11")
+            && logged.contains("MemoryAccounting=yes")
+            && logged.contains("MemoryHigh=45G"),
+        "expected systemd-run cgroup v2 flags, got:\n{logged}"
+    );
+}
+
+#[test]
+fn stage_fail_fast_skips_heavier_stages_while_keeping_keep_going_within_quick_and_lint() {
+    // 1. Failure in `pre-filter` halts before `cross-compile`, `quick-and-lint`,
+    // and `t2-integration`.
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
+    std::fs::write(stand_in.join("failing"), "floor-guard").unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["all"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(run.code, Some(3), "{}", run.stderr);
+    assert!(
+        run.calls.contains(&"notices".to_owned()),
+        "pre-filter keeps going within stage: {:?}",
+        run.calls
+    );
+    assert!(
+        !run.calls.contains(&"cross-compile".to_owned())
+            && !run.calls.contains(&"lint".to_owned())
+            && !run.calls.contains(&"_suite pre-merge all".to_owned()),
+        "heavier stages must not start after red pre-filter: {:?}",
+        run.calls
+    );
+    assert!(
+        run.gate
+            .contains(&"_gate-record merge planned dco pass".to_owned()),
+        "green pre-filter steps must persist records: {:?}",
+        run.gate
+    );
+
+    // 2. Failure in `cross-compile` halts before `quick-and-lint` and `t2-integration`.
+    let workspace2 = Workspace::from_fixture("empty");
+    let stand_in2 = stand_in_just(&workspace2);
+    std::fs::write(
+        stand_in2.join("plan"),
+        no_earlier_run(&workspace2, "planned"),
+    )
+    .unwrap();
+    std::fs::write(stand_in2.join("failing"), "cross-compile").unwrap();
+    let run2 = pre_merge_with_env(
+        &workspace2,
+        &stand_in2,
+        &["all"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(run2.code, Some(3), "{}", run2.stderr);
+    assert!(
+        !run2.calls.contains(&"lint".to_owned())
+            && !run2.calls.contains(&"_suite pre-merge all".to_owned()),
+        "heavier stages must not start after red cross-compile: {:?}",
+        run2.calls
+    );
+
+    // 3. Failure in `quick-and-lint` (`lint`) keeps going within `quick-and-lint`
+    // (runs `msrv`, `journeys-tasks`, `features-tests`) and halts before `t2-integration`.
+    let workspace3 = Workspace::from_fixture("empty");
+    let stand_in3 = stand_in_just(&workspace3);
+    std::fs::write(
+        stand_in3.join("plan"),
+        no_earlier_run(&workspace3, "planned"),
+    )
+    .unwrap();
+    std::fs::write(stand_in3.join("failing"), "lint").unwrap();
+    let run3 = pre_merge_with_env(
+        &workspace3,
+        &stand_in3,
+        &["all"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(run3.code, Some(3), "{}", run3.stderr);
+    assert!(
+        run3.calls.contains(&"msrv".to_owned())
+            && run3.calls.contains(&"journeys-tasks --check".to_owned()),
+        "quick-and-lint must keep going within stage: {:?}",
+        run3.calls
+    );
+    assert!(
+        !run3.calls.contains(&"_suite pre-merge all".to_owned())
+            && !run3.calls.contains(&"perf".to_owned())
+            && !run3.calls.contains(&"windows".to_owned()),
+        "t2-integration must not start after red quick-and-lint: {:?}",
+        run3.calls
+    );
+    assert!(
+        run3.gate
+            .contains(&"_gate-record merge planned cross-compile pass".to_owned())
+            && run3
+                .gate
+                .contains(&"_gate-record merge planned msrv pass".to_owned()),
+        "green units before halt must persist records: {:?}",
+        run3.gate
+    );
+}
+
+#[test]
+fn t2_circuit_breaker_halts_remaining_chunks_and_steps_on_threshold_or_infra_fault() {
+    // 1. OOM/SIGKILL (status 137) during `pre-merge` trips circuit breaker and
+    // skips `stress`, `kennel`, and `windows`.
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
+    std::fs::write(stand_in.join("statuses"), "_suite pre-merge all=137\n").unwrap();
+
+    let run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["all"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(run.code, Some(137), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("circuit breaker tripped"),
+        "expected circuit breaker diagnostic:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.calls.contains(&"stress".to_owned())
+            && !run.calls.contains(&"_kennel all".to_owned())
+            && !run.calls.contains(&"windows".to_owned()),
+        "downstream t2 steps must be skipped after breaker trip: {:?}",
+        run.calls
+    );
+}
+
+#[test]
+fn t2_circuit_breaker_halts_remaining_member_chunks_and_records_halted_evidence() {
+    let workspace2 = Workspace::from_fixture("empty");
+    let stand_in2 = stand_in_just(&workspace2);
+    let part_plan = plan(
+        &workspace2,
+        "earlier",
+        "planned",
+        "crate-green crate-bad1 crate-bad2 crate-bad3 crate-unrun",
+        "-",
+        &[(
+            "pre-merge",
+            "part",
+            "crate-green crate-bad1 crate-bad2 crate-bad3 crate-unrun",
+            "members to rerun",
+        )],
+    );
+    std::fs::write(stand_in2.join("plan"), part_plan).unwrap();
+
+    // Custom stand-in behavior via wrapper script around `just` that writes
+    // per-chunk JUnit XML for each member.
+    let chunk_just = stand_in2.join("just");
+    let base_script = std::fs::read_to_string(&chunk_just).unwrap();
+    let hook = r#"
+if [ "$1" = test ] && [ "$2" = pre-merge ] && [ "$3" != --shuffled-all ]; then
+  member="$3"
+  mkdir -p target/nextest/ci
+  case "$member" in
+    crate-green)
+      printf '<?xml version="1.0" encoding="UTF-8"?><testsuites tests="1" failures="0"><testsuite name="crate-green::it" tests="1" failures="0"><testcase classname="crate-green::it" name="ok"/></testsuite></testsuites>\n' >target/nextest/ci/junit.xml
+      exit 0
+      ;;
+    crate-bad*)
+      printf '<?xml version="1.0" encoding="UTF-8"?><testsuites tests="1" failures="1"><testsuite name="%s::it" tests="1" failures="1"><testcase classname="%s::it" name="boom"><failure message="failed"/></testcase></testsuite></testsuites>\n' "$member" "$member" >target/nextest/ci/junit.xml
+      exit 100
+      ;;
+    crate-unrun)
+      printf '<?xml version="1.0" encoding="UTF-8"?><testsuites tests="1" failures="0"><testsuite name="crate-unrun::it" tests="1" failures="0"><testcase classname="crate-unrun::it" name="ok"/></testsuite></testsuites>\n' >target/nextest/ci/junit.xml
+      exit 0
+      ;;
+  esac
+fi
+"#;
+    let patched = base_script.replacen(
+        "if [ \"$1\" = _gate-steps ]; then",
+        &format!("{hook}\nif [ \"$1\" = _gate-steps ]; then"),
+        1,
+    );
+    std::fs::write(&chunk_just, patched).unwrap();
+
+    let run2 = pre_merge_with_env(
+        &workspace2,
+        &stand_in2,
+        &["all"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_T2_CHUNK_SIZE", "1"),
+        ],
+    );
+    assert_eq!(run2.code, Some(100), "{}", run2.stderr);
+    assert!(
+        run2.calls
+            .contains(&"test pre-merge crate-green".to_owned())
+            && run2.calls.contains(&"test pre-merge crate-bad3".to_owned()),
+        "expected green and 3rd failing Rust-only chunk to run: {:?}",
+        run2.calls
+    );
+    assert!(
+        !run2
+            .calls
+            .iter()
+            .any(|c| c.starts_with("test pre-merge --shuffled-all crate-")),
+        "Rust chunks must not re-run --shuffled-all non-Rust suites: {:?}",
+        run2.calls
+    );
+    assert!(
+        !run2.calls.contains(&"features-audit".to_owned()),
+        "features-audit must not run per chunk or after breaker trip: {:?}",
+        run2.calls
+    );
+    assert!(
+        !run2
+            .calls
+            .contains(&"test pre-merge crate-unrun".to_owned()),
+        "unrun member chunk must be halted by 3-package circuit breaker: {:?}",
+        run2.calls
+    );
+    assert!(
+        run2.gate.iter().any(|g| {
+            g.starts_with("_gate-record merge planned pre-merge fail ")
+                && g.contains("--halted")
+                && g.contains("target/t2-junit/chunk-1.xml")
+        }),
+        "halted pre-merge must record partial JUnit with --halted: {:?}",
+        run2.gate
+    );
+}
+
+#[test]
+fn t1_and_t2_gates_automatically_ingest_local_junit_on_both_pass_and_fail() {
+    // 1. Passing T1 (`quick`) gate ingests with status `pass`.
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let pass_run = pre_merge_with_env(
+        &workspace,
+        &stand_in,
+        &["quick"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(pass_run.code, Some(0), "{}", pass_run.stderr);
+    assert_eq!(pass_run.ingest, vec!["_gate-ingest-results quick pass"]);
+
+    // 2. Failing T2 (`all`) test step (`pre-merge`) still ingests with status `fail`.
+    let workspace2 = Workspace::from_fixture("empty");
+    let stand_in2 = stand_in_just(&workspace2);
+    std::fs::write(stand_in2.join("failing"), "_suite pre-merge all").unwrap();
+    let fail_run = pre_merge_with_env(
+        &workspace2,
+        &stand_in2,
+        &["all"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(fail_run.code, Some(3), "{}", fail_run.stderr);
+    assert_eq!(fail_run.ingest, vec!["_gate-ingest-results all fail"]);
+
+    // 3. Early pre-filter halt clears stale JUnit XML and does NOT ingest.
+    let workspace3 = Workspace::from_fixture("empty");
+    let stand_in3 = stand_in_just(&workspace3);
+    let stale_xml = workspace3.path().join("target/nextest/ci/junit.xml");
+    std::fs::create_dir_all(stale_xml.parent().unwrap()).unwrap();
+    std::fs::write(&stale_xml, "<testsuites/>").unwrap();
+    std::fs::write(stand_in3.join("failing"), "dco").unwrap();
+    let halted_run = pre_merge_with_env(
+        &workspace3,
+        &stand_in3,
+        &["all"],
+        &[
+            ("GOODFETCH_GATE_CGROUP", "off"),
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+        ],
+    );
+    assert_eq!(halted_run.code, Some(3), "{}", halted_run.stderr);
+    assert!(
+        halted_run.ingest.is_empty(),
+        "early pre-filter halt must not ingest stale JUnit: {:?}",
+        halted_run.ingest
+    );
+    assert!(
+        !stale_xml.exists(),
+        "gate start must clear stale target/nextest/ci/junit.xml"
     );
 }

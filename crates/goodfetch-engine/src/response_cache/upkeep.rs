@@ -220,7 +220,9 @@ impl ResponseCache {
     }
 
     /// Deletes every cached entry belonging to the deleted Saved identity
-    /// partition `name` (ADRs 0046 and 0055).
+    /// partition `name` (ADRs 0046 and 0055), scoped to `person` when given.
+    /// Reserved names that never own a Saved identity partition (`public`,
+    /// `session:*`) are ignored so they never wipe unrelated partitions.
     ///
     /// # Errors
     ///
@@ -230,9 +232,17 @@ impl ResponseCache {
     ///
     /// Dropping the future stops waiting for completion; deletions already
     /// submitted to the cache store may still complete.
-    pub async fn forget_saved_identity(&self, name: &str) -> Result<(), ResponseCacheError> {
+    pub async fn forget_saved_identity(
+        &self,
+        name: &str,
+        person: Option<&str>,
+    ) -> Result<(), ResponseCacheError> {
+        let Some(partition) = partition::Keeper::SavedIdentity(name.to_owned()).partition() else {
+            return Ok(());
+        };
         let clearing = Clearing {
-            partition: Some(name.to_owned()),
+            person: person.map(str::to_owned),
+            partition: Some(partition),
             ..Clearing::default()
         };
         match self.clear(clearing).await {
@@ -425,13 +435,14 @@ impl CacheFile {
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(|error| self.failed(&error))?;
+        let compiled: Vec<Needle<'_>> = needles.iter().map(|n| Needle::new(n)).collect();
         let mut meta_matched = Vec::new();
         let mut body_candidates = Vec::new();
         for (rowid, url, request_headers, response_headers, body_sha256) in rows {
-            let matched_meta = needles.iter().any(|needle| {
-                url.contains(needle)
-                    || request_headers.contains(needle)
-                    || response_headers.contains(needle)
+            let matched_meta = compiled.iter().any(|needle| {
+                url_matches_needle(&url, needle)
+                    || request_headers_match_needle(&request_headers, needle)
+                    || response_headers.contains(needle.raw)
             });
             if matched_meta {
                 meta_matched.push((rowid, body_sha256));
@@ -684,6 +695,95 @@ fn body_contains_streaming(path: &Path, needles: &[String]) -> Result<bool, Resp
             carry = keep;
         }
     }
+}
+
+/// One `run.erase` needle paired with its normalized host key when the needle
+/// explicitly names a domain or IP address ([`host_name::explicit_key`]).
+struct Needle<'a> {
+    raw: &'a str,
+    host: Option<String>,
+}
+
+impl<'a> Needle<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            raw,
+            host: host_name::explicit_key(raw),
+        }
+    }
+}
+
+/// Whether `host` (normalized via [`host_name::key`]) is covered by `target`
+/// at label boundaries.
+fn host_matches_target(host: &str, target: &str) -> bool {
+    host_name::key(host).is_some_and(|h| host_name::covering(&h).any(|covered| covered == target))
+}
+
+/// Extracts the normalized host key from an HTTP `Host` header value
+/// (`uri-host [ ":" port ]`, RFC 9110 §7.2).
+fn host_header_key(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if let Some(key) = host_name::key(trimmed) {
+        return Some(key);
+    }
+    let (host, port) = trimmed.rsplit_once(':')?;
+    if !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && !host.is_empty()
+        && (host.starts_with('[') || !host.contains(':'))
+    {
+        return host_name::key(host);
+    }
+    None
+}
+
+/// Whether `url` matches `needle` during `run.erase`. When `needle` explicitly
+/// names a host or domain ([`host_name::explicit_key`]), matching against the
+/// URL's host uses label-safe [`host_name::covering`] so `scope.test` never
+/// matches `not-scope.test` while non-host URL parts still match by substring.
+/// Non-host needles (full URLs, `host/path`, `path?query`, `host:port`,
+/// numeric shorthands like `127.1`) fall back to `url.contains(needle.raw)`.
+fn url_matches_needle(url: &str, needle: &Needle<'_>) -> bool {
+    let Some(target) = needle.host.as_deref() else {
+        return url.contains(needle.raw);
+    };
+    let Ok(parsed) = url::Url::parse(url) else {
+        return url.contains(needle.raw);
+    };
+    if parsed
+        .host_str()
+        .is_some_and(|host| host_matches_target(host, target))
+    {
+        return true;
+    }
+    parsed.username().contains(needle.raw)
+        || parsed.password().is_some_and(|p| p.contains(needle.raw))
+        || parsed.path().contains(needle.raw)
+        || parsed.query().is_some_and(|q| q.contains(needle.raw))
+        || parsed.fragment().is_some_and(|f| f.contains(needle.raw))
+}
+
+/// Whether the stored JSON `request_headers` (`Vec<(String, String)>`) matches
+/// `needle` during `run.erase`. Persisted `"host"` headers use label-safe host
+/// matching when `needle` explicitly names a host or domain so a stored
+/// `["host","not-scope.test"]` never matches `scope.test`.
+fn request_headers_match_needle(headers_json: &str, needle: &Needle<'_>) -> bool {
+    let Some(target) = needle.host.as_deref() else {
+        return headers_json.contains(needle.raw);
+    };
+    let Ok(headers) = serde_json::from_str::<Vec<(String, String)>>(headers_json) else {
+        return headers_json.contains(needle.raw);
+    };
+    headers.iter().any(|(name, value)| {
+        if name.eq_ignore_ascii_case("host") {
+            host_header_key(value).map_or_else(
+                || value.contains(needle.raw),
+                |host| host_name::covering(&host).any(|covered| covered == target),
+            )
+        } else {
+            name.contains(needle.raw) || value.contains(needle.raw)
+        }
+    })
 }
 
 /// A count SQLite answers, which is never negative.

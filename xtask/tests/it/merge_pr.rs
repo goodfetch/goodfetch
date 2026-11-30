@@ -2554,3 +2554,49 @@ fn merge_gate_records_structured_timing_telemetry_for_passed_and_failed_runs() {
         report.stdout
     );
 }
+
+#[test]
+fn merge_pr_fails_closed_when_shared_quiet_share_lock_is_held() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let lock_path = workspace.path().join(".git/goodfetch-bench-host.lock");
+    let holder_path = workspace
+        .path()
+        .join(".git/goodfetch-bench-host.lock.holder");
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    file.try_lock().unwrap();
+    std::fs::write(&holder_path, "pid=55555 owner=bench-strict-exclusive\n").unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+    assert_eq!(
+        run.code,
+        Some(1),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stdout.contains("quiet-share") && run.stdout.contains("bench-strict-exclusive"),
+        "expected quiet-share lock holder diagnostic:\n{}",
+        run.stdout
+    );
+    assert!(
+        !run.calls
+            .iter()
+            .any(|call| call.starts_with("just pre-merge")),
+        "gate must not start while quiet-share lock is held: {:?}",
+        run.calls
+    );
+    assert!(!gate_lock(&workspace).exists());
+}

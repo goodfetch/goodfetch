@@ -11,7 +11,7 @@ product = "collie"
 
 [suite]
 name = "page"
-version = "45"
+version = "46"
 
 [[capability]]
 name = "sessions.default"
@@ -889,6 +889,10 @@ covers = ["story:6-46", "setting:cache.mode", "operation:run.start", "operation:
 [[capability.case]]
 id = "requests-inside-an-effect-body-bypass-replay-cache-and-are-never-stored"
 covers = ["story:6-40", "setting:cache.mode", "operation:run.start", "operation:effect.open", "operation:effect.close", "operation:page.goto", "operation:cache.stats", "operation:run.finish"]
+
+[[capability.case]]
+id = "deleting-a-saved-identity-deletes-its-cache-partition-and-leaves-others-served"
+covers = ["story:6-45", "setting:cache.mode", "setting:session.source", "operation:identity.import", "operation:identity.delete", "operation:run.start", "operation:page.goto", "operation:cache.stats", "operation:run.finish"]
 
 [[capability]]
 name = "response_recording"

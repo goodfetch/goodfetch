@@ -167,6 +167,53 @@ pub(crate) fn contexts_created(env: &TestEnv, run_id: &str) -> usize {
         .count()
 }
 
+/// Waits for `samples` fresh `engine.system_info` notifications, cancelling
+/// its subscription once received so later calls see no leftover events.
+fn wait_for_governor_samples(engine: &mut Attached, id: &str, samples: usize) {
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "events.subscribe",
+        "params": { "system_info": true },
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": id, "credits": 1 },
+    }));
+    let mut seen = 0;
+    while seen < samples {
+        let message = engine.next().expect("the engine sends the governor sample");
+        if message["method"] != "$/events" {
+            continue;
+        }
+        seen += message["params"]["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|event| event["event"] == "engine.system_info")
+            .count();
+        if seen < samples {
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "method": "$/credit",
+                "params": { "id": id, "credits": 1 },
+            }));
+        }
+    }
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/cancel",
+        "params": { "id": id },
+    }));
+    loop {
+        let reply = engine.next().expect("the engine answers the cancel");
+        if reply["id"] == json!(id) {
+            break;
+        }
+    }
+}
+
 /// A Session on a forced `browser_fetch` tier opens no page but the engine's
 /// own, and is held to its browser's limits all the same: past them, each
 /// next request goes out of a replacement browser.
@@ -177,12 +224,17 @@ pub(crate) fn contexts_created(env: &TestEnv, run_id: &str) -> usize {
 #[case::past_its_memory_cap(json!({ "memory_cap": 1 }))]
 fn a_session_on_the_browser_fetch_tier_moves_off_its_recycled_browser(#[case] limit: Value) {
     let env = TestEnv::new();
+    let memory_cap = limit.get("memory_cap").is_some();
+    if memory_cap {
+        env.user_configuration("governor.sample_interval = 50\n");
+    }
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
     let mut settings = settings(&proving_ground, "browser_fetch");
     settings["governor"] = json!({ "browser": limit });
     settings["browser"]["cdp_command_log"] = json!(true);
 
+    let mut handled = 0usize;
     let finished = crawl_declaring(
         &mut engine,
         "recycled",
@@ -193,7 +245,13 @@ fn a_session_on_the_browser_fetch_tier_moves_off_its_recycled_browser(#[case] li
         ],
         &json!({ "a": {} }),
         &settings,
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |inside, _| {
+            handled += 1;
+            if memory_cap && handled < 3 {
+                wait_for_governor_samples(inside.engine(), &format!("sample-{handled}"), 2);
+            }
+            json!({ "result": { "records": [] } })
+        },
     );
     assert!(engine.finished());
 

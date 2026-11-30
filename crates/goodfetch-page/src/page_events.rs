@@ -1607,6 +1607,10 @@ fn will_emit(state: &mut State, name: PageEventName) -> Option<EmitPermit> {
 
 /// Encodes `data` once and queues `event` for each active listener of
 /// `permit.0`, consuming the [`EmitPermit`] minted by [`will_emit`].
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "EmitPermit is a single-use affine token minted by will_emit and consumed on send"
+)]
 fn send_encoded(
     state: &mut State,
     permit: EmitPermit,

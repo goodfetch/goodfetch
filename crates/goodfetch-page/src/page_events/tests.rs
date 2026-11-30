@@ -1168,6 +1168,43 @@ fn redirect_events(frame_id: &str, request_id: &str, from_url: &str, to_url: &st
     ]
 }
 
+/// WebSocket lifecycle and frame CDP events for one socket.
+fn websocket_cdp_events(request_id: &str) -> [Value; 4] {
+    let socket_id = format!("{request_id}-ws");
+    [
+        event(
+            "Network.webSocketCreated",
+            json!({
+                "requestId": socket_id,
+                "url": "wss://example.test/socket",
+            }),
+        ),
+        event(
+            "Network.webSocketFrameSent",
+            json!({
+                "requestId": socket_id,
+                "timestamp": 1.3,
+                "response": { "opcode": 1.0, "mask": true, "payloadData": "ping" },
+            }),
+        ),
+        event(
+            "Network.webSocketFrameReceived",
+            json!({
+                "requestId": socket_id,
+                "timestamp": 1.4,
+                "response": { "opcode": 1.0, "mask": false, "payloadData": "pong" },
+            }),
+        ),
+        event(
+            "Network.webSocketClosed",
+            json!({
+                "requestId": socket_id,
+                "timestamp": 1.5,
+            }),
+        ),
+    ]
+}
+
 /// Every network, WebSocket, lifecycle, console, and uncaught-exception CDP
 /// event a page can fire (including a redirect hop).
 fn all_page_cdp_events(frame_id: &str, request_id: &str, url: &str) -> Vec<Value> {
@@ -1178,6 +1215,7 @@ fn all_page_cdp_events(frame_id: &str, request_id: &str, url: &str) -> Vec<Value
         &format!("{url}/old"),
         &format!("{url}/new"),
     );
+    let [ws_created, ws_sent, ws_received, ws_closed] = websocket_cdp_events(request_id);
     vec![
         sent,
         response,
@@ -1223,36 +1261,10 @@ fn all_page_cdp_events(frame_id: &str, request_id: &str, url: &str) -> Vec<Value
                 "errorText": "net::ERR_BLOCKED_BY_CLIENT",
             }),
         ),
-        event(
-            "Network.webSocketCreated",
-            json!({
-                "requestId": format!("{request_id}-ws"),
-                "url": "wss://example.test/socket",
-            }),
-        ),
-        event(
-            "Network.webSocketFrameSent",
-            json!({
-                "requestId": format!("{request_id}-ws"),
-                "timestamp": 1.3,
-                "response": { "opcode": 1.0, "mask": true, "payloadData": "ping" },
-            }),
-        ),
-        event(
-            "Network.webSocketFrameReceived",
-            json!({
-                "requestId": format!("{request_id}-ws"),
-                "timestamp": 1.4,
-                "response": { "opcode": 1.0, "mask": false, "payloadData": "pong" },
-            }),
-        ),
-        event(
-            "Network.webSocketClosed",
-            json!({
-                "requestId": format!("{request_id}-ws"),
-                "timestamp": 1.5,
-            }),
-        ),
+        ws_created,
+        ws_sent,
+        ws_received,
+        ws_closed,
         event("Page.domContentEventFired", json!({ "timestamp": 1.6 })),
         event("Page.loadEventFired", json!({ "timestamp": 1.7 })),
         event(

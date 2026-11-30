@@ -214,7 +214,7 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
 
 /// A page with no `page.on` listener formats no page event even when every
 /// network, WebSocket, lifecycle, console, and uncaught-exception event fires;
-/// a page with a `page.on("request")` listener formats only its 15 request
+/// a page with a `page.on("request")` listener formats only its 18 request
 /// events across the 3 pages (`C1.page_events_no_listener`, ADR 0140, #2374).
 /// Covers: story:5-48
 #[test]
@@ -232,7 +232,11 @@ fn a_session_with_no_listener_formats_no_page_events_and_a_listener_counts_only_
         Map::new(),
         None,
     );
-    assert_eq!(listened.work.read(Row::PageEventsNoListener), 15);
+    assert_eq!(listened.requests, 18);
+    assert_eq!(
+        listened.work.read(Row::PageEventsNoListener),
+        listened.requests
+    );
 }
 
 /// A plant adds one unit of its row per command, which takes the row past

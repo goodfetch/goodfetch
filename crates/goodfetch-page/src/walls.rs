@@ -470,7 +470,7 @@ async fn classify_reloaded_block(
         Reads::of(CdpPage::of(driver))
             .in_page_if_readable::<_, Vec<String>>(
                 BLOCK_MARKERS_READ,
-                &MarkersArgument { markers: &markers },
+                &MarkersArgument { markers },
                 "wall.refetch_block_check",
             )
             .await

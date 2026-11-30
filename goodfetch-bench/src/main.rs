@@ -25,6 +25,7 @@ use goodfetch_bench::extraction::{
     DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, ExtractionRequest, run_extraction,
 };
 use goodfetch_bench::open_loop::{ArrivalSchedule, OpenLoopRequest, OpenLoopTarget, run_open_loop};
+use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_path};
 use goodfetch_bench::runner::{MicroRunRequest, run_micro};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
 use goodfetch_bench::types::{ExecutionClass, PageCacheMode};
@@ -62,6 +63,9 @@ enum Command {
     Ablation(AblationArgs),
     /// Validate a competitor manifest, build, smoke execution, oracle, and zero orphan processes (Layer 3).
     Validate(ValidateArgs),
+    /// Evaluate the fail-closed ADR 0025 release-gate over a campaign JSON bundle or directory (Layer 3).
+    #[command(name = "release-gate")]
+    ReleaseGate(ReleaseGateArgs),
     /// Internal isolated worker process spawned by `HostBackend` / Valgrind / `samply`.
     #[command(name = "__worker", hide = true)]
     Worker(WorkerArgs),
@@ -389,6 +393,18 @@ struct ValidateArgs {
     json: Option<PathBuf>,
 }
 
+#[derive(Args)]
+struct ReleaseGateArgs {
+    /// Path to a release-gate JSON input manifest or campaign directory.
+    input: PathBuf,
+    /// Evaluation mode (`release` or `patch-correctness-only`).
+    #[arg(long, value_enum, default_value_t = ReleaseGateMode::Release)]
+    mode: ReleaseGateMode,
+    /// Optional path to write the JSON decision (also printed to stdout when omitted).
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -397,10 +413,32 @@ fn main() -> ExitCode {
         Command::OpenLoop(args) => run_open_loop_cli(args),
         Command::Ablation(args) => run_ablation_cli(args),
         Command::Validate(args) => run_validate_cli(args),
+        Command::ReleaseGate(args) => run_release_gate_cli(&args),
         Command::Worker(args) => run_worker_cli(&args),
         Command::AblationWorker(args) => run_ablation_worker_cli(&args),
         Command::AblationAttachedEngine(args) => run_ablation_attached_engine_cli(&args),
     }
+}
+
+fn run_release_gate_cli(args: &ReleaseGateArgs) -> ExitCode {
+    let decision = evaluate_release_gate_path(&args.input, args.mode);
+    match serde_json::to_string_pretty(&decision) {
+        Ok(json) => {
+            if let Some(out) = &args.json {
+                if let Err(err) = std::fs::write(out, &json) {
+                    eprintln!("error: writing `{}`: {err}", out.display());
+                    return ExitCode::FAILURE;
+                }
+            } else {
+                println!("{json}");
+            }
+        }
+        Err(err) => {
+            eprintln!("error: serializing release-gate decision: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::from(decision.decision.exit_code())
 }
 
 fn run_validate_cli(args: ValidateArgs) -> ExitCode {

@@ -44,6 +44,7 @@ open_loop = [
 platform = ["backend", "identity", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["schema"]
+release_gate = ["stats", "trial_schema", "views"]
 runner = [
     "backend",
     "bricks",
@@ -60,7 +61,9 @@ runner = [
 ]
 schema = ["identity", "types"]
 session = ["backend", "gate", "identity", "lock", "platform", "schema", "types"]
+stats = ["competitor", "trial_schema", "views"]
 telemetry = ["schema", "types"]
+trial_schema = ["competitor", "open_loop", "types"]
 types = []
 validate = [
     "adapter",
@@ -72,4 +75,5 @@ validate = [
     "types",
 ]
 valgrind = ["schema", "types"]
+views = ["competitor", "open_loop", "schema", "trial_schema"]
 workloads = ["schema"]

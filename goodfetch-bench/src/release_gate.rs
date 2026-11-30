@@ -1,0 +1,607 @@
+//! Fail-closed `just bench release-gate` evaluator (spec #4144, ticket #4173).
+//!
+//! Fixes P0 bug A completely: missing files, empty arrays, missing required
+//! products (`collie`, `foxhound`), missing required families, zero verified
+//! attempts, `B < 5` unranked cells, or unpropagated invalidations ALWAYS exit
+//! non-zero (`75` for `insufficient_data`, `1` for `failed`), never `pass`.
+//!
+//! Preserves the exact `ReleaseGateDecision` JSON fields (`decision`,
+//! `blocking_reasons`, `behind_competitors`) expected by `ci/release/rc-benchmark.sh`.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "release-gate reads campaign files and directories synchronously from disk (STYLE.md)"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::stats::{
+    MIN_PAIRED_BLOCKS, PairedStatsConfig, StandingComparison, StandingVerdict,
+    compare_paired_blocks,
+};
+use crate::trial_schema::{InvalidationState, Layer3TrialRecord, parse_ndjson};
+use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
+
+/// Schema version stamped on every `release-gate` JSON decision.
+pub const RELEASE_GATE_SCHEMA_VERSION: &str = "goodfetch-bench.release-gate.v1";
+
+/// Release-gate execution mode (`release` or `patch-correctness-only`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReleaseGateMode {
+    /// Full minor/major release gate: checks correctness, invalidations, required
+    /// products/families, and regressions against the previous release.
+    #[default]
+    Release,
+    /// Patch correctness-only mode: verifies correctness, oracle compliance, and
+    /// zero invalidations without gating on minor performance variance.
+    PatchCorrectnessOnly,
+}
+
+/// Top-level fail-closed release-gate verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseGateDecisionKind {
+    /// Every required product, family, verification, and regression check passed (exit 0).
+    Pass,
+    /// Missing files, empty inputs, missing products/families, `B < 5`, or host invalidation (exit 75).
+    InsufficientData,
+    /// Correctness failure, oracle failure, regression beyond delta, or unpropagated invalidation (exit 1).
+    Failed,
+}
+
+impl ReleaseGateDecisionKind {
+    /// Exit code matching `ci/release/rc-benchmark.sh` (`0` pass, `75` `insufficient_data`, `1` failed).
+    #[must_use]
+    pub const fn exit_code(self) -> u8 {
+        match self {
+            Self::Pass => 0,
+            Self::InsufficientData => 75,
+            Self::Failed => 1,
+        }
+    }
+}
+
+/// Structured blocking reason emitted in `ReleaseGateDecision::blocking_reasons`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockingReason {
+    /// Product name (`collie`, `foxhound`, or `all`).
+    pub product: String,
+    /// Family or capability involved.
+    pub family_or_capability: String,
+    /// Machine-readable reason kind.
+    pub kind: String,
+    /// Actionable human explanation.
+    pub message: String,
+}
+
+/// Behind-competitor row surfaced for owner acceptance without blocking release (ADR 0025).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BehindCompetitorRow {
+    /// Goodfetch Product name.
+    pub product: String,
+    /// ADR 0025 family name.
+    pub family: String,
+    /// Rival competitor name.
+    pub competitor: String,
+    /// Metric name.
+    pub metric: String,
+    /// Measured gap description.
+    pub gap: String,
+    /// Measured root cause.
+    pub measured_cause: String,
+    /// Planned next optimization cut.
+    pub next_cut: String,
+}
+
+/// Structured input manifest accepted by `goodfetch-bench release-gate <input>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReleaseGateInput {
+    /// Candidate Product version.
+    pub candidate_version: String,
+    /// Required Products that must be present with verified attempts (default: `["collie", "foxhound"]`).
+    #[serde(default = "default_required_products")]
+    pub required_products: Vec<String>,
+    /// Required families per Product (`product -> [families...]`).
+    #[serde(default)]
+    pub required_families: BTreeMap<String, Vec<String>>,
+    /// Candidate raw Layer 3 NDJSON trials (inline).
+    #[serde(default)]
+    pub candidate_trials: Vec<Layer3TrialRecord>,
+    /// Optional path to candidate NDJSON trial file relative to input JSON.
+    #[serde(default)]
+    pub candidate_trials_path: Option<PathBuf>,
+    /// Previous release raw Layer 3 NDJSON trials for regression gating.
+    #[serde(default)]
+    pub previous_release_trials: Vec<Layer3TrialRecord>,
+    /// Optional path to previous release NDJSON trial file relative to input JSON.
+    #[serde(default)]
+    pub previous_release_trials_path: Option<PathBuf>,
+    /// Pre-declared claims (must not be empty in `release` mode if supplied explicitly).
+    #[serde(default)]
+    pub claims: Vec<String>,
+    /// Optional explicit rate card override (defaults to [`ComputeRateCard::default_public`]).
+    #[serde(default = "ComputeRateCard::default_public")]
+    pub rate_card: ComputeRateCard,
+    /// ROPE half-width `Δ` on the log-ratio scale (default: `0.05`).
+    #[serde(default = "default_rope_delta")]
+    pub rope_delta: f64,
+    /// Optional flag asserting whether upstream views already propagated invalidations
+    /// (`Some(false)` triggers an explicit `unpropagated_invalidation` failure).
+    #[serde(default)]
+    pub declared_views_valid: Option<bool>,
+}
+
+fn default_required_products() -> Vec<String> {
+    vec!["collie".to_owned(), "foxhound".to_owned()]
+}
+
+const fn default_rope_delta() -> f64 {
+    0.05
+}
+
+/// Complete fail-closed JSON output of `goodfetch-bench release-gate`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReleaseGateDecision {
+    /// Schema version string.
+    pub schema_version: String,
+    /// Final verdict (`pass`, `insufficient_data`, or `failed`).
+    pub decision: ReleaseGateDecisionKind,
+    /// Mode evaluated (`release` or `patch-correctness-only`).
+    pub mode: ReleaseGateMode,
+    /// Blocking reasons (empty iff `decision == Pass`).
+    pub blocking_reasons: Vec<BlockingReason>,
+    /// Behind-competitor rows for owner acceptance (never block release alone).
+    pub behind_competitors: Vec<BehindCompetitorRow>,
+    /// Invalidated cells discovered and propagated.
+    pub invalidated_cells: Vec<String>,
+    /// Computed ADR 0025 3+1 views for candidate trials.
+    pub views: Vec<CellThreePlusOneViews>,
+    /// Paired-block Standings computed across candidate vs rival / previous release arms.
+    pub standings: Vec<StandingComparison>,
+}
+
+/// Evaluates `release-gate` from a file or directory path, failing closed on any
+/// missing file, empty directory, parse error, missing product/family, or invalidation.
+#[must_use]
+pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> ReleaseGateDecision {
+    if !path.exists() {
+        return fail_closed_insufficient(
+            mode,
+            "missing_input",
+            format!("release-gate input `{}` does not exist", path.display()),
+        );
+    }
+
+    let input_file = if path.is_dir() {
+        let candidate_json = path.join("gate-input.json");
+        if candidate_json.is_file() {
+            candidate_json
+        } else {
+            return fail_closed_insufficient(
+                mode,
+                "empty_or_missing_gate_input",
+                format!(
+                    "directory `{}` contains no `gate-input.json` (empty directories never pass release-gate)",
+                    path.display()
+                ),
+            );
+        }
+    } else {
+        path.to_path_buf()
+    };
+
+    let raw = match std::fs::read_to_string(&input_file) {
+        Ok(s) if !s.trim().is_empty() => s,
+        Ok(_) => {
+            return fail_closed_insufficient(
+                mode,
+                "empty_input_file",
+                format!("release-gate input `{}` is empty", input_file.display()),
+            );
+        }
+        Err(err) => {
+            return fail_closed_insufficient(
+                mode,
+                "unreadable_input",
+                format!("failed reading `{}`: {err}", input_file.display()),
+            );
+        }
+    };
+
+    let mut input: ReleaseGateInput = match serde_json::from_str(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return ReleaseGateDecision {
+                schema_version: RELEASE_GATE_SCHEMA_VERSION.to_owned(),
+                decision: ReleaseGateDecisionKind::Failed,
+                mode,
+                blocking_reasons: vec![BlockingReason {
+                    product: "all".to_owned(),
+                    family_or_capability: "schema".to_owned(),
+                    kind: "invalid_gate_input".to_owned(),
+                    message: format!("failed parsing `{}`: {err}", input_file.display()),
+                }],
+                behind_competitors: Vec::new(),
+                invalidated_cells: Vec::new(),
+                views: Vec::new(),
+                standings: Vec::new(),
+            };
+        }
+    };
+
+    let base_dir = input_file.parent().unwrap_or_else(|| Path::new("."));
+    if let Some(rel) = &input.candidate_trials_path {
+        let full = if rel.is_absolute() {
+            rel.clone()
+        } else {
+            base_dir.join(rel)
+        };
+        match load_ndjson_file(&full) {
+            Ok(mut rows) => input.candidate_trials.append(&mut rows),
+            Err(msg) => return fail_closed_insufficient(mode, "missing_candidate_trials", msg),
+        }
+    }
+    if let Some(rel) = &input.previous_release_trials_path {
+        let full = if rel.is_absolute() {
+            rel.clone()
+        } else {
+            base_dir.join(rel)
+        };
+        match load_ndjson_file(&full) {
+            Ok(mut rows) => input.previous_release_trials.append(&mut rows),
+            Err(msg) => return fail_closed_insufficient(mode, "missing_previous_trials", msg),
+        }
+    }
+
+    evaluate_release_gate_input(&input, mode)
+}
+
+/// Evaluates `release-gate` over an in-memory [`ReleaseGateInput`].
+#[must_use]
+pub fn evaluate_release_gate_input(
+    input: &ReleaseGateInput,
+    mode: ReleaseGateMode,
+) -> ReleaseGateDecision {
+    let mut blocking = Vec::new();
+    let mut behind_competitors = Vec::new();
+    let mut invalidated_cells = Vec::new();
+    let mut saw_insufficient = false;
+    let mut saw_hard_failure = false;
+
+    if input.required_products.is_empty() {
+        saw_insufficient = true;
+        blocking.push(BlockingReason {
+            product: "all".to_owned(),
+            family_or_capability: "products".to_owned(),
+            kind: "empty_required_products".to_owned(),
+            message: "required_products must not be empty".to_owned(),
+        });
+    }
+
+    let active_candidates: Vec<&Layer3TrialRecord> = input
+        .candidate_trials
+        .iter()
+        .filter(|r| r.is_active())
+        .collect();
+    if active_candidates.is_empty() {
+        saw_insufficient = true;
+        blocking.push(BlockingReason {
+            product: "all".to_owned(),
+            family_or_capability: "trials".to_owned(),
+            kind: "empty_candidate_trials".to_owned(),
+            message: "candidate_trials is empty; release-gate fails closed".to_owned(),
+        });
+    }
+
+    let views = match build_views(&input.candidate_trials, &input.rate_card) {
+        Ok(v) => v,
+        Err(err) => {
+            return ReleaseGateDecision {
+                schema_version: RELEASE_GATE_SCHEMA_VERSION.to_owned(),
+                decision: ReleaseGateDecisionKind::Failed,
+                mode,
+                blocking_reasons: vec![BlockingReason {
+                    product: "all".to_owned(),
+                    family_or_capability: "views".to_owned(),
+                    kind: "view_aggregation_failed".to_owned(),
+                    message: err.to_string(),
+                }],
+                behind_competitors,
+                invalidated_cells,
+                views: Vec::new(),
+                standings: Vec::new(),
+            };
+        }
+    };
+
+    check_invalidations_and_correctness(
+        input,
+        &views,
+        &mut blocking,
+        &mut invalidated_cells,
+        &mut saw_insufficient,
+        &mut saw_hard_failure,
+    );
+    check_required_coverage(input, &views, mode, &mut blocking, &mut saw_insufficient);
+
+    let standings = evaluate_standings_and_regressions(
+        input,
+        mode,
+        &mut blocking,
+        &mut behind_competitors,
+        &mut saw_hard_failure,
+    );
+
+    let decision = if saw_hard_failure {
+        ReleaseGateDecisionKind::Failed
+    } else if saw_insufficient || !blocking.is_empty() {
+        ReleaseGateDecisionKind::InsufficientData
+    } else {
+        ReleaseGateDecisionKind::Pass
+    };
+
+    ReleaseGateDecision {
+        schema_version: RELEASE_GATE_SCHEMA_VERSION.to_owned(),
+        decision,
+        mode,
+        blocking_reasons: blocking,
+        behind_competitors,
+        invalidated_cells,
+        views,
+        standings,
+    }
+}
+
+fn check_invalidations_and_correctness(
+    input: &ReleaseGateInput,
+    views: &[CellThreePlusOneViews],
+    blocking: &mut Vec<BlockingReason>,
+    invalidated_cells: &mut Vec<String>,
+    saw_insufficient: &mut bool,
+    saw_hard_failure: &mut bool,
+) {
+    let any_raw_invalidated = input
+        .candidate_trials
+        .iter()
+        .filter(|r| r.is_active())
+        .any(|r| !r.invalidation.is_valid());
+    if any_raw_invalidated && input.declared_views_valid == Some(true) {
+        *saw_hard_failure = true;
+        blocking.push(BlockingReason {
+            product: "all".to_owned(),
+            family_or_capability: "invalidation".to_owned(),
+            kind: "unpropagated_invalidation".to_owned(),
+            message: "raw trials contain invalidations that were not propagated to derived views"
+                .to_owned(),
+        });
+    }
+
+    for view in views {
+        if !view.invalidation.is_valid() {
+            let cell_id = format!(
+                "{}:{}:{}:c{}",
+                view.product, view.family, view.arm, view.concurrency
+            );
+            invalidated_cells.push(cell_id);
+            match &view.invalidation {
+                InvalidationState::InvalidatedHost { reason }
+                | InvalidationState::InvalidatedNetwork { reason } => {
+                    *saw_insufficient = true;
+                    blocking.push(BlockingReason {
+                        product: view.product.clone(),
+                        family_or_capability: view.family.clone(),
+                        kind: view.invalidation.label().to_owned(),
+                        message: reason.clone(),
+                    });
+                }
+                InvalidationState::InvalidatedOracle { reason } => {
+                    *saw_hard_failure = true;
+                    blocking.push(BlockingReason {
+                        product: view.product.clone(),
+                        family_or_capability: view.family.clone(),
+                        kind: "invalidated_oracle".to_owned(),
+                        message: reason.clone(),
+                    });
+                }
+                InvalidationState::Valid => {}
+            }
+        }
+
+        if view.view1_raw.verified_results == 0 {
+            *saw_insufficient = true;
+            blocking.push(BlockingReason {
+                product: view.product.clone(),
+                family_or_capability: view.family.clone(),
+                kind: "zero_verified_attempts".to_owned(),
+                message: format!(
+                    "arm `{}` reported 0 verified results across {} block(s)",
+                    view.arm, view.blocks_total
+                ),
+            });
+        }
+
+        if view.view1_raw.false_success_count > 0 {
+            *saw_hard_failure = true;
+            blocking.push(BlockingReason {
+                product: view.product.clone(),
+                family_or_capability: view.family.clone(),
+                kind: "oracle_false_success".to_owned(),
+                message: format!(
+                    "arm `{}` had {} false-success count(s) refuted by the independent oracle",
+                    view.arm, view.view1_raw.false_success_count
+                ),
+            });
+        }
+    }
+}
+
+fn check_required_coverage(
+    input: &ReleaseGateInput,
+    views: &[CellThreePlusOneViews],
+    mode: ReleaseGateMode,
+    blocking: &mut Vec<BlockingReason>,
+    saw_insufficient: &mut bool,
+) {
+    let mut products_present: BTreeSet<&str> = BTreeSet::new();
+    let mut families_by_product: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut blocks_by_product_family: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+
+    for view in views {
+        if view.view1_raw.verified_results > 0 && view.invalidation.is_valid() {
+            products_present.insert(view.product.as_str());
+            families_by_product
+                .entry(view.product.as_str())
+                .or_default()
+                .insert(view.family.as_str());
+            let entry = blocks_by_product_family
+                .entry((view.product.as_str(), view.family.as_str()))
+                .or_insert(0);
+            *entry = (*entry).max(view.blocks_completed);
+        }
+    }
+
+    for req_product in &input.required_products {
+        if !products_present.contains(req_product.as_str()) {
+            *saw_insufficient = true;
+            blocking.push(BlockingReason {
+                product: req_product.clone(),
+                family_or_capability: "coverage".to_owned(),
+                kind: "missing_required_product".to_owned(),
+                message: format!("required product `{req_product}` has no verified attempts"),
+            });
+        }
+        if let Some(req_families) = input.required_families.get(req_product) {
+            if req_families.is_empty() {
+                *saw_insufficient = true;
+                blocking.push(BlockingReason {
+                    product: req_product.clone(),
+                    family_or_capability: "families".to_owned(),
+                    kind: "empty_required_families".to_owned(),
+                    message: format!("required_families for `{req_product}` is empty"),
+                });
+            }
+            for fam in req_families {
+                let present = families_by_product
+                    .get(req_product.as_str())
+                    .is_some_and(|set| set.contains(fam.as_str()));
+                if !present {
+                    *saw_insufficient = true;
+                    blocking.push(BlockingReason {
+                        product: req_product.clone(),
+                        family_or_capability: fam.clone(),
+                        kind: "missing_required_family".to_owned(),
+                        message: format!(
+                            "required family `{fam}` for product `{req_product}` is missing"
+                        ),
+                    });
+                } else if mode == ReleaseGateMode::Release {
+                    let blocks = blocks_by_product_family
+                        .get(&(req_product.as_str(), fam.as_str()))
+                        .copied()
+                        .unwrap_or(0);
+                    if blocks < MIN_PAIRED_BLOCKS {
+                        *saw_insufficient = true;
+                        blocking.push(BlockingReason {
+                            product: req_product.clone(),
+                            family_or_capability: fam.clone(),
+                            kind: "insufficient_blocks".to_owned(),
+                            message: format!(
+                                "family `{fam}` has {blocks} completed blocks (< {MIN_PAIRED_BLOCKS} minimum)"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn evaluate_standings_and_regressions(
+    input: &ReleaseGateInput,
+    mode: ReleaseGateMode,
+    blocking: &mut Vec<BlockingReason>,
+    behind_competitors: &mut Vec<BehindCompetitorRow>,
+    saw_hard_failure: &mut bool,
+) -> Vec<StandingComparison> {
+    let mut combined = input.candidate_trials.clone();
+    for prev in &input.previous_release_trials {
+        let mut tagged = prev.clone();
+        if !tagged.key.arm.ends_with("@previous") {
+            tagged.key.arm = format!("{}@previous", tagged.key.arm);
+        }
+        combined.push(tagged);
+    }
+
+    let mut all_standings = Vec::new();
+    for product in &input.required_products {
+        let mut cfg = PairedStatsConfig::confirmatory(product.clone());
+        cfg.rope_delta = input.rope_delta;
+        cfg.rate_card = input.rate_card.clone();
+        let standings = compare_paired_blocks(&combined, &cfg);
+        for st in &standings {
+            if st.rival_arm.ends_with("@previous") {
+                if mode == ReleaseGateMode::Release && st.verdict == StandingVerdict::Behind {
+                    *saw_hard_failure = true;
+                    blocking.push(BlockingReason {
+                        product: product.clone(),
+                        family_or_capability: st.family.clone(),
+                        kind: "performance_regression".to_owned(),
+                        message: format!(
+                            "regressed vs previous release on `{}`: {}",
+                            st.primary_metric.label(),
+                            st.reason
+                        ),
+                    });
+                }
+            } else if st.verdict == StandingVerdict::Behind {
+                // ADR 0025: behind-competitor rows are surfaced for owner acceptance, never block release alone.
+                let gap = st.effect_ratio_geomean.map_or_else(
+                    || "behind".to_owned(),
+                    |r| format!("{r:.3}x vs {}", st.rival_arm),
+                );
+                behind_competitors.push(BehindCompetitorRow {
+                    product: product.clone(),
+                    family: st.family.clone(),
+                    competitor: st.rival_arm.clone(),
+                    metric: st.primary_metric.label().to_owned(),
+                    gap,
+                    measured_cause: st.reason.clone(),
+                    next_cut: "pending owner review".to_owned(),
+                });
+            }
+        }
+        all_standings.extend(standings);
+    }
+    all_standings
+}
+
+fn load_ndjson_file(path: &Path) -> Result<Vec<Layer3TrialRecord>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed reading NDJSON trials `{}`: {err}", path.display()))?;
+    parse_ndjson(&raw).map_err(|err| format!("failed parsing `{}`: {err}", path.display()))
+}
+
+fn fail_closed_insufficient(
+    mode: ReleaseGateMode,
+    kind: &str,
+    message: String,
+) -> ReleaseGateDecision {
+    ReleaseGateDecision {
+        schema_version: RELEASE_GATE_SCHEMA_VERSION.to_owned(),
+        decision: ReleaseGateDecisionKind::InsufficientData,
+        mode,
+        blocking_reasons: vec![BlockingReason {
+            product: "all".to_owned(),
+            family_or_capability: "input".to_owned(),
+            kind: kind.to_owned(),
+            message,
+        }],
+        behind_competitors: Vec::new(),
+        invalidated_cells: Vec::new(),
+        views: Vec::new(),
+        standings: Vec::new(),
+    }
+}

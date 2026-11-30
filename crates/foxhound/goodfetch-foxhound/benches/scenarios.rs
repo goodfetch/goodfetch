@@ -71,6 +71,7 @@ use goodfetch_page::page_value::{
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::connection::Surface;
+use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{
     FormatsRequest, Navigated, PageFormats, PageId, PageResponse, SessionId,
@@ -79,6 +80,7 @@ use goodfetch_protocol::run::{LimitScope, LimitSetter, RunId};
 use goodfetch_protocol::usage::{INSTALL, Limit, REQUESTS};
 use goodfetch_test_client::Hello;
 use jiff::Timestamp;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 
@@ -641,6 +643,26 @@ pub(crate) fn tier_choices_chosen(home: &Path) -> (u64, u64, u64) {
     (sampled, compared, forced)
 }
 
+/// Counts committed rows in `pages`'s `key_values` table after the Run ends,
+/// opened read-only without waking the writer (issue 2386, ADR 0140).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "counts benchmark check reads run.sqlite once the Run ended, outside any async worker (ADR 0140)"
+)]
+pub(crate) fn committed_key_values(home: &Path) -> usize {
+    let version = ProductVersion::parse("1.4.0").expect("invariant: a literal version");
+    let path = Home::new(home.to_owned())
+        .runs(&version)
+        .join("pages")
+        .join(RUN_FILE);
+    let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("invariant: the finished Run's run.sqlite is readable");
+    let count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM key_values", [], |row| row.get(0))
+        .expect("invariant: key_values table exists");
+    usize::try_from(count).expect("invariant: non-negative row count")
+}
+
 /// One in-memory page held by [`ScriptedBrowser`] for B1's `auto_tier` cell
 /// (issue 2513): no browser process, no socket.
 struct ScriptedPage {
@@ -1106,6 +1128,13 @@ pub(crate) enum Handler {
     /// of what it read and one `crawl_request.enqueue_links` of the page's
     /// links, then an answer with no Record.
     Reference,
+    /// In-attempt Key-value store writes and reads (issue 2386, moved from
+    /// 791): each attempt stages `key_value_store.set` for its page, reads
+    /// back its own staged value via `key_value_store.get`, and reads an
+    /// untouched key through the run file's read-only connections, then
+    /// answers no Record so the staged write commits inside the attempt's
+    /// outcome.
+    KeyValueWrites,
 }
 
 /// What a crawl is sent once it started.
@@ -1834,6 +1863,7 @@ enum Handled {
     Waits(Waits),
     XpathRead(XpathRead),
     Reference(Reference),
+    KeyValueWrites(KeyValueWrites),
 }
 
 impl Handled {
@@ -1846,6 +1876,7 @@ impl Handled {
             }),
             Some(Handler::XpathRead) => Self::XpathRead(XpathRead::default()),
             Some(Handler::Reference) => Self::Reference(Reference::default()),
+            Some(Handler::KeyValueWrites) => Self::KeyValueWrites(KeyValueWrites::default()),
         }
     }
 
@@ -1856,6 +1887,7 @@ impl Handled {
             Self::Waits(waits) => waits.read(message, writer).await,
             Self::XpathRead(xpath_read) => xpath_read.read(message, writer).await,
             Self::Reference(reference) => reference.read(message, writer).await,
+            Self::KeyValueWrites(kv) => kv.read(message, writer).await,
         }
     }
 
@@ -1866,7 +1898,97 @@ impl Handled {
             Self::Waits(waits) => waits.answered,
             Self::XpathRead(xpath_read) => xpath_read.answered,
             Self::Reference(reference) => reference.answered,
+            Self::KeyValueWrites(kv) => kv.answered,
         }
+    }
+}
+
+/// The handler of [`Handler::KeyValueWrites`] (issue 2386, moved from 791):
+/// on each `crawl_request.handle`, stages `key_value_store.set` with the
+/// attempt, reads back its own staged key, reads an untouched key through the
+/// run file's read-only connections, and answers no Record so the staged write
+/// commits inside the attempt's outcome.
+#[derive(Default)]
+struct KeyValueWrites {
+    handling: BTreeMap<String, Value>,
+    answered: u64,
+}
+
+impl KeyValueWrites {
+    fn attempt_of(handle: &Value) -> Value {
+        json!({
+            "crawl_request_id": handle["crawl_request"]["id"],
+            "lease_epoch": handle["lease_epoch"],
+        })
+    }
+
+    /// Whether `message` was the handler's, having done its next step.
+    async fn read(&mut self, message: &Value, writer: &mut ConnectionWriter) -> bool {
+        let id = message["id"].as_str().unwrap_or_default();
+        if message["method"] == "crawl_request.handle" {
+            let key = self.handling.len().to_string();
+            let handle = &message["params"];
+            let set = request(
+                &format!("kv-set-{key}"),
+                "key_value_store.set",
+                &json!({
+                    "run_id": handle["run_id"],
+                    "key": format!("page/{key}"),
+                    "value": { "url": handle["crawl_request"]["url"] },
+                    "attempt": Self::attempt_of(handle),
+                }),
+            );
+            send(writer, &encode(&set)).await;
+            let mut handling = handle.clone();
+            handling["request"] = message["id"].clone();
+            self.handling.insert(key, handling);
+        } else if let Some(key) = id.strip_prefix("kv-set-") {
+            assert!(message.get("result").is_some(), "{message}");
+            let handle = &self.handling[key];
+            let own = request(
+                &format!("kv-own-{key}"),
+                "key_value_store.get",
+                &json!({
+                    "run_id": handle["run_id"],
+                    "key": format!("page/{key}"),
+                    "attempt": Self::attempt_of(handle),
+                }),
+            );
+            send(writer, &encode(&own)).await;
+        } else if let Some(key) = id.strip_prefix("kv-own-") {
+            let handle = &self.handling[key];
+            assert_eq!(
+                message["result"]["value"],
+                json!({ "url": handle["crawl_request"]["url"] }),
+                "attempt must read back its own staged Key-value write: {message}"
+            );
+            let untouched = request(
+                &format!("kv-read-{key}"),
+                "key_value_store.get",
+                &json!({
+                    "run_id": handle["run_id"],
+                    "key": "shared",
+                    "attempt": Self::attempt_of(handle),
+                }),
+            );
+            send(writer, &encode(&untouched)).await;
+        } else if let Some(key) = id.strip_prefix("kv-read-") {
+            assert_eq!(
+                message["result"]["value"],
+                Value::Null,
+                "untouched key read must succeed through the run file's read-only connections: {message}"
+            );
+            let answer = json!({
+                "jsonrpc": "2.0",
+                "id": self.handling[key]["request"],
+                "result": {},
+            });
+            send(writer, &encode(&answer)).await;
+            self.answered += 1;
+        } else {
+            return false;
+        }
+        true
     }
 }
 

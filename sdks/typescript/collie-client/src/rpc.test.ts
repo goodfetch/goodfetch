@@ -10,7 +10,7 @@ import {
   ConnectionOverloadedError,
   RunNotFoundError,
 } from "./generated/index.ts";
-import { playedEngine, type PlayedEngine } from "./played-engine.ts";
+import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
 import { Channel, type ChannelOwner, type ChannelRelinking, type TransportEnd } from "./rpc.ts";
 
 const owner: ChannelOwner = {
@@ -351,27 +351,38 @@ describe("a Channel under the engine's cap on calls in flight", () => {
   );
 
   test("keeps a queued call waiting whose setting resolved no timeout", async () => {
-    const engine = playedEngine();
-    const channel = new Channel(engine.transport, owner);
-    channel.capCallsInFlight(1);
-    channel.boundByTimeoutSettings([
-      { key: "timeout.wait", value: null, layer: "run", origin: "settings" },
-    ]);
-    const first = channel.call("sample.echo", {});
-    const queued = channel.call(
-      "page.wait_for_load_state",
-      {},
-      { deadline: { key: "timeout.wait", value: undefined } },
-    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const engine = playedEngine();
+      const channel = new Channel(engine.transport, owner);
+      channel.capCallsInFlight(1);
+      channel.boundByTimeoutSettings([
+        { key: "timeout.wait", value: null, layer: "run", origin: "settings" },
+      ]);
+      const first = channel.call("sample.echo", {});
+      let failed = false;
+      const queued = channel.call(
+        "page.wait_for_load_state",
+        {},
+        { deadline: { key: "timeout.wait", value: undefined } },
+      );
+      queued.catch(() => {
+        failed = true;
+      });
 
-    await engine.next();
-    engine.send({ id: 0, result: "first" });
-    await first;
-    await engine.next();
-    engine.send({ id: 1, result: "loaded" });
+      await engine.next();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(failed).toBe(false);
+      engine.send({ id: 0, result: "first" });
+      await first;
+      await engine.next();
+      engine.send({ id: 1, result: "loaded" });
 
-    await expect(queued).resolves.toBe("loaded");
-    expect(engine.written[1]).toMatchObject({ params: {} });
+      await expect(queued).resolves.toBe("loaded");
+      expect(engine.written[1]).toMatchObject({ params: {} });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("keeps a queued call whose timeout is past the longest timer waiting, rather than failing it at once", async () => {

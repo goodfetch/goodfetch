@@ -39,7 +39,8 @@ export interface PlayedScript {
   readonly messages: readonly PlayedMessage[];
   /**
    * Resolves once `predicate(this.messages)` holds, checked immediately and
-   * after every recorded message. Rejects if the play fails or ends before
+   * after every recorded message. Rejects with the play's `TestSupportError`
+   * if the play fails, or with `play_ended` if the play ends before
    * `predicate` holds.
    */
   until(predicate: (messages: readonly PlayedMessage[]) => boolean): Promise<void>;
@@ -159,9 +160,7 @@ class Player implements PlayedScript {
     if (predicate(this.messages)) return Promise.resolve();
     if (this.#outcome instanceof TestSupportError) return Promise.reject(this.#outcome);
     if (this.#outcome !== undefined) {
-      return Promise.reject(
-        new Error(`the play ended (${this.#outcome.kind}) before the awaited message arrived`),
-      );
+      return Promise.reject(playEnded(this.#outcome));
     }
     return new Promise((resolve, reject) => {
       this.#waiters.push({ predicate, resolve, reject });
@@ -315,7 +314,7 @@ class Player implements PlayedScript {
     if (this.#index < this.#steps.length) return this.#fail(unusedStep(this.#index));
     this.#outcome = ending;
     this.#engine.close();
-    const error = new Error(`the play ended (${ending.kind}) before the awaited message arrived`);
+    const error = playEnded(ending);
     while (this.#waiters.length > 0) {
       this.#waiters.shift()?.reject(error);
     }
@@ -433,5 +432,12 @@ function nothingToAnswer(step: number): TestSupportError {
   return new TestSupportError(
     "nothing_to_answer",
     `nothing_to_answer: step ${step} answers a request, and none came before it`,
+  );
+}
+
+function playEnded(ending: Ending): TestSupportError {
+  return new TestSupportError(
+    "play_ended",
+    `play_ended: the play ended (${ending.kind}) before the awaited message arrived`,
   );
 }

@@ -18,7 +18,7 @@ import {
   PathNotWritableError,
 } from "./generated/errors.ts";
 import { collieOperationNames } from "./generated/operations.ts";
-import { playedEngine, type PlayedEngine } from "./played-engine.ts";
+import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
 
 let folder: string;
 

@@ -2,8 +2,8 @@
 // `file-saving.test.ts`: records each message the Client writes, signals
 // readers through `next()` as each arrives, and lets the test drive replies,
 // raw lines and stream end.
-import { encodeMessage } from "./framing.ts";
-import type { Transport } from "./rpc.ts";
+import { encodeMessage } from "../../src/framing.ts";
+import type { Transport } from "../../src/rpc.ts";
 
 /** The engine's side of an in-memory transport: what the Client wrote, and what it reads next. */
 export interface PlayedEngine {

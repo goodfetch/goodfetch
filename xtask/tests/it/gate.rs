@@ -3793,3 +3793,58 @@ fn only_a_full_run_is_compared() {
         compared.stderr
     );
 }
+
+/// After a `t2-integration` circuit-breaker halt (`--halted`), every crate
+/// that completed passing in the collected JUnit XML persists its HMAC-signed
+/// green record and is reused on the next gate plan, while failing and unrun
+/// crates stay red and are rerun (#4202).
+#[test]
+fn halted_circuit_breaker_persists_completed_green_crates_and_reuses_them() {
+    let (workspace, folder, records) = gated_repository(&[]);
+    let first = plan(&workspace, &records);
+
+    // Partial JUnit collected before the circuit breaker halted:
+    // `goodfetch-frontier` passed in full, `goodfetch-engine` failed, and
+    // `goodfetch-sink-s3` did not run before the halt.
+    let junit_path = folder.path().join("t2-junit/chunk-1.xml");
+    std::fs::create_dir_all(junit_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &junit_path,
+        nextest_junit(
+            &[
+                ("goodfetch-frontier::it", "frontier_ok", true),
+                ("goodfetch-engine::it", "engine_boom", false),
+            ],
+            true,
+        ),
+    )
+    .unwrap();
+
+    record_with(
+        &workspace,
+        &records,
+        &first.head,
+        "pre-merge",
+        &["--junit", junit_path.to_str().unwrap(), "--halted"],
+    );
+
+    // Next plan on the same tree must reuse `goodfetch-frontier` (completed
+    // green before halt) and rerun `goodfetch-engine` (failed) and
+    // `goodfetch-sink-s3` (unrun before halt).
+    let second = plan(&workspace, &records);
+    let rerun = members(&second, "pre-merge");
+    assert_eq!(
+        action(&second, "pre-merge").0,
+        "part",
+        "{}",
+        second.why["pre-merge"]
+    );
+    assert!(
+        !rerun.contains("goodfetch-frontier"),
+        "completed green crate must be reused: {rerun:?}"
+    );
+    assert!(
+        rerun.contains("goodfetch-engine") && rerun.contains("goodfetch-sink-s3"),
+        "failing and unrun crates must be rerun: {rerun:?}"
+    );
+}

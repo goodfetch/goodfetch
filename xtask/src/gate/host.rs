@@ -267,10 +267,11 @@ fn read_quiet_share_holder(lock_path: &Path) -> String {
 /// once a figure past its threshold fails `perf`, it changes the step's
 /// verdict and leaves this list. None changes what a step runs or how beyond
 /// what the key holds, so every layer fingerprints one host alike.
-const LAUNCHER_VARIABLES: [&str; 19] = [
+const LAUNCHER_VARIABLES: [&str; 21] = [
     "GOODFETCH_GATE_CGROUP",
     "GOODFETCH_GATE_CORES",
     "GOODFETCH_GATE_CPUS",
+    "GOODFETCH_GATE_FAIL_FAST",
     "GOODFETCH_GATE_FULL",
     "GOODFETCH_GATE_IN_CGROUP",
     "GOODFETCH_GATE_KEY",
@@ -278,6 +279,7 @@ const LAUNCHER_VARIABLES: [&str; 19] = [
     "GOODFETCH_GATE_MIN_FREE_GB",
     "GOODFETCH_GATE_RECORDS",
     "GOODFETCH_GATE_LAYER",
+    "GOODFETCH_GATE_T2_CHUNK_SIZE",
     "GOODFETCH_GATE_TIMING_FILE",
     "GOODFETCH_QUICK_BASE",
     "GOODFETCH_QUIET_SHARE_LOCK",

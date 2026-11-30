@@ -2616,6 +2616,12 @@ _gate-record by head step status *evidence:
     cargo run --quiet --bin xtask -- gate record --records "$(ci/gate-records.sh)" --by {{ by }} --head {{ head }} \
       --now "$(date +%s)" --step {{ step }} --status {{ status }} {{ evidence }}
 
+# Evaluates the `t2-integration` bounded circuit breaker (`#4202`): exits 0
+# to continue or 1 when tripped (> 15 new failing tests excluding
+# `ci/known-failures.toml`, >= 3 failing packages, or an infrastructure fault).
+_gate-circuit-breaker *args:
+    cargo run --quiet --bin xtask -- gate circuit-breaker {{ args }}
+
 # Checks a gate run's signed verdict before `just merge` merges it (ADR 0135):
 # every unit of every required step of `form` holds a signed green result on
 # `head` or reused from an earlier signed run on an ancestor with that

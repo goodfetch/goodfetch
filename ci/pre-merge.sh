@@ -106,7 +106,14 @@ timed() {
 # met them, and the gate's own status: the first one's.
 red=()
 verdict=0
-# Notes that a step ended red with an exit status; the gate goes on.
+halted_reason=""
+# Hybrid fail-fast (`spec #4186`, #4202): enabled by default on T1/T2
+# (stage-level fail-fast between pre-filter -> cross-compile -> quick-and-lint
+# -> t2-integration, keep-going within quick-and-lint, and bounded circuit
+# breaker inside t2-integration). Set GOODFETCH_GATE_FAIL_FAST=0 for T3
+# (`fail-fast = false`).
+fail_fast=${GOODFETCH_GATE_FAIL_FAST:-1}
+# Notes that a step ended red with an exit status.
 went_red() {
   red+=("$1: exit status $2")
   [[ $verdict -ne 0 ]] || verdict=$2
@@ -117,7 +124,11 @@ conclude() {
   [[ ${#red[@]} -gt 0 ]] || exit 0
   local noun=steps
   [[ ${#red[@]} -gt 1 ]] || noun=step
-  echo "error: the gate is red: ${#red[@]} $noun failed, and every other step ran" >&2
+  if [[ -n $halted_reason ]]; then
+    echo "error: the gate is red: ${#red[@]} $noun failed ($halted_reason)" >&2
+  else
+    echo "error: the gate is red: ${#red[@]} $noun failed, and every other step ran" >&2
+  fi
   printf '  %s\n' "${red[@]}" >&2
   exit "$verdict"
 }
@@ -208,13 +219,21 @@ listing=$(just _gate-steps "$form")
 order=$(output_value steps "$listing")
 read -ra steps <<<"$order"
 
-rm -rf target/skipped.txt target/red-steps
+rm -rf target/skipped.txt target/red-steps target/t2-junit
 # The docs form runs its steps one after the other on the host, recording
-# nothing.
+# nothing, with stage-level fail-fast between pre-filter and quick-and-lint.
 if [[ $form == docs ]]; then
   trap 'just _skips-report' EXIT
   echo "The docs gate: the change is documents alone, so only the checks that read its commits, the bar and documents run; the code lints and every suite do not (xtask affected's gate=docs, ADR 0135)."
+  current_stage=""
   for step in "${steps[@]}"; do
+    stage=$(output_value "$step.stage" "$listing")
+    if [[ -n $current_stage && $stage != "$current_stage" && $fail_fast != 0 && ${#red[@]} -gt 0 ]]; then
+      halted_reason="halted after stage $current_stage before $stage"
+      echo "Gate stage $current_stage: halted before $stage (stage fail-fast; ${#red[@]} red step(s))" >&2
+      conclude
+    fi
+    current_stage=$stage
     arguments=$(output_value "$step.just" "$listing")
     read -ra command <<<"$arguments"
     status=0
@@ -381,11 +400,24 @@ record() {
     just _gate-record "$layer" "$planned" "$1" pass
     return
   fi
-  local evidence=() folder
+  local evidence=() folder file halted=${3:-}
   case $1 in
     # Only after nextest's tests alone failed (the suite's 100, kept when
-    # the exercise audit passed).
-    pre-merge) [[ $2 -ne 100 ]] || evidence=(--junit target/nextest/ci/junit.xml) ;;
+    # the exercise audit passed), or after a circuit-breaker halt that left
+    # completed green crates' JUnit files.
+    pre-merge)
+      if [[ $halted == --halted ]]; then
+        for file in target/t2-junit/*.xml; do
+          [[ ! -f $file ]] || evidence+=(--junit "$file")
+        done
+        if [[ ${#evidence[@]} -eq 0 && -f target/nextest/ci/junit.xml ]]; then
+          evidence=(--junit target/nextest/ci/junit.xml)
+        fi
+        [[ ${#evidence[@]} -eq 0 ]] || evidence+=(--halted)
+      elif [[ $2 -eq 100 ]]; then
+        evidence=(--junit target/nextest/ci/junit.xml)
+      fi
+      ;;
     stress)
       evidence=(--selection target/stress-selection.tsv
         --red-commands target/stress-red-commands.tsv --started "$started")
@@ -395,6 +427,32 @@ record() {
       ;;
   esac
   just _gate-record "$layer" "$planned" "$1" fail ${evidence[@]+"${evidence[@]}"}
+}
+# Evaluates the `t2-integration` bounded circuit breaker (#4202): returns 0
+# to continue or 1 when tripped (setting `breaker_tripped` and `halted_reason`).
+breaker_tripped=""
+check_t2_circuit_breaker() {
+  local step=$1 status=$2 min_free_gb on free_gb file breaker_args=()
+  [[ $fail_fast != 0 ]] || return 0
+  min_free_gb=${GOODFETCH_GATE_MIN_FREE_GB:-$GATE_DEFAULT_MIN_FREE_GB}
+  on=$(gate_existing_path target)
+  free_gb=$(df -Pk "$on" | awk 'NR == 2 { print int($4 / 1048576) }')
+  breaker_args=(--min-free-gb "$min_free_gb" --free-disk-gb "$free_gb" --exit-status "$status")
+  for file in target/t2-junit/*.xml; do
+    [[ ! -f $file ]] || breaker_args+=(--junit "$file")
+  done
+  if [[ -f target/nextest/ci/junit.xml ]]; then
+    breaker_args+=(--junit target/nextest/ci/junit.xml)
+  fi
+  for file in target/junit/*.xml; do
+    [[ ! -f $file ]] || breaker_args+=(--junit "$file")
+  done
+  if ! just _gate-circuit-breaker "${breaker_args[@]}"; then
+    breaker_tripped="circuit breaker tripped after $step"
+    halted_reason="circuit breaker tripped in stage t2-integration after $step"
+    return 1
+  fi
+  return 0
 }
 # Removes what an earlier run of a step left of the files its record reads,
 # so they are this run's.
@@ -451,12 +509,48 @@ suite_and_audit() {
   return "$status"
 }
 pre_merge_suite() {
-  local status=0
+  local status=0 halted=""
   suite=("$@")
   timed pre-merge suite_and_audit || status=$?
-  record pre-merge "$status"
+  if [[ $status -ne 0 && $fail_fast != 0 ]]; then
+    if ! check_t2_circuit_breaker pre-merge "$status"; then
+      halted="--halted"
+    fi
+  fi
+  record pre-merge "$status" "$halted"
   [[ $status -eq 0 ]] || keep_results pre-merge
   [[ $status -eq 0 ]] || went_red pre-merge "$status"
+}
+# Runs a `pre-merge` member list in chunks of `GOODFETCH_GATE_T2_CHUNK_SIZE`,
+# checking the bounded circuit breaker after each failing chunk and preserving
+# collected JUnit XML from every completed green chunk (#4202).
+pre_merge_suite_chunked() {
+  local chunk_size=$1
+  shift
+  local all_members=("$@") idx=0 chunk_num=0 overall=0 chunk_status halted=""
+  rm -rf target/t2-junit
+  mkdir -p target/t2-junit
+  while ((idx < ${#all_members[@]})); do
+    local chunk=("${all_members[@]:idx:chunk_size}")
+    idx=$((idx + chunk_size))
+    chunk_num=$((chunk_num + 1))
+    chunk_status=0
+    suite=(test pre-merge --shuffled-all "${chunk[@]}")
+    timed pre-merge suite_and_audit || chunk_status=$?
+    if [[ -f target/nextest/ci/junit.xml ]]; then
+      cp target/nextest/ci/junit.xml "target/t2-junit/chunk-${chunk_num}.xml"
+    fi
+    if [[ $chunk_status -ne 0 ]]; then
+      [[ $overall -ne 0 ]] || overall=$chunk_status
+      if ! check_t2_circuit_breaker pre-merge "$chunk_status"; then
+        halted="--halted"
+        break
+      fi
+    fi
+  done
+  record pre-merge "$overall" "$halted"
+  [[ $overall -eq 0 ]] || keep_results pre-merge
+  [[ $overall -eq 0 ]] || went_red pre-merge "$overall"
 }
 # A part of a step run per member: the Pre-merge suite reruns every Vitest,
 # Playwright and pytest test, as a full run does, in the head's order
@@ -471,7 +565,11 @@ run_part() {
     pre-merge)
       part=$(members_of "$1")
       read -ra members <<<"$part"
-      pre_merge_suite test pre-merge --shuffled-all "${members[@]}"
+      if [[ -n ${GOODFETCH_GATE_T2_CHUNK_SIZE:-} && $fail_fast != 0 && ${#members[@]} -gt 0 ]]; then
+        pre_merge_suite_chunked "$GOODFETCH_GATE_T2_CHUNK_SIZE" "${members[@]}"
+      else
+        pre_merge_suite test pre-merge --shuffled-all "${members[@]}"
+      fi
       ;;
     stress)
       part=$(output_value stress.members "$plan")
@@ -557,13 +655,25 @@ wait_beside() {
   beside_names=()
   beside_pids=()
 }
-# The form's steps in their order: the whole change's checks, the steps
-# beside, then the host's others, and last those that run after every
-# other.
+# The form's steps in explicit ordered stages (`pre-filter` -> `cross-compile`
+# -> `quick-and-lint` -> `t2-integration`; spec #4186, #4202).
 after=()
+current_stage=""
 for step in "${steps[@]}"; do
   if [[ -n ${GOODFETCH_GATE_ONLY:-} && $step != "$GOODFETCH_GATE_ONLY" ]]; then
     echo "Gate step $step: not run (this job runs $GOODFETCH_GATE_ONLY alone)"
+    continue
+  fi
+  stage=$(output_value "$step.stage" "$listing")
+  if [[ -n $current_stage && $stage != "$current_stage" && $fail_fast != 0 && ${#red[@]} -gt 0 ]]; then
+    wait_beside
+    halted_reason="halted after stage $current_stage before $stage"
+    echo "Gate stage $current_stage: halted before $stage (stage fail-fast; ${#red[@]} red step(s))" >&2
+    conclude
+  fi
+  current_stage=$stage
+  if [[ -n $breaker_tripped && $stage == t2-integration ]]; then
+    echo "Gate step $step: skipped ($breaker_tripped)" >&2
     continue
   fi
   arguments=$(output_value "$step.just" "$listing")
@@ -588,11 +698,18 @@ wait_beside
 
 # Each step after every other starts once those have ended and been
 # recorded, alone on the host, as a step beside it is started and waited
-# for, so a stop of the gate stops it the same way.
-for step in ${after[@]+"${after[@]}"}; do
-  arguments=$(output_value "$step.just" "$listing")
-  read -ra command <<<"$arguments"
-  start_beside "$step" "${command[@]}"
-  wait_beside
-done
+# for, so a stop of the gate stops it the same way; skipped when the
+# `t2-integration` circuit breaker already tripped.
+if [[ -z $breaker_tripped ]]; then
+  for step in ${after[@]+"${after[@]}"}; do
+    arguments=$(output_value "$step.just" "$listing")
+    read -ra command <<<"$arguments"
+    start_beside "$step" "${command[@]}"
+    wait_beside
+  done
+else
+  for step in ${after[@]+"${after[@]}"}; do
+    echo "Gate step $step: skipped ($breaker_tripped)" >&2
+  done
+fi
 conclude

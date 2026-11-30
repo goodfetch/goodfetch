@@ -59,6 +59,7 @@
 )]
 
 mod attribution;
+mod circuit_breaker;
 mod compare;
 mod duplicates;
 mod earlier;
@@ -203,6 +204,10 @@ pub(crate) enum Command {
         #[arg(long)]
         memory_high_gib: Option<u64>,
     },
+    /// Evaluates the `t2-integration` bounded circuit breaker (`#4202`):
+    /// trips on > 15 new failing tests (excluding `ci/known-failures.toml`),
+    /// >= 3 independent failing packages, or an infrastructure fault.
+    CircuitBreaker(circuit_breaker::Arguments),
 }
 
 /// What `xtask gate plan` takes.
@@ -354,6 +359,9 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 },
             );
             output::line(&host::render_budget(&budget));
+        }
+        Command::CircuitBreaker(arguments) => {
+            return circuit_breaker::run(&arguments, environment);
         }
     }
     Ok(ExitCode::SUCCESS)

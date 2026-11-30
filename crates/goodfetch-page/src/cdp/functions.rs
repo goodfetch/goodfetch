@@ -1,10 +1,14 @@
 //! The commands a page function's evaluation sends (ADR 0085): its
 //! isolated world, the engine's own apart from the guard's, so a page
 //! function neither sees the page's globals nor touches the guard's state,
-//! and its evaluation, in that world or in the main world of the page's
-//! main frame, never through `Runtime.enable` (ADR 0019).
+//! its one-time walker installer returning a remote-object handle, its
+//! handle-based call in that world (`Runtime.callFunctionOn`), and its
+//! main-world evaluation (`Runtime.evaluate`), never through `Runtime.enable`
+//! (ADR 0019).
 
+use goodfetch_cdp::Command;
 use goodfetch_cdp::generated::{page, runtime};
+use serde::Serialize;
 
 /// The isolated world page functions run in on request.
 const PAGE_FUNCTION_WORLD: &str = "goodfetch-page-functions";
@@ -20,29 +24,92 @@ pub(crate) fn page_function_world(frame: page::FrameId) -> page::CreateIsolatedW
     }
 }
 
-/// The command that evaluates `expression` in the world whose context is
-/// `context`, or in the main world of the page's main frame when none, its
-/// promise awaited and its value returned by value.
-pub(crate) fn evaluation(
-    expression: &str,
-    context: Option<runtime::ExecutionContextId>,
-) -> runtime::EvaluateParams {
-    runtime::EvaluateParams {
-        expression: expression.to_owned(),
-        object_group: None,
-        include_command_line_api: None,
-        silent: Some(true),
-        context_id: context,
-        return_by_value: Some(true),
-        generate_preview: None,
-        user_gesture: None,
-        await_promise: Some(true),
-        throw_on_side_effect: None,
-        timeout: None,
-        disable_breaks: None,
-        repl_mode: None,
-        allow_unsafe_eval_blocked_by_csp: None,
-        unique_context_id: None,
-        serialization_options: None,
+/// Borrowed `Runtime.evaluate` params for main-world page function
+/// evaluation without cloning the expression string.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MainEvaluation<'a> {
+    expression: &'a str,
+    silent: bool,
+    return_by_value: bool,
+    await_promise: bool,
+}
+
+impl Command for MainEvaluation<'_> {
+    const METHOD: &'static str = "Runtime.evaluate";
+    type Returns = runtime::EvaluateReturns;
+}
+
+/// The command that evaluates `expression` in the main world of the page's
+/// main frame, its promise awaited and its value returned by value.
+pub(crate) fn evaluation(expression: &str) -> MainEvaluation<'_> {
+    MainEvaluation {
+        expression,
+        silent: true,
+        return_by_value: true,
+        await_promise: true,
+    }
+}
+
+/// Borrowed `Runtime.callFunctionOn` params that install the walker helper
+/// bundle once in an isolated world context and return its remote-object
+/// handle (`returnByValue: false`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InstallWalker<'a> {
+    function_declaration: &'a str,
+    silent: bool,
+    return_by_value: bool,
+    await_promise: bool,
+    execution_context_id: runtime::ExecutionContextId,
+}
+
+impl Command for InstallWalker<'_> {
+    const METHOD: &'static str = "Runtime.callFunctionOn";
+    type Returns = runtime::CallFunctionOnReturns;
+}
+
+/// The command that installs `installer` in `context` and answers its
+/// remote-object handle.
+pub(crate) fn install_walker(
+    installer: &str,
+    context: runtime::ExecutionContextId,
+) -> InstallWalker<'_> {
+    InstallWalker {
+        function_declaration: installer,
+        silent: true,
+        return_by_value: false,
+        await_promise: false,
+        execution_context_id: context,
+    }
+}
+
+/// Borrowed `Runtime.callFunctionOn` params that invoke a prepared page
+/// function on the context's installed walker handle (`objectId`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HandleCall<'a> {
+    function_declaration: &'a str,
+    object_id: &'a str,
+    silent: bool,
+    return_by_value: bool,
+    await_promise: bool,
+}
+
+impl Command for HandleCall<'_> {
+    const METHOD: &'static str = "Runtime.callFunctionOn";
+    type Returns = runtime::CallFunctionOnReturns;
+}
+
+/// The command that runs `function_declaration` with `this` bound to the
+/// installed walker handle `object_id`, awaiting its promise and returning
+/// the walked JSON value.
+pub(crate) fn call_walker<'a>(object_id: &'a str, function_declaration: &'a str) -> HandleCall<'a> {
+    HandleCall {
+        function_declaration,
+        object_id,
+        silent: true,
+        return_by_value: true,
+        await_promise: true,
     }
 }

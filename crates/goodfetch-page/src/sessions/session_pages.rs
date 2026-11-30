@@ -38,7 +38,8 @@ use super::life::{Ending, PageLife};
 use super::lifecycle::PageEffect;
 use super::robots_txt;
 use super::{
-    OpenPage, Session, Sessions, State, action_timeout, events_run, interception_run, wait_deadline,
+    OpenPage, OpenPageInner, Session, Sessions, State, action_timeout, events_run,
+    interception_run, wait_deadline,
 };
 use crate::cdp::driver::{OnPopup, PageDriver, PopupHandler, SessionEgress};
 use crate::cdp::{CdpPage, TargetId};
@@ -396,7 +397,7 @@ impl Sessions {
         );
         unkept.disarm();
         self.page_owners.kept(page.clone(), owner.clone());
-        let opened = OpenPage {
+        let opened = OpenPage::new(OpenPageInner {
             clock: run.identity.clock(),
             run,
             session: session.clone(),
@@ -415,7 +416,7 @@ impl Sessions {
             always_logged_in: open.is_profile_directory || open.borrowed_source.is_some(),
             _admission: Arc::new(admission),
             in_browser: Arc::new(in_browser),
-        };
+        });
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.
         if !open.pages.hold(page.clone(), opened.clone()) {
@@ -429,7 +430,7 @@ impl Sessions {
         // the Sessions is held across the Session's frames' lock
         // (STYLE.md); a popup it opens finds its opener there.
         self.follow_popups(session, &open, &opened.driver).await;
-        self.watch(opened, Arc::clone(&open), browser);
+        self.watch(&opened, Arc::clone(&open), browser);
         if open.page_listeners.any() {
             let opened = PageOpened {
                 page_id: page.clone(),
@@ -631,6 +632,11 @@ impl Sessions {
                     discovery.popup_opened(popup.clone());
                     if let Some(popup_owner) = self.page_owners.get(&popup) {
                         popup_owner.interception().set_popup_discovery(discovery);
+                        if let Err(error) = popup_owner.interception().ensure_fetch().await {
+                            tracing::warn!(%error, "popup discovery could not enable Fetch; closing popup");
+                            let _ = self.close_page(&popup, false).await;
+                            return false;
+                        }
                     }
                     return true;
                 }
@@ -797,11 +803,7 @@ impl Sessions {
         let page_check = session.checking(value.page_check())?;
         let next = next_page_id(&mut state);
         let owner = page.owner.for_request(&next);
-        let renamed = OpenPage {
-            owner: owner.clone(),
-            page_check,
-            ..page.clone()
-        };
+        let renamed = page.for_next_request(owner.clone(), page_check);
         if !self.index.renamed(page_id, next.clone(), renamed) {
             return Err(page_closed(page_id));
         }

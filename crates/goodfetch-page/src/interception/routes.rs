@@ -100,6 +100,11 @@ impl Default for RouteTable {
 }
 
 impl RouteTable {
+    /// Whether the table holds no live routes.
+    pub(super) fn is_empty(&self) -> bool {
+        lock(&self.routes).is_empty()
+    }
+
     /// An empty route table whose lock notifies `owner` on panic (ADR 0148).
     pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
         Self {

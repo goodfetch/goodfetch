@@ -217,7 +217,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-const ROWS: [Row; 155] = [
+const ROWS: [Row; 158] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -620,6 +620,24 @@ const ROWS: [Row; 155] = [
         family: "B2",
         unit: "pages_opened",
         happens: true,
+        valgrind: None,
+    },
+    // The hidden page opened once per clean relayed Session to supply the
+    // egress relay's 407 credentials so its program pages pause nothing (#1895).
+    Row {
+        name: "C7.relay_auth_pages",
+        family: "B2",
+        unit: "sessions_opened",
+        happens: false,
+        valgrind: None,
+    },
+    // Full content digests of a held build's files in the Browser cache per
+    // browser launch (#2180): 0 on B2's pool cell with a matching record.
+    Row {
+        name: "C7.cache_digests",
+        family: "B2",
+        unit: "launches",
+        happens: false,
         valgrind: None,
     },
     Row {
@@ -1071,8 +1089,15 @@ const ROWS: [Row; 155] = [
     Row {
         name: "C5.fetch_messages_no_rule",
         family: "B2",
-        unit: "requests",
+        unit: "no_rule_requests",
         happens: false,
+        valgrind: None,
+    },
+    Row {
+        name: "C5.pauses_at_defaults",
+        family: "B2",
+        unit: "default_requests",
+        happens: true,
         valgrind: None,
     },
     Row {

@@ -41,11 +41,14 @@ async fn drive<T>(
 struct FakeBrowser {
     next_context: i64,
     next_walker: u64,
+    next_guard: u64,
     created: Vec<(String, String)>,
     created_worlds: Vec<(String, String, String)>,
     called: Vec<(String, i64)>,
     walker_installs: Vec<(String, i64)>,
     walker_handles: BTreeMap<String, i64>,
+    guard_installs: Vec<(String, i64)>,
+    guard_handles: BTreeMap<String, i64>,
     handle_calls: Vec<(String, String, String)>,
     dropped_contexts: BTreeSet<i64>,
     dropped_objects: BTreeSet<String>,
@@ -65,6 +68,10 @@ impl FakeBrowser {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single scripted CDP command dispatcher for world-cache and guard-handle tests"
+    )]
     fn handle(&mut self, command: &Value) -> Value {
         let method = command["method"].as_str().unwrap_or_default();
         let session = command["sessionId"].as_str().unwrap_or_default().to_owned();
@@ -87,6 +94,24 @@ impl FakeBrowser {
                 self.created_worlds.push((session, frame, world_name));
                 replay::answer(command, json!({ "executionContextId": self.next_context }))
             }
+            "Runtime.evaluate" => {
+                let context = command["params"]["contextId"].as_i64().expect("contextId");
+                self.guard_installs.push((session.clone(), context));
+                if self.dropped_contexts.contains(&context) {
+                    return Self::error_reply(
+                        command,
+                        &session,
+                        "Cannot find context with specified id",
+                    );
+                }
+                self.next_guard += 1;
+                let object_id = format!("guard-{}", self.next_guard);
+                self.guard_handles.insert(object_id.clone(), context);
+                replay::answer(
+                    command,
+                    json!({ "result": { "type": "object", "objectId": object_id } }),
+                )
+            }
             "Runtime.callFunctionOn" => {
                 if let Some(object_id) = command["params"]["objectId"].as_str() {
                     let function = command["params"]["functionDeclaration"]
@@ -102,13 +127,20 @@ impl FakeBrowser {
                             "Could not find object with given id",
                         );
                     }
-                    let context = self.walker_handles.get(object_id).copied();
+                    let context = self
+                        .walker_handles
+                        .get(object_id)
+                        .or_else(|| self.guard_handles.get(object_id))
+                        .copied();
                     if context.is_some_and(|ctx| self.dropped_contexts.contains(&ctx)) {
                         return Self::error_reply(
                             command,
                             &session,
                             "Cannot find context with specified id",
                         );
+                    }
+                    if let Some(reply) = self.next_call_result.take() {
+                        return replay::answer(command, reply);
                     }
                     return replay::answer(
                         command,
@@ -1024,6 +1056,112 @@ fn isolated_evaluate_recovers_from_stale_walker_handle_and_reuses_reinstalled() 
     });
 }
 
+/// Guard bundle evaluation runs once per document via `Runtime.evaluate`
+/// (`returnByValue: false`), subsequent checks invoke it by `objectId` with
+/// zero `C3.script_sends`, and after a cross-document `Page.frameNavigated`
+/// it is evaluated exactly once more without enabling `Runtime` (ADR 0140's
+/// C3, #1893).
+#[test]
+fn guard_bundle_evaluates_once_per_document_and_once_more_after_navigation() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        let installer = "(() => ({ check(a) { return a; } }))()";
+        let stub = "function(arg){return this.check(arg)}";
+
+        let first: Option<Value> = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard(
+                installer,
+                stub,
+                &json!({ "action": "attached" }),
+                "locator.wait_for",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("first guard call");
+        let second: Option<Value> = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard(
+                installer,
+                stub,
+                &json!({ "action": "attached" }),
+                "locator.wait_for",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("second guard call reuses bundle");
+
+        assert_eq!(first, Some(json!({ "value": 1 })));
+        assert_eq!(second, Some(json!({ "value": 1 })));
+        assert_eq!(browser.guard_installs.len(), 1);
+        assert_eq!(cdp.work().read(Row::ActionScriptSends), 0);
+        assert!(!browser.runtime_enabled);
+
+        // Cross-document navigation drops the guard world and its handle.
+        let nav = frame_navigated(replay::SESSION, replay::FRAME, "http://192.0.2.1/next");
+        played.send(&[nav]).await;
+        drive(
+            &mut played,
+            &mut connection,
+            driver.after_events(async {}),
+            &mut browser,
+        )
+        .await;
+
+        let third: Option<Value> = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard(
+                installer,
+                stub,
+                &json!({ "action": "attached" }),
+                "locator.wait_for",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("first guard call in next document");
+        let fourth: Option<Value> = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard(
+                installer,
+                stub,
+                &json!({ "action": "attached" }),
+                "locator.wait_for",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("second guard call in next document");
+
+        assert_eq!(third, Some(json!({ "value": 2 })));
+        assert_eq!(fourth, Some(json!({ "value": 2 })));
+        assert_eq!(browser.guard_installs.len(), 2);
+        assert_eq!(cdp.work().read(Row::ActionScriptSends), 0);
+        assert_eq!(
+            browser
+                .handle_calls
+                .iter()
+                .map(|(_, handle, _)| handle.as_str())
+                .collect::<Vec<_>>(),
+            vec!["guard-1", "guard-1", "guard-2", "guard-2"]
+        );
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
 /// Typed page reads (`in_frame_typed`, `in_page_typed`, `in_page_if_readable`)
 /// decode `result.value` straight from the CDP frame's bytes into the caller's
 /// type with one encode and one decode per CDP command, turning type
@@ -1128,7 +1266,7 @@ fn exception_reply(id: i64, text: &str, value_type: &str, value: &Value) -> Valu
 /// (`Promise.reject({ code: 42 })`) arrive with BOTH `result.value` and
 /// `exceptionDetails`. Typed calls inspect `exceptionDetails` before decoding
 /// `result.value` into `R`, so `in_frame_typed` answers `Ok(None)` and
-/// `Turn::call_if_readable` / `Turn::call_typed` / `PageDriver::call_in_typed`
+/// `Turn::call_if_readable` / `Turn::call_guard` / `PageDriver::call_in_typed`
 /// surface the `Thrown` error text instead of `Failure::Unreadable`.
 #[test]
 fn typed_reads_preserve_thrown_exceptions_for_primitives_and_rejected_promises() {
@@ -1205,11 +1343,16 @@ fn typed_reads_preserve_thrown_exceptions_for_primitives_and_rejected_promises()
         let err = drive(
             &mut played,
             &mut connection,
-            turn.call_typed::<_, i64>("function(){throw 'boom';}", &()),
+            turn.call_guard::<_, i64>(
+                "(() => ({ check() { throw 'boom'; } }))()",
+                "function(arg){return this.check(arg)}",
+                &(),
+                false,
+            ),
             &mut browser,
         )
         .await
-        .expect_err("call_typed preserves thrown primitive text");
+        .expect_err("call_guard preserves thrown primitive text");
         assert_failed_with(err, "Uncaught boom");
 
         browser.next_call_result = Some(rejected_promise());

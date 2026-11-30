@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Early CrossCompile guard step for the T1 (quick) and full gate forms (ADR
+# 0135; spec #4185, issue 4195): compiles every workspace test binary
+# (including all `tests/it/` integration test binaries) without executing tests,
+# checks all benchmark targets, and runs `cargo check` for the Linux musl and
+# Windows targets so cross-platform and integration-test compile errors can
+# never merge silently onto `main`.
+#
+# Set GOODFETCH_CROSS_COMPILE_DIRECT=1 to invoke `cargo check --target ...`
+# directly on the host without `ci/musl/cargo` or the `goodfetch-windows`
+# container (used for pure-Rust fixture workspaces and hosts without containers).
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+workspace=$PWD
+
+locked=()
+if [[ -f "$workspace/Cargo.lock" ]]; then
+  locked=(--locked)
+fi
+
+status=0
+failed=()
+
+run_subcheck() {
+  local name=$1 phase=$2 t0 rc=0 elapsed
+  shift 2
+  t0=$(date -u +%s)
+  echo "== cross-compile[$name]: $*"
+  "$@" || rc=$?
+  elapsed=$(($(date -u +%s) - t0))
+  if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
+    printf 'phase\t%s\t%s\t%s\n' "$phase" "$elapsed" "$rc" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+  fi
+  if [[ $rc -ne 0 ]]; then
+    failed+=("$name")
+    status=1
+  fi
+}
+
+# 1. Check all workspace targets on host first (attributed to compile_seconds),
+#    then build and link all workspace test binaries including tests/it/
+#    without executing them (attributed to link_seconds).
+run_subcheck host-check compile cargo check "${locked[@]}" --workspace --all-targets
+run_subcheck host-tests link cargo test "${locked[@]}" --no-run --workspace
+
+# 2. Check all workspace benchmark targets.
+run_subcheck benches compile cargo check "${locked[@]}" --workspace --benches
+
+# 3. Check Linux musl target (x86_64-unknown-linux-musl).
+musl_target=${GOODFETCH_CROSS_COMPILE_MUSL_TARGET:-x86_64-unknown-linux-musl}
+use_musl_zig=0
+if [[ -z "${GOODFETCH_CROSS_COMPILE_DIRECT:-}" && -x "$here/musl/cargo" && -f "$here/musl/toolchain.sh" ]]; then
+  # shellcheck source=ci/musl/toolchain.sh
+  source "$here/musl/toolchain.sh"
+  if [[ -x "${musl_toolchain:-}/bin/cargo-zigbuild" && -x "${musl_toolchain:-}/zig/zig" ]]; then
+    use_musl_zig=1
+  fi
+fi
+
+if [[ $use_musl_zig -eq 1 ]]; then
+  run_subcheck linux-musl compile "$here/musl/cargo" check "${locked[@]}" \
+    --target "$musl_target" --workspace --all-targets
+else
+  run_subcheck linux-musl compile cargo check "${locked[@]}" \
+    --target "$musl_target" --workspace --all-targets
+fi
+
+# 4. Check Windows target (x86_64-pc-windows-msvc, or x86_64-pc-windows-gnu).
+win_target=${GOODFETCH_CROSS_COMPILE_WINDOWS_TARGET:-x86_64-pc-windows-msvc}
+use_win_container=0
+if [[ -z "${GOODFETCH_CROSS_COMPILE_DIRECT:-}" && "$(uname -s)" == Linux && -f "$here/windows/Containerfile" ]]; then
+  # shellcheck source=ci/container.sh
+  source "$here/container.sh"
+  engine=$(container_engine || true)
+  if [[ -n "$engine" ]]; then
+    win_image="goodfetch-windows:$(shasum -a 256 "$here/windows/Containerfile" | cut -c1-16)"
+    if "$engine" image inspect "$win_image" >/dev/null 2>&1 \
+      || "$engine" image inspect "localhost/$win_image" >/dev/null 2>&1; then
+      use_win_container=1
+    fi
+  fi
+fi
+
+if [[ $use_win_container -eq 1 ]]; then
+  win_build="${CARGO_TARGET_DIR:-$workspace/target}/windows-check"
+  win_cache="${GOODFETCH_XWIN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/goodfetch/xwin}"
+  win_cache_real=$(readlink -f "$win_cache" 2>/dev/null || echo "$win_cache")
+  mkdir -p "$win_build" "$win_cache_real"
+  win_mounts=(
+    --volume "$workspace:$workspace"
+    --volume "$win_build:/var/tmp/target"
+    --volume "$win_cache_real:/root/.cache/cargo-xwin"
+    --volume goodfetch-windows-cargo:/usr/local/cargo/registry
+  )
+  if [[ "$here" != "$workspace"/* ]]; then
+    win_mounts+=(--volume "$here:$here:ro")
+  fi
+  if git -C "$workspace" rev-parse --git-common-dir >/dev/null 2>&1; then
+    common=$(git -C "$workspace" rev-parse --path-format=absolute --git-common-dir)
+    [[ "$common" == "$workspace"/* ]] || win_mounts+=(--volume "$common:$common")
+  fi
+  win_env=(
+    --env GIT_CONFIG_COUNT=1
+    --env GIT_CONFIG_KEY_0=safe.directory
+    --env "GIT_CONFIG_VALUE_0=*"
+    --env CARGO_TARGET_DIR=/var/tmp/target
+    --env CARGO_INCREMENTAL=0
+  )
+  [[ -z "${CARGO_BUILD_JOBS:-}" ]] || win_env+=(--env "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
+  run_subcheck windows compile "$engine" run --rm --init --platform linux/amd64 \
+    "${win_mounts[@]}" --workdir "$workspace" "${win_env[@]}" "$win_image" \
+    bash -euo pipefail -c \
+    "source \"$here/windows/xwin-env.sh\"; eval \"\$(cargo xwin env --target $win_target)\"; cargo check ${locked[*]} --target $win_target --workspace --all-targets"
+else
+  run_subcheck windows compile cargo check "${locked[@]}" \
+    --target "$win_target" --workspace --all-targets
+fi
+
+if [[ $status -ne 0 ]]; then
+  echo "error: cross-compile failed in: ${failed[*]}" >&2
+  exit "$status"
+fi
+echo "cross-compile: host-check, host-tests, benches, linux-musl ($musl_target), and windows ($win_target) passed."

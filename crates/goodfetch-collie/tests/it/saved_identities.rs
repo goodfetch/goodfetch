@@ -14,13 +14,17 @@
     reason = "synchronous CLI integration test reads and writes its temp files directly"
 )]
 
-use goodfetch_test_support::{
-    Canaries, Output, ProvingGround, SecretKind, TestEnv, browser_cache, cli,
-};
-use serde_json::{Value, json};
+#[cfg(unix)]
+use goodfetch_test_support::{Canaries, Output, ProvingGround, SecretKind, browser_cache};
+use goodfetch_test_support::{TestEnv, cli};
+use serde_json::Value;
+#[cfg(unix)]
+use serde_json::json;
 
 use crate::COLLIE;
+#[cfg(unix)]
 use crate::page::started_with;
+#[cfg(unix)]
 use crate::sessions::{page_in, session_of};
 
 const SEED: u64 = 736;

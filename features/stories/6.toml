@@ -965,6 +965,15 @@ status = "active"
 product = "foxhound"
 
 [[story]]
+id = 249
+title = "As a user, I want Politeness unchanged under a Response recording (no slot, delay or backoff) and robots.txt read from the recording, so that offline tests run at full speed (ADR 0105)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
 id = 250
 title = "As a crawl developer, I want the pool to score each Session on its successes and blocks, rotate requests across Sessions, and retire one past `session.pool.max_error_score`, `session.pool.max_uses` or `session.pool.max_age`, so that a crawl keeps healthy identities (CO-12, ADRs 0006 and 0035; the keys **(shape)**)."
 milestone = "M1 Core"

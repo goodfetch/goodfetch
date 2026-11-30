@@ -87,6 +87,9 @@ pub(crate) type Staged<T> = Option<Result<T, CallError>>;
 pub(crate) enum HopAsk {
     /// Where the hop leads its request.
     Check,
+    /// Where a route or Hook rewrite leads its request (scope and domain
+    /// policy only, no duplicate check).
+    Rewrite,
     /// That its chain ended on it.
     Reached,
 }
@@ -472,7 +475,7 @@ impl Asking {
     /// trip. The fetch tier's own error: `Closed` once the loop ended.
     async fn hop(&self, hop: ChainHop, asks: HopAsk) -> Result<Hop, RunStateError> {
         self.work.count(match asks {
-            HopAsk::Check => Row::HopRoundTrips,
+            HopAsk::Check | HopAsk::Rewrite => Row::HopRoundTrips,
             HopAsk::Reached => Row::HopEndRoundTrips,
         });
         self.staged(|answer| Ask::Hop { hop, asks, answer })
@@ -667,6 +670,10 @@ impl Asking {
 impl HopChecks for Asking {
     fn check(&self, hop: ChainHop) -> HopAnswer<'_> {
         Box::pin(self.hop(hop, HopAsk::Check))
+    }
+
+    fn rewrite(&self, hop: ChainHop) -> HopAnswer<'_> {
+        Box::pin(self.hop(hop, HopAsk::Rewrite))
     }
 
     fn reached(&self, hop: ChainHop) -> HopAnswer<'_> {

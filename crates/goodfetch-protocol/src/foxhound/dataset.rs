@@ -7,14 +7,9 @@
 //! its Client's credits, so a reader never slows the crawl; and the Error
 //! codes of a declaration or a Record that does not hold. Foxhound's own.
 
-use crate::point_in_time::PointInTime;
-use std::borrow::Cow;
-use std::time::SystemTime;
-
+use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
-use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::catalog::{
@@ -22,7 +17,7 @@ use crate::catalog::{
     OperationKind, ProtocolVersion, Reach, Setting, Stability, ValueKind, ValueShape, schema_of,
 };
 use crate::foxhound::dataset_view::DATASET_PAGE;
-use crate::foxhound::provenance::RecordProvenance;
+pub use crate::foxhound::record::{DatasetRecord, RecordData};
 use crate::jsonrpc::RequestId;
 use crate::run::RunId;
 
@@ -73,76 +68,6 @@ pub struct CrawlRequestPushParams {
     pub records: Vec<RecordData>,
 }
 
-/// A pushed Record's data: the JSON text its program wrote, read where it
-/// came, so its fields keep the order the program wrote them in, the
-/// columns' order of a table Export, which a parsed [`Value`] sorts
-/// (issue 2394). Its schema is any JSON value's.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RecordData(Box<RawValue>);
-
-impl RecordData {
-    /// `record` written as JSON, its fields in the order it writes them.
-    ///
-    /// # Errors
-    ///
-    /// When `record` does not write as JSON.
-    pub fn of<T: Serialize + ?Sized>(record: &T) -> Result<Self, serde_json::Error> {
-        serde_json::value::to_raw_value(record).map(Self)
-    }
-
-    /// Its JSON text, as the program wrote it.
-    #[must_use]
-    pub fn json(&self) -> &str {
-        self.0.get()
-    }
-
-    /// Its JSON text, as a borrowed raw value.
-    #[must_use]
-    pub fn raw(&self) -> &RawValue {
-        &self.0
-    }
-
-    /// It, read as a [`Value`], whose objects sort their fields.
-    #[must_use]
-    pub fn value(&self) -> Value {
-        let mut deserializer = serde_json::Deserializer::from_str(self.json());
-        // Its depth is bounded where it was made: a frame's by framing's,
-        // a code-free page's by its structured data's, past `serde_json`'s
-        // own limit (issue 2394).
-        deserializer.disable_recursion_limit();
-        Value::deserialize(&mut deserializer)
-            .expect("invariant: a raw JSON value reads as a JSON value")
-    }
-}
-
-/// Two are equal when their JSON texts are.
-impl PartialEq for RecordData {
-    fn eq(&self, other: &Self) -> bool {
-        self.json() == other.json()
-    }
-}
-
-impl Eq for RecordData {}
-
-impl JsonSchema for RecordData {
-    fn inline_schema() -> bool {
-        Value::inline_schema()
-    }
-
-    fn schema_name() -> Cow<'static, str> {
-        Value::schema_name()
-    }
-
-    fn schema_id() -> Cow<'static, str> {
-        Value::schema_id()
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        Value::json_schema(generator)
-    }
-}
-
 /// What `crawl_request.push` answers once every Record is staged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CrawlRequestPushed {}
@@ -150,7 +75,7 @@ pub struct CrawlRequestPushed {}
 /// `crawl_request.push`.
 pub const CRAWL_REQUEST_PUSH: Operation = Operation {
     name: "crawl_request.push",
-    description: "Pushes one Record or several, in one message, into a Dataset the crawl declares from inside a handler's attempt, a handler context's `push`, and answers once they are staged: they commit once with the attempt's other outputs when the handler returns, and are discarded with them when the attempt ends any other way. Each Record is checked first. A push of no Record fails with `invalid_params`. A Dataset the crawl does not declare fails with `dataset_unknown`, and none of the Records is staged. A Record that is no JSON object, fails its Dataset's JSON Schema or lacks one of its key's fields is not staged: its rejection is staged instead, entering the Dataset's rejection table (`run.rejected_records`) if the attempt commits, while the Records that hold are staged and the attempt keeps what it staged before; the call then fails with `record_invalid`, naming each such Record by its position in the list and each of its issues by its path. An attempt that already ended fails with `attempt_ended`.",
+    description: "Pushes one Record or several, in one message, into a Dataset the crawl declares from inside a handler's attempt, a handler context's `push`, and answers once they are staged: they commit once with the attempt's other outputs when the handler returns, and are discarded with them when the attempt ends any other way. Each Record is checked first. A push of no Record fails with `invalid_params`. A Dataset the crawl does not declare fails with `dataset_unknown`, and none of the Records is staged. A Record that is no JSON object, has a top-level field whose name starts with `#` (reserved for the engine), fails its Dataset's JSON Schema or lacks one of its key's fields is not staged: its rejection is staged instead, entering the Dataset's rejection table (`run.rejected_records`) if the attempt commits, while the Records that hold are staged and the attempt keeps what it staged before; the call then fails with `record_invalid`, naming each such Record by its position in the list and each of its issues by its path. An attempt that already ended fails with `attempt_ended`.",
     class: OperationClass::IdempotentWrite,
     kind: OperationKind::RoundTrip,
     reach: Reach::SdkOnly,
@@ -197,30 +122,6 @@ pub struct RunRecordsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub wall: Option<bool>,
-}
-
-/// One committed Record of a Dataset, as a reader reads it (ADR 0103).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct DatasetRecord {
-    /// Its number in its Dataset, from 1, in commit order, with no gaps.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub number: u64,
-    /// The Record, as JSON; the program's schema parses it.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub value: Value,
-    /// The ID of the crawl request whose attempt committed it.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub request_id: String,
-    /// That crawl request's URL.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub url: String,
-    /// When it was committed.
-    #[serde(with = "crate::point_in_time")]
-    #[schemars(with = "PointInTime", extend("arrived_in" = "0.1"))]
-    pub committed_at: SystemTime,
-    /// How it was obtained (ADR 0123's Provenance of a Record).
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub provenance: RecordProvenance,
 }
 
 /// What `$/record` carries: the next Record a `run.records` call reads.
@@ -314,7 +215,7 @@ pub const DATASET_KEY_INVALID: ErrorCodeDefinition = ErrorCodeDefinition {
 /// A Record that does not hold for its Dataset (ADRs 0082 and 0103).
 pub const RECORD_INVALID: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "record_invalid",
-    description: "A Record is no JSON object, fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, or the first such Record by its position among those of the handler's answer, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way.",
+    description: "A Record is no JSON object, has a top-level field whose name starts with `#` (reserved for the engine), fails its Dataset's JSON Schema, or lacks a field of its Dataset's key, so it was not staged. The details name the Dataset and each such Record by its position, from 0, among the Records pushed together, or the first such Record by its position among those of the handler's answer, with each of its issues by its path, a JSON Pointer into the Record. An SDK reading `run.records` raises it too when its native parser rejects a Record the engine committed, naming that Record by its `number` and ending the read. Caught in the handler, the attempt keeps its other outputs; escaping it, the request ends `failed` and is not retried, since the same Record fails the same way.",
     group: ErrorGroup::Program,
     retryable: false,
     exit_code: None,

@@ -130,7 +130,7 @@ pub(super) struct Routes {
     handler: Handler,
     answers: BTreeMap<i64, Value>,
     /// The params of each `route.handle` request, in arrival order.
-    pub(super) handled: Vec<Value>,
+    handled: Vec<Value>,
     /// The calls the handler made, in order: their method and id.
     made: Vec<(&'static str, i64)>,
     /// The `route.fetch` calls awaiting their answer, by their id.
@@ -192,18 +192,37 @@ impl Routes {
         }
     }
 
-    /// Serves every `route.handle` request that comes until `holds` is
-    /// true of what the harness served and called.
-    fn until(
-        &mut self,
-        connection: &mut Connection,
-        holds: impl Fn(&Self) -> bool,
-    ) -> Result<(), Gone> {
-        while !holds(self) {
+    /// Serves every `route.handle` request that comes until the handler has
+    /// made at least one `route.*` call.
+    fn until_handler_calls(&mut self, connection: &mut Connection) -> Result<(), Gone> {
+        while self.made.is_empty() {
             let message = connection.next_within(BROWSER_DEADLINE)?;
             self.take(connection, message)?;
         }
         Ok(())
+    }
+
+    /// How many `route.handle` requests the harness served so far.
+    pub(super) fn handled_count(&self) -> usize {
+        self.handled.len()
+    }
+
+    /// The `index`th `route.handle` request's params, if that many arrived.
+    fn handled_at(&self, index: usize) -> Option<&Value> {
+        self.handled.get(index)
+    }
+
+    /// The subscription IDs of each `route.handle` request served, in order.
+    fn asked_ids(&self) -> Vec<Value> {
+        self.handled
+            .iter()
+            .map(|params| params["id"].clone())
+            .collect()
+    }
+
+    /// Whether the harness has already received an answer for request `id`.
+    fn is_answered(&self, id: i64) -> bool {
+        self.answers.contains_key(&id)
     }
 
     /// The answers to the calls the handler made, in order, each read once
@@ -370,7 +389,10 @@ fn unanswered(connection: &mut Connection, site: &Site, checks: &mut Checks) -> 
     answered(&answer, "the routed `goto`", &url, 200, checks);
     checks.check(
         "the route's handler was asked about the document's request",
-        routes.handled.len() == 1 && routes.handled[0]["request"]["url"] == json!(url),
+        routes.handled_count() == 1
+            && routes
+                .handled_at(0)
+                .is_some_and(|params| params["request"]["url"] == json!(url)),
     );
     checks.check(
         "the Proving ground received the request once",
@@ -432,7 +454,7 @@ fn handler_fails(
     answered(&again, "the next `goto`", &url, 200, checks);
     checks.check(
         "the removed route's handler is asked nothing more",
-        routes.handled.len() == 1,
+        routes.handled_count() == 1,
     );
     checks.check(
         "the next request reached the Proving ground",
@@ -550,18 +572,14 @@ fn order(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Resul
         200,
         checks,
     );
-    let asked: Vec<Value> = routes
-        .handled
-        .iter()
-        .map(|params| params["id"].clone())
-        .collect();
+    let asked = routes.asked_ids();
     checks.check(
         "the later page route is asked first, then the earlier, then the Session's",
         asked == [json!(later), json!(earlier), json!(session)],
     );
     checks.check(
         "a route after a `fallback` sees the request with its overrides",
-        routes.handled.get(1).is_some_and(|params| {
+        routes.handled_at(1).is_some_and(|params| {
             params["request"]["headers"]["x-goodfetch-route"] == json!("later")
         }),
     );
@@ -570,7 +588,7 @@ fn order(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Resul
         "the Proving ground received the request once, with the override",
         reached.len() == 1 && sends_header(&reached[0], "x-goodfetch-route", "later"),
     );
-    let before = routes.handled.len();
+    let before = routes.handled_count();
     let won = goto(&mut routes, connection, &page, &wins)?;
     answered(
         &won,
@@ -581,7 +599,7 @@ fn order(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Resul
     );
     checks.check(
         "once the later route answers, no other route is asked",
-        routes.handled.len() == before + 1,
+        routes.handled_count() == before + 1,
     );
     checks.check(
         "the fulfilled request never reached the Proving ground",
@@ -833,7 +851,7 @@ fn cookies_come_last(
     );
     checks.check(
         "the route sees no cookie on the request",
-        routes.handled.get(1).is_some_and(|params| {
+        routes.handled_at(1).is_some_and(|params| {
             params["request"]["headers"]
                 .as_object()
                 .is_some_and(|headers| {
@@ -957,7 +975,7 @@ fn cache_kept(connection: &mut Connection, site: &Site, checks: &mut Checks) -> 
         "with a route, the second load came from the browser's cache too",
         received(site, "scope.test", target_of(&with_route)) == 1,
     );
-    checks.check("the route saw both loads", routes.handled.len() == 2);
+    checks.check("the route saw both loads", routes.handled_count() == 2);
     finish_run(connection, run_id)
 }
 
@@ -1013,18 +1031,14 @@ fn sibling_closed(
         200,
         checks,
     );
-    let asked: Vec<Value> = routes
-        .handled
-        .iter()
-        .map(|params| params["id"].clone())
-        .collect();
+    let asked = routes.asked_ids();
     checks.check(
         "the Session route answers the other page's request, and one armed after the close the next",
         asked == [json!(session), json!(armed_after)],
     );
     checks.check(
         "neither Session route's subscription ended",
-        !routes.answers.contains_key(&session) && !routes.answers.contains_key(&armed_after),
+        !routes.is_answered(session) && !routes.is_answered(armed_after),
     );
     checks.check(
         "the fulfilled requests never reached the Proving ground",
@@ -1061,7 +1075,7 @@ fn fetch_page_closed(
         PAGE_GOTO.name,
         &json!({ "page_id": page.page_id, "url": url }),
     )?;
-    routes.until(connection, |routes| !routes.made.is_empty())?;
+    routes.until_handler_calls(connection)?;
     let closed = routes.call(
         connection,
         PAGE_CLOSE.name,
@@ -1159,7 +1173,7 @@ fn post_data(connection: &mut Connection, site: &Site, checks: &mut Checks) -> R
     );
     checks.check(
         "the route sees the posted body in Base64",
-        routes.handled.first().is_some_and(|params| {
+        routes.handled_at(0).is_some_and(|params| {
             params["request"]["method"] == json!("POST")
                 && params["request"]["post_data"] == json!(base64("a=1&b=2"))
         }),

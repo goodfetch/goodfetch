@@ -308,7 +308,10 @@ fn escalation_opens_a_new_session_when_the_pool_is_full() {
     let replacement = browser(&mut pool, &settings);
 
     assert_eq!(
-        (replacement.id.0.as_str(), pool.closable().len()),
+        (
+            replacement.id.0.as_str(),
+            pool.drain_notices().closable.len()
+        ),
         ("session-4", 2)
     );
 }

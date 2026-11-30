@@ -76,8 +76,9 @@ pub(crate) struct Exported<'a> {
 }
 
 impl Exported<'_> {
-    /// Its value's JSON text with its Wall marker as a `#wall` field, which
-    /// replaces any of its own; as committed where it has none.
+    /// Its value's JSON text with its Wall marker as a `#wall` field
+    /// (top-level fields starting with `#` are reserved for the engine and
+    /// refused at push); as committed where it has none.
     #[must_use]
     pub(crate) fn marked(&self) -> Cow<'_, str> {
         let Some(wall) = self.wall else {
@@ -377,18 +378,11 @@ impl ExportEncoder {
                 record: options.xml_record.clone(),
             }),
             ExportFormat::Parquet => Writer::Columnar(Box::new(Columnar::new(
-                columns.names(),
-                columns.kinds(),
+                &columns,
                 Some(options.parquet_codec),
             ))),
-            ExportFormat::ArrowIpc => Writer::Columnar(Box::new(Columnar::new(
-                columns.names(),
-                columns.kinds(),
-                None,
-            ))),
-            ExportFormat::Avro => {
-                Writer::Avro(Avro::new(&options.title, columns.names(), columns.kinds()))
-            }
+            ExportFormat::ArrowIpc => Writer::Columnar(Box::new(Columnar::new(&columns, None))),
+            ExportFormat::Avro => Writer::Avro(Avro::new(&options.title, &columns)),
             ExportFormat::Rss => feed(Flavor::Rss),
             ExportFormat::Atom => feed(Flavor::Atom),
         };

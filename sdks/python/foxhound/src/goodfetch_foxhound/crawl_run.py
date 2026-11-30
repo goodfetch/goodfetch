@@ -997,9 +997,7 @@ class AsyncCrawlRun(AsyncRun):
             crawl_request_id=lease.crawl_request_id, lease_epoch=lease.lease_epoch
         )
         if not isinstance(crawl, Crawl):
-            page = (
-                None if page_id is None else self._page_of(page_id, request.session.id)
-            )
+            page = self._page_of(page_id, request.session.id)
             operations = AsyncFoxhoundOperations(self._host)
             store = self._attempt_key_value_store(lease.key_value_store_attempt())
             run = AsyncAttemptRun(self.id, store, _AttemptReads(self, seed_attempt))
@@ -1012,9 +1010,7 @@ class AsyncCrawlRun(AsyncRun):
         if threaded is None:
             message = "invariant: a sync crawl's Run has its `CrawlRun`"
             raise RuntimeError(message)
-        sync_page = (
-            None if page_id is None else threaded.page_of(page_id, request.session.id)
-        )
+        sync_page = threaded.page_of(page_id, request.session.id)
         sync_run = AttemptRun(
             self.id,
             threaded.key_value_store(lease.key_value_store_attempt()),

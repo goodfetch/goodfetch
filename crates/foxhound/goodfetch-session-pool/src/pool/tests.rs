@@ -880,12 +880,16 @@ fn a_retired_session_closes_once_no_attempt_holds_it() {
         &ONE,
         start(),
     );
-    let while_held = pool.closable();
+    let while_held = pool.drain_notices().closable;
 
     pool.settle(&also, "shop.test", Effect::Success, &ONE, start());
 
     assert_eq!(
-        (while_held, pool.closable(), pool.closable()),
+        (
+            while_held,
+            pool.drain_notices().closable,
+            pool.drain_notices().closable,
+        ),
         (
             Vec::new(),
             vec![SessionId("session-1".to_owned())],
@@ -1050,7 +1054,7 @@ fn a_replacement_after_a_block_takes_an_address_outside_every_block_blocked_on_i
     ];
 
     assert_eq!(
-        (addresses, pool.rotated_within_block()),
+        (addresses, pool.drain_notices().rotated),
         (
             [
                 [127, 0, 0, 2],
@@ -1079,7 +1083,7 @@ fn with_every_block_blocked_a_replacement_rotates_within_a_block_and_says_so() {
     ];
 
     assert_eq!(
-        (addresses, pool.rotated_within_block()),
+        (addresses, pool.drain_notices().rotated),
         (
             [[127, 0, 0, 2], [127, 0, 0, 4], [127, 0, 0, 2]],
             vec![Rotated {
@@ -1105,7 +1109,7 @@ fn with_a_proxy_the_replacement_keeps_the_retired_sessions_address() {
     ];
 
     assert_eq!(
-        (addresses, pool.rotated_within_block()),
+        (addresses, pool.drain_notices().rotated),
         ([[127, 0, 0, 2], [127, 0, 0, 2], [127, 0, 0, 4]], Vec::new())
     );
 }
@@ -1720,16 +1724,16 @@ fn raw_cdp_attach_reservation_excludes_session_and_retires_permanently_on_grant(
     // Granting retires `session-1` permanently while keeping it reserved until finish.
     pool.grant_raw_cdp_attach(&s1.id);
     assert!(
-        pool.closable().is_empty(),
+        pool.drain_notices().closable.is_empty(),
         "cannot close while serving + reserved"
     );
     pool.settle(&s1, "a.test", Effect::Success, &settings, t0);
     assert!(
-        pool.closable().is_empty(),
+        pool.drain_notices().closable.is_empty(),
         "cannot close while still reserved"
     );
     pool.finish_raw_cdp_attach(&s1.id);
-    assert_eq!(pool.closable(), vec![s1.id.clone()]);
+    assert_eq!(pool.drain_notices().closable, vec![s1.id.clone()]);
 
     // Subsequent draw never gets `session-1` again.
     let s3 = pool.drawn(&PoolKey::Run, "a.test", SendsFrom::Browser, &settings, t0);

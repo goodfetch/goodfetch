@@ -336,12 +336,8 @@ fn two_fills_at_once_take_turns_while_reads_answer_beside_them() {
         .iter()
         .partition(|command| command["params"]["functionDeclaration"] == READ_FIELDS);
     assert_eq!(read.len(), READS, "{meanwhile:#?}");
-    // Each read still makes its world first: Exception X10, until #3237.
-    assert!(
-        worlds
-            .iter()
-            .all(|command| command["method"] == "Page.createIsolatedWorld"),
-        "{meanwhile:#?}"
-    );
+    // Reads reuse the document's kept guard world (#3237): no extra
+    // `Page.createIsolatedWorld` is sent while the reads run.
+    assert!(worlds.is_empty(), "{meanwhile:#?}");
     assert_eq!(inputs(&heard), ["insertText one", "insertText two"]);
 }

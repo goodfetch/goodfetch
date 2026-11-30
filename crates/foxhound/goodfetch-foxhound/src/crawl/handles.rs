@@ -183,6 +183,7 @@ impl Seed {
                     forefront: false,
                     method: HttpMethod::default(),
                     headers: std::collections::BTreeMap::new(),
+                    secret_headers: std::collections::BTreeMap::new(),
                     body: None,
                     key: None,
                 },
@@ -207,6 +208,7 @@ impl Seed {
                 forefront: false,
                 method: HttpMethod::default(),
                 headers: std::collections::BTreeMap::new(),
+                secret_headers: std::collections::BTreeMap::new(),
                 body: None,
                 key: None,
             }),
@@ -346,6 +348,24 @@ impl Seed {
         let value = value.into();
         self.with_request("headers", |request| {
             request.headers.insert(name, value);
+        })
+    }
+
+    /// The seed, sent with the Secret-placeholder request header `name`
+    /// (ADRs 0092 and 0104): resolved last at interception step 7, checked
+    /// against each hop's URL, and never exposed to Hooks, routes, logs or a
+    /// program's Fetch backend. `Authorization` is allowed only as a Secret
+    /// placeholder value, optionally after an auth scheme such as `Bearer `,
+    /// and is dropped at every cross-origin hop (ADR 0118).
+    #[must_use]
+    pub fn secret_header(
+        self,
+        name: impl Into<String>,
+        value: goodfetch_protocol::page::request::SecretHeader,
+    ) -> Self {
+        let name = name.into();
+        self.with_request("secret_headers", |request| {
+            request.secret_headers.insert(name, value);
         })
     }
 

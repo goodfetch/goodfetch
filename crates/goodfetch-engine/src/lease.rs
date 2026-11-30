@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_protocol::effect::EffectAttempt;
+use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::lend::{AttachCutReason, AttachEndReason};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -140,6 +141,16 @@ pub trait LeaseCheck: Debug + Send + Sync {
     /// enclosing handler's clock pauses until the answer is dropped. A lease
     /// with nothing to renew answers [`PermitWait::none`].
     fn pause_wait(&self) -> PermitWait {
+        PermitWait::none()
+    }
+
+    /// Names that a call under this lease is waiting for the Resource
+    /// governor's admission for `kind`, without renewing the lease (ADR 0040):
+    /// the Run's live progress shows `waiting_for_admission` until dropped,
+    /// and if the lease expires during the wait, `handler_lost`'s details name
+    /// the governor wait.
+    fn admission_wait(&self, kind: WorkKind) -> PermitWait {
+        let _ = kind;
         PermitWait::none()
     }
 

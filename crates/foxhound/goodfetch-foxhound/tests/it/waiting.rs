@@ -274,8 +274,8 @@ mod replacement_session_wait {
     use goodfetch_page::blocks::Block;
     use goodfetch_page::document_request::{DocumentRequest, Unread};
     use goodfetch_page::page_value::{
-        BrowserPages, EngineFetch, EngineFetched, FetchedBody, Opening, OwnFetch, PageValue,
-        ServedFormatsAhead,
+        BrowserPages, CosmeticSelectors, EngineFetch, EngineFetched, FetchedBody, Opening,
+        OwnFetch, PageValue, ServedFormatsAhead,
     };
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::{ProductVersion, Surface};
@@ -413,6 +413,7 @@ mod replacement_session_wait {
             _page_id: &'a PageId,
             _function: &'static str,
             _argument: Value,
+            _cosmetic: CosmeticSelectors,
             _operation: &'static str,
         ) -> Opening<'a, Result<Option<Value>, CallError>> {
             Box::pin(async { Ok(None) })

@@ -6,7 +6,6 @@
 //! one call's formats read from one serialization of a page that changes
 //! while it is read.
 
-use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::page::waits::PAGE_WAIT_FOR_FUNCTION;
 use goodfetch_protocol::page::{PAGE_FORMATS, PageFormats, PageId};
 use goodfetch_protocol::result_document::OracleOutcome;
@@ -16,7 +15,6 @@ use super::super::navigation::answered;
 use super::super::{Checks, Site, clean_up, finish_run, new_page, start_run};
 use super::{formats, goto, origin_of, task_pages};
 use crate::protocol::connection::{Connection, Gone};
-use crate::proving_ground::Submission;
 
 /// The task whose pages and oracle judge the references and tables.
 const TASK: &str = "extraction/9";
@@ -153,13 +151,7 @@ fn references_and_tables_match_the_oracle(
                 "tables": read.tables,
             }));
         }
-        let task =
-            TaskId::try_from(TASK.to_owned()).expect("invariant: the reference task's ID is one");
-        let answer = site.proving_ground.judge(&Submission {
-            task: &task,
-            status: "success",
-            records: &records,
-        });
+        let answer = site.judge(TASK, "success", &records);
         checks.check(
             format!(
                 "the oracle verifies every format of every page ({:?})",

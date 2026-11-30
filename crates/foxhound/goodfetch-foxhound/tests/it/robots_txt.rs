@@ -858,6 +858,110 @@ fn a_crawl_that_paces_nothing_records_a_crawl_delay_for_the_runs_that_share_it()
     );
 }
 
+/// The named host whose `/robots.txt` redirects six times, past RFC 9309's
+/// five-redirect limit.
+const REDIRECTING_ROBOTS_HOST: &str = "redirecting-robots.access-policy.test";
+
+/// The named host whose `/robots.txt` redirects five times, reaching a
+/// `Disallow: /private/` file within RFC 9309's limit.
+const FIVE_REDIRECTS_ROBOTS_HOST: &str = "five-redirects-robots.access-policy.test";
+
+/// A host whose `/robots.txt` still answers a redirect after its fifth has
+/// no rules (unavailable, not unreachable): its pages are fetched, and the
+/// Run's Provenance names the redirect limit (RFC 9309 §2.3.1.2; ADR 0086).
+///
+/// Covers: story:6-239, setting:site_preferences.respect_robots_txt
+#[test]
+fn a_robots_txt_still_redirecting_after_five_redirects_is_unavailable_and_recorded() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+
+    let crawled = crawl_seeds(
+        &env,
+        &proving_ground,
+        "redirect-limit",
+        &[
+            (REDIRECTING_ROBOTS_HOST, "/catalog/1"),
+            (REDIRECTING_ROBOTS_HOST, "/catalog/2"),
+        ],
+        &json!({ "politeness": { "domain": { "delay": 0 } } }),
+        &|_| Vec::new(),
+    );
+    let mut outcomes = crawled.outcomes;
+    outcomes.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut handled = crawled.handled;
+    handled.sort();
+    let entries = crate::fetch_tiers::provenance(&env, "redirect-limit", "robots_txt");
+
+    assert_eq!(
+        (&crawled.report["result"]["lifecycle"], handled, outcomes),
+        (
+            &json!("finished"),
+            vec!["/catalog/1".to_owned(), "/catalog/2".to_owned()],
+            vec![
+                ended("/catalog/1", "succeeded", None),
+                ended("/catalog/2", "succeeded", None),
+            ],
+        )
+    );
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(
+        (
+            &entries[0]["robots_txt"],
+            &entries[0]["file"],
+            &entries[0]["allowed"],
+            &entries[0]["reason"],
+        ),
+        (
+            &json!(proving_ground.url(REDIRECTING_ROBOTS_HOST, "/robots.txt")),
+            &json!("unavailable"),
+            &json!(true),
+            &json!("still redirecting after the 5-redirect limit"),
+        )
+    );
+}
+
+/// A host whose `/robots.txt` is reached within five redirects is read as
+/// today: disallowed paths end `skipped` with `robots_txt` and allowed
+/// paths are fetched.
+///
+/// Covers: story:6-239, setting:site_preferences.respect_robots_txt
+#[test]
+fn a_robots_txt_reached_within_five_redirects_is_read_as_today() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+
+    let crawled = crawl_seeds(
+        &env,
+        &proving_ground,
+        "five-redirects",
+        &[
+            (FIVE_REDIRECTS_ROBOTS_HOST, "/catalog/1"),
+            (FIVE_REDIRECTS_ROBOTS_HOST, "/private/catalog/1"),
+        ],
+        &json!({ "politeness": { "domain": { "delay": 0 } } }),
+        &|_| Vec::new(),
+    );
+    let mut outcomes = crawled.outcomes;
+    outcomes.sort_by(|a, b| a.0.cmp(&b.0));
+
+    assert_eq!(
+        (
+            &crawled.report["result"]["lifecycle"],
+            crawled.handled,
+            outcomes,
+        ),
+        (
+            &json!("finished"),
+            vec!["/catalog/1".to_owned()],
+            vec![
+                ended("/catalog/1", "succeeded", None),
+                ended("/private/catalog/1", "skipped", Some("robots_txt")),
+            ],
+        )
+    );
+}
+
 /// A host asking for a Crawl-delay above `site_preferences.max_crawl_delay`,
 /// here 3 s, has its crawl requests skipped with `crawl_delay`: none is
 /// sent and no handler runs, so the crawl neither waits the host out nor

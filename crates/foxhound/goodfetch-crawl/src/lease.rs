@@ -498,6 +498,36 @@ impl WorkItemLease {
         self.0.handler.borrow().clone()
     }
 
+    /// Registers the active page this attempt's handler is running on, for
+    /// `crawl_request.kept_response` and `crawl_request.kept_responses`
+    /// (ADR 0110).
+    pub(crate) fn set_active_page(
+        &self,
+        page_id: goodfetch_protocol::page::PageId,
+        tier: goodfetch_protocol::foxhound::fetch::FetchTier,
+        label: String,
+        keeps_responses: bool,
+    ) {
+        let epoch = self.0.state.borrow().lease.epoch();
+        self.0.leases.staging.set_active_page(
+            &self.0.request.id,
+            epoch,
+            page_id,
+            tier,
+            label,
+            keeps_responses,
+        );
+    }
+
+    /// Clears the active handler page for this attempt and signals waiters.
+    pub(crate) fn clear_active_page(&self) {
+        let epoch = self.0.state.borrow().lease.epoch();
+        self.0
+            .leases
+            .staging
+            .clear_active_page(&self.0.request.id, epoch);
+    }
+
     /// Gives it back as its attempt ends; it then lets nothing more leave.
     pub(crate) fn release(&self) {
         let now = self.0.leases.clock.now();
@@ -557,6 +587,11 @@ impl WorkItemLease {
         self.0.leases.staging.put_back(self.attempt(), set_aside);
     }
 
+    /// How many Records its attempt pushed into staging so far.
+    pub(crate) fn staged_record_count(&self) -> usize {
+        self.0.leases.staging.record_count(self.attempt())
+    }
+
     /// Notes that its request's URL is one its origin's robots.txt
     /// disallows, fetched while `site_preferences.respect_robots_txt` was
     /// off, which the Provenance of each Record it commits marks (ADR
@@ -589,12 +624,6 @@ impl WorkItemLease {
             self.0.request.id.as_str(),
             self.0.state.borrow().lease.epoch(),
         )
-    }
-
-    /// What its attempt staged so far, which stays staged.
-    pub(crate) fn pushed(&self) -> SoFar {
-        let epoch = self.0.state.borrow().lease.epoch();
-        self.0.leases.staging.pushed(&self.0.request.id, epoch)
     }
 
     /// Whether its work item declared an Effect, in this attempt or an

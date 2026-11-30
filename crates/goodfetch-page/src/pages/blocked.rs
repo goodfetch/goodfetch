@@ -16,46 +16,47 @@
 
 use std::time::SystemTime;
 
-use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_protocol::block::BlockCause;
-use goodfetch_protocol::page::{BLOCKED, BlockedDetails, PageResponse};
-use serde_json::json;
+use goodfetch_protocol::page::{
+    BLOCKED, BROWSER_BLOCK_CLASSIFICATION, BlockedDetails, PageResponse,
+};
+use goodfetch_protocol::run::warning::BLOCK_CLASSIFICATION_OFF;
+use goodfetch_protocol::run::{AxisReason, RunKind, RunReport, RunWarning};
 
-use crate::blocks::{Block, BlockClassifier};
-use crate::cdp::CdpPage;
+use crate::blocks::{self, Block, BlockClassifier};
+use crate::browser_run::BrowserRun;
 use crate::cdp::driver::PageDriver;
 use crate::consent_walls::Walls;
 use crate::page_events::PageEvents;
-use crate::page_reads::Reads;
 use crate::proxy;
 
-/// What the page's document is read for: which of the markers asked for
-/// its serialization holds, lowercase.
-const READ: &str = include_str!("blocked/markers.js");
+/// What block detection asks a navigation's composed detection read for:
+/// who answered (`party`) and which lowercase document markers to look for
+/// (`markers`, empty when `browser.block_classification` is off, when the
+/// Session's proxy answered, or when no rule inspects documents of the
+/// response's status).
+pub(crate) struct BlockPlan {
+    pub(crate) party: proxy::Party,
+    pub(crate) markers: &'static [&'static str],
+}
 
-/// The operation a read for the page's next call is named by, whose
-/// failure no call sees.
-const NEXT_CALL: &str = "page";
-
-/// The Block cause of the document `response` answered on the page
-/// `driver` drives, as `blocks` classifies it; none when no rule decides
-/// one. A failure to read the document raises the code of the operation
-/// `operation` that waited for its navigation; with none, for the page's
-/// next call, it reads as a document holding no marker. A read is one of its
-/// navigation's detection reads, counted on `work` (ADR 0140's C4).
-///
-/// # Cancel safety
-///
-/// Cancel safe: it only reads the page.
-pub(crate) async fn block_of(
+/// Plans block detection for `response` on the page `driver` drives in `run`
+/// without reading the document itself; `recovery`'s composed detection read
+/// reads `markers` alongside every other navigation detector (ADR 0140's C4).
+pub(crate) fn plan(
+    run: &BrowserRun,
     driver: &PageDriver,
-    work: &CountedWork,
     blocks: &dyn BlockClassifier,
     response: &PageResponse,
-    operation: Option<&'static str>,
-) -> Result<Option<Block>, CallError> {
+) -> BlockPlan {
+    if !blocks::enabled(&run.identity) {
+        return BlockPlan {
+            party: proxy::Party::Site,
+            markers: &[],
+        };
+    }
     // Who answered, by the proxy-or-site rule: the Session's proxy's own
     // answer, such as its 429, is a proxy error the classifier never reads
     // as a site's Block cause (ADR 0053), so its document is not read.
@@ -67,33 +68,32 @@ pub(crate) async fn block_of(
         proxy::party(proxy.response(&response.url, proxy_status))
     });
     let markers = match party {
-        proxy::Party::Proxy => Vec::new(),
+        proxy::Party::Proxy => &[][..],
         proxy::Party::Site => blocks.markers(response.status),
     };
-    let holding: Vec<String> = if markers.is_empty() {
-        Vec::new()
-    } else {
-        work.count(Row::NavigationDetectionReads);
-        // A navigation's judgement, the Page's own work: no call's read.
-        let read = Reads::of(CdpPage::of(driver))
-            .in_page(
-                READ,
-                json!({ "markers": markers }),
-                operation.unwrap_or(NEXT_CALL),
-            )
-            .await;
-        let found = match (read, operation) {
-            (Ok(found), _) => found,
-            (Err(failure), Some(_)) => return Err(failure),
-            (Err(_), None) => None,
-        };
-        found
-            .and_then(|found| serde_json::from_value(found).ok())
-            .unwrap_or_default()
-    };
+    BlockPlan { party, markers }
+}
+
+/// Classifies the Block cause of `response` from `holding`, the markers
+/// found by `recovery`'s composed detection read; none when
+/// `browser.block_classification` is off (ADR 0138) or when no rule decides
+/// one.
+pub(crate) fn classify(
+    run: &BrowserRun,
+    blocks: &dyn BlockClassifier,
+    response: &PageResponse,
+    party: proxy::Party,
+    holding: &[String],
+) -> Option<Block> {
+    if !blocks::enabled(&run.identity) {
+        return None;
+    }
     // The markers found, each on a line of its own, read as the document
     // reads for a classifier that looks for markers alone.
-    Ok(blocks.classify(response, party, &holding.join("\n")))
+    if holding.is_empty() {
+        return blocks.classify(response, party, "");
+    }
+    blocks.classify(response, party, &holding.join("\n"))
 }
 
 /// `blocked` with `consent_required` for the consent wall the Consent
@@ -152,4 +152,58 @@ pub(super) fn blocked(block: Block, response: &PageResponse, received: SystemTim
             retry_after: retry_after.map(SystemTime::from),
         },
     )
+}
+
+/// Reports `browser.block_classification: false` in the Run's report: adds the
+/// `block_classification_off` warning and lowers the Verdict to `needs_review`
+/// naming `browser.block_classification` (ADRs 0029 and 0138; #857).
+pub(super) struct ReportPart;
+
+impl ReportPart {
+    fn apply(report: &mut RunReport) {
+        if !report
+            .weakened
+            .iter()
+            .any(|setting| setting.key == BROWSER_BLOCK_CLASSIFICATION.name)
+        {
+            return;
+        }
+        if !report
+            .warnings
+            .iter()
+            .any(|warning| warning.code == BLOCK_CLASSIFICATION_OFF)
+        {
+            report.warnings.push(RunWarning {
+                code: BLOCK_CLASSIFICATION_OFF.to_owned(),
+                message: "`browser.block_classification` is off: no browser page navigation was read for Block markers or classified for a Block cause, so a page a site blocked may be among the results."
+                    .to_owned(),
+                sessions: Vec::new(),
+                folder: None,
+            });
+        }
+        report.needs_review(AxisReason {
+            code: BROWSER_BLOCK_CLASSIFICATION.name.to_owned(),
+            message: format!(
+                "`{}` was switched off: no browser page navigation was classified for a Block cause, so a page a site blocked may be among the results.",
+                BROWSER_BLOCK_CLASSIFICATION.name
+            ),
+            count: None,
+            call_id: None,
+        });
+    }
+}
+
+impl goodfetch_engine::runs::ReportPart for ReportPart {
+    fn fill(
+        &self,
+        _connection: &rusqlite::Connection,
+        report: &mut RunReport,
+    ) -> rusqlite::Result<()> {
+        Self::apply(report);
+        Ok(())
+    }
+
+    fn fill_without_state(&self, _kind: RunKind, report: &mut RunReport) {
+        Self::apply(report);
+    }
 }

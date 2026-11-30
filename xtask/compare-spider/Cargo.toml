@@ -116,8 +116,11 @@ openssl = { version = "=0.10.81", features = ["vendored"] }
 
 [workspace]
 
-# The workspace's release profile, so neither tool is built with more
-# optimization than the other.
+# Release build settings for Spider (`opt-level = 3`, fat LTO, single codegen
+# unit, unwind panics). Default builds use the system allocator unless the
+# `jemalloc` or `mimalloc` sensitivity feature is enabled. No profile-guided
+# optimization (PGO) or symbol ordering is applied here, unlike Goodfetch's
+# musl release build (`ci/musl/cargo`).
 [profile.release]
 lto = "fat"
 codegen-units = 1

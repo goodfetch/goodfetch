@@ -8504,7 +8504,7 @@
     },
     "Locator": {
       "additionalProperties": false,
-      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. This tracer's locators\nare CSS selectors. Whether it reaches inside a closed shadow root\ndepends on the browser (ADR 0121): a CSS selector reaches open roots\nonly today.",
+      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. Carries a root CSS\nselector (matching inside open shadow roots) and an optional ordered\nchain of composition steps resolved in one page read. Whether it reaches\ninside a closed shadow root depends on the browser (ADR 0121): a CSS\nselector reaches open roots only today.",
       "properties": {
         "page_id": {
           "$ref": "#/$defs/PageId",
@@ -8515,6 +8515,15 @@
           "arrived_in": "0.1",
           "description": "A CSS selector, which also matches inside open shadow roots.",
           "type": "string"
+        },
+        "steps": {
+          "arrived_in": "0.1",
+          "catalog_only": true,
+          "description": "Ordered composition steps applied after matching `selector` (ADR 0085).\nEmpty for a plain locator.",
+          "items": {
+            "$ref": "#/$defs/LocatorStep"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -8561,6 +8570,52 @@
       "required": [
         "locator",
         "function"
+      ],
+      "type": "object"
+    },
+    "LocatorQuery": {
+      "additionalProperties": false,
+      "description": "A page-independent locator chain used inside composed steps (`filter.has`,\n`filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).",
+      "properties": {
+        "selector": {
+          "arrived_in": "0.1",
+          "description": "A CSS selector, which also matches inside open shadow roots.",
+          "type": "string"
+        },
+        "steps": {
+          "arrived_in": "0.1",
+          "description": "Ordered composition steps applied after matching `selector`.",
+          "items": {
+            "$ref": "#/$defs/LocatorStep"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "selector"
+      ],
+      "type": "object"
+    },
+    "LocatorRegex": {
+      "additionalProperties": false,
+      "description": "A regular expression used in a locator text filter (ADR 0085).",
+      "properties": {
+        "flags": {
+          "arrived_in": "0.1",
+          "description": "Optional regular expression flags (such as `\"i\"`, `\"m\"`, `\"s\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pattern": {
+          "arrived_in": "0.1",
+          "description": "Regular expression source.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern"
       ],
       "type": "object"
     },
@@ -8645,6 +8700,203 @@
         "function"
       ],
       "type": "object"
+    },
+    "LocatorStep": {
+      "description": "One composition step in a locator chain (ADR 0085).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Narrows matched elements by text, descendant locator, or visibility.",
+          "properties": {
+            "has": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorQuery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Keeps elements that contain at least one match of this sub-locator."
+            },
+            "has_not": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorQuery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Excludes elements that contain any match of this sub-locator."
+            },
+            "has_not_text": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorText"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Excludes elements whose normalized text matches."
+            },
+            "has_text": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorText"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Keeps elements whose normalized text matches."
+            },
+            "kind": {
+              "const": "filter",
+              "type": "string"
+            },
+            "visible": {
+              "arrived_in": "0.1",
+              "description": "When `true`, keeps only visible elements; when `false`, keeps only\nhidden elements.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Keeps only elements matched by both the current chain and `locator`.",
+          "properties": {
+            "kind": {
+              "const": "and",
+              "type": "string"
+            },
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
+              "arrived_in": "0.1",
+              "description": "The other locator evaluated from the same scope."
+            }
+          },
+          "required": [
+            "kind",
+            "locator"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Matches elements from either the current chain or `locator`, in\ndocument order without duplicates.",
+          "properties": {
+            "kind": {
+              "const": "or",
+              "type": "string"
+            },
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
+              "arrived_in": "0.1",
+              "description": "The alternative locator evaluated from the same scope."
+            }
+          },
+          "required": [
+            "kind",
+            "locator"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Picks the first matched element (index 0), or none if empty.",
+          "properties": {
+            "kind": {
+              "const": "first",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Picks the last matched element, or none if empty.",
+          "properties": {
+            "kind": {
+              "const": "last",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Picks the element at zero-based `index` (negative indices count from\nthe end, as in Playwright), or none if out of range.",
+          "properties": {
+            "index": {
+              "arrived_in": "0.1",
+              "description": "Zero-based index into the current matches; negative counts from the end.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "kind": {
+              "const": "nth",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "index"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Evaluates a nested locator scoped under each currently matched element.",
+          "properties": {
+            "kind": {
+              "const": "locator",
+              "type": "string"
+            },
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
+              "arrived_in": "0.1",
+              "description": "The nested locator chain evaluated within each matched element."
+            }
+          },
+          "required": [
+            "kind",
+            "locator"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "LocatorText": {
+      "anyOf": [
+        {
+          "description": "Substring matched case-insensitively after normalizing whitespace.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/LocatorRegex",
+          "description": "Regular expression matched against normalized element text."
+        }
+      ],
+      "description": "Text filter value in `filter({ has_text, has_not_text })` (ADR 0085):\neither a string (matched as a case-insensitive substring after whitespace\nnormalization) or a regular expression."
     },
     "LocatorWaitForFunctionParams": {
       "additionalProperties": false,
@@ -23781,6 +24033,60 @@
       "description": "What a call past its deadline waited for, as `deadline_exceeded` names\nit: a value of a type both Products share, open as ADR 0099 has such\ntypes, so Foxhound adds its own (`goodfetch_protocol::foxhound`'s) and a\nreader keeps one it does not know. Each of Collie's values is an\nassociated constant.",
       "type": "string"
     },
+    "WaitingForAdmission": {
+      "description": "Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when\na page-opening call waits on the Resource governor's admission under load so\nClients can distinguish governor throttling from a hang.",
+      "properties": {
+        "in_use": {
+          "arrived_in": "0.1",
+          "description": "Admissions of `work_kind` currently in use across the engine.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GovernorLevel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Resource governor's current pressure level, once sampled."
+        },
+        "pressure_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PressureSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "What holds the governor above `normal`, if any."
+        },
+        "target": {
+          "arrived_in": "0.1",
+          "description": "Current admission target for `work_kind`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "work_kind": {
+          "$ref": "#/$defs/WorkKind",
+          "arrived_in": "0.1",
+          "description": "The kind of work waiting for admission (such as `browser_page`)."
+        }
+      },
+      "required": [
+        "work_kind",
+        "in_use",
+        "target"
+      ],
+      "type": "object"
+    },
     "WallDomainDenied": {
       "description": "What `needs_you.deny_wall_domain` answers.",
       "properties": {
@@ -24117,6 +24423,26 @@
         "to"
       ],
       "type": "object"
+    },
+    "WorkKind": {
+      "description": "A kind of work the governor admits, each with its own floor and ceiling\n(ADR 0040).",
+      "oneOf": [
+        {
+          "const": "http",
+          "description": "An HTTP or discovered-API fetch, held mainly by CPU.",
+          "type": "string"
+        },
+        {
+          "const": "browser_page",
+          "description": "An open browser page, held mainly by memory.",
+          "type": "string"
+        },
+        {
+          "const": "model_call",
+          "description": "A model call, held mainly by its provider's rate limits.",
+          "type": "string"
+        }
+      ]
     },
     "World": {
       "description": "Where a page function runs (ADR 0085).",
@@ -26735,6 +27061,18 @@
     },
     {
       "arrived_in": "0.1",
+      "class": "telemetry",
+      "deprecated": null,
+      "description": "A call opening a browser page is waiting for the engine's Resource governor to admit it under load, so the Client can distinguish governor throttling from a hang (ADR 0040).",
+      "name": "governor.waiting_for_admission",
+      "payload": {
+        "$ref": "#/$defs/WaitingForAdmission"
+      },
+      "product": "collie",
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "class": "lossless",
       "deprecated": null,
       "description": "A Group member lost contact with its Lead Daemon or regained it (ADR 0055). Readiness on `/readyz` stays ready while the Lead Daemon is unreachable; live Runs keep spending held Slices until they need a new one.",
@@ -27314,14 +27652,15 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The browsers the Daemon's Runs' pools recycled, by why: `pages`, after `governor.browser.recycle_pages`; `memory`, past `governor.browser.memory_cap`; `idle`, past `governor.browser.recycle_idle` with no open page; `shed`, by the Resource governor at critical (ADR 0040).",
+      "description": "The browsers the Daemon's Runs' pools recycled, by why: `pages`, after `governor.browser.recycle_pages`; `memory_growth`, past `governor.browser.memory_growth` percent of its warm-up size; `memory_cap`, past `governor.browser.memory_cap`; `idle`, past `governor.browser.recycle_idle` with no open page; `shed`, by the Resource governor at critical (ADRs 0040, 0143).",
       "instrument": "counter",
       "labels": [
         {
           "name": "reason",
           "values": [
             "pages",
-            "memory",
+            "memory_growth",
+            "memory_cap",
             "idle",
             "shed"
           ]
@@ -27426,6 +27765,7 @@
             "cache_file_opens",
             "cache_lookups",
             "calls",
+            "charset_refetches",
             "check_commands",
             "click_commands",
             "commands",
@@ -27470,6 +27810,7 @@
             "opens",
             "origin_transactions",
             "owner_round_trips",
+            "page_events_no_listener",
             "page_learning",
             "page_tasks",
             "page_waits",
@@ -31451,6 +31792,34 @@
       "arrived_in": "0.1",
       "authority": "every",
       "clearable": false,
+      "default": true,
+      "deprecated": null,
+      "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+      "fixed_for_run": false,
+      "name": "browser.block_classification",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": {
+        "values": [
+          false
+        ]
+      },
+      "weakens": true
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
       "default": [],
       "deprecated": null,
       "description": "The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.",
@@ -33937,9 +34306,34 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.",
+      "description": "The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.",
       "fixed_for_run": false,
       "name": "governor.browser.memory_cap",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": 200,
+      "deprecated": null,
+      "description": "The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.",
+      "fixed_for_run": false,
+      "name": "governor.browser.memory_growth",
       "product": "collie",
       "products": [
         "collie",
@@ -33984,6 +34378,31 @@
     {
       "arrived_in": "0.1",
       "authority": "every",
+      "clearable": true,
+      "default": 1,
+      "deprecated": null,
+      "description": "How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.",
+      "fixed_for_run": false,
+      "name": "governor.browser.recycle_at_once",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
       "clearable": false,
       "default": 300000,
       "deprecated": null,
@@ -34010,10 +34429,10 @@
     {
       "arrived_in": "0.1",
       "authority": "every",
-      "clearable": false,
-      "default": 100,
+      "clearable": true,
+      "default": null,
       "deprecated": null,
-      "description": "How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
+      "description": "How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
       "fixed_for_run": false,
       "name": "governor.browser.recycle_pages",
       "product": "collie",
@@ -34026,7 +34445,32 @@
         "run"
       ],
       "value": {
-        "minimum": 0,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 32,
+      "deprecated": null,
+      "description": "How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).",
+      "fixed_for_run": false,
+      "name": "governor.browser.warm_up_pages",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 1,
         "type": "integer"
       },
       "weakening": null,
@@ -38053,7 +38497,7 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.",
+      "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.",
       "fixed_for_run": false,
       "name": "session.page_check",
       "product": "collie",
@@ -38069,7 +38513,7 @@
       ],
       "value": {
         "additionalProperties": false,
-        "description": "What `session.page_check` holds (ADR 0092): the Session's login page\nand its expected page, each optional. Without a login page no page is\njudged a login page; without an expected page every other page passes.",
+        "description": "What `session.page_check` holds (ADR 0092; ADR 0023): the Session's login\npage and its expected page, each optional, or `off: true` to switch the\nPage check off (built-in detector included). Without a login page no page\nis judged a login page; without an expected page every other page passes.",
         "properties": {
           "expected_page": {
             "anyOf": [
@@ -38298,12 +38742,17 @@
             ],
             "arrived_in": "0.1",
             "description": "The page a site shows instead of the expected page once the\nSession's login is lost."
+          },
+          "off": {
+            "arrived_in": "0.1",
+            "description": "Switches the Page check off, built-in detector included (ADR 0023;\nissue 3107). Cannot be combined with `login_page` or `expected_page`.",
+            "type": "boolean"
           }
         },
         "type": "object"
       },
       "weakening": null,
-      "weakens": false
+      "weakens": true
     },
     {
       "arrived_in": "0.1",
@@ -39984,6 +40433,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Run ran with `browser.block_classification` or `fetch.block_classification` off: no document on that path was read for a Block cause, so a page a site blocked may be among its results.",
+      "name": "block_classification_off",
+      "product": "collie",
+      "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Session's `browser.block_resources` blocks loads a site can see missing, which few people block.",
       "name": "block_resources_visible",
       "product": "collie",
@@ -40240,6 +40696,13 @@
       "name": "failed",
       "product": "collie",
       "type": "completeness_reason_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A run switched off a per-page feature that is on by default (`browser.block_classification`, or in Foxhound `provenance.log`, `dataset.records`, `fetch.block_classification`, `crawl.trap_links.avoid` or `fetch.http_from: transport`), once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0138): no page of the run does that feature's work.",
+      "name": "feature_switched_off",
+      "product": "collie",
+      "type": "audit_kind"
     },
     {
       "arrived_in": "0.1",

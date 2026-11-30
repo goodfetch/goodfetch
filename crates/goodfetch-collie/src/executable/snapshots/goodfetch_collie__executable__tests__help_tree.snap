@@ -2360,7 +2360,7 @@ Options:
       --authority-key <AUTHORITY_KEY>
           The SHA-256 of the group's certificate authority's public key, as `group token` answered it: `sha256/` and its standard base64
       --kubernetes-token-file <KUBERNETES_TOKEN_FILE>
-          Path to a projected Kubernetes ServiceAccount token file with audience `goodfetch-group` (ADR 0055); used when `token` is omitted
+          Path to a projected Kubernetes `ServiceAccount` token file with audience `goodfetch-group` (ADR 0055); used when `token` is omitted
       --lead <LEAD>
           The `host:port` of the Lead Daemon's peer listener
       --name <NAME>
@@ -2368,7 +2368,7 @@ Options:
       --peer-address <PEER_ADDRESS>
           The `host:port` its own peer listener takes, which the other Group members dial; port 0 takes a free one, which the answer names
       --token <TOKEN>
-          The join token `group token` minted on the Lead Daemon; omitted on Kubernetes when joining with a projected ServiceAccount token (`kubernetes_token_file` or `group.kubernetes.join_token_path`)
+          The join token `group token` minted on the Lead Daemon; omitted on Kubernetes when joining with a projected `ServiceAccount` token (`kubernetes_token_file` or `group.kubernetes.join_token_path`)
       --color <WHEN>
           When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
       --json

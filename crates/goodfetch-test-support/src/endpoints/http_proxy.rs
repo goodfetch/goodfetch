@@ -9,9 +9,8 @@ use std::net::SocketAddr;
 
 use data_encoding::BASE64;
 
-use super::connection::{Connection, ListenerAddress, ListenerTls, is_closed, is_silent};
+use super::connection::{Connection, ListenerAddress, ListenerTls, Observed, is_closed, is_silent};
 use super::http::parse;
-use super::runner::Observed;
 
 /// Sends a `CONNECT` to `target` through the proxy at `address`, over `tls`
 /// if any, with `credentials`, a username and a password, if any, and reads

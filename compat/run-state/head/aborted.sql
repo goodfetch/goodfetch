@@ -568,6 +568,7 @@ CREATE TABLE work_items (
             url TEXT NOT NULL,
             method TEXT NOT NULL,
             headers TEXT,
+            secret_headers TEXT,
             body BLOB,
             label TEXT NOT NULL,
             depth INTEGER NOT NULL,

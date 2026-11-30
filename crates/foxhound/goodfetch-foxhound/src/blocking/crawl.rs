@@ -340,9 +340,11 @@ impl<P> CrawlContext<P> {
     /// with them when the attempt ends any other way. Each Record is
     /// checked first. A push of no Record fails with `invalid_params`. A
     /// Dataset the crawl does not declare fails with `dataset_unknown`, and
-    /// none of the Records is staged. A Record that is no JSON object,
-    /// fails its Dataset's JSON Schema or lacks one of its key's fields is
-    /// not staged: its rejection is staged instead, entering the Dataset's
+    /// none of the Records is staged. A Record that is no JSON object, has
+    /// a top-level field whose name starts with `#` (reserved for the
+    /// engine), fails its Dataset's JSON Schema or lacks one of its key's
+    /// fields is not staged: its rejection is staged instead, entering the
+    /// Dataset's
     /// rejection table (`run.rejected_records`) if the attempt commits,
     /// while the Records that hold are staged and the attempt keeps what it
     /// staged before; the call then fails with `record_invalid`, naming
@@ -614,6 +616,16 @@ impl Enqueue {
     /// [`crate::Enqueue::header`].
     pub fn header(self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.with(|enqueue| enqueue.header(name, value))
+    }
+
+    /// The request, sent with the Secret-placeholder header `name`, as
+    /// [`crate::Enqueue::secret_header`].
+    pub fn secret_header(
+        self,
+        name: impl Into<String>,
+        value: goodfetch_protocol::page::request::SecretHeader,
+    ) -> Self {
+        self.with(|enqueue| enqueue.secret_header(name, value))
     }
 
     /// The request, sent with `body`, as [`crate::Enqueue::body`].

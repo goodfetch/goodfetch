@@ -5,8 +5,19 @@
 //! the Filter lists touched, and a page whose Page check failed for a Block
 //! cause, from a page that blocking may have broken (ADR 0047).
 
+use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::settings::{RunSettings, get_or_default};
 use goodfetch_protocol::block::BlockCause;
-use goodfetch_protocol::page::PageResponse;
+use goodfetch_protocol::page::{BROWSER_BLOCK_CLASSIFICATION, PageResponse};
+
+/// Whether `run`'s browser pages classify navigations for Block causes
+/// (`browser.block_classification`, ADRs 0035 and 0138).
+pub(crate) fn enabled(run: &RunIdentity) -> bool {
+    get_or_default(
+        run.settings().map(RunSettings::resolved),
+        &BROWSER_BLOCK_CLASSIFICATION,
+    )
+}
 
 /// Who answered a request through the Session's proxy, as the
 /// proxy-or-site rule (`crate::proxy`) tells it: a classifier reads only the
@@ -49,13 +60,15 @@ pub trait BlockClassifier: Send + Sync {
     fn classify(&self, response: &PageResponse, party: Party, markup: &str) -> Option<Block>;
 
     /// The markers, lowercase, its rules look for in the document of a
-    /// response with `status`, each once; none when no rule reads such a
-    /// document, which then needs no reading. Given as `markup` the markers
-    /// a document holds, each on a line of its own, it decides as on the
-    /// whole document, so a page's document is read for them alone (#711).
-    fn markers(&self, status: u16) -> Vec<&'static str> {
+    /// response with `status`, each once; empty when no rule reads such a
+    /// document, which then needs no reading. Borrowed from a table built
+    /// once so no navigation allocates or sorts a marker list (ADR 0140's C4,
+    /// case C4-6). Given as `markup` the markers a document holds, each on a
+    /// line of its own, it decides as on the whole document, so a page's
+    /// document is read for them alone (#711).
+    fn markers(&self, status: u16) -> &'static [&'static str] {
         let _ = status;
-        Vec::new()
+        &[]
     }
 }
 

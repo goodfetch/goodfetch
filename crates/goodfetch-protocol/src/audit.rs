@@ -585,6 +585,13 @@ pub const GROUP_LEAD_PROMOTED: SharedTypeValue = kind(
     "A Group member was promoted to Lead Daemon from a Group backup (ADR 0055), naming the backup's identifier, Audit log head hash and time, previous Lead Daemon, new Lead Daemon and lead epoch so any gap between the backup and promotion is visible.",
 );
 
+/// A Run switched off a costly per-page feature that is on by default
+/// (ADR 0138), recorded once per run per key.
+pub const FEATURE_SWITCHED_OFF: SharedTypeValue = kind(
+    "feature_switched_off",
+    "A run switched off a per-page feature that is on by default (`browser.block_classification`, or in Foxhound `provenance.log`, `dataset.records`, `fetch.block_classification`, `crawl.trap_links.avoid` or `fetch.http_from: transport`), once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0138): no page of the run does that feature's work.",
+);
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -623,5 +630,6 @@ pub const ENTRIES: Entries = Entries {
         CONSENT_WALL_ACCEPTED,
         FILTER_LIST_EXTRA_SCRIPTLETS,
         GROUP_LEAD_PROMOTED,
+        FEATURE_SWITCHED_OFF,
     ],
 };

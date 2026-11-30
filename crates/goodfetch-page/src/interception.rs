@@ -94,7 +94,8 @@ mod steps;
 pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::sync::{Mutex, MutexGuard};
@@ -149,8 +150,8 @@ use crate::cdp::{
 };
 use crate::clean_up_versions::{ListsRun, Versions};
 use crate::page_children::{Child, ChildKind, OnChild};
-use crate::page_events::Refusals;
-use crate::page_value::OwnFetch;
+use crate::page_events::{PageBodies, Refusals};
+use crate::page_value::{BrowserSampleFacts, OwnFetch, RemovedFields};
 use crate::placeholders::HeaderPlaceholders;
 use crate::url_pattern::UrlPattern;
 
@@ -332,8 +333,19 @@ struct Learned(Mutex<BTreeSet<String>>);
 impl Learned {
     /// Whether blocking was learned off for the domain of `url`.
     fn holds(&self, url: &str) -> bool {
+        self.domain_of(url).is_some()
+    }
+
+    /// Returns the registrable domain key of `url` when blocking was learned
+    /// off for it, without parsing the URL when no domain is learned off
+    /// (ADR 0140's C4, case C4-5).
+    fn domain_of(&self, url: &str) -> Option<String> {
         let learned = lock(&self.0);
-        !learned.is_empty() && domain_key(url).is_some_and(|domain| learned.contains(&domain))
+        if learned.is_empty() {
+            return None;
+        }
+        let domain = domain_key(url)?;
+        learned.contains(&domain).then_some(domain)
     }
 }
 
@@ -356,13 +368,14 @@ pub(crate) fn domain_key(url: &str) -> Option<String> {
 }
 
 /// What step 4's Filter lists do for a page's document (ADR 0047).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lists {
     /// No Filter list is on for its Session.
     Off,
     /// Its Session's lists are on, but its Run learned blocking off for the
-    /// document's domain.
-    LearnedOff,
+    /// document's domain (carries the already-computed domain key so callers
+    /// need not parse the URL and run PSL lookup again; C4-5).
+    LearnedOff(String),
     /// Its Session's lists are on.
     On,
 }
@@ -412,6 +425,10 @@ pub(crate) struct SessionInterception {
     /// The one init script registered once per page on a replaying Run to fix
     /// `Date` and seed `Math.random` (ADR 0105, issue 801).
     replay_script: Option<Arc<str>>,
+    /// The latest [`PageValue`] for this Session's pages, carried by its
+    /// service and shared workers so pooled Sessions reused across crawl
+    /// attempts never hold a prior attempt's ended lease.
+    worker_value: crate::cdp::driver::RequestValue,
 }
 
 impl SessionInterception {
@@ -444,7 +461,16 @@ impl SessionInterception {
             source_domains: None,
             approvals: None,
             replay_script: None,
+            worker_value: crate::cdp::driver::RequestValue::new(
+                crate::page_value::PageValue::empty(),
+            ),
         }
+    }
+
+    /// Updates the [`PageValue`] carried by this Session's service and shared
+    /// workers to the live page's value.
+    pub(crate) fn replace_worker_value(&self, value: crate::page_value::PageValue) {
+        self.worker_value.replace(value);
     }
 
     /// The same, its requests answered from `caching` before they leave and
@@ -549,6 +575,10 @@ pub(super) struct PageState {
     own: Mutex<Option<OwnSent>>,
     /// Whether its Session turns any Filter list on.
     lists_on: bool,
+    /// Whether Filter-list blocking is turned off for this page's lifetime
+    /// (a sample comparison's blocking-off sample, or a Label that learned
+    /// blocking off; ADR 0047, issue 1637).
+    filter_lists_off: AtomicBool,
     /// The Clean-up rules version digest held by this page when lists are on.
     lists_version: Option<String>,
     /// Present only when `filter_lists.page_scriptlets` is enabled for this
@@ -556,8 +586,15 @@ pub(super) struct PageState {
     scriptlets: Option<ScriptletsState>,
     /// Whether it is loading once more with blocking off.
     retrying: AtomicBool,
-    /// How many of its requests the Filter lists blocked.
+    /// How many of its requests the Filter lists blocked or redirected to a
+    /// stand-in.
     lists_blocked: AtomicU64,
+    /// How many of those blocked requests were known Wall vendor scripts
+    /// (ADR 0052, issue 1637).
+    lists_blocked_wall: AtomicU64,
+    /// The `page.formats` fields ADR 0047's removal took elements out of on
+    /// this page (`RemovedFields` bits; issue 1637).
+    removed_fields: AtomicU16,
     /// The domains its Run learned blocking off for.
     learned: Arc<Learned>,
     /// URL patterns blocked on this page by a Hook (`page.block_url`, ADR 0088,
@@ -569,6 +606,13 @@ pub(super) struct PageState {
     /// What it does with each document its main frame receives, when a
     /// program opened it; none for a service worker's own.
     on_document: Option<Arc<dyn OnDocument>>,
+    /// Sends the single verification GET for a chunked or content-coded
+    /// document on the charset path (ADR 0118, D13, #1783); present only on
+    /// pages carrying a document reader.
+    charset_refetch: Option<Arc<dyn CharsetRefetch>>,
+    /// Handle into the page's events for staging response-stage wire bytes
+    /// and checking whether a non-document request's response is wanted.
+    pub(super) bodies: PageBodies,
     /// Active discovery-click capture (issue 1087): when set, main-frame
     /// navigations, popup first requests and unsafe requests (`method` not
     /// `GET`/`HEAD`/`OPTIONS`) are recorded and aborted unsent inline on the
@@ -765,10 +809,16 @@ struct OwnSent {
     overrides: Overrides,
     /// Extra headers merged onto the browser's request headers.
     extra_headers: BTreeMap<String, String>,
-    /// Secret placeholder headers returned by `before_request` Hooks, checked
-    /// and resolved at every hop of the main-frame navigation (ADRs 0092 and
-    /// 0104).
+    /// Secret placeholder headers returned by `before_request` Hooks or
+    /// carried on the crawl request, checked and resolved at every hop of the
+    /// main-frame navigation (ADRs 0092 and 0104).
     secret_headers: Option<Arc<HeaderPlaceholders>>,
+    /// The origin of the most recent hop of this navigation, used to drop
+    /// `Authorization` permanently once any hop goes cross-origin (ADR 0118).
+    last_origin: url::Origin,
+    /// Whether a cross-origin hop has already occurred in this navigation's
+    /// redirect chain, so `Authorization` stays dropped on every subsequent hop.
+    authorization_dropped: bool,
 }
 
 impl PageState {
@@ -787,13 +837,15 @@ impl PageState {
     /// main-frame request to `url` that no redirect sent, when the
     /// navigation call going on fetches that document.
     fn own(&self, url: &str, paused_headers: RequestHeaders<'_>) -> Option<Overrides> {
-        let own = lock(&self.own);
-        let own = own.as_ref()?;
+        let mut own = lock(&self.own);
+        let own = own.as_mut()?;
         let mut url = url::Url::parse(url).ok()?;
         url.set_fragment(None);
         if url != own.url {
             return None;
         }
+        own.last_origin = own.url.origin();
+        own.authorization_dropped = false;
         let mut overrides = own.overrides.clone();
         if !own.extra_headers.is_empty() {
             let mut merged = paused_headers.by_name();
@@ -801,17 +853,93 @@ impl PageState {
                 merged.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
                 merged.insert(name.clone(), value.clone());
             }
-            overrides.headers = Some(merged);
+            overrides.headers = Some(merged.into_iter().collect());
         }
         Some(overrides)
     }
 
+    /// Extra headers carried across a redirect hop of the crawl request's own
+    /// document fetch (ADR 0118): preserves `Content-Type` and other request
+    /// headers when a 307/308 keeps the method and body, drops request-body
+    /// headers once a 301/302/303 turns the hop into `GET`/`HEAD`, and drops
+    /// `Authorization` permanently once the chain goes cross-origin.
+    fn own_redirect(
+        &self,
+        url: &str,
+        method: &str,
+        paused_headers: RequestHeaders<'_>,
+    ) -> Option<Overrides> {
+        let mut own = lock(&self.own);
+        let own = own.as_mut()?;
+        if let Ok(parsed) = url::Url::parse(url) {
+            let origin = parsed.origin();
+            if origin != own.last_origin {
+                own.authorization_dropped = true;
+                own.last_origin = origin;
+            }
+        }
+        if own.extra_headers.is_empty() {
+            return None;
+        }
+        let drop_body = matches!(method, "GET" | "HEAD");
+        let mut merged = paused_headers.by_name();
+        let mut changed = false;
+        for (name, value) in &own.extra_headers {
+            let is_body_header = [
+                "content-encoding",
+                "content-language",
+                "content-location",
+                "content-type",
+                "content-length",
+            ]
+            .iter()
+            .any(|header| name.eq_ignore_ascii_case(header));
+            if (drop_body && is_body_header)
+                || (own.authorization_dropped && name.eq_ignore_ascii_case("authorization"))
+            {
+                continue;
+            }
+            merged.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+            merged.insert(name.clone(), value.clone());
+            changed = true;
+        }
+        changed.then(|| Overrides {
+            headers: Some(merged.into_iter().collect()),
+            ..Overrides::default()
+        })
+    }
+
+    /// Whether this page is currently loading a crawl request's own document
+    /// fetch (ADRs 0093 and 0104).
+    pub(super) fn is_own_fetch(&self) -> bool {
+        lock(&self.own).is_some()
+    }
+
     /// Secret placeholder headers active on the current crawl request's own
-    /// main-frame navigation (every hop, redirects included).
+    /// main-frame navigation, without advancing cross-origin state (used to
+    /// hide secret header names from route views).
     fn own_secrets(&self) -> Option<Arc<HeaderPlaceholders>> {
         lock(&self.own)
             .as_ref()
             .and_then(|own| own.secret_headers.as_ref().map(Arc::clone))
+    }
+
+    /// Secret placeholder headers active on the current crawl request's own
+    /// main-frame navigation for a hop to `url`, together with whether
+    /// `Authorization` has been dropped by a cross-origin hop (ADRs 0104 and
+    /// 0118).
+    fn own_secrets_for_hop(&self, url: &str) -> Option<(Arc<HeaderPlaceholders>, bool)> {
+        let mut guard = lock(&self.own);
+        let own = guard.as_mut()?;
+        let secrets = own.secret_headers.as_ref().map(Arc::clone)?;
+        if let Ok(parsed) = url::Url::parse(url) {
+            let origin = parsed.origin();
+            if origin != own.last_origin {
+                own.authorization_dropped = true;
+                own.last_origin = origin;
+            }
+        }
+        Some((secrets, own.authorization_dropped))
     }
 
     /// Records `Set-Cookie` headers delivered by
@@ -983,6 +1111,40 @@ pub(crate) trait OnDocument: Send + Sync {
     fn received(&self, url: &str, steps: &EngineRequests);
 }
 
+/// Outcome of verifying whether a chunked or content-coded document on the
+/// browser tier's charset path was cut (ADR 0118, D13, #1783).
+pub(crate) enum CharsetVerification {
+    /// The second GET delivered a whole body.
+    Whole,
+    /// The second GET broke off before finishing its body.
+    Cut {
+        received: u64,
+        expected: Option<u64>,
+    },
+    /// The second GET failed before finishing (lease ended, limit reached, or
+    /// network failure).
+    Failed(CallError),
+}
+
+/// Sends a single verification GET for a chunked or content-coded document
+/// whose charset the document reader supplies (ADR 0118, D13, #1783).
+pub(crate) trait CharsetRefetch: Send + Sync {
+    /// Verifies `url` with a single GET using `steps`.
+    fn verify<'a>(
+        &'a self,
+        url: &'a str,
+        steps: &'a EngineRequests,
+    ) -> Pin<Box<dyn Future<Output = CharsetVerification> + Send + 'a>>;
+}
+
+/// Per-page document hooks wired into interception when a page opens.
+pub(crate) struct PageHooks {
+    pub(crate) refusals: Refusals,
+    pub(crate) bodies: PageBodies,
+    pub(crate) on_document: Option<Arc<dyn OnDocument>>,
+    pub(crate) charset_refetch: Option<Arc<dyn CharsetRefetch>>,
+}
+
 /// Steps 3 to 8 of a page's pipeline, as its Session chose them, for a
 /// request the engine sends itself from the page's Session: the
 /// browser-fetch tier's, which `page.request` sends (ADRs 0020 and 0121).
@@ -1025,6 +1187,15 @@ impl EngineRequests {
     /// The Session's Response cache and recording source, if enabled.
     pub(crate) fn caching(&self) -> Option<&Arc<Caching>> {
         self.caching.as_ref()
+    }
+
+    /// The same steps with Response cache and recording detached, so a charset
+    /// verification GET checks the live wire without double-storing (#1783).
+    #[must_use]
+    pub(crate) fn without_caching(&self) -> Self {
+        let mut copy = self.clone();
+        copy.caching = None;
+        copy
     }
 
     /// The Run's trace for recording Provenance entries.
@@ -1179,15 +1350,25 @@ impl PageState {
     }
 
     /// Whether step 4's Filter lists are off for a request sent from the
-    /// document at `source`: while the page loads once more with blocking
-    /// off, or on a domain its Run learned blocking off for.
+    /// document at `source`: disabled for this page, while the page loads
+    /// once more with blocking off, or on a domain its Run learned blocking
+    /// off for.
     fn lists_off(&self, source: &str) -> bool {
-        self.lists_on && (self.retrying.load(Ordering::Acquire) || self.learned.holds(source))
+        self.lists_on
+            && (self.filter_lists_off.load(Ordering::Acquire)
+                || self.retrying.load(Ordering::Acquire)
+                || self.learned.holds(source))
     }
 
-    /// Counts a request the Filter lists blocked.
+    /// Counts a request the Filter lists blocked or redirected to a stand-in.
     fn blocked_by_lists(&self) {
         self.lists_blocked.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Counts a blocked request that matched a known Wall vendor script
+    /// (ADR 0052).
+    fn blocked_wall_script(&self) {
+        self.lists_blocked_wall.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1246,7 +1427,7 @@ impl Interception {
         driver: &PageDriver,
         (run, page_tasks): (&RunPowers, &RunIdentity),
         own: &Values,
-        (refusals, on_document): (Refusals, Option<Arc<dyn OnDocument>>),
+        hooks: PageHooks,
     ) -> Result<HeldPage, CallError> {
         let policy = policy_of(run.identity())?;
         let resolved = run.identity().settings().map(RunSettings::resolved);
@@ -1280,6 +1461,7 @@ impl Interception {
             installed: Mutex::new(None),
             pending_record: Mutex::new(None),
         });
+        let refusals = hooks.refusals.clone();
         let (state, lookups) = self.page_state(
             session,
             NavigatingPage {
@@ -1288,7 +1470,8 @@ impl Interception {
             },
             run,
             (&policy, &blocking, version, scriptlets),
-            (clean_up.cosmetic.clone(), on_document),
+            clean_up.cosmetic.clone(),
+            hooks,
         );
         let (page, cdp) = (
             PageInterception::joined(page_id, &state),
@@ -1363,6 +1546,7 @@ impl Interception {
         (policy, lookups): (Policy, Option<Arc<Lookups>>),
         blocking: steps::Blocking,
     ) -> Result<(), CallError> {
+        session.replace_worker_value(crate::page_value::PageValue::clone(&driver.value()));
         let workers = match clean_up::effective(resolved, own, &BROWSER_SERVICE_WORKERS).as_str() {
             Some(BLOCK) => ServiceWorkers::Block,
             _ => ServiceWorkers::Allow(self.workers_of(
@@ -1399,8 +1583,15 @@ impl Interception {
             Option<String>,
             Option<ScriptletsState>,
         ),
-        (cosmetic, on_document): (Option<Cosmetic>, Option<Arc<dyn OnDocument>>),
+        cosmetic: Option<Cosmetic>,
+        hooks: PageHooks,
     ) -> (Arc<PageState>, Option<Arc<Lookups>>) {
+        let PageHooks {
+            refusals: _,
+            bodies,
+            on_document,
+            charset_refetch,
+        } = hooks;
         let owner = run.identity().owner().state_owner();
         let state = Arc::new(PageState {
             routes: Arc::new(RouteTable::owned(owner.clone())),
@@ -1414,10 +1605,13 @@ impl Interception {
             files: Mutex::owned(None, owner.clone()),
             own: Mutex::owned(None, owner.clone()),
             lists_on: blocking.lists.is_some(),
+            filter_lists_off: AtomicBool::new(false),
             lists_version,
             scriptlets,
             retrying: AtomicBool::new(false),
             lists_blocked: AtomicU64::new(0),
+            lists_blocked_wall: AtomicU64::new(0),
+            removed_fields: AtomicU16::new(0),
             learned: self.shared.learned(run.identity().id()),
             cosmetic,
             engine_requests: EngineRequests {
@@ -1431,6 +1625,8 @@ impl Interception {
             hook_blocked: Mutex::new(Vec::new()),
             has_hook_blocks: AtomicBool::new(false),
             on_document,
+            charset_refetch,
+            bodies,
             discovery: Mutex::owned(None, owner.clone()),
             caching: session.caching.clone(),
             pending_cache: Mutex::owned(None, owner.clone()),
@@ -1531,11 +1727,11 @@ impl Interception {
         // browser and nothing that must end with the Run before the
         // browser does, nor the Session's side, which goes with it.
         let shared = Arc::clone(&self.shared);
+        // A worker's requests take its Session's latest live page value so a
+        // pooled Session reused across crawl attempts carries the current
+        // attempt's lease and navigation gate.
+        let value = session.worker_value.clone();
         let (session, egress, run) = (Arc::downgrade(session), page.egress_handle(), run.clone());
-        // A worker's requests take its Session's pages' value, that of the
-        // request the page serves now: their gate admits the navigations
-        // the worker carries.
-        let value = page.carried();
         Arc::new(
             move |driver: PageDriver, gone: CancellationToken, browser: RunIdentity| {
                 let (shared, session, egress, run, value) = (
@@ -1576,10 +1772,13 @@ impl Interception {
                         files: Mutex::owned(None, owner.clone()),
                         own: Mutex::owned(None, owner.clone()),
                         lists_on: blocking.lists.is_some(),
+                        filter_lists_off: AtomicBool::new(false),
                         lists_version: None,
                         scriptlets: None,
                         retrying: AtomicBool::new(false),
                         lists_blocked: AtomicU64::new(0),
+                        lists_blocked_wall: AtomicU64::new(0),
+                        removed_fields: AtomicU16::new(0),
                         learned: shared.learned(run.identity().id()),
                         cosmetic: None,
                         engine_requests: EngineRequests {
@@ -1593,6 +1792,8 @@ impl Interception {
                         hook_blocked: Mutex::new(Vec::new()),
                         has_hook_blocks: AtomicBool::new(false),
                         on_document: None,
+                        charset_refetch: None,
+                        bodies: PageBodies::default(),
                         discovery: Mutex::owned(None, owner.clone()),
                         caching: session.caching.clone(),
                         pending_cache: Mutex::owned(None, owner.clone()),
@@ -1812,18 +2013,52 @@ impl PageInterception {
     }
 
     /// What step 4's Filter lists do for its page's document at `url`;
-    /// [`Lists::Off`] once it closed.
+    /// [`Lists::Off`] once it closed or when Filter lists are disabled for
+    /// this page.
     pub(crate) fn lists_for(&self, url: &str) -> Lists {
         let Some(state) = self.held() else {
             return Lists::Off;
         };
-        if !state.lists_on {
+        if !state.lists_on || state.filter_lists_off.load(Ordering::Acquire) {
             Lists::Off
-        } else if state.learned.holds(url) {
-            Lists::LearnedOff
+        } else if let Some(domain) = state.learned.domain_of(url) {
+            Lists::LearnedOff(domain)
         } else {
             Lists::On
         }
+    }
+
+    /// Disables Filter-list blocking for this page's lifetime (ADR 0047;
+    /// issue 1637). The never-block list and `browser.block_resources` stay.
+    pub(crate) fn disable_lists(&self) {
+        if let Some(state) = self.held() {
+            state.filter_lists_off.store(true, Ordering::Release);
+        }
+    }
+
+    /// Records the `page.formats` fields ADR 0047's extraction-side removal
+    /// took elements out of during a read on this page (issue 1637).
+    pub(crate) fn record_removed_fields(&self, fields: RemovedFields) {
+        if !fields.is_empty()
+            && let Some(state) = self.held()
+        {
+            state
+                .removed_fields
+                .fetch_or(fields.bits(), Ordering::AcqRel);
+        }
+    }
+
+    /// Filter-list blocking counts and extraction removal fields recorded
+    /// on this page so far (ADRs 0047 and 0052; issue 1637).
+    pub(crate) fn sample_facts(&self) -> BrowserSampleFacts {
+        self.held()
+            .map_or(BrowserSampleFacts::default(), |state| BrowserSampleFacts {
+                lists_blocked: state.lists_blocked.load(Ordering::Acquire),
+                lists_blocked_wall: state.lists_blocked_wall.load(Ordering::Acquire),
+                removed_fields: RemovedFields::from_bits(
+                    state.removed_fields.load(Ordering::Acquire),
+                ),
+            })
     }
 
     /// How many of its page's requests the Filter lists blocked so far.
@@ -1980,15 +2215,13 @@ impl PageInterception {
     /// Has its page's main frame fetch `own`'s document with its method and
     /// body, until the [`OwnFetchSent`] answered goes: each request for its
     /// URL that no redirect sent, the load once more with blocking off
-    /// included. A bodiless `GET` changes nothing.
+    /// included, and holding routes on the crawl request's own document fetch
+    /// to Hook rules (ADR 0104).
     pub(crate) fn send_own(
         &self,
         own: OwnFetch<'_>,
         secret_headers: Option<HeaderPlaceholders>,
     ) -> OwnFetchSent {
-        if own.is_bodiless_get() && secret_headers.is_none() {
-            return OwnFetchSent(None);
-        }
         let Ok(mut url) = url::Url::parse(own.url) else {
             // Its navigation fails on the URL, sending nothing.
             return OwnFetchSent(None);
@@ -1996,6 +2229,7 @@ impl PageInterception {
         url.set_fragment(None);
         let state = self.held().cloned();
         if let Some(state) = &state {
+            let last_origin = url.origin();
             *lock(&state.own) = Some(OwnSent {
                 url,
                 overrides: Overrides {
@@ -2005,6 +2239,8 @@ impl PageInterception {
                 },
                 extra_headers: own.headers.cloned().unwrap_or_default(),
                 secret_headers: secret_headers.map(Arc::new),
+                last_origin,
+                authorization_dropped: false,
             });
         }
         OwnFetchSent(state)

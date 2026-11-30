@@ -56,6 +56,13 @@ fn populated_workspace() -> Workspace {
         "crates/goodfetch-protocol/generated/goodfetch-catalog.json",
         include_bytes!("../../../crates/goodfetch-protocol/generated/goodfetch-catalog.json"),
     );
+    // Include `goodfetch-bench` in the fixture lockfile so packaging must
+    // keep it out of both Products' SBOMs (ADR 0087, #4151).
+    let lock = format!(
+        "{}\n[[package]]\nname = \"goodfetch-bench\"\nversion = \"0.0.0\"\ndependencies = [\n \"goodfetch-collie\",\n \"goodfetch-foxhound\",\n]\n",
+        workspace.read_text("Cargo.lock")
+    );
+    workspace.write("Cargo.lock", lock.as_bytes());
     // Minimal Python package sources so wheel assembly packages real modules.
     workspace.write(
         "sdks/python/collie-client/src/goodfetch_collie_client/__init__.py",
@@ -107,6 +114,10 @@ fn populated_workspace() -> Workspace {
         workspace.write(
             &format!("dist-bins/{target}/goodfetch-plugin-archive{suffix}"),
             format!("bin:plugin-archive:{target}").as_bytes(),
+        );
+        workspace.write(
+            &format!("dist-bins/{target}/goodfetch-bench{suffix}"),
+            format!("bin:bench:{target}").as_bytes(),
         );
     }
     workspace
@@ -179,7 +190,22 @@ fn package_produces_archives_debug_symbols_sboms_npm_wheels_and_plugin_oci_index
             sbom["metadata"]["component"]["version"].as_str(),
             Some("1.4.0")
         );
+        let components = sbom["components"]
+            .as_array()
+            .expect("SBOM has components array");
+        assert!(
+            !components
+                .iter()
+                .any(|c| c["name"].as_str() == Some("goodfetch-bench")),
+            "{executable} SBOM must never contain goodfetch-bench (ADR 0087)"
+        );
     }
+    assert!(
+        workspace
+            .read("packaged/assets/goodfetch-bench-x86_64-unknown-linux-musl.tar.xz")
+            .is_none(),
+        "goodfetch-bench must never be packaged as a release asset"
+    );
 
     assert_npm_packages(&workspace);
     assert_wheels_and_plugins(&workspace);

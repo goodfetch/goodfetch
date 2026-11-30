@@ -114,11 +114,9 @@ fn on_the_page_under(
     checks: &mut Checks,
     before: impl FnOnce(&mut Connection, &Value) -> Result<Option<i64>, Gone>,
 ) -> Result<Option<(Value, Option<i64>)>, Gone> {
-    checks.check(
-        "the Proving ground serves the access family",
-        site.access_origin.is_some(),
-    );
-    let Some(origin) = site.access_origin.clone() else {
+    let url = site.access_url(PAGE_FUNCTIONS);
+    checks.check("the Proving ground serves the access family", url.is_some());
+    let Some(url) = url else {
         return Ok(None);
     };
     start_run(connection, site, run_id, settings, checks)?;
@@ -127,10 +125,7 @@ fn on_the_page_under(
     };
     let page_id = json!(page.page_id);
     let registered = before(connection, &page_id)?;
-    let went = connection.call(
-        PAGE_GOTO.name,
-        &json!({ "page_id": page_id, "url": format!("{origin}{PAGE_FUNCTIONS}") }),
-    )?;
+    let went = connection.call(PAGE_GOTO.name, &json!({ "page_id": page_id, "url": url }))?;
     checks.check(
         "the page functions page loads",
         went["result"]["response"]["status"] == json!(200),
@@ -560,11 +555,8 @@ fn plain_session(
     let session = connection.browser_answer(id)?.message["result"]["session_id"].clone();
     let id = connection.request(SESSION_NEW_PAGE.name, &json!({ "session_id": session }))?;
     let page = connection.browser_answer(id)?.message["result"]["page_id"].clone();
-    let origin = site.access_origin.clone().unwrap_or_default();
-    let id = connection.request(
-        PAGE_GOTO.name,
-        &json!({ "page_id": page, "url": format!("{origin}{PAGE_FUNCTIONS}") }),
-    )?;
+    let url = site.access_url(PAGE_FUNCTIONS).unwrap_or_default();
+    let id = connection.request(PAGE_GOTO.name, &json!({ "page_id": page, "url": url }))?;
     connection.browser_answer(id)?;
     let answer = evaluate(connection, &page, "() => document.title", None, "isolated")?;
     checks.check(

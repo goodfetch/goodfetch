@@ -99,7 +99,8 @@ use goodfetch_protocol::page::{
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 use goodfetch_protocol::usage::REQUESTS;
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{Map, Value};
 
 use crate::approvals::Approvals;
 use crate::blocks::{Block, BlockClassifier, NoBlocks};
@@ -124,8 +125,9 @@ use crate::page_navigation::{self, Destination};
 use crate::page_owner::PageOwners;
 use crate::page_reads;
 use crate::page_value::{
-    BrowserPages, DiscoveredByClicking, EngineFetch, EngineFetched, FetchedBody, HandlerPages,
-    HeldPlace, Opening, OwnFetch, PageValue, PooledSession, ProgramPages, ServedFormatsAhead,
+    BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking, EngineFetch,
+    EngineFetched, FetchedBody, HandlerPages, HeldPlace, Opening, OwnFetch, PageValue,
+    PooledSession, ProgramPages, ServedFormatsAhead,
 };
 use crate::placeholders::{HeaderPlaceholders, Placeholders};
 use crate::proxy;
@@ -152,6 +154,15 @@ mod scroll_collect;
 pub(crate) mod served_formats;
 mod storage;
 mod waits;
+
+/// What a navigation's one composed detection read found (ADR 0140's C4):
+/// its Block cause, whether Consent detected a prompt, and the read passed
+/// on to `recovery::judge_with_read`.
+struct DetectedNavigation {
+    block: Option<crate::blocks::Block>,
+    consent_detected: bool,
+    read: recovery::NavigationRead,
+}
 
 /// What the page crate adds to the engine (ADR 0087): its run state's
 /// Sessions table and the handlers of `run.new_page`, of the Sessions'
@@ -314,7 +325,13 @@ pub fn contribution_with(
             .with_needs_you_source(approvals.needs_you_source())
             .with_run_state_tables(sessions::TABLES)
             .with_politeness_tables(proxy::TABLES)
-            .with_clean_up_versions(pages.interception.versions()),
+            .with_clean_up_versions(pages.interception.versions())
+            .with_recorded_weakening(
+                &goodfetch_protocol::page::BROWSER_BLOCK_CLASSIFICATION,
+                &goodfetch_protocol::audit::FEATURE_SWITCHED_OFF,
+                goodfetch_protocol::page::BROWSER_BLOCK_CLASSIFICATION.default,
+            )
+            .with_report_part(Arc::new(blocked::ReportPart)),
         &pages,
     );
     let contribution = with_page_read_handlers(contribution, &pages);
@@ -432,12 +449,13 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
             move |params: EvaluateParams, context: CallContext| {
                 let pages = evaluating.clone();
                 async move {
-                    let expression =
-                        page_functions::expression(&params.function, params.arg.as_ref());
+                    let world = params.world.unwrap_or_default();
+                    let prepared =
+                        page_functions::prepare(&params.function, params.arg.as_ref(), world);
                     pages
                         .evaluate(
                             &params.page_id,
-                            (&expression, params.world),
+                            &prepared,
                             (Injection::Evaluate, PAGE_EVALUATE.name),
                             &context,
                         )
@@ -450,15 +468,20 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
             move |params: LocatorEvaluateAllParams, context: CallContext| {
                 let pages = evaluating_all.clone();
                 async move {
-                    let expression = page_functions::on_locator(
+                    let world = params.world.unwrap_or_default();
+                    let prepared = page_functions::prepare_on_locator(
                         &params.function,
                         params.arg.as_ref(),
-                        (&params.locator.selector, Matches::All),
-                    );
+                        (
+                            crate::locator::LocatorRef::of(&params.locator),
+                            Matches::All,
+                        ),
+                        world,
+                    )?;
                     pages
                         .evaluate(
                             &params.locator.page_id,
-                            (&expression, params.world),
+                            &prepared,
                             (Injection::EvaluateAll, LOCATOR_EVALUATE_ALL.name),
                             &context,
                         )
@@ -615,7 +638,7 @@ async fn gesture(
     let (limit, duration) = page.action_timeout.clone();
     let request = Request {
         operation,
-        selector: &locator.selector,
+        locator: crate::locator::LocatorRef::of(locator),
         handle: None,
         action,
         window: Window {
@@ -961,7 +984,7 @@ fn overrides(params: RouteOverridesParams) -> Overrides {
     Overrides {
         url: params.url,
         method: params.method,
-        headers: params.headers,
+        headers: params.headers.map(|headers| headers.into_iter().collect()),
         secret_headers: params.secret_headers,
         post_data: params.post_data,
     }
@@ -1251,6 +1274,67 @@ impl Drop for ClosingOnDrop {
     }
 }
 
+/// Owns the [`crate::sessions::EnginePage`] and paused [`browser_fetch::PendingBody`]
+/// handed out by `BrowserPages::fetch` until the caller reads or aborts it
+/// (issue 1632).
+struct EnginePendingBody {
+    engine_page: Option<crate::sessions::EnginePage>,
+    pending: Option<browser_fetch::PendingBody>,
+}
+
+impl crate::page_value::PendingBodyDriver for EnginePendingBody {
+    fn read(mut self: Box<Self>) -> Opening<'static, Result<FetchedBody, CallError>> {
+        Box::pin(async move {
+            let Some(mut engine_page) = self.engine_page.take() else {
+                return Err(crate::errors::network_error(
+                    "",
+                    "the browser closed the request's page",
+                ));
+            };
+            let Some(pending) = self.pending.take() else {
+                engine_page.close().await;
+                return Err(crate::errors::network_error(
+                    "",
+                    "the browser closed the request's page",
+                ));
+            };
+            let result = {
+                let (driver, document_continued) = engine_page.fetch_parts();
+                pending.read(driver, document_continued).await
+            };
+            engine_page.close().await;
+            result.map(|body| match body {
+                browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
+                browser_fetch::Body::Cut { received, expected } => {
+                    FetchedBody::Cut { received, expected }
+                }
+            })
+        })
+    }
+
+    fn abort(mut self: Box<Self>) -> Opening<'static, ()> {
+        Box::pin(async move {
+            if let Some(engine_page) = self.engine_page.take() {
+                if let Some(pending) = self.pending.take() {
+                    pending.abort(engine_page.driver()).await;
+                }
+                engine_page.close().await;
+            }
+        })
+    }
+}
+
+impl Drop for EnginePendingBody {
+    fn drop(&mut self) {
+        if let Some(engine_page) = self.engine_page.take()
+            && let Some(pending) = self.pending.take()
+            && let Some(paused_id) = pending.paused_id()
+        {
+            engine_page.close_failing(paused_id.clone());
+        }
+    }
+}
+
 impl BrowserPages for Opener {
     fn open<'a>(
         &'a self,
@@ -1299,6 +1383,9 @@ impl BrowserPages for Opener {
             // Its document is fetched with the crawl request's method and
             // body for as long as the navigation goes on, its request charged
             // at its admission already.
+            if own.filter_lists_off {
+                page.owner.interception().disable_lists();
+            }
             let sent = page.owner.interception().send_own(own, own_placeholders);
             if own.bypass_cache {
                 CdpPage::of(&page.driver).set_cache_disabled(true).await?;
@@ -1425,6 +1512,23 @@ impl BrowserPages for Opener {
         })
     }
 
+    fn sample_facts<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, BrowserSampleFacts> {
+        Box::pin(async move {
+            let Ok(page) = self.pages.sessions.page(page_id).await else {
+                return BrowserSampleFacts::default();
+            };
+            page.owner.interception().sample_facts()
+        })
+    }
+
+    fn browser_available<'a>(
+        &'a self,
+        run: &'a BrowserRun,
+        context: &'a CallContext,
+    ) -> Opening<'a, bool> {
+        Box::pin(self.pages.sessions.browser_available(run, context))
+    }
+
     fn fetch<'a>(
         &'a self,
         run_id: &'a RunId,
@@ -1464,23 +1568,49 @@ impl BrowserPages for Opener {
                 placeholders: None,
             };
             // A cancelled fetch closes the engine's page as it drops.
-            let engine_page = self
+            let mut engine_page = self
                 .pages
                 .sessions
                 .engine_page(&session, &value, EngineWork::Request)
                 .await?;
-            let fetched = browser_fetch::send(engine_page.driver(), &steps, &sent).await;
-            let forwarded = fetched.as_ref().is_ok_and(|fetched| {
-                !fetched.response.from_service_worker
-                    && engine_page
-                        .driver()
-                        .proxy()
-                        .is_some_and(|proxy| proxy.forwarded(&fetched.response.url))
-            });
-            engine_page.close().await;
-            let fetched = fetched?;
-            let headers = fetched
-                .response
+            let opened = {
+                let (driver, document_continued) = engine_page.fetch_parts();
+                browser_fetch::open(driver, document_continued, &steps, &sent).await
+            };
+            let opened = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    engine_page.close().await;
+                    return Err(error);
+                }
+            };
+            let (response, body, forwarded) = match opened {
+                browser_fetch::Opened::Ready { fetched, forwarded } => {
+                    engine_page.close().await;
+                    let body = match fetched.body {
+                        browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
+                        browser_fetch::Body::Cut { received, expected } => {
+                            FetchedBody::Cut { received, expected }
+                        }
+                    };
+                    (fetched.response, body, forwarded)
+                }
+                browser_fetch::Opened::Paused {
+                    response,
+                    forwarded,
+                    pending,
+                } => (
+                    response,
+                    FetchedBody::Pending(crate::page_value::PendingBody::new(Box::new(
+                        EnginePendingBody {
+                            engine_page: Some(engine_page),
+                            pending: Some(*pending),
+                        },
+                    ))),
+                    forwarded,
+                ),
+            };
+            let headers = response
                 .headers
                 .iter()
                 .flat_map(|(name, values)| {
@@ -1490,15 +1620,10 @@ impl BrowserPages for Opener {
                 })
                 .collect();
             Ok(EngineFetched {
-                url: fetched.response.url,
-                status: fetched.response.status,
+                url: response.url,
+                status: response.status,
                 headers,
-                body: match fetched.body {
-                    browser_fetch::Body::Whole(bytes) => FetchedBody::Whole(bytes),
-                    browser_fetch::Body::Cut { received, expected } => {
-                        FetchedBody::Cut { received, expected }
-                    }
-                },
+                body,
                 forwarded,
             })
         })
@@ -1508,24 +1633,52 @@ impl BrowserPages for Opener {
         &'a self,
         page_id: &'a PageId,
         function: &'static str,
-        mut argument: Value,
+        argument: Value,
+        cosmetic: CosmeticSelectors,
         operation: &'static str,
     ) -> Opening<'a, Result<Option<Value>, CallError>> {
+        /// Borrows the read's object fields and the page's applied cosmetic
+        /// selectors directly into CDP serialization with zero selector clones
+        /// (C2-2).
+        #[derive(Serialize)]
+        struct WithCosmetic<'a> {
+            #[serde(flatten)]
+            argument: &'a Map<String, Value>,
+            cosmetic: &'a [String],
+        }
+
         Box::pin(async move {
             let page = self.pages.sessions.page(page_id).await?;
-            let cosmetic = page.owner.hiding().applied().await;
-            if let Some(fields) = argument.as_object_mut() {
-                fields.insert("cosmetic".to_owned(), cosmetic.into());
-            }
-            page.life
-                .call(PageEvent::Read, async {
-                    page.owner
-                        .reads(CdpPage::of(&page.driver))
-                        .await?
-                        .in_page(function, argument, operation)
+            match (cosmetic, argument) {
+                (CosmeticSelectors::Include, Value::Object(mut fields)) => {
+                    fields.remove("cosmetic");
+                    page.life
+                        .call(PageEvent::Read, async {
+                            let applied = page.owner.hiding().applied().await;
+                            let argument = WithCosmetic {
+                                argument: &fields,
+                                cosmetic: &applied,
+                            };
+                            page.owner
+                                .reads(CdpPage::of(&page.driver))
+                                .await?
+                                .in_page(function, &argument, operation)
+                                .await
+                        })
                         .await
-                })
-                .await
+                }
+                (_, argument) => {
+                    page.life
+                        .call(PageEvent::Read, async {
+                            page.owner
+                                .reads(CdpPage::of(&page.driver))
+                                .await?
+                                .in_page(function, argument, operation)
+                                .await
+                        })
+                        .await
+                }
+            }
         })
     }
 
@@ -1579,20 +1732,19 @@ impl BrowserPages for Opener {
 
     fn discover_links_by_clicking<'a>(
         &'a self,
-        page_id: &'a PageId,
-        selector: &'a str,
+        locator: &'a Locator,
         context: &'a CallContext,
     ) -> Opening<'a, Result<DiscoveredByClicking, CallError>> {
         Box::pin(async move {
             let (page, _) = self
                 .pages
                 .open(
-                    page_id,
+                    &locator.page_id,
                     |page| Ok(Some(page.driver.action_deadline().clone())),
                     Some(context),
                 )
                 .await?;
-            discovery::run(&self.pages.sessions, &page, page_id, selector, context).await
+            discovery::run(&self.pages.sessions, &page, locator, context).await
         })
     }
 }
@@ -1804,14 +1956,24 @@ impl Pages {
         if let Some(failure) = Self::left_failure(&page) {
             return Err(failure);
         }
-        let Some(response) = arrival::arrived(page_id, navigated?, events).await else {
+        let page_navigation::NavigationArrived {
+            arrived,
+            read_encoding,
+        } = navigated?;
+        let Some(response) = arrival::arrived(page_id, arrived, events).await else {
             return Ok(Navigated { response: None });
         };
         Box::pin(self.finish_navigation(
             page_id,
             &page,
             (destination, wait_until, timeout),
-            (response, blocked_before, run_hooks, applied_scriptlets),
+            (
+                response,
+                read_encoding,
+                blocked_before,
+                run_hooks,
+                applied_scriptlets,
+            ),
             events,
             context,
         ))
@@ -1827,8 +1989,9 @@ impl Pages {
         page_id: &PageId,
         page: &OpenPage,
         (destination, wait_until, timeout): (Destination<'_>, WaitUntil, Option<Option<u64>>),
-        (response, blocked_before, run_hooks, applied_scriptlets): (
+        (mut response, read_encoding, blocked_before, run_hooks, applied_scriptlets): (
             PageResponse,
+            bool,
             u64,
             bool,
             Option<crate::interception::AppliedScriptlets>,
@@ -1845,26 +2008,27 @@ impl Pages {
             )
             .await?;
         }
-        // Every document a Session's navigation reached is judged: its Block
-        // cause first, which raises `blocked` (ADRs 0088 and 0092), unless
-        // it checks the browser and the Filter lists touched its
-        // navigation, which loads it once more with blocking off (ADR 0047);
-        // then its Page check (ADRs 0006 and 0092).
+        // Every document a Session's navigation reached is judged in one
+        // composed detection read (ADR 0140's C4, #3239): Block markers,
+        // Page check / built-in detector / Wall detection, Consent prompt
+        // runner first-pass state, and `document.characterSet`. Its Block
+        // cause is classified first (ADRs 0088 and 0092), unless it checks
+        // the browser and the Filter lists touched its navigation, which
+        // loads it once more with blocking off (ADR 0047); then its Page
+        // check (ADRs 0006 and 0092).
         let page_events = self.events(page_id)?;
         page_events.judged(&response.request_id);
         let received = page_events
             .answered_at(&response.request_id)
             .unwrap_or_else(|| page.clock.wall());
-        let operation = Some(destination.operation());
-        let work = page.run.identity.metrics().counted_work();
-        let block = blocked::block_of(
-            &page.driver,
-            work,
-            self.blocks.as_ref(),
-            &response,
-            operation,
-        )
-        .await?;
+        let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
+        let DetectedNavigation {
+            block,
+            consent_detected,
+            read,
+        } = self
+            .detect_navigation(page, &judging, &mut response, read_encoding)
+            .await?;
         let touched = page.owner.interception().lists_blocked() > blocked_before;
         if let Some(block) = &block {
             stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
@@ -1873,11 +2037,7 @@ impl Pages {
                 return Err(blocked::blocked(block.clone(), &response, received));
             }
         }
-        let judged = recovery::judge(
-            &arrival::judging(page, page_id, destination, self.blocks.as_ref()),
-            &response,
-        )
-        .await;
+        let judged = recovery::judge_with_read(&judging, &response, read).await;
         let first = blocking_off::FirstLoad {
             destination,
             wait_until,
@@ -1886,6 +2046,7 @@ impl Pages {
             judged,
             block,
             touched,
+            consent_detected,
         };
         let navigated = self
             .settle_navigation(
@@ -1925,14 +2086,14 @@ impl Pages {
         let destination = first.destination;
         let wait_until = first.wait_until;
         let timeout = first.timeout;
-        let navigated = match self
+        let (navigated, consent_detected) = match self
             .unless_blocking_broke_it(page_id, page, first, events)
             .await
         {
-            Ok(navigated) => navigated,
+            Ok(outcome) => outcome,
             Err(error) => {
                 page.owner.interception().discard_cached_navigation();
-                Box::pin(self.recover_logged_out(
+                let recovered = Box::pin(self.recover_logged_out(
                     page_id,
                     page,
                     destination,
@@ -1942,13 +2103,14 @@ impl Pages {
                     Some(events),
                     Some(context),
                 ))
-                .await?
+                .await?;
+                (recovered, false)
             }
         };
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
         if let Err(error) = self
-            .consent_verdict(page_id, page, true, Some(context))
+            .consent_verdict(page_id, page, consent_detected, Some(context))
             .await
         {
             page.owner.interception().discard_cached_navigation();
@@ -2050,15 +2212,14 @@ impl Pages {
                 until: None,
                 timeout: None,
             };
-            if let Err(error) = self
-                .pause_with_origin(
-                    pause_params,
-                    context.form(),
-                    goodfetch_protocol::run::PauseOrigin::Engine {
-                        step: goodfetch_protocol::run::EngineStep::LoginRecovery,
-                    },
-                )
-                .await
+            if let Err(error) = Box::pin(self.pause_with_origin(
+                pause_params,
+                context.form(),
+                goodfetch_protocol::run::PauseOrigin::Engine {
+                    step: goodfetch_protocol::run::EngineStep::LoginRecovery,
+                },
+            ))
+            .await
             {
                 if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name {
                     return Err(crate::code_sources::code_source_unavailable(
@@ -2129,13 +2290,19 @@ impl Pages {
         }
         // A cancelled call closes the engine's page as it drops.
         // A command its lease check withheld ends the page (P31).
-        let engine_page = self
+        let mut engine_page = self
             .sessions
             .engine_page(&page.session, &page.driver.value(), EngineWork::Request)
             .await
             .map_err(|error| page.life.withheld(error))?;
-        let fetched =
-            browser_fetch::send(&engine_page.driver().having_spent(spent), &steps, &request).await;
+        let (driver, document_continued) = engine_page.fetch_parts();
+        let fetched = browser_fetch::send(
+            &driver.having_spent(spent),
+            document_continued,
+            &steps,
+            &request,
+        )
+        .await;
         engine_page.close().await;
         let fetched = fetched.map_err(|error| page.life.withheld(error))?;
         // A page a program opened records what the response's robots.txt
@@ -2200,16 +2367,15 @@ impl Pages {
         )
     }
 
-    /// Runs `expression`, a page function's call as `page_functions` built
-    /// it, on the page `page_id`, in `world`, the main world when absent,
-    /// for the operation `operation`, and answers its JSON; a main-world
-    /// call marks the Session in Provenance as `injection`. Its errors are
-    /// spelled in `form`.
+    /// Runs `prepared`, a page function's call as `page_functions` built
+    /// it, on the page `page_id`, for the operation `operation`,
+    /// and answers its JSON; a main-world call marks the Session in
+    /// Provenance as `injection`. Its errors are spelled in `form`.
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %page_id.0, operation = operation, run_id = tracing::field::Empty))]
     async fn evaluate(
         &self,
         page_id: &PageId,
-        (expression, world): (&str, Option<World>),
+        prepared: &page_functions::Prepared,
         (injection, operation): (Injection, &'static str),
         context: &CallContext,
     ) -> Result<Evaluated, CallError> {
@@ -2222,8 +2388,7 @@ impl Pages {
             )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        let world = world.unwrap_or_default();
-        if world == World::Main {
+        if prepared.world() == World::Main {
             page.injections
                 .mark(&page.run.trace, &page.session, page_id, injection)
                 .await;
@@ -2231,10 +2396,13 @@ impl Pages {
         page.sending(operation).await?;
         let returns = page
             .life
-            .call(
-                PageEvent::read(context.surface().acts_for_model()),
-                page_reads::evaluate(&CdpPage::of(&page.driver), expression, world, operation),
-            )
+            .call(PageEvent::read(context.surface().acts_for_model()), async {
+                page.owner
+                    .reads(CdpPage::of(&page.driver))
+                    .await?
+                    .evaluate(prepared, operation)
+                    .await
+            })
             .await?;
         self.sessions.persist_page_state(&page).await;
         page_functions::answered(returns, (form, operation))
@@ -2401,31 +2569,61 @@ impl Pages {
         }
     }
 
+    /// Runs a navigation's one composed detection read on `response`,
+    /// populating `response.encoding` when `read_encoding` is true and
+    /// classifying its Block cause from the markers found (ADR 0140's C4,
+    /// #3239).
+    async fn detect_navigation(
+        &self,
+        page: &OpenPage,
+        judging: &recovery::Judging<'_>,
+        response: &mut PageResponse,
+        read_encoding: bool,
+    ) -> Result<DetectedNavigation, CallError> {
+        let block_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), response);
+        let mut read = recovery::detect(
+            judging,
+            response,
+            recovery::DetectionPlan {
+                markers: block_plan.markers,
+                check_consent: ConsentHandling::of(&page.run.identity) != ConsentHandling::Off,
+                read_encoding,
+            },
+        )
+        .await?;
+        if read_encoding {
+            response.encoding = read.take_encoding();
+        }
+        let consent_detected = read.consent_detected();
+        let block = blocked::classify(
+            &page.run,
+            self.blocks.as_ref(),
+            response,
+            block_plan.party,
+            read.markers(),
+        );
+        Ok(DetectedNavigation {
+            block,
+            consent_detected,
+            read,
+        })
+    }
+
     /// Raises the consent wall the Consent prompt runner left in the main
     /// document of `page`, the page `page_id`, once, after waiting, within
     /// the page's action deadline, for the verdict on a prompt the runner's
-    /// first pass there found (ADR 0048): a call that `navigated` asks the
-    /// runner first whether it found one, as its report may still be on its
-    /// way.
+    /// first pass there found (ADR 0048): `consent_detected` is what
+    /// `recovery`'s composed detection read saw on this navigation.
     async fn consent_verdict(
         &self,
         page_id: &PageId,
         page: &OpenPage,
-        navigated: bool,
+        consent_detected: bool,
         context: Option<&CallContext>,
     ) -> Result<(), CallError> {
         let form = context.map_or(Form::Catalog, CallContext::form);
         let walls = page.owner.consent_walls();
-        // With `consent.handling: off` no runner looks, so there is nothing
-        // to ask (#2434).
-        if navigated
-            && ConsentHandling::of(&page.run.identity) != ConsentHandling::Off
-            && crate::consent::first_pass_found(
-                &page.driver,
-                page.run.identity.metrics().counted_work(),
-            )
-            .await
-        {
+        if consent_detected {
             walls.detected();
         }
         let (_, limit) = &page.action_timeout;
@@ -2507,26 +2705,32 @@ impl Pages {
             return Ok(());
         };
         record_scriptlets_for_url(page_id, page, &response.url, None).await;
-        if let Some(block) = blocked::block_of(
-            &page.driver,
-            page.run.identity.metrics().counted_work(),
-            self.blocks.as_ref(),
+        let block_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), &response);
+        let judging =
+            arrival::judging_unsent(page, page_id, &requested, waiting, self.blocks.as_ref());
+        let detected = recovery::detect(
+            &judging,
             &response,
-            waiting,
+            recovery::DetectionPlan {
+                markers: block_plan.markers,
+                check_consent: false,
+                read_encoding: false,
+            },
         )
         .await
-        .map_err(|error| (error, None))?
-        {
+        .map_err(|error| (error, None))?;
+        if let Some(block) = blocked::classify(
+            &page.run,
+            self.blocks.as_ref(),
+            &response,
+            block_plan.party,
+            detected.markers(),
+        ) {
             stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
             page.owner.interception().discard_cached_navigation();
             return Err((blocked::blocked(block, &response, received), None));
         }
-        match recovery::judge(
-            &arrival::judging_unsent(page, page_id, &requested, waiting, self.blocks.as_ref()),
-            &response,
-        )
-        .await
-        {
+        match recovery::judge_with_read(&judging, &response, detected).await {
             Ok(()) => {
                 page.owner.interception().commit_cached_navigation().await;
                 Ok(())
@@ -2556,7 +2760,7 @@ impl Pages {
                 Err((error, Some(requested))) => {
                     let events = context.map(CallContext::events);
                     let deadline = page.driver.navigation_deadline(None)?;
-                    self.recover_logged_out(
+                    Box::pin(self.recover_logged_out(
                         page_id,
                         page,
                         Destination::Url(&requested),
@@ -2565,7 +2769,7 @@ impl Pages {
                         error,
                         events,
                         context,
-                    )
+                    ))
                     .await?;
                     page.owner.interception().commit_cached_navigation().await;
                     Ok(())
@@ -2611,68 +2815,9 @@ impl Pages {
         context: Option<&CallContext>,
     ) -> Result<PageFormats, CallError> {
         if let Some(served) = self.product.document(&params.page_id) {
-            let identity = &served.run.identity;
-            tracing::Span::current().record("run_id", identity.id().as_str());
-            let request = params.formats;
-            // Formats read ahead in the document's hand-off answer a call
-            // asking for them (issue 2189).
-            if let Some(ahead) = &served.formats
-                && let Some(formats) = ahead.answers(request)
-            {
-                if let Some(entry) = ahead.entry(&params.page_id) {
-                    trace::provenance(&served.run.trace, entry).await;
-                }
-                return Ok(formats.clone());
-            }
-            let document = SerializedDocument {
-                html: served.html.clone(),
-                url: served.url.clone(),
-                base_url: served.base_url.clone(),
-            };
-            let resolved = identity.settings().map(RunSettings::resolved);
-            let extractor = extractor::served(resolved, served.extractor);
-            let measure = clean_up::ShareMeasure::of(resolved);
-            // A request that reads nothing takes no cosmetic rule, so it
-            // loads no Filter list (#2573).
-            let cosmetic = if clean_up::reads_nothing(&request) {
-                None
-            } else {
-                self.interception
-                    .served_cosmetic(&interception_run(&served.run))
-                    .await
-            };
-            let work = identity.metrics().counted_work().clone();
-            let read = move |kept: Option<&ParsedHtml>| {
-                clean_up::read(
-                    (&document, kept),
-                    Serialization::Served,
-                    request,
-                    (extractor.extractor(), measure),
-                    (cosmetic.as_ref(), &[]),
-                    &work,
-                )
-            };
-            // A page whose handler's reads keep its untouched tree reads a
-            // copy of it, on its owner (ADR 0138); any other parses it.
-            let (formats, read) = match &served.tree {
-                // A request that reads nothing of the page needs no tree
-                // and no blocking thread (issue 2189).
-                _ if clean_up::reads_nothing(&request) => read(None),
-                // Its tree is gone only as its Run stops, or after a read
-                // of it panicked.
-                Some(tree) => tree
-                    .read(move |kept| read(Some(kept)))
-                    .await
-                    .ok_or_else(|| sessions::page_closed(&params.page_id))?,
-                None => {
-                    let counted = identity.metrics().counted_work();
-                    identity.owner().analysis(counted, move || read(None)).await
-                }
-            };
-            if let Some(read) = read {
-                trace::provenance(&served.run.trace, read.entry(&params.page_id, None)).await;
-            }
-            return Ok(formats);
+            return self
+                .served_formats(&params.page_id, params.formats, &served)
+                .await;
         }
         let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
         let (page, _) = self.open(&params.page_id, deadline, context).await?;
@@ -2714,10 +2859,86 @@ impl Pages {
             })
             .await;
         if let Some(read) = read {
+            page.owner
+                .interception()
+                .record_removed_fields(read.removed_fields());
             record_formats_provenance(&page, read.entry(&params.page_id, Some(&page.session)))
                 .await;
         }
         plugin_extractor::answered(&page.run, plugin.as_deref(), request, formats, raw).await
+    }
+
+    /// Reads `request` from a fetch-tier `served` document, using any
+    /// pre-computed formats ahead and recording removed fields and Provenance.
+    async fn served_formats(
+        &self,
+        page_id: &PageId,
+        request: FormatsRequest,
+        served: &crate::page_value::ServedDocument,
+    ) -> Result<PageFormats, CallError> {
+        let identity = &served.run.identity;
+        tracing::Span::current().record("run_id", identity.id().as_str());
+        // Formats read ahead in the document's hand-off answer a call
+        // asking for them (issue 2189).
+        if let Some(ahead) = &served.formats
+            && let Some(formats) = ahead.answers(request)
+        {
+            served.removed_fields.record(ahead.removed_fields());
+            if let Some(entry) = ahead.entry(page_id) {
+                trace::provenance(&served.run.trace, entry).await;
+            }
+            return Ok(formats.clone());
+        }
+        let document = SerializedDocument {
+            html: served.html.clone(),
+            url: served.url.clone(),
+            base_url: served.base_url.clone(),
+        };
+        let resolved = identity.settings().map(RunSettings::resolved);
+        let extractor = extractor::served(resolved, served.extractor);
+        let measure = clean_up::ShareMeasure::of(resolved);
+        // A request that reads nothing takes no cosmetic rule, so it
+        // loads no Filter list (#2573).
+        let cosmetic = if clean_up::reads_nothing(&request) {
+            None
+        } else {
+            self.interception
+                .served_cosmetic(&interception_run(&served.run))
+                .await
+        };
+        let work = identity.metrics().counted_work().clone();
+        let read = move |kept: Option<&ParsedHtml>| {
+            clean_up::read(
+                (&document, kept),
+                Serialization::Served,
+                request,
+                (extractor.extractor(), measure),
+                (cosmetic.as_ref(), &[]),
+                &work,
+            )
+        };
+        // A page whose handler's reads keep its untouched tree reads a
+        // copy of it, on its owner (ADR 0138); any other parses it.
+        let (formats, read) = match &served.tree {
+            // A request that reads nothing of the page needs no tree
+            // and no blocking thread (issue 2189).
+            _ if clean_up::reads_nothing(&request) => read(None),
+            // Its tree is gone only as its Run stops, or after a read
+            // of it panicked.
+            Some(tree) => tree
+                .read(move |kept| read(Some(kept)))
+                .await
+                .ok_or_else(|| sessions::page_closed(page_id))?,
+            None => {
+                let counted = identity.metrics().counted_work();
+                identity.owner().analysis(counted, move || read(None)).await
+            }
+        };
+        if let Some(read) = read {
+            served.removed_fields.record(read.removed_fields());
+            trace::provenance(&served.run.trace, read.entry(page_id, None)).await;
+        }
+        Ok(formats)
     }
 
     /// The fields `params` declares, read from the browser page's document

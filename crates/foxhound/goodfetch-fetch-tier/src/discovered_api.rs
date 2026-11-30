@@ -30,6 +30,7 @@
 //! Each series is replayed to its end before the next starts; the tier
 //! asks for a next call only while a wait remains unanswered.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -225,14 +226,119 @@ fn number(text: &str) -> Option<u64> {
         .flatten()
 }
 
-/// The parts of `url` a plan reads: its path segments and its query pairs.
-fn parts(url: &Url) -> (Vec<String>, Vec<(String, String)>) {
-    (
-        url.path().split('/').map(str::to_owned).collect(),
-        url.query_pairs()
-            .map(|(name, value)| (name.into_owned(), value.into_owned()))
-            .collect(),
-    )
+/// One raw `&`-separated query entry's value: absent (`?flag`) or present
+/// (`?k=v`, preserving raw percent-encoding and `+`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawValue<'a> {
+    Bare,
+    Value(&'a str),
+}
+
+/// Raw `&`-separated query entries of `url`, keeping each entry's exact
+/// percent-encoding and `+` characters intact (ADR 0120).
+fn raw_query_entries(url: &Url) -> Vec<(&str, RawValue<'_>)> {
+    let Some(query) = url.query() else {
+        return Vec::new();
+    };
+    if query.is_empty() {
+        return Vec::new();
+    }
+    query
+        .split('&')
+        .map(|entry| match entry.split_once('=') {
+            Some((name, value)) => (name, RawValue::Value(value)),
+            None => (entry, RawValue::Bare),
+        })
+        .collect()
+}
+
+/// Joins raw query entries back into a query string without re-encoding
+/// existing percent-escapes or turning `%20` into `+`.
+fn format_raw_query<'a>(
+    entries: impl IntoIterator<Item = (&'a str, RawValue<'a>)>,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut any = false;
+    for (name, value) in entries {
+        if any {
+            out.push('&');
+        }
+        any = true;
+        out.push_str(name);
+        if let RawValue::Value(value) = value {
+            out.push('=');
+            out.push_str(value);
+        }
+    }
+    any.then_some(out)
+}
+
+/// Percent-encodes a synthesized query value (such as a cursor read from a JSON
+/// response) using WHATWG query encoding (`%20` for space, never `+`), while
+/// leaving all other parameters on the URL untouched.
+fn encode_query_value(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_graphic()
+            && !matches!(byte, b'&' | b'=' | b'#' | b'%' | b'+' | b'"' | b'<' | b'>')
+        {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn raw_query_value<'a>(entries: &'a [(&'a str, RawValue<'a>)], name: &str) -> Option<RawValue<'a>> {
+    entries
+        .iter()
+        .find(|(entry_name, _)| *entry_name == name)
+        .map(|(_, value)| *value)
+}
+
+/// Decodes one `application/x-www-form-urlencoded` query component (a raw name
+/// or value already split on `&`), allocating only when `%` or `+` is present.
+fn decode_query_component(raw: &str) -> Cow<'_, str> {
+    if !raw.contains(['%', '+']) {
+        return Cow::Borrowed(raw);
+    }
+    // `raw` comes from splitting a query on `&`, so it contains no `&`.
+    // Prefixing `=` makes `form_urlencoded::parse` decode the whole slice as
+    // one value even when `raw` itself contains `=`.
+    let mut prefixed = Vec::with_capacity(raw.len() + 1);
+    prefixed.push(b'=');
+    prefixed.extend_from_slice(raw.as_bytes());
+    let decoded = url::form_urlencoded::parse(&prefixed)
+        .next()
+        .map(|(_, value)| value.into_owned())
+        .unwrap_or_default();
+    Cow::Owned(decoded)
+}
+
+fn decode_raw_value(value: RawValue<'_>) -> Cow<'_, str> {
+    match value {
+        RawValue::Bare => Cow::Borrowed(""),
+        RawValue::Value(raw) => decode_query_component(raw),
+    }
+}
+
+fn decoded_query_value<'a>(
+    entries: &'a [(&'a str, RawValue<'a>)],
+    decoded_name: &str,
+) -> Option<RawValue<'a>> {
+    entries
+        .iter()
+        .find(|(entry_name, _)| decode_query_component(entry_name) == decoded_name)
+        .map(|(_, value)| *value)
+}
+
+/// The parts of `url` a plan reads: its raw path segments and its raw query
+/// entries, keeping percent-encoding and `+` intact (ADR 0120).
+fn parts(url: &Url) -> (Vec<&str>, Vec<(&str, RawValue<'_>)>) {
+    (url.path().split('/').collect(), raw_query_entries(url))
 }
 
 /// The plan of one endpoint's `calls`, in whatever order they were
@@ -271,8 +377,11 @@ fn by_page_number<'a>(calls: &[&'a Call]) -> Option<Vec<&'a Call>> {
         .map(|call| {
             let (segments, pairs) = parts(&call.url);
             let at = match &place {
-                Place::Query { name } => query(&pairs, name)?,
-                Place::Segment { index } => segments.get(*index)?,
+                Place::Query { name } => match raw_query_value(&pairs, name)? {
+                    RawValue::Value(value) => value,
+                    RawValue::Bare => return None,
+                },
+                Place::Segment { index } => *segments.get(*index)?,
             };
             Some((number(at)?, *call))
         })
@@ -311,8 +420,14 @@ fn page_number(calls: &[&Call]) -> Option<Place> {
         let (before, after) = (parts(&pair[0].url), parts(&pair[1].url));
         let found = differing(&before, &after)?;
         let (was, is) = match &found {
-            Place::Query { name } => (query(&before.1, name)?, query(&after.1, name)?),
-            Place::Segment { index } => (before.0.get(*index)?, after.0.get(*index)?),
+            Place::Query { name } => match (
+                raw_query_value(&before.1, name)?,
+                raw_query_value(&after.1, name)?,
+            ) {
+                (RawValue::Value(was), RawValue::Value(is)) => (was, is),
+                _ => return None,
+            },
+            Place::Segment { index } => (*before.0.get(*index)?, *after.0.get(*index)?),
         };
         if number(was)?.checked_add(1)? != number(is)? {
             return None;
@@ -325,10 +440,10 @@ fn page_number(calls: &[&Call]) -> Option<Place> {
 }
 
 /// The one place where `before` and `after` differ, when they hold the
-/// same segments and query names and only one value differs.
+/// same segments and raw query names and only one value differs.
 fn differing(
-    before: &(Vec<String>, Vec<(String, String)>),
-    after: &(Vec<String>, Vec<(String, String)>),
+    before: &(Vec<&str>, Vec<(&str, RawValue<'_>)>),
+    after: &(Vec<&str>, Vec<(&str, RawValue<'_>)>),
 ) -> Option<Place> {
     if before.0.len() != after.0.len() || before.1.len() != after.1.len() {
         return None;
@@ -339,7 +454,7 @@ fn differing(
         .zip(&after.0)
         .enumerate()
         .filter(|(_, (was, is))| was != is)
-        .map(|(index, _)| Place::Segment { index })
+        .map(|(index, _)| Some(Place::Segment { index }))
         .chain(
             before
                 .1
@@ -347,36 +462,20 @@ fn differing(
                 .zip(&after.1)
                 .filter(|((was_name, was), (is_name, is))| was_name != is_name || was != is)
                 .map(|((name, _), (is_name, _))| {
-                    if name == is_name {
-                        Place::Query { name: name.clone() }
-                    } else {
-                        // A reordered query is no page number.
-                        Place::Query {
-                            name: String::new(),
-                        }
-                    }
+                    // A reordered query is no page number.
+                    (name == is_name).then(|| Place::Query {
+                        name: (*name).to_owned(),
+                    })
                 }),
         );
-    let place = places.next()?;
-    if places.next().is_some()
-        || place
-            == (Place::Query {
-                name: String::new(),
-            })
-    {
+    let place = places.next()??;
+    if places.next().is_some() {
         return None;
     }
     Some(place)
 }
 
-fn query<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a String> {
-    pairs
-        .iter()
-        .find(|(pair, _)| pair == name)
-        .map(|(_, value)| value)
-}
-
-/// The query parameter that carries the cursor of `calls` and the path of
+/// The raw query parameter that carries the cursor of `calls` and the path of
 /// object keys each answer holds the next one at.
 fn cursor(calls: &[&Call]) -> Option<(String, Vec<String>)> {
     let mut found: Option<(String, Vec<String>)> = None;
@@ -386,26 +485,22 @@ fn cursor(calls: &[&Call]) -> Option<(String, Vec<String>)> {
             return None;
         }
         // Every query pair the call before sent, the cursor's aside.
-        let candidates: Vec<&(String, String)> = after
+        let candidates: Vec<&(&str, RawValue<'_>)> = after
             .1
             .iter()
-            .filter(|pair| !before.1.contains(pair))
+            .filter(|entry| !before.1.contains(entry))
             .collect();
-        let [(param, value)] = candidates.as_slice() else {
+        let [(param, raw_value)] = candidates.as_slice() else {
             return None;
         };
-        let rest = |pairs: &[(String, String)]| -> Vec<(String, String)> {
-            pairs
-                .iter()
-                .filter(|(name, _)| name != param)
-                .cloned()
-                .collect()
-        };
-        if rest(&before.1) != rest(&after.1) {
+        let rest_before = before.1.iter().filter(|(name, _)| name != param);
+        let rest_after = after.1.iter().filter(|(name, _)| name != param);
+        if !rest_before.eq(rest_after) {
             return None;
         }
-        let path = path_to(&pair[0].json, value)?;
-        let this = (param.clone(), path);
+        let decoded = decode_raw_value(*raw_value);
+        let path = path_to(&pair[0].json, &decoded)?;
+        let this = ((*param).to_owned(), path);
         if found.get_or_insert_with(|| this.clone()) != &this {
             return None;
         }
@@ -495,44 +590,41 @@ impl Series {
             } => (None, Some(name.as_str())),
             Self::Cursor { param, .. } => (None, Some(param.as_str())),
         };
-        let (sample_segments, sample_query) = parts(sample);
-        let (document_segments, document_query) = parts(document);
-        let (segments, pairs) = parts(&first);
-        let segments: Vec<String> = segments
-            .into_iter()
+        let sample_segments: Vec<&str> = sample.path().split('/').collect();
+        let document_segments: Vec<&str> = document.path().split('/').collect();
+        let segments: Vec<String> = first
+            .path()
+            .split('/')
             .enumerate()
             .map(|(index, segment)| {
                 if Some(index) == own_segment || segment.is_empty() {
-                    return segment;
+                    return segment.to_owned();
                 }
                 sample_segments
                     .iter()
                     .position(|held| *held == segment)
                     .and_then(|position| document_segments.get(position))
-                    .cloned()
+                    .copied()
                     .unwrap_or(segment)
+                    .to_owned()
             })
             .collect();
-        let pairs: Vec<(String, String)> = pairs
-            .into_iter()
-            .map(|(name, value)| {
-                if Some(name.as_str()) == own_query {
+        let sample_query = raw_query_entries(sample);
+        let document_query = raw_query_entries(document);
+        let mapped_query =
+            format_raw_query(raw_query_entries(&first).into_iter().map(|(name, value)| {
+                if Some(name) == own_query {
                     return (name, value);
                 }
-                let mapped = query(&sample_query, &name)
-                    .filter(|held| **held == value)
-                    .and_then(|_| query(&document_query, &name))
-                    .cloned()
+                let decoded_name = decode_query_component(name);
+                let mapped = decoded_query_value(&sample_query, &decoded_name)
+                    .filter(|held| decode_raw_value(*held) == decode_raw_value(value))
+                    .and_then(|_| decoded_query_value(&document_query, &decoded_name))
                     .unwrap_or(value);
                 (name, mapped)
-            })
-            .collect();
+            }));
         first.set_path(&segments.join("/"));
-        if pairs.is_empty() {
-            first.set_query(None);
-        } else {
-            first.query_pairs_mut().clear().extend_pairs(pairs);
-        }
+        first.set_query(mapped_query.as_deref());
         let first = first.to_string();
         match self {
             Self::Once { .. } => Self::Once { first },
@@ -586,13 +678,14 @@ impl Replay {
                 .filter(|cursor| self.cursors.insert(cursor.clone()))
                 .map(|cursor| {
                     let mut next = asked.clone();
-                    let pairs: Vec<(String, String)> = asked
-                        .query_pairs()
-                        .filter(|(name, _)| name != param)
-                        .map(|(name, value)| (name.into_owned(), value.into_owned()))
-                        .chain([(param.clone(), cursor)])
-                        .collect();
-                    next.query_pairs_mut().clear().extend_pairs(pairs);
+                    let encoded_cursor = encode_query_value(&cursor);
+                    let query = format_raw_query(
+                        raw_query_entries(asked)
+                            .into_iter()
+                            .filter(|(name, _)| *name != param.as_str())
+                            .chain([(param.as_str(), RawValue::Value(encoded_cursor.as_str()))]),
+                    );
+                    next.set_query(query.as_deref());
                     next
                 }),
         };
@@ -620,20 +713,23 @@ fn following(asked: &Url, at: &Place) -> Option<Url> {
     let mut next = asked.clone();
     match at {
         Place::Query { name } => {
-            let pairs: Vec<(String, String)> = asked
-                .query_pairs()
-                .map(|(pair, value)| {
-                    let value = if pair == *name {
-                        number(&value)
-                            .and_then(|page| page.checked_add(1))
-                            .map_or_else(|| value.clone().into_owned(), |page| page.to_string())
-                    } else {
-                        value.into_owned()
-                    };
-                    (pair.into_owned(), value)
-                })
-                .collect();
-            next.query_pairs_mut().clear().extend_pairs(pairs);
+            let entries = raw_query_entries(asked);
+            let next_page = raw_query_value(&entries, name).and_then(|value| match value {
+                RawValue::Value(raw) => number(raw)
+                    .and_then(|page| page.checked_add(1))
+                    .map(|page| page.to_string()),
+                RawValue::Bare => None,
+            });
+            let query = format_raw_query(entries.into_iter().map(|(pair, value)| {
+                if pair == name.as_str()
+                    && let Some(ref incremented) = next_page
+                {
+                    (pair, RawValue::Value(incremented.as_str()))
+                } else {
+                    (pair, value)
+                }
+            }));
+            next.set_query(query.as_deref());
         }
         Place::Segment { index } => {
             let mut segments: Vec<String> = asked.path().split('/').map(str::to_owned).collect();

@@ -39,10 +39,12 @@ const TEXT: &str = "Content coding page 8, decoded once and as labelled.";
 pub(crate) enum Case {
     HttpTierHandsTheDocumentOnAPage,
     CutBodiesFailTheirAttempt,
+    Http2CutBodyFailsItsAttempt,
     CloseDelimitedBodyIsWhole,
     UnprocessedRequestIsResent,
     RedirectLoopCostsItsCountAndOne,
     RedirectsSendTheFetchMethods,
+    AuthorizationDroppedAcrossOrigins,
     OtherRedirectsAreNotOk,
     HopsGoThroughTheGate,
     HopsGoThroughTheFrontier,
@@ -77,6 +79,9 @@ impl Case {
             "a-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler" => {
                 Some(Self::CutBodiesFailTheirAttempt)
             }
+            "an-http2-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler" => {
+                Some(Self::Http2CutBodyFailsItsAttempt)
+            }
             "a-body-its-connections-close-delimits-reaches-the-handler-whole" => {
                 Some(Self::CloseDelimitedBodyIsWhole)
             }
@@ -88,6 +93,9 @@ impl Case {
             }
             "each-redirect-status-sends-its-next-hop-with-the-method-and-body-fetch-specifies" => {
                 Some(Self::RedirectsSendTheFetchMethods)
+            }
+            "an-authorization-header-is-dropped-across-origins-and-kept-on-the-same-origin" => {
+                Some(Self::AuthorizationDroppedAcrossOrigins)
             }
             "a-3xx-fetch-does-not-follow-fails-with-response-not-ok-unless-crawl-handle-statuses-lists-it" => {
                 Some(Self::OtherRedirectsAreNotOk)
@@ -172,10 +180,16 @@ impl Case {
         match self {
             Self::HttpTierHandsTheDocumentOnAPage => http_tier(connection, site, checks),
             Self::CutBodiesFailTheirAttempt => edge::cut_bodies(connection, site, checks),
+            Self::Http2CutBodyFailsItsAttempt => {
+                edge::cut_body_http2(connection, home, site, checks)
+            }
             Self::CloseDelimitedBodyIsWhole => edge::close_delimited(connection, site, checks),
             Self::UnprocessedRequestIsResent => edge::resent(connection, site, checks),
             Self::RedirectLoopCostsItsCountAndOne => chain::redirect_loop(connection, site, checks),
             Self::RedirectsSendTheFetchMethods => chain::redirect_methods(connection, site, checks),
+            Self::AuthorizationDroppedAcrossOrigins => {
+                chain::redirect_authorization(connection, home, site, checks)
+            }
             Self::OtherRedirectsAreNotOk => chain::not_followed(connection, site, checks),
             Self::HopsGoThroughTheGate => chain::gated_hops(connection, site, checks),
             Self::HopsGoThroughTheFrontier => chain::frontier_hops(connection, site, checks),
@@ -240,10 +254,7 @@ fn http_tier(connection: &mut Connection, site: &Site, checks: &mut Checks) -> R
     let Some(url) = url else {
         return Ok(());
     };
-    let settings = site.mapped(
-        &json!({ "fetch": { "tier": "http" } }),
-        connection.acts_for_model(),
-    );
+    let settings = site.mapped(&json!({ "fetch": { "tier": "http" } }), connection);
     let id = connection.request(
         CRAWL_START,
         &json!({

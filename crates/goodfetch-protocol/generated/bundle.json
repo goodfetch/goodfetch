@@ -5600,6 +5600,14 @@
           "arrived_in": "0.1",
           "description": "The crawl's Run."
         },
+        "secret_headers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretHeader"
+          },
+          "arrived_in": "0.1",
+          "description": "Extra request headers whose values hold Secret placeholders (ADRs 0092\nand 0104): resolved last at interception step 7, checked against the\nrequest's URL on every hop that keeps them, and never exposed to Hooks,\nroutes, logs or a program's Fetch backend. `Authorization` is allowed\nhere only when its whole value is a Secret placeholder, optionally\nafter an auth scheme such as `Bearer `, and is dropped on every\ncross-origin hop (ADR 0118).",
+          "type": "object"
+        },
         "url": {
           "arrived_in": "0.1",
           "description": "The URL to add, absolute or relative to the document's base URL.",
@@ -5642,14 +5650,7 @@
           "type": "integer"
         },
         "page_id": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/PageId"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/PageId",
           "arrived_in": "0.1",
           "description": "The page served from the fetched document, which the handler reads\nas any page; every request names one."
         },
@@ -5676,14 +5677,7 @@
           "description": "The Session of the crawl's Session pool that serves the attempt."
         },
         "tier": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/FetchTier"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/FetchTier",
           "arrived_in": "0.1",
           "description": "The tier that serves the request's page (`fetch.tier`): the engine\nfetches every request's document, so every request names one."
         }
@@ -5693,7 +5687,9 @@
         "crawl_request",
         "attempt",
         "lease_epoch",
-        "session"
+        "session",
+        "tier",
+        "page_id"
       ],
       "type": "object"
     },
@@ -5701,6 +5697,16 @@
       "additionalProperties": false,
       "description": "What a handler answers once its attempt returned: the outputs it staged,\nwhich commit once, under the attempt's lease (ADR 0003), or its skip.",
       "properties": {
+        "expected_records": {
+          "arrived_in": "0.1",
+          "description": "The total number of Records this page declared, when the handler read\none (ADR 0020): when the Records the attempt staged (pushed plus\n`records`) do not match it on a learned tier, the Label's tier choice\non the domain is invalidated so the next request samples again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "records": {
           "arrived_in": "0.1",
           "default": [],
@@ -5723,6 +5729,118 @@
           "description": "Its handler's skip: the request ends `skipped` with the reason\n`handler`, and the attempt's Records are discarded."
         }
       },
+      "type": "object"
+    },
+    "CrawlRequestKeptResponseParams": {
+      "additionalProperties": false,
+      "description": "What `crawl_request.kept_response` takes: the attempt and the URL matcher\nto wait for among the responses kept for the request's navigation\n(ADR 0110).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "crawl_request_id": {
+          "arrived_in": "0.1",
+          "description": "The ID of the crawl request whose attempt reads the response.",
+          "type": "string"
+        },
+        "lease_epoch": {
+          "arrived_in": "0.1",
+          "description": "The attempt's lease epoch, as `crawl_request.handle` gave it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run."
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long the wait may take, in milliseconds, at least 1: absent for\n`timeout.wait`, `null` for none, though an enclosing timeout still\napplies (ADR 0080).",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.wait",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "$ref": "#/$defs/UrlMatcher",
+          "arrived_in": "0.1",
+          "description": "The URL matcher to wait for."
+        }
+      },
+      "required": [
+        "run_id",
+        "crawl_request_id",
+        "lease_epoch",
+        "url"
+      ],
+      "type": "object"
+    },
+    "CrawlRequestKeptResponses": {
+      "description": "What `crawl_request.kept_responses` answers: the matching responses kept\nso far for the attempt, in arrival order (ADR 0110).",
+      "properties": {
+        "responses": {
+          "arrived_in": "0.1",
+          "description": "The kept responses, in arrival order.",
+          "items": {
+            "$ref": "#/$defs/PageResponse"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "responses"
+      ],
+      "type": "object"
+    },
+    "CrawlRequestKeptResponsesParams": {
+      "additionalProperties": false,
+      "description": "What `crawl_request.kept_responses` takes: the attempt and an optional URL\nmatcher filtering the responses kept so far (ADR 0110).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "crawl_request_id": {
+          "arrived_in": "0.1",
+          "description": "The ID of the crawl request whose attempt lists the responses.",
+          "type": "string"
+        },
+        "lease_epoch": {
+          "arrived_in": "0.1",
+          "description": "The attempt's lease epoch, as `crawl_request.handle` gave it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run."
+        },
+        "url": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UrlMatcher"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional URL matcher; when absent, every kept response so far is\nreturned."
+        }
+      },
+      "required": [
+        "run_id",
+        "crawl_request_id",
+        "lease_epoch"
+      ],
       "type": "object"
     },
     "CrawlRequestLinks": {
@@ -13692,6 +13810,11 @@
           "const": "waiting_for_permit",
           "description": "Its handler waits for a navigation gate's permit: a navigation of\nits page waits for its domain's Politeness, and its handler timeout\ndoes not run meanwhile (ADR 0093).",
           "type": "string"
+        },
+        {
+          "const": "waiting_for_admission",
+          "description": "Its handler waits for the Resource governor's admission to open a\nbrowser page; the wait still counts against the work item's lease so a\nhandler holding pages while asking for more cannot deadlock (ADR 0040).",
+          "type": "string"
         }
       ]
     },
@@ -17111,7 +17234,7 @@
     },
     "Locator": {
       "additionalProperties": false,
-      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. This tracer's locators\nare CSS selectors. Whether it reaches inside a closed shadow root\ndepends on the browser (ADR 0121): a CSS selector reaches open roots\nonly today.",
+      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. Carries a root CSS\nselector (matching inside open shadow roots) and an optional ordered\nchain of composition steps resolved in one page read. Whether it reaches\ninside a closed shadow root depends on the browser (ADR 0121): a CSS\nselector reaches open roots only today.",
       "properties": {
         "page_id": {
           "$ref": "#/$defs/PageId",
@@ -17122,6 +17245,15 @@
           "arrived_in": "0.1",
           "description": "A CSS selector, which also matches inside open shadow roots.",
           "type": "string"
+        },
+        "steps": {
+          "arrived_in": "0.1",
+          "catalog_only": true,
+          "description": "Ordered composition steps applied after matching `selector` (ADR 0085).\nEmpty for a plain locator.",
+          "items": {
+            "$ref": "#/$defs/LocatorStep"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -17168,6 +17300,52 @@
       "required": [
         "locator",
         "function"
+      ],
+      "type": "object"
+    },
+    "LocatorQuery": {
+      "additionalProperties": false,
+      "description": "A page-independent locator chain used inside composed steps (`filter.has`,\n`filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).",
+      "properties": {
+        "selector": {
+          "arrived_in": "0.1",
+          "description": "A CSS selector, which also matches inside open shadow roots.",
+          "type": "string"
+        },
+        "steps": {
+          "arrived_in": "0.1",
+          "description": "Ordered composition steps applied after matching `selector`.",
+          "items": {
+            "$ref": "#/$defs/LocatorStep"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "selector"
+      ],
+      "type": "object"
+    },
+    "LocatorRegex": {
+      "additionalProperties": false,
+      "description": "A regular expression used in a locator text filter (ADR 0085).",
+      "properties": {
+        "flags": {
+          "arrived_in": "0.1",
+          "description": "Optional regular expression flags (such as `\"i\"`, `\"m\"`, `\"s\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pattern": {
+          "arrived_in": "0.1",
+          "description": "Regular expression source.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern"
       ],
       "type": "object"
     },
@@ -17252,6 +17430,203 @@
         "function"
       ],
       "type": "object"
+    },
+    "LocatorStep": {
+      "description": "One composition step in a locator chain (ADR 0085).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Narrows matched elements by text, descendant locator, or visibility.",
+          "properties": {
+            "has": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorQuery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Keeps elements that contain at least one match of this sub-locator."
+            },
+            "has_not": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorQuery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Excludes elements that contain any match of this sub-locator."
+            },
+            "has_not_text": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorText"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Excludes elements whose normalized text matches."
+            },
+            "has_text": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocatorText"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Keeps elements whose normalized text matches."
+            },
+            "kind": {
+              "const": "filter",
+              "type": "string"
+            },
+            "visible": {
+              "arrived_in": "0.1",
+              "description": "When `true`, keeps only visible elements; when `false`, keeps only\nhidden elements.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Keeps only elements matched by both the current chain and `locator`.",
+          "properties": {
+            "kind": {
+              "const": "and",
+              "type": "string"
+            },
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
+              "arrived_in": "0.1",
+              "description": "The other locator evaluated from the same scope."
+            }
+          },
+          "required": [
+            "kind",
+            "locator"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Matches elements from either the current chain or `locator`, in\ndocument order without duplicates.",
+          "properties": {
+            "kind": {
+              "const": "or",
+              "type": "string"
+            },
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
+              "arrived_in": "0.1",
+              "description": "The alternative locator evaluated from the same scope."
+            }
+          },
+          "required": [
+            "kind",
+            "locator"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Picks the first matched element (index 0), or none if empty.",
+          "properties": {
+            "kind": {
+              "const": "first",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Picks the last matched element, or none if empty.",
+          "properties": {
+            "kind": {
+              "const": "last",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Picks the element at zero-based `index` (negative indices count from\nthe end, as in Playwright), or none if out of range.",
+          "properties": {
+            "index": {
+              "arrived_in": "0.1",
+              "description": "Zero-based index into the current matches; negative counts from the end.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "kind": {
+              "const": "nth",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "index"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Evaluates a nested locator scoped under each currently matched element.",
+          "properties": {
+            "kind": {
+              "const": "locator",
+              "type": "string"
+            },
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
+              "arrived_in": "0.1",
+              "description": "The nested locator chain evaluated within each matched element."
+            }
+          },
+          "required": [
+            "kind",
+            "locator"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "LocatorText": {
+      "anyOf": [
+        {
+          "description": "Substring matched case-insensitively after normalizing whitespace.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/LocatorRegex",
+          "description": "Regular expression matched against normalized element text."
+        }
+      ],
+      "description": "Text filter value in `filter({ has_text, has_not_text })` (ADR 0085):\neither a string (matched as a case-insensitive substring after whitespace\nnormalization) or a regular expression."
     },
     "LocatorWaitForFunctionParams": {
       "additionalProperties": false,
@@ -28089,6 +28464,14 @@
           "format": "int64",
           "type": "integer"
         },
+        "secret_headers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretHeader"
+          },
+          "arrived_in": "0.1",
+          "description": "Extra request headers whose values hold Secret placeholders (ADRs 0092\nand 0104): resolved last at interception step 7, checked against the\nrequest's URL on every hop that keeps them, and never exposed to Hooks,\nroutes, logs or a program's Fetch backend. `Authorization` is allowed\nhere only when its whole value is a Secret placeholder, optionally\nafter an auth scheme such as `Bearer `, and is dropped on every\ncross-origin hop (ADR 0118).",
+          "type": "object"
+        },
         "url": {
           "arrived_in": "0.1",
           "description": "Its URL.",
@@ -28610,6 +28993,26 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "ResponsesNotKeptDetails": {
+      "description": "What `responses_not_kept` details (ADR 0110).",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What fixes it, naming `fetch.kept_responses.urls`.",
+          "type": "string"
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's Label.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "fix"
+      ],
       "type": "object"
     },
     "ResultDocument": {
@@ -39539,6 +39942,60 @@
       "description": "What a call past its deadline waited for, as `deadline_exceeded` names\nit: a value of a type both Products share, open as ADR 0099 has such\ntypes, so Foxhound adds its own (`goodfetch_protocol::foxhound`'s) and a\nreader keeps one it does not know. Each of Collie's values is an\nassociated constant.",
       "type": "string"
     },
+    "WaitingForAdmission": {
+      "description": "Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when\na page-opening call waits on the Resource governor's admission under load so\nClients can distinguish governor throttling from a hang.",
+      "properties": {
+        "in_use": {
+          "arrived_in": "0.1",
+          "description": "Admissions of `work_kind` currently in use across the engine.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GovernorLevel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Resource governor's current pressure level, once sampled."
+        },
+        "pressure_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PressureSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "What holds the governor above `normal`, if any."
+        },
+        "target": {
+          "arrived_in": "0.1",
+          "description": "Current admission target for `work_kind`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "work_kind": {
+          "$ref": "#/$defs/WorkKind",
+          "arrived_in": "0.1",
+          "description": "The kind of work waiting for admission (such as `browser_page`)."
+        }
+      },
+      "required": [
+        "work_kind",
+        "in_use",
+        "target"
+      ],
+      "type": "object"
+    },
     "WallDomainDenied": {
       "description": "What `needs_you.deny_wall_domain` answers.",
       "properties": {
@@ -40017,6 +40474,26 @@
         "set_at"
       ],
       "type": "object"
+    },
+    "WorkKind": {
+      "description": "A kind of work the governor admits, each with its own floor and ceiling\n(ADR 0040).",
+      "oneOf": [
+        {
+          "const": "http",
+          "description": "An HTTP or discovered-API fetch, held mainly by CPU.",
+          "type": "string"
+        },
+        {
+          "const": "browser_page",
+          "description": "An open browser page, held mainly by memory.",
+          "type": "string"
+        },
+        {
+          "const": "model_call",
+          "description": "A model call, held mainly by its provider's rate limits.",
+          "type": "string"
+        }
+      ]
     },
     "World": {
       "description": "Where a page function runs (ADR 0085).",
@@ -40698,6 +41175,17 @@
                     },
                     "type": "object"
                   },
+                  "kept_responses": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "max_size": {
+                        "description": "The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
                   "redirect": {
                     "additionalProperties": false,
                     "properties": {
@@ -40774,7 +41262,19 @@
                             "type": "null"
                           }
                         ],
-                        "description": "The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page."
+                        "description": "The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default."
+                      },
+                      "memory_growth": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off."
                       },
                       "page_memory_cap": {
                         "description": "The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.",
@@ -40783,11 +41283,6 @@
                       },
                       "recycle_idle": {
                         "description": "How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.",
-                        "minimum": 0,
-                        "type": "integer"
-                      },
-                      "recycle_pages": {
-                        "description": "How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
                         "minimum": 0,
                         "type": "integer"
                       }
@@ -42218,6 +42713,10 @@
                       }
                     ],
                     "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`)."
+                  },
+                  "block_classification": {
+                    "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+                    "type": "boolean"
                   },
                   "block_resources": {
                     "description": "The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.",
@@ -44523,10 +45022,66 @@
                   "kept_responses": {
                     "additionalProperties": false,
                     "properties": {
+                      "max_size": {
+                        "description": "The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
                       "urls": {
-                        "description": "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`; any other list set is refused at the start with `capability_unavailable` until the engine keeps responses.",
+                        "description": "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`.",
                         "items": {
-                          "type": "string"
+                          "anyOf": [
+                            {
+                              "description": "A glob, read as Playwright reads one.",
+                              "type": "string"
+                            },
+                            {
+                              "description": "An explicit glob or `regex`-crate expression.",
+                              "oneOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "description": "A glob, such as `**/*.png`.",
+                                  "properties": {
+                                    "kind": {
+                                      "const": "glob",
+                                      "type": "string"
+                                    },
+                                    "pattern": {
+                                      "arrived_in": "0.1",
+                                      "description": "The glob.",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "pattern"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "A regular expression, matched anywhere in the URL.",
+                                  "properties": {
+                                    "kind": {
+                                      "const": "regex",
+                                      "type": "string"
+                                    },
+                                    "pattern": {
+                                      "arrived_in": "0.1",
+                                      "description": "The expression's source.",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "pattern"
+                                  ],
+                                  "type": "object"
+                                }
+                              ]
+                            }
+                          ],
+                          "description": "One entry of `fetch.kept_responses.urls` (ADR 0110): a glob string such as\n`**/api/**`, or an explicit [`UrlMatcher`] (glob or `regex`-crate\nexpression)."
                         },
                         "type": "array"
                       }
@@ -44600,7 +45155,7 @@
                     "type": "object"
                   },
                   "tier": {
-                    "description": "The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; forcing `discovered_api` is refused with `capability_unavailable` at the crawl's start until a forced tier takes its browser sample.",
+                    "description": "The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; `discovered_api` forces the discovered-API tier, taking one blocking-off browser sample for each Label on a domain to capture the replay plan and run the consent wall test, then replaying that plan for later requests; forced `http`, `browser_fetch` and `light_browser` take one blocking-off browser wall probe per Label on a domain when a browser is installed and `consent.handling` is not `off` (recording `no_wall_test` in the Run trace's Provenance when no browser is available).",
                     "enum": [
                       "auto",
                       "http",
@@ -44700,12 +45255,36 @@
                             "type": "null"
                           }
                         ],
-                        "description": "The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page."
+                        "description": "The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default."
+                      },
+                      "memory_growth": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off."
                       },
                       "page_memory_cap": {
                         "description": "The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.",
                         "minimum": 0,
                         "type": "integer"
+                      },
+                      "recycle_at_once": {
+                        "anyOf": [
+                          {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait."
                       },
                       "recycle_idle": {
                         "description": "How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.",
@@ -44713,8 +45292,20 @@
                         "type": "integer"
                       },
                       "recycle_pages": {
-                        "description": "How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
-                        "minimum": 0,
+                        "anyOf": [
+                          {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage."
+                      },
+                      "warm_up_pages": {
+                        "description": "How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).",
+                        "minimum": 1,
                         "type": "integer"
                       }
                     },
@@ -45075,6 +45666,21 @@
               "identified": {
                 "additionalProperties": false,
                 "properties": {
+                  "contact": {
+                    "anyOf": [
+                      {
+                        "description": "A contact URL or email address appended to an `identified` Session's product `User-Agent` as ` (+<address>)`.",
+                        "maxLength": 512,
+                        "minLength": 1,
+                        "pattern": "^[!-'*-\\[\\]-~]+$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The contact address an `identified` Session's HTTP transport appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. When the Access mode is not `identified`, it yields to the Access mode. A Label refuses it with `setting_not_applicable`."
+                  },
                   "signature_agent": {
                     "anyOf": [
                       {
@@ -47362,7 +47968,7 @@
                     "anyOf": [
                       {
                         "additionalProperties": false,
-                        "description": "What `session.page_check` holds (ADR 0092): the Session's login page\nand its expected page, each optional. Without a login page no page is\njudged a login page; without an expected page every other page passes.",
+                        "description": "What `session.page_check` holds (ADR 0092; ADR 0023): the Session's login\npage and its expected page, each optional, or `off: true` to switch the\nPage check off (built-in detector included). Without a login page no page\nis judged a login page; without an expected page every other page passes.",
                         "properties": {
                           "expected_page": {
                             "anyOf": [
@@ -47591,6 +48197,11 @@
                             ],
                             "arrived_in": "0.1",
                             "description": "The page a site shows instead of the expected page once the\nSession's login is lost."
+                          },
+                          "off": {
+                            "arrived_in": "0.1",
+                            "description": "Switches the Page check off, built-in detector included (ADR 0023;\nissue 3107). Cannot be combined with `login_page` or `expected_page`.",
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -47599,7 +48210,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`."
+                    "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`."
                   },
                   "pool": {
                     "additionalProperties": false,
@@ -49469,6 +50080,10 @@
                     ],
                     "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`)."
                   },
+                  "block_classification": {
+                    "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+                    "type": "boolean"
+                  },
                   "block_resources": {
                     "description": "The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.",
                     "items": {
@@ -51773,10 +52388,66 @@
                   "kept_responses": {
                     "additionalProperties": false,
                     "properties": {
+                      "max_size": {
+                        "description": "The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
                       "urls": {
-                        "description": "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`; any other list set is refused at the start with `capability_unavailable` until the engine keeps responses.",
+                        "description": "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`.",
                         "items": {
-                          "type": "string"
+                          "anyOf": [
+                            {
+                              "description": "A glob, read as Playwright reads one.",
+                              "type": "string"
+                            },
+                            {
+                              "description": "An explicit glob or `regex`-crate expression.",
+                              "oneOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "description": "A glob, such as `**/*.png`.",
+                                  "properties": {
+                                    "kind": {
+                                      "const": "glob",
+                                      "type": "string"
+                                    },
+                                    "pattern": {
+                                      "arrived_in": "0.1",
+                                      "description": "The glob.",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "pattern"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "A regular expression, matched anywhere in the URL.",
+                                  "properties": {
+                                    "kind": {
+                                      "const": "regex",
+                                      "type": "string"
+                                    },
+                                    "pattern": {
+                                      "arrived_in": "0.1",
+                                      "description": "The expression's source.",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "pattern"
+                                  ],
+                                  "type": "object"
+                                }
+                              ]
+                            }
+                          ],
+                          "description": "One entry of `fetch.kept_responses.urls` (ADR 0110): a glob string such as\n`**/api/**`, or an explicit [`UrlMatcher`] (glob or `regex`-crate\nexpression)."
                         },
                         "type": "array"
                       }
@@ -51850,7 +52521,7 @@
                     "type": "object"
                   },
                   "tier": {
-                    "description": "The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; forcing `discovered_api` is refused with `capability_unavailable` at the crawl's start until a forced tier takes its browser sample.",
+                    "description": "The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; `discovered_api` forces the discovered-API tier, taking one blocking-off browser sample for each Label on a domain to capture the replay plan and run the consent wall test, then replaying that plan for later requests; forced `http`, `browser_fetch` and `light_browser` take one blocking-off browser wall probe per Label on a domain when a browser is installed and `consent.handling` is not `off` (recording `no_wall_test` in the Run trace's Provenance when no browser is available).",
                     "enum": [
                       "auto",
                       "http",
@@ -51950,12 +52621,36 @@
                             "type": "null"
                           }
                         ],
-                        "description": "The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page."
+                        "description": "The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default."
+                      },
+                      "memory_growth": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off."
                       },
                       "page_memory_cap": {
                         "description": "The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.",
                         "minimum": 0,
                         "type": "integer"
+                      },
+                      "recycle_at_once": {
+                        "anyOf": [
+                          {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait."
                       },
                       "recycle_idle": {
                         "description": "How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.",
@@ -51963,8 +52658,20 @@
                         "type": "integer"
                       },
                       "recycle_pages": {
-                        "description": "How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
-                        "minimum": 0,
+                        "anyOf": [
+                          {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage."
+                      },
+                      "warm_up_pages": {
+                        "description": "How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).",
+                        "minimum": 1,
                         "type": "integer"
                       }
                     },
@@ -52325,6 +53032,21 @@
               "identified": {
                 "additionalProperties": false,
                 "properties": {
+                  "contact": {
+                    "anyOf": [
+                      {
+                        "description": "A contact URL or email address appended to an `identified` Session's product `User-Agent` as ` (+<address>)`.",
+                        "maxLength": 512,
+                        "minLength": 1,
+                        "pattern": "^[!-'*-\\[\\]-~]+$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The contact address an `identified` Session's HTTP transport appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. When the Access mode is not `identified`, it yields to the Access mode. A Label refuses it with `setting_not_applicable`."
+                  },
                   "signature_agent": {
                     "anyOf": [
                       {
@@ -54612,7 +55334,7 @@
                     "anyOf": [
                       {
                         "additionalProperties": false,
-                        "description": "What `session.page_check` holds (ADR 0092): the Session's login page\nand its expected page, each optional. Without a login page no page is\njudged a login page; without an expected page every other page passes.",
+                        "description": "What `session.page_check` holds (ADR 0092; ADR 0023): the Session's login\npage and its expected page, each optional, or `off: true` to switch the\nPage check off (built-in detector included). Without a login page no page\nis judged a login page; without an expected page every other page passes.",
                         "properties": {
                           "expected_page": {
                             "anyOf": [
@@ -54841,6 +55563,11 @@
                             ],
                             "arrived_in": "0.1",
                             "description": "The page a site shows instead of the expected page once the\nSession's login is lost."
+                          },
+                          "off": {
+                            "arrived_in": "0.1",
+                            "description": "Switches the Page check off, built-in detector included (ADR 0023;\nissue 3107). Cannot be combined with `login_page` or `expected_page`.",
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -54849,7 +55576,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`."
+                    "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`."
                   },
                   "pool": {
                     "additionalProperties": false,
@@ -57315,6 +58042,10 @@
                     ],
                     "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`)."
                   },
+                  "block_classification": {
+                    "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+                    "type": "boolean"
+                  },
                   "block_resources": {
                     "description": "The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.",
                     "items": {
@@ -59619,10 +60350,66 @@
                   "kept_responses": {
                     "additionalProperties": false,
                     "properties": {
+                      "max_size": {
+                        "description": "The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
                       "urls": {
-                        "description": "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`; any other list set is refused at the start with `capability_unavailable` until the engine keeps responses.",
+                        "description": "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`.",
                         "items": {
-                          "type": "string"
+                          "anyOf": [
+                            {
+                              "description": "A glob, read as Playwright reads one.",
+                              "type": "string"
+                            },
+                            {
+                              "description": "An explicit glob or `regex`-crate expression.",
+                              "oneOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "description": "A glob, such as `**/*.png`.",
+                                  "properties": {
+                                    "kind": {
+                                      "const": "glob",
+                                      "type": "string"
+                                    },
+                                    "pattern": {
+                                      "arrived_in": "0.1",
+                                      "description": "The glob.",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "pattern"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "description": "A regular expression, matched anywhere in the URL.",
+                                  "properties": {
+                                    "kind": {
+                                      "const": "regex",
+                                      "type": "string"
+                                    },
+                                    "pattern": {
+                                      "arrived_in": "0.1",
+                                      "description": "The expression's source.",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "pattern"
+                                  ],
+                                  "type": "object"
+                                }
+                              ]
+                            }
+                          ],
+                          "description": "One entry of `fetch.kept_responses.urls` (ADR 0110): a glob string such as\n`**/api/**`, or an explicit [`UrlMatcher`] (glob or `regex`-crate\nexpression)."
                         },
                         "type": "array"
                       }
@@ -59696,7 +60483,7 @@
                     "type": "object"
                   },
                   "tier": {
-                    "description": "The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; forcing `discovered_api` is refused with `capability_unavailable` at the crawl's start until a forced tier takes its browser sample.",
+                    "description": "The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; `discovered_api` forces the discovered-API tier, taking one blocking-off browser sample for each Label on a domain to capture the replay plan and run the consent wall test, then replaying that plan for later requests; forced `http`, `browser_fetch` and `light_browser` take one blocking-off browser wall probe per Label on a domain when a browser is installed and `consent.handling` is not `off` (recording `no_wall_test` in the Run trace's Provenance when no browser is available).",
                     "enum": [
                       "auto",
                       "http",
@@ -59796,12 +60583,36 @@
                             "type": "null"
                           }
                         ],
-                        "description": "The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page."
+                        "description": "The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default."
+                      },
+                      "memory_growth": {
+                        "anyOf": [
+                          {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off."
                       },
                       "page_memory_cap": {
                         "description": "The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.",
                         "minimum": 0,
                         "type": "integer"
+                      },
+                      "recycle_at_once": {
+                        "anyOf": [
+                          {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait."
                       },
                       "recycle_idle": {
                         "description": "How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.",
@@ -59809,8 +60620,20 @@
                         "type": "integer"
                       },
                       "recycle_pages": {
-                        "description": "How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
-                        "minimum": 0,
+                        "anyOf": [
+                          {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage."
+                      },
+                      "warm_up_pages": {
+                        "description": "How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).",
+                        "minimum": 1,
                         "type": "integer"
                       }
                     },
@@ -60171,6 +60994,21 @@
               "identified": {
                 "additionalProperties": false,
                 "properties": {
+                  "contact": {
+                    "anyOf": [
+                      {
+                        "description": "A contact URL or email address appended to an `identified` Session's product `User-Agent` as ` (+<address>)`.",
+                        "maxLength": 512,
+                        "minLength": 1,
+                        "pattern": "^[!-'*-\\[\\]-~]+$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The contact address an `identified` Session's HTTP transport appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. When the Access mode is not `identified`, it yields to the Access mode. A Label refuses it with `setting_not_applicable`."
+                  },
                   "signature_agent": {
                     "anyOf": [
                       {
@@ -62458,7 +63296,7 @@
                     "anyOf": [
                       {
                         "additionalProperties": false,
-                        "description": "What `session.page_check` holds (ADR 0092): the Session's login page\nand its expected page, each optional. Without a login page no page is\njudged a login page; without an expected page every other page passes.",
+                        "description": "What `session.page_check` holds (ADR 0092; ADR 0023): the Session's login\npage and its expected page, each optional, or `off: true` to switch the\nPage check off (built-in detector included). Without a login page no page\nis judged a login page; without an expected page every other page passes.",
                         "properties": {
                           "expected_page": {
                             "anyOf": [
@@ -62687,6 +63525,11 @@
                             ],
                             "arrived_in": "0.1",
                             "description": "The page a site shows instead of the expected page once the\nSession's login is lost."
+                          },
+                          "off": {
+                            "arrived_in": "0.1",
+                            "description": "Switches the Page check off, built-in detector included (ADR 0023;\nissue 3107). Cannot be combined with `login_page` or `expected_page`.",
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -62695,7 +63538,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`."
+                    "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`."
                   },
                   "pool": {
                     "additionalProperties": false,

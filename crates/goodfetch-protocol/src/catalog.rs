@@ -225,7 +225,7 @@ pub enum OperationKind {
 
 impl OperationKind {
     /// Its `snake_case` name.
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::RoundTrip => "round_trip",
             Self::Query => "query",
@@ -403,8 +403,8 @@ impl Operation {
                 serde_json::Value::Object(generator.definitions().clone()),
             );
         }
-        let mut visited_refs = std::collections::BTreeSet::new();
-        collect_schema_field_minors(&root, &root, "", &mut visited_refs, &mut out);
+        let mut active_refs = std::collections::BTreeSet::new();
+        collect_schema_field_minors(&root, &root, "", &mut active_refs, &mut out);
         out
     }
 }
@@ -429,17 +429,19 @@ fn collect_schema_field_minors(
     root: &serde_json::Value,
     schema: &serde_json::Value,
     prefix: &str,
-    visited_refs: &mut std::collections::BTreeSet<String>,
+    active_refs: &mut std::collections::BTreeSet<String>,
     out: &mut std::collections::BTreeMap<String, ProtocolVersion>,
 ) {
     let Some(obj) = schema.as_object() else {
         return;
     };
     if let Some(reference) = obj.get("$ref").and_then(serde_json::Value::as_str)
-        && visited_refs.insert(format!("{prefix}->{reference}"))
-        && let Some(target) = resolve_schema_ref(root, reference)
+        && active_refs.insert(reference.to_owned())
     {
-        collect_schema_field_minors(root, target, prefix, visited_refs, out);
+        if let Some(target) = resolve_schema_ref(root, reference) {
+            collect_schema_field_minors(root, target, prefix, active_refs, out);
+        }
+        active_refs.remove(reference);
     }
     if let Some(props) = obj.get("properties").and_then(serde_json::Value::as_object) {
         for (name, prop) in props {
@@ -459,13 +461,13 @@ fn collect_schema_field_minors(
                     })
                     .or_insert(version);
             }
-            collect_schema_field_minors(root, prop, &path, visited_refs, out);
+            collect_schema_field_minors(root, prop, &path, active_refs, out);
         }
     }
     for combiner in ["allOf", "anyOf", "oneOf"] {
         if let Some(subschemas) = obj.get(combiner).and_then(serde_json::Value::as_array) {
             for sub in subschemas {
-                collect_schema_field_minors(root, sub, prefix, visited_refs, out);
+                collect_schema_field_minors(root, sub, prefix, active_refs, out);
             }
         }
     }
@@ -475,7 +477,7 @@ fn collect_schema_field_minors(
         } else {
             format!("{prefix}.*")
         };
-        collect_schema_field_minors(root, items, &item_prefix, visited_refs, out);
+        collect_schema_field_minors(root, items, &item_prefix, active_refs, out);
     }
 }
 
@@ -521,7 +523,7 @@ pub enum EventClass {
 
 impl EventClass {
     /// Its `snake_case` name.
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::Lossless => "lossless",
             Self::Telemetry => "telemetry",
@@ -739,7 +741,7 @@ pub enum Instrument {
 
 impl Instrument {
     /// Its `snake_case` name.
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::Counter => "counter",
             Self::UpDownCounter => "up_down_counter",

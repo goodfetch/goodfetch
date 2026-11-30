@@ -10,13 +10,14 @@ from typing import Final
 
 from pydantic import BaseModel
 
-from .models import CdpSessionEvent, ConsoleMessage, DownloadProgress, GroupLeadReachabilityChanged, NeedsYouChange, PageDownload, PageExchange, PageFired, PageOpened, PagePopup, PageRequest, PageWebSocket, PolitenessStoreDegraded, Resync, RunAborting, RunAxes, RunCheckpointing, RunMigrating, RunProgress, RunStopping, SampleEchoed, SystemInfo, WebError, WebSocketClosed, WebSocketFrame
+from .models import CdpSessionEvent, ConsoleMessage, DownloadProgress, GroupLeadReachabilityChanged, NeedsYouChange, PageDownload, PageExchange, PageFired, PageOpened, PagePopup, PageRequest, PageWebSocket, PolitenessStoreDegraded, Resync, RunAborting, RunAxes, RunCheckpointing, RunMigrating, RunProgress, RunStopping, SampleEchoed, SystemInfo, WaitingForAdmission, WebError, WebSocketClosed, WebSocketFrame
 
 EVENTS: Final[Mapping[str, type[BaseModel]]] = {
     "browser_cache.download_progress": DownloadProgress,
     "cdp_session.event": CdpSessionEvent,
     "engine.system_info": SystemInfo,
     "events.resync": Resync,
+    "governor.waiting_for_admission": WaitingForAdmission,
     "group.lead_reachability_changed": GroupLeadReachabilityChanged,
     "needs_you.changed": NeedsYouChange,
     "page.close": PageFired,
@@ -51,6 +52,7 @@ EVENTS: Final[Mapping[str, type[BaseModel]]] = {
 - `cdp_session.event`: A raw CDP event emitted by the page's target on an open CDP session.
 - `engine.system_info`: The engine's Resource governor sampled: its Memory allowance and what set it, the memory the engine and its children use, the host's pressure, CPU and Tokio saturation, its level and what holds it there, and each kind's concurrency. Telemetry: a newer sample replaces an unsent one.
 - `events.resync`: The engine no longer holds the position the subscription resumes after: the events since are gone, and this gives the current state, every live Run's axes and every item of "Needs you", from which the stream continues.
+- `governor.waiting_for_admission`: A call opening a browser page is waiting for the engine's Resource governor to admit it under load, so the Client can distinguish governor throttling from a hang (ADR 0040).
 - `group.lead_reachability_changed`: A Group member lost contact with its Lead Daemon or regained it (ADR 0055). Readiness on `/readyz` stays ready while the Lead Daemon is unreachable; live Runs keep spending held Slices until they need a new one.
 - `needs_you.changed`: An item of "Needs you" appeared, changed or left the list: resolved, by a person or by its Run, or dismissed. Lossless: a subscription that falls behind next takes `events.resync`, which holds every item.
 - `page.close`: The page closed: the engine closed it, or its window was closed in the browser outside every Client. Sent on each `page.on` call that listens to `close`, just before that call answers.
@@ -84,6 +86,7 @@ EXPERIMENTAL_EVENTS: Final[frozenset[str]] = frozenset({
     "cdp_session.event",
     "engine.system_info",
     "events.resync",
+    "governor.waiting_for_admission",
     "group.lead_reachability_changed",
     "needs_you.changed",
     "page.close",

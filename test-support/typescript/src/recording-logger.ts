@@ -3,6 +3,34 @@
 // play writes one, so a test that saw no warning saw its script play through.
 import type { Logger } from "@goodfetch/collie-client";
 
+/** One call a host logger got: its method, message and fields. */
+export interface Logged {
+  readonly method: "debug" | "info" | "warn" | "error";
+  readonly message: string;
+  readonly fields: Readonly<Record<string, unknown>> | undefined;
+}
+
+/** A host logger at `level` that records each call, and the calls it recorded. */
+export function capturingLogger(level: string): {
+  readonly logger: Logger & { level: string };
+  readonly logged: Logged[];
+} {
+  const logged: Logged[] = [];
+  const record =
+    (method: Logged["method"]) =>
+    (message: string, fields?: Readonly<Record<string, unknown>>): void => {
+      logged.push({ method, message, fields });
+    };
+  const logger: Logger & { level: string } = {
+    level,
+    debug: record("debug"),
+    info: record("info"),
+    warn: record("warn"),
+    error: record("error"),
+  };
+  return { logger, logged };
+}
+
 /** A host logger that keeps each warning, where the engine's stderr lines go, and each error. */
 export function recordingLogger(): {
   readonly logger: Logger;

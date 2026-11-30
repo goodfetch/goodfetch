@@ -1873,6 +1873,7 @@ fn wrappers_list_follows_the_folders_under_crates_foxhound() {
         "goodfetch-frontier",
         "goodfetch-politeness",
         "goodfetch-sink",
+        "goodfetch-bench",
         "xtask",
     ]
     .map(str::to_owned)

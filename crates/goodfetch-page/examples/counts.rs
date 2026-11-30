@@ -89,7 +89,7 @@ const BLOCK_RESOURCES: &str = "block_resources";
 /// is matched or answered with a stand-in.
 const FILTER_LISTS_OFF: &str = "filter_lists_off";
 
-fn cells() -> [Cell; 10] {
+fn cells() -> [Cell; 11] {
     [
         // The cell with a viewer: a person watches its Session through a
         // Live view channel (C6).
@@ -100,6 +100,18 @@ fn cells() -> [Cell; 10] {
             settings: json!({}),
             removes: &[],
             counts_none_of: &[],
+        },
+        // With `browser.block_classification` off on a fresh pool Session
+        // with `consent.handling: "off"`, no navigation reads the document for
+        // Block markers (#857, #3239): no detection read runs and its CDP
+        // commands go on every navigation.
+        Cell {
+            name: "block_classification_off",
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({ "browser": { "block_classification": false }, "consent": { "handling": "off" } }),
+            removes: &[Row::NavigationDetectionReads, Row::CdpSends],
+            counts_none_of: &[Row::NavigationDetectionReads],
         },
         Cell {
             name: FILTER_LISTS_OFF,
@@ -278,7 +290,12 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
 }
 
 /// The units the browser and the program counted of `session`, by name.
-fn units(session: &session::Counted) -> Map<String, Value> {
+fn units(session: &session::Counted, cell_name: &str) -> Map<String, Value> {
+    let no_listener_pages = if cell_name == ROUTED {
+        0
+    } else {
+        session.pages_opened
+    };
     let mut units = Map::from_iter([
         ("commands".to_owned(), json!(session.commands)),
         ("events".to_owned(), json!(session.events)),
@@ -287,6 +304,7 @@ fn units(session: &session::Counted) -> Map<String, Value> {
         ("serializations".to_owned(), json!(session.serializations)),
         ("field_reads".to_owned(), json!(session.field_reads)),
         ("pages_opened".to_owned(), json!(session.pages_opened)),
+        ("no_listener_pages".to_owned(), json!(no_listener_pages)),
         ("sessions_opened".to_owned(), json!(session.sessions_opened)),
         ("requests".to_owned(), json!(session.requests)),
         ("pauses".to_owned(), json!(session.paused)),
@@ -363,6 +381,11 @@ fn requests_sent(cell: &Counted, default_refused: u64) {
         cell.name,
         session.fulfilled
     );
+    assert_eq!(
+        session.cache_fulfilled, 0,
+        "the cell {} fulfilled {} cached subresources with cache.mode off",
+        cell.name, session.cache_fulfilled
+    );
     if cell.name == BLOCK_RESOURCES {
         assert!(
             session.refused > default_refused,
@@ -380,6 +403,74 @@ fn requests_sent(cell: &Counted, default_refused: u64) {
         session.signed,
         session.continued
     );
+}
+
+/// Every `page.goto` on a Borrowed browser cell returns the document encoding
+/// read inside the composed detection read (#3239).
+fn encodings_read(name: &str, session: &session::Counted) {
+    assert!(
+        session
+            .encodings
+            .iter()
+            .all(|encoding| encoding.as_deref() == Some("UTF-8")),
+        "the cell {name} missed document encoding: {:?}",
+        session.encodings
+    );
+}
+
+/// Isolated-world `page.evaluate` calls create one isolated world per
+/// document, install the walker once per context, and never resend `walk.js`
+/// on subsequent handle calls (C2-4, #3238).
+fn isolated_evaluated(name: &str, session: &session::Counted) {
+    assert!(
+        session.isolated_evaluates > session.documents
+            && session.isolated_world_creations == session.documents
+            && session.walker_installs == session.documents
+            && session.walker_source_sends == session.walker_installs,
+        "the cell {name} ran {} isolated evaluates with {} world creations, {} walker installs and {} walker source sends over {} documents",
+        session.isolated_evaluates,
+        session.isolated_world_creations,
+        session.walker_installs,
+        session.walker_source_sends,
+        session.documents
+    );
+}
+
+/// A page with no `page.on` listener formats no page event, while a page with
+/// an armed `page.on` listener counts its listened events
+/// (`C1.page_events_no_listener`, ADR 0140, #2374).
+fn page_events_counted(cell: &Counted, planted: Option<&str>) {
+    if planted == Some(Row::PageEventsNoListener.name()) {
+        return;
+    }
+    let formatted = cell.session.work.read(Row::PageEventsNoListener);
+    if cell.name == ROUTED {
+        assert!(
+            formatted > 0,
+            "the cell {} armed a page.on listener yet formatted no page event",
+            cell.name
+        );
+    } else {
+        assert_eq!(
+            formatted, 0,
+            "the cell {} has no page.on listener yet formatted {formatted} page events",
+            cell.name
+        );
+    }
+}
+
+/// Formats `cell`'s per-row counts as the JSON object printed to stdout.
+fn cell_counts(cell: &Counted) -> Map<String, Value> {
+    let mut counts: Map<String, Value> = Row::ALL
+        .iter()
+        .map(|row| (row.name().to_owned(), json!(cell.session.count(*row))))
+        .collect();
+    // `route_and_listener` arms a `page.on` listener (`no_listener_pages == 0`),
+    // so its listened events do not count as un-listened work.
+    if cell.name == ROUTED {
+        counts.insert(Row::PageEventsNoListener.name().to_owned(), json!(0));
+    }
+    counts
 }
 
 fn main() {
@@ -424,6 +515,7 @@ fn main() {
             "the cell {} read without a command",
             cell.name
         );
+        isolated_evaluated(cell.name, session);
         assert!(
             session.serializations > 0 && session.serialization_commands >= session.serializations,
             "the cell {} serialized {} pages with {} commands",
@@ -443,6 +535,8 @@ fn main() {
             "the cell {} navigated nowhere",
             cell.name
         );
+        encodings_read(cell.name, session);
+        page_events_counted(cell, planted);
         assert_eq!(
             session.frames > 0,
             cell.viewer == session::Viewer::On,
@@ -472,11 +566,8 @@ fn main() {
                 row.name()
             );
         }
-        let counts: Map<String, Value> = Row::ALL
-            .iter()
-            .map(|row| (row.name().to_owned(), json!(session.count(*row))))
-            .collect();
-        let units = units(session);
+        let counts = cell_counts(cell);
+        let units = units(session, cell.name);
         println!(
             "{}",
             json!({ "cell": cell.name, "units": units, "counts": counts })

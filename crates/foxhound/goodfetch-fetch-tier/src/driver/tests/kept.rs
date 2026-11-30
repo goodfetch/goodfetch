@@ -21,7 +21,9 @@ use goodfetch_engine::response_limits::Limits;
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
 use url::Url;
 
-use crate::driver::{Body, FetchBounds, Hop, Reuse, Sending, Sent, Transport, fetch_start};
+use crate::driver::{
+    Body, FetchBounds, FetchOptions, Hop, Reuse, Sending, Sent, Transport, fetch_with,
+};
 
 /// What robots.txt keeps.
 const KEEP: usize = 500 * 1024;
@@ -79,10 +81,19 @@ async fn kept(transport: &Endless) -> Result<usize, &'static str> {
     };
     let clock = Clock::paused(UNIX_EPOCH + Duration::from_hours(491_001));
     let hop = Hop::get(Url::parse("http://site.test/robots.txt").unwrap());
-    fetch_start(transport, &hop, &bounds, &clock, KEEP)
-        .await
-        .map(|fetched| fetched.body.len())
-        .map_err(|failure| failure.error().code())
+    fetch_with(
+        transport,
+        &hop,
+        &bounds,
+        &clock,
+        FetchOptions {
+            keep: Some(KEEP),
+            ..FetchOptions::default()
+        },
+    )
+    .await
+    .map(|fetched| fetched.body.len())
+    .map_err(|failure| failure.error().code())
 }
 
 /// A gzip robots.txt of about 100 KB that decodes to 100 MiB gives its

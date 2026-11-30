@@ -21,6 +21,10 @@
 //! document reader (a handler's page), and a service worker's request when
 //! a gate may judge the navigation it carries, go on to the network: the
 //! gate and the reader judge what the site sends.
+//!
+//! Size: step 5 (Response cache and Response recording) of a page's pipeline,
+//! kept together so request-stage lookup, response-stage storage and 304
+//! revalidation share one implementation.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -39,9 +43,9 @@ use goodfetch_protocol::page::PageResponse;
 use goodfetch_protocol::page::route::{AbortReason, RouteFetched};
 
 use super::super::answers::Reply;
-use super::{COOKIE, Held, PageContext, Routed, Sender, Stage, Taken, lock};
+use super::{COOKIE, Held, PageContext, ReadBody, Routed, Sender, Stage, Taken, lock};
 use crate::cdp::driver::cdp_response;
-use crate::cdp::{ContinueRequest, Header, NetworkId, PausedId, PausedRequest};
+use crate::cdp::{ContinueRequest, Header, NetworkId, PausedRequest};
 use crate::errors::{network_error, truncated};
 use crate::proxy::{self, PROXY_STATUS};
 
@@ -56,14 +60,14 @@ const DECODED_AWAY: [&str; 2] = [CONTENT_ENCODING, "content-length"];
 pub(super) struct Storing {
     /// Its network ID, by which its failure drops it.
     pub(super) network_id: Option<NetworkId>,
-    request: CacheRequest,
-    kept_out: Option<KeptOut>,
+    pub(super) request: CacheRequest,
+    pub(super) kept_out: Option<KeptOut>,
     /// The stale entry its conditions name.
-    stale: Option<Stale>,
+    pub(super) stale: Option<Stale>,
     /// Whether this request is a document navigation.
-    navigation: bool,
+    pub(super) navigation: bool,
     /// Scope tag to store the response under (e.g. `EntryScope::wall_refetch`).
-    scope: EntryScope,
+    pub(super) scope: EntryScope,
 }
 
 impl Storing {
@@ -77,6 +81,17 @@ impl Storing {
 struct Asked {
     request: CacheRequest,
     kept_out: Option<KeptOut>,
+}
+
+/// What [`PageContext::answered_from_store`] did with a paused response.
+enum StoreOutcome {
+    /// Fulfilled the paused response from the cache.
+    Answered,
+    /// Read the response body once (and staged its outcome for page events).
+    ReadBody,
+    /// Left the response body unread, returning any body already read before
+    /// this stage (for example by the navigation gate).
+    Unread(Option<ReadBody>),
 }
 
 impl PageContext {
@@ -180,7 +195,7 @@ impl PageContext {
     ) -> bool {
         let (status, fetched_at, run_id) = (hit.head.status, hit.fetched_at, hit.run_id);
         let answered = self
-            .answer(paused.id(), paused.url(), hit.head, &hit.body)
+            .answer(paused, method, navigation, hit.head, &hit.body)
             .await;
         if answered {
             if navigation {
@@ -315,7 +330,9 @@ impl PageContext {
                 return Err(error);
             }
             Source::RecordedCut(served) => {
-                let expected = header_content_length(&served.head.headers);
+                let expected = cdp_response::declared_length(&cdp_response::headers_of_list(
+                    &served.head.headers,
+                ));
                 let received = u64::try_from(served.body.len()).unwrap_or(u64::MAX);
                 self.fail(held.paused.id(), AbortReason::Failed).await;
                 if held.navigation {
@@ -400,6 +417,7 @@ impl PageContext {
                     );
                 };
                 let map = header_map(&headers);
+                let decoded = Bytes::from(decoded);
                 let reply = Reply::Fetched(RouteFetched {
                     status,
                     status_text: String::new(),
@@ -414,7 +432,9 @@ impl PageContext {
                 (Ok(reply), None)
             }
             Source::RecordedCut(served) => {
-                let expected = header_content_length(&served.head.headers);
+                let expected = cdp_response::declared_length(&cdp_response::headers_of_list(
+                    &served.head.headers,
+                ));
                 let received = u64::try_from(served.body.len()).unwrap_or(u64::MAX);
                 self.fail(held.paused.id(), AbortReason::Failed).await;
                 (
@@ -439,8 +459,16 @@ impl PageContext {
 
     /// Lets the response paused at `paused` go on, stored and/or recorded
     /// first when `storing` waits for it; a 304 answering a stale entry's
-    /// conditions is answered with the stored body instead.
-    pub(super) async fn stored_or_sent_on(&self, paused: &PausedRequest, storing: Option<Storing>) {
+    /// conditions is answered with the stored body instead. `already_read`
+    /// carries the body when the navigation gate read it already so no second
+    /// `Fetch.getResponseBody` is issued.
+    pub(super) async fn stored_or_sent_on(
+        &self,
+        paused: &PausedRequest,
+        storing: Option<Storing>,
+        already_read: Option<ReadBody>,
+    ) {
+        let mut read = already_read;
         if let Some(storing) = storing
             && paused.responded()
         {
@@ -456,9 +484,21 @@ impl PageContext {
                         .record(storing.request, head, Bytes::new(), false)
                         .await;
                 }
-            } else if self.answered_from_store(paused, storing).await {
-                return;
+            } else {
+                match self.answered_from_store(paused, storing, read.take()).await {
+                    StoreOutcome::Answered => return,
+                    StoreOutcome::ReadBody => {
+                        self.continue_response(paused.id()).await;
+                        return;
+                    }
+                    StoreOutcome::Unread(unread) => read = unread,
+                }
             }
+        }
+        if let Some(read) = read {
+            self.stage_read_paused(paused, &read);
+        } else {
+            self.stage_response_body(paused).await;
         }
         self.continue_response(paused.id()).await;
     }
@@ -571,10 +611,11 @@ impl PageContext {
     /// Answers `held` with `stored` and `body`, a stored response: whether
     /// it did. A main-frame document is handed to its page as the site's,
     /// and a service worker's request is traced as one it sent.
-    async fn serve(&self, held: &Held, stored: ResponseHead, body: &[u8]) -> bool {
+    pub(super) async fn serve(&self, held: &Held, stored: ResponseHead, body: &[u8]) -> bool {
         let Some((status, headers, decoded)) = self.decoded(held.url(), stored, body) else {
             return false;
         };
+        let decoded = Bytes::from(decoded);
         if held.navigation {
             if let Some(on_document) = &self.state.on_document {
                 on_document.received(held.url(), &self.state.engine_requests);
@@ -584,6 +625,14 @@ impl PageContext {
                 .prepare_page_scriptlets(&self.cdp, held.url())
                 .await;
         }
+        self.stage_fulfilled(
+            held.paused.network_id(),
+            held.navigation,
+            held.method(),
+            held.url(),
+            status,
+            &decoded,
+        );
         self.fulfill_whole(held.paused.id(), status, headers, &decoded)
             .await;
         self.trace_service_worker(held, None);
@@ -645,10 +694,15 @@ impl PageContext {
 
     /// Stores the response paused at `paused` for `storing`'s request,
     /// or answers it with the stored body a 304 revalidated: whether it
-    /// answered it.
-    async fn answered_from_store(&self, paused: &PausedRequest, storing: Storing) -> bool {
+    /// answered it, read its body once, or left it unread.
+    async fn answered_from_store(
+        &self,
+        paused: &PausedRequest,
+        storing: Storing,
+        already_read: Option<ReadBody>,
+    ) -> StoreOutcome {
         let Some(caching) = self.state.caching.as_ref() else {
-            return false;
+            return StoreOutcome::Unread(already_read);
         };
         let status = paused.status();
         let head = self.response_head_with_cookies(paused, storing.network_id.as_ref());
@@ -660,84 +714,126 @@ impl PageContext {
                     url.origin = goodfetch_engine::log::origin(paused.url()),
                     "a stale entry left the cache before its 304 came: the 304 goes on as it came"
                 );
-                return false;
+                return StoreOutcome::Unread(already_read);
             };
-            return self
+            return if self
                 .serve_revalidated_hit(paused, &storing.request.method, storing.navigation, hit)
-                .await;
+                .await
+            {
+                StoreOutcome::Answered
+            } else {
+                StoreOutcome::Unread(already_read)
+            };
         }
         let recording = caching.recording();
         let store_in_cache = caching.stores(&storing.request, &head, storing.kept_out);
         if !recording && !store_in_cache {
-            return false;
+            return StoreOutcome::Unread(already_read);
         }
         // The browser gives the body decoded: the head stored says so.
-        match cdp_response::body_if_whole(&self.driver, paused.id().as_str()).await {
-            Some(body) => {
-                let short = short_of_declared_length(&storing.request.method, &head, body.len());
-                let decoded_head = ResponseHead {
-                    status,
-                    headers: without_codings(head.headers.clone()),
-                };
-                let body_bytes = Bytes::from(body);
-                if recording {
-                    let recorded_head = if short {
-                        head.clone()
-                    } else {
-                        decoded_head.clone()
-                    };
-                    if let Some(sequence) = caching
-                        .record(
-                            storing.request.clone(),
-                            recorded_head,
-                            body_bytes.clone(),
-                            short,
-                        )
-                        .await
-                        && !short
-                        && let Some(network_id) = storing.network_id.as_ref()
-                    {
-                        self.note_recorded_response(network_id, sequence);
-                    }
-                }
-                if store_in_cache && !short {
-                    if self.is_blocked(paused.url(), &head, &body_bytes, storing.navigation)
-                        && !caching.stores(&storing.request, &head, Some(KeptOut::Blocked))
-                    {
-                        return false;
-                    }
-                    if storing.navigation {
-                        // Hold main-frame navigations until Block
-                        // classification, Page check and consent handling
-                        // pass so a failed page never enters the cache
-                        // (ADRs 0006, 0046, 0048).
-                        *lock(&self.state.pending_cache) = Some(super::super::PendingCacheStore {
-                            network_id: storing.network_id.map(|id| id.as_str().to_owned()),
-                            request: storing.request,
-                            head: decoded_head,
-                            body: body_bytes,
-                            scope: storing.scope,
-                        });
-                    } else {
-                        caching
-                            .store_scoped(
-                                &storing.request,
-                                &decoded_head,
-                                body_bytes,
-                                &storing.scope,
-                            )
-                            .await;
-                    }
-                }
+        let read = match already_read {
+            Some(read) => read,
+            None => self.read_paused_body(paused.id()).await,
+        };
+        match read {
+            ReadBody::Whole(body_bytes) => {
+                self.store_read_body(
+                    caching,
+                    paused,
+                    storing,
+                    head,
+                    body_bytes,
+                    (recording, store_in_cache),
+                )
+                .await;
+                StoreOutcome::ReadBody
             }
-            None if recording => {
+            ReadBody::PastAMessage => {
+                self.stage_read_paused(paused, &ReadBody::PastAMessage);
+                if recording {
+                    caching
+                        .record(storing.request, head, Bytes::new(), true)
+                        .await;
+                }
+                StoreOutcome::ReadBody
+            }
+            ReadBody::Missing => {
+                if recording {
+                    caching
+                        .record(storing.request, head, Bytes::new(), true)
+                        .await;
+                }
+                StoreOutcome::ReadBody
+            }
+        }
+    }
+
+    /// Stages, records, and/or caches a paused response body that was read
+    /// whole once (`answered_from_store`).
+    async fn store_read_body(
+        &self,
+        caching: &goodfetch_engine::response_cache::Caching,
+        paused: &PausedRequest,
+        storing: Storing,
+        head: ResponseHead,
+        body_bytes: Bytes,
+        (recording, store_in_cache): (bool, bool),
+    ) {
+        let headers = cdp_response::headers_of_list(&head.headers);
+        let short = cdp_response::short_of_declared(
+            Some(&storing.request.method),
+            head.status,
+            &headers,
+            body_bytes.len(),
+        );
+        let decoded_head = ResponseHead {
+            status: head.status,
+            headers: without_codings(head.headers.clone()),
+        };
+        self.stage_read_paused_with_headers(paused, &headers, &ReadBody::Whole(body_bytes.clone()));
+        if recording {
+            let recorded_head = if short {
+                head.clone()
+            } else {
+                decoded_head.clone()
+            };
+            if let Some(sequence) = caching
+                .record(
+                    storing.request.clone(),
+                    recorded_head,
+                    body_bytes.clone(),
+                    short,
+                )
+                .await
+                && !short
+                && let Some(network_id) = storing.network_id.as_ref()
+            {
+                self.note_recorded_response(network_id, sequence);
+            }
+        }
+        if store_in_cache && !short {
+            if self.is_blocked(paused.url(), &head, &body_bytes, storing.navigation)
+                && !caching.stores(&storing.request, &head, Some(KeptOut::Blocked))
+            {
+                return;
+            }
+            if storing.navigation {
+                // Hold main-frame navigations until Block classification,
+                // Page check and consent handling pass so a failed page never
+                // enters the cache (ADRs 0006, 0046, 0048).
+                *lock(&self.state.pending_cache) = Some(super::super::PendingCacheStore {
+                    network_id: storing.network_id.map(|id| id.as_str().to_owned()),
+                    request: storing.request,
+                    head: decoded_head,
+                    body: body_bytes,
+                    scope: storing.scope,
+                });
+            } else {
                 caching
-                    .record(storing.request, head, Bytes::new(), true)
+                    .store_scoped(&storing.request, &decoded_head, body_bytes, &storing.scope)
                     .await;
             }
-            None => {}
         }
-        false
     }
 
     /// Whether the Product's Block classifier names a Block cause for this
@@ -750,16 +846,7 @@ impl PageContext {
         if !navigation && head.status < 400 && !html {
             return false;
         }
-        let mut headers: BTreeMap<String, String> = BTreeMap::new();
-        for (name, value) in &head.headers {
-            headers
-                .entry(name.to_ascii_lowercase())
-                .and_modify(|existing| {
-                    existing.push('\n');
-                    existing.push_str(value);
-                })
-                .or_insert_with(|| value.clone());
-        }
+        let headers = cdp_response::headers_of_list(&head.headers);
         let party = self.driver.proxy().map_or(proxy::Party::Site, |proxy| {
             let proxy_status = headers.get(PROXY_STATUS).map(String::as_str);
             proxy::party(proxy.response(url, proxy_status))
@@ -780,7 +867,8 @@ impl PageContext {
             .state
             .blocks
             .markers(head.status)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|marker| contains_ascii_case_insensitive(body, marker.as_bytes()))
             .collect();
         let markup = matched.join("\n");
@@ -790,13 +878,30 @@ impl PageContext {
             .is_some()
     }
 
-    /// Answers the request `id` to `url` with `head` and `body`: whether
+    /// Answers the paused request `paused` with `head` and `body`: whether
     /// it did.
-    async fn answer(&self, id: &PausedId, url: &str, head: ResponseHead, body: &[u8]) -> bool {
-        let Some((status, headers, decoded)) = self.decoded(url, head, body) else {
+    pub(super) async fn answer(
+        &self,
+        paused: &PausedRequest,
+        method: &str,
+        navigation: bool,
+        head: ResponseHead,
+        body: &[u8],
+    ) -> bool {
+        let Some((status, headers, decoded)) = self.decoded(paused.url(), head, body) else {
             return false;
         };
-        self.fulfill_whole(id, status, headers, &decoded).await;
+        let decoded = Bytes::from(decoded);
+        self.stage_fulfilled(
+            paused.network_id(),
+            navigation,
+            method,
+            paused.url(),
+            status,
+            &decoded,
+        );
+        self.fulfill_whole(paused.id(), status, headers, &decoded)
+            .await;
         true
     }
 
@@ -883,29 +988,6 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
-/// Whether a decoded response with no `Content-Encoding` is shorter than its
-/// declared `Content-Length`, so it is recorded as truncated (ADR 0118).
-fn short_of_declared_length(method: &str, head: &ResponseHead, received: usize) -> bool {
-    if method.eq_ignore_ascii_case("HEAD") || matches!(head.status, 100..=199 | 204 | 304) {
-        return false;
-    }
-    let has_coding = head.headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case(CONTENT_ENCODING) && !value.trim().is_empty()
-    });
-    if has_coding {
-        return false;
-    }
-    header_content_length(&head.headers).is_some_and(|declared| (received as u64) < declared)
-}
-
-/// The numeric `Content-Length` declared in `headers`, if any.
-fn header_content_length(headers: &[(String, String)]) -> Option<u64> {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse().ok())
 }
 
 /// Joins `headers` into a lowercase-keyed map, repeated values separated by

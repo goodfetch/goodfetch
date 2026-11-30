@@ -302,6 +302,11 @@ fn a_urls_robots_txt_is_its_origins(#[case] url: &str, #[case] expected: Option<
     b"User-agent: *\nDisallow: /a\n",
     Fetched::File(parse(b"User-agent: *\nDisallow: /a\n"))
 )]
+#[case::redirect_limit(
+    302,
+    b"",
+    Fetched::Unavailable("still redirecting after the 5-redirect limit".to_owned())
+)]
 #[case::not_found(404, b"", Fetched::NotFound(404))]
 #[case::gone(410, b"", Fetched::NotFound(410))]
 #[case::too_many_requests(429, b"", Fetched::Unreachable("answered 429".to_owned()))]
@@ -311,7 +316,16 @@ fn a_response_reads_as_rfc_9309_says(
     #[case] body: &[u8],
     #[case] expected: Fetched,
 ) {
+    let answer = Answer::Response {
+        status,
+        body: body.to_vec(),
+    };
     assert_eq!(Fetched::of_response(status, body), expected);
+    assert_eq!(answer.fetched(), expected);
+    assert_eq!(
+        answer.usable(),
+        !matches!(expected, Fetched::Unreachable(_))
+    );
 }
 
 /// Runs `body` on a Run's own copies over a fresh run file in `env`'s

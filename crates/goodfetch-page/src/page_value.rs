@@ -62,7 +62,8 @@ use goodfetch_engine::{CallContext, CallError, GuardAnswer, ReadParams};
 use goodfetch_extractor::BuiltIn;
 use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::page::{
-    FormatsRequest, Navigated, PageFormats, PageId, PageResponse, SessionId, SitePreference,
+    FormatsRequest, HtmlKind, Locator, Navigated, PageFormats, PageId, PageResponse, SessionId,
+    SitePreference,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
@@ -74,6 +75,18 @@ use crate::browser_run::BrowserRun;
 use crate::document_request::{DocumentRequest, Unread};
 pub use crate::kept_tree::{KeptFrom, KeptTree};
 use crate::url_pattern::UrlPattern;
+
+/// Whether [`BrowserPages::read`] attaches the main frame's active
+/// live-hiding cosmetic selectors to its `argument` object as `"cosmetic"`
+/// (ADR 0047).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CosmeticSelectors {
+    /// Do not read or attach cosmetic selectors.
+    Omit,
+    /// Attach the main frame's applied cosmetic selectors as
+    /// `argument.cosmetic` (empty array without live hiding).
+    Include,
+}
 
 /// A boxed future of [`BrowserPages`]'s.
 pub type Opening<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -97,6 +110,165 @@ pub struct OwnFetch<'a> {
     /// tier race's navigation does not wait in Chrome's HTTP cache lock behind
     /// its in-flight browser-fetch for the same URL (ADR 0040; issue 1630).
     pub bypass_cache: bool,
+    /// Whether this browser page disables Filter-list blocking for its
+    /// lifetime: a sample comparison's blocking-off browser sample, or a
+    /// Label that learned blocking off (ADR 0047; issue 1637). The
+    /// never-block list and `browser.block_resources` stay.
+    pub filter_lists_off: bool,
+}
+
+/// The `page.formats` fields ADR 0047's extraction-side removal took content
+/// out of during an attempt's reads, stored as a zero-allocation bitmask so
+/// Foxhound's sample comparison feeds them to `weighing::weigh` without
+/// cloning Records (issue 1637).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemovedFields(u16);
+
+impl RemovedFields {
+    const MAIN_CONTENT: u16 = 1 << 0;
+    const MARKDOWN: u16 = 1 << 1;
+    const HTML: u16 = 1 << 2;
+    const TEXT: u16 = 1 << 3;
+    const IMAGES: u16 = 1 << 4;
+    const MEDIA: u16 = 1 << 5;
+    const TABLES: u16 = 1 << 6;
+    const METADATA: u16 = 1 << 7;
+    const CONTACTS: u16 = 1 << 8;
+
+    /// No field removed.
+    pub const EMPTY: Self = Self(0);
+
+    /// The fields of `PageFormats` that `request` read from the cleaned
+    /// document (excluding `url`, `base_url`, `links` and `html.raw`).
+    #[must_use]
+    pub fn of_request(request: &FormatsRequest) -> Self {
+        let mut bits = 0_u16;
+        if request.reads_main_content() {
+            bits |= Self::MAIN_CONTENT;
+        }
+        if request.markdown.is_some() {
+            bits |= Self::MARKDOWN;
+        }
+        if request
+            .html
+            .is_some_and(|format| format.kind() != HtmlKind::Raw)
+        {
+            bits |= Self::HTML;
+        }
+        if request.text.is_some() {
+            bits |= Self::TEXT;
+        }
+        if request.images.is_some() {
+            bits |= Self::IMAGES;
+        }
+        if request.media.is_some() {
+            bits |= Self::MEDIA;
+        }
+        if request.tables.is_some() {
+            bits |= Self::TABLES;
+        }
+        if request.metadata.is_some() {
+            bits |= Self::METADATA;
+        }
+        if request.contacts.is_some() {
+            bits |= Self::CONTACTS;
+        }
+        Self(bits)
+    }
+
+    /// Reconstructs the mask from its raw bits.
+    #[must_use]
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+
+    /// Its raw bits, for atomic accumulation across reads of one page.
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Whether no field was affected by removal.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The union of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The field names marked in this report, in fixed order.
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        const ALL: [(u16, &str); 9] = [
+            (RemovedFields::MAIN_CONTENT, "main_content"),
+            (RemovedFields::MARKDOWN, "markdown"),
+            (RemovedFields::HTML, "html"),
+            (RemovedFields::TEXT, "text"),
+            (RemovedFields::IMAGES, "images"),
+            (RemovedFields::MEDIA, "media"),
+            (RemovedFields::TABLES, "tables"),
+            (RemovedFields::METADATA, "metadata"),
+            (RemovedFields::CONTACTS, "contacts"),
+        ];
+        ALL.into_iter()
+            .filter(move |(bit, _)| self.0 & bit != 0)
+            .map(|(_, name)| name)
+    }
+}
+
+/// Lock-free accumulator of [`RemovedFields`] across all `page.formats` reads
+/// of one served document (issue 1637).
+#[derive(Default)]
+pub struct RemovedFieldsSlot(
+    #[expect(
+        clippy::disallowed_types,
+        reason = "single lock-free bitmask accumulated monotonically via fetch_or, never paired with any lock (ADR 0060)"
+    )]
+    std::sync::atomic::AtomicU16,
+);
+
+impl RemovedFieldsSlot {
+    /// Creates an empty slot.
+    #[must_use]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "single lock-free bitmask accumulated monotonically via fetch_or, never paired with any lock (ADR 0060)"
+    )]
+    pub const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU16::new(0))
+    }
+
+    /// Accumulates `fields` into the slot.
+    pub fn record(&self, fields: RemovedFields) {
+        if !fields.is_empty() {
+            self.0
+                .fetch_or(fields.bits(), std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// Returns all fields accumulated so far.
+    #[must_use]
+    pub fn load(&self) -> RemovedFields {
+        RemovedFields::from_bits(self.0.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+/// Filter-list and extraction-removal facts recorded on a browser page for a
+/// sample comparison (ADRs 0047 and 0052; issue 1637).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BrowserSampleFacts {
+    /// How many requests of the page the Filter lists blocked or redirected
+    /// to a stand-in.
+    pub lists_blocked: u64,
+    /// How many of those blocked requests were known Wall vendor scripts
+    /// (ignored on `wall_domains`, ADR 0052).
+    pub lists_blocked_wall: u64,
+    /// The `page.formats` fields ADR 0047's extraction-side removal took
+    /// elements out of during this page's reads.
+    pub removed_fields: RemovedFields,
 }
 
 impl OwnFetch<'_> {
@@ -263,11 +435,13 @@ pub trait BrowserPages: Send + Sync {
 
     /// Calls the page function `function`, a JavaScript function's source,
     /// in the guard's isolated world of the main frame of the page
-    /// `page_id` (ADR 0019), with `argument`, an object whose `cosmetic` the
-    /// engine sets to the selectors of the cosmetic rules the page's live
-    /// hiding applies now (ADR 0047), none without live hiding; answers its
-    /// value, none when its document went or the function threw. A failure
-    /// raises the code of the operation `operation`.
+    /// `page_id` (ADR 0019), with `argument`; when `cosmetic` is
+    /// [`CosmeticSelectors::Include`] and `argument` is an object, the engine
+    /// sets `cosmetic` to the selectors of the cosmetic rules the page's live
+    /// hiding applies now (ADR 0047), empty without live hiding, and when
+    /// [`CosmeticSelectors::Omit`] no cosmetic selectors are read or attached.
+    /// Answers its value, none when its document went or the function threw.
+    /// A failure raises the code of the operation `operation`.
     ///
     /// # Errors
     ///
@@ -281,6 +455,7 @@ pub trait BrowserPages: Send + Sync {
         page_id: &'a PageId,
         function: &'static str,
         argument: serde_json::Value,
+        cosmetic: CosmeticSelectors,
         operation: &'static str,
     ) -> Opening<'a, Result<Option<serde_json::Value>, CallError>>;
 
@@ -331,13 +506,12 @@ pub trait BrowserPages: Send + Sync {
     /// classifies.
     fn classify(&self, response: &PageResponse, markup: &str) -> Option<Block>;
 
-    /// Clicks every element matching `selector` on the browser page `page_id`
-    /// in document order through the guard while aborting navigations, popups
-    /// and unsafe requests at interception (issue 1087).
+    /// Clicks every element matching `locator` on its browser page in document
+    /// order through the guard while aborting navigations, popups and unsafe
+    /// requests at interception (issue 1087).
     fn discover_links_by_clicking<'a>(
         &'a self,
-        _page_id: &'a PageId,
-        _selector: &'a str,
+        _locator: &'a Locator,
         _context: &'a CallContext,
     ) -> Opening<'a, Result<DiscoveredByClicking, CallError>> {
         Box::pin(async {
@@ -353,6 +527,22 @@ pub trait BrowserPages: Send + Sync {
     /// the proxy by `proxy.bypass` and not through a SOCKS proxy; ADR 0053).
     fn forwarded<'a>(&'a self, _page_id: &'a PageId, _url: &'a str) -> Opening<'a, bool> {
         Box::pin(async { false })
+    }
+
+    /// Filter-list blocking counts and extraction removal fields recorded on
+    /// the browser page `page_id` so far (ADRs 0047 and 0052; issue 1637).
+    fn sample_facts<'a>(&'a self, _page_id: &'a PageId) -> Opening<'a, BrowserSampleFacts> {
+        Box::pin(std::future::ready(BrowserSampleFacts::default()))
+    }
+
+    /// Whether a browser can be started for `run` without downloading a
+    /// missing build into the Browser cache (ADR 0048; issue 1638).
+    fn browser_available<'a>(
+        &'a self,
+        _run: &'a BrowserRun,
+        _context: &'a CallContext,
+    ) -> Opening<'a, bool> {
+        Box::pin(std::future::ready(true))
     }
 
     /// Starts a main-frame turn-taking navigation watch on `page_id` if other
@@ -385,9 +575,9 @@ pub struct EngineFetch {
     pub body: Option<bytes::Bytes>,
 }
 
-/// What [`BrowserPages::fetch`] answers: the response and its body, its
-/// content codings decoded by the browser.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What [`BrowserPages::fetch`] answers: the response head and its body,
+/// its content codings decoded by the browser.
+#[derive(Debug)]
 pub struct EngineFetched {
     /// The URL that answered.
     pub url: String,
@@ -402,8 +592,61 @@ pub struct EngineFetched {
     pub forwarded: bool,
 }
 
-/// A body [`BrowserPages::fetch`] read, as it arrived.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Driver backing a [`PendingBody`], owned by `pages` so `page_value` stays
+/// decoupled from `browser_fetch` and `sessions` (ADR 0126).
+pub(crate) trait PendingBodyDriver: Send {
+    fn read(self: Box<Self>) -> Opening<'static, Result<FetchedBody, CallError>>;
+    fn abort(self: Box<Self>) -> Opening<'static, ()>;
+}
+
+/// A response body still paused at the browser's response stage: reading it
+/// reads the whole body and closes the page; aborting or dropping it fails
+/// the paused response unread and closes the page (issue 1632).
+pub struct PendingBody(Box<dyn PendingBodyDriver>);
+
+impl PendingBody {
+    pub(crate) fn new(driver: Box<dyn PendingBodyDriver>) -> Self {
+        Self(driver)
+    }
+
+    /// Reads the paused response's body whole from the browser and closes its
+    /// page.
+    ///
+    /// # Errors
+    ///
+    /// `navigation_failed` when the browser fails to decode the body or loses
+    /// the page, or `response_limit_exceeded` when the body passes the Run's
+    /// limits.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe: dropping the future mid-await leaves the paused
+    /// response unread and its engine page open until the driver or Run drops.
+    pub async fn read(self) -> Result<FetchedBody, CallError> {
+        self.0.read().await
+    }
+
+    /// Fails the paused response unread and closes its page.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe: dropping the future mid-await may leave the paused
+    /// response or engine page open until the driver or Run drops.
+    pub async fn abort(self) {
+        self.0.abort().await;
+    }
+}
+
+impl std::fmt::Debug for PendingBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingBody").finish_non_exhaustive()
+    }
+}
+
+/// A body [`BrowserPages::fetch`] hands over: either already read (a
+/// redirect, replay or scripted stand-in) or still paused in the browser
+/// until read or aborted.
+#[derive(Debug)]
 pub enum FetchedBody {
     /// Whole: its bytes after any content coding.
     Whole(Vec<u8>),
@@ -415,6 +658,9 @@ pub enum FetchedBody {
         /// What its `Content-Length` declared, if it declared one.
         expected: Option<u64>,
     },
+    /// Still paused at the browser's response stage until read or aborted
+    /// (issue 1632).
+    Pending(PendingBody),
 }
 
 /// A Session of a Product's Session pool, as a browser page opens in it.
@@ -437,6 +683,12 @@ pub struct PooledSession {
     /// The browser-page place the pool's draw took for its first page
     /// (#2178), which that page takes instead of waiting for a second one.
     pub place: HeldPlace,
+    /// An engine-managed loopback CDP WebSocket URL (such as `lightpanda
+    /// serve` for the `light_browser` tier, issue 1653): when set, the
+    /// Session connects to this local CDP server through `goodfetch-cdp` and
+    /// `goodfetch-page`'s driver and interception without launching Chrome or
+    /// opening a Chromium egress relay.
+    pub local_cdp: Option<String>,
 }
 
 /// A browser-page place a crawl took from its Run's share of the Resource
@@ -499,6 +751,14 @@ pub enum NavigationKind {
     ServiceWorker,
     /// The first request of a `page.request`.
     Request,
+    /// A route rewrote the URL of a crawl request's own document fetch
+    /// (ADR 0104): judged as a Hook's rewrite against scope, domain policy,
+    /// robots.txt and Site preferences.
+    RouteRewrite,
+    /// A redirect or refresh-stub hop of a crawl request's own document fetch
+    /// (ADR 0118): judged against scope, domain policy, duplicate visits,
+    /// robots.txt, Site preferences, and Politeness.
+    OwnRedirect,
 }
 
 /// The right a navigation gate gives one admitted request to go on, held
@@ -558,6 +818,14 @@ pub enum Refusal {
     /// The Run's egress policy refused the request's URL or an address its
     /// host resolved to: it raises `egress_refused` with the URL and rule.
     Egress(EgressRefused),
+    /// A crawl-level rule refused the navigation (such as a route rewrite or
+    /// redirect hop leaving scope or duplicating another request): the browser
+    /// aborts the request with `navigation_failed` carrying `message` while
+    /// the crawl records its own stop reason (ADRs 0104 and 0118).
+    Aborted {
+        /// What the error's message says of the refusal.
+        message: String,
+    },
 }
 
 /// A document's response, as the navigation gate's second method judges
@@ -581,6 +849,40 @@ pub type Admission<'a> = Pin<Box<dyn Future<Output = Result<Permit, Refusal>> + 
 
 /// The boxed future [`NavigationGate::sending`] answers.
 pub type Sending<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// A 3xx response on a crawl request's own main-frame navigation, paused
+/// before the browser follows it (ADR 0118).
+#[derive(Clone, Copy, Debug)]
+pub struct RedirectResponse<'a> {
+    /// The URL that answered with the 3xx.
+    pub url: &'a str,
+    /// The HTTP method of the request that answered.
+    pub method: &'a str,
+    /// Its 3xx status.
+    pub status: u16,
+    /// Its headers, their names lower-cased, as the site sent them.
+    pub headers: &'a [(String, String)],
+}
+
+/// How [`NavigationGate::judge_redirect`] tells the browser to act on a 3xx
+/// response of a crawl request's own navigation (ADR 0118).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedirectAction {
+    /// Let the browser follow the redirect (after any `Retry-After` wait
+    /// completed inside `judge_redirect`).
+    Follow,
+    /// Deliver this 3xx response unfollowed as the document (`crawl.handle_statuses`),
+    /// stripping `Location` from the browser's response while keeping the site's
+    /// original headers on the navigation's answer.
+    Handle,
+    /// Stop the navigation at once without sending another hop (e.g.
+    /// `too_many_redirects`, `response_not_ok`, or `response_unavailable`),
+    /// failing the browser navigation with `message`.
+    Abort(String),
+}
+
+/// The boxed future [`NavigationGate::judge_redirect`] answers.
+pub type RedirectJudgment<'a> = Pin<Box<dyn Future<Output = RedirectAction> + Send + 'a>>;
 
 /// The boxed future [`NavigationGate::judge_document`] answers.
 pub type DocumentJudgment<'a> = Pin<Box<dyn Future<Output = Result<(), Refusal>> + Send + 'a>>;
@@ -620,6 +922,14 @@ pub trait NavigationGate: Debug + Send + Sync {
     /// body: a gate that does not is handed an empty one, and the page
     /// takes no body from the browser for it.
     fn reads_document_body(&self) -> bool;
+
+    /// Judges a 3xx response on a crawl request's own main-frame navigation
+    /// before the browser follows it (ADR 0118): enforces `fetch.redirect.max`,
+    /// `crawl.handle_statuses`, unfollowed 3xx (`response_not_ok`), and 3xx
+    /// `Retry-After` waits.
+    fn judge_redirect<'a>(&'a self, _response: &'a RedirectResponse<'a>) -> RedirectJudgment<'a> {
+        Box::pin(std::future::ready(RedirectAction::Follow))
+    }
 }
 
 /// What a page carries for Foxhound (ADR 0087): its navigation gate and its
@@ -691,6 +1001,19 @@ impl PageValue {
     pub(crate) fn lease(&self) -> Option<&Arc<dyn LeaseCheck>> {
         self.lease.as_ref()
     }
+
+    /// The same value keeping its lease check but without its navigation gate,
+    /// page check, or extractor, for an internal verification request of an
+    /// already-admitted document (#1783).
+    #[must_use]
+    pub(crate) fn without_gate(&self) -> Self {
+        Self {
+            gate: None,
+            lease: self.lease.clone(),
+            page_check: None,
+            extractor: None,
+        }
+    }
 }
 
 /// A response the engine observed on a page, one a service worker of its
@@ -700,6 +1023,9 @@ pub struct ObservedResponse<'a> {
     /// The page whose request got it, so a page a handler opened in its
     /// Session is told from the handler's own (ADR 0110).
     pub page_id: &'a PageId,
+    /// The engine's ID for its request's hop, as `PageResponse::request_id`
+    /// and `response.body` name it.
+    pub request_id: &'a str,
     /// The URL that answered.
     pub url: &'a str,
     /// The length of its whole body, after any content coding: more than
@@ -708,6 +1034,8 @@ pub struct ObservedResponse<'a> {
     pub body_length: usize,
     /// Its status.
     pub status: u16,
+    /// Its HTTP status text.
+    pub status_text: &'a str,
     /// Its headers, as the browser gives them.
     pub headers: &'a [(String, String)],
     /// Whether a service worker's fetch handler answered it, from its cache
@@ -797,6 +1125,13 @@ pub enum Reading {
     /// on a blank document, so nothing renders or downloads it; the
     /// handler's response keeps the site's status and headers.
     Stop,
+    /// Follow a declarative refresh stub at once as a `303 See Other`
+    /// redirect to this resolved HTTP(S) URL, keeping `own` armed for the
+    /// next hop (ADR 0118).
+    Redirect(String),
+    /// Fail the navigation at once (e.g. a refresh stub that exceeds
+    /// `fetch.redirect.max`) with `message`.
+    Abort(String),
 }
 
 /// Foxhound's document reader (ADR 0119), which Foxhound registers through
@@ -927,6 +1262,9 @@ pub struct ServedDocument {
     /// them from these, with no read of its own. None when nothing read
     /// them ahead.
     pub formats: Option<Arc<dyn FormatsReadAhead>>,
+    /// The `page.formats` fields ADR 0047's extraction-side removal took
+    /// elements out of across this document's reads (issue 1637).
+    pub removed_fields: Arc<RemovedFieldsSlot>,
 }
 
 /// How the formats of a Run's served documents are read ahead, as
@@ -955,6 +1293,12 @@ pub trait FormatsReadAhead: Send + Sync {
     /// The Provenance entry of its read, for the page `page_id`, when its
     /// rules ran.
     fn entry(&self, page_id: &PageId) -> Option<Value>;
+
+    /// The `page.formats` fields ADR 0047's removal took elements out of
+    /// when reading these formats (issue 1637).
+    fn removed_fields(&self) -> RemovedFields {
+        RemovedFields::EMPTY
+    }
 }
 
 impl Debug for ServedDocument {

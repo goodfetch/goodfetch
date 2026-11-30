@@ -35,13 +35,13 @@
     reason = "the site's one counter of the bytes it sent, read once the crawl ended: no lock and no order to test under loom (ADR 0060)"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::SystemTime;
 
@@ -52,15 +52,30 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::ledger::Ledger;
 use goodfetch_engine::metrics::Metrics;
+use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::tasks::BlockingPolicy;
+use goodfetch_engine::tls::ExceptionUsed;
 use goodfetch_engine::transport::{self, ConnectionReader, ConnectionWriter, Network};
-use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
-use goodfetch_fetch_tier::{Body, FetchTiers, Hop, Reuse, Sending, Sent, Transport};
+use goodfetch_engine::{CallContext, CallError, Channel, Dependencies, Engine, Identity};
+use goodfetch_fetch_tier::{
+    Body, BuiltIn, FetchTiers, Hop, PooledSession, Reuse, Sending, Sent, Transport,
+};
+use goodfetch_page::BrowserRun;
+use goodfetch_page::blocks::Block;
+use goodfetch_page::document_request::{DocumentRequest, Unread};
+use goodfetch_page::page_value::{
+    BrowserPages, CosmeticSelectors, EngineFetch, EngineFetched, FetchedBody, HandlerPages as _,
+    Opening, OwnFetch, PageValue, ServedFormatsAhead,
+};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::connection::Surface;
-use goodfetch_protocol::run::{LimitScope, LimitSetter};
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::page::{
+    FormatsRequest, Navigated, PageFormats, PageId, PageResponse, SessionId,
+};
+use goodfetch_protocol::run::{LimitScope, LimitSetter, RunId};
 use goodfetch_protocol::usage::{INSTALL, Limit, REQUESTS};
 use goodfetch_test_client::Hello;
 use jiff::Timestamp;
@@ -243,18 +258,17 @@ fn frontier_page(path: &str) -> Option<Page> {
 
 /// The page [`BESIDE_HOST`] answers every path with.
 fn beside_page() -> Sent {
-    let headers = vec![
-        (
-            "content-type".to_owned(),
-            "text/html; charset=utf-8".to_owned(),
-        ),
-        ("content-length".to_owned(), BESIDE_PAGE.len().to_string()),
-    ];
+    let headers: goodfetch_fetch_tier::Headers = [
+        ("content-type", "text/html; charset=utf-8".to_owned()),
+        ("content-length", BESIDE_PAGE.len().to_string()),
+    ]
+    .into_iter()
+    .collect();
     plain(200, headers, BESIDE_PAGE.to_owned())
 }
 
 /// One answer of no paragraphs: a redirect, or a sitemap.
-fn plain(status: u16, headers: Vec<(String, String)>, body: String) -> Sent {
+fn plain(status: u16, headers: goodfetch_fetch_tier::Headers, body: String) -> Sent {
     Sent {
         status,
         headers,
@@ -292,23 +306,27 @@ impl Site {
             let body = format!(
                 "<?xml version=\"1.0\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>http://{HOST}{FROM_SITEMAP}</loc></url></urlset>"
             );
-            let headers = vec![
-                ("content-type".to_owned(), "application/xml".to_owned()),
-                ("content-length".to_owned(), body.len().to_string()),
-            ];
+            let headers: goodfetch_fetch_tier::Headers = [
+                ("content-type", "application/xml".to_owned()),
+                ("content-length", body.len().to_string()),
+            ]
+            .into_iter()
+            .collect();
             return Some(plain(200, headers, body));
         }
         if path == FEED {
             let body = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><title>B1</title><entry><link rel=\"alternate\" href=\"http://{HOST}{FROM_FEED}\"/></entry></feed>"
             );
-            let headers = vec![
+            let headers: goodfetch_fetch_tier::Headers = [
                 (
-                    "content-type".to_owned(),
+                    "content-type",
                     "application/atom+xml; charset=utf-8".to_owned(),
                 ),
-                ("content-length".to_owned(), body.len().to_string()),
-            ];
+                ("content-length", body.len().to_string()),
+            ]
+            .into_iter()
+            .collect();
             return Some(plain(200, headers, body));
         }
         None
@@ -323,13 +341,12 @@ fn sent_page(page: Option<Page>, sent: Arc<AtomicU64>) -> Sent {
     match page {
         Some(page) => Sent {
             status: 200,
-            headers: vec![
-                (
-                    "content-type".to_owned(),
-                    "text/html; charset=utf-8".to_owned(),
-                ),
-                ("content-length".to_owned(), page.len().to_string()),
-            ],
+            headers: [
+                ("content-type", "text/html; charset=utf-8".to_owned()),
+                ("content-length", page.len().to_string()),
+            ]
+            .into_iter()
+            .collect(),
             body: Box::new(Chunks {
                 head: Some(Bytes::from(page.head)),
                 left: page.paragraphs * PARAGRAPH,
@@ -346,7 +363,7 @@ fn sent_page(page: Option<Page>, sent: Arc<AtomicU64>) -> Sent {
         // robots.txt and anything else: no such page.
         None => Sent {
             status: 404,
-            headers: vec![("content-length".to_owned(), "0".to_owned())],
+            headers: [("content-length", "0")].into_iter().collect(),
             body: Box::new(Chunks {
                 head: None,
                 left: 0,
@@ -368,10 +385,12 @@ impl Transport for Site {
         let path = hop.url.path();
         self.requests.fetch_add(1, Ordering::Relaxed);
         if self.robots_txt && path == "/robots.txt" {
-            let headers = vec![
-                ("content-type".to_owned(), "text/plain".to_owned()),
-                ("content-length".to_owned(), ROBOTS_TXT.len().to_string()),
-            ];
+            let headers: goodfetch_fetch_tier::Headers = [
+                ("content-type", "text/plain".to_owned()),
+                ("content-length", ROBOTS_TXT.len().to_string()),
+            ]
+            .into_iter()
+            .collect();
             return Box::pin(std::future::ready(Ok(plain(
                 200,
                 headers,
@@ -384,12 +403,11 @@ impl Transport for Site {
         }
         if let Some(to) = self.moved(path) {
             self.hops.fetch_add(1, Ordering::Relaxed);
-            let location = ("location".to_owned(), to.to_owned());
-            return Box::pin(std::future::ready(Ok(plain(
-                302,
-                vec![location, ("content-length".to_owned(), "0".to_owned())],
-                String::new(),
-            ))));
+            let headers: goodfetch_fetch_tier::Headers =
+                [("location", to), ("content-length", "0")]
+                    .into_iter()
+                    .collect();
+            return Box::pin(std::future::ready(Ok(plain(302, headers, String::new()))));
         }
         if let Some(sent) = self.source_response(path) {
             return Box::pin(std::future::ready(Ok(sent)));
@@ -402,13 +420,12 @@ impl Transport for Site {
         {
             self.attempts.fetch_add(1, Ordering::Relaxed);
             let body = "Forbidden".to_owned();
-            let headers = vec![
-                (
-                    "content-type".to_owned(),
-                    "text/html; charset=utf-8".to_owned(),
-                ),
-                ("content-length".to_owned(), body.len().to_string()),
-            ];
+            let headers: goodfetch_fetch_tier::Headers = [
+                ("content-type", "text/html; charset=utf-8".to_owned()),
+                ("content-length", body.len().to_string()),
+            ]
+            .into_iter()
+            .collect();
             return Box::pin(std::future::ready(Ok(plain(403, headers, body))));
         }
         // [`body_bytes`] holds the site's own pages, not [`Frontier`]'s.
@@ -585,6 +602,353 @@ pub(crate) fn entries(home: &Path) -> u64 {
     entries
 }
 
+/// Counts `(sampled, compared, forced)` `fetch_tier` Provenance entries in
+/// `home`'s Run trace files (issue 2513).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "counts benchmark check reads Provenance logs once the Run ended, outside any async worker (ADR 0140)"
+)]
+pub(crate) fn tier_choices_chosen(home: &Path) -> (u64, u64, u64) {
+    let mut folders = vec![home.to_owned()];
+    let (mut sampled, mut compared, mut forced) = (0u64, 0u64, 0u64);
+    while let Some(folder) = folders.pop() {
+        let Ok(children) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.file_name().and_then(|name| name.to_str()) == Some("provenance.jsonl") {
+                let text = std::fs::read_to_string(&path)
+                    .expect("invariant: the Run trace's Provenance file is readable");
+                for line in text.lines() {
+                    let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    if entry["action"] == "fetch_tier" {
+                        match entry["chosen"].as_str() {
+                            Some("sample") => sampled += 1,
+                            Some("compared") => compared += 1,
+                            Some("forced") => forced += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (sampled, compared, forced)
+}
+
+/// One in-memory page held by [`ScriptedBrowser`] for B1's `auto_tier` cell
+/// (issue 2513): no browser process, no socket.
+struct ScriptedPage {
+    url: String,
+    title: String,
+    links: Vec<(String, String)>,
+}
+
+/// An in-memory [`BrowserPages`] stand-in serving B1's pages so `auto` can
+/// sample and compare `http` against `browser` without launching a browser
+/// process or opening a socket (issue 2513).
+struct ScriptedBrowser {
+    linked: usize,
+    tiers: FetchTiers,
+    next: AtomicU64,
+    pages: Mutex<HashMap<PageId, ScriptedPage>>,
+}
+
+impl ScriptedBrowser {
+    fn new(linked: usize, tiers: FetchTiers) -> Self {
+        Self {
+            linked,
+            tiers,
+            next: AtomicU64::new(1),
+            pages: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn page_for(&self, url: &str) -> Option<ScriptedPage> {
+        let parsed = goodfetch_frontier::Url::parse(url).ok()?;
+        let path = parsed.path();
+        if path == "/" {
+            let links = (0..self.linked)
+                .map(|number| (format!("/page-{number}"), format!("Page {number}")))
+                .collect();
+            return Some(ScriptedPage {
+                url: url.to_owned(),
+                title: "Index".to_owned(),
+                links,
+            });
+        }
+        let number: usize = path.strip_prefix("/page-")?.parse().ok()?;
+        if number >= self.linked {
+            return None;
+        }
+        let next = (number + 1) % self.linked;
+        Some(ScriptedPage {
+            url: url.to_owned(),
+            title: format!("Page {number}"),
+            links: vec![
+                ("/".to_owned(), "Index".to_owned()),
+                (format!("/page-{next}"), format!("Page {next}")),
+            ],
+        })
+    }
+}
+
+impl BrowserPages for ScriptedBrowser {
+    fn open<'a>(
+        &'a self,
+        _run_id: &'a RunId,
+        _pooled: &'a PooledSession,
+        own: OwnFetch<'a>,
+        _context: &'a CallContext,
+    ) -> Opening<'a, Result<(PageId, Navigated), CallError>> {
+        let url = own.url.to_owned();
+        Box::pin(async move {
+            let number = self.next.fetch_add(1, Ordering::Relaxed);
+            let page_id = PageId(format!("scripted-browser-{number}"));
+            let (status, status_text) = match self.page_for(&url) {
+                Some(scripted) => {
+                    self.pages
+                        .lock()
+                        .expect("invariant: scripted browser lock is never poisoned")
+                        .insert(page_id.clone(), scripted);
+                    (200, "OK")
+                }
+                None => (404, "Not Found"),
+            };
+            let response = PageResponse {
+                url,
+                status,
+                status_text: status_text.to_owned(),
+                headers: BTreeMap::from([(
+                    "content-type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                )]),
+                encoding: Some("UTF-8".to_owned()),
+                request_id: format!("scripted-request-{number}"),
+                from_service_worker: false,
+            };
+            Ok((
+                page_id,
+                Navigated {
+                    response: Some(response),
+                },
+            ))
+        })
+    }
+
+    fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()> {
+        let page_id = page_id.clone();
+        Box::pin(async move {
+            self.pages
+                .lock()
+                .expect("invariant: scripted browser lock is never poisoned")
+                .remove(&page_id);
+        })
+    }
+
+    fn document_request<'a>(
+        &'a self,
+        _run: &'a RunIdentity,
+    ) -> Opening<'a, Result<Option<DocumentRequest>, Unread>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    fn certificate_exception<'a>(
+        &'a self,
+        _page_id: &'a PageId,
+        _host: &'a str,
+    ) -> Opening<'a, Option<ExceptionUsed>> {
+        Box::pin(std::future::ready(None))
+    }
+
+    fn retire<'a>(
+        &'a self,
+        _run_id: &'a RunId,
+        _pooled: &'a SessionId,
+        _context: &'a CallContext,
+    ) -> Opening<'a, Result<(), CallError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn fetch<'a>(
+        &'a self,
+        _run_id: &'a RunId,
+        _pooled: &'a PooledSession,
+        _value: PageValue,
+        request: &'a EngineFetch,
+        _context: &'a CallContext,
+    ) -> Opening<'a, Result<EngineFetched, CallError>> {
+        let url = request.url.clone();
+        let linked = self.linked;
+        Box::pin(async move {
+            let path = goodfetch_frontier::Url::parse(&url)
+                .map(|parsed| parsed.path().to_owned())
+                .unwrap_or_default();
+            match page(&path, linked) {
+                Some(page) => {
+                    let mut body = page.head.into_bytes();
+                    body.extend_from_slice(TAIL);
+                    Ok(EngineFetched {
+                        url,
+                        status: 200,
+                        headers: vec![(
+                            "content-type".to_owned(),
+                            "text/html; charset=utf-8".to_owned(),
+                        )],
+                        body: FetchedBody::Whole(body),
+                        forwarded: false,
+                    })
+                }
+                None => Ok(EngineFetched {
+                    url,
+                    status: 404,
+                    headers: Vec::new(),
+                    body: FetchedBody::Whole(Vec::new()),
+                    forwarded: false,
+                }),
+            }
+        })
+    }
+
+    fn read<'a>(
+        &'a self,
+        page_id: &'a PageId,
+        function: &'static str,
+        argument: Value,
+        _cosmetic: CosmeticSelectors,
+        _operation: &'static str,
+    ) -> Opening<'a, Result<Option<Value>, CallError>> {
+        let page_id = page_id.clone();
+        Box::pin(async move {
+            let guard = self
+                .pages
+                .lock()
+                .expect("invariant: scripted browser lock is never poisoned");
+            let Some(page) = guard.get(&page_id) else {
+                return Ok(None);
+            };
+            if function == goodfetch_page::fields::READ {
+                let found: Vec<Value> = argument["fields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|field| {
+                        let selector = field["locator"]["selector"].as_str();
+                        if field["locator"]["kind"] == "css" && selector == Some("h1") {
+                            json!({
+                                "tag": "h1",
+                                "text": page.title,
+                                "attributes": [],
+                            })
+                        } else {
+                            Value::Null
+                        }
+                    })
+                    .collect();
+                return Ok(Some(json!({
+                    "baseUrl": page.url,
+                    "found": found,
+                })));
+            }
+            if function == goodfetch_frontier::trap_links::READ {
+                let elements: Vec<Value> = page
+                    .links
+                    .iter()
+                    .map(|(href, text)| {
+                        json!({
+                            "href": href,
+                            "text": text,
+                            "attributes": [["href", href]],
+                            "seen": {
+                                "noBox": false,
+                                "outsidePage": false,
+                                "visibilityHidden": false,
+                                "transparent": false,
+                                "ariaHidden": false,
+                                "clipped": false,
+                                "nofollow": false,
+                                "cosmetic": false,
+                                "revealable": false,
+                            },
+                        })
+                    })
+                    .collect();
+                return Ok(Some(json!({
+                    "url": page.url,
+                    "baseUrl": page.url,
+                    "encoding": "UTF-8",
+                    "elements": elements,
+                })));
+            }
+            Ok(None)
+        })
+    }
+
+    fn formats<'a>(
+        &'a self,
+        page_id: &'a PageId,
+        _request: FormatsRequest,
+    ) -> Opening<'a, Result<PageFormats, CallError>> {
+        let page_id = page_id.clone();
+        Box::pin(async move {
+            let urls = {
+                let guard = self
+                    .pages
+                    .lock()
+                    .expect("invariant: scripted browser lock is never poisoned");
+                guard
+                    .get(&page_id)
+                    .map(|page| (page.url.clone(), page.url.clone()))
+            }
+            .or_else(|| {
+                self.tiers
+                    .document(&page_id)
+                    .map(|document| (document.url.clone(), document.base_url.clone()))
+            });
+            let Some((url, base_url)) = urls else {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    "The scripted browser page is closed.",
+                ));
+            };
+            Ok(PageFormats {
+                url,
+                base_url,
+                main_content: None,
+                markdown: None,
+                html: None,
+                text: None,
+                links: None,
+                images: None,
+                media: None,
+                tables: None,
+                metadata: None,
+                contacts: None,
+            })
+        })
+    }
+
+    fn served_formats<'a>(
+        &'a self,
+        _run: &'a BrowserRun,
+        _request: FormatsRequest,
+        _label: Option<BuiltIn>,
+    ) -> Opening<'a, Option<Arc<dyn ServedFormatsAhead>>> {
+        Box::pin(std::future::ready(None))
+    }
+
+    fn prepare_served_formats(&self, _run: &BrowserRun) {}
+
+    fn classify(&self, _response: &PageResponse, _markup: &str) -> Option<Block> {
+        None
+    }
+}
+
 /// `hello`'s line.
 fn hello() -> String {
     Hello::needing(Product::Foxhound)
@@ -673,6 +1037,20 @@ pub(crate) struct Options {
     pub(crate) origins: Origins,
     /// Whether the site triggers proxy-tier escalation on `/page-0` (issue 1137).
     pub(crate) escalation: Escalation,
+    /// How the crawl chooses its fetch tier (default: forced `http`;
+    /// [`TierMode::Auto`] leaves `fetch.tier` unset with an in-memory scripted
+    /// browser so B1 measures the default tier-choice path, issue 2513).
+    pub(crate) tier_mode: TierMode,
+}
+
+/// How B1's crawl chooses its fetch tier.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TierMode {
+    /// Forces `fetch.tier: http`.
+    #[default]
+    ForcedHttp,
+    /// Leaves `fetch.tier` unset (`auto`) with an in-memory scripted browser.
+    Auto,
 }
 
 /// Whether the scenario site triggers a proxy-tier escalation on `/page-0`.
@@ -872,8 +1250,10 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         second_engine,
         origins,
         escalation,
+        tier_mode,
     } = options;
     let escalating_403 = escalation == Escalation::FirstPage403;
+    let auto_tier = tier_mode == TierMode::Auto;
     let mut settings = settings;
     apply_after_start_settings(after_start, &mut settings);
     let linked = linked_pages.unwrap_or(PAGES.len());
@@ -885,8 +1265,7 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
     }
     let (sent, attempts) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let (hops, sitemaps) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    let requests = Arc::new(AtomicU64::new(0));
-    let besides = Arc::new(AtomicU64::new(0));
+    let (requests, besides) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let site = Arc::new(Site {
         sent: Arc::clone(&sent),
         attempts: Arc::clone(&attempts),
@@ -909,6 +1288,7 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         handler,
         frontier,
         (linked, origins),
+        auto_tier,
     );
     let driven = |seed: u64| Driven {
         home,
@@ -921,22 +1301,14 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         credits: CREDITS,
         after_start,
     };
-    let (records, handled, unchanged_outcomes, changed_outcomes) = if second_engine {
-        let mut beside = started.clone();
-        beside["params"]["run_id"] = json!(BESIDE_RUN);
-        let site: Arc<dyn Transport> = site;
-        let ((mut records, handled, u1, c1), (more, more_handled, u2, c2)) =
-            goodfetch_test_support::runtime().block_on(async {
-                tokio::join!(
-                    serve(Arc::clone(&site), &started, driven(seed)),
-                    serve(site, &beside, driven(seed + 1)),
-                )
-            });
-        records.extend(more);
-        (records, handled + more_handled, u1 + u2, c1 + c2)
-    } else {
-        drive(site, &started, driven(seed))
-    };
+    let (records, handled, unchanged_outcomes, changed_outcomes) = run_site(
+        site,
+        auto_tier.then_some(linked),
+        &started,
+        second_engine,
+        seed,
+        driven,
+    );
     Crawled {
         records,
         handled,
@@ -948,6 +1320,31 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         besides: besides.load(Ordering::Relaxed),
         unchanged_outcomes,
         changed_outcomes,
+    }
+}
+
+fn run_site<'a>(
+    site: Arc<dyn Transport>,
+    auto: Option<usize>,
+    started: &Value,
+    second_engine: bool,
+    seed: u64,
+    driven: impl Fn(u64) -> Driven<'a>,
+) -> (Vec<Value>, u64, u64, u64) {
+    if second_engine {
+        let mut beside = started.clone();
+        beside["params"]["run_id"] = json!(BESIDE_RUN);
+        let ((mut records, handled, u1, c1), (more, more_handled, u2, c2)) =
+            goodfetch_test_support::runtime().block_on(async {
+                tokio::join!(
+                    serve_with(Arc::clone(&site), auto, started, driven(seed)),
+                    serve_with(site, auto, &beside, driven(seed + 1)),
+                )
+            });
+        records.extend(more);
+        (records, handled + more_handled, u1 + u2, c1 + c2)
+    } else {
+        goodfetch_test_support::runtime().block_on(serve_with(site, auto, started, driven(seed)))
     }
 }
 
@@ -992,6 +1389,94 @@ async fn serve(
     crawl_start: &Value,
     on: Driven<'_>,
 ) -> (Vec<Value>, u64, u64, u64) {
+    serve_with(site, None, crawl_start, on).await
+}
+
+/// Drives the in-memory client side of [`serve_with`] through crawl start,
+/// handler calls, finish, and record streaming.
+async fn drive_client(
+    dialer: transport::InMemoryDialer,
+    crawl_start: &Value,
+    run: &str,
+    handler: Option<Handler>,
+    navigation: Navigation,
+    credits: &str,
+    after_start: AfterStart,
+) -> (Vec<Value>, u64, u64, u64) {
+    let (reader, mut writer) = dialer
+        .connect()
+        .await
+        .expect("invariant: the engine listens")
+        .split();
+    let mut lines = BufReader::new(reader).lines();
+    send(&mut writer, &hello()).await;
+    send(&mut writer, &encode(crawl_start)).await;
+    let mut records = Vec::new();
+    let mut unchanged_outcomes = 0u64;
+    let mut changed_outcomes = 0u64;
+    let mut requests = Handled::of(handler, navigation);
+    let mut calls_out = 0;
+    while let Some(line) = next_line(&mut lines).await {
+        let message = decode(&line);
+        if requests.read(&message, &mut writer).await {
+            continue;
+        }
+        if message["id"] == "start" && after_start == AfterStart::BarrierCalls {
+            assert!(message.get("result").is_some(), "{message}");
+            send(&mut writer, &set(run)).await;
+            send(&mut writer, &add_seed(run)).await;
+            calls_out = BARRIER_CALLS;
+        } else if message["id"] == "start" && after_start == AfterStart::Continuous {
+            assert!(message.get("result").is_some(), "{message}");
+            tokio::time::sleep(std::time::Duration::from_millis(CONTINUOUS_SETTLE_MS)).await;
+            send(&mut writer, &finish(run)).await;
+        } else if message["id"] == "start" {
+            assert!(message.get("result").is_some(), "{message}");
+            send(&mut writer, &finish(run)).await;
+        } else if message["id"] == "set" || message["id"] == "add" {
+            assert!(message.get("result").is_some(), "{message}");
+            calls_out -= 1;
+            if calls_out == 0 {
+                send(&mut writer, &finish(run)).await;
+            }
+        } else if message["id"] == "finish" {
+            assert!(message.get("result").is_some(), "{message}");
+            unchanged_outcomes = message["result"]["requests"]["unchanged"]
+                .as_u64()
+                .unwrap_or(0);
+            changed_outcomes = message["result"]["requests"]["succeeded"]
+                .as_u64()
+                .unwrap_or(0);
+            if handler.is_some() {
+                break;
+            }
+            send(&mut writer, &records_of(run)).await;
+            send(&mut writer, credits).await;
+        } else if message["method"] == "$/record" {
+            records.push(message["params"]["record"]["value"].clone());
+        } else if message["id"] == "records" {
+            assert!(message.get("result").is_some(), "{message}");
+            break;
+        }
+    }
+    writer.shutdown().await.expect("invariant: in memory");
+    while let Ok(Some(_)) = lines.next_line().await {}
+    (
+        records,
+        requests.answered(),
+        unchanged_outcomes,
+        changed_outcomes,
+    )
+}
+
+/// [`serve`], with an optional in-memory [`BrowserPages`] stand-in for `auto`
+/// tier choice without a real browser process (issue 2513).
+async fn serve_with(
+    site: Arc<dyn Transport>,
+    auto_linked: Option<usize>,
+    crawl_start: &Value,
+    on: Driven<'_>,
+) -> (Vec<Value>, u64, u64, u64) {
     let Driven {
         home,
         start,
@@ -1003,7 +1488,12 @@ async fn serve(
         credits,
         after_start,
     } = on;
-    let engine = foxhound(FetchTiers::serving(site), metrics);
+    let tiers = FetchTiers::serving(site);
+    if let Some(linked) = auto_linked {
+        tiers
+            .opened(Arc::new(ScriptedBrowser::new(linked, tiers.clone())) as Arc<dyn BrowserPages>);
+    }
+    let engine = foxhound(tiers, metrics);
     let credits = json!({
         "jsonrpc": "2.0", "method": "$/credit",
         "params": { "id": "records", "credits": credits },
@@ -1013,72 +1503,15 @@ async fn serve(
         .as_str()
         .expect("invariant: a crawl's start names its Run");
     let (network, dialer) = transport::in_memory();
-    let client = async {
-        let (reader, mut writer) = dialer
-            .connect()
-            .await
-            .expect("invariant: the engine listens")
-            .split();
-        let mut lines = BufReader::new(reader).lines();
-        send(&mut writer, &hello()).await;
-        send(&mut writer, &encode(crawl_start)).await;
-        let mut records = Vec::new();
-        let mut unchanged_outcomes = 0u64;
-        let mut changed_outcomes = 0u64;
-        let mut handled = Handled::of(handler, navigation);
-        let mut calls_out = 0;
-        while let Some(line) = next_line(&mut lines).await {
-            let message = decode(&line);
-            if handled.read(&message, &mut writer).await {
-                continue;
-            }
-            if message["id"] == "start" && after_start == AfterStart::BarrierCalls {
-                assert!(message.get("result").is_some(), "{message}");
-                send(&mut writer, &set(run)).await;
-                send(&mut writer, &add_seed(run)).await;
-                calls_out = BARRIER_CALLS;
-            } else if message["id"] == "start" && after_start == AfterStart::Continuous {
-                assert!(message.get("result").is_some(), "{message}");
-                tokio::time::sleep(std::time::Duration::from_millis(CONTINUOUS_SETTLE_MS)).await;
-                send(&mut writer, &finish(run)).await;
-            } else if message["id"] == "start" {
-                assert!(message.get("result").is_some(), "{message}");
-                send(&mut writer, &finish(run)).await;
-            } else if message["id"] == "set" || message["id"] == "add" {
-                assert!(message.get("result").is_some(), "{message}");
-                calls_out -= 1;
-                if calls_out == 0 {
-                    send(&mut writer, &finish(run)).await;
-                }
-            } else if message["id"] == "finish" {
-                assert!(message.get("result").is_some(), "{message}");
-                unchanged_outcomes = message["result"]["requests"]["unchanged"]
-                    .as_u64()
-                    .unwrap_or(0);
-                changed_outcomes = message["result"]["requests"]["succeeded"]
-                    .as_u64()
-                    .unwrap_or(0);
-                if handler.is_some() {
-                    break;
-                }
-                send(&mut writer, &records_of(run)).await;
-                send(&mut writer, &credits).await;
-            } else if message["method"] == "$/record" {
-                records.push(message["params"]["record"]["value"].clone());
-            } else if message["id"] == "records" {
-                assert!(message.get("result").is_some(), "{message}");
-                break;
-            }
-        }
-        writer.shutdown().await.expect("invariant: in memory");
-        while let Ok(Some(_)) = lines.next_line().await {}
-        (
-            records,
-            handled.answered(),
-            unchanged_outcomes,
-            changed_outcomes,
-        )
-    };
+    let client = drive_client(
+        dialer,
+        crawl_start,
+        run,
+        handler,
+        navigation,
+        &credits,
+        after_start,
+    );
     let (served, read) = tokio::join!(
         engine.run_attached(
             Network::InMemory(network),
@@ -1288,9 +1721,9 @@ fn crawl_start(
     handler: Option<Handler>,
     frontier: Option<Frontier>,
     (linked, origins): (usize, Origins),
+    auto_tier: bool,
 ) -> Value {
     let mut settings = serde_json::Map::from_iter([
-        ("fetch".to_owned(), json!({ "tier": "http" })),
         ("politeness".to_owned(), json!({ "domain": { "delay": 0 } })),
         (
             "network".to_owned(),
@@ -1305,6 +1738,9 @@ fn crawl_start(
             json!({ "private_ranges": [HOST, SECOND_ORIGIN_HOST, BESIDE_HOST] }),
         ),
     ]);
+    if !auto_tier {
+        settings.insert("fetch".to_owned(), json!({ "tier": "http" }));
+    }
     settings.extend(cell);
     let mut seeds = Vec::new();
     let mut labels = json!({});

@@ -1343,6 +1343,15 @@
         "commands": [
           {
             "commands": [],
+            "name": "kept-responses"
+          }
+        ],
+        "name": "crawl-request"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
             "name": "list"
           },
           {

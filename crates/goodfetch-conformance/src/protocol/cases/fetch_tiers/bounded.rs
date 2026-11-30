@@ -418,7 +418,7 @@ pub(super) fn critical_storage(
                 "run_id": "conformance-cache-critical-2",
                 "seeds": [{ "url": site.named_url(HOST, refused), "label": "page" }],
                 "labels": { "page": {} },
-                "settings": site.mapped(&replay, connection.acts_for_model()),
+                "settings": site.mapped(&replay, connection),
             }),
         )?;
         let error = connection.answer(start)?.message["error"]["data"].clone();

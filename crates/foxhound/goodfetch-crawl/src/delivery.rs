@@ -92,8 +92,8 @@ use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::settings::{Resolved, RunSettings};
 use goodfetch_fetch_tier::{
     ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver, HopChecks, HttpFrom,
-    HttpTier, LocalSource, ReservedSend, RunHandOver, SetTier, TierChoice, UntouchedDemand,
-    UntouchedReaders,
+    HttpTier, KeptResponsesConfig, LocalSource, ReservedSend, RunHandOver, RunTier, TierChoice,
+    UntouchedDemand, UntouchedReaders,
 };
 use goodfetch_frontier::Bounds;
 use goodfetch_frontier::lastmod_trust::TrustThresholds;
@@ -120,8 +120,9 @@ use goodfetch_protocol::foxhound::crawl::{
     LEASE_LOST, TIMEOUT_HANDLER, WORK_ITEM_QUEUED, WORK_ITEM_RETRIED,
 };
 use goodfetch_protocol::foxhound::fetch::{
-    FETCH_ENCODING, FETCH_SAMPLE_COUNT, FETCH_SAMPLE_REFRESH_AFTER, FETCH_TIER_RACE, FetchTier,
-    SampleRefresh,
+    DEFAULT_KEPT_RESPONSES_MAX_SIZE, FETCH_ENCODING, FETCH_KEPT_RESPONSES_MAX_SIZE,
+    FETCH_KEPT_RESPONSES_URLS, FETCH_SAMPLE_COUNT, FETCH_SAMPLE_REFRESH_AFTER, FETCH_TIER_RACE,
+    FetchTier, KeptResponseUrl, SampleRefresh,
 };
 use goodfetch_protocol::foxhound::frontier::FRONTIER_LEARNING;
 use goodfetch_protocol::foxhound::hook::CrawlHookDeclaration;
@@ -137,13 +138,13 @@ use goodfetch_protocol::foxhound::settings::{
 };
 use goodfetch_protocol::foxhound::sink::SINKS;
 use goodfetch_protocol::governor::WorkKind;
-use goodfetch_protocol::page::SITE_PREFERENCES_REFUSED;
 use goodfetch_protocol::page::proxy::{PROXY_KIND, ProxyKind};
+use goodfetch_protocol::page::{SITE_PREFERENCES_REFUSED, SessionId};
 use goodfetch_protocol::run::{
     EndingError, NothingDone, RUN_STATE_UNAVAILABLE, RunDetails, RunWarning, StopReason,
 };
-use goodfetch_protocol::settings::CLEAN_UP_FOLLOW_LATEST;
 use goodfetch_protocol::settings::page_check::PageCheck;
+use goodfetch_protocol::settings::{CLEAN_UP_FOLLOW_LATEST, CONSENT_HANDLING};
 use goodfetch_protocol::usage::REQUESTS;
 use goodfetch_session_pool::{
     Changes, Effect, Ladder, LadderRung, LocalAddressing, PoolSettings, Rotated, SendsFrom,
@@ -168,7 +169,7 @@ use crate::run_state::{
     PermitAsk, QueuedEnd, Ran, RunState, StateError, Stored, Unkeyed, Within,
 };
 use crate::serving::{Crawls, Opened, Server};
-use crate::tier_choice::{self, AttemptPlan, Sampling, TierChoices, Unit};
+use crate::tier_choice::{self, AttemptPlan, ForcedWallTest, Sampling, TierChoices, Unit};
 use crate::tier_race::Raced;
 use crate::work_items::{self, Again, AttemptKey, Changed, Failure, Leased, Unsuccessful};
 use goodfetch_protocol::foxhound::progress::{HELD_DOMAINS, InFlightPhase, InFlightRequest};
@@ -228,6 +229,51 @@ impl Serving {
     }
 }
 
+/// Compiles `fetch.kept_responses.*` for the Run and each declared Label once
+/// at crawl start (ADRs 0110 and 0140).
+fn kept_responses_for_run(
+    settings: &Resolved,
+    labels: &goodfetch_fetch_tier::LabelSettings,
+) -> (KeptResponsesConfig, BTreeMap<String, KeptResponsesConfig>) {
+    let run_urls: Vec<KeptResponseUrl> = settings
+        .effective(&FETCH_KEPT_RESPONSES_URLS)
+        .and_then(|effective| effective.value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let run_max_size = settings
+        .effective(&FETCH_KEPT_RESPONSES_MAX_SIZE)
+        .and_then(|effective| effective.value.as_u64())
+        .unwrap_or(DEFAULT_KEPT_RESPONSES_MAX_SIZE);
+    labels
+        .compile_kept_responses(&run_urls, run_max_size)
+        .unwrap_or_else(|_| {
+            (
+                KeptResponsesConfig::compile(&[], run_max_size)
+                    .expect("invariant: empty kept responses config compiles"),
+                BTreeMap::new(),
+            )
+        })
+}
+
+/// Builds the Run's shared HTTP tier on `interface`, returning `Err` with the
+/// built error when the tier cannot start.
+async fn build_http_tier(
+    tiers: &FetchTiers,
+    run: &CrawlRun,
+    context: &CallContext,
+    settings: &Resolved,
+    interface: Option<&String>,
+) -> Result<HttpTier, goodfetch_fetch_tier::BuiltError> {
+    let local =
+        run_source(settings, interface).map_err(goodfetch_fetch_tier::BuiltError::Unavailable)?;
+    tiers.built(&run.browser, context, settings, local).await
+}
+
 /// Drives `run`'s work items to the handler of `client`, and of each
 /// Connection that `arrivals` brings, keying the seeds added since whenever
 /// it says so, until each is done or the Run stops; then closes the crawl
@@ -250,8 +296,9 @@ pub(crate) async fn drive(
         (Option<CodeFree>, Vec<CrawlHookDeclaration>),
     ),
 ) {
+    let resolved = settings.resolved();
     // Each stage's chain is built once, as the Run opens (ADR 0104).
-    let hooks = std::sync::Arc::new(Hooks::of(hooks, settings.resolved(), &labels.settings));
+    let hooks = std::sync::Arc::new(Hooks::of(hooks, resolved, &labels.settings));
     let mut servers = vec![Serving {
         context,
         left: None,
@@ -265,49 +312,48 @@ pub(crate) async fn drive(
     if code_free.as_ref().is_none_or(CodeFree::reads_formats) {
         tiers.prepare_served_formats(&run.browser);
     }
-    let run_tier = FetchTiers::run_tier(settings.resolved());
-    let races: bool = settings.resolved().get(&FETCH_TIER_RACE);
     // One HTTP tier for the Run, so its hops share connections (#763); the
     // navigation gate fetches robots.txt on it too, from the first
     // Session's local addresses under `egress.local_addresses` (ADR 0044).
-    let interface = local_interface(settings.resolved());
-    let built = match run_source(settings.resolved(), interface.as_ref()) {
-        Ok(local) => {
-            let engine = servers[0].context.engine();
-            tiers
-                .built(&run.browser, engine, settings.resolved(), local)
-                .await
-        }
-        Err(error) => Err(error),
-    };
-    let http = match built {
+    let interface = local_interface(resolved);
+    let http = match build_http_tier(
+        &tiers,
+        &run,
+        &servers[0].context,
+        resolved,
+        interface.as_ref(),
+    )
+    .await
+    {
         Ok(http) => Some(http),
         // Every request may take the `http` tier, forced or by the engine's
         // choice: the Run cannot go on.
         Err(error) => {
-            tracing::error!(%error, run_id = %run.browser.identity.id(), "the crawl's HTTP tier could not be built");
-            run.end(failed(&run.browser.identity, &error)).await;
+            run.end(built_failed(&run.browser.identity, error)).await;
             crawls.close(run.browser.identity.id()).await;
             return;
         }
     };
     let untouched = Untouched::of(&run, &labels, code_free.as_ref());
+    let wall_test = forced_wall_test(resolved, &tiers, &run, &servers[0].context).await;
+    let (run_kept_responses, label_kept_responses) =
+        kept_responses_for_run(resolved, &labels.settings);
     let fetching = Fetching {
         tiers: &tiers,
         http: http.as_ref(),
         interface,
         labels: std::sync::Arc::new(labels),
-        run_tier,
-        http_from: HttpFrom::of_run(settings.resolved()),
-        run_encoding: settings
-            .resolved()
+        run_tier: FetchTiers::run_tier(resolved),
+        http_from: HttpFrom::of_run(resolved),
+        wall_test,
+        run_encoding: resolved
             .get::<Option<&str>>(&FETCH_ENCODING)
             .map(str::to_owned),
         // Its shape was checked when the crawl started.
-        run_content_types: ContentTypes::of(settings.resolved().value(&CRAWL_CONTENT_TYPES))
+        run_content_types: ContentTypes::of(resolved.value(&CRAWL_CONTENT_TYPES))
             .unwrap_or_default(),
-        races,
-        light: FetchTiers::light_allowed(settings.resolved()),
+        races: resolved.get(&FETCH_TIER_RACE),
+        light: FetchTiers::light_allowed(resolved),
         in_flight: std::sync::Arc::new(crate::sync::AsyncMutex::owned(
             InFlight::default(),
             run.browser.identity.owner().state_owner(),
@@ -316,18 +362,16 @@ pub(crate) async fn drive(
         code_free: code_free.map(std::sync::Arc::new),
         hooks,
         asking: arrivals.asking.clone(),
-        continuous: settings.resolved().get(&CRAWL_CONTINUOUS),
-        run_change_check: RevisitChangeCheck::read(
-            settings.resolved().value(&REVISIT_CHANGE_CHECK),
-        )
-        .unwrap_or_default(),
-        run_on_unchanged: RevisitOnUnchanged::read(
-            settings.resolved().value(&REVISIT_ON_UNCHANGED),
-        )
-        .unwrap_or_default(),
-        run_gone_after: parse_gone_after(settings.resolved()),
+        continuous: resolved.get(&CRAWL_CONTINUOUS),
+        run_change_check: RevisitChangeCheck::read(resolved.value(&REVISIT_CHANGE_CHECK))
+            .unwrap_or_default(),
+        run_on_unchanged: RevisitOnUnchanged::read(resolved.value(&REVISIT_ON_UNCHANGED))
+            .unwrap_or_default(),
+        run_gone_after: parse_gone_after(resolved),
         browser_signature_warned: std::sync::OnceLock::new(),
-        sitemap: std::sync::Arc::new(SitemapReadConfig::of(settings.resolved())),
+        sitemap: std::sync::Arc::new(SitemapReadConfig::of(resolved)),
+        run_kept_responses,
+        label_kept_responses,
     };
     warn_all_switched_off(&run, settings.resolved(), &fetching.labels.settings).await;
     arrivals
@@ -358,6 +402,74 @@ pub(crate) async fn drive(
     ))
     .await;
     crawls.close(run.browser.identity.id()).await;
+}
+
+/// How forced non-browser tiers run their one-shot consent wall probe for
+/// this Run, decided once at startup without downloading a browser (ADR 0048;
+/// issue 1638).
+async fn forced_wall_test(
+    settings: &Resolved,
+    tiers: &FetchTiers,
+    run: &CrawlRun,
+    context: &CallContext,
+) -> ForcedWallTest {
+    if settings.get::<&str>(&CONSENT_HANDLING) == "off" {
+        ForcedWallTest::Off
+    } else if tiers.browser_available(&run.browser, context).await {
+        ForcedWallTest::Probe
+    } else {
+        ForcedWallTest::NoBrowser
+    }
+}
+
+/// Records the tier-choice update for a settled `attempt` (sample
+/// classification, forced wall-probe outcome, or invalidation on transport
+/// refusal / declared-total mismatch) for the attempt's outcome batch.
+fn tier_choice_update(
+    run: &CrawlRun,
+    state: &mut RunState,
+    attempt: &mut Attempt,
+) -> Option<(String, String, Unit)> {
+    let was_sample = attempt.sampled.is_some() || attempt.forced.is_some();
+    let mut chosen = attempt
+        .sampled
+        .take()
+        .map(|(sampled, weighed, blocking_off)| {
+            let unit = state.classify(
+                &sampled,
+                weighed,
+                blocking_off,
+                wall_ms(&run.browser.identity),
+            );
+            (sampled.label, sampled.domain_key, unit)
+        })
+        .or_else(|| {
+            attempt.forced.take().map(|(sample, outcome)| {
+                let unit = state.record_forced(&sample.label, &sample.domain_key, outcome);
+                (sample.label, sample.domain_key, unit)
+            })
+        });
+    let total_mismatch = !was_sample
+        && matches!(
+            &attempt.answer,
+            Answer::Handled(CrawlRequestHandled {
+                skipped: None,
+                expected_records: Some(expected),
+                records,
+            }) if u64::try_from(
+                attempt.lease.staged_record_count().saturating_add(records.len()),
+            ) != Ok(*expected)
+        );
+    if attempt.refused || total_mismatch {
+        let (label, domain_key) = (
+            &attempt.leased.crawl_request.label,
+            &attempt.leased.waiting.key,
+        );
+        chosen = state
+            .invalidate(label, domain_key)
+            .map(|unit| (label.clone(), domain_key.clone(), unit));
+    }
+    chosen
 }
 
 /// Each per-page feature a crawl switches off with its warning (ADR 0138):
@@ -1402,6 +1514,32 @@ async fn answered(
     true
 }
 
+/// The ending of a crawl whose HTTP tier could not be built: preserves a typed
+/// [`CallError`]'s code and details (such as `setting_invalid` or a Secret
+/// provider error), falling back to [`failed`] (`run_state_unavailable`) for
+/// transport or environment faults (issue 2497).
+fn built_failed(run: &RunIdentity, error: goodfetch_fetch_tier::BuiltError) -> Ending {
+    match error {
+        goodfetch_fetch_tier::BuiltError::Call(error) => {
+            tracing::error!(
+                code = %error.code(),
+                message = %error.message(),
+                run_id = %run.id(),
+                "the crawl's HTTP tier could not be built"
+            );
+            Ending::Failed(EndingError {
+                code: error.code().to_owned(),
+                message: error.message().to_owned(),
+                details: error.details().cloned().unwrap_or_default(),
+            })
+        }
+        goodfetch_fetch_tier::BuiltError::Unavailable(error) => {
+            tracing::error!(%error, run_id = %run.id(), "the crawl's HTTP tier could not be built");
+            failed(run, &error)
+        }
+    }
+}
+
 async fn handle_partition_command(
     run: &CrawlRun,
     (admission, state, handoffs): (&mut Admission, &mut RunState, &mut PartitionHandoffs),
@@ -1663,9 +1801,12 @@ struct Fetching<'a> {
     /// The Labels the crawl declares: their settings and their pools.
     labels: std::sync::Arc<labels::Declared>,
     /// The tier the Run's own `fetch.tier` forces.
-    run_tier: SetTier,
+    run_tier: RunTier,
     /// The Run's own `fetch.http_from`.
     http_from: HttpFrom,
+    /// How forced non-browser tiers run their one-shot consent wall probe
+    /// (ADR 0048; issue 1638).
+    wall_test: ForcedWallTest,
     /// The Run's own `fetch.encoding`, a WHATWG Encoding label.
     run_encoding: Option<String>,
     /// The Run's own `crawl.content_types`.
@@ -1700,6 +1841,10 @@ struct Fetching<'a> {
     browser_signature_warned: std::sync::OnceLock<()>,
     /// Sitemap date, standing revisit, and hint settings (ADR 0139).
     sitemap: std::sync::Arc<SitemapReadConfig>,
+    /// Compiled kept-response config for the Run (ADR 0110, compiled once).
+    run_kept_responses: KeptResponsesConfig,
+    /// Compiled kept-response config per Label overriding the Run's (ADR 0110).
+    label_kept_responses: BTreeMap<String, KeptResponsesConfig>,
 }
 
 /// The readers of the untouched page a Run's documents are read by (ADR
@@ -1777,7 +1922,8 @@ impl Untouched {
                     let check = checks
                         .get(label)
                         .map(|&check| check.clone())
-                        .or_else(|| run_check.clone());
+                        .or_else(|| run_check.clone())
+                        .filter(|check| !check.off);
                     let own = demands.labels.get(label).unwrap_or(&demands.run);
                     let label_change_check = labels
                         .settings
@@ -1788,7 +1934,7 @@ impl Untouched {
                 .collect(),
             run: readers(
                 &demands.run,
-                run_check,
+                run_check.filter(|check| !check.off),
                 learns || (continuous && run_change_check.uses_signature()),
             ),
         }
@@ -1856,10 +2002,20 @@ impl Fetching<'_> {
                 .content_types(label, &self.run_content_types),
             untouched: std::sync::Arc::clone(self.untouched.of_label(label)),
             capture: None,
+            kept_config: {
+                let config = self
+                    .label_kept_responses
+                    .get(label)
+                    .unwrap_or(&self.run_kept_responses);
+                (!config.is_empty()).then(|| config.clone())
+            },
+            kept_responses: None,
             site_files: site_files.map(HttpTier::robots_txt_fetch),
             conditional_revisit,
             label_settings: self.labels.settings.session_values(label),
             secret_headers: BTreeMap::new(),
+            browser_stop: goodfetch_fetch_tier::BrowserStop::default(),
+            browser_chain: goodfetch_fetch_tier::BrowserChain::default(),
         })
     }
 
@@ -1925,6 +2081,7 @@ impl Fetching<'_> {
             }
         }
         .map(|(session, http)| http.keeping_cookies_of(session));
+        let blocking_off = state.blocking_off(&request.label, &leased.waiting.key);
         let tiering = Tiering::of(
             self.tiers,
             http.as_ref(),
@@ -1932,6 +2089,7 @@ impl Fetching<'_> {
             self.labels.settings.page_check(&request.label).cloned(),
             second_copies,
         )
+        .blocking_off(blocking_off)
         .sending(sends_from, transport)
         .reading_site_files(site_files.map(|(drawn, _)| drawn))
         .escalating((sends_from == SendsFrom::Transport).then(|| {
@@ -1963,15 +2121,20 @@ impl Fetching<'_> {
                 return None;
             }
         };
-        http.of_session(&session.id, session.proxy_tier.kind(), source.as_ref())
+        http.of_session(&session.id, session.proxy_tier.kind(), source.as_ref(), None)
             .inspect_err(|error| tracing::warn!(%error, "a Session's HTTP transport could not be built; its HTTP fetches fail"))
             .ok()
     }
 
-    /// Closes the browser contexts of the retired Sessions of `pool` no
-    /// attempt holds any more, for the call `context`.
-    async fn retire(&self, run: &RunIdentity, pool: &mut SessionPool, context: &CallContext) {
-        for session in pool.closable() {
+    /// Closes the browser contexts and HTTP transports of retired Sessions
+    /// no attempt holds any more, for the call `context`.
+    async fn close_sessions(
+        &self,
+        run: &RunIdentity,
+        sessions: Vec<SessionId>,
+        context: &CallContext,
+    ) {
+        for session in sessions {
             if let Some(http) = self.http {
                 http.forget_session(&session).await;
             }
@@ -2078,13 +2241,13 @@ async fn lease_to_servers(
             return Ok(());
         }
         let served = served(run, admission, permits.len(), &mut pooled).await?;
-        let pool = pooled.state.pool();
-        for rotated in pool.rotated_within_block() {
+        let notices = pooled.state.pool().drain_notices();
+        for rotated in notices.rotated {
             warn_rotated(run, rotated).await;
         }
         pooled
             .fetching
-            .retire(&run.browser.identity, pool, &server.context)
+            .close_sessions(&run.browser.identity, notices.closable, &server.context)
             .await;
         for drawn in served {
             let Drawn {
@@ -2606,13 +2769,17 @@ async fn settled(
     ended: Vec<Attempt>,
 ) -> Settlement {
     let (attempts, settlings, scores) = scored(run, read, &mut *state, servers, ended);
-    for attempt in &attempts {
+    if let Some(context) = attempts
+        .first()
+        .map(|first| &servers[first.server].context)
+        .or_else(|| servers.first().map(|server| &server.context))
+    {
+        let notices = state.pool().drain_notices();
+        for rotated in notices.rotated {
+            warn_rotated(run, rotated).await;
+        }
         fetching
-            .retire(
-                &run.browser.identity,
-                state.pool(),
-                &servers[attempt.server].context,
-            )
+            .close_sessions(&run.browser.identity, notices.closable, context)
             .await;
     }
     let now_ms = wall_ms(&run.browser.identity);
@@ -3225,21 +3392,7 @@ fn scored(
     let mut settlings = Vec::with_capacity(ended.len());
     let mut scores = Vec::with_capacity(ended.len());
     for mut attempt in ended {
-        let mut chosen = attempt.sampled.take().map(|(sampled, weighed)| {
-            let unit = state.classify(&sampled, weighed, wall_ms(&run.browser.identity));
-            (sampled.label, sampled.domain_key, unit)
-        });
-        // A refusal of the transport drops its Label's choice on the
-        // domain, which its outcome writes (#2419): never a sample's.
-        if attempt.refused {
-            let (label, domain_key) = (
-                &attempt.leased.crawl_request.label,
-                &attempt.leased.waiting.key,
-            );
-            chosen = state
-                .invalidate(label, domain_key)
-                .map(|unit| (label.clone(), domain_key.clone(), unit));
-        }
+        let chosen = tier_choice_update(run, state, &mut attempt);
         if let Some((raced, latency)) = attempt.raced.take() {
             state.time(&raced.label, &raced.domain_key, latency);
         }
@@ -3813,6 +3966,7 @@ fn drawing<'a>(run: &'a CrawlRun, pooled: &Pooled<'a>) -> Drawing<'a> {
         settings: pooled.settings,
         run_tier: fetching.run_tier.clone(),
         http_from: fetching.http_from,
+        wall_test: fetching.wall_test,
         races: fetching.races,
         hooks: &fetching.hooks,
         reads_site_files: fetching.http.is_some()
@@ -3901,6 +4055,34 @@ struct Finished {
 /// failure's site asked for a time further away than the Run waits
 /// (`held`), or its sitemap's entries admitted and keyed, the fetch ended
 /// with no outcome (ADR 0093).
+/// Builds the `handler_lost` failure for an expired lease, naming the Resource
+/// governor admission wait in its message and details when the lease ran out
+/// during one (ADR 0040).
+fn handler_lost_failure(waiting_for_admission: Option<WorkKind>) -> Failure {
+    let Some(kind) = waiting_for_admission else {
+        return Failure::new(HANDLER_LOST.name, HANDLER_LOST.description);
+    };
+    let mut failure = Failure::new(
+        HANDLER_LOST.name,
+        &format!(
+            "The attempt's lease ran out while waiting for the Resource governor's `{}` admission.",
+            kind.as_str()
+        ),
+    )
+    .with_fix(
+        "Close open pages before opening another, or raise `governor.browser_page.floor` or `governor.pressure`.",
+    );
+    failure.details.insert(
+        "reason".to_owned(),
+        Value::String("waiting_for_admission".to_owned()),
+    );
+    failure.details.insert(
+        "work_kind".to_owned(),
+        Value::String(kind.as_str().to_owned()),
+    );
+    failure
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "maps every Answer variant into its Run-state writer Ending"
@@ -3925,6 +4107,7 @@ async fn queue_outcome(
         refused: transport_refused,
         discovered_feeds,
         warc_exchanges,
+        waiting_for_admission,
         ..
     } = attempt;
     let (work_item, lease_epoch) = (leased.crawl_request.id.clone(), leased.lease_epoch);
@@ -4046,7 +4229,7 @@ async fn queue_outcome(
             CLIENT_GONE.retryable,
         ),
         Answer::LeaseEnded => failure(
-            Failure::new(HANDLER_LOST.name, HANDLER_LOST.description),
+            handler_lost_failure(waiting_for_admission),
             &Why::Other,
             HANDLER_LOST.retryable,
         ),

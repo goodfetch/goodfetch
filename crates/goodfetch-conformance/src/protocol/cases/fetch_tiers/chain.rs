@@ -13,21 +13,39 @@
 //! `response_unavailable`; and a refresh stub within
 //! `fetch.refresh.max_delay` hands the handler its target. The cookie a
 //! redirect sets is Foxhound's own test, over TLS, where a `Secure` cookie
-//! is sent (`http_cookies`); the `browser` tier and `Authorization` on a
-//! crawl request join these cases with their tickets.
+//! is sent (`http_cookies`); the `browser` tier joins these cases with its
+//! ticket.
+//!
+//! Size: one concern, the fetch-edge redirect and refresh conformance cases
+//! on `fetch-edge.test`, sharing one crawl harness and host observation helper.
+
+use std::path::Path;
 
 use serde_json::{Value, json};
 
+use super::super::{finish_run, start_run, user_configuration};
 use super::{Checks, Connection, Gone, Site};
+use crate::protocol::cases::consent::walls;
 use crate::protocol::cases::exchange::Exchange;
 use crate::protocol::foxhound::{CRAWL_REQUEST_HANDLE, CRAWL_START, RUN_ADD_SEED, RUN_OUTCOMES};
 use crate::protocol::target::DEADLINE;
 use crate::proving_ground::ObservedRequest;
 use goodfetch_protocol::page::PAGE_FORMATS;
 use goodfetch_protocol::run::RUN_FINISH;
+use goodfetch_protocol::secrets::SECRETS_RESOLVE;
 
 /// The fetch edge pages' host.
 const HOST: &str = "fetch-edge.test";
+
+/// The HTTP/1.1 sibling host on another origin than [`HOST`].
+const OTHER_HOST: &str = "h1.fetch-edge.test";
+
+/// File name under the engine's per-major folder holding the Proving ground's
+/// CA certificate while the TLS redirect case runs.
+const AUTHORITY_FILE: &str = "proving-ground-ca-auth.pem";
+
+/// The caller secret token injected as `Authorization: Bearer <token>`.
+const AUTH_TOKEN: &str = "conformance-bearer-secret-token";
 
 /// A domain's delay between request starts, which every hop waits out.
 const DOMAIN_DELAY_MS: u64 = 1_500;
@@ -80,7 +98,7 @@ fn crawl(
     checks: &mut Checks,
 ) -> Result<Option<Crawled>, Gone> {
     settings["fetch"]["tier"] = json!("http");
-    let settings = site.mapped(&settings, connection.acts_for_model());
+    let settings = site.mapped(&settings, connection);
     let id = connection.request(
         CRAWL_START,
         &json!({
@@ -554,7 +572,7 @@ pub(super) fn refused_hops(
             },
             "egress": { "blocked_domains": ["bücher.test"] },
         }),
-        connection.acts_for_model(),
+        connection,
     );
     handled_page(connection, run_id, &control, &settings, checks)?;
     let urls: Vec<&str> = refused.iter().map(|(url, _)| url.as_str()).collect();
@@ -841,6 +859,179 @@ pub(super) fn refresh_stubs(
             .as_ref()
             .and_then(Hop::after_the_request_before)
             .is_some_and(|gap| gap >= DOMAIN_DELAY_MS * 900),
+    );
+    Ok(())
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the harness is synchronous and runs no async worker"
+)]
+fn place(file: &Path, pem: Option<&str>) -> std::io::Result<()> {
+    match pem {
+        Some(pem) => std::fs::write(file, pem),
+        None => std::fs::remove_file(file),
+    }
+}
+
+/// Over TLS, a crawl request carrying a Secret-placeholder `Authorization`
+/// Bearer header drops `Authorization` on `fetch-edge.test/redirect/cross-origin`
+/// (whose target is `h1.fetch-edge.test/target`, another origin within the same
+/// registrable domain) and keeps `Authorization` on `fetch-edge.test/redirect/302`
+/// (whose target is `fetch-edge.test/target`, the same origin) (ADRs 0104, 0118).
+pub(super) fn redirect_authorization(
+    connection: &mut Connection,
+    home: Option<&str>,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let first = "conformance-fetch-edge-auth-home";
+    start_run(connection, site, first, &json!({}), checks)?;
+    finish_run(connection, first)?;
+    let major = home.and_then(|home| walls::major_of(home, first));
+    let authority = checks.needs(
+        "the Proving ground serves its certificate authority",
+        site.certificate_authority(),
+    );
+    let (Some(major), Some(authority)) = (major, authority) else {
+        checks.check(
+            "the engine's per-major folder and the Proving ground's authority are found",
+            false,
+        );
+        return Ok(());
+    };
+    let file = major.join(AUTHORITY_FILE);
+    let Some(()) = checks.needs(
+        "the Proving ground's authority is written beside the user configuration",
+        place(&file, Some(&authority)),
+    ) else {
+        return Ok(());
+    };
+    let Some(before) = checks.needs(
+        "user configuration trusts the Proving ground's authority for `fetch-edge.test`",
+        walls::configure(
+            &major,
+            Some(&user_configuration(&format!(
+                "[settings.tls.trusted_cas]\n\"{HOST}\" = [{}]\n",
+                json!(file.display().to_string())
+            ))),
+        ),
+    ) else {
+        checks.needs("the authority's copy is removed", place(&file, None));
+        return Ok(());
+    };
+
+    let outcome = run_redirect_authorization(connection, site, checks);
+    let _ = walls::configure(&major, before.as_deref());
+    let _ = place(&file, None);
+    outcome
+}
+
+fn auth_redirect_settings(connection: &Connection, site: &Site) -> Value {
+    let mut settings = site.mapped(
+        &json!({
+            "fetch": { "tier": "http" },
+            "crawl": { "scope": { "strategy": "all" } },
+            "site_preferences": { "respect_robots_txt": false },
+            "secrets": {
+                "placeholders": {
+                    "api_token": {
+                        "reference": "caller:api_token",
+                        "domains": [HOST],
+                    }
+                }
+            }
+        }),
+        connection,
+    );
+    if let Some(addr) = settings["network"]["resolve"][HOST].clone().as_array() {
+        settings["network"]["resolve"][OTHER_HOST] = Value::Array(addr.clone());
+    }
+    if let Some(ranges) = settings["egress"]["private_ranges"].as_array_mut()
+        && !ranges.iter().any(|entry| entry == &json!(OTHER_HOST))
+    {
+        ranges.push(json!(OTHER_HOST));
+    }
+    settings
+}
+
+fn run_redirect_authorization(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let earlier_same = requests_for(site, HOST, "/target").len();
+    let earlier_other = requests_for(site, OTHER_HOST, "/target").len();
+    let bearer = json!({
+        "Authorization": { "form": "value", "placeholder": "api_token", "prefix": "Bearer " }
+    });
+    let seeds = vec![
+        json!({ "url": site.named_secure_url(HOST, "/redirect/cross-origin"), "label": "page", "secret_headers": bearer }),
+        json!({ "url": site.named_secure_url(HOST, "/redirect/302"), "label": "page", "secret_headers": bearer }),
+    ];
+    let settings = auth_redirect_settings(connection, site);
+    let run_id = "conformance-fetch-edge-redirect-authorization";
+    let id = connection.request(
+        CRAWL_START,
+        &json!({
+            "run_id": run_id,
+            "seeds": seeds,
+            "labels": { "page": {} },
+            "settings": settings,
+        }),
+    )?;
+    let answer = connection.answer(id)?;
+    checks.check(
+        "`crawl.start` starts a new Run",
+        answer.message["result"]["started_as"] == json!("new"),
+    );
+    let mut queued: Vec<Value> = answer.others;
+    let mut handled = Vec::new();
+    let mut secret_resolutions = 0usize;
+    while handled.len() < seeds.len() {
+        let message = if queued.is_empty() {
+            connection.next_within(DEADLINE * 4)?
+        } else {
+            queued.remove(0)
+        };
+        if message["method"] == json!(SECRETS_RESOLVE.name) {
+            secret_resolutions += 1;
+            connection.reply_secret(&message["id"], AUTH_TOKEN)?;
+            continue;
+        }
+        if message["method"] != json!(CRAWL_REQUEST_HANDLE) {
+            continue;
+        }
+        handled.push(
+            message["params"]["crawl_request"]["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        connection.reply(&message["id"], &json!({ "records": [] }))?;
+    }
+    let finish = connection.request(RUN_FINISH.name, &json!({ "run_id": run_id }))?;
+    let finished = connection.answer(finish)?.message;
+    checks.check(
+        "the Run finishes",
+        finished["result"]["lifecycle"] == json!("finished"),
+    );
+    checks.check(
+        "the Bearer placeholder resolves once per Run through the Secret driver",
+        secret_resolutions == 1,
+    );
+
+    let cross_targets = &requests_for(site, OTHER_HOST, "/target")[earlier_other..];
+    let same_targets = &requests_for(site, HOST, "/target")[earlier_same..];
+    let expected = format!("Bearer {AUTH_TOKEN}");
+    checks.check(
+        "the cross-origin target receives the redirect with no `Authorization` header",
+        cross_targets.len() == 1 && !has_header(&cross_targets[0], "authorization"),
+    );
+    checks.check(
+        "the same-origin target receives the redirect keeping `Authorization`",
+        same_targets.len() == 1
+            && same_targets[0].header("authorization") == Some(expected.as_str()),
     );
     Ok(())
 }

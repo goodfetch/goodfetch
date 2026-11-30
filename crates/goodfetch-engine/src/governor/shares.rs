@@ -6,6 +6,7 @@
 //! rest; within a Run, its gate in admission orders its domains (ADR 0004).
 //! A Run holds at most its share of a kind's target, at least one.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -113,6 +114,11 @@ fn may_owe(holder_in_use: u32, waiter_in_use: u32) -> bool {
     } else {
         holder_in_use.saturating_sub(waiter_in_use) >= 2
     }
+}
+
+/// Orders Runs in turn starting at `after`, wrapping around to earlier IDs.
+fn turn_key(run: u64, after: u64) -> (bool, u64) {
+    (run < after, run)
 }
 
 impl Shares {
@@ -348,16 +354,24 @@ impl State {
     }
 
     /// Recomputes how many `browser_page` places each Run owes to the Runs
-    /// that wait (ADR 0143).
+    /// that wait (ADR 0143). Waiting Runs are served in turn order; among Runs
+    /// that may owe one, a Run with a remaining Spare page owes first, then
+    /// the one holding the most remaining places, with ties broken by turn.
     fn recompute_owed(&mut self) {
         for member in self.runs.values_mut() {
             member.owed_browser_pages = 0;
         }
-        if self.kinds[BROWSER_PAGE].waiting.is_empty() {
+        let kind = &self.kinds[BROWSER_PAGE];
+        if kind.waiting.is_empty() {
             return;
         }
-        let target = self.kinds[BROWSER_PAGE].target;
-        for &waiter in &self.kinds[BROWSER_PAGE].waiting {
+        let target = kind.target;
+        let after = kind.last.map_or(0, |last| last + 1);
+        for &waiter in kind
+            .waiting
+            .range(after..)
+            .chain(kind.waiting.range(..after))
+        {
             let Some(waiter_in_use) = self.runs.get(&waiter).and_then(|member| {
                 let eligible = member.reserved[BROWSER_PAGE] == 0
                     && member.below_cap(BROWSER_PAGE, target)
@@ -369,14 +383,26 @@ impl State {
             let debtor = self
                 .runs
                 .iter()
-                .find(|&(&run, member)| {
-                    run != waiter
-                        && may_owe(
-                            member.in_use[BROWSER_PAGE].saturating_sub(member.owed_browser_pages),
-                            waiter_in_use,
-                        )
+                .filter_map(|(&run, member)| {
+                    if run == waiter {
+                        return None;
+                    }
+                    let remaining_in_use =
+                        member.in_use[BROWSER_PAGE].saturating_sub(member.owed_browser_pages);
+                    if !may_owe(remaining_in_use, waiter_in_use) {
+                        return None;
+                    }
+                    let has_spare = member
+                        .spare_browser_pages
+                        .saturating_sub(member.owed_browser_pages)
+                        > 0;
+                    Some((
+                        (has_spare, remaining_in_use, Reverse(turn_key(run, after))),
+                        run,
+                    ))
                 })
-                .map(|(&run, _)| run);
+                .max_by_key(|&(rank, _)| rank)
+                .map(|(_, run)| run);
             if let Some(debtor) = debtor
                 && let Some(member) = self.runs.get_mut(&debtor)
             {

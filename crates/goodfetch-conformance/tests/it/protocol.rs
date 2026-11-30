@@ -327,7 +327,7 @@ fn the_suite_runs_unchanged_against_collies_attached_engine_and_daemon(
 }
 
 /// The fetch suite's cases, in their order.
-const FETCH_CASES: [&str; 31] = [
+const FETCH_CASES: [&str; 34] = [
     "a-request-fetched-over-http-hands-its-handler-the-document-on-a-page",
     "a-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler",
     "an-http2-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler",
@@ -359,6 +359,9 @@ const FETCH_CASES: [&str; 31] = [
     "cache-clear-of-a-partition-leaves-the-other-entries-served",
     "cache-clear-of-a-domain-leaves-the-other-domains-entries-served",
     "erasing-a-domain-deletes-its-entries-and-subdomains-and-leaves-no-canary",
+    "a-replaying-crawl-visits-the-same-pages-and-commits-the-same-records-with-the-proving-ground-receiving-nothing",
+    "a-replaying-crawl-takes-no-politeness-delay-or-backoff-leaves-shared-politeness-unchanged-and-reads-robots-txt-from-the-file",
+    "a-crawl-request-the-recording-lacks-ends-as-response-not-recorded-and-is-listed-in-the-report",
 ];
 
 /// The fetch suite against Foxhound's Attached engine: a crawl request
@@ -387,7 +390,7 @@ const FETCH_CASES: [&str; 31] = [
 /// deletes that domain's and its subdomains' entries while non-subdomain
 /// hosts and other domains stay served.
 ///
-/// Covers: story:5-124, story:5-125, story:5-126, story:5-127, story:5-128, story:5-139, story:6-307, story:6-36, story:6-37, story:6-38, story:6-42, story:6-43, story:6-44, story:6-45
+/// Covers: story:5-124, story:5-125, story:5-126, story:5-127, story:5-128, story:5-139, story:6-249, story:6-307, story:6-36, story:6-37, story:6-38, story:6-42, story:6-43, story:6-44, story:6-45, story:6-52, story:6-53
 #[test]
 fn the_fetch_suite_is_proved_against_foxhounds_attached_engine() {
     let env = TestEnv::new();
@@ -404,7 +407,8 @@ fn the_fetch_suite_is_proved_against_foxhounds_attached_engine() {
             vec![
                 ("fetch.tier.http", Outcome::Proved),
                 ("fetch.edge.http", Outcome::Proved),
-                ("fetch.response_cache", Outcome::Proved)
+                ("fetch.response_cache", Outcome::Proved),
+                ("fetch.response_recording", Outcome::Proved),
             ],
             FETCH_CASES
                 .iter()

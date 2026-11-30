@@ -23,7 +23,7 @@ use serde_json::{Map, Value, json};
 
 use crate::crawl_plants::{Counted, politeness_plant, run_state_plant};
 use crate::crawl_scenario::{
-    Frontier, Handler, Options, PAGES, Plant, body_bytes, crawl, crawl_with, entries,
+    Frontier, Handler, Options, PAGES, Plant, Recording, body_bytes, crawl, crawl_with, entries,
     page_analysis_plant, run_trace_plant,
 };
 
@@ -1120,6 +1120,87 @@ fn a_planted_unit_per_page_moves_its_politeness_row_by_a_page_each(
         planted.read(row),
         default.read(row)
     );
+}
+
+/// B1's `recording_replay` cell (ADR 0105, ADR 0140 `F1.file_opens`, #1024):
+/// replays the scenario site from a WARC 1.1 recording opened and indexed once
+/// at Run start, extracting every page with zero live site requests, zero file
+/// opens per page, zero Politeness permits/opens/transactions and no
+/// `politeness.sqlite` created, while still seeing a planted `F1.file_opens`
+/// unit per page.
+///
+/// Covers: story:6-249
+#[test]
+fn the_recording_replay_cell_answers_every_page_with_zero_file_opens_and_zero_politeness() {
+    let env = TestEnv::new();
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let started_reads = Arc::new(std::sync::OnceLock::new());
+    let first_page: Plant = {
+        let (work, started_reads) = (work.clone(), Arc::clone(&started_reads));
+        Arc::new(move |_: &str| {
+            started_reads.get_or_init(|| {
+                (
+                    work.read(Row::PageFileOpens),
+                    work.read(Row::PageReadabilityRuns),
+                    work.read(Row::PageSelectorCompilations),
+                )
+            });
+        })
+    };
+    let crawled = crawl_with(
+        env.home(),
+        env.start_time(),
+        env.seed(),
+        Options {
+            metrics,
+            plant: Some(first_page),
+            robots_txt: true,
+            recording: Recording::Replay,
+            ..Options::default()
+        },
+    );
+    let pages = u64::try_from(PAGES.len() + 1).unwrap();
+    assert_eq!(crawled.records.len(), PAGES.len() + 1);
+    assert_eq!(crawled.body_bytes, 0);
+    assert_eq!(crawled.requests, 0);
+    assert_eq!(crawled.attempts, pages);
+    assert_eq!(work.read(Row::PageFileOpens), 0);
+    let (start_opens, start_readability, start_compilations) = *started_reads
+        .get()
+        .expect("recording_replay must invoke the first-page hook");
+    assert_eq!(start_opens, 0);
+    assert_eq!(start_readability, 0);
+    assert_eq!(start_compilations, work.read(Row::PageSelectorCompilations));
+    assert_eq!(work.read(Row::PolitenessTransactions), 0);
+    assert_eq!(work.read(Row::PolitenessOpens), 0);
+    assert_eq!(work.read(Row::PolitenessDelegations), 0);
+    assert_eq!(work.read(Row::PolitenessRunTransactions), 0);
+    assert_eq!(work.read(Row::PolitenessOriginTransactions), 0);
+    assert_eq!(work.read(Row::RobotsReads), 0);
+    assert!(
+        !env.home().join("politeness.sqlite").exists(),
+        "replaying a recording must not create politeness.sqlite"
+    );
+
+    let planted_env = TestEnv::new();
+    let planted_metrics = Metrics::none();
+    let planted_work = planted_metrics.counted_work().clone();
+    let plant = page_analysis_plant(Row::PageFileOpens, &planted_work);
+    let planted = crawl_with(
+        planted_env.home(),
+        planted_env.start_time(),
+        planted_env.seed(),
+        Options {
+            metrics: planted_metrics,
+            plant,
+            robots_txt: true,
+            recording: Recording::Replay,
+            ..Options::default()
+        },
+    );
+    assert_eq!(planted.records.len(), PAGES.len() + 1);
+    assert_eq!(planted_work.read(Row::PageFileOpens), pages);
 }
 
 /// B1's `auto_tier` cell (issue 2513): leaves `fetch.tier` unset (`auto`),

@@ -8,11 +8,13 @@
 
 pub mod backend;
 pub mod bricks;
+pub mod extraction;
 pub mod gate;
 pub mod identity;
 pub mod lock;
 pub mod platform;
 pub mod profiler;
+pub mod proving_ground;
 pub mod runner;
 pub mod schema;
 pub mod telemetry;
@@ -22,6 +24,13 @@ pub mod workloads;
 
 pub use backend::{HostBackend, IdentityContext};
 pub use bricks::{BrickRunOptions, BrickSpec, all_bricks, resolve_target};
+pub use extraction::{
+    CORPUS_HOST, DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, EXTRACTION_REPORT_SCHEMA_VERSION,
+    ExtractionCorpusPage, ExtractionReport, ExtractionRequest, ExtractorEvaluation, ExtractorKind,
+    PageQualityScore, TemplateScore, compute_pareto_frontier, compute_rouge_lsum, evaluate_corpus,
+    load_local_corpus, load_proving_ground_corpus, naive_main_selector_text, run_extraction,
+    score_page, tokenize,
+};
 pub use gate::{
     DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,
     evaluate_mid_block_breach, evaluate_probe, plan_disjoint_cores, validate_capabilities,

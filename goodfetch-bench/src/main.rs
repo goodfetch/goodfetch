@@ -10,11 +10,15 @@
     reason = "goodfetch-bench CLI is the binary entry point reading environment variables and writing worker files synchronously (STYLE.md)"
 )]
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use goodfetch_bench::bricks::{BrickRunOptions, all_bricks, resolve_target};
+use goodfetch_bench::extraction::{
+    DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, ExtractionRequest, run_extraction,
+};
 use goodfetch_bench::runner::{MicroRunRequest, run_micro};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
 use goodfetch_bench::types::PageCacheMode;
@@ -42,6 +46,8 @@ struct Cli {
 enum Command {
     /// Run one Layer 1 atomic microbenchmark family or `<family>/<case>`.
     Micro(MicroArgs),
+    /// Score HTML extraction quality (F1, ROUGE-LSum) and cost Pareto frontier (Layer 2).
+    Extraction(ExtractionArgs),
     /// Internal isolated worker process spawned by `HostBackend` / Valgrind / `samply`.
     #[command(name = "__worker", hide = true)]
     Worker(WorkerArgs),
@@ -142,6 +148,31 @@ struct MicroArgs {
 }
 
 #[derive(Args)]
+struct ExtractionArgs {
+    /// Deterministic Proving ground seed (ignored when `--local-corpus` is set).
+    #[arg(long, default_value_t = DEFAULT_CORPUS_SEED)]
+    seed: u64,
+    /// Number of pages per template fetched from `corpus.localhost` (`1..=1000`).
+    #[arg(long, default_value_t = DEFAULT_PAGES_PER_TEMPLATE)]
+    pages: u64,
+    /// Optional path to an out-of-Git local open-license corpus directory.
+    #[arg(long)]
+    local_corpus: Option<PathBuf>,
+    /// Optional explicit path to `goodfetch-proving-ground` binary.
+    #[arg(long)]
+    proving_ground_bin: Option<PathBuf>,
+    /// Optional address of an already running `goodfetch-proving-ground` server.
+    #[arg(long)]
+    proving_ground_addr: Option<SocketAddr>,
+    /// Include the naive `<main>` text selector baseline in the report.
+    #[arg(long)]
+    include_naive_baseline: bool,
+    /// Write the structured JSON report to this path.
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
+#[derive(Args)]
 struct WorkerArgs {
     /// Full `<family>/<case>` brick identifier.
     #[arg(long)]
@@ -161,7 +192,40 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Micro(args) => run_micro_cli(args),
+        Command::Extraction(args) => run_extraction_cli(args),
         Command::Worker(args) => run_worker_cli(&args),
+    }
+}
+
+fn run_extraction_cli(args: ExtractionArgs) -> ExitCode {
+    let request = ExtractionRequest {
+        seed: args.seed,
+        pages_per_template: args.pages,
+        local_corpus: args.local_corpus,
+        proving_ground_bin: args.proving_ground_bin,
+        proving_ground_addr: args.proving_ground_addr,
+        include_naive_baseline: args.include_naive_baseline,
+        json_out: args.json,
+    };
+    match run_extraction(&request) {
+        Ok(report) => {
+            if request.json_out.is_none() {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("error: failed to serialize extraction report: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print!("{}", report.format_markdown_table());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

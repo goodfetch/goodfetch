@@ -7,6 +7,7 @@
 
 mod browser_cdp;
 mod core;
+mod extraction;
 mod frontier_storage;
 mod http_parse;
 mod memory_politeness_ipc;

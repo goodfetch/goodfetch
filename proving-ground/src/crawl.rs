@@ -328,6 +328,13 @@ pub(crate) fn article_answers(seed: u64, size: &str) -> Option<crate::interface:
     comparison::article_answers(seed, size)
 }
 
+/// The right answer of each of the first `pages` pages of each family of
+/// the comparison's extraction corpus, as `pages` is written in a path;
+/// none when it names no page count of the corpus.
+pub(crate) fn corpus_answers(seed: u64, pages: &str) -> Option<crate::interface::CorpusAnswers> {
+    comparison::corpus_answers(seed, pages)
+}
+
 /// The family whose host name, or one of whose task host names, `host` is.
 fn family_of(host: &str) -> Option<&'static str> {
     if comparison::serves(host) {

@@ -13283,7 +13283,29 @@
       ]
     },
     {
+      "id": "setting:governor.browser.memory_growth",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:governor.browser.page_memory_cap",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:governor.browser.recycle_at_once",
       "kind": "setting",
       "area": 3,
       "milestone": null,
@@ -13306,6 +13328,17 @@
     },
     {
       "id": "setting:governor.browser.recycle_pages",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:governor.browser.warm_up_pages",
       "kind": "setting",
       "area": 3,
       "milestone": null,

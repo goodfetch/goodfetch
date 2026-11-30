@@ -271,13 +271,16 @@ impl Navigating {
         cdp: &CdpPage,
         call: &Call,
     ) -> Result<Option<String>, CallError> {
+        let session = cdp.session().0.as_str();
+        let frame = cdp.main_frame();
         // A world kept from the document before is gone: made again once.
         for _ in 0..2 {
-            let context = match self.worlds.guard() {
+            let (kept, generation) = self.worlds.guard(session, frame);
+            let context = match kept {
                 Some(context) => context,
-                None => match cdp.guard_world(cdp.main_frame()).await {
+                None => match cdp.guard_world(frame).await {
                     Ok(context) => {
-                        self.worlds.keep_guard(context);
+                        self.worlds.keep_guard(session, frame, context, generation);
                         context
                     }
                     Err(not_taken) if not_taken.context_gone() => continue,
@@ -288,7 +291,7 @@ impl Navigating {
                 Ok(encoding) => return Ok(encoding),
                 Err(not_taken) if not_taken.context_gone() => {
                     // Another command may have made the next document's.
-                    self.worlds.forget_guard(context);
+                    self.worlds.forget_guard(session, frame, context);
                 }
                 Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
             }

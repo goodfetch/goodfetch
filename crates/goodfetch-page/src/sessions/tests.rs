@@ -589,7 +589,9 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         // A world the engine keeps in the browser's page and a consent
         // prompt the runner found on its document, still to be judged,
         // which belong to its browser-page part.
-        first.owner.worlds().keep_guard(7);
+        let (sess, frame) = (&first.driver.session().0, first.driver.main_frame());
+        let (_, generation) = first.owner.worlds().guard(sess, frame);
+        first.owner.worlds().keep_guard(sess, frame, 7, generation);
         first.owner.consent_walls().detected();
         let before = *commands.borrow();
         let next = sessions
@@ -601,7 +603,10 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         let same_page = now
             .as_ref()
             .is_ok_and(|now| now.driver.main_frame() == first.driver.main_frame());
-        let kept_world = now.as_ref().ok().and_then(|now| now.owner.worlds().guard());
+        let kept_world = now
+            .as_ref()
+            .ok()
+            .and_then(|now| now.owner.worlds().guard(sess, frame).0);
         let kept_wall_pending = now
             .as_ref()
             .is_ok_and(|now| now.owner.consent_walls().pending());

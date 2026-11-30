@@ -1,0 +1,7 @@
+error[E0277]: the trait bound `ParsedHtml: From<&str>` is not satisfied
+ --> tests/ui/parsed_html/into_parsed_html.rs:6:44
+  |
+6 |     let _: ParsedHtml = "<p>uncounted</p>".into();
+  |                                            ^^^^ the trait `From<&str>` is not implemented for `ParsedHtml`
+  |
+  = note: required for `&str` to implement `Into<ParsedHtml>`

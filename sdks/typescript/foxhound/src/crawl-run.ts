@@ -797,7 +797,7 @@ export class CrawlRun extends Run {
     const calls = this.#crawlHost.calls;
     const options: CallOptions = { signal };
     const pageId = request.pageId;
-    const page = pageOf(this, pageId, request.session.id, signal);
+    const page = pageOf(this, pageId, request.session.id, signal, lease);
     return {
       request: request.crawlRequest,
       run: {

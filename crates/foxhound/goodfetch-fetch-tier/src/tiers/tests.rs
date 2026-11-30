@@ -360,6 +360,7 @@ async fn send_rpc(
 /// via [`LiveRun::finish`].
 struct LiveRun {
     parts: goodfetch_engine::runs::RunParts,
+    browser: Arc<goodfetch_page::BrowserRun>,
     engine: goodfetch_engine::EngineContext,
     second_copies: goodfetch_engine::admission::SecondCopies,
     _env: goodfetch_test_support::TestEnv,
@@ -475,8 +476,10 @@ impl LiveRun {
             send_rpc(&mut writer, &mut lines, &msg).await;
         }
         let (parts, engine, second_copies) = rx.await.unwrap();
+        let browser = goodfetch_page::BrowserRun::of(&parts, &engine);
         Self {
             parts,
+            browser,
             engine,
             second_copies,
             _env: env,
@@ -489,6 +492,7 @@ impl LiveRun {
     async fn finish(mut self) {
         // Drop our clones of RunParts before finishing so the run's actors can
         // drain and exit once `run.finish` completes.
+        drop(self.browser);
         drop(self.parts);
         send_rpc(
             &mut self.writer,
@@ -624,6 +628,540 @@ async fn robots_txt_distinguishes_redirect_limit_from_3xx_without_valid_location
         Fetched::Unavailable("still redirecting after the 5-redirect limit".to_owned())
     );
 
+    live.finish().await;
+}
+
+/// [`super::release_options`] reads `crawl.browser.page_reuse`,
+/// `crawl.browser.spare_page`, and `crawl.browser.spare_page_idle` from a live
+/// Run's resolved settings with their catalog types (ADR 0143).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives LiveRun's in-memory engine"
+)]
+#[tokio::test]
+async fn release_options_reads_crawl_browser_settings_from_resolved_run() {
+    use std::time::Duration;
+
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_page::page_value::{ReleaseOptions, SparePageMode};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    let default_run = LiveRun::start().await;
+    assert_eq!(
+        super::release_options(&default_run.parts.identity, true),
+        ReleaseOptions {
+            reuse: true,
+            healthy: true,
+            spare_page: SparePageMode::Live,
+            idle_timeout: Some(Duration::from_secs(30)),
+        }
+    );
+    default_run.finish().await;
+
+    let cleared_map = json!({
+        "crawl": {
+            "browser": {
+                "page_reuse": false,
+                "spare_page": "blank",
+                "spare_page_idle": null,
+            }
+        }
+    });
+    let cleared = resolve(
+        &Layers {
+            run: Values::read(
+                SettingsLayer::Run,
+                cleared_map.as_object().unwrap(),
+                Product::Foxhound,
+            )
+            .unwrap(),
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    assert_eq!(
+        super::release_options_from_resolved(&cleared, false),
+        ReleaseOptions {
+            reuse: false,
+            healthy: false,
+            spare_page: SparePageMode::Blank,
+            idle_timeout: None,
+        }
+    );
+
+    let custom_idle_map = json!({
+        "crawl": {
+            "browser": {
+                "spare_page_idle": 5_000,
+            }
+        }
+    });
+    let custom_idle = resolve(
+        &Layers {
+            run: Values::read(
+                SettingsLayer::Run,
+                custom_idle_map.as_object().unwrap(),
+                Product::Foxhound,
+            )
+            .unwrap(),
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    assert_eq!(
+        super::release_options_from_resolved(&custom_idle, true),
+        ReleaseOptions {
+            reuse: true,
+            healthy: true,
+            spare_page: SparePageMode::Live,
+            idle_timeout: Some(Duration::from_secs(5)),
+        }
+    );
+}
+
+fn test_run_hand_over(
+    live: &LiveRun,
+) -> (
+    Arc<crate::gate::RunHandOver>,
+    goodfetch_engine::admission::SecondCopies,
+) {
+    use goodfetch_engine::egress::Policy;
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+
+    use crate::gate::{ChainHop, HopAnswer, HopChecks, RunHandOver};
+    use crate::site_preferences::RobotsTxtCopies;
+
+    struct AllowHops;
+    impl HopChecks for AllowHops {
+        fn check(&self, _hop: ChainHop) -> HopAnswer<'_> {
+            Box::pin(std::future::ready(Ok(goodfetch_frontier::Hop::Follow)))
+        }
+        fn rewrite(&self, _hop: ChainHop) -> HopAnswer<'_> {
+            Box::pin(std::future::ready(Ok(goodfetch_frontier::Hop::Follow)))
+        }
+        fn reached(&self, _hop: ChainHop) -> HopAnswer<'_> {
+            Box::pin(std::future::ready(Ok(goodfetch_frontier::Hop::Follow)))
+        }
+    }
+
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let of_run = Arc::new(RunHandOver {
+        run: Arc::clone(&live.browser),
+        keys: goodfetch_frontier::DomainKeys::default(),
+        politeness: None,
+        crawl_delays: None,
+        domain_delay: std::time::Duration::ZERO,
+        adaptive_delay: false,
+        domain_concurrency: None,
+        pace: goodfetch_frontier::Pace::default(),
+        site_preferences: crate::site_preferences::SitePreferences::of(&resolved),
+        robots_txt: RobotsTxtCopies::of(&live.parts.identity, &live.parts.own_robots_txt),
+        egress: Arc::new(Policy::new(&["*"], &[] as &[&str]).unwrap()),
+        hops: Arc::new(AllowHops),
+        addresses: None,
+        following: crate::chain::Following::of(&resolved),
+    });
+    (of_run, live.second_copies.clone())
+}
+
+fn test_hand_over(
+    of_run: &Arc<crate::gate::RunHandOver>,
+    second_copies: &goodfetch_engine::admission::SecondCopies,
+    crawl_request: &str,
+    lease_epoch: u64,
+    lease: Arc<dyn goodfetch_engine::lease::LeaseCheck>,
+) -> Arc<crate::gate::HandOver> {
+    use crate::content_types::ContentTypes;
+    use crate::gate::{BrowserChain, BrowserStop, FetchAdmission, HandOver, ReservedSend};
+    use crate::untouched::{UntouchedDemand, UntouchedReaders};
+
+    let work = of_run.run.identity.metrics().counted_work();
+    Arc::new(HandOver {
+        of_run: Arc::clone(of_run),
+        crawl_request: crawl_request.to_owned(),
+        lease_epoch,
+        domain_key: "shop.test".to_owned(),
+        second_copies: second_copies.clone(),
+        lease,
+        fetch_admission: FetchAdmission::default(),
+        reserved_send: ReservedSend::default(),
+        page_check: None,
+        extractor: None,
+        encoding: None,
+        content_types: ContentTypes::default(),
+        untouched: Arc::new(UntouchedReaders::of(UntouchedDemand::default(), work)),
+        capture: None,
+        kept_config: None,
+        kept_responses: None,
+        site_files: None,
+        conditional_revisit: None,
+        label_settings: goodfetch_engine::settings::Values::default(),
+        secret_headers: std::collections::BTreeMap::new(),
+        browser_stop: BrowserStop::default(),
+        browser_chain: BrowserChain::default(),
+    })
+}
+
+/// Proof for #2288:
+/// - An attempt whose browser page (and popup) recorded entries in `pages.browser`
+///   leaves 0 entries when its guard drops (normally, on panic, or on abrupt Run stop);
+/// - A late reader callback arriving after drop inserts nothing.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test builds a test runtime for the in-memory FetchTiers leak proof"
+)]
+#[tokio::test]
+async fn attempt_guard_drop_and_popups_leave_no_browser_table_entries() {
+    use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
+    use goodfetch_page::page_value::{DocumentReader as _, ReadDocument};
+    use goodfetch_protocol::page::PageId;
+
+    use super::{FetchTiers, reading};
+
+    #[derive(Debug)]
+    struct LiveLease;
+    impl LeaseCheck for LiveLease {
+        fn check(&self) -> Result<(), LeaseEnded> {
+            Ok(())
+        }
+        fn withheld(&self, _ended: LeaseEnded, _method: &str) -> goodfetch_engine::CallError {
+            unreachable!()
+        }
+    }
+
+    let live = LiveRun::start().await;
+    let (of_run, second_copies) = test_run_hand_over(&live);
+    let hand_over = test_hand_over(&of_run, &second_copies, "req-1", 1, Arc::new(LiveLease));
+    let tiers = FetchTiers::new();
+    let guard = tiers.attempt_pages(Arc::clone(&hand_over));
+    let reader = reading::BrowserReader {
+        served: Arc::clone(&tiers.served),
+        hand_over: Arc::clone(&hand_over),
+    };
+    let headers = vec![("content-type".to_owned(), "text/html".to_owned())];
+    for (page, req, own) in [
+        ("page-own", "req-own", true),
+        ("page-popup", "req-popup", false),
+    ] {
+        let _ = reader.read(
+            &ReadDocument {
+                page_id: &PageId(page.to_owned()),
+                request_id: req,
+                url: "https://shop.test/own",
+                status: 200,
+                headers: &headers,
+                own,
+            },
+            Some(b"<html></html>"),
+        );
+    }
+    assert_eq!(tiers.table_counts().browser, 2);
+
+    drop(guard);
+    assert!(
+        tiers.table_counts().is_empty(),
+        "dropping the attempt guard must clear every table entry, got {:?}",
+        tiers.table_counts()
+    );
+
+    let _ = reader.read(
+        &ReadDocument {
+            page_id: &PageId("page-late".to_owned()),
+            request_id: "req-late",
+            url: "https://shop.test/late",
+            status: 200,
+            headers: &headers,
+            own: false,
+        },
+        Some(b"<html></html>"),
+    );
+    assert!(tiers.table_counts().is_empty());
+
+    let panic_guard = tiers.attempt_pages(Arc::clone(&hand_over));
+    let _ = reader.read(
+        &ReadDocument {
+            page_id: &PageId("page-panic".to_owned()),
+            request_id: "req-panic",
+            url: "https://shop.test/panic",
+            status: 200,
+            headers: &headers,
+            own: true,
+        },
+        Some(b"<html></html>"),
+    );
+    assert_eq!(tiers.table_counts().browser, 1);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _held = panic_guard;
+        panic!("simulated attempt panic while page is served");
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        tiers.table_counts().is_empty(),
+        "a panicking attempt must leave zero table entries, got {:?}",
+        tiers.table_counts()
+    );
+
+    live.finish().await;
+}
+
+#[derive(Debug)]
+struct ToggleLease {
+    released: crate::sync::Mutex<bool>,
+}
+
+impl goodfetch_engine::lease::LeaseCheck for ToggleLease {
+    fn check(&self) -> Result<(), goodfetch_engine::lease::LeaseEnded> {
+        if *self.released.lock() {
+            Err(goodfetch_engine::lease::LeaseEnded::Released)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn withheld(
+        &self,
+        _ended: goodfetch_engine::lease::LeaseEnded,
+        method: &str,
+    ) -> goodfetch_engine::CallError {
+        goodfetch_engine::CallError::new(
+            &goodfetch_protocol::foxhound::crawl::ATTEMPT_ENDED,
+            format!("withheld {method}"),
+            &serde_json::json!({}),
+        )
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test builds a test runtime for the in-memory FetchTiers attempt-matching test"
+)]
+#[tokio::test]
+async fn page_opening_matches_exact_attempt_and_program_page_is_ungated() {
+    use goodfetch_engine::lease::LeaseCheck;
+    use goodfetch_page::page_value::{HandlerPages, PageOpening};
+    use goodfetch_protocol::foxhound::crawl::ATTEMPT_ENDED;
+    use goodfetch_protocol::page::{PageAttempt, SessionId};
+
+    use super::FetchTiers;
+
+    let live = LiveRun::start().await;
+    let run_id = live.browser.identity.id().clone();
+    let session_id = SessionId("s-1".to_owned());
+    let (of_run, second_copies) = test_run_hand_over(&live);
+    let lease_a = Arc::new(ToggleLease {
+        released: crate::sync::Mutex::new(false),
+    });
+    let lease_b = Arc::new(ToggleLease {
+        released: crate::sync::Mutex::new(false),
+    });
+    let ho_a = test_hand_over(
+        &of_run,
+        &second_copies,
+        "req-a",
+        1,
+        Arc::clone(&lease_a) as Arc<dyn LeaseCheck>,
+    );
+    let ho_b = test_hand_over(
+        &of_run,
+        &second_copies,
+        "req-b",
+        2,
+        Arc::clone(&lease_b) as Arc<dyn LeaseCheck>,
+    );
+
+    let tiers = FetchTiers::new();
+    let guard_a = tiers.attempt_pages(Arc::clone(&ho_a));
+    let guard_b = tiers.attempt_pages(Arc::clone(&ho_b));
+
+    assert!(
+        tiers
+            .reader(&run_id, &session_id, PageOpening::Program)
+            .is_none()
+    );
+    assert!(
+        tiers
+            .observer(&run_id, &session_id, PageOpening::Program)
+            .is_none()
+    );
+    assert!(
+        tiers
+            .session_settings(&run_id, &session_id, PageOpening::Program)
+            .is_empty()
+    );
+
+    let (attempt_a, attempt_b) = (ho_a.attempt(), ho_b.attempt());
+    let looked_a = tiers
+        .lookup_attempt(&run_id, &attempt_a, false)
+        .expect("live attempt A resolves");
+    let looked_b = tiers
+        .lookup_attempt(&run_id, &attempt_b, false)
+        .expect("live attempt B resolves");
+    assert_eq!(
+        (
+            looked_a.crawl_request.as_str(),
+            looked_b.crawl_request.as_str()
+        ),
+        ("req-a", "req-b")
+    );
+    assert!(
+        tiers
+            .reader(&run_id, &session_id, PageOpening::Handler(&attempt_a))
+            .is_some()
+    );
+    *lease_a.released.lock() = true;
+    assert!(looked_a.lease.check().is_err());
+    assert!(looked_b.lease.check().is_ok());
+
+    let stale = PageAttempt {
+        crawl_request_id: "req-a".to_owned(),
+        lease_epoch: 99,
+    };
+    assert!(tiers.lookup_attempt(&run_id, &stale, false).is_none());
+    assert!(
+        tiers
+            .reader(&run_id, &session_id, PageOpening::Handler(&stale))
+            .is_none()
+    );
+    let stale_lease = crate::gate::EndedLease::new(&stale);
+    let ended = stale_lease.check().expect_err("stale lease must fail");
+    assert_eq!(
+        stale_lease.withheld(ended, "session.new_page").code(),
+        ATTEMPT_ENDED.name
+    );
+
+    drop(guard_a);
+    drop(guard_b);
+    assert!(tiers.table_counts().is_empty());
+
+    live.finish().await;
+}
+
+/// Out-of-order drops of overlapping [`OwnOpening`] guards (e.g. a cancelled
+/// tier-race navigation unwinding after an escalation already entered its own
+/// opening) must preserve the newer opening's `own_hand_over`, while LIFO drops
+/// restore the enclosing opening's `own_hand_over`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test builds a test runtime for the in-memory OwnOpening drop-order test"
+)]
+#[tokio::test]
+async fn own_opening_out_of_order_drop_preserves_newer_hand_over() {
+    use goodfetch_engine::lease::LeaseCheck;
+
+    use super::{BorrowedAttemptKey, FetchTiers, OwnOpening};
+
+    let live = LiveRun::start().await;
+    let run_id = live.browser.identity.id().clone();
+    let (of_run, second_copies) = test_run_hand_over(&live);
+    let lease: Arc<dyn LeaseCheck> = Arc::new(ToggleLease {
+        released: crate::sync::Mutex::new(false),
+    });
+    let limits =
+        goodfetch_engine::response_limits::Limits::of_run(live.browser.identity.settings());
+    let base = test_hand_over(&of_run, &second_copies, "req-race", 1, Arc::clone(&lease));
+    let first = Arc::new(base.capturing(crate::Capture::under(limits)));
+    let second = Arc::new(base.capturing(crate::Capture::under(limits)));
+
+    let tiers = FetchTiers::new();
+    let guard = tiers.attempt_pages(Arc::clone(&base));
+    let attempt = base.attempt();
+    let lookup = BorrowedAttemptKey::from_hand_over(&base);
+
+    // Out-of-order drop: #1 enters, #2 enters, #1 drops first -> #2 stays active.
+    let opening_1 = OwnOpening::enter(&tiers.served, lookup, Arc::clone(&first));
+    let opening_2 = OwnOpening::enter(&tiers.served, lookup, Arc::clone(&second));
+    let active_before = tiers
+        .lookup_attempt(&run_id, &attempt, true)
+        .expect("active opening");
+    assert!(Arc::ptr_eq(&active_before, &second));
+
+    drop(opening_1);
+    let active_after_first_drop = tiers
+        .lookup_attempt(&run_id, &attempt, true)
+        .expect("newer opening must survive out-of-order drop of older opening");
+    assert!(Arc::ptr_eq(&active_after_first_drop, &second));
+
+    drop(opening_2);
+    let restored_base = tiers
+        .lookup_attempt(&run_id, &attempt, true)
+        .expect("base hand_over restored once all openings drop");
+    assert!(Arc::ptr_eq(&restored_base, &base));
+
+    // Nested LIFO drop: #1 enters, #2 enters, #2 drops first -> #1 restored.
+    let outer = OwnOpening::enter(&tiers.served, lookup, Arc::clone(&first));
+    let inner = OwnOpening::enter(&tiers.served, lookup, Arc::clone(&second));
+    drop(inner);
+    let restored_outer = tiers
+        .lookup_attempt(&run_id, &attempt, true)
+        .expect("enclosing opening restored on LIFO drop");
+    assert!(Arc::ptr_eq(&restored_outer, &first));
+    drop(outer);
+    assert!(Arc::ptr_eq(
+        &tiers.lookup_attempt(&run_id, &attempt, true).unwrap(),
+        &base
+    ));
+
+    drop(guard);
+    assert!(tiers.table_counts().is_empty());
+    live.finish().await;
+}
+
+/// [`AttemptPages::scoped_hand_over`] applies a temporary [`HandOver`] (such as
+/// attaching a browser-sample `Capture`) only while its guard is held and
+/// restores the base [`HandOver`] on drop so subsequent tiers never see stale
+/// capture state.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test builds a test runtime for the in-memory scoped_hand_over test"
+)]
+#[tokio::test]
+async fn scoped_hand_over_restores_previous_on_drop() {
+    use goodfetch_engine::lease::LeaseCheck;
+
+    use super::FetchTiers;
+
+    let live = LiveRun::start().await;
+    let run_id = live.browser.identity.id().clone();
+    let (of_run, second_copies) = test_run_hand_over(&live);
+    let lease: Arc<dyn LeaseCheck> = Arc::new(ToggleLease {
+        released: crate::sync::Mutex::new(false),
+    });
+    let limits =
+        goodfetch_engine::response_limits::Limits::of_run(live.browser.identity.settings());
+    let base = test_hand_over(&of_run, &second_copies, "req-sample", 1, lease);
+    let with_capture = Arc::new(base.capturing(crate::Capture::under(limits)));
+
+    let tiers = FetchTiers::new();
+    let guard = tiers.attempt_pages(Arc::clone(&base));
+    let attempt = base.attempt();
+    assert!(
+        tiers
+            .lookup_attempt(&run_id, &attempt, false)
+            .unwrap()
+            .capture
+            .is_none()
+    );
+
+    {
+        let _scope = guard.scoped_hand_over(Arc::clone(&with_capture));
+        let during = tiers.lookup_attempt(&run_id, &attempt, false).unwrap();
+        assert!(during.capture.is_some());
+        assert!(Arc::ptr_eq(&during, &with_capture));
+    }
+
+    let after = tiers.lookup_attempt(&run_id, &attempt, false).unwrap();
+    assert!(after.capture.is_none());
+    assert!(Arc::ptr_eq(&after, &base));
+
+    drop(guard);
+    assert!(tiers.table_counts().is_empty());
     live.finish().await;
 }
 
@@ -765,6 +1303,7 @@ mod replayed_tests {
             domain_key: "127.0.0.1".to_owned(),
             second_copies: live.second_copies.clone(),
             lease: Arc::new(AlwaysValidLease),
+            lease_epoch: 1,
             fetch_admission: FetchAdmission::holding(permit),
             reserved_send: ReservedSend::at(None),
             page_check: None,

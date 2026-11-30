@@ -39,8 +39,15 @@ import anyio.to_thread
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.generated.errors import ClosedError, RunNotFoundError
-from goodfetch_collie_client.generated.handles import AsyncPage, Page, Session
+from goodfetch_collie_client.generated.handles import (
+    AsyncPage,
+    AsyncSession,
+    Page,
+    Session,
+)
 from goodfetch_collie_client.generated.models import (
+    NewSessionPageParams,
+    PageAttempt,
     RunFinishParams,
     RunParams,
     RunStarted,
@@ -135,12 +142,19 @@ if TYPE_CHECKING:
         RunId,
         SessionId,
     )
-    from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost
+    from goodfetch_collie_client.handle import (
+        AsyncHandleHost,
+        AsyncListener,
+        HandleHost,
+        Listener,
+        Subscription,
+    )
     from goodfetch_collie_client.json_values import JSONObject
     from goodfetch_collie_client.key_value_store import KeyValueStore
     from goodfetch_collie_client.limits import Limits
     from goodfetch_collie_client.portal import PrivateLoop
     from goodfetch_collie_client.sequence import AsyncSequence
+    from pydantic import JsonValue
 
     from goodfetch_foxhound.crawl import AsyncCrawl, Dataset
     from goodfetch_foxhound.generated.models import (
@@ -996,8 +1010,11 @@ class AsyncCrawlRun(AsyncRun):
         seed_attempt = SeedAttempt(
             crawl_request_id=lease.crawl_request_id, lease_epoch=lease.lease_epoch
         )
+        page_attempt = PageAttempt(
+            crawl_request_id=lease.crawl_request_id, lease_epoch=lease.lease_epoch
+        )
         if not isinstance(crawl, Crawl):
-            page_host, page = self._page_of(page_id, request.session.id)
+            page_host, page = self._page_of(page_id, request.session.id, page_attempt)
             operations = AsyncFoxhoundOperations(self._host)
             store = self._attempt_key_value_store(lease.key_value_store_attempt())
             run = AsyncAttemptRun(self.id, store, _AttemptReads(self, seed_attempt))
@@ -1012,7 +1029,9 @@ class AsyncCrawlRun(AsyncRun):
         if threaded is None:
             message = "invariant: a sync crawl's Run has its `CrawlRun`"
             raise RuntimeError(message)
-        sync_page_host, sync_page = threaded.page_of(page_id, request.session.id)
+        sync_page_host, sync_page = threaded.page_of(
+            page_id, request.session.id, page_attempt
+        )
         sync_run = AttemptRun(
             self.id,
             threaded.key_value_store(lease.key_value_store_attempt()),
@@ -1036,16 +1055,20 @@ class AsyncCrawlRun(AsyncRun):
             )
 
     def _page_of(
-        self, page_id: PageId, session_id: SessionId
+        self, page_id: PageId, session_id: SessionId, attempt: PageAttempt
     ) -> tuple[AsyncHandleHost[PageId], AsyncPage]:
         """The page of ID `page_id` the engine lends a handler, in its serving Session.
 
-        That Session, of ID `session_id`, is the one the Run keeps of that ID,
-        which its other pages there share (ADR 0092).
+        Its Session handle is bound directly to `attempt`'s
+        `(crawl_request_id, lease_epoch)` so every `session.new_page` carries
+        that attempt even if retained after handler return or used across
+        concurrent attempts (ADR 0092; #2288).
         """
-        host, session = self._kept_session(session_id)
-        page_host = host.child(page_id)
-        return page_host, AsyncPage(page_host, session)
+        attempt_host: AsyncHandleHost[SessionId] = _AttemptAsyncHost(
+            self._host.child(session_id), attempt
+        )
+        page_host = attempt_host.child(page_id)
+        return page_host, AsyncPage(page_host, AsyncSession(attempt_host))
 
     def _request_of(
         self, crawl: AsyncCrawl | Crawl, request: CrawlRequestHandleParams
@@ -1101,9 +1124,7 @@ class CrawlRun(Run):
         """
         super().__init__(loop, run)
         self._crawl_run = run
-        _threaded[run] = _Threaded(
-            loop, self._host, self._sessions, self._attempt_key_value_store
-        )
+        _threaded[run] = _Threaded(loop, self._host, self._attempt_key_value_store)
 
     def seeds(self) -> list[Enqueued]:
         """Each seed's original answer in order, with no round trip (ADR 0102).
@@ -1779,39 +1800,166 @@ def _on_thread(
     return Sequence(loop, sequence, lambda: closed_error(operation))
 
 
+_HostId = TypeVar("_HostId")
+_ChildHostId = TypeVar("_ChildHostId")
+_EventModel = TypeVar("_EventModel", bound=BaseModel)
+
+
+def _with_page_attempt(params: BaseModel, attempt: PageAttempt) -> BaseModel:
+    """Attaches the bound handler attempt to `session.new_page` params when absent."""
+    if isinstance(params, NewSessionPageParams) and params.attempt is None:
+        return params.model_copy(update={"attempt": attempt})
+    return params
+
+
+class _AttemptAsyncHost(Generic[_HostId]):
+    """Async handle host bound to one attempt's `(crawl_request_id, lease_epoch)`."""
+
+    def __init__(self, inner: AsyncHandleHost[_HostId], attempt: PageAttempt) -> None:
+        self._inner = inner
+        self._attempt = attempt
+
+    @property
+    def id(self) -> _HostId:
+        return self._inner.id
+
+    @property
+    def connection(self) -> ClientConnection:
+        return self._inner.connection
+
+    async def call(
+        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+    ) -> object:
+        return await self._inner.call(
+            operation,
+            _with_page_attempt(params, self._attempt),
+            timeout_setting=timeout_setting,
+        )
+
+    async def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
+        return await self._inner.raw(operation, params)
+
+    def child(self, id: _ChildHostId) -> AsyncHandleHost[_ChildHostId]:
+        return _AttemptAsyncHost(self._inner.child(id), self._attempt)
+
+    async def close(self, operation: str, params: BaseModel) -> None:
+        await self._inner.close(operation, params)
+
+    def listen(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_EventModel],
+        listener: AsyncListener[_EventModel],
+    ) -> Subscription:
+        return self._inner.listen(operation, params, event, payload, listener)
+
+    def listen_published(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        param: str,
+        payload: type[_EventModel],
+        listener: AsyncListener[_EventModel],
+    ) -> Subscription:
+        return self._inner.listen_published(
+            operation, params, event, param, payload, listener
+        )
+
+
+class _AttemptSyncHost(Generic[_HostId]):
+    """Sync handle host bound to one attempt's `(crawl_request_id, lease_epoch)`."""
+
+    def __init__(self, inner: HandleHost[_HostId], attempt: PageAttempt) -> None:
+        self._inner = inner
+        self._attempt = attempt
+
+    @property
+    def id(self) -> _HostId:
+        return self._inner.id
+
+    @property
+    def connection(self) -> ClientConnection:
+        return self._inner.connection
+
+    @property
+    def loop(self) -> PrivateLoop:
+        return self._inner.loop
+
+    def call(
+        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+    ) -> object:
+        return self._inner.call(
+            operation,
+            _with_page_attempt(params, self._attempt),
+            timeout_setting=timeout_setting,
+        )
+
+    def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
+        return self._inner.raw(operation, params)
+
+    def child(self, id: _ChildHostId) -> HandleHost[_ChildHostId]:
+        return _AttemptSyncHost(self._inner.child(id), self._attempt)
+
+    def close(self, operation: str, params: BaseModel) -> None:
+        self._inner.close(operation, params)
+
+    def listen(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_EventModel],
+        listener: Listener[_EventModel],
+    ) -> Subscription:
+        return self._inner.listen(operation, params, event, payload, listener)
+
+    def listen_published(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        param: str,
+        payload: type[_EventModel],
+        listener: Listener[_EventModel],
+    ) -> Subscription:
+        return self._inner.listen_published(
+            operation, params, event, param, payload, listener
+        )
+
+
 @dataclass(frozen=True)
 class _Threaded:
     """What a sync crawl's handlers reach its Run through, from the loop.
 
-    It holds the `CrawlRun`'s host and the Sessions it keeps by ID, not the
-    `CrawlRun`, which holds the async Run that keys it in `_threaded`.
+    It holds the `CrawlRun`'s host, not the `CrawlRun`, which holds the async
+    Run that keys it in `_threaded`.
     """
 
     loop: PrivateLoop
     """The Connection's private loop, which its handlers' reads run on."""
     host: HandleHost[RunId]
     """The sync host its handlers call through."""
-    sessions: dict[str, tuple[HandleHost[SessionId], Session]]
-    """The Sessions the `CrawlRun` keeps by ID, which its pages share."""
     key_value_store: Callable[[KeyValueStoreAttempt], KeyValueStore]
     """Opens the Run's Key-value store bound to one of its handlers' attempts."""
 
     def page_of(
-        self, page_id: PageId, session_id: SessionId
+        self, page_id: PageId, session_id: SessionId, attempt: PageAttempt
     ) -> tuple[HandleHost[PageId], Page]:
         """The page of ID `page_id` the engine lends a handler, in its serving Session.
 
-        That Session, of ID `session_id`, is the one the `CrawlRun` keeps of
-        that ID, which its other pages there share (ADR 0092).
+        Its Session handle is bound directly to `attempt`'s
+        `(crawl_request_id, lease_epoch)` so every `session.new_page` carries
+        that attempt even if retained after handler return, called from another
+        thread, or preceded by a program `run.new_page()` (ADR 0092; #2288).
         """
-        kept = self.sessions.get(session_id.root)
-        if kept is None:
-            host = self.host.child(session_id)
-            kept = (host, Session(host))
-            self.sessions[session_id.root] = kept
-        host, session = kept
-        page_host = host.child(page_id)
-        return page_host, Page(page_host, session)
+        attempt_host: HandleHost[SessionId] = _AttemptSyncHost(
+            self.host.child(session_id), attempt
+        )
+        page_host = attempt_host.child(page_id)
+        return page_host, Page(page_host, Session(attempt_host))
 
 
 _threaded: weakref.WeakKeyDictionary[AsyncCrawlRun, _Threaded] = (

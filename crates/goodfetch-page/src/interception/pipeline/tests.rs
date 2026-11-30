@@ -1037,6 +1037,8 @@ fn navigation_gate_marks_own_document_once_and_skips_duplicate_sending() {
                 body: None,
                 bypass_cache: false,
                 filter_lists_off: false,
+                page_reuse: false,
+                attempt: None,
             },
             None,
         ));

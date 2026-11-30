@@ -787,6 +787,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "session_id": {
             "description": "The Session."
           },
@@ -1613,6 +1617,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "session_id": {
             "description": "The Session."
           },
@@ -1735,6 +1743,10 @@
           "tags": {
             "default": null,
             "description": "The Run's opaque tags."
+          },
+          "timeout": {
+            "default": null,
+            "description": "How long the Run may last, in milliseconds, at least 1, as\n`timeout.run` for this Run (ADR 0080): absent for the setting's\nvalue, `null` for none. Past it, the Run checkpoints and stops at\nits next safe point, resumable; a start that resumes it counts its\nown on a fresh clock (ADR 0102)."
           }
         },
         "required": ["seeds"],
@@ -2758,6 +2770,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "session_id": {
             "description": "The Session."
           },
@@ -3478,6 +3494,10 @@
           "tags": {
             "default": null,
             "description": "The Run's opaque tags."
+          },
+          "timeout": {
+            "default": null,
+            "description": "How long the Run may last, in milliseconds, at least 1, as\n`timeout.run` for this Run (ADR 0080): absent for the setting's\nvalue, `null` for none. Past it, the Run checkpoints and stops at\nits next safe point, resumable; a start that resumes it counts its\nown on a fresh clock (ADR 0102)."
           }
         },
         "required": ["seeds"],
@@ -5044,6 +5064,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "run_id": {
             "description": "The Run."
           },
@@ -5643,6 +5667,10 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "attempt": {
+            "default": null,
+            "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+          },
           "session_id": {
             "description": "The Session."
           },

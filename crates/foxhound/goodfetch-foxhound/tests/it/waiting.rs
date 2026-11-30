@@ -310,6 +310,7 @@ mod replacement_session_wait {
             &'a self,
             _run_id: &'a RunId,
             pooled: &'a PooledSession,
+            _attempt: Option<&'a goodfetch_protocol::page::PageAttempt>,
             _context: &'a CallContext,
         ) -> Opening<'a, Result<(), CallError>> {
             let id = pooled.id.clone();

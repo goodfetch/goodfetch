@@ -151,7 +151,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 173672,
+                "wire_bytes": 174876,
             },
             "data": {
                 "count": 10,
@@ -206,7 +206,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 100455,
+                "wire_bytes": 101659,
             },
             "agent": {
                 "count": 33,
@@ -245,7 +245,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 100455,
+                "wire_bytes": 101659,
             },
             "run": {
                 "count": 22,
@@ -386,7 +386,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 333301,
+                "wire_bytes": 335709,
             },
         }
     )

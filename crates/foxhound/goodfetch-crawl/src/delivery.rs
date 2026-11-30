@@ -393,6 +393,10 @@ pub(crate) async fn drive(
     .await;
     let fetching = (&fetching, &handing);
     let choices = choices.sampled_as(sampling(settings.resolved()));
+    let sweep = SweepRun {
+        tiers: tiers.clone(),
+        run_id: run.browser.identity.id().clone(),
+    };
     Box::pin(deliver(
         &run,
         &mut servers,
@@ -401,7 +405,21 @@ pub(crate) async fn drive(
         fetching,
     ))
     .await;
+    drop(sweep);
     crawls.close(run.browser.identity.id()).await;
+}
+
+/// Drops any remaining [`FetchTiers`] table entries for a crawl Run when its
+/// driver exits or cancels abruptly.
+struct SweepRun {
+    tiers: FetchTiers,
+    run_id: goodfetch_protocol::run::RunId,
+}
+
+impl Drop for SweepRun {
+    fn drop(&mut self) {
+        self.tiers.sweep_run(&self.run_id);
+    }
 }
 
 /// How forced non-browser tiers run their one-shot consent wall probe for
@@ -1972,6 +1990,7 @@ impl Fetching<'_> {
         std::sync::Arc::new(HandOver {
             of_run: std::sync::Arc::clone(of_run),
             crawl_request: leased.crawl_request.id.clone(),
+            lease_epoch: leased.lease_epoch,
             domain_key: leased.waiting.key.clone(),
             second_copies,
             lease: handler_lease(run, (leased, lease, watch), &self.in_flight),

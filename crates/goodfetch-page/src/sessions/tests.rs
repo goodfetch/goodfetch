@@ -55,7 +55,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStrea
 use tokio::sync::watch;
 
 use super::life::{Ending, PageLife};
-use super::{Opener, ResolvedSource, Sessions, held_browser, set_outside_code};
+use super::{EngineWork, Opener, ResolvedSource, Sessions, held_browser, set_outside_code};
 use crate::access_mode::{AccessMode, SessionIdentityPlan};
 use crate::approvals::Approvals;
 use crate::browser_run::BrowserRun;
@@ -136,6 +136,13 @@ const READER_TASK_PANICKED: Operation = Operation {
 const REQUEST_REPLACED: Operation = Operation {
     name: "test.request_replaced",
     description: "Opens a page, replaces its request part and calls each of its IDs after.",
+    ..STOPPED_OPEN
+};
+
+/// Opens a page against a slow scripted browser under `timeout.navigation`.
+const PAGE_OPEN_BOUNDED: Operation = Operation {
+    name: "test.page_open_bounded",
+    description: "Opens a page against a scripted browser whose commands each stay under `timeout.navigation`.",
     ..STOPPED_OPEN
 };
 
@@ -401,59 +408,78 @@ async fn session_panicked(params: Value, context: CallContext) -> Result<Value, 
 /// paused clock, which moves on only once every task waits.
 const CRASH_KNOWN_WITHIN: Duration = Duration::from_secs(60);
 
-/// Plays a browser with a window on `pipe`, as [`played_browser_counting`]
-/// does, counting nothing.
+/// Plays a browser with a window on `pipe`, as [`play_browser`] does,
+/// without counting or delaying any command.
 async fn played_browser(pipe: DuplexStream) {
-    played_browser_counting(pipe, &watch::channel(0).0).await;
+    play_browser(pipe, |_, _| std::future::ready(())).await;
+}
+
+/// Plays a browser with a window on `pipe`, counting each command it reads on
+/// `commands`.
+async fn played_browser_counting(pipe: DuplexStream, commands: &watch::Sender<usize>) {
+    play_browser(pipe, |_, _| {
+        commands.send_modify(|read| *read += 1);
+        std::future::ready(())
+    })
+    .await;
+}
+
+/// The canned CDP reply body for `method` in an in-process scripted browser.
+fn scripted_cdp_result(method: &str) -> Value {
+    match method {
+        "Browser.getVersion" => json!({
+            "protocolVersion": "1.3",
+            "product": "Scripted/1.0",
+            "revision": "0",
+            "userAgent": "Scripted",
+            "jsVersion": "0",
+        }),
+        "Target.createBrowserContext" => json!({ "browserContextId": "context" }),
+        "Target.createTarget" => json!({ "targetId": "page-target" }),
+        "Target.attachToTarget" => json!({ "sessionId": "page-session" }),
+        "Page.getFrameTree" => json!({ "frameTree": { "frame": {
+            "id": "page-target",
+            "loaderId": "loader",
+            "url": "about:blank",
+            "domainAndRegistry": "",
+            "securityOrigin": "null",
+            "mimeType": "text/html",
+            "secureContextType": "InsecureScheme",
+            "crossOriginIsolatedContextType": "NotIsolated",
+            "gatedAPIFeatures": [],
+        } } }),
+        "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
+        "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script" }),
+        "Runtime.evaluate" | "Runtime.callFunctionOn" => {
+            json!({ "result": { "type": "undefined" } })
+        }
+        _ => json!({}),
+    }
 }
 
 /// Plays a browser with a window on `pipe`, whose commands and answers
 /// are JSON texts each ended by a NUL: it answers its version, a browser
 /// context's creation, a page's target, its attach, its frame tree, its
 /// worlds and its scripts, and every other command with an empty result,
-/// until the engine asks it to close or lets go of the pipe. Each command
-/// it reads counts on `commands`.
-async fn played_browser_counting(pipe: DuplexStream, commands: &watch::Sender<usize>) {
+/// until the engine asks it to close or lets go of the pipe. `on_command`
+/// runs for each received command before its reply is written.
+async fn play_browser<F, Fut>(pipe: DuplexStream, mut on_command: F)
+where
+    F: FnMut(&str, &Value) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let (reader, mut writer) = tokio::io::split(pipe);
     let mut reader = BufReader::new(reader);
     let mut text = Vec::new();
-    while reader.read_until(0, &mut text).await.unwrap() > 0 {
+    while reader.read_until(0, &mut text).await.unwrap_or(0) > 0 {
         if text.last() == Some(&0) {
             text.pop();
         }
         let command: Value = serde_json::from_slice(&text).unwrap();
         text.clear();
-        commands.send_modify(|read| *read += 1);
         let method = command["method"].as_str().unwrap();
-        let result = match method {
-            "Browser.getVersion" => json!({
-                "protocolVersion": "1.3",
-                "product": "Scripted/1.0",
-                "revision": "0",
-                "userAgent": "Scripted",
-                "jsVersion": "0",
-            }),
-            "Target.createBrowserContext" => json!({ "browserContextId": "context" }),
-            "Target.createTarget" => json!({ "targetId": "page-target" }),
-            "Target.attachToTarget" => json!({ "sessionId": "page-session" }),
-            "Page.getFrameTree" => json!({ "frameTree": { "frame": {
-                "id": "page-target",
-                "loaderId": "loader",
-                "url": "about:blank",
-                "domainAndRegistry": "",
-                "securityOrigin": "null",
-                "mimeType": "text/html",
-                "secureContextType": "InsecureScheme",
-                "crossOriginIsolatedContextType": "NotIsolated",
-                "gatedAPIFeatures": [],
-            } } }),
-            "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
-            "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script" }),
-            "Runtime.evaluate" | "Runtime.callFunctionOn" => {
-                json!({ "result": { "type": "undefined" } })
-            }
-            _ => json!({}),
-        };
+        on_command(method, &command).await;
+        let result = scripted_cdp_result(method);
         let mut answer = json!({ "id": command["id"], "result": result });
         if let Some(session) = command.get("sessionId") {
             answer["sessionId"] = session.clone();
@@ -495,11 +521,12 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
     );
     let browser = browser_run(&run, &context);
     sessions.reach(&browser, &context).await?;
+    let emulation = super::SessionEmulation::default();
     let position = sessions
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &super::SessionEmulation::default()),
+            (&STANDARD, &emulation),
             Opener::Default,
             &context,
         )
@@ -558,16 +585,12 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
 /// it, and the lease check each handle of the page carries.
 async fn request_replaced(params: Value, context: CallContext) -> Result<Value, CallError> {
     let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
-    let (settings, _) = context
-        .engine()
-        .settings()
-        .open(Opening {
-            run: Some(Product::Collie),
-            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
-            ..Opening::default()
-        })
-        .await
-        .unwrap();
+    let opening = Opening {
+        run: Some(Product::Collie),
+        settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+        ..Opening::default()
+    };
+    let (settings, _) = context.engine().settings().open(opening).await.unwrap();
     let run = started_under(&run_id, &context, Some(settings)).await?;
     let (launcher, mut browsers) = Launcher::scripted(None);
     let sessions = Sessions::new(
@@ -579,70 +602,19 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
     );
     let browser = browser_run(&run, &context);
     sessions.reach(&browser, &context).await?;
+    let emulation = super::SessionEmulation::default();
     let position = sessions
         .open_held(
             &browser,
             &fresh_source(),
-            (&STANDARD, &super::SessionEmulation::default()),
+            (&STANDARD, &emulation),
             Opener::Default,
             &context,
         )
         .await?;
     let session = super::session_id(run.identity.id(), position);
     let commands = watch::channel(0).0;
-    let replaced = async {
-        let opened = sessions
-            .new_page(&session, &Map::new(), &HeldPlace::default(), &context)
-            .await?;
-        let first = sessions.page(&opened.page_id).await?;
-        let first_lease = first.lease().is_some();
-        // A world the engine keeps in the browser's page and a consent
-        // prompt the runner found on its document, still to be judged,
-        // which belong to its browser-page part.
-        let (sess, frame) = (&first.driver.session().0, first.driver.main_frame());
-        assert_eq!(
-            first
-                .owner
-                .worlds()
-                .get_or_create_guard(sess, frame, || async { Ok::<_, ()>(7) })
-                .await,
-            Ok((7, false))
-        );
-        first.owner.consent_walls().detected();
-        let before = *commands.borrow();
-        let next = sessions
-            .replace_request(&opened.page_id, PageValue::new(Admits, LeaseGone))
-            .await?;
-        let read = *commands.borrow() - before;
-        let earlier = sessions.page(&opened.page_id).await.err();
-        let now = sessions.page(&next).await;
-        let same_page = now
-            .as_ref()
-            .is_ok_and(|now| now.driver.main_frame() == first.driver.main_frame());
-        let kept_world = kept_guard_world(now.as_ref().ok(), sess, frame).await;
-        let kept_wall_pending = now
-            .as_ref()
-            .is_ok_and(|now| now.owner.consent_walls().pending());
-        let same_hiding = now
-            .as_ref()
-            .is_ok_and(|now| std::ptr::eq(now.owner.hiding(), first.owner.hiding()));
-        let ended = |lease: Option<Arc<dyn LeaseCheck>>| lease.map(|lease| lease.check().is_err());
-        Ok::<_, CallError>(json!({
-            "first": opened.page_id,
-            "next": next,
-            "earlier_raises": earlier.as_ref().map(CallError::code),
-            "earlier_names": earlier.as_ref().and_then(CallError::details),
-            "next_found": now.is_ok(),
-            "same_page": same_page,
-            "commands": read,
-            "kept_world": kept_world,
-            "kept_wall_pending": kept_wall_pending,
-            "same_hiding": same_hiding,
-            "first_lease": first_lease,
-            "first_handle_lease_ended": ended(first.lease()),
-            "next_lease_ended": now.ok().and_then(|now| ended(now.lease())),
-        }))
-    };
+    let replaced = run_request_replaced(&sessions, &session, &commands, &context);
     let played = async {
         if let Some(pipe) = browsers.next().await {
             played_browser_counting(pipe, &commands).await;
@@ -657,6 +629,72 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         played
     );
     replaced
+}
+
+async fn run_request_replaced(
+    sessions: &Sessions,
+    session: &goodfetch_protocol::page::SessionId,
+    commands: &watch::Sender<usize>,
+    context: &CallContext,
+) -> Result<Value, CallError> {
+    let opening = crate::page_value::PageOpening::Program;
+    let opened = sessions
+        .new_page(
+            session,
+            &Map::new(),
+            &HeldPlace::default(),
+            opening,
+            context,
+        )
+        .await?;
+    let first = sessions.page(&opened.page_id).await?;
+    let first_lease = first.lease().is_some();
+    // A world the engine keeps in the browser's page and a consent
+    // prompt the runner found on its document, still to be judged,
+    // which belong to its browser-page part.
+    let (sess, frame) = (&first.driver.session().0, first.driver.main_frame());
+    assert_eq!(
+        first
+            .owner
+            .worlds()
+            .get_or_create_guard(sess, frame, || async { Ok::<_, ()>(7) })
+            .await,
+        Ok((7, false))
+    );
+    first.owner.consent_walls().detected();
+    let before = *commands.borrow();
+    let next = sessions
+        .replace_request(&opened.page_id, PageValue::new(Admits, LeaseGone))
+        .await?;
+    let read = *commands.borrow() - before;
+    let earlier = sessions.page(&opened.page_id).await.err();
+    let now = sessions.page(&next).await;
+    let same_page = now
+        .as_ref()
+        .is_ok_and(|now| now.driver.main_frame() == first.driver.main_frame());
+    let kept_world = kept_guard_world(now.as_ref().ok(), sess, frame).await;
+    let kept_wall_pending = now
+        .as_ref()
+        .is_ok_and(|now| now.owner.consent_walls().pending());
+    let same_hiding = now
+        .as_ref()
+        .is_ok_and(|now| std::ptr::eq(now.owner.hiding(), first.owner.hiding()));
+    let ended = |lease: Option<Arc<dyn LeaseCheck>>| lease.map(|lease| lease.check().is_err());
+    Ok(json!({
+        "first": opened.page_id,
+        "next": next,
+        "earlier_raises": earlier.as_ref().map(CallError::code),
+        "earlier_names": earlier.as_ref().and_then(CallError::details),
+        "next_found": now.is_ok(),
+        "same_page": same_page,
+        "commands": read,
+        "kept_world": kept_world,
+        "kept_wall_pending": kept_wall_pending,
+        "same_hiding": same_hiding,
+        "first_lease": first_lease,
+        "first_handle_lease_ended": ended(first.lease()),
+        "next_lease_ended": now.ok().and_then(|now| ended(now.lease())),
+    }))
 }
 
 /// A navigation gate that admits every request, the next request's in
@@ -717,6 +755,7 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(&BROWSER_PANICKED, browser_panicked))
                 .with_handler(Handler::new(&READER_TASK_PANICKED, reader_task_panicked))
                 .with_handler(Handler::new(&REQUEST_REPLACED, request_replaced))
+                .with_handler(Handler::new(&PAGE_OPEN_BOUNDED, page_open_bounded))
                 .with_handler(Handler::new(
                     &UNSUPPORTED_PAGE_CHECK_OPEN,
                     unsupported_page_check_open,
@@ -1313,6 +1352,542 @@ fn unsupported_page_check_fails_at_session_open_without_leaking_claims_or_positi
             "held_position": 1,
             "new_err": "pattern_unsupported",
             "next_session": "bad-page-check.session-2",
+        }),
+        "{reply}"
+    );
+}
+
+/// Whether `method` (without a target `sessionId`) belongs to bringing up the
+/// browser itself (`LocalBrowser::connect`, under `timeout.launch`).
+fn is_launch_command(method: &str, command: &Value) -> bool {
+    method == "Browser.getVersion"
+        || (method == "Target.setAutoAttach" && command.get("sessionId").is_none())
+}
+
+#[derive(Clone, Copy)]
+enum PageOpenKind {
+    Program,
+    Engine,
+}
+
+/// Parameters for the `test.page_open_bounded` scripted-browser harness.
+struct PageOpenScenario {
+    run_id: RunId,
+    timeout_ms: u64,
+    launch_timeout_ms: Option<u64>,
+    per_command: Duration,
+    launch_per_command: Duration,
+    delay_method: Option<String>,
+    kind: PageOpenKind,
+    hold_state_lock_ms: Option<u64>,
+    listen_pages: bool,
+    retry_after: bool,
+    probe_seat_on_timeout: bool,
+}
+
+impl PageOpenScenario {
+    fn from_params(params: &Value) -> Self {
+        Self {
+            run_id: RunId::parse(params["run_id"].as_str().unwrap()).unwrap(),
+            timeout_ms: params["timeout_ms"].as_u64().unwrap(),
+            launch_timeout_ms: params["launch_timeout_ms"].as_u64(),
+            per_command: Duration::from_millis(params["per_command_ms"].as_u64().unwrap_or(0)),
+            launch_per_command: Duration::from_millis(
+                params["launch_per_command_ms"].as_u64().unwrap_or(0),
+            ),
+            delay_method: params["delay_method"].as_str().map(str::to_owned),
+            kind: if params["engine_page"].as_bool().unwrap_or(false) {
+                PageOpenKind::Engine
+            } else {
+                PageOpenKind::Program
+            },
+            hold_state_lock_ms: params["hold_state_lock_ms"].as_u64(),
+            listen_pages: params["listen_pages"].as_bool().unwrap_or(false),
+            retry_after: params["retry_after"].as_bool().unwrap_or(false),
+            probe_seat_on_timeout: params["probe_seat_on_timeout"].as_bool().unwrap_or(false),
+        }
+    }
+
+    fn timeout_settings(&self) -> Value {
+        let mut timeout = Map::new();
+        timeout.insert("navigation".to_owned(), json!(self.timeout_ms));
+        if let Some(launch_ms) = self.launch_timeout_ms {
+            timeout.insert("launch".to_owned(), json!(launch_ms));
+        }
+        Value::Object(timeout)
+    }
+}
+
+async fn open_page_once(
+    sessions: &Sessions,
+    session: &goodfetch_protocol::page::SessionId,
+    kind: PageOpenKind,
+    context: &CallContext,
+) -> Result<(), CallError> {
+    match kind {
+        PageOpenKind::Engine => sessions
+            .engine_page(session, &PageValue::empty(), EngineWork::Request)
+            .await
+            .map(drop),
+        PageOpenKind::Program => sessions
+            .new_page(
+                session,
+                &Map::new(),
+                &HeldPlace::default(),
+                crate::page_value::PageOpening::Program,
+                context,
+            )
+            .await
+            .map(drop),
+    }
+}
+
+async fn run_timed_open(
+    sessions: &Sessions,
+    session: &goodfetch_protocol::page::SessionId,
+    scenario: &PageOpenScenario,
+    clock: Clock,
+    context: &CallContext,
+) -> (Result<(), CallError>, u64) {
+    let started = clock.now();
+    if let Some(lock_ms) = scenario.hold_state_lock_ms {
+        let guard = sessions.state.lock().await;
+        let holder = async move {
+            clock
+                .sleep_until(clock.now() + Duration::from_millis(lock_ms))
+                .await;
+            drop(guard);
+        };
+        let timed_open = async {
+            let outcome = open_page_once(sessions, session, scenario.kind, context).await;
+            let elapsed = u64::try_from((clock.now() - started).as_millis()).unwrap();
+            (outcome, elapsed)
+        };
+        let ((outcome, elapsed), ()) = tokio::join!(timed_open, holder);
+        (outcome, elapsed)
+    } else {
+        let outcome = open_page_once(sessions, session, scenario.kind, context).await;
+        let elapsed = u64::try_from((clock.now() - started).as_millis()).unwrap();
+        (outcome, elapsed)
+    }
+}
+
+async fn play_delayed_browsers(
+    mut browsers: crate::cdp::launch::ScriptedBrowsers,
+    clock: Clock,
+    scenario: &PageOpenScenario,
+    delay_active: watch::Receiver<bool>,
+    closed_targets: watch::Sender<Vec<String>>,
+) {
+    while let Some(pipe) = browsers.next().await {
+        let active = delay_active.clone();
+        let closed_tx = closed_targets.clone();
+        let delay_method = scenario.delay_method.clone();
+        let per_command = scenario.per_command;
+        let launch_per_command = scenario.launch_per_command;
+        play_browser(pipe, move |method, command| {
+            if method == "Target.closeTarget"
+                && let Some(target_id) = command
+                    .get("params")
+                    .and_then(|p| p.get("targetId"))
+                    .and_then(Value::as_str)
+            {
+                let target_id = target_id.to_owned();
+                closed_tx.send_modify(|closed| closed.push(target_id));
+            }
+            let delay = if !*active.borrow() {
+                Duration::ZERO
+            } else if let Some(target_method) = delay_method.as_deref() {
+                if method == target_method {
+                    per_command
+                } else {
+                    Duration::ZERO
+                }
+            } else if is_launch_command(method, command) {
+                launch_per_command
+            } else {
+                per_command
+            };
+            let mut active = active.clone();
+            async move {
+                if !delay.is_zero() {
+                    tokio::select! {
+                        () = clock.sleep_until(clock.now() + delay) => {}
+                        _ = active.wait_for(|on| !*on) => {}
+                    }
+                }
+            }
+        })
+        .await;
+    }
+}
+
+fn format_open_outcome(
+    outcome: Result<(), CallError>,
+    elapsed_ms: u64,
+    extra: Map<String, Value>,
+) -> Value {
+    let mut result = match outcome {
+        Ok(()) => json!({
+            "ok": true,
+            "elapsed_ms": elapsed_ms,
+        }),
+        Err(error) => json!({
+            "ok": false,
+            "code": error.code(),
+            "retryable": error.retryable(),
+            "limit_key": error.details().and_then(|d| d.get("limit")).and_then(|l| l.get("key")),
+            "limit_value": error.details().and_then(|d| d.get("limit")).and_then(|l| l.get("value")),
+            "waited_for": error.details().and_then(|d| d.get("waited_for")),
+            "elapsed_ms": elapsed_ms,
+        }),
+    };
+    if let Some(map) = result.as_object_mut() {
+        map.extend(extra);
+    }
+    result
+}
+
+async fn verify_post_timeout_retry(
+    sessions: &Sessions,
+    session: &goodfetch_protocol::page::SessionId,
+    scenario: &PageOpenScenario,
+    closed_targets_rx: &mut watch::Receiver<Vec<String>>,
+    context: &CallContext,
+    extra: &mut Map<String, Value>,
+) {
+    let pages_after_timeout = sessions.pages(session, context).await.unwrap().pages.len();
+    if !scenario.probe_seat_on_timeout {
+        let _ = closed_targets_rx
+            .wait_for(|closed| closed.iter().any(|id| id == "page-target"))
+            .await;
+    }
+    let closed_before_teardown = closed_targets_rx.borrow().clone();
+    let (hidden_after_timeout, attaching_after_timeout) = sessions
+        .index
+        .session(session)
+        .and_then(|open| open.seat.browser(1))
+        .map_or((0, 0), |b| (b.hidden_count(), b.attaching_count()));
+    let retry_ok = open_page_once(sessions, session, scenario.kind, context)
+        .await
+        .is_ok();
+    extra.insert("pages_after_timeout".to_owned(), json!(pages_after_timeout));
+    extra.insert(
+        "closed_before_teardown".to_owned(),
+        json!(closed_before_teardown),
+    );
+    extra.insert(
+        "hidden_after_timeout".to_owned(),
+        json!(hidden_after_timeout),
+    );
+    extra.insert(
+        "attaching_after_timeout".to_owned(),
+        json!(attaching_after_timeout),
+    );
+    extra.insert("retry_ok".to_owned(), json!(retry_ok));
+}
+
+/// `test.page_open_bounded`: starts a Run with `timeout.navigation` (and
+/// optional `timeout.launch`), opens a held Session, and opens a program or
+/// engine page against a scripted browser with configurable per-command
+/// delays, optional state-lock contention, and post-timeout cleanup checks.
+async fn page_open_bounded(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let scenario = PageOpenScenario::from_params(&params);
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "timeout": scenario.timeout_settings(),
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&scenario.run_id, &context, Some(settings)).await?;
+    let clock = run.identity.clock();
+    let (launcher, browsers) = Launcher::scripted(None);
+    let sessions = Sessions::new(
+        (Vec::new(), launcher),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let browser = browser_run(&run, &context);
+    sessions.reach(&browser, &context).await?;
+    let position = sessions
+        .open_held(
+            &browser,
+            &fresh_source(),
+            (&STANDARD, &super::SessionEmulation::default()),
+            Opener::Default,
+            &context,
+        )
+        .await?;
+    let session = super::session_id(run.identity.id(), position);
+    let _listening = scenario
+        .listen_pages
+        .then(|| sessions.listen_for_pages(&session));
+    let (delay_active_tx, delay_active_rx) = watch::channel(true);
+    let (closed_targets_tx, mut closed_targets_rx) = watch::channel(Vec::<String>::new());
+    let opening = async {
+        let (outcome, elapsed_ms) =
+            run_timed_open(&sessions, &session, &scenario, clock, &context).await;
+        let mut extra = Map::new();
+        if scenario.probe_seat_on_timeout
+            && let Some(open) = sessions.index.session(&session)
+        {
+            let probe_started = clock.now();
+            let is_in = open.seat.is_in(1).await;
+            let probe_ms = u64::try_from((clock.now() - probe_started).as_millis()).unwrap();
+            extra.insert(
+                "seat_probe".to_owned(),
+                json!({ "is_in": is_in, "probe_ms": probe_ms }),
+            );
+        }
+        // Release any active scripted delay so cleanup `Target.closeTarget`
+        // and any retry attempt complete promptly.
+        let _ = delay_active_tx.send(false);
+        if scenario.retry_after {
+            verify_post_timeout_retry(
+                &sessions,
+                &session,
+                &scenario,
+                &mut closed_targets_rx,
+                &context,
+                &mut extra,
+            )
+            .await;
+        }
+        let_go(&run).await;
+        drop(sessions);
+        format_open_outcome(outcome, elapsed_ms, extra)
+    };
+    let played = play_delayed_browsers(
+        browsers,
+        clock,
+        &scenario,
+        delay_active_rx,
+        closed_targets_tx,
+    );
+    let (answer, ()) = tokio::join!(opening, played);
+    Ok(answer)
+}
+
+/// Opening a page (program or engine) is bounded as a whole by
+/// `timeout.navigation`, even when every individual CDP command stays under
+/// that limit: past it, the open fails with retryable `deadline_exceeded`
+/// naming `timeout.navigation`, closes any already-created target and cleans
+/// up `HiddenPages` / `popups.own.attaching`, and a subsequent open succeeds
+/// cleanly (#2683).
+#[rstest]
+#[case::program_page(false)]
+#[case::engine_page(true)]
+fn page_opening_is_bounded_by_timeout_navigation(#[case] engine_page: bool) {
+    let env = TestEnv::new();
+
+    let reply = call(
+        &env,
+        "test.page_open_bounded",
+        json!({
+            "run_id": if engine_page { "engine-page-open-bounded" } else { "page-open-bounded" },
+            "timeout_ms": 1000,
+            "per_command_ms": 400,
+            "engine_page": engine_page,
+            "retry_after": true,
+        }),
+    );
+
+    assert_eq!(
+        reply["result"],
+        json!({
+            "ok": false,
+            "code": "deadline_exceeded",
+            "retryable": true,
+            "limit_key": "timeout.navigation",
+            "limit_value": 1000,
+            "waited_for": "browser_answer",
+            "elapsed_ms": 1000,
+            "pages_after_timeout": 0,
+            "closed_before_teardown": ["page-target"],
+            "hidden_after_timeout": 0,
+            "attaching_after_timeout": 0,
+            "retry_ok": true,
+        }),
+        "{reply}"
+    );
+}
+
+/// A page whose opening finishes within `timeout.navigation` opens normally
+/// (#2683).
+#[rstest]
+#[case::program_page(false)]
+#[case::engine_page(true)]
+fn page_opening_within_timeout_navigation_succeeds(#[case] engine_page: bool) {
+    let env = TestEnv::new();
+
+    let reply = call(
+        &env,
+        "test.page_open_bounded",
+        json!({
+            "run_id": if engine_page { "engine-page-open-fast" } else { "page-open-fast" },
+            "timeout_ms": 1000,
+            "per_command_ms": 0,
+            "engine_page": engine_page,
+            "listen_pages": !engine_page,
+        }),
+    );
+
+    assert_eq!(reply["result"]["ok"], json!(true), "{reply}");
+}
+
+/// Timing out during `Sessions::take_in` — either before `TakenIn` is
+/// constructed (awaiting `next_page_id()`) or during `hold` (`Fetch.enable`)
+/// — closes the already-created target, leaves no ghost page in the Session,
+/// and lets a subsequent open succeed cleanly (#2683).
+#[rstest]
+#[case::pre_taken_in("adopt-timeout-pre-taken-in", Some(1000), None, 0)]
+#[case::during_hold("adopt-timeout-hold", None, Some("Fetch.enable"), 1000)]
+fn page_opening_timeout_during_adopt_cleans_up_target(
+    #[case] run_id: &str,
+    #[case] hold_state_lock_ms: Option<u64>,
+    #[case] delay_method: Option<&str>,
+    #[case] per_command_ms: u64,
+) {
+    let env = TestEnv::new();
+
+    let reply = call(
+        &env,
+        "test.page_open_bounded",
+        json!({
+            "run_id": run_id,
+            "timeout_ms": 500,
+            "per_command_ms": per_command_ms,
+            "delay_method": delay_method,
+            "hold_state_lock_ms": hold_state_lock_ms,
+            "listen_pages": true,
+            "retry_after": true,
+        }),
+    );
+
+    assert_eq!(
+        reply["result"],
+        json!({
+            "ok": false,
+            "code": "deadline_exceeded",
+            "retryable": true,
+            "limit_key": "timeout.navigation",
+            "limit_value": 500,
+            "waited_for": "browser_answer",
+            "elapsed_ms": 500,
+            "pages_after_timeout": 0,
+            "closed_before_teardown": ["page-target"],
+            "hidden_after_timeout": 0,
+            "attaching_after_timeout": 0,
+            "retry_ok": true,
+        }),
+        "{reply}"
+    );
+}
+
+/// Bringing a browser up on a cold seat stays under `timeout.launch` (#2813)
+/// and does not spend `timeout.navigation`: a launch slower than
+/// `timeout.navigation` still succeeds when within `timeout.launch`, and a
+/// launch past `timeout.launch` names `timeout.launch` (#2683).
+#[test]
+fn page_opening_does_not_cap_browser_launch_under_timeout_navigation() {
+    let env = TestEnv::new();
+
+    let succeeded = call(
+        &env,
+        "test.page_open_bounded",
+        json!({
+            "run_id": "launch-outside-navigation-timeout",
+            "timeout_ms": 500,
+            "launch_timeout_ms": 5000,
+            "launch_per_command_ms": 400,
+            "per_command_ms": 0,
+        }),
+    );
+    assert_eq!(
+        succeeded["result"],
+        json!({
+            "ok": true,
+            "elapsed_ms": 800,
+        }),
+        "{succeeded}"
+    );
+
+    let launch_timed_out = call(
+        &env,
+        "test.page_open_bounded",
+        json!({
+            "run_id": "launch-exceeds-timeout-launch",
+            "timeout_ms": 5000,
+            "launch_timeout_ms": 500,
+            "launch_per_command_ms": 1000,
+            "per_command_ms": 0,
+        }),
+    );
+    assert_eq!(
+        launch_timed_out["result"],
+        json!({
+            "ok": false,
+            "code": "deadline_exceeded",
+            "retryable": true,
+            "limit_key": "timeout.launch",
+            "limit_value": 500,
+            "waited_for": "browser_answer",
+            "elapsed_ms": 500,
+        }),
+        "{launch_timed_out}"
+    );
+}
+
+/// When `timeout.navigation` expires while `keep_place` is creating the
+/// Session's browser context, `keep_place` cancels the in-flight seating
+/// immediately instead of staying blocked until the stalled command finishes,
+/// and a subsequent page open succeeds (#2683).
+#[test]
+fn page_opening_timeout_in_seating_cancels_keep_place() {
+    let env = TestEnv::new();
+
+    let reply = call(
+        &env,
+        "test.page_open_bounded",
+        json!({
+            "run_id": "seating-timeout-cancels-keep-place",
+            "timeout_ms": 500,
+            "delay_method": "Target.createBrowserContext",
+            "per_command_ms": 5000,
+            "probe_seat_on_timeout": true,
+            "retry_after": true,
+        }),
+    );
+
+    assert_eq!(
+        reply["result"],
+        json!({
+            "ok": false,
+            "code": "deadline_exceeded",
+            "retryable": true,
+            "limit_key": "timeout.navigation",
+            "limit_value": 500,
+            "waited_for": "browser_answer",
+            "elapsed_ms": 500,
+            "seat_probe": {
+                "is_in": false,
+                "probe_ms": 0,
+            },
+            "pages_after_timeout": 0,
+            "closed_before_teardown": [],
+            "hidden_after_timeout": 0,
+            "attaching_after_timeout": 0,
+            "retry_ok": true,
         }),
         "{reply}"
     );

@@ -497,6 +497,24 @@ rows! {
     /// its target's creation to its last set-up (ADR 0146): a task one of
     /// those starts later counts nothing here.
     PageTasks => "C7.page_tasks", "page_opening", "page_tasks";
+    /// `C7.runner_registrations`: a Consent prompt runner bundle registration
+    /// (`Page.addScriptToEvaluateOnNewDocument`) on a page target created
+    /// (ADR 0143).
+    RunnerRegistrations => "C7.runner_registrations", "page_opening", "runner_registrations";
+    /// `C7.release_commands`: a CDP command sent while releasing a page to
+    /// its Session as a Spare page (ADR 0143): removing armed init scripts,
+    /// disabling `Runtime` when a handler enabled it, or navigating to
+    /// `about:blank` under `spare_page: blank`.
+    PageReleaseCommands => "C7.release_commands", "page_opening", "release_commands";
+    /// `C7.hop_pages_opened`: a hidden page target created for a browser-fetch
+    /// HTTP hop (ADR 0143; #3266).
+    HopPagesOpened => "C7.hop_pages_opened", "page_opening", "hop_pages_opened";
+    /// `C7.hop_commands`: a CDP command sent while driving a browser-fetch HTTP
+    /// hop (ADR 0143; #3266).
+    HopCommands => "C7.hop_commands", "page_opening", "hop_commands";
+    /// `C7.hop_pauses`: a `Fetch.requestPaused` event answered while driving a
+    /// browser-fetch HTTP hop (ADR 0143; #3266).
+    HopPauses => "C7.hop_pauses", "page_opening", "hop_pauses";
     /// `C7.relay_auth_pages`: a hidden page opened once per Session to answer
     /// its egress relay's 407 challenge so clean pages pause nothing (#1895).
     RelayAuthPages => "C7.relay_auth_pages", "page_opening", "relay_auth_pages";

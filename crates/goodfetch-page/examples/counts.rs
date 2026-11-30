@@ -172,8 +172,9 @@ fn cells() -> Vec<Cell> {
                 Row::NavigationProvenanceEntries,
                 Row::CdpSends,
                 Row::PageOpeningCommands,
+                Row::RunnerRegistrations,
             ],
-            counts_none_of: &[],
+            counts_none_of: &[Row::RunnerRegistrations],
         },
         // Navigations with a Page check: it compiles its glob and reads its
         // element, and the built-in detector's entry goes.
@@ -200,17 +201,49 @@ fn cells() -> Vec<Cell> {
     cells
 }
 
-fn pool_cells() -> [Cell; 3] {
+fn pool_cells() -> [Cell; 6] {
     [
         // The same documents on pages of a browser pool (C7), as Foxhound's
-        // crawl opens them for its handlers.
+        // crawl opens and releases them for its handlers with page reuse on
+        // (`spare_page: live`, the default; ADR 0143).
         Cell {
             name: "pool",
             browsers: session::Browsers::Pool,
             viewer: session::Viewer::Off,
             settings: json!({}),
             removes: &[],
+            counts_none_of: &[Row::CacheDigests, Row::PageReleaseCommands],
+        },
+        // Same pool Session with `crawl.browser.page_reuse: false`: one target
+        // opened per request (ADR 0143).
+        Cell {
+            name: "pool_reuse_off",
+            browsers: session::Browsers::PoolReuseOff,
+            viewer: session::Viewer::Off,
+            settings: json!({}),
+            removes: &[],
+            counts_none_of: &[Row::CacheDigests, Row::PageReleaseCommands],
+        },
+        // Same pool Session with `crawl.browser.spare_page: blank`: each
+        // release navigates to `about:blank` (`C7.release_commands` = 1;
+        // ADR 0143).
+        Cell {
+            name: "pool_spare_blank",
+            browsers: session::Browsers::PoolSpareBlank,
+            viewer: session::Viewer::Off,
+            settings: json!({}),
+            removes: &[],
             counts_none_of: &[Row::CacheDigests],
+        },
+        // Same pool Session plus browser-fetch HTTP hops on its kept hidden
+        // hop page (ADR 0143; #3266).
+        Cell {
+            name: "pool_hops",
+            browsers: session::Browsers::PoolHops,
+            viewer: session::Viewer::Off,
+            settings: json!({}),
+            removes: &[],
+            counts_none_of: &[Row::CacheDigests, Row::PageReleaseCommands],
         },
         // A clean relayed pool Session: all Filter lists and
         // `browser.block_resources` off, no route, placeholder, or gate, with
@@ -344,6 +377,8 @@ fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
         ("serializations".to_owned(), json!(session.serializations)),
         ("field_reads".to_owned(), json!(session.field_reads)),
         ("pages_opened".to_owned(), json!(session.pages_opened)),
+        ("pages_released".to_owned(), json!(session.pages_released)),
+        ("hops".to_owned(), json!(session.hops)),
         ("no_listener_pages".to_owned(), json!(no_listener_pages)),
         ("sessions_opened".to_owned(), json!(session.sessions_opened)),
         ("launches".to_owned(), json!(session.launches)),
@@ -574,7 +609,13 @@ fn main() {
         .find(|cell| cell.name == "pool")
         .map_or(default, |cell| &cell.session);
     for cell in &counted {
-        let baseline = if cell.browsers == session::Browsers::Pool {
+        let baseline = if matches!(
+            cell.browsers,
+            session::Browsers::Pool
+                | session::Browsers::PoolReuseOff
+                | session::Browsers::PoolSpareBlank
+                | session::Browsers::PoolHops
+        ) {
             pool
         } else {
             default

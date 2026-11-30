@@ -12173,6 +12173,36 @@
       ]
     },
     {
+      "id": "setting:crawl.browser.page_reuse",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:crawl.browser.spare_page",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:crawl.browser.spare_page_idle",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:crawl.content_types",
       "kind": "setting",
       "area": 6,
@@ -29718,6 +29748,16 @@
       "kind": "story",
       "area": 6,
       "milestone": "M1 Core",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:6-249",
+      "kind": "story",
+      "area": 6,
+      "milestone": "M2 Client surfaces",
       "status": "active",
       "products": [
         "foxhound"

@@ -807,13 +807,7 @@ async fn serve_carried(
         &dispatch, client, runs, events, engine, daemon, &access, log,
     );
     let trace_mirror = access.trace_mirror();
-    if let Some(mirror) = &trace_mirror {
-        mirror.attach(outgoing.clone());
-        connection
-            .engine
-            .known_certificates()
-            .attach_mirror(outgoing.clone());
-    }
+    attach_connection_mirrors(trace_mirror.as_ref(), &connection.engine, &outgoing);
     let mut session = Session {
         dispatch,
         owner,
@@ -836,14 +830,7 @@ async fn serve_carried(
         setup_only: false,
     };
     let ended = session.run(&mut reading).await;
-    if let Some(mirror) = &trace_mirror {
-        mirror.detach();
-        session
-            .connection
-            .engine
-            .known_certificates()
-            .detach_mirror();
-    }
+    detach_connection_mirrors(trace_mirror.as_ref(), &session.connection.engine);
     let authenticated = session.connection.surface.get().is_some();
     logging.cancel();
     session.cancel_in_flight();
@@ -858,6 +845,29 @@ async fn serve_carried(
         linger(&mut reading, clock).await;
     }
     authenticated
+}
+
+fn attach_connection_mirrors(
+    trace_mirror: Option<&crate::run_trace::TraceMirror>,
+    engine: &EngineContext,
+    outgoing: &mpsc::Sender<crate::wire::Line>,
+) {
+    if let Some(mirror) = trace_mirror {
+        mirror.attach(outgoing.clone());
+        engine.known_certificates().attach_mirror(outgoing.clone());
+        engine.attach_leases().attach_mirror(outgoing.clone());
+    }
+}
+
+fn detach_connection_mirrors(
+    trace_mirror: Option<&crate::run_trace::TraceMirror>,
+    engine: &EngineContext,
+) {
+    if let Some(mirror) = trace_mirror {
+        mirror.detach();
+        engine.known_certificates().detach_mirror();
+        engine.attach_leases().detach_mirror();
+    }
 }
 
 /// Builds the Connection's [`ConnectionContext`] and initial [`ConnectionState`],
@@ -1284,6 +1294,15 @@ impl Session<'_> {
                     && self.access.trace_mirror().is_some()
                 {
                     self.seed_cert_pins(&notification).await;
+                } else if notification.method() == crate::lease::ATTACH_LEASE_NOTIFICATION
+                    && self.access.trace_mirror().is_some()
+                {
+                    if let Some(params) = notification.params() {
+                        self.connection
+                            .engine
+                            .attach_leases()
+                            .receive_notice(params);
+                    }
                 } else {
                     self.notification(notification);
                 }

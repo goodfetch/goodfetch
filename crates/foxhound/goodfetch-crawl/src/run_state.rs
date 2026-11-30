@@ -89,7 +89,8 @@ mod tally;
 pub(crate) mod teacher;
 
 pub(crate) use asks::{
-    Asked, Asking, Escalated, Message, PartitionCommand, PermitAsk, Question, mailbox,
+    Asked, Asking, Escalated, Message, PartitionCommand, PermitAsk, Question, RawCdpAttachAsk,
+    mailbox,
 };
 pub(crate) use stored::{Opening, QueuedEnd, Ran, Stored, Unkeyed, Within};
 pub(crate) use tally::Tally;
@@ -399,6 +400,10 @@ pub(crate) struct RunState {
     /// Work items that already received one free sample-comparison
     /// re-admission after a transport refusal (#2419; ADR 0093; #1145).
     transport_refusals: BTreeSet<String>,
+    /// Handlers waiting for other work items on a reserved Session to finish
+    /// before their raw CDP attach (`page.lend()`) is granted (ADR 0003).
+    raw_cdp_waiters:
+        BTreeMap<goodfetch_protocol::page::SessionId, tokio::sync::oneshot::Sender<()>>,
 }
 
 /// A claim queued with the run-state writer: answers the IDs it did not
@@ -429,6 +434,7 @@ impl RunState {
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),
+            raw_cdp_waiters: BTreeMap::new(),
         }
     }
 
@@ -451,6 +457,57 @@ impl RunState {
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),
+            raw_cdp_waiters: BTreeMap::new(),
+        }
+    }
+
+    /// Handles one handler raw CDP attach reservation/grant/cancel/release
+    /// message against the Session pool (ADR 0003).
+    pub(crate) fn handle_raw_cdp_attach(&mut self, ask: RawCdpAttachAsk) {
+        match ask {
+            RawCdpAttachAsk::Reserve { session_id, answer } => {
+                let Some(serving) = self.pool.reserve_for_raw_cdp(&session_id) else {
+                    let _ = answer.send(Err(()));
+                    return;
+                };
+                if serving <= 1 {
+                    self.pool.grant_raw_cdp_attach(&session_id);
+                    let _ = answer.send(Ok(None));
+                } else {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    self.raw_cdp_waiters.insert(session_id, tx);
+                    let _ = answer.send(Ok(Some(rx)));
+                }
+            }
+            RawCdpAttachAsk::CancelWait { session_id } => {
+                self.raw_cdp_waiters.remove(&session_id);
+                self.pool.cancel_raw_cdp_reservation(&session_id);
+            }
+            RawCdpAttachAsk::Grant { session_id, answer } => {
+                self.raw_cdp_waiters.remove(&session_id);
+                self.pool.grant_raw_cdp_attach(&session_id);
+                let _ = answer.send(());
+            }
+            RawCdpAttachAsk::Release { session_id } => {
+                self.raw_cdp_waiters.remove(&session_id);
+                self.pool.finish_raw_cdp_attach(&session_id);
+            }
+        }
+    }
+
+    /// Wakes any raw CDP attach waiter whose Session now has at most its
+    /// requesting work item still active (ADR 0003).
+    pub(crate) fn notify_raw_cdp_waiters(&mut self) {
+        let ready: Vec<goodfetch_protocol::page::SessionId> = self
+            .raw_cdp_waiters
+            .keys()
+            .filter(|sid| self.pool.serving_count(sid) <= 1)
+            .cloned()
+            .collect();
+        for sid in ready {
+            if let Some(tx) = self.raw_cdp_waiters.remove(&sid) {
+                let _ = tx.send(());
+            }
         }
     }
 
@@ -778,6 +835,7 @@ impl RunState {
                         &escalated.settings,
                         escalated.now,
                     );
+                    self.notify_raw_cdp_waiters();
                 }
                 return None;
             }

@@ -52,6 +52,7 @@ use crate::events::Events;
 use crate::governor::Governor;
 use crate::home::Home;
 use crate::known_certificates::KnownCertificates;
+use crate::lease::AttachLeaseHost;
 use crate::ledger::Ledger;
 use crate::mask::Masks;
 use crate::metrics::Metrics;
@@ -603,6 +604,8 @@ pub(crate) struct Host {
     /// Whether a `SIGTERM` drain on this engine classifies as a Kubernetes
     /// `StatefulSet` scale-down removal rather than a restart (ADR 0055).
     pub(crate) sigterm_is_removal: bool,
+    /// Snapshot of the engine's injected environment map (ADR 0059).
+    pub(crate) environment: BTreeMap<OsString, OsString>,
     /// Contribution-registered peer-link extension handlers (ADR 0087).
     pub(crate) peer_extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
     /// Contribution-registered Daemon group membership hooks (ADR 0087).
@@ -634,6 +637,7 @@ pub(crate) struct Host {
 pub(crate) struct Stores {
     owner: Arc<TaskOwner>,
     known_certificates: KnownCertificates,
+    attach_leases: AttachLeaseHost,
     ledger: Ledger,
     run_index: RunIndex,
     saved_identities: SavedIdentityStore,
@@ -680,6 +684,7 @@ impl Stores {
         .watching(governor.sample(cache_folder), governor.storage());
         Self {
             known_certificates: KnownCertificates::of(home, vfs.clone(), Arc::clone(&connections)),
+            attach_leases: AttachLeaseHost::owned(owner.state_owner()),
             saved_identities: SavedIdentityStore::of(
                 home.saved_identities(version),
                 home.saved_identities_lock(version),
@@ -758,6 +763,7 @@ struct Held {
     metrics: Metrics,
     governor: Governor,
     sigterm_is_removal: bool,
+    environment: BTreeMap<OsString, OsString>,
     erasure: Mutex<Option<Arc<dyn ErasureBroadcaster>>>,
     has_group_router: AtomicBool,
     in_group: Arc<AtomicBool>,
@@ -822,6 +828,7 @@ impl EngineContext {
             metrics,
             governor,
             sigterm_is_removal,
+            environment,
             peer_extensions,
             group_membership_hooks,
             notifier,
@@ -856,6 +863,7 @@ impl EngineContext {
                 metrics,
                 governor,
                 sigterm_is_removal,
+                environment,
                 erasure: Mutex::owned(None, engine_owner.clone()),
                 has_group_router: AtomicBool::new(false),
                 in_group: Arc::new(AtomicBool::new(false)),
@@ -965,6 +973,11 @@ impl EngineContext {
     /// The user's known-certificates store (ADR 0042).
     pub fn known_certificates(&self) -> &KnownCertificates {
         &self.stores.known_certificates
+    }
+
+    /// Browser-host-side bridge for lease-bound raw CDP attaches (ADR 0003).
+    pub fn attach_leases(&self) -> &AttachLeaseHost {
+        &self.stores.attach_leases
     }
 
     /// The user's Usage ledger (ADR 0041).
@@ -1277,6 +1290,11 @@ impl EngineContext {
     /// `StatefulSet` scale-down removal rather than a restart (ADR 0055).
     pub(crate) fn sigterm_is_removal(&self) -> bool {
         self.held.sigterm_is_removal
+    }
+
+    /// The engine's injected environment map (ADR 0059).
+    pub(crate) fn environment(&self) -> &BTreeMap<OsString, OsString> {
+        &self.held.environment
     }
 
     /// Fast lock-free check for whether this engine is currently routing calls

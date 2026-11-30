@@ -32,7 +32,9 @@
 //! membership operations, and group error/constant declarations from ADR 0055.
 
 mod audit;
+mod backup;
 mod control_state;
+mod kubernetes;
 mod limits;
 mod routing;
 
@@ -40,10 +42,29 @@ use std::fmt;
 use std::time::SystemTime;
 
 pub use audit::{GROUP_AUDIT_APPEND, PeerAuditAppendParams, PeerAuditAppendResult, PeerAuditEntry};
+pub use backup::{
+    BackupAuditHead, BackupAuthority, BackupMemberWatermark, BackupPendingErasure,
+    BackupReportedUsage, BackupRunLimit, BackupSavedIdentity, BackupSlice, BackupSliceState,
+    BackupUsageLedger, FORMER_LEAD_RUNNING, GROUP_BACKUP, GROUP_BACKUP_ANNOUNCED,
+    GROUP_BACKUP_DESTINATION, GROUP_BACKUP_INTERVAL, GROUP_BACKUP_VERSION, GROUP_DEMOTE,
+    GROUP_LEAD_INFO, GROUP_MEMBER_RE_REPORT, GROUP_PROMOTE, GROUP_PROMOTION_NOTIFY,
+    GROUP_RE_REPORTING, GroupBackupDocument, GroupBackupParams, GroupBackupTaken,
+    GroupDemoteParams, GroupDemoted, GroupPromoteParams, GroupPromoted, JournaledUsageReport,
+    MEMBERSHIP_CHANGE_BLOCKED, PeerBackupAnnouncedParams, PeerBackupAnnouncedResult,
+    PeerLeadInfoParams, PeerLeadInfoResult, PeerMemberReReportParams, PeerMemberReReportResult,
+    PeerPromotionNotifyParams, PeerPromotionNotifyResult, RetainedChargeReport,
+    RetainedSliceReport, SavedIdentityWritebackReport,
+};
 pub use control_state::{
     CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, ControlStateMode, ControlStateSnapshot,
     PeerControlStatePushParams, PeerControlStatePushResult, PeerControlStateSyncParams,
     PeerControlStateSyncResult, StoredReplicatedStore,
+};
+pub use kubernetes::{
+    GROUP_KUBERNETES_API_URL, GROUP_KUBERNETES_CA_PATH, GROUP_KUBERNETES_JOIN_TOKEN_PATH,
+    GROUP_KUBERNETES_LEASE_PERIOD, GROUP_KUBERNETES_NAMESPACE, GROUP_KUBERNETES_POD_NAME,
+    GROUP_KUBERNETES_STATEFULSET, GROUP_KUBERNETES_TOKEN_PATH, KUBERNETES_JOIN_AUDIENCE,
+    KUBERNETES_LEAD_ANNOTATION, KUBERNETES_LEAD_ENV,
 };
 pub use limits::{
     ErasureTarget, GROUP_ERASURE, GROUP_ERASURE_SYNC, GROUP_LEAD_REACHABILITY_CHANGED,
@@ -215,9 +236,16 @@ pub struct PeerJoinParams {
     /// Its Product version.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub product_version: ProductVersion,
-    /// The join token `group token` minted.
+    /// The join token `group token` minted; omitted when joining with a
+    /// projected Kubernetes `ServiceAccount` token (`kubernetes_token`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub token: DaemonToken,
+    pub token: Option<DaemonToken>,
+    /// Projected Kubernetes `ServiceAccount` token of audience `goodfetch-group`
+    /// verified by the Lead Daemon through `TokenReview` (ADR 0055).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub kubernetes_token: Option<DaemonToken>,
     /// The Group member name it takes: one lowercase DNS label.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub name: String,
@@ -757,9 +785,17 @@ pub struct GroupJoinParams {
     /// The `host:port` of the Lead Daemon's peer listener.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub lead: String,
-    /// The join token `group token` minted on the Lead Daemon.
+    /// The join token `group token` minted on the Lead Daemon; omitted on
+    /// Kubernetes when joining with a projected `ServiceAccount` token
+    /// (`kubernetes_token_file` or `group.kubernetes.join_token_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub token: DaemonToken,
+    pub token: Option<DaemonToken>,
+    /// Path to a projected Kubernetes `ServiceAccount` token file with audience
+    /// `goodfetch-group` (ADR 0055); used when `token` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub kubernetes_token_file: Option<String>,
     /// The SHA-256 of the group's certificate authority's public key, as
     /// `group token` answered it: `sha256/` and its standard base64.
     #[schemars(extend("arrived_in" = "0.1"))]
@@ -1000,6 +1036,9 @@ pub const ENTRIES: Entries = Entries {
         GROUP_LEAVE,
         GROUP_REVOKE,
         GROUP_LEAD,
+        GROUP_BACKUP,
+        GROUP_PROMOTE,
+        GROUP_DEMOTE,
     ],
     events: &[GROUP_LEAD_REACHABILITY_CHANGED],
     handler_requests: &[],
@@ -1018,10 +1057,24 @@ pub const ENTRIES: Entries = Entries {
         LEAD_UNCONFIRMED,
         GROUP_POLITENESS_UNSHARED,
         RUN_MOVED,
+        FORMER_LEAD_RUNNING,
+        GROUP_RE_REPORTING,
+        MEMBERSHIP_CHANGE_BLOCKED,
     ],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[],
+    settings: &[
+        GROUP_BACKUP_DESTINATION,
+        GROUP_BACKUP_INTERVAL,
+        GROUP_KUBERNETES_API_URL,
+        GROUP_KUBERNETES_NAMESPACE,
+        GROUP_KUBERNETES_STATEFULSET,
+        GROUP_KUBERNETES_POD_NAME,
+        GROUP_KUBERNETES_TOKEN_PATH,
+        GROUP_KUBERNETES_CA_PATH,
+        GROUP_KUBERNETES_JOIN_TOKEN_PATH,
+        GROUP_KUBERNETES_LEASE_PERIOD,
+    ],
     hook_stages: &[],
     shared_type_values: &[],
 };

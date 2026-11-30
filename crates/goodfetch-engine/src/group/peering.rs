@@ -18,7 +18,7 @@
 //! and peer links) kept together so every peer link shares one TLS acceptor,
 //! lead-epoch gate, and refusal path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,16 +26,18 @@ use data_encoding::BASE64;
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::catalog::{Product, ProtocolVersion};
 use goodfetch_protocol::group::{
-    CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, GROUP_AUDIT_APPEND, GROUP_ERASURE, GROUP_ERASURE_SYNC,
-    GROUP_EVENTS_SUBSCRIBE, GROUP_HEADROOM_REPORT, GROUP_LEDGER, GROUP_LIVE_VIEW_MINT,
-    GROUP_LIVE_VIEW_RELAY, GROUP_MEMBER_EXISTS, GROUP_MEMBERS_ELIGIBLE, GROUP_PEER_EXTENSION,
-    GROUP_RPC_FORWARD, GROUP_RUN_HANDOFF, GROUP_RUN_INDEX_LIST_ASSIGNED, GROUP_RUN_INDEX_LOOKUP,
-    GROUP_RUN_PLACE, GROUP_TOKEN_CHECK, HELLO, JOIN, JOIN_TOKEN_REFUSED, LEAVE, LeadEpoch,
-    PEER_PROTOCOL_VERSION, PeerAuditAppendParams, PeerControlStatePushParams,
-    PeerControlStateSyncParams, PeerErasureParams, PeerErasureSyncParams,
-    PeerEventsSubscribeParams, PeerExtensionParams, PeerHeadroomReportParams, PeerJoinParams,
-    PeerJoinResult, PeerLeaveParams, PeerLedgerParams, PeerLiveViewMintParams,
-    PeerLiveViewRelayParams, PeerMembersEligibleParams, PeerRenewParams, PeerRpcForwardParams,
+    CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, GROUP_AUDIT_APPEND, GROUP_BACKUP_ANNOUNCED,
+    GROUP_ERASURE, GROUP_ERASURE_SYNC, GROUP_EVENTS_SUBSCRIBE, GROUP_HEADROOM_REPORT,
+    GROUP_LEAD_INFO, GROUP_LEDGER, GROUP_LIVE_VIEW_MINT, GROUP_LIVE_VIEW_RELAY,
+    GROUP_MEMBER_EXISTS, GROUP_MEMBER_RE_REPORT, GROUP_MEMBERS_ELIGIBLE, GROUP_PEER_EXTENSION,
+    GROUP_PROMOTION_NOTIFY, GROUP_RPC_FORWARD, GROUP_RUN_HANDOFF, GROUP_RUN_INDEX_LIST_ASSIGNED,
+    GROUP_RUN_INDEX_LOOKUP, GROUP_RUN_PLACE, GROUP_TOKEN_CHECK, HELLO, JOIN, JOIN_TOKEN_REFUSED,
+    LEAVE, LeadEpoch, PEER_PROTOCOL_VERSION, PeerAuditAppendParams, PeerBackupAnnouncedParams,
+    PeerControlStatePushParams, PeerControlStateSyncParams, PeerErasureParams,
+    PeerErasureSyncParams, PeerEventsSubscribeParams, PeerExtensionParams,
+    PeerHeadroomReportParams, PeerJoinParams, PeerJoinResult, PeerLeadInfoParams, PeerLeaveParams,
+    PeerLedgerParams, PeerLiveViewMintParams, PeerLiveViewRelayParams, PeerMemberReReportParams,
+    PeerMembersEligibleParams, PeerPromotionNotifyParams, PeerRenewParams, PeerRpcForwardParams,
     PeerRunHandoffParams, PeerRunIndexListAssignedParams, PeerRunIndexLookupParams,
     PeerRunIndexReportParams, PeerRunPlaceParams, PeerTokenCheckParams, RENEW, RUN_INDEX_REPORT,
 };
@@ -49,7 +51,9 @@ use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
-use super::errors::{internal, lead_unconfirmed, not_lead, store_failed};
+use super::errors::{
+    internal, lead_unconfirmed, membership_change_blocked, not_lead, store_failed,
+};
 use super::identity::KeptIdentity;
 use super::leadership::{ExchangeOutcome, LeadRefusal, LeadSnapshot, Leadership};
 use super::store::{self, Admission, Certified, Joining};
@@ -190,6 +194,12 @@ pub(super) struct Peering {
     epochs: AsyncMutex<LeadEpochs>,
     /// Lead Daemon confirmation and fencing state (ADR 0055).
     leadership: Mutex<Leadership>,
+    /// Monotonic deadline until which a Kubernetes Lead Daemon's `StatefulSet`
+    /// confirmation lease remains valid (`None` in VM mode or once self-fenced).
+    k8s_lease_deadline: Mutex<Option<tokio::time::Instant>>,
+    /// Re-reporting gate blocking Slice grants after promotion until Group
+    /// members have re-reported their kept state (ADR 0055).
+    re_reporting: backup::ReReportingGate,
     /// Replicated read-mostly control-state snapshots and versions (ADR 0055).
     control_state: AsyncMutex<ReplicatedState>,
     /// Wakes the Lead Daemon's control-state replicator on new writes or joins.
@@ -212,6 +222,19 @@ pub(super) struct Peering {
     /// Active authenticated peer links by ID, so revoking a Group member
     /// immediately closes its existing open link(s) (ADR 0055, issue 670).
     active_links: Mutex<ActiveLinks>,
+    /// Serializes `TakeSlice` / `GiveBack` member RPCs so member-assigned
+    /// ledger sequences commit on the Lead Daemon in strict monotonic order
+    /// (ADR 0055).
+    ledger_mutation_lock: AsyncMutex<()>,
+    /// Serializes saved-identity write-backs so member-assigned writeback
+    /// sequences commit on the Lead Daemon in strict monotonic order.
+    writeback_lock: AsyncMutex<()>,
+    /// Parent `daemon group` task starter, set at `peering::start_with_mode` so
+    /// in-place demotion can swap role tasks without stopping the peer link.
+    group_owner: std::sync::OnceLock<crate::tasks::TaskStarter>,
+    /// Child task owner holding role-specific background tasks (lead tasks vs
+    /// member tasks), swapped atomically on in-place demotion (ADR 0055).
+    role_tasks: Mutex<Option<TaskOwner>>,
     /// Engine services (settings, Run index, endpoint refusals, ledger, cache).
     services: PeerServices,
     /// Weak self-handle set once at `peering::start` so membership hooks can
@@ -349,12 +372,45 @@ pub(super) async fn start(
     lead_epoch: LeadEpoch,
     members: Vec<String>,
 ) -> Result<(), PeerTlsError> {
-    let peering = Arc::new(Peering::new(
+    start_with_mode(
+        engine,
+        identity,
+        store,
+        listener,
+        kept,
+        lead_epoch,
+        members,
+        false,
+        BTreeSet::new(),
+    )
+    .await
+}
+
+/// Starts the peer listener with explicit promotion mode and expected
+/// re-reporting members (ADR 0055).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "peer listener startup takes identity, store, listener, epoch, member roster, and promotion gate"
+)]
+pub(super) async fn start_with_mode(
+    engine: &EngineContext,
+    identity: Identity,
+    store: UserStore,
+    listener: PeerListener,
+    kept: &KeptIdentity,
+    lead_epoch: LeadEpoch,
+    members: Vec<String>,
+    promoted: bool,
+    expected_re_report: BTreeSet<String>,
+) -> Result<(), PeerTlsError> {
+    let peering = Arc::new(Peering::new_with_mode(
         identity,
         store,
         kept,
         lead_epoch,
         members,
+        promoted,
+        expected_re_report,
         engine.clock(),
         peer_services_from_engine(engine),
     )?);
@@ -364,14 +420,12 @@ pub(super) async fn start(
     engine
         .ledger()
         .set_own_redirect_member(Some(kept.name.clone()));
-    if !kept.is_lead() {
-        engine
-            .ledger()
-            .set_authority(Some(Arc::new(limits::GroupMemberLedger::new(
-                Arc::clone(&peering),
-                tokio::runtime::Handle::current(),
-            ))));
-    }
+    engine
+        .ledger()
+        .set_authority(Some(Arc::new(limits::GroupMemberLedger::new(
+            Arc::clone(&peering),
+            tokio::runtime::Handle::current(),
+        ))));
     engine.set_erasure_broadcaster(Some(Arc::new(erasure::GroupErasureBroadcaster::new(
         Arc::clone(&peering),
     ))));
@@ -411,44 +465,68 @@ pub(super) async fn start(
         Arc::clone(&peering),
         group.part("headroom push"),
     ));
-    if peering.is_unconfirmed() {
-        group.spawn(confirmation::confirm_majority(
+    let k8s_lead = kept.is_lead() && peering.kubernetes_client().await.is_some();
+    if k8s_lead {
+        let _ = peering.confirm_kubernetes_once().await;
+    }
+    let _ = peering.group_owner.set(group.clone());
+    let role_tasks = group.part("role tasks");
+    if k8s_lead {
+        role_tasks.spawn(confirmation::confirm_kubernetes(
             Arc::clone(&peering),
-            group.part("lead confirmation"),
+            role_tasks.part("kubernetes lead lease"),
+        ));
+    } else if peering.is_unconfirmed() || peering.needs_previous_majority() {
+        role_tasks.spawn(confirmation::confirm_majority(
+            Arc::clone(&peering),
+            role_tasks.part("lead confirmation"),
         ));
     }
     if kept.is_lead() {
-        group.spawn(control_state::replicate_control_state(
+        role_tasks.spawn(control_state::replicate_control_state(
             Arc::clone(&peering),
-            group.part("control state replication"),
+            role_tasks.part("control state replication"),
         ));
-        group.spawn(erasure::retry_pending_erasures(
+        role_tasks.spawn(erasure::retry_pending_erasures(
             Arc::clone(&peering),
-            group.part("group erasure retries"),
+            role_tasks.part("group erasure retries"),
+        ));
+        role_tasks.spawn(backup::backup_periodically(
+            Arc::clone(&peering),
+            role_tasks.part("group backups"),
         ));
     } else {
-        group.spawn(run_index::feed_run_index(
-            Arc::clone(&peering),
-            group.part("run index feed"),
-        ));
-        group.spawn(audit::feed_audit_log(
-            Arc::clone(&peering),
-            group.part("audit log feed"),
-        ));
-        group.spawn(control_state::sync_control_state(
-            Arc::clone(&peering),
-            group.part("control state sync"),
-        ));
-        if let Some(hold) = erasure_sync_hold {
-            group.spawn(erasure::sync_pending_erasures(
-                Arc::clone(&peering),
-                hold,
-                group.part("group erasure sync"),
-            ));
-        }
+        spawn_member_role_tasks(&peering, &role_tasks, erasure_sync_hold);
     }
+    *peering.role_tasks.lock() = Some(role_tasks);
     engine.hold_peer_link(group, peering);
     Ok(())
+}
+
+fn spawn_member_role_tasks(
+    peering: &Arc<Peering>,
+    role_tasks: &TaskOwner,
+    erasure_sync_hold: Option<crate::response_cache::ErasureSyncHold>,
+) {
+    role_tasks.spawn(run_index::feed_run_index(
+        Arc::clone(peering),
+        role_tasks.part("run index feed"),
+    ));
+    role_tasks.spawn(audit::feed_audit_log(
+        Arc::clone(peering),
+        role_tasks.part("audit log feed"),
+    ));
+    role_tasks.spawn(control_state::sync_control_state(
+        Arc::clone(peering),
+        role_tasks.part("control state sync"),
+    ));
+    if let Some(hold) = erasure_sync_hold {
+        role_tasks.spawn(erasure::sync_pending_erasures(
+            Arc::clone(peering),
+            hold,
+            role_tasks.part("group erasure sync"),
+        ));
+    }
 }
 
 /// The running peer link state on `engine`, if this Daemon is currently in a
@@ -838,11 +916,74 @@ impl Peering {
     }
 
     pub(super) async fn handoff_after_drain(&self, deadline: tokio::time::Instant) {
-        if self.services.sigterm_is_removal {
+        let is_removal = if let Some(k8s) = self.kubernetes_client().await {
+            match k8s.read_statefulset().await {
+                Ok(state) => {
+                    let ordinal = crate::group::drain::pod_ordinal(&k8s.config().pod_name);
+                    crate::group::drain::classify_drain(false, ordinal, Some(state.replicas))
+                        == crate::group::drain::DrainMode::Removal
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "could not read Kubernetes StatefulSet on drain; falling back to environment classification"
+                    );
+                    self.services.sigterm_is_removal
+                }
+            }
+        } else {
+            self.services.sigterm_is_removal
+        };
+        if is_removal {
             let _ = self.handoff_local_runs(deadline).await;
         }
     }
 
+    /// Resolves a Kubernetes API client when `group.kubernetes.statefulset` is
+    /// configured on this engine (ADR 0055, issue 247).
+    pub(super) async fn kubernetes_client(
+        &self,
+    ) -> Option<crate::group::kubernetes::KubernetesClient> {
+        let engine = self.services.engine.as_ref()?;
+        let settings = self.services.settings.as_ref()?;
+        let snapshot = settings.snapshot().await;
+        let resolved = snapshot.resolved().ok()?;
+        let config = crate::group::kubernetes::KubernetesConfig::from_settings(
+            resolved,
+            engine.environment(),
+            &self.name,
+        )?;
+        Some(crate::group::kubernetes::KubernetesClient::new(
+            config,
+            self.clock,
+            engine.owner().blocking_threads(),
+        ))
+    }
+
+    /// Synchronously enforces the Kubernetes `StatefulSet` lease deadline so a
+    /// cut-off Lead Daemon stops acting immediately when its lease expires even
+    /// between background renewal ticks (ADR 0055).
+    fn enforce_kubernetes_lease(&self) {
+        let expired = {
+            let mut guard = self.k8s_lease_deadline.lock();
+            if let Some(deadline) = *guard
+                && self.clock.now() >= deadline
+            {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if expired {
+            let _ = self
+                .leadership
+                .lock()
+                .self_fence("Kubernetes StatefulSet lease period expired");
+        }
+    }
+
+    /// Checks whether this Daemon is currently in a group as its Lead Daemon.
     pub(super) async fn is_lead_member(&self) -> Result<bool, CallError> {
         let Some((kept, _)) = store::identity(&self.store)
             .await
@@ -886,6 +1027,7 @@ impl Peering {
     ///
     /// [`PeerTlsError`] when the kept certificate, key or authority is
     /// unusable.
+    #[cfg(test)]
     fn new(
         identity: Identity,
         store: UserStore,
@@ -895,8 +1037,40 @@ impl Peering {
         clock: Clock,
         services: PeerServices,
     ) -> Result<Self, PeerTlsError> {
+        Self::new_with_mode(
+            identity,
+            store,
+            kept,
+            lead_epoch,
+            members,
+            false,
+            BTreeSet::new(),
+            clock,
+            services,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Peering construction binds identity, store, epoch, member roster, promotion state, and services"
+    )]
+    fn new_with_mode(
+        identity: Identity,
+        store: UserStore,
+        kept: &KeptIdentity,
+        lead_epoch: LeadEpoch,
+        members: Vec<String>,
+        promoted: bool,
+        expected_re_report: BTreeSet<String>,
+        clock: Clock,
+        services: PeerServices,
+    ) -> Result<Self, PeerTlsError> {
         let leadership = if kept.is_lead() {
-            Leadership::starting(&kept.name, lead_epoch, members)
+            if promoted {
+                Leadership::promoted(&kept.name, lead_epoch, members)
+            } else {
+                Leadership::starting(&kept.name, lead_epoch, members)
+            }
         } else {
             Leadership::not_lead(&kept.name)
         };
@@ -909,6 +1083,8 @@ impl Peering {
             clock,
             epochs: AsyncMutex::new(LeadEpochs::for_member(kept.name.clone(), lead_epoch)),
             leadership: Mutex::new(leadership),
+            k8s_lease_deadline: Mutex::new(None),
+            re_reporting: backup::ReReportingGate::expecting(expected_re_report),
             control_state: AsyncMutex::new(control_state),
             control_wake: Arc::new(tokio::sync::Notify::new()),
             lead_reachability: limits::LeadReachability::default(),
@@ -922,9 +1098,51 @@ impl Peering {
                 || Mutex::new(ActiveLinks::default()),
                 |owner| Mutex::owned(ActiveLinks::default(), owner.state_owner()),
             ),
+            ledger_mutation_lock: AsyncMutex::new(()),
+            writeback_lock: AsyncMutex::new(()),
+            group_owner: std::sync::OnceLock::new(),
+            role_tasks: Mutex::new(None),
             services,
             self_peer: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Stops Lead Daemon background tasks (`replicate_control_state`,
+    /// `retry_pending_erasures`, `backup_periodically`, confirmation loops)
+    /// and starts ordinary Group member background tasks (`feed_run_index`,
+    /// `feed_audit_log`, `sync_control_state`, and `sync_pending_erasures` if
+    /// needed) under the parent `daemon group` owner without tearing down the
+    /// live peer listener (ADR 0055).
+    pub(super) async fn swap_to_member_tasks(&self) {
+        let Some(group) = self.group_owner.get().cloned() else {
+            return;
+        };
+        let Some(peering) = self.self_peer.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let old = self.role_tasks.lock().take();
+        if let Some(old_tasks) = old {
+            old_tasks.token().cancel();
+            group.spawn(async move {
+                old_tasks.stop().await;
+            });
+        }
+        let erasure_sync_hold = if let Err(error) = peering.sync_pending_erasures_once().await {
+            tracing::warn!(
+                %error,
+                "post-demotion group erasure sync deferred; retrying in background"
+            );
+            peering
+                .services
+                .engine
+                .as_ref()
+                .map(|engine| engine.response_cache().hold_reads_until_erasure_sync())
+        } else {
+            None
+        };
+        let member_tasks = group.part("role tasks");
+        spawn_member_role_tasks(&peering, &member_tasks, erasure_sync_hold);
+        *self.role_tasks.lock() = Some(member_tasks);
     }
 
     /// This Group member's name.
@@ -935,6 +1153,12 @@ impl Peering {
     /// Whether this Lead Daemon is still waiting for majority confirmation.
     pub(super) fn is_unconfirmed(&self) -> bool {
         self.leadership.lock().is_unconfirmed()
+    }
+
+    /// Whether this promoted Lead Daemon still needs a majority of its previous
+    /// membership to record its lead epoch before changing membership.
+    pub(super) fn needs_previous_majority(&self) -> bool {
+        self.leadership.lock().needs_previous_majority()
     }
 
     /// Last-known Group members that have not yet confirmed this Lead Daemon.
@@ -960,7 +1184,19 @@ impl Peering {
 
     /// Requires that this Daemon is a confirmed Lead Daemon before acting.
     pub(super) fn require_confirmed_lead(&self) -> Result<LeadEpoch, CallError> {
+        self.enforce_kubernetes_lease();
         self.leadership.lock().can_act().map_err(lead_refusal)
+    }
+
+    /// Requires that this Daemon is a confirmed Lead Daemon AND (when promoted)
+    /// that a strict majority of the previous membership has recorded its lead
+    /// epoch before changing group membership (ADR 0055).
+    pub(super) fn require_membership_change_allowed(&self) -> Result<LeadEpoch, CallError> {
+        self.enforce_kubernetes_lease();
+        self.leadership
+            .lock()
+            .can_change_membership()
+            .map_err(lead_refusal)
     }
 
     /// Confirms this Lead Daemon by hand (`group lead --confirm`).
@@ -973,6 +1209,7 @@ impl Peering {
 
     /// Current Lead Daemon confirmation status (`group lead`).
     pub(super) fn lead_status(&self) -> Result<LeadSnapshot, CallError> {
+        self.enforce_kubernetes_lease();
         self.leadership.lock().status().map_err(lead_refusal)
     }
 
@@ -1347,6 +1584,16 @@ impl Peering {
                 Some(self.members_eligible(presented, *request).await)
             }
             Opening::PeerExtension(request) => Some(self.peer_extension(presented, *request).await),
+            Opening::BackupAnnounced(request) => {
+                Some(self.backup_announced_request(presented, *request).await)
+            }
+            Opening::PromotionNotify(request) => {
+                Some(self.promotion_notify_request(presented, *request).await)
+            }
+            Opening::MemberReReport(request) => {
+                Some(self.member_re_report_request(presented, *request).await)
+            }
+            Opening::LeadInfo(request) => Some(self.lead_info_request(presented, *request).await),
             Opening::Refused(reply) => Some(reply),
             Opening::Other(first) => {
                 self.member(stream, lines, first).await;
@@ -1459,7 +1706,7 @@ impl Peering {
         params: PeerJoinParams,
         revocations: &CertificateRevocationListDer<'_>,
     ) -> Result<PeerJoinResult, CallError> {
-        let lead_epoch = self.require_confirmed_lead()?;
+        let lead_epoch = self.require_membership_change_allowed()?;
         if let Some(settings) = &self.services.settings {
             politeness::check_politeness_for_group(settings).await?;
         }
@@ -1478,10 +1725,33 @@ impl Peering {
             peer_address: params.peer_address,
             certificate: Certified::from(&signed),
         };
-        match store::admit(&self.store, params.token.expose(), joining, now)
-            .await
-            .map_err(|error| store_failed(&error))?
-        {
+        let admission = if let Some(k8s_token) = params.kubernetes_token {
+            let Some(k8s) = self.kubernetes_client().await else {
+                return Err(CallError::new(
+                    &JOIN_TOKEN_REFUSED,
+                    "The Lead Daemon is not configured for Kubernetes TokenReview joins (`group.kubernetes.statefulset` is unset).",
+                    &(),
+                ));
+            };
+            let projected = secrecy::SecretString::from(k8s_token.expose().to_owned());
+            k8s.verify_pod_join(&projected, name.as_str())
+                .await
+                .map_err(|error| CallError::new(&JOIN_TOKEN_REFUSED, error.to_string(), &()))?;
+            store::admit_kubernetes(&self.store, joining, now)
+                .await
+                .map_err(|error| store_failed(&error))?
+        } else if let Some(token) = params.token {
+            store::admit(&self.store, token.expose(), joining, now)
+                .await
+                .map_err(|error| store_failed(&error))?
+        } else {
+            return Err(CallError::new(
+                &JOIN_TOKEN_REFUSED,
+                "Neither a join token nor a projected Kubernetes ServiceAccount token was provided.",
+                &(),
+            ));
+        };
+        match admission {
             Admission::Admitted => {
                 self.on_member_added(name.as_str().to_owned());
                 self.notify_member_added(name.as_str().to_owned(), joined_peer_address);
@@ -1618,6 +1888,14 @@ enum Opening {
     MembersEligible(Box<Asked<PeerMembersEligibleParams>>),
     /// A `group.peer.extension` call, likewise.
     PeerExtension(Box<Asked<PeerExtensionParams>>),
+    /// A `group.backup.announced` watermark announcement from the Lead Daemon.
+    BackupAnnounced(Box<Asked<PeerBackupAnnouncedParams>>),
+    /// A `group.promotion.notify` notification from a promoted Lead Daemon.
+    PromotionNotify(Box<Asked<PeerPromotionNotifyParams>>),
+    /// A `group.member.re_report` re-report from a Group member after promotion.
+    MemberReReport(Box<Asked<PeerMemberReReportParams>>),
+    /// A `group.lead.info` probe of this Group member's lead role and pointer.
+    LeadInfo(Box<Asked<PeerLeadInfoParams>>),
     /// The line refusing either.
     Refused(Vec<u8>),
     /// Another message, which opens a [`PeerLink`].
@@ -1734,6 +2012,26 @@ fn opening_routing(identity: &Identity, id: RequestId, call: Call, line: Vec<u8>
             (params.product, params.protocol_version)
         })
         .map(|req| Opening::PeerExtension(Box::new(req))),
+        GROUP_BACKUP_ANNOUNCED => {
+            asked(identity, id, call, |params: &PeerBackupAnnouncedParams| {
+                (params.product, params.protocol_version)
+            })
+            .map(|req| Opening::BackupAnnounced(Box::new(req)))
+        }
+        GROUP_PROMOTION_NOTIFY => {
+            asked(identity, id, call, |params: &PeerPromotionNotifyParams| {
+                (params.product, params.protocol_version)
+            })
+            .map(|req| Opening::PromotionNotify(Box::new(req)))
+        }
+        GROUP_MEMBER_RE_REPORT => asked(identity, id, call, |params: &PeerMemberReReportParams| {
+            (params.product, params.protocol_version)
+        })
+        .map(|req| Opening::MemberReReport(Box::new(req))),
+        GROUP_LEAD_INFO => asked(identity, id, call, |params: &PeerLeadInfoParams| {
+            (params.product, params.protocol_version)
+        })
+        .map(|req| Opening::LeadInfo(Box::new(req))),
         _ => return Opening::Other(Frame::Line(line)),
     };
     read.unwrap_or_else(Opening::Refused)
@@ -1847,10 +2145,16 @@ fn lead_refusal(refusal: LeadRefusal) -> CallError {
             total_members,
         } => lead_unconfirmed(lead_epoch, confirmed_by, total_members),
         LeadRefusal::Fenced(details) => stale(&details),
+        LeadRefusal::MembershipBlocked {
+            lead_epoch,
+            recorded_by,
+            previous_total,
+        } => membership_change_blocked(lead_epoch, recorded_by, previous_total),
     }
 }
 
 mod audit;
+mod backup;
 mod confirmation;
 mod control_state;
 mod erasure;
@@ -1858,6 +2162,7 @@ mod handoff;
 mod leaving;
 mod limits;
 mod politeness;
+mod promote;
 mod renewal;
 mod routing;
 mod run_index;
@@ -1867,6 +2172,7 @@ pub(in crate::group) use handoff::RemovalSummary;
 pub use handoff::{AdoptedSummary, adopt_runs, adopt_runs_with_hooks};
 pub(super) use leaving::ask_to_leave;
 pub use limits::{TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache};
+pub(in crate::group) use promote::{demote_lead, promote_from_backup};
 pub use run_index::reindex_to_lead;
 pub(super) use wire::{Asking, ask_to_join};
 #[cfg(test)]

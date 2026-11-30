@@ -671,3 +671,143 @@ fn a_rolling_upgrade_preserves_every_record_within_the_sinks_guarantee_class() {
         .collect();
     assert_eq!(landed, expected);
 }
+
+/// Rolling-upgrade test for Group backups (ADRs 0055 and 0066, issue 246):
+/// a Group backup written by an older minor's Lead Daemon is restored when a
+/// current-version Group member promotes from it.
+///
+/// Covers: story:3-113
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end rolling-upgrade test driving older Lead Daemon backup and current-minor promotion"
+)]
+fn promotion_from_a_group_backup_written_by_an_older_collie_restores_group_state() {
+    const GROUP_KEK_ENV: &str = "ROLLING_GROUP_KEK";
+    const GROUP_KEK_VALUE: &str = "rolling-group-backup-kek-for-test-only-not-a-secret";
+
+    let older = Older::collie();
+    let current = tools().unwrap().path(Tool::Collie).unwrap().to_path_buf();
+    let lead = TestEnv::new();
+    let member = TestEnv::new();
+
+    for (env, is_lead) in [(&lead, true), (&member, false)] {
+        let layout = HomeLayout::of(env.home());
+        std::fs::create_dir_all(layout.per_major()).unwrap();
+        env.user_configuration(&format!(
+            "daemon.idle_timeout = 60000\nrun_state.key_reference = \"env:{GROUP_KEK_ENV}\"\n"
+        ));
+        if is_lead {
+            std::fs::write(
+                layout.operator_policy(),
+                format!(
+                    "version = \"0.1\"\n\n[settings.politeness]\nsharing = \"per_daemon\"\n\n[settings.run_state]\nkey_reference = \"env:{GROUP_KEK_ENV}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    let run_with = |exe: &Path, env: &TestEnv, args: &[&str]| -> Value {
+        let out = cli(env, exe)
+            .env(GROUP_KEK_ENV, GROUP_KEK_VALUE)
+            .args(args)
+            .arg("--json")
+            .run()
+            .unwrap();
+        assert_eq!(out.exit, Some(0), "{out:?}");
+        answered(&out)
+    };
+
+    let initialized = run_with(
+        &older.executable,
+        &lead,
+        &[
+            "group",
+            "init",
+            "--name",
+            "lead",
+            "--peer-address",
+            "127.0.0.1:0",
+        ],
+    );
+    let lead_peer = initialized["peer_address"].as_str().unwrap().to_owned();
+    let auth_key = initialized["authority_key"].as_str().unwrap().to_owned();
+
+    let token = run_with(&older.executable, &lead, &["group", "token"]);
+    let _joined = run_with(
+        &current,
+        &member,
+        &[
+            "group",
+            "join",
+            "--lead",
+            &lead_peer,
+            "--token",
+            token["token"].as_str().unwrap(),
+            "--authority-key",
+            &auth_key,
+            "--name",
+            "member-new",
+            "--peer-address",
+            "127.0.0.1:0",
+        ],
+    );
+
+    let _limit = run_with(
+        &older.executable,
+        &lead,
+        &[
+            "usage",
+            "set",
+            "--scope",
+            "daemon",
+            "--usage-kind",
+            "requests",
+            "--amount",
+            "777",
+        ],
+    );
+
+    let backup_path = lead.folder().join("older-minor-backup.json");
+    let backed = run_with(
+        &older.executable,
+        &lead,
+        &[
+            "group",
+            "backup",
+            "--destination",
+            backup_path.to_str().unwrap(),
+        ],
+    );
+    let backup_location = backed["location"].as_str().unwrap().to_owned();
+    assert!(Path::new(&backup_location).is_file(), "{backed}");
+
+    // Stop the older Lead Daemon before promoting the current-version member.
+    let _ = run_with(&older.executable, &lead, &["daemon", "stop"]);
+
+    let promoted = run_with(
+        &current,
+        &member,
+        &[
+            "group",
+            "promote",
+            "--from-backup",
+            &backup_location,
+            "--former-lead-stopped",
+            "--confirm",
+        ],
+    );
+    assert_eq!(promoted["name"], json!("member-new"), "{promoted}");
+    assert_eq!(promoted["lead_epoch"], json!(2), "{promoted}");
+
+    let limits = run_with(&current, &member, &["usage", "list"]);
+    assert!(
+        limits["limits"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["limit"]["amount"] == json!(777))),
+        "promoted member must preserve Limit from older-minor backup: {limits}"
+    );
+
+    let _ = run_with(&current, &member, &["daemon", "stop"]);
+}

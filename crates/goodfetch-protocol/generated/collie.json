@@ -643,6 +643,88 @@
       "const": true,
       "description": "The format, with its default options."
     },
+    "AttachCutReason": {
+      "description": "Why a raw CDP attach (`page.lend()`) ended or was cut (ADR 0003).",
+      "oneOf": [
+        {
+          "const": "lease_lost",
+          "description": "The work item's lease ran out before its attempt ended.",
+          "type": "string"
+        },
+        {
+          "const": "lease_released",
+          "description": "The work item's attempt ended and released its lease.",
+          "type": "string"
+        },
+        {
+          "const": "unconfirmed",
+          "description": "The attach's cut could not be confirmed against the lease (for example,\na Browser host's link dropped or its fail-safe timer expired, or the\nengine crashed while the attach was open).",
+          "type": "string"
+        },
+        {
+          "const": "closed",
+          "description": "Closed explicitly by `cdp_endpoint.close` or normal listener shutdown.",
+          "type": "string"
+        },
+        {
+          "const": "browser_close",
+          "description": "The browser hosting the lent page closed or received `Browser.close`.",
+          "type": "string"
+        },
+        {
+          "const": "client_disconnected",
+          "description": "The CDP client disconnected from the lending endpoint.",
+          "type": "string"
+        },
+        {
+          "const": "page_closed",
+          "description": "The lent page closed.",
+          "type": "string"
+        }
+      ]
+    },
+    "AttachEndReason": {
+      "description": "Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003).",
+      "oneOf": [
+        {
+          "const": "lease_lost",
+          "description": "The work item's lease ran out before its attempt ended.",
+          "type": "string"
+        },
+        {
+          "const": "lease_released",
+          "description": "The work item's attempt ended and released its lease.",
+          "type": "string"
+        },
+        {
+          "const": "unconfirmed",
+          "description": "The attach's cut could not be confirmed against the lease (for example,\na Browser host's link dropped or its fail-safe timer expired, or the\nengine crashed while the attach was open).",
+          "type": "string"
+        }
+      ]
+    },
+    "AttachEndedDetails": {
+      "description": "What `attach_ended` details: why the raw CDP attach ended and, when bound\nto a crawl work item, its ID (ADR 0003).",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/AttachEndReason",
+          "arrived_in": "0.1",
+          "description": "Why the attach ended (`lease_lost`, `lease_released`, or `unconfirmed`)."
+        },
+        "work_item_id": {
+          "arrived_in": "0.1",
+          "description": "The crawl work item whose lease bounded this attach, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
     "AttestationFailureReason": {
       "description": "Why a Plugin artifact's provenance attestation was refused (ADR 0033,\nissue 916).",
       "oneOf": [
@@ -5923,6 +6005,154 @@
         }
       ]
     },
+    "GroupBackupParams": {
+      "additionalProperties": false,
+      "description": "What `group.backup` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "destination": {
+          "arrived_in": "0.1",
+          "description": "Destination file path, local directory, or object-storage URL (`s3://`,\n`gs://`, `az://`); defaults to `group.backup.destination`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GroupBackupTaken": {
+      "description": "What `group.backup` answers.",
+      "properties": {
+        "audit_head_hash": {
+          "arrived_in": "0.1",
+          "description": "Audit log head hash captured in this Group backup, if non-empty.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "audit_head_sequence": {
+          "arrived_in": "0.1",
+          "description": "Audit log head sequence captured in this Group backup, if non-empty.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "backup_id": {
+          "arrived_in": "0.1",
+          "description": "Unique identifier of this Group backup.",
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/PointInTime",
+          "arrived_in": "0.1",
+          "description": "When the Group backup was taken, in RFC 3339, UTC."
+        },
+        "lead_epoch": {
+          "$ref": "#/$defs/LeadEpoch",
+          "arrived_in": "0.1",
+          "description": "Lead epoch of the Lead Daemon that wrote this Group backup."
+        },
+        "location": {
+          "arrived_in": "0.1",
+          "description": "Path or object-storage URL where the Group backup was written.",
+          "type": "string"
+        },
+        "sha256": {
+          "arrived_in": "0.1",
+          "description": "Lowercase hex SHA-256 of the written Group backup file.",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Size of the written Group backup file in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "backup_id",
+        "location",
+        "lead_epoch",
+        "created_at",
+        "size",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "GroupDemoteParams": {
+      "additionalProperties": false,
+      "description": "What `group.demote` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "lead_epoch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeadEpoch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional higher lead epoch to record durably on demotion."
+        },
+        "new_lead_address": {
+          "arrived_in": "0.1",
+          "description": "Optional peer address of the replacement Lead Daemon.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_lead_name": {
+          "arrived_in": "0.1",
+          "description": "Optional name of the replacement Lead Daemon.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GroupDemoted": {
+      "description": "What `group.demote` answers.",
+      "properties": {
+        "lead_epoch": {
+          "$ref": "#/$defs/LeadEpoch",
+          "arrived_in": "0.1",
+          "description": "The highest lead epoch now recorded on this Group member."
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "This Group member's name.",
+          "type": "string"
+        },
+        "was_lead": {
+          "arrived_in": "0.1",
+          "description": "Whether this Daemon was acting as Lead Daemon before `group.demote`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "lead_epoch",
+        "was_lead"
+      ],
+      "type": "object"
+    },
     "GroupFormed": {
       "description": "What `group.init` answers.",
       "properties": {
@@ -5987,6 +6217,14 @@
           "description": "The SHA-256 of the group's certificate authority's public key, as\n`group token` answered it: `sha256/` and its standard base64.",
           "type": "string"
         },
+        "kubernetes_token_file": {
+          "arrived_in": "0.1",
+          "description": "Path to a projected Kubernetes `ServiceAccount` token file with audience\n`goodfetch-group` (ADR 0055); used when `token` is omitted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "lead": {
           "arrived_in": "0.1",
           "description": "The `host:port` of the Lead Daemon's peer listener.",
@@ -6004,13 +6242,15 @@
         },
         "token": {
           "arrived_in": "0.1",
-          "description": "The join token `group token` minted on the Lead Daemon.",
-          "type": "string"
+          "description": "The join token `group token` minted on the Lead Daemon; omitted on\nKubernetes when joining with a projected `ServiceAccount` token\n(`kubernetes_token_file` or `group.kubernetes.join_token_path`).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
         "lead",
-        "token",
         "authority_key",
         "name",
         "peer_address"
@@ -6196,6 +6436,104 @@
       "required": [
         "name",
         "revocation_list"
+      ],
+      "type": "object"
+    },
+    "GroupPromoteParams": {
+      "additionalProperties": false,
+      "description": "What `group.promote` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "confirm": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "Hand confirmation when no strict majority of the previous membership\ncan be reached (ADR 0055); warns that the former Lead Daemon must not\nrestart with its lead configuration.",
+          "type": "boolean"
+        },
+        "former_lead_force_deleted": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "On Kubernetes, whether the former Lead Daemon's pod was force-deleted\nbecause its node was unreachable; when set, the promoted pod waits one\nlease period (`group.kubernetes.lease_period`) before taking the new\nlead epoch (ADR 0055).",
+          "type": "boolean"
+        },
+        "former_lead_stopped": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "Operator confirmation that the former Lead Daemon has been stopped (or\ndemoted via `group demote`). Promotion refuses when false or when the\nformer Lead Daemon still answers as Lead Daemon.",
+          "type": "boolean"
+        },
+        "from_backup": {
+          "arrived_in": "0.1",
+          "description": "Path or object-storage URL (`s3://`, `gs://`, `az://`) of the Group\nbackup to promote from.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from_backup"
+      ],
+      "type": "object"
+    },
+    "GroupPromoted": {
+      "description": "What `group.promote` answers.",
+      "properties": {
+        "backup_id": {
+          "arrived_in": "0.1",
+          "description": "The `backup_id` of the Group backup that was restored.",
+          "type": "string"
+        },
+        "confirmed": {
+          "arrived_in": "0.1",
+          "description": "Whether this Lead Daemon has confirmed its new lead epoch.",
+          "type": "boolean"
+        },
+        "confirmed_by_operator": {
+          "arrived_in": "0.1",
+          "description": "Whether confirmation came from hand `--confirm` rather than a majority.",
+          "type": "boolean"
+        },
+        "lead_epoch": {
+          "$ref": "#/$defs/LeadEpoch",
+          "arrived_in": "0.1",
+          "description": "The new, strictly higher lead epoch taken by this Lead Daemon."
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The newly promoted Lead Daemon's Group member name.",
+          "type": "string"
+        },
+        "re_reported_members": {
+          "arrived_in": "0.1",
+          "default": [],
+          "description": "Group members whose re-report has been applied.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "re_reporting_complete": {
+          "arrived_in": "0.1",
+          "description": "Whether all expected Group members have finished re-reporting so Slice\ngrants are unblocked.",
+          "type": "boolean"
+        },
+        "warning": {
+          "arrived_in": "0.1",
+          "description": "Warning emitted when confirmed by hand without a majority (ADR 0055).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "lead_epoch",
+        "backup_id",
+        "confirmed",
+        "confirmed_by_operator",
+        "re_reporting_complete"
       ],
       "type": "object"
     },
@@ -15485,6 +15823,52 @@
       ],
       "type": "object"
     },
+    "RawCdpAttachView": {
+      "description": "One raw CDP attach recorded in a Run's state (ADR 0003).",
+      "properties": {
+        "attach_id": {
+          "arrived_in": "0.1",
+          "description": "The attach's endpoint ID (`cdp_endpoint_id`).",
+          "type": "string"
+        },
+        "cut_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttachCutReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Why the attach ended (`lease_lost`, `lease_released`, `unconfirmed`,\n`closed`, `browser_close`, `client_disconnected`, `page_closed`), or\n`None` while still open under a live writer."
+        },
+        "page_id": {
+          "arrived_in": "0.1",
+          "description": "The lent page ID.",
+          "type": "string"
+        },
+        "session_id": {
+          "arrived_in": "0.1",
+          "description": "The lent page's Session ID.",
+          "type": "string"
+        },
+        "work_item_id": {
+          "arrived_in": "0.1",
+          "description": "The crawl work item ID whose lease bounded this attach, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "attach_id",
+        "page_id",
+        "session_id"
+      ],
+      "type": "object"
+    },
     "Reached": {
       "description": "What `page.wait_for_url`, `page.wait_for_load_state` and\n`locator.wait_for` answer once the state they waited for came.",
       "type": "object"
@@ -17784,6 +18168,14 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "raw_cdp_attaches": {
+          "arrived_in": "0.1",
+          "description": "Raw CDP attaches recorded in this Run's state (ADR 0003). When no live\nwriter holds the Run's lock, any attach with no recorded cut is shown\nwith `cut_reason = Some(\"unconfirmed\")` without writing.",
+          "items": {
+            "$ref": "#/$defs/RawCdpAttachView"
+          },
+          "type": "array"
         },
         "run_id": {
           "$ref": "#/$defs/RunId",
@@ -24125,6 +24517,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The raw CDP attach (`page.lend()`) ended because its work item's lease ended (`lease_lost` or `lease_released`) or could not be confirmed (`unconfirmed`), including when the lease ended while waiting for the Session's other work items to finish (ADR 0003).",
+      "details": {
+        "$ref": "#/$defs/AttachEndedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "attach_ended",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Daemon at the Lead Daemon's address presented no certificate authority whose public key has the SHA-256 that `group join` pins, so the Daemon sent it nothing: the address leads elsewhere, or the key was copied wrong. Take the key `group token` answers on the Lead Daemon.",
       "exit_code": null,
       "group": "refused",
@@ -24850,6 +25255,16 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Promotion was refused because the former Lead Daemon is not confirmed stopped or is still answering as Lead Daemon: stop the former Lead Daemon (or run `group demote` on it while reachable), then retry `group promote --from-backup` with `--former-lead-stopped`.",
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "former_lead_running",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "This Daemon belongs to a Daemon group already, so `group init` forms no other: a Daemon forms or joins one group, and stays in it until it leaves.",
       "exit_code": null,
       "group": "refused",
@@ -24897,6 +25312,16 @@
       "name": "group_politeness_unshared",
       "product": "collie",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The promoted Lead Daemon grants no Usage ledger Slice until Group members have re-reported their kept slices, charges, Audit events and write-backs: retry once re-reporting finishes.",
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "group_re_reporting",
+      "product": "collie",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -25129,6 +25554,16 @@
       "name": "logged_out",
       "product": "collie",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A promoted Lead Daemon changes the group's membership only once a strict majority of the previous membership has durably recorded its lead epoch: wait until a majority of the previous Group members has reconnected.",
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "membership_change_blocked",
+      "product": "collie",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -28331,6 +28766,44 @@
       "cancellable": false,
       "class": "effect",
       "deprecated": null,
+      "description": "Writes a consistent Group backup of the Lead Daemon's control stores to `destination` (or `group.backup.destination`), with the group's certificate authority key wrapped by the shared Secret provider's key-encryption key, and announces the covering backup to every Group member. A Daemon that is not a confirmed Lead Daemon fails with `not_lead_daemon` or `lead_unconfirmed`; a local-only key provider fails with `secret_provider_not_shared`.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "group.backup",
+      "params": {
+        "$ref": "#/$defs/GroupBackupParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/GroupBackupTaken"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Demotes a reachable Lead Daemon into an ordinary Group member: drops its local CA authority, stops granting Slices and single-writer control actions, optionally records the replacement Lead Daemon's name, peer address and higher lead epoch, and switches to following the new Lead Daemon.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "group.demote",
+      "params": {
+        "$ref": "#/$defs/GroupDemoteParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/GroupDemoted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
       "description": "Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits.",
       "events": [],
       "kind": "round_trip",
@@ -28399,6 +28872,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/GroupLeft"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Promotes this Group member to Lead Daemon from the Group backup at `from_backup`, only once the former Lead Daemon is confirmed stopped (`former_lead_stopped` and unreachable or already demoted). Unwraps the group CA key through the shared Secret provider, restores the group's stores at a strictly higher lead epoch, appends a promotion record to the Audit log, asks Group members to re-report before granting any Slice, and blocks membership changes until a majority of the previous membership has recorded its lead epoch.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "group.promote",
+      "params": {
+        "$ref": "#/$defs/GroupPromoteParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/GroupPromoted"
       },
       "stability": "experimental"
     },
@@ -34328,6 +34820,220 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Where the Lead Daemon writes periodic and on-demand Group backups (ADR 0055): a local directory path or an object-storage URL (`s3://`, `gs://`, `az://`). Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "group.backup.destination",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
+      "default": 900000,
+      "deprecated": null,
+      "description": "How often the Lead Daemon writes a periodic Group backup (ADR 0055): 15 minutes by default. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "group.backup.interval",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Kubernetes API server base URL used by Daemon group pods for `TokenReview`, `StatefulSet` reads and pod checks (ADR 0055). Defaults to `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` when unset.",
+      "fixed_for_run": false,
+      "name": "group.kubernetes.api_url",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
+      "default": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+      "deprecated": null,
+      "description": "Path to the Kubernetes cluster CA certificate PEM file used to verify the API server (ADR 0055).",
+      "fixed_for_run": false,
+      "name": "group.kubernetes.ca_path",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
+      "default": "/var/run/secrets/goodfetch-group/token",
+      "deprecated": null,
+      "description": "Path to the projected Kubernetes ServiceAccount token file with audience `goodfetch-group` used when joining a Daemon group without a join token (ADR 0055).",
+      "fixed_for_run": false,
+      "name": "group.kubernetes.join_token_path",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
+      "default": 30000,
+      "deprecated": null,
+      "description": "Lease period within which a Kubernetes Lead Daemon must re-read its `StatefulSet`'s `spec.template` and find itself named as lead, or stop acting as Lead Daemon (ADR 0055): 30 seconds by default.",
+      "fixed_for_run": false,
+      "name": "group.kubernetes.lease_period",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Kubernetes namespace of the Daemon group's `StatefulSet` (ADR 0055). Defaults to `/var/run/secrets/kubernetes.io/serviceaccount/namespace` when unset.",
+      "fixed_for_run": false,
+      "name": "group.kubernetes.namespace",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Name of this pod within its Kubernetes `StatefulSet` (e.g. `goodfetch-0`, ADR 0055). Defaults to the pod's Downward API name or Group member name when unset.",
+      "fixed_for_run": false,
+      "name": "group.kubernetes.pod_name",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Name of the Kubernetes `StatefulSet` owning this Daemon group's pods (ADR 0055). Setting it enables Kubernetes `TokenReview` join, `StatefulSet` drain classification, lead confirmation, and lease-period self-fencing.",
+      "fixed_for_run": false,
+      "name": "group.kubernetes.statefulset",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
+      "default": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+      "deprecated": null,
+      "description": "Path to the Kubernetes ServiceAccount bearer token file used when calling the Kubernetes API (ADR 0055).",
+      "fixed_for_run": false,
+      "name": "group.kubernetes.token_path",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "every",
       "clearable": false,
       "default": [],
@@ -40070,6 +40776,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A Group member was promoted to Lead Daemon from a Group backup (ADR 0055), naming the backup's identifier, Audit log head hash and time, previous Lead Daemon, new Lead Daemon and lead epoch so any gap between the backup and promotion is visible.",
+      "name": "group_lead_promoted",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Goodfetch home: the Usage ledger and the Politeness file.",
       "name": "home",
       "product": "collie",
@@ -40135,6 +40848,13 @@
       "arrived_in": "0.1",
       "description": "A page was lent to the program's own Playwright client (ADR 0089).",
       "name": "lent_page_attached",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Lent page's raw CDP attach ended or was cut (`lease_lost`, `lease_released`, `unconfirmed`, `closed`, `browser_close`, `client_disconnected`, or `page_closed`), recorded beside its attach in the Audit log (ADR 0003).",
+      "name": "lent_page_ended",
       "product": "collie",
       "type": "audit_kind"
     },

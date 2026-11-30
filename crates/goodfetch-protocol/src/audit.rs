@@ -467,6 +467,12 @@ pub const LENT_PAGE_ATTACHED: SharedTypeValue = kind(
     "A page was lent to the program's own Playwright client (ADR 0089).",
 );
 
+/// A Lent page's raw CDP attach ended or was cut (ADRs 0003 and 0089).
+pub const LENT_PAGE_ENDED: SharedTypeValue = kind(
+    "lent_page_ended",
+    "A Lent page's raw CDP attach ended or was cut (`lease_lost`, `lease_released`, `unconfirmed`, `closed`, `browser_close`, `client_disconnected`, or `page_closed`), recorded beside its attach in the Audit log (ADR 0003).",
+);
+
 /// A `stealth` Session's Fingerprint method chosen.
 pub const FINGERPRINT_METHOD_CHOSEN: SharedTypeValue = kind(
     "fingerprint_method_chosen",
@@ -572,6 +578,13 @@ pub const FILTER_LIST_EXTRA_SCRIPTLETS: SharedTypeValue = kind(
     "Extra Filter-list scriptlets from `filter_lists.extra` ran on a page, recorded under the configuration layer that set the list rather than as the engine's own acceptance (ADR 0047).",
 );
 
+/// A Group member was promoted to Lead Daemon from a Group backup, naming the
+/// backup's Audit log head hash and time so any gap shows (ADRs 0016 and 0055).
+pub const GROUP_LEAD_PROMOTED: SharedTypeValue = kind(
+    "group_lead_promoted",
+    "A Group member was promoted to Lead Daemon from a Group backup (ADR 0055), naming the backup's identifier, Audit log head hash and time, previous Lead Daemon, new Lead Daemon and lead epoch so any gap between the backup and promotion is visible.",
+);
+
 /// A Run switched off a costly per-page feature that is on by default
 /// (ADR 0138), recorded once per run per key.
 pub const FEATURE_SWITCHED_OFF: SharedTypeValue = kind(
@@ -600,6 +613,7 @@ pub const ENTRIES: Entries = Entries {
         ENDPOINT_REFUSALS_FOLDED,
         RAW_CDP_ATTACHED,
         LENT_PAGE_ATTACHED,
+        LENT_PAGE_ENDED,
         FINGERPRINT_METHOD_CHOSEN,
         CERTIFICATE_PINNED,
         CERTIFICATE_CHANGE_ACCEPTED,
@@ -615,6 +629,7 @@ pub const ENTRIES: Entries = Entries {
         HUMAN_PAUSE_ENDED,
         CONSENT_WALL_ACCEPTED,
         FILTER_LIST_EXTRA_SCRIPTLETS,
+        GROUP_LEAD_PROMOTED,
         FEATURE_SWITCHED_OFF,
     ],
 };

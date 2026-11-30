@@ -63,13 +63,55 @@ pub(super) fn open_field(
     )
 }
 
+/// Wraps arbitrary secret `plaintext` bytes under a key derived from `kek`
+/// via HKDF-SHA256 (`hkdf_info`) using XChaCha20-Poly1305 with `domain` and
+/// length-prefixed `fields` as associated data.
+///
+/// # Errors
+///
+/// [`KeyError::NoRandomness`] if the OS generator cannot supply a nonce.
+pub(crate) fn wrap_bytes(
+    hkdf_info: &[u8],
+    domain: &[u8],
+    fields: &[&str],
+    plaintext: &[u8],
+    kek: &SecretString,
+) -> Result<Vec<u8>, KeyError> {
+    seal(
+        &wrapping_key_with(hkdf_info, kek),
+        &associated(domain, fields),
+        plaintext,
+    )
+}
+
+/// Unwraps secret bytes wrapped by [`wrap_bytes`] under the same `hkdf_info`,
+/// `domain`, `fields`, and `kek`.
+///
+/// # Errors
+///
+/// [`KeyError::DoesNotOpen`] when `kek` is wrong, the domain/fields differ, or
+/// the ciphertext was modified.
+pub(crate) fn unwrap_bytes(
+    hkdf_info: &[u8],
+    domain: &[u8],
+    fields: &[&str],
+    wrapped: &[u8],
+    kek: &SecretString,
+) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+    open(
+        &wrapping_key_with(hkdf_info, kek),
+        &associated(domain, fields),
+        wrapped,
+    )
+}
+
 /// The data key `key` of the Run `run_id` wrapped by `kek`.
 pub(super) fn wrap(
     key: &[u8; KEY_LENGTH],
     run_id: &str,
     kek: &SecretString,
 ) -> Result<Vec<u8>, KeyError> {
-    seal(&wrapping_key(kek), &associated(WRAP, &[run_id]), key)
+    wrap_bytes(WRAPPING_KEY, WRAP, &[run_id], key, kek)
 }
 
 /// The data key of the Run `run_id` that `wrapped` holds, unwrapped by
@@ -84,7 +126,7 @@ pub(crate) fn unwrap(
     wrapped: &[u8],
     kek: &SecretString,
 ) -> Result<Zeroizing<[u8; KEY_LENGTH]>, KeyError> {
-    let opened = open(&wrapping_key(kek), &associated(WRAP, &[run_id]), wrapped)?;
+    let opened = unwrap_bytes(WRAPPING_KEY, WRAP, &[run_id], wrapped, kek)?;
     let mut key = Zeroizing::new([0; KEY_LENGTH]);
     if opened.len() != KEY_LENGTH {
         return Err(KeyError::DoesNotOpen);
@@ -110,12 +152,12 @@ fn associated(domain: &[u8], fields: &[&str]) -> Vec<u8> {
     data
 }
 
-/// The key that wraps a data key: HKDF-SHA256 of the key-encryption key's
-/// text.
-fn wrapping_key(kek: &SecretString) -> Zeroizing<[u8; KEY_LENGTH]> {
+/// The key that wraps a secret: HKDF-SHA256 of the key-encryption key's text
+/// under `info`.
+fn wrapping_key_with(info: &[u8], kek: &SecretString) -> Zeroizing<[u8; KEY_LENGTH]> {
     let mut key = Zeroizing::new([0; KEY_LENGTH]);
     Hkdf::<Sha256>::new(None, kek.expose_secret().as_bytes())
-        .expand(WRAPPING_KEY, key.as_mut_slice())
+        .expand(info, key.as_mut_slice())
         .expect("invariant: 32 bytes is a valid HKDF-SHA256 output length");
     key
 }

@@ -389,3 +389,58 @@ fn a_handlers_timeout_starts_when_the_handler_call_is_sent() {
         );
     });
 }
+
+/// Each grant and renewal delivers the remaining lease time to whoever serves
+/// a raw CDP attach, and release/expiry deliver `lease_released` / `lease_lost`
+/// immediately (ADR 0003; issue 254).
+#[test]
+fn subscribe_attach_delivers_remaining_time_on_grant_and_renewal_and_cuts_on_end() {
+    on_paused_clock(async |leases, clock| {
+        let owner = goodfetch_engine::tasks::TaskOwner::root(
+            goodfetch_engine::tasks::BlockingPolicy::Inline,
+        );
+        let lease = leases.grant(request("item-1"), 1, Duration::from_secs(10));
+        let mut rx = lease.subscribe_attach(&owner).unwrap();
+        assert_eq!(
+            *rx.borrow(),
+            goodfetch_engine::lease::AttachLeaseSignal::Active {
+                remaining: Duration::from_secs(10),
+            }
+        );
+
+        // Advance 4s and renew -> signal delivers fresh 10s remaining time.
+        clock.sleep(Duration::from_secs(4)).await;
+        lease.renew(Duration::from_secs(10));
+        rx.changed().await.unwrap();
+        assert_eq!(
+            *rx.borrow_and_update(),
+            goodfetch_engine::lease::AttachLeaseSignal::Active {
+                remaining: Duration::from_secs(10),
+            }
+        );
+
+        // Let the renewed lease expire -> signal delivers `LeaseLost`.
+        clock.sleep(Duration::from_secs(10)).await;
+        rx.changed().await.unwrap();
+        assert_eq!(
+            *rx.borrow_and_update(),
+            goodfetch_engine::lease::AttachLeaseSignal::Ended(
+                goodfetch_protocol::page::lend::AttachEndReason::LeaseLost,
+            )
+        );
+
+        // Separate lease released early -> signal delivers `LeaseReleased`.
+        let lease2 = leases.grant(request("item-2"), 1, Duration::from_secs(10));
+        let mut rx2 = lease2.subscribe_attach(&owner).unwrap();
+        lease2.release();
+        rx2.changed().await.unwrap();
+        assert_eq!(
+            *rx2.borrow_and_update(),
+            goodfetch_engine::lease::AttachLeaseSignal::Ended(
+                goodfetch_protocol::page::lend::AttachEndReason::LeaseReleased,
+            )
+        );
+        owner.cancel();
+        owner.wait().await;
+    });
+}

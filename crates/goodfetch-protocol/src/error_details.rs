@@ -208,6 +208,7 @@ details! {
     crate::page::ai_work::PageNavigatedDuringCallDetails => ErrorCode::PAGE_NAVIGATED_DURING_CALL,
     crate::page::TooManyRedirectsDetails => ErrorCode::TOO_MANY_REDIRECTS,
     crate::page::cdp_session::CdpCommandRefusedDetails => ErrorCode::CDP_COMMAND_REFUSED,
+    crate::page::lend::AttachEndedDetails => ErrorCode::ATTACH_ENDED,
     crate::page::lend::SessionReservedDetails => ErrorCode::SESSION_RESERVED,
     crate::page::borrow::BorrowRequiresCdpDetails => ErrorCode::BORROW_REQUIRES_CDP,
     crate::page::cdp_url::CdpUrlNotBrowserDetails => ErrorCode::CDP_URL_NOT_BROWSER,

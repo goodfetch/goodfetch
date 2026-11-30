@@ -115,6 +115,11 @@ const STANDALONE_SCHEMAS: [(&str, &[&str]); 3] = [
 /// licenses.
 const DENY: &str = "deny.toml";
 
+/// The protocol crate's MCP tool projection module: a workspace without it,
+/// such as the `codegen` test fixture, emits no `mcp-tools.ts` / `mcp_tools.py`
+/// from the linked real catalog.
+const MCP_PROJECTION: &str = "crates/goodfetch-protocol/src/mcp_projection.rs";
+
 #[derive(Clone, Copy)]
 enum Language {
     TypeScript,
@@ -481,14 +486,53 @@ fn plan(
     files.extend(lent_commands::generate(root)?);
 
     let mut externals = Vec::new();
+    let python_fields = add_sdk_packages(
+        root,
+        &bundle,
+        &collie,
+        &foxhound,
+        &version,
+        &mut files,
+        &mut externals,
+    )?;
+    // The release notes' deprecated settings keys, each with the Python
+    // plain-data fields that declare it (ADR 0099).
+    files.insert(
+        deprecated_settings::path(),
+        deprecated_settings::generate(&catalog, &python_fields)?.into_bytes(),
+    );
+    helpers::add(&bundle, &mut files, &mut externals)?;
+    // The Release suite's skew jobs (ADR 0066).
+    files.insert(
+        compat::jobs::JOBS.to_owned(),
+        compat::jobs::jobs(root, &version)?.text()?,
+    );
+    Ok(Plan { files, externals })
+}
+
+/// One Python SDK layer's settings module and its deprecated fields by key.
+type DeprecatedPythonFields = (String, BTreeMap<String, Vec<String>>);
+
+/// Each TypeScript and Python SDK package's generated files and external types,
+/// returning the Python layers' deprecated settings fields for the release notes.
+fn add_sdk_packages(
+    root: &Path,
+    bundle: &Value,
+    collie: &Value,
+    foxhound: &Value,
+    version: &str,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    externals: &mut Vec<External>,
+) -> Result<Vec<DeprecatedPythonFields>> {
+    let include_mcp_tools = root.join(MCP_PROJECTION).is_file();
     let mut python_fields = Vec::new();
     for package in &PACKAGES {
-        let layer = Layer::new(&bundle, &collie, &foxhound, package.product, &version)?;
+        let layer = Layer::new(bundle, collie, foxhound, package.product, version)?;
         let generated = match package.language {
-            Language::TypeScript => typescript::generate(&layer)?,
+            Language::TypeScript => typescript::generate(&layer, include_mcp_tools)?,
             Language::Python => {
                 python_fields.push(python::deprecated_fields(&layer));
-                python::generate(&layer)?
+                python::generate(&layer, include_mcp_tools)?
             }
         };
         for (name, text) in generated.files {
@@ -504,19 +548,7 @@ fn plan(
             header: generated.types.header,
         });
     }
-    // The release notes' deprecated settings keys, each with the Python
-    // plain-data fields that declare it (ADR 0099).
-    files.insert(
-        deprecated_settings::path(),
-        deprecated_settings::generate(&catalog, &python_fields)?.into_bytes(),
-    );
-    helpers::add(&bundle, &mut files, &mut externals)?;
-    // The Release suite's skew jobs (ADR 0066).
-    files.insert(
-        compat::jobs::JOBS.to_owned(),
-        compat::jobs::jobs(root, &version)?.text()?,
-    );
-    Ok(Plan { files, externals })
+    Ok(python_fields)
 }
 
 /// Collie's Rust client crate's files, then Foxhound's crate's own settings

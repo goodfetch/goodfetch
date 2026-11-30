@@ -2669,6 +2669,22 @@ const SPELLING: Spelling = {
     sampleInterval: "sample_interval",
     workerThreads: "worker_threads",
   }],
+  group: ["group", {
+    backup: ["backup", {
+      destination: "destination",
+      interval: "interval",
+    }],
+    kubernetes: ["kubernetes", {
+      apiURL: "api_url",
+      caPath: "ca_path",
+      joinTokenPath: "join_token_path",
+      leasePeriod: "lease_period",
+      namespace: "namespace",
+      podName: "pod_name",
+      statefulset: "statefulset",
+      tokenPath: "token_path",
+    }],
+  }],
   hooks: "hooks",
   httpListener: ["http_listener", {
     address: "address",

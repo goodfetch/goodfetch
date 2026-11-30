@@ -2146,6 +2146,7 @@ pub const ENTRIES: Entries = Entries {
         BROWSER_BORROWED,
         session::DOMAIN_NOT_ALLOWED,
         cdp_session::CDP_COMMAND_REFUSED,
+        lend::ATTACH_ENDED,
         lend::SESSION_RESERVED,
         borrow::BORROW_REQUIRES_CDP,
     ],

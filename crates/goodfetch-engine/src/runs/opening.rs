@@ -1169,6 +1169,13 @@ impl Opening {
             .disk
             .open_resumed(after, (&self.options, &self.tables), &self.writer)
             .await?;
+        run_state::raw_cdp_attaches::reconcile_unconfirmed(
+            &state,
+            &self.audit,
+            &self.disk.run_id,
+            self.disk.clock.wall(),
+        )
+        .await;
         Ok((lock, state))
     }
 

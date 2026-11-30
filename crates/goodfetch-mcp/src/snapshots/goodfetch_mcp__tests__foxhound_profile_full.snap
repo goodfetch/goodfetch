@@ -263,6 +263,34 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "readOnlyHint": false
       },
       "input_schema_keys": [
+        "destination"
+      ],
+      "name": "group_backup",
+      "operation": "group.backup"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "lead_epoch",
+        "new_lead_address",
+        "new_lead_name"
+      ],
+      "name": "group_demote",
+      "operation": "group.demote"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
         "name",
         "peer_address"
       ],
@@ -278,6 +306,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       },
       "input_schema_keys": [
         "authority_key",
+        "kubernetes_token_file",
         "lead",
         "name",
         "peer_address",
@@ -309,6 +338,22 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "input_schema_keys": [],
       "name": "group_leave",
       "operation": "group.leave"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "input_schema_keys": [
+        "confirm",
+        "former_lead_force_deleted",
+        "former_lead_stopped",
+        "from_backup"
+      ],
+      "name": "group_promote",
+      "operation": "group.promote"
     },
     {
       "annotations": {
@@ -1493,5 +1538,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 330458
+  "tools_list_bytes": 337301
 }

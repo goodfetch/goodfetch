@@ -3394,6 +3394,101 @@
             },
             "type": "object"
           },
+          "group": {
+            "additionalProperties": false,
+            "properties": {
+              "backup": {
+                "additionalProperties": false,
+                "properties": {
+                  "destination": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Where the Lead Daemon writes periodic and on-demand Group backups (ADR 0055): a local directory path or an object-storage URL (`s3://`, `gs://`, `az://`). Set in user configuration or an Operator policy only."
+                  },
+                  "interval": {
+                    "description": "How often the Lead Daemon writes a periodic Group backup (ADR 0055): 15 minutes by default. Set in user configuration or an Operator policy only.",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "kubernetes": {
+                "additionalProperties": false,
+                "properties": {
+                  "api_url": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Kubernetes API server base URL used by Daemon group pods for `TokenReview`, `StatefulSet` reads and pod checks (ADR 0055). Defaults to `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` when unset."
+                  },
+                  "ca_path": {
+                    "description": "Path to the Kubernetes cluster CA certificate PEM file used to verify the API server (ADR 0055).",
+                    "type": "string"
+                  },
+                  "join_token_path": {
+                    "description": "Path to the projected Kubernetes ServiceAccount token file with audience `goodfetch-group` used when joining a Daemon group without a join token (ADR 0055).",
+                    "type": "string"
+                  },
+                  "lease_period": {
+                    "description": "Lease period within which a Kubernetes Lead Daemon must re-read its `StatefulSet`'s `spec.template` and find itself named as lead, or stop acting as Lead Daemon (ADR 0055): 30 seconds by default.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "namespace": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Kubernetes namespace of the Daemon group's `StatefulSet` (ADR 0055). Defaults to `/var/run/secrets/kubernetes.io/serviceaccount/namespace` when unset."
+                  },
+                  "pod_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Name of this pod within its Kubernetes `StatefulSet` (e.g. `goodfetch-0`, ADR 0055). Defaults to the pod's Downward API name or Group member name when unset."
+                  },
+                  "statefulset": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Name of the Kubernetes `StatefulSet` owning this Daemon group's pods (ADR 0055). Setting it enables Kubernetes `TokenReview` join, `StatefulSet` drain classification, lead confirmation, and lease-period self-fencing."
+                  },
+                  "token_path": {
+                    "description": "Path to the Kubernetes ServiceAccount bearer token file used when calling the Kubernetes API (ADR 0055).",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
           "hooks": {
             "description": "Hooks named in settings: each entry names `{ name, stage, plugin | script, permissions? }`. Layers append in order from Operator policy to the run layer, never removing an earlier layer's Hooks; a lock on `hooks` in Operator policy forbids adding more, and a repeated `name` fails with `hook_duplicate`.",
             "items": {

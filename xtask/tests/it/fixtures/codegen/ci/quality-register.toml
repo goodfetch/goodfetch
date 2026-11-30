@@ -1,0 +1,22 @@
+version = 1
+
+[[enforced_check]]
+dimension = "Fixture check"
+rule = "0 errors"
+checked_by = ["just lint"]
+checked_by_display = "`just lint`"
+runs_at = "merge gate"
+
+[[row]]
+id = "F1.parses"
+path = "F1"
+family = ["B1"]
+unit = "pages"
+metric = "HTML parses per page"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1" }
+today = { value = 1 }
+tolerance = 0
+checked_by = "`just counts --fast`"

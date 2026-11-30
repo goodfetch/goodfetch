@@ -1448,21 +1448,7 @@ fn crawl(
             },
         },
     );
-    if cell.name == AUTO_TIER_CELL {
-        let (sampled, compared, forced) = tier_choices_chosen(home.path());
-        assert!(
-            sampled > 0 && compared > 0 && forced == 0,
-            "auto_tier must let the engine choose tiers (sampled={sampled}, compared={compared}, forced={forced})"
-        );
-    }
-    if cell.name == KEY_VALUE_WRITES_CELL {
-        let committed = committed_key_values(home.path());
-        let expected = usize::try_from(crawled.handled).expect("invariant: a dozen pages");
-        assert_eq!(
-            committed, expected,
-            "key_value_writes must commit every attempt's staged Key-value write"
-        );
-    }
+    assert_cell_invariants(cell, home.path(), crawled.handled);
     Crawl {
         crawled,
         work,
@@ -1473,6 +1459,24 @@ fn crawl(
         vfs_files: vfs.files().into_iter().chain(setup.files()).collect(),
         setup_syncs: setup.syncs(),
         entries: entries(home.path()),
+    }
+}
+
+fn assert_cell_invariants(cell: &Cell, home: &Path, handled: u64) {
+    if cell.name == AUTO_TIER_CELL {
+        let (sampled, compared, forced) = tier_choices_chosen(home);
+        assert!(
+            sampled > 0 && compared > 0 && forced == 0,
+            "auto_tier must let the engine choose tiers (sampled={sampled}, compared={compared}, forced={forced})"
+        );
+    }
+    if cell.name == KEY_VALUE_WRITES_CELL {
+        let committed = committed_key_values(home);
+        let expected = usize::try_from(handled).expect("invariant: a dozen pages");
+        assert_eq!(
+            committed, expected,
+            "key_value_writes must commit every attempt's staged Key-value write"
+        );
     }
 }
 

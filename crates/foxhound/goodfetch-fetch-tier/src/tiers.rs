@@ -3453,7 +3453,7 @@ fn wrap_warc_if_all(
 
 /// How many redirects a robots.txt fetch follows: RFC 9309 §2.3.1.2's
 /// least.
-const ROBOTS_TXT_REDIRECTS: usize = 5;
+const ROBOTS_TXT_REDIRECTS: usize = goodfetch_engine::robots_txt::MAX_REDIRECTS;
 
 impl HttpTier {
     /// The tier as the pool Session `session`, holding the local addresses
@@ -3824,10 +3824,10 @@ impl HttpTier {
 
     /// Fetches the robots.txt at `location` for `run` (ADR 0086), following
     /// up to five redirects as RFC 9309 §2.3.1.2 asks: a `3xx` past them,
-    /// or one naming no location, answers as itself, which disallows
-    /// everything until a later fetch; a failed fetch answers why. Only its
-    /// first 500 KiB are read and decoded, all RFC 9309 has a crawler
-    /// parse, under the Run's limits (ADR 0067).
+    /// or one naming no location, answers as itself, which is unavailable
+    /// (no rules apply, recorded in the Run's Provenance); a failed fetch
+    /// answers why. Only its first 500 KiB are read and decoded, all RFC
+    /// 9309 has a crawler parse, under the Run's limits (ADR 0067).
     ///
     /// # Cancel safety
     ///

@@ -33,6 +33,7 @@
 //! When a request may start after the robots.txt it read is its caller's
 //! pacing; [`Reading::start_after`] is the part every caller shares.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -43,6 +44,7 @@ use goodfetch_engine::robots_txt::{
     self, Answer, Copies, Fetch, Fetched, Judgment, OwnCopies, Rule,
 };
 use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_page::robots_txt::{ProductToken, applicable_groups};
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
@@ -299,6 +301,11 @@ pub enum AfterRobotsTxt {
     Kept,
 }
 
+/// The most unavailable robots.txt locations remembered per Run to avoid
+/// repeating Provenance entries for the same origin (STYLE.md: a collection
+/// that grows with load is bounded).
+const MAX_RECORDED_UNAVAILABLE: usize = 256;
+
 /// The Run's settings for a site's preferences, read once as its crawl
 /// starts, and the AI-use signal files it fetched, each once for all its
 /// requests.
@@ -320,6 +327,9 @@ pub struct SitePreferences {
     signal_files: SignalFiles,
     /// `network.max_json_depth`, for the signal files read as JSON.
     limits: Limits,
+    /// Robots.txt locations whose unavailable outcome this Run has already
+    /// recorded in its Provenance, bounded by [`MAX_RECORDED_UNAVAILABLE`].
+    unavailable_recorded: crate::sync::Mutex<VecDeque<String>>,
 }
 
 impl SitePreferences {
@@ -340,7 +350,22 @@ impl SitePreferences {
             purpose,
             signal_files: SignalFiles::default(),
             limits: Limits::of(settings),
+            unavailable_recorded: crate::sync::Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Marks `location` as having its unavailable robots.txt recorded in
+    /// this Run's Provenance, returning `true` when it was not yet marked.
+    fn mark_unavailable_recorded(&self, location: &str) -> bool {
+        let mut recorded = self.unavailable_recorded.lock();
+        if recorded.iter().any(|seen| seen == location) {
+            return false;
+        }
+        if recorded.len() == MAX_RECORDED_UNAVAILABLE {
+            recorded.pop_front();
+        }
+        recorded.push_back(location.to_owned());
+        true
     }
 
     /// Whether robots.txt's rules are respected.
@@ -384,6 +409,7 @@ impl SitePreferences {
     pub async fn read_robots_txt<F, Fut>(
         &self,
         copies: &RobotsTxtCopies,
+        trace: &RunTrace,
         url: &Url,
         fetch: F,
     ) -> Option<Reading>
@@ -401,6 +427,21 @@ impl SitePreferences {
             answer
         });
         let copy = copies.read().copy(&location, fetching).await;
+        if let Fetched::Unavailable(reason) = copy.as_ref()
+            && trace.logs_provenance()
+            && self.mark_unavailable_recorded(location.as_str())
+        {
+            let entry = serde_json::json!({
+                "action": "robots_txt",
+                "robots_txt": location.as_str(),
+                "file": "unavailable",
+                "reason": reason,
+                "allowed": true,
+            });
+            if let Err(error) = trace.provenance(entry).await {
+                tracing::warn!(%error, "a robots.txt entry of the Run trace cannot be written");
+            }
+        }
         Some(Reading {
             location,
             copy,
@@ -631,7 +672,7 @@ impl Applying {
 /// `operator` (ADRs 0086 and 0090).
 fn applying(fetched: &Fetched, operator: Option<&ProductToken>, url: &Url) -> Applying {
     match fetched {
-        Fetched::NotFound(_) => Applying::nothing(),
+        Fetched::NotFound(_) | Fetched::Unavailable(_) => Applying::nothing(),
         Fetched::Unreachable(reason) => Applying {
             disallowed: Some(Disallowed::Unreachable(reason.clone())),
             crawl_delay: None,

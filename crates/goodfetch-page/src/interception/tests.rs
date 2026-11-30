@@ -83,6 +83,10 @@ fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> Page
         wall_refetch_domain: Mutex::new(None),
         set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
         blocks: Arc::new(crate::blocks::NoBlocks),
+        fetch_wanted: AtomicBool::new(true),
+        fetch_active: tokio::sync::OnceCell::new(),
+        deferred_fetch: Mutex::new(None),
+        deferred_frames: Mutex::new(Vec::new()),
     }
 }
 

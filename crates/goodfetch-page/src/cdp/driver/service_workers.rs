@@ -215,7 +215,7 @@ impl Browser {
             .service_workers
             .scripts
             .get_or_try_init(|| async {
-                self.send(
+                self.send_browser_setup(
                     None,
                     &fetch::EnableParams {
                         patterns: Some(vec![fetch::RequestPattern {

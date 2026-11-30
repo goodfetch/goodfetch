@@ -322,6 +322,7 @@ fn a_command_queued_as_the_connection_ends_still_fails() {
                 session: None,
                 params: json!({}),
                 answer,
+                count_fetch: true,
             });
             tokio::time::timeout(HUNG, answered).await
         });
@@ -1536,6 +1537,7 @@ fn driver_run_until_drains_a_permit_reserved_before_stop() {
                     session: None,
                     params: json!({}),
                     answer,
+                    count_fetch: true,
                 });
                 tokio::time::timeout(Duration::from_secs(1), answered).await
             }

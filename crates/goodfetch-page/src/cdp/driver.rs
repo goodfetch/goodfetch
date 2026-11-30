@@ -56,7 +56,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_cdp::generated::{
-    browser, emulation as cdp_emulation, network, page, storage, target,
+    browser, emulation as cdp_emulation, fetch, network, page, storage, target,
 };
 use goodfetch_cdp::{
     Command, Connection, Failure, SessionId as TargetSession, Subscription, SubscriptionEnd,
@@ -206,6 +206,10 @@ pub(crate) struct Browser {
     /// from a crash; a Borrowed browser's ended connection is its quit
     /// (spec #594's decision 11).
     launched: bool,
+    /// Whether this browser uses its default browser context (a Borrowed
+    /// browser or a profile-directory launch), where `Target.createTarget`
+    /// omits `browserContextId`.
+    default_context: bool,
     /// Whether this connection is to an engine-managed local CDP WebSocket
     /// server (Lightpanda, issue 1653), which does not host out-of-process
     /// child targets or service workers and treats `Target.setAutoAttach`
@@ -235,10 +239,12 @@ pub(crate) struct Browser {
 }
 
 tokio::task_local! {
-    /// Set while a page opens: each command sent meanwhile, awaited in
-    /// turn, counts on `C7.opening_commands` (ADR 0140). Work the opening
-    /// spawns, which it does not await, counts nothing there.
-    static OPENING: ();
+    /// Set `true` while a page opens: each command sent meanwhile, awaited in
+    /// turn, counts on `C7.opening_commands` (ADR 0140). Set `false` inside
+    /// per-Session relay authentication priming, which counts once per Session
+    /// on `C7.relay_auth_pages` (#1895). Work the opening spawns, which it
+    /// does not await, counts nothing there.
+    static OPENING: bool;
 }
 
 /// Runs `opening`, a page's opening, from its target's creation to its last
@@ -247,7 +253,7 @@ tokio::task_local! {
 /// The opening is boxed, once a page: its two scopes would otherwise grow
 /// every future that awaits it.
 pub(crate) async fn counted_as_opening<F: Future>(work: &CountedWork, opening: F) -> F::Output {
-    let opening = Box::pin(OPENING.scope((), opening));
+    let opening = Box::pin(OPENING.scope(true, opening));
     tasks::counting_starts(work.clone(), Row::PageTasks, opening).await
 }
 
@@ -284,6 +290,7 @@ impl Browser {
             process: None,
             closing: CancellationToken::new(),
             launched: true,
+            default_context: false,
             local_cdp: false,
             state: Arc::default(),
             root_fell_behind: CancellationToken::new(),
@@ -345,6 +352,30 @@ impl Browser {
         params: &C,
     ) -> Result<C::Returns, Failure> {
         self.try_send_within(session, params, UNBOUNDED).await
+    }
+
+    /// Sends `params` on `session` as [`Self::send`] does, without counting
+    /// `Fetch` domain setup commands on per-request `C5.*` rows (#1895).
+    async fn send_browser_setup<C: Command>(
+        &self,
+        session: Option<&TargetSession>,
+        params: &C,
+        call: &Call,
+    ) -> Result<C::Returns, CallError> {
+        let limit = self.deadlines.command_limit(call);
+        let result = match self.leased::<C>() {
+            Ok(()) => {
+                self.counted();
+                self.connection
+                    .send_browser_setup(session, params, limit)
+                    .await
+            }
+            Err(failure) => Err(failure),
+        };
+        match result {
+            Ok(returned) => Ok(returned),
+            Err(failure) => Err(self.failed(call, &failure).await),
+        }
     }
 
     /// Sends `params` on `session`, waiting for its answer at most `limit`,
@@ -451,7 +482,7 @@ impl Browser {
         if let Some(row) = self.counting {
             self.work.count(row);
         }
-        if OPENING.try_with(|()| ()).is_ok() {
+        if OPENING.try_with(|&opening| opening).unwrap_or(false) {
             self.work.count(Row::PageOpeningCommands);
         }
     }
@@ -926,6 +957,7 @@ impl Connect for BorrowedBrowser {
                     process: None,
                     closing: self.owner.child_token(),
                     launched: false,
+                    default_context: self.is_borrowed(),
                     local_cdp: !self.is_borrowed(),
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
@@ -1154,6 +1186,7 @@ impl Connect for LocalBrowser {
                     process: launched.process,
                     closing: attempt,
                     launched: true,
+                    default_context: self.profile.is_some(),
                     local_cdp: false,
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
@@ -1898,6 +1931,149 @@ impl PageDriver {
                 .proxy()
                 .is_some_and(SessionProxy::answers_authentication)
             || self.egress.http_credentials.is_some()
+    }
+
+    /// Supplies this Session's egress relay credentials once in its browser
+    /// context via a hidden priming page so clean pages can skip
+    /// `Fetch.enable` without meeting a 407 challenge (ADR 0140, #1895, #2337).
+    ///
+    /// # Errors
+    ///
+    /// The code of opening a page if the browser rejects the priming page.
+    pub(crate) async fn prime_relay_auth(&self) -> Result<(), CallError> {
+        let Some(relay) = self.relay() else {
+            return Ok(());
+        };
+        let endpoint = relay.endpoint();
+        let (username, password) = (endpoint.username.to_owned(), endpoint.password.to_owned());
+        relay
+            .auth_primed()
+            .get_or_try_init(|| {
+                OPENING.scope(false, async move {
+                    let browser = &self.browser;
+                    let opening = browser.opening();
+                    let _creating_own = browser.creating_own_target(&self.context);
+                    browser.work.count(Row::RelayAuthPages);
+                    let created = browser
+                        .send(
+                            None,
+                            &target::CreateTargetParams {
+                                url: "about:blank".to_owned(),
+                                browser_context_id: (!browser.default_context)
+                                    .then(|| self.context.clone()),
+                                left: None,
+                                top: None,
+                                width: None,
+                                height: None,
+                                window_state: None,
+                                enable_begin_frame_control: None,
+                                new_window: None,
+                                background: Some(true),
+                                for_tab: None,
+                                hidden: Some(true),
+                                focus: None,
+                            },
+                            &opening,
+                        )
+                        .await?;
+                    let target_id = created.target_id;
+                    let primed = self
+                        .run_relay_auth_probe(&target_id, &username, &password, &opening)
+                        .await;
+                    let _ = browser
+                        .send_unleased(None, &target::CloseTargetParams { target_id })
+                        .await;
+                    primed
+                })
+            })
+            .await
+            .map(|&()| ())
+    }
+
+    /// Runs the one-request relay authentication handshake on the hidden target
+    /// `target_id` so the browser context caches the relay's credentials.
+    async fn run_relay_auth_probe(
+        &self,
+        target_id: &target::TargetID,
+        username: &str,
+        password: &str,
+        opening: &Call,
+    ) -> Result<(), CallError> {
+        let browser = &self.browser;
+        let session = browser.attach_own(target_id, opening).await?;
+        let _priming = browser.connection.mark_auth_priming(&session);
+        let mut events = browser.connection.subscribe(Some(&session));
+        browser
+            .send(Some(&session), &page::EnableParams::default(), opening)
+            .await?;
+        browser
+            .send(
+                Some(&session),
+                &fetch::EnableParams {
+                    patterns: Some(vec![fetch::RequestPattern {
+                        url_pattern: None,
+                        resource_type: Some(network::ResourceType::Document),
+                        request_stage: Some(fetch::RequestStage::Request),
+                    }]),
+                    handle_auth_requests: Some(true),
+                },
+                opening,
+            )
+            .await?;
+        let _ = browser
+            .send(
+                Some(&session),
+                &page::NavigateParams {
+                    url: crate::egress_relay::serve::AUTH_PROBE_URL.to_owned(),
+                    referrer: None,
+                    transition_type: None,
+                    frame_id: None,
+                    referrer_policy: None,
+                },
+                opening,
+            )
+            .await?;
+        let deadline = browser.deadlines.navigation.duration();
+        let _ = tokio::time::timeout(deadline, async {
+            while let Some(event) = events.next().await {
+                if let Some(paused) = event.read::<fetch::RequestPausedEvent>() {
+                    let _ = browser
+                        .try_send(
+                            Some(&session),
+                            &fetch::ContinueRequestParams {
+                                request_id: paused.request_id,
+                                url: None,
+                                method: None,
+                                post_data: None,
+                                headers: None,
+                                intercept_response: None,
+                            },
+                        )
+                        .await;
+                } else if let Some(required) = event.read::<fetch::AuthRequiredEvent>() {
+                    let _ = browser
+                        .try_send(
+                            Some(&session),
+                            &fetch::ContinueWithAuthParams {
+                                request_id: required.request_id,
+                                auth_challenge_response: fetch::AuthChallengeResponse {
+                                    response:
+                                        fetch::AuthChallengeResponseResponse::ProvideCredentials,
+                                    username: Some(username.to_owned()),
+                                    password: Some(password.to_owned()),
+                                },
+                            },
+                        )
+                        .await;
+                } else if event.read::<page::LoadEventFiredEvent>().is_some()
+                    || event.read::<page::FrameStoppedLoadingEvent>().is_some()
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        Ok(())
     }
 
     /// The credentials the engine answers the browser's proxy's 407 with:

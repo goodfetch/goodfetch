@@ -135,6 +135,9 @@ pub(crate) struct EgressRelay {
     /// The local addresses its connections leave from, when the Session
     /// has them.
     local: Option<SessionAddresses>,
+    /// Primed once per Session's browser context when a clean page skips
+    /// `Fetch.enable`, so the browser caches the relay's credentials (#1895).
+    auth_primed: tokio::sync::OnceCell<()>,
     _closed_when_dropped: DropGuard,
 }
 
@@ -479,8 +482,15 @@ impl EgressRelay {
             examiner: OnceLock::new(),
             clock,
             local: addresses,
+            auth_primed: tokio::sync::OnceCell::new(),
             _closed_when_dropped: stop.drop_guard(),
         })
+    }
+
+    /// The one-time relay authentication priming cell for this Session's
+    /// browser context (#1895).
+    pub(crate) fn auth_primed(&self) -> &tokio::sync::OnceCell<()> {
+        &self.auth_primed
     }
 
     /// The local addresses its connections leave from, when the Session
@@ -542,6 +552,13 @@ impl EgressRelay {
     /// `tls.trusted_cas`.
     pub(crate) fn exception(&self, host: &str) -> Option<ExceptionUsed> {
         lock(&self.record.terminated).get(host).cloned().flatten()
+    }
+
+    /// Whether the relay has any TLS invalid-certificate exception configured,
+    /// so callers can skip URL parsing and cookie checks on normal Sessions
+    /// (ADR 0042, #1895).
+    pub(crate) fn has_exceptions(&self) -> bool {
+        self.terminating.is_some()
     }
 
     /// Whether the relay terminates `host`'s connections for an

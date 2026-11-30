@@ -64,7 +64,7 @@
 //! [`Connection::closed`], reading no event.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -103,6 +103,10 @@ const READ: usize = 64 * 1024;
 /// of its commands and events is `C5.fetch_messages_no_rule`'s work (ADR 0140).
 const FETCH: &str = "Fetch.";
 
+/// The event that pauses a page's request or response: each one is
+/// `C5.pauses_at_defaults`'s work (ADR 0140, #1895).
+const REQUEST_PAUSED: &str = "Fetch.requestPaused";
+
 /// The commands that answer a paused request, each one `C5.answers`' unit of
 /// work (ADR 0140): it goes on, is answered or fails.
 const ANSWERS: [&str; 5] = [
@@ -113,11 +117,42 @@ const ANSWERS: [&str; 5] = [
     "Fetch.fulfillRequest",
 ];
 
-/// Counts `method`'s work on the interception's rows: a `Fetch` message, and
-/// an answer to a paused request.
-fn count_interception(work: &CountedWork, method: &str) {
+/// Target sessions used for one-time relay authentication priming (#1895),
+/// whose `Fetch` messages are counted once per Session on
+/// `C7.relay_auth_pages` rather than per page request on `C5.*`.
+type AuthPrimingSessions = Arc<crate::sync::Mutex<BTreeSet<SessionId>>>;
+
+/// Removes a relay-authentication priming session from the connection's
+/// exclusion set when dropped.
+pub struct AuthPrimingGuard {
+    sessions: AuthPrimingSessions,
+    session: SessionId,
+}
+
+impl Drop for AuthPrimingGuard {
+    fn drop(&mut self) {
+        self.sessions.lock().remove(&self.session);
+    }
+}
+
+/// Counts `method`'s work on the interception's rows: a `Fetch` message,
+/// a paused request/response event, and an answer to a paused request.
+fn count_interception(
+    work: &CountedWork,
+    method: &str,
+    session: Option<&SessionId>,
+    auth_priming: &AuthPrimingSessions,
+) {
     if method.starts_with(FETCH) {
+        if let Some(session) = session
+            && auth_priming.lock().contains(session)
+        {
+            return;
+        }
         work.count(Row::InterceptedFetchMessages);
+        if method == REQUEST_PAUSED {
+            work.count(Row::InterceptedPausesAtDefaults);
+        }
         if ANSWERS.contains(&method) {
             work.count(Row::InterceptedAnswers);
         }
@@ -134,6 +169,10 @@ struct Request {
     session: Option<SessionId>,
     params: Value,
     answer: oneshot::Sender<Result<Value, Failure>>,
+    /// Whether `Fetch.*` commands count on `C5.*` (`false` only for the
+    /// browser-launch `Fetch.enable` for worker script identity, which pauses
+    /// no page request; #1895).
+    count_fetch: bool,
 }
 
 /// Where a connection records the method of each command it sends: the
@@ -175,6 +214,8 @@ pub struct Connection {
     /// Where each command's method is recorded before it is sent; none
     /// while the CDP command log is off, so no command sends its method.
     log: Option<CommandLog>,
+    /// Target sessions running one-time relay authentication priming (#1895).
+    auth_priming: AuthPrimingSessions,
 }
 
 /// How the connection ended.
@@ -206,6 +247,8 @@ pub struct Driver<R, W> {
     /// Where each command's encode and send are counted (ADR 0140's C1): the
     /// one seam every command crosses.
     work: CountedWork,
+    /// Target sessions running one-time relay authentication priming (#1895).
+    auth_priming: AuthPrimingSessions,
 }
 
 impl Connection {
@@ -255,12 +298,15 @@ impl Connection {
     {
         let (requests, receiver) = mpsc::channel(REQUESTS);
         let (left, told) = mpsc::channel(1);
-        let joining = match on_interrupted {
-            Some(owner) => Arc::new(crate::sync::Mutex::owned(
-                readers::Joining::default(),
-                owner,
-            )),
-            None => Shared::default(),
+        let (joining, auth_priming) = match on_interrupted {
+            Some(owner) => (
+                Arc::new(crate::sync::Mutex::owned(
+                    readers::Joining::default(),
+                    owner.clone(),
+                )),
+                Arc::new(crate::sync::Mutex::owned(BTreeSet::new(), owner)),
+            ),
+            None => (Shared::default(), AuthPrimingSessions::default()),
         };
         let (ended, closed) = watch::channel(false);
         (
@@ -271,6 +317,7 @@ impl Connection {
                 closed,
                 work: work.clone(),
                 log,
+                auth_priming: Arc::clone(&auth_priming),
             },
             Driver {
                 reader,
@@ -282,8 +329,20 @@ impl Connection {
                 frame_limit: MAX_FRAME,
                 event_bytes: EVENT_BYTES,
                 work,
+                auth_priming,
             },
         )
+    }
+
+    /// Marks `session` as a one-time relay-authentication priming page whose
+    /// `Fetch` messages are counted once per Session on `C7.relay_auth_pages`
+    /// rather than per request on `C5.*` (#1895).
+    pub fn mark_auth_priming(&self, session: &SessionId) -> AuthPrimingGuard {
+        self.auth_priming.lock().insert(session.clone());
+        AuthPrimingGuard {
+            sessions: Arc::clone(&self.auth_priming),
+            session: session.clone(),
+        }
     }
 
     /// Sends `C` on `session` (the browser's own when `None`) and answers
@@ -313,6 +372,27 @@ impl Connection {
         read(C::METHOD, answer)
     }
 
+    /// Sends `C` on `session` as [`Self::send`] does, without counting its
+    /// `Fetch` domain message on per-request `C5.*` rows (for the one-time
+    /// browser-launch worker-script setup that pauses no page request; #1895).
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send`].
+    pub async fn send_browser_setup<C: crate::Command>(
+        &self,
+        session: Option<&SessionId>,
+        params: &C,
+        timeout: Duration,
+    ) -> Result<C::Returns, Failure> {
+        self.work.count(Row::CdpEncodes);
+        let params = serde_json::to_value(params).expect("invariant: a command's params serialize");
+        let answer = self
+            .send_named_with(Cow::Borrowed(C::METHOD), session, params, timeout, false)
+            .await?;
+        read(C::METHOD, answer)
+    }
+
     /// Sends `method` with its params as JSON, the way down for a command
     /// no binding names.
     ///
@@ -337,7 +417,6 @@ impl Connection {
     /// [`Connection::send_raw`] once its method is named, so its span opens
     /// with the method recorded (a layer reading a span's fields as it opens
     /// sees it).
-    #[tracing::instrument(name = "cdp_command", level = "trace", skip_all, fields(cdp.method = method.as_ref()))]
     async fn send_named(
         &self,
         method: Cow<'static, str>,
@@ -345,7 +424,21 @@ impl Connection {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, Failure> {
-        let (request, mut waiting) = self.request(method.clone(), session, params);
+        self.send_named_with(method, session, params, timeout, true)
+            .await
+    }
+
+    #[tracing::instrument(name = "cdp_command", level = "trace", skip_all, fields(cdp.method = method.as_ref()))]
+    async fn send_named_with(
+        &self,
+        method: Cow<'static, str>,
+        session: Option<&SessionId>,
+        params: Value,
+        timeout: Duration,
+        count_fetch: bool,
+    ) -> Result<Value, Failure> {
+        let (mut request, mut waiting) = self.request(method.clone(), session, params);
+        request.count_fetch = count_fetch;
         let sent = async {
             self.queue(request).await?;
             waiting.answer().await
@@ -490,6 +583,7 @@ impl Connection {
             session: session.cloned(),
             params,
             answer,
+            count_fetch: true,
         };
         (request, Waiting::new(answered, self.left.clone()))
     }
@@ -637,7 +731,7 @@ where
             tokio::select! {
                 _ = &mut stop => break Ended::Closed,
                 request = cleanup.requests.recv() => {
-                    let Some(Request { method, session, params, answer }) = request else {
+                    let Some(Request { method, session, params, answer, count_fetch }) = request else {
                         break Ended::Dropped;
                     };
                     let id = next_id;
@@ -650,7 +744,14 @@ where
                     cleanup.work.count(Row::CdpEncodes);
                     let bytes = frame(&message);
                     cleanup.work.count(Row::CdpSends);
-                    count_interception(&cleanup.work, &method);
+                    if count_fetch {
+                        count_interception(
+                            &cleanup.work,
+                            &method,
+                            session.as_ref(),
+                            &self.auth_priming,
+                        );
+                    }
                     if let Err(error) = self.writer.write_all(&bytes).await {
                         let _ = answer.send(Err(Failure::Disconnected));
                         break Ended::Broken(error.kind());
@@ -677,6 +778,7 @@ where
                                     &mut cleanup.readers,
                                     &cleanup.joining,
                                     &cleanup.work,
+                                    &self.auth_priming,
                                 );
                             }
                             Ok(None) => break,
@@ -797,6 +899,7 @@ fn dispatch(
     readers: &mut Readers,
     joining: &Shared,
     work: &CountedWork,
+    auth_priming: &AuthPrimingSessions,
 ) {
     let Ok(envelope) = serde_json::from_slice::<Envelope<'_>>(&bytes) else {
         tracing::warn!("the browser sent a message that is not a JSON object");
@@ -819,8 +922,8 @@ fn dispatch(
     let Some(method) = envelope.method.and_then(text) else {
         return;
     };
-    count_interception(work, &method);
     let session = envelope.session.and_then(text).map(SessionId);
+    count_interception(work, &method, session.as_ref(), auth_priming);
     // A target's detach comes on its parent's session: the browser's own
     // for a page, the page's for a frame it auto-attached. Its params are
     // read for the session alone, which the driver routes by.
@@ -942,6 +1045,7 @@ pub fn fuzz_pipe(data: &[u8]) {
             &mut readers,
             &driver.joining,
             &driver.work,
+            &driver.auth_priming,
         );
         if let Some(id) = answering {
             let answered = usize::try_from(id)

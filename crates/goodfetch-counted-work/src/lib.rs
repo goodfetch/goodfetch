@@ -488,9 +488,15 @@ rows! {
     /// its target's creation to its last set-up (ADR 0146): a task one of
     /// those starts later counts nothing here.
     PageTasks => "C7.page_tasks", "page_opening", "page_tasks";
+    /// `C7.relay_auth_pages`: a hidden page opened once per Session to answer
+    /// its egress relay's 407 challenge so clean pages pause nothing (#1895).
+    RelayAuthPages => "C7.relay_auth_pages", "page_opening", "relay_auth_pages";
     /// `C5.fetch_messages_no_rule`: a message of CDP's `Fetch` domain, a
     /// command sent or an event read, for a page's requests.
     InterceptedFetchMessages => "C5.fetch_messages_no_rule", "intercepted_request", "fetch_messages_no_rule";
+    /// `C5.pauses_at_defaults`: a `Fetch.requestPaused` event received for a
+    /// page's request or response (ADR 0140, #1895).
+    InterceptedPausesAtDefaults => "C5.pauses_at_defaults", "intercepted_request", "pauses_at_defaults";
     /// `C5.spawns`: a task started for a paused request or response whose
     /// verdict needs no wait, which the Page's reader answers itself.
     InterceptedSpawns => "C5.spawns", "intercepted_request", "spawns";

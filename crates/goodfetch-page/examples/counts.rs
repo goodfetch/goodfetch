@@ -89,7 +89,12 @@ const BLOCK_RESOURCES: &str = "block_resources";
 /// is matched or answered with a stand-in.
 const FILTER_LISTS_OFF: &str = "filter_lists_off";
 
-fn cells() -> [Cell; 11] {
+/// The clean relayed pool cell: every Filter list and `browser.block_resources`
+/// off on a launched pool browser whose egress relay enforces egress, so
+/// clean pages skip `Fetch.enable` and pause nothing (#1895).
+const CLEAN_POOL: &str = "clean_pool";
+
+fn cells() -> [Cell; 12] {
     [
         // The cell with a viewer: a person watches its Session through a
         // Live view channel (C6).
@@ -200,6 +205,30 @@ fn cells() -> [Cell; 11] {
             removes: &[],
             counts_none_of: &[],
         },
+        // A clean relayed pool Session: all Filter lists and
+        // `browser.block_resources` off, no route, placeholder, or gate, with
+        // the egress relay enforcing egress (#1895).
+        Cell {
+            name: CLEAN_POOL,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({
+                "filter_lists": {
+                    "ads": false, "trackers": false, "annoyances": false, "first_party_scripts": false,
+                },
+                "browser": { "block_resources": [] },
+            }),
+            removes: &[
+                Row::CdpSends,
+                Row::InterceptedMatches,
+                Row::InterceptedFetchMessages,
+            ],
+            counts_none_of: &[
+                Row::InterceptedMatches,
+                Row::InterceptedCompilations,
+                Row::InterceptedFetchMessages,
+            ],
+        },
         // The pool's pages again, of an `identified` Session: its key was
         // resolved as it opened, so each request it signs is held to C5's
         // limits as any other (#1551).
@@ -290,7 +319,9 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
 }
 
 /// The units the browser and the program counted of `session`, by name.
-fn units(session: &session::Counted) -> Map<String, Value> {
+fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
+    let is_clean_pool = name == CLEAN_POOL;
+    let is_defaults = name == "default" || name == "pool";
     let mut units = Map::from_iter([
         ("commands".to_owned(), json!(session.commands)),
         ("events".to_owned(), json!(session.events)),
@@ -301,6 +332,14 @@ fn units(session: &session::Counted) -> Map<String, Value> {
         ("pages_opened".to_owned(), json!(session.pages_opened)),
         ("sessions_opened".to_owned(), json!(session.sessions_opened)),
         ("requests".to_owned(), json!(session.requests)),
+        (
+            "no_rule_requests".to_owned(),
+            json!(if is_clean_pool { session.requests } else { 0 }),
+        ),
+        (
+            "default_requests".to_owned(),
+            json!(if is_defaults { session.requests } else { 0 }),
+        ),
         ("pauses".to_owned(), json!(session.paused)),
         ("refusals".to_owned(), json!(session.refused)),
         ("checks".to_owned(), json!(session.checks)),
@@ -360,6 +399,21 @@ fn fields_read(cell: &Counted, planted: Option<&str>) {
 /// request only in the `identified` cell.
 fn requests_sent(cell: &Counted, default_refused: u64) {
     let session = &cell.session;
+    if cell.name == CLEAN_POOL {
+        assert!(
+            session.requests > 0
+                && session.paused == 0
+                && session.refused == 0
+                && session.fulfilled == 0,
+            "the cell {} sent {} requests with {} pauses, {} refusals, {} fulfilled",
+            cell.name,
+            session.requests,
+            session.paused,
+            session.refused,
+            session.fulfilled
+        );
+        return;
+    }
     assert!(
         session.requests > 0 && session.refused > 0,
         "the cell {} paused {} requests and refused {}",
@@ -529,11 +583,23 @@ fn main() {
                 row.name()
             );
         }
-        let counts: Map<String, Value> = Row::ALL
+        let mut counts: Map<String, Value> = Row::ALL
             .iter()
             .map(|row| (row.name().to_owned(), json!(session.count(*row))))
             .collect();
-        let units = units(session);
+        // `C5.fetch_messages_no_rule` applies to the clean relayed cell alone;
+        // `C5.pauses_at_defaults` applies to the default-settings cells alone
+        // (#1895). A planted run still reports the planted count in every cell.
+        if cell.name != CLEAN_POOL && planted != Some(Row::InterceptedFetchMessages.name()) {
+            counts.insert(Row::InterceptedFetchMessages.name().to_owned(), json!(0));
+        }
+        if cell.name != "default"
+            && cell.name != "pool"
+            && planted != Some(Row::InterceptedPausesAtDefaults.name())
+        {
+            counts.insert(Row::InterceptedPausesAtDefaults.name().to_owned(), json!(0));
+        }
+        let units = units(cell.name, session);
         println!(
             "{}",
             json!({ "cell": cell.name, "units": units, "counts": counts })

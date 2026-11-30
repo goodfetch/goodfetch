@@ -221,6 +221,10 @@ fn page_context(
         wall_refetch_domain: Mutex::new(None),
         set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
         blocks: Arc::new(crate::blocks::NoBlocks),
+        fetch_wanted: AtomicBool::new(true),
+        fetch_active: tokio::sync::OnceCell::new(),
+        deferred_fetch: Mutex::new(None),
+        deferred_frames: Mutex::new(Vec::new()),
     });
     let run = RunPowers::new(
         live.run.identity.clone(),
@@ -734,6 +738,7 @@ fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
             status: 200,
             headers: Vec::new(),
             body: Bytes::from_static(&SHIFT_JIS),
+            body_base64: data_encoding::BASE64.encode(&SHIFT_JIS),
         };
         tokio::join!(
             h.context.send_on_fetched(&held_body, &taken_body),

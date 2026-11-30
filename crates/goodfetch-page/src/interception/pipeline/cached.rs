@@ -418,16 +418,18 @@ impl PageContext {
                 };
                 let map = header_map(&headers);
                 let decoded = Bytes::from(decoded);
+                let body_base64 = BASE64.encode(&decoded);
                 let reply = Reply::Fetched(RouteFetched {
                     status,
                     status_text: String::new(),
                     headers: map,
-                    body: BASE64.encode(&decoded),
+                    body: body_base64.clone(),
                 });
                 *stage = Stage::Fetched(Taken::Body {
                     status,
                     headers,
                     body: decoded,
+                    body_base64,
                 });
                 (Ok(reply), None)
             }

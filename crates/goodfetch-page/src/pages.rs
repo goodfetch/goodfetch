@@ -814,7 +814,8 @@ fn with_route_handlers(
         .with_handler(Handler::new(
             &PAGE_ROUTE,
             move |params: PageRouteParams, context: CallContext| {
-                let armed = owners.get(&params.page_id).map_or_else(
+                let owner = owners.get(&params.page_id);
+                let armed = owner.as_ref().map_or_else(
                     || Err(sessions::page_closed(&params.page_id)),
                     |owner| {
                         Interception::arm(
@@ -825,23 +826,37 @@ fn with_route_handlers(
                         )
                     },
                 );
-                async move { armed?.ended().await }
+                async move {
+                    let armed = armed?;
+                    if let Some(owner) = owner {
+                        owner.interception().ensure_fetch().await?;
+                    }
+                    armed.ended().await
+                }
             },
         ))
         .with_handler(Handler::new(
             &SESSION_ROUTE,
             move |params: SessionRouteParams, context: CallContext| {
-                let armed = sessions
-                    .interception_of(&params.session_id)
-                    .and_then(|session| {
+                let session = sessions.interception_of(&params.session_id);
+                let armed = session.as_ref().map_or_else(
+                    |error| Err(error.clone()),
+                    |session| {
                         Interception::arm(
-                            Scope::Session(&session),
+                            Scope::Session(session),
                             &params.url,
                             context.client(),
                             context.id(),
                         )
-                    });
-                async move { armed?.ended().await }
+                    },
+                );
+                async move {
+                    let armed = armed?;
+                    if let Ok(session) = session {
+                        session.ensure_fetch_all().await?;
+                    }
+                    armed.ended().await
+                }
             },
         ));
     let (continuing, falling_back, fulfilling, aborting, fetching) = (
@@ -1918,6 +1933,7 @@ impl Pages {
                 target,
             )
             .await?;
+            page.owner.interception().ensure_fetch_if_wanted().await?;
         }
         let navigated = page
             .life
@@ -2498,6 +2514,7 @@ impl Pages {
         self.consent_verdict(page_id, &page, false, context).await?;
         self.judge_unjudged(&page, page_id, None, context).await?;
         self.wall_ask_verdict(page_id, &page, context).await?;
+        page.owner.interception().ensure_fetch_if_wanted().await?;
         Ok(page)
     }
 

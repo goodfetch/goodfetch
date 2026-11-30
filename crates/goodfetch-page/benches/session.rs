@@ -581,14 +581,68 @@ struct Request {
     failed: bool,
 }
 
+/// Synthetic relay authentication probe URL used once per clean relayed
+/// Session to prime proxy credentials in the browser context (#1895).
+const AUTH_PROBE_URL: &str = "http://goodfetch-relay-auth.invalid/";
+
 /// The requests the browser paused, and the next ID it gives one.
 #[derive(Default)]
 struct Requests {
     paused: BTreeMap<String, Request>,
+    /// Target sessions on which `Fetch.enable` was sent; clean relayed pages
+    /// omit `Fetch.enable` and navigate without pausing any request (#1895).
+    fetch_enabled: BTreeSet<String>,
     next: u64,
 }
 
 impl Requests {
+    /// Pauses the one-time relay authentication probe request without counting
+    /// it as a page request or pause.
+    fn pause_auth_probe(&mut self, url: &str) -> Vec<Value> {
+        self.next += 1;
+        let (id, network_id) = (
+            format!("interception-{}", self.next),
+            format!("network-{}", self.next),
+        );
+        self.paused.insert(
+            id.clone(),
+            Request {
+                url: url.to_owned(),
+                network_id: network_id.clone(),
+                kind: "Document",
+                responded: false,
+                failed: false,
+            },
+        );
+        vec![json!({
+            "method": "Fetch.requestPaused",
+            "sessionId": SESSION,
+            "params": {
+                "requestId": id,
+                "request": {
+                    "url": url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "frameId": FRAME,
+                "resourceType": "Document",
+                "networkId": network_id,
+            },
+        })]
+    }
+
+    /// Simulates navigating a clean page whose target never enabled `Fetch`:
+    /// loads the document and its 5 subresources directly through the relay
+    /// with zero `Fetch.requestPaused` events (#1895).
+    fn navigate_unpaused(&mut self, url: &str, units: &Units) -> Vec<Value> {
+        self.next += 1;
+        let network_id = format!("network-{}", self.next);
+        // 1 Document + 5 subresources, matching `answered`'s `subresources`.
+        units.requests.fetch_add(6, Ordering::Relaxed);
+        navigated(url, &network_id)
+    }
     /// Pauses a request of `kind` to `url`, sent from the document at
     /// `document`: its events, as the browser sends them, its
     /// `Network.requestWillBeSent` first for one a page's events follow.
@@ -673,6 +727,34 @@ impl Requests {
             .paused
             .get_mut(id)
             .unwrap_or_else(|| panic!("`{method}` answers no paused request: {id}"));
+        if request.url == AUTH_PROBE_URL {
+            return match method {
+                "Fetch.continueRequest" => vec![json!({
+                    "method": "Fetch.authRequired",
+                    "sessionId": SESSION,
+                    "params": {
+                        "requestId": id,
+                        "request": {
+                            "url": request.url,
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "frameId": FRAME,
+                        "resourceType": "Document",
+                        "authChallenge": {
+                            "source": "Proxy",
+                            "origin": "http://127.0.0.1:1",
+                            "scheme": "basic",
+                            "realm": "goodfetch",
+                        },
+                    },
+                })],
+                "Fetch.continueWithAuth" => navigated(&request.url, &request.network_id),
+                _ => Vec::new(),
+            };
+        }
         match method {
             // A document's response pauses too, as does a subresource continued
             // with `interceptResponse: true` (for example, to store in the
@@ -875,6 +957,9 @@ pub(crate) fn answered(
         }
         "Page.navigate" => {
             let url = params["url"].as_str().unwrap_or_default();
+            if url == AUTH_PROBE_URL {
+                return Ok((json!({ "frameId": FRAME, "loaderId": url }), Vec::new()));
+            }
             url.clone_into(&mut page.loader);
             if url.starts_with(BUILDS_OWN) {
                 return Ok((json!({ "frameId": FRAME }), Vec::new()));
@@ -1081,18 +1166,42 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
 /// The events the browser sends once it answered `method` with `params`,
 /// past [`answered`]'s: a navigation's document pauses as it leaves, and each
 /// answer to a paused request moves that request on.
-fn moved_on(method: &str, params: &Value, requests: &mut Requests, units: &Units) -> Vec<Value> {
+fn moved_on(
+    method: &str,
+    session_id: Option<&str>,
+    params: &Value,
+    requests: &mut Requests,
+    units: &Units,
+) -> Vec<Value> {
+    if method == "Fetch.enable" {
+        if let Some(session_id) = session_id {
+            requests.fetch_enabled.insert(session_id.to_owned());
+        }
+        return Vec::new();
+    }
     if method == "Page.navigate" {
         let url = params["url"].as_str().unwrap_or_default();
         if url.starts_with(BUILDS_OWN) {
             return Vec::new();
         }
-        return requests.pause(url, "Document", url, units);
+        if url == AUTH_PROBE_URL {
+            return requests.pause_auth_probe(url);
+        }
+        if session_id.is_some_and(|session_id| requests.fetch_enabled.contains(session_id)) {
+            return requests.pause(url, "Document", url, units);
+        }
+        return requests.navigate_unpaused(url, units);
     }
     if method == "Fetch.continueRequest" {
-        units.continued.fetch_add(1, Ordering::Relaxed);
-        if signed(params) {
-            units.signed.fetch_add(1, Ordering::Relaxed);
+        let is_probe = params["requestId"]
+            .as_str()
+            .and_then(|id| requests.paused.get(id))
+            .is_some_and(|request| request.url == AUTH_PROBE_URL);
+        if !is_probe {
+            units.continued.fetch_add(1, Ordering::Relaxed);
+            if signed(params) {
+                units.signed.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     match params["requestId"].as_str() {
@@ -1474,6 +1583,7 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
         if first {
             events.extend(moved_on(
                 method,
+                command["sessionId"].as_str(),
                 &command["params"],
                 &mut requests,
                 &counts.units,

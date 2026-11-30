@@ -632,6 +632,7 @@ impl Sessions {
                     discovery.popup_opened(popup.clone());
                     if let Some(popup_owner) = self.page_owners.get(&popup) {
                         popup_owner.interception().set_popup_discovery(discovery);
+                        let _ = popup_owner.interception().ensure_fetch().await;
                     }
                     return true;
                 }

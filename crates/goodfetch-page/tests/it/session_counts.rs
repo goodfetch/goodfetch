@@ -444,6 +444,7 @@ fn a_session_counts_each_intercepted_requests_work() {
     assert_eq!(
         [
             Row::InterceptedFetchMessages,
+            Row::InterceptedPausesAtDefaults,
             Row::InterceptedAnswers,
             Row::InterceptedMatches,
             Row::InterceptedSpawns,
@@ -452,7 +453,59 @@ fn a_session_counts_each_intercepted_requests_work() {
             Row::InterceptedCompilations,
         ]
         .map(|row| work.read(row)),
-        [2 * paused + 1, paused, requests, 0, refused, 0, 0]
+        [2 * paused + 1, paused, paused, requests, 0, refused, 0, 0]
+    );
+}
+
+/// A clean relayed pool Session (all Filter lists and `browser.block_resources`
+/// off, no route, placeholder, or gate) primes the egress relay's 407
+/// credentials once per Session (`C7.relay_auth_pages == 1`) and opens its
+/// pages without `Fetch.enable`, pausing zero requests and sending zero
+/// per-request `Fetch` messages (`C5.fetch_messages_no_rule == 0`, #1895).
+#[test]
+fn a_clean_relayed_pool_session_primes_auth_once_and_pauses_nothing() {
+    let settings = Map::from_iter([
+        (
+            "filter_lists".to_owned(),
+            json!({
+                "ads": false,
+                "trackers": false,
+                "annoyances": false,
+                "first_party_scripts": false,
+            }),
+        ),
+        ("browser".to_owned(), json!({ "block_resources": [] })),
+    ]);
+    let Counted {
+        requests,
+        paused,
+        refused,
+        fulfilled,
+        sessions_opened,
+        pages_opened,
+        work,
+        ..
+    } = run_in(Browsers::Pool, settings, None);
+
+    assert_eq!((sessions_opened, pages_opened), (1, 3));
+    assert_eq!((requests, paused, refused, fulfilled), (18, 0, 0, 0));
+    assert_eq!(
+        [
+            Row::InterceptedFetchMessages,
+            Row::InterceptedPausesAtDefaults,
+            Row::InterceptedAnswers,
+            Row::InterceptedMatches,
+            Row::InterceptedSpawns,
+            Row::InterceptedCompilations,
+            Row::RelayAuthPages,
+        ]
+        .map(|row| work.read(row)),
+        [0, 0, 0, 0, 0, 0, 1]
+    );
+    assert!(
+        work.read(Row::PageOpeningCommands) <= pages_opened * 13,
+        "clean pool opening commands should stay at or below 13 per page: {} over {pages_opened}",
+        work.read(Row::PageOpeningCommands)
     );
 }
 
@@ -478,6 +531,7 @@ fn a_session_with_block_resources_blocks_its_images_with_no_compilations_or_spaw
     assert_eq!(
         [
             Row::InterceptedFetchMessages,
+            Row::InterceptedPausesAtDefaults,
             Row::InterceptedAnswers,
             Row::InterceptedMatches,
             Row::InterceptedSpawns,
@@ -486,7 +540,7 @@ fn a_session_with_block_resources_blocks_its_images_with_no_compilations_or_spaw
             Row::InterceptedCompilations,
         ]
         .map(|row| work.read(row)),
-        [2 * paused + 1, paused, requests, 0, refused, 0, 0]
+        [2 * paused + 1, paused, paused, requests, 0, refused, 0, 0]
     );
 }
 
@@ -568,6 +622,8 @@ fn an_identified_session_signs_each_request_with_one_answer_and_nothing_compiled
 /// request's unit is answered by a command, so the row passes its limit.
 #[rstest]
 #[case::fetch_messages(Row::InterceptedFetchMessages)]
+#[case::pauses_at_defaults(Row::InterceptedPausesAtDefaults)]
+#[case::relay_auth_pages(Row::RelayAuthPages)]
 #[case::spawns(Row::InterceptedSpawns)]
 #[case::file_opens(Row::InterceptedFileOpens)]
 #[case::matches(Row::InterceptedMatches)]

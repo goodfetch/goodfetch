@@ -2369,10 +2369,30 @@ simulation:
       exit 0
     fi
     # Each seed runs once; a `for` loop with no `break` retries nothing
-    # (xtask no-retry).
+    # (xtask no-retry). In T3 (`GOODFETCH_SWARM_T3=1`), seeds rotate from a
+    # fresh base seed (printed for replay) with Swarm Testing active; T1/T2
+    # stay on fixed deterministic seeds 1..=16.
     red=()
-    for seed in $(seq 1 16); do
-      echo "The Simulation from seed $seed of 16:"
+    if [[ ${GOODFETCH_SWARM_T3:-0} == 1 ]]; then
+      if [[ -n ${GOODFETCH_SWARM_BASE_SEED:-} ]]; then
+        base_seed=$GOODFETCH_SWARM_BASE_SEED
+      else
+        raw_hex=$(od -An -tx1 -N7 /dev/urandom 2>/dev/null | tr -d '[:space:]' || printf '%x' "$(date +%s)")
+        base_seed=$((0x${raw_hex} & 0x1fffffffffffff))
+        ((base_seed > 0)) || base_seed=1
+      fi
+      echo "T3 Swarm DST mode: rotating 16 seeds starting at base_seed=$base_seed"
+      seeds=()
+      for offset in $(seq 0 15); do
+        seeds+=($((base_seed + offset)))
+      done
+    else
+      seeds=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+    fi
+    idx=0
+    for seed in "${seeds[@]}"; do
+      idx=$((idx + 1))
+      echo "The Simulation from seed $seed ($idx of ${#seeds[@]}):"
       GOODFETCH_TEST_SEED="$seed" GOODFETCH_TEST_SUITE=pre-merge GOODFETCH_MODEL_TRACES="$traces" \
         RUSTFLAGS="${RUSTFLAGS:-} --cfg tokio_unstable" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/simulation" \
         cargo nextest run --locked "${packages[@]}" --test it --cargo-profile {{ test_profile }} \

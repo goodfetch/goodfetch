@@ -90,8 +90,13 @@ pub async fn with_the_blocking_pool_held<F: Future>(work: F) -> (F::Output, bool
     (output, held_throughout)
 }
 
+/// Minimum `proptest` case count enforced during `T3` rotating-seed exploration
+/// (`GOODFETCH_PROPTEST_ROTATING=1`; spec `#4188` / `#4216`).
+pub(crate) const T3_MIN_PROPTEST_CASES: u32 = 256;
+
 /// Proptest's configuration for the running test: [`proptest_config_for`]
-/// its suite and seed. `PROPTEST_CASES` is never set (ADR 0060).
+/// its suite and seed in `T1`/`T2`, or extended rotating-seed `>= 256` cases
+/// in `T3` when `GOODFETCH_PROPTEST_ROTATING=1` is set (`#4216`).
 ///
 /// # Panics
 ///
@@ -105,15 +110,50 @@ pub fn proptest_config() -> Config {
         .seed(&current_test())
         .unwrap_or_else(|error| read(&error));
     let suite = variables.suite().unwrap_or_else(|error| read(&error));
-    proptest_config_for(suite, seed)
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test support reads its own T3 rotating-proptest toggles (ADR 0060, #4216)"
+    )]
+    let rotating =
+        std::env::var("GOODFETCH_PROPTEST_ROTATING").is_ok_and(|value| value.trim() == "1");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test support reads PROPTEST_CASES only during T3 rotating exploration (#4216)"
+    )]
+    let requested_cases = if rotating {
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+    } else {
+        None
+    };
+    proptest_config_for_mode(suite, seed, rotating, requested_cases)
 }
 
-/// 16 cases in the Quick suite and 256 above it, on this seed. A test that
-/// needs another count sets it itself.
+/// 16 cases in the Quick suite and 256 above it, on this fixed seed (`T1`/`T2`).
+/// A test that needs another count sets it itself.
 pub fn proptest_config_for(suite: Suite, seed: u64) -> Config {
-    let cases = match suite {
-        Suite::Quick => 16,
-        Suite::PreMerge | Suite::Release => 256,
+    proptest_config_for_mode(suite, seed, false, None)
+}
+
+/// Builds a proptest [`Config`] for fixed `T1`/`T2` runs (`rotating = false`)
+/// or extended `T3` rotating-seed exploration (`rotating = true`, enforcing
+/// `cases >= 256`).
+pub(crate) fn proptest_config_for_mode(
+    suite: Suite,
+    seed: u64,
+    rotating: bool,
+    requested_cases: Option<u32>,
+) -> Config {
+    let cases = if rotating {
+        requested_cases
+            .unwrap_or(T3_MIN_PROPTEST_CASES)
+            .max(T3_MIN_PROPTEST_CASES)
+    } else {
+        match suite {
+            Suite::Quick => 16,
+            Suite::PreMerge | Suite::Release => 256,
+        }
     };
     Config {
         cases,

@@ -5,7 +5,7 @@ use rstest::rstest;
 
 use crate::variables::Suite;
 
-use super::{proptest_config_for, runtime};
+use super::{T3_MIN_PROPTEST_CASES, proptest_config_for, proptest_config_for_mode, runtime};
 
 #[rstest]
 #[case::quick(Suite::Quick, 16)]
@@ -22,6 +22,24 @@ fn proptest_config_runs_on_the_tests_seed() {
     let config = proptest_config_for(Suite::Quick, 9);
 
     assert_eq!(config.rng_seed, RngSeed::Fixed(9));
+}
+
+#[test]
+fn t3_rotating_proptest_enforces_at_least_256_cases_while_t1_t2_stay_fixed() {
+    let fixed_quick = proptest_config_for_mode(Suite::Quick, 9, false, Some(512));
+    assert_eq!(fixed_quick.cases, 16);
+    assert_eq!(fixed_quick.rng_seed, RngSeed::Fixed(9));
+
+    let t3_default = proptest_config_for_mode(Suite::Quick, 987_654, true, None);
+    assert_eq!(t3_default.cases, T3_MIN_PROPTEST_CASES);
+    assert_eq!(t3_default.rng_seed, RngSeed::Fixed(987_654));
+
+    let t3_clamped = proptest_config_for_mode(Suite::Quick, 987_654, true, Some(64));
+    assert_eq!(t3_clamped.cases, T3_MIN_PROPTEST_CASES);
+
+    let t3_extended = proptest_config_for_mode(Suite::PreMerge, 123_456, true, Some(512));
+    assert_eq!(t3_extended.cases, 512);
+    assert_eq!(t3_extended.rng_seed, RngSeed::Fixed(123_456));
 }
 
 #[test]

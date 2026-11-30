@@ -13,17 +13,31 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 
 use crate::seeds::{SeedStreams, seeded};
+use crate::swarm::SwarmConfig;
 
 /// A run of hosts on turmoil's network, from one seed.
 pub struct Simulation {
     world: turmoil::Sim<'static>,
     start: SystemTime,
     seeds: SeedStreams,
+    swarm: SwarmConfig,
 }
 
 impl Simulation {
     /// A Simulation of `seed`, whose wall time starts at `start`.
+    /// Respects `GOODFETCH_SWARM_T3=1` when set; otherwise keeps every fault
+    /// kind enabled (`T1`/`T2` fixed-seed default).
     pub fn new(seed: u64, start: SystemTime) -> Self {
+        Self::with_swarm(seed, start, SwarmConfig::from_env(seed))
+    }
+
+    /// A Simulation of `seed` with `T3` Swarm Testing explicitly enabled
+    /// (deterministic random fault-subset selection from `seed`).
+    pub fn new_swarm(seed: u64, start: SystemTime) -> Self {
+        Self::with_swarm(seed, start, SwarmConfig::from_seed(seed))
+    }
+
+    fn with_swarm(seed: u64, start: SystemTime, swarm: SwarmConfig) -> Self {
         let seeds = SeedStreams::derive(seed);
         let world = turmoil::Builder::new()
             .rng_seed(seeds.turmoil)
@@ -33,7 +47,14 @@ impl Simulation {
             world,
             start,
             seeds,
+            swarm,
         }
+    }
+
+    /// Active Swarm fault-subset configuration for this run.
+    #[must_use]
+    pub const fn swarm_config(&self) -> &SwarmConfig {
+        &self.swarm
     }
 
     /// The seed of the Fault plan generator's stream of the Simulation of
@@ -121,7 +142,7 @@ impl Simulation {
         &mut self,
         injections: impl IntoIterator<Item = Injection>,
     ) -> turmoil::Result {
-        let mut injections: Vec<Injection> = injections.into_iter().collect();
+        let mut injections: Vec<Injection> = self.swarm.filter_injections(injections);
         // A stable sort: one moment's faults keep their order.
         injections.sort_by_key(|injection| injection.at);
         let mut pending = injections.into_iter().peekable();
@@ -129,8 +150,12 @@ impl Simulation {
             while let Some(injection) = pending.next_if(|next| next.at <= self.elapsed()) {
                 self.inject(&injection.host, &injection.fault);
             }
-            if self.step()? {
-                return Ok(());
+            match self.step() {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => {
+                    return Err(format!("{}\ncause: {error}", self.swarm.failure_banner()).into());
+                }
             }
         }
     }

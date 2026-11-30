@@ -202,9 +202,13 @@ run_fuzz_32() {
 }
 
 run_swarm_dst_proptest() {
-  local s=0
-  GOODFETCH_SWARM_T3=1 "$just_bin" simulation || s=$?
-  PROPTEST_CASES=${PROPTEST_CASES:-256} GOODFETCH_PROPTEST_ROTATING=1 \
+  local s=0 raw_hex rotating_seed
+  raw_hex=$(od -An -tx1 -N7 /dev/urandom 2>/dev/null | tr -d '[:space:]' || printf '%x' "$(date +%s)")
+  rotating_seed=$((0x${raw_hex} & 0x1fffffffffffff))
+  ((rotating_seed > 0)) || rotating_seed=1
+  echo "T3 Swarm DST + extended proptest rotating_seed=$rotating_seed PROPTEST_CASES=${PROPTEST_CASES:-256}"
+  GOODFETCH_SWARM_T3=1 GOODFETCH_SWARM_BASE_SEED="$rotating_seed" "$just_bin" simulation || s=$?
+  PROPTEST_CASES=${PROPTEST_CASES:-256} GOODFETCH_PROPTEST_ROTATING=1 GOODFETCH_TEST_SEED="$rotating_seed" \
     cargo nextest run --locked -P quick --workspace || s=$?
   return "$s"
 }

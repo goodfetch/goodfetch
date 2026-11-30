@@ -90,12 +90,11 @@ impl Pages {
                         .await;
                 }
             }
-            Lists::LearnedOff => {
-                let domain = interception::domain_key(&response.url);
+            Lists::LearnedOff(domain) => {
                 trace::counted_provenance(
                     &page.run,
                     Row::NavigationProvenanceEntries,
-                    loaded(domain.as_deref()).learned(),
+                    loaded(Some(&domain)).learned(),
                 )
                 .await;
             }

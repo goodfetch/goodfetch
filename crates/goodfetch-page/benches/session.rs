@@ -773,8 +773,8 @@ impl BlockClassifier for ReadsMarkers {
         None
     }
 
-    fn markers(&self, _status: u16) -> Vec<&'static str> {
-        vec!["captcha-delivery"]
+    fn markers(&self, _status: u16) -> &'static [&'static str] {
+        &["captcha-delivery"]
     }
 }
 

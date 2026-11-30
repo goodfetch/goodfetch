@@ -69,18 +69,16 @@ impl Reads {
 
         let mut last_gone = None;
         for _ in 0..2 {
-            let (kept, generation) = worlds.guard(session, frame);
-            let context = if let Some(context) = kept {
-                context
-            } else {
-                work.count(Row::PageReadCommands);
-                work.count(Row::PageReadDocumentWorlds);
-                let made = self.cdp.guard_world(frame).await?;
-                if worlds.keep_guard(session, frame, made, generation) {
-                    work.count(Row::PageReadWorldCreations);
-                }
-                made
-            };
+            let (context, already_created) = worlds
+                .get_or_create_guard(session, frame, || async {
+                    work.count(Row::PageReadCommands);
+                    work.count(Row::PageReadDocumentWorlds);
+                    self.cdp.guard_world(frame).await
+                })
+                .await?;
+            if already_created {
+                work.count(Row::PageReadWorldCreations);
+            }
             work.count(Row::PageReadCommands);
             match self.cdp.call_in_world(context, function, &argument).await {
                 Ok(value) => return Ok(value.unwrap_or(None)),
@@ -375,15 +373,12 @@ impl Turn {
     async fn guard_world(&self) -> Result<i64, Unanswered> {
         let session = self.cdp.session().0.as_str();
         let frame = self.cdp.main_frame();
-        let (kept, generation) = self.worlds.guard(session, frame);
-        if let Some(context) = kept {
-            return Ok(context);
-        }
-        match self.cdp.guard_world(frame).await {
-            Ok(context) => {
-                self.worlds.keep_guard(session, frame, context, generation);
-                Ok(context)
-            }
+        match self
+            .worlds
+            .get_or_create_guard(session, frame, || self.cdp.guard_world(frame))
+            .await
+        {
+            Ok((context, _)) => Ok(context),
             Err(not_taken) => Err(self.unanswered(&not_taken).await),
         }
     }

@@ -456,7 +456,7 @@ async fn classify_reloaded_block(
         proxy::party(proxy.response(&response.url, proxy_status))
     });
     let markers = match party {
-        proxy::Party::Proxy => Vec::new(),
+        proxy::Party::Proxy => &[][..],
         proxy::Party::Site => blocks.markers(response.status),
     };
     let holding: Vec<String> = if markers.is_empty() {
@@ -475,6 +475,9 @@ async fn classify_reloaded_block(
             .and_then(|found| serde_json::from_value(found).ok())
             .unwrap_or_default()
     };
+    if holding.is_empty() {
+        return blocks.classify(response, party, "");
+    }
     blocks.classify(response, party, &holding.join("\n"))
 }
 

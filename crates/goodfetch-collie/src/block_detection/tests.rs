@@ -1,11 +1,35 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_page::Party;
+use goodfetch_page::blocks::BlockClassifier;
 use goodfetch_protocol::block::BlockCause;
+use goodfetch_protocol::page::PageResponse;
 use rstest::rstest;
 
 use super::rules::{HeaderMarker, RULES, Source};
-use super::{Document, Response, classify};
+use super::{Classification, Detector, classify_headers, markers};
+
+/// What `classify` reads of a response in unit tests.
+struct Response<'a> {
+    status: u16,
+    headers: &'a [(&'a str, &'a str)],
+    party: Party,
+}
+
+/// What `classify` reads of the document a response carries in unit tests.
+struct Document<'a> {
+    markup: &'a str,
+}
+
+/// Helper calling `classify_headers` with slice headers for unit tests.
+fn classify(response: &Response<'_>, document: &Document<'_>) -> Option<Classification> {
+    classify_headers(
+        response.status,
+        || response.headers.iter().copied(),
+        response.party,
+        document.markup,
+    )
+}
 
 /// The headers the corpus's interstitial is served with.
 const INTERSTITIAL_HEADERS: &[(&str, &str)] =
@@ -209,4 +233,49 @@ fn each_covered_vendor_names_rules_that_exist() {
             );
         }
     }
+}
+
+/// `markers(status)` borrows a precomputed, sorted, deduplicated static slice
+/// built once from `RULES`, returning the identical pointer across calls and
+/// an empty slice for statuses with no document markers (ADR 0140's C4, case
+/// C4-6, #3240).
+#[test]
+fn markers_returns_cached_sorted_static_slice_per_status() {
+    let empty: &[&str] = &[];
+    let first_200 = markers(200);
+    let second_200 = Detector.markers(200);
+    assert_ne!(first_200, empty);
+    assert!(std::ptr::eq(first_200, second_200));
+    assert!(first_200.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let first_403 = markers(403);
+    let second_403 = Detector.markers(403);
+    assert!(first_403.len() > first_200.len());
+    assert!(std::ptr::eq(first_403, second_403));
+    assert!(first_403.windows(2).all(|pair| pair[0] < pair[1]));
+
+    assert_ne!(markers(429), empty);
+    assert_eq!(markers(404), empty);
+    assert_eq!(markers(502), empty);
+}
+
+/// `Detector::classify` matches mixed-case headers and markup lazily without
+/// losing case-insensitive matching or `unless` guards (C4-6).
+#[test]
+fn detector_classify_handles_mixed_case_headers_and_markup() {
+    let response = PageResponse {
+        url: "https://site.test/blocked".to_owned(),
+        status: 403,
+        status_text: "Forbidden".to_owned(),
+        headers: BTreeMap::from([("CF-Mitigated".to_owned(), "CHALLENGE".to_owned())]),
+        encoding: None,
+        request_id: "req-1".to_owned(),
+        from_service_worker: false,
+    };
+    let block = Detector
+        .classify(&response, Party::Site, "")
+        .expect("mixed-case cf-mitigated header classifies as challenge");
+    assert_eq!(block.cause, BlockCause::Challenge);
+    assert_eq!(block.rule, "cloudflare_challenge");
+    assert!(Detector.classify(&response, Party::Proxy, "").is_none());
 }

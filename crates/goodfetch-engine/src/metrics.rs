@@ -322,6 +322,45 @@ impl Metrics {
         )
     }
 
+    /// A shared up-down counter for `metric`, cloneable across tasks that
+    /// add and subtract exact deltas (such as pending bytes held by live
+    /// attempts).
+    pub fn shared_level(&self, metric: &goodfetch_protocol::catalog::Metric) -> SharedLevel {
+        SharedLevel(
+            self.0
+                .meter
+                .i64_up_down_counter(metric.name)
+                .with_description(metric.description)
+                .with_unit(metric.unit)
+                .build(),
+        )
+    }
+
+    /// A `u64` gauge for `metric` with no label, cloneable across tasks.
+    pub fn u64_gauge(&self, metric: &goodfetch_protocol::catalog::Metric) -> U64Gauge {
+        U64Gauge(
+            self.0
+                .meter
+                .u64_gauge(metric.name)
+                .with_description(metric.description)
+                .with_unit(metric.unit)
+                .build(),
+        )
+    }
+
+    /// An `f64` counter for `metric` with no label (for example, seconds
+    /// spent held back by a budget).
+    pub fn f64_counter(&self, metric: &goodfetch_protocol::catalog::Metric) -> F64Counter {
+        F64Counter(
+            self.0
+                .meter
+                .f64_counter(metric.name)
+                .with_description(metric.description)
+                .with_unit(metric.unit)
+                .build(),
+        )
+    }
+
     /// A Run of `kind` became live, started or resumed.
     pub(crate) fn run_live(&self, kind: RunKind) {
         self.0
@@ -451,6 +490,40 @@ impl Occurrences {
     /// Counts `count` more.
     pub fn add(&self, count: u64) {
         self.0.add(count, &[]);
+    }
+}
+
+/// An up-down counter shared across tasks, recording exact positive or
+/// negative deltas with no label.
+#[derive(Clone, Debug)]
+pub struct SharedLevel(UpDownCounter<i64>);
+
+impl SharedLevel {
+    /// Adjusts the level by `delta`.
+    pub fn add(&self, delta: i64) {
+        self.0.add(delta, &[]);
+    }
+}
+
+/// A `u64` gauge with no label, recording instantaneous or high-water values.
+#[derive(Clone, Debug)]
+pub struct U64Gauge(Gauge<u64>);
+
+impl U64Gauge {
+    /// Records `value`.
+    pub fn record(&self, value: u64) {
+        self.0.record(value, &[]);
+    }
+}
+
+/// An `f64` counter with no label, accumulating durations or fractional units.
+#[derive(Clone, Debug)]
+pub struct F64Counter(Counter<f64>);
+
+impl F64Counter {
+    /// Adds `value`.
+    pub fn add(&self, value: f64) {
+        self.0.add(value, &[]);
     }
 }
 

@@ -2021,6 +2021,7 @@ impl Fetching<'_> {
             secret_headers: BTreeMap::new(),
             browser_stop: goodfetch_fetch_tier::BrowserStop::default(),
             browser_chain: goodfetch_fetch_tier::BrowserChain::default(),
+            attempt_bytes: of_run.pending_bytes.attempt(),
         })
     }
 

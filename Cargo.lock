@@ -3458,6 +3458,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff 0.2.38",
+ "loom",
  "proptest",
  "psl",
  "quick-xml 0.41.0",

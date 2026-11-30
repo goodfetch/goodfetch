@@ -40,6 +40,7 @@ mod hedging;
 mod http_profile;
 mod kept_responses;
 mod light_browser;
+mod pending_bytes;
 mod proxied;
 mod redirects;
 mod redundant;
@@ -98,6 +99,7 @@ pub use light_browser::{
     LIGHTPANDA, Prepared as LightBrowserBuild, pins as light_browser_pins,
     prepare as prepare_light_browser, unsent as light_browser_unsent,
 };
+pub use pending_bytes::{AttemptBytes, PendingBytes, PendingBytesGuard};
 pub use redundant::Requester;
 pub use refresh::fuzz_refresh;
 pub use served_calls::serves as tier_serves;

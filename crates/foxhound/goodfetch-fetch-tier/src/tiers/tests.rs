@@ -753,6 +753,7 @@ async fn test_run_hand_over(
         hops: Arc::new(AllowHops),
         addresses: None,
         following: crate::chain::Following::of(&resolved),
+        pending_bytes: crate::PendingBytes::for_run(live.parts.identity.metrics()),
     });
     (of_run, admission.second_copies())
 }
@@ -792,6 +793,7 @@ fn test_hand_over(
         secret_headers: std::collections::BTreeMap::new(),
         browser_stop: BrowserStop::default(),
         browser_chain: BrowserChain::default(),
+        attempt_bytes: of_run.pending_bytes.attempt(),
     })
 }
 
@@ -893,6 +895,32 @@ async fn attempt_guard_drop_and_popups_leave_no_browser_table_entries() {
         "a panicking attempt must leave zero table entries, got {:?}",
         tiers.table_counts()
     );
+
+    // Proof for #3244: a panic while an attempt holds pending body bytes on
+    // its AttemptPages guard returns the Run's pending bytes to 0 on unwind.
+    let bytes_hand_over = test_hand_over(
+        &of_run,
+        &second_copies,
+        "req-bytes",
+        1,
+        Arc::clone(&hand_over.lease),
+    );
+    let bytes_guard = tiers.attempt_pages(Arc::clone(&bytes_hand_over));
+    let held_body = bytes_hand_over.attempt_bytes.hold(4_096);
+    assert_eq!(of_run.pending_bytes.read(), 4_096);
+    assert_eq!(of_run.pending_bytes.peak(), 4_096);
+    let panicked_bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _held_pages = bytes_guard;
+        let _held_body = held_body;
+        panic!("simulated attempt panic while holding pending body bytes");
+    }));
+    assert!(panicked_bytes.is_err());
+    assert_eq!(
+        of_run.pending_bytes.read(),
+        0,
+        "a panicking attempt must return its pending bytes to 0"
+    );
+    assert_eq!(of_run.pending_bytes.peak(), 4_096);
 
     live.finish().await;
 }

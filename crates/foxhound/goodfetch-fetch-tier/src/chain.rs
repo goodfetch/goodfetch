@@ -58,6 +58,7 @@ use serde_json::json;
 use url::Url;
 
 use crate::driver::{FetchFailure, Fetched, Hop};
+use crate::pending_bytes::PendingBytesGuard;
 pub(crate) use crate::redirects::{self, Next, next as next_redirect};
 use crate::refresh::{self, Refresh};
 
@@ -216,6 +217,14 @@ pub trait HopGate: Send + Sync {
     /// [`Stop::Skipped`] with `duplicate` when another request's chain or
     /// admission reached `hop`'s key first (ADR 0120).
     fn reached<'a>(&'a self, hop: &'a Hop) -> Gating<'a, Result<(), Stop>>;
+
+    /// Called once a hop's body finished downloading, before any markup read
+    /// or CPU-pool analysis runs; the returned guard holds the body's pending
+    /// bytes until the hop is replaced or handed off to its served page
+    /// (spec #2194).
+    fn body_fetched(&self, _bytes: u64) -> Option<PendingBytesGuard> {
+        None
+    }
 }
 
 /// Follows the chain from `first` under `following`, each hop fetched with
@@ -281,11 +290,13 @@ impl Redirected {
 }
 
 /// The document a chain ended on, with what its [`Reading`] read of it,
-/// if it read it, and each redirect hop it followed to reach it, in order.
+/// if it read it, each redirect hop it followed to reach it, in order, and
+/// the pending-bytes guard holding the body until its served page closes.
 pub(crate) struct Followed<T> {
     pub(crate) fetched: Fetched,
     pub(crate) read: Option<T>,
     pub(crate) redirects: Vec<Redirected>,
+    pub(crate) body_guard: Option<PendingBytesGuard>,
 }
 
 /// What a hop's document is read into when the chain reads its markup for
@@ -419,8 +430,13 @@ where
             gate.answered(&hop, clock.now().duration_since(sent)).await;
             // The hop's answer arrived: its permit is released (ADR 0118).
             drop(permit.take());
+            let body_guard =
+                gate.body_fetched(u64::try_from(fetched.body.len()).unwrap_or(u64::MAX));
             let next = match next_hop(&hop, &mut fetched, following, (owner, reading)).await? {
-                Step::Next(next) => next,
+                Step::Next(next) => {
+                    drop(body_guard);
+                    next
+                }
                 Step::End(read) => {
                     if !redirects.is_empty() {
                         gate.reached(&hop).await?;
@@ -429,6 +445,7 @@ where
                         fetched,
                         read,
                         redirects: std::mem::take(redirects),
+                        body_guard,
                     });
                 }
             };

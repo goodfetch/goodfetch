@@ -564,6 +564,7 @@ pub(super) async fn run_hand_over(
         hops,
         addresses: http.map(HttpTier::address_check),
         following: goodfetch_fetch_tier::Following::of(settings),
+        pending_bytes: goodfetch_fetch_tier::PendingBytes::for_run(run.browser.identity.metrics()),
     })
 }
 

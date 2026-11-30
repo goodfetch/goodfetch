@@ -119,6 +119,7 @@ use crate::content_types::ContentTypes;
 use crate::discovered_api::Capture;
 use crate::driver::Hop;
 use crate::headers::Headers;
+use crate::pending_bytes::{AttemptBytes, PendingBytes, PendingBytesGuard};
 use crate::site_preferences::{
     self, AfterRobotsTxt, Reading, RefusedBy, Request, RobotsTxtCopies, SitePreferences,
 };
@@ -246,6 +247,9 @@ pub struct HandOver {
     /// (ADR 0118), enforcing `fetch.redirect.max` and reporting hops to the
     /// Frontier.
     pub browser_chain: BrowserChain,
+    /// Per-attempt ledger of pending analysis bytes owned by [`AttemptPages`](crate::AttemptPages)
+    /// (spec #2194).
+    pub attempt_bytes: AttemptBytes,
 }
 
 /// A redirect hop of a crawl request, as the actor that owns its crawl's
@@ -341,6 +345,8 @@ pub struct RunHandOver {
     /// Redirect and refresh-following settings compiled once at crawl start
     /// (ADRs 0118 and 0138).
     pub following: Following,
+    /// The Run's atomic counter of bytes waiting for analysis (spec #2194).
+    pub pending_bytes: PendingBytes,
 }
 
 /// Crawl-level stop reason recorded when the browser tier's navigation gate
@@ -1677,5 +1683,9 @@ impl HopGate for ChainGate {
                 }
             }
         })
+    }
+
+    fn body_fetched(&self, bytes: u64) -> Option<PendingBytesGuard> {
+        Some(self.hand_over.attempt_bytes.hold(bytes))
     }
 }

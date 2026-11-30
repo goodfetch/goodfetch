@@ -940,6 +940,24 @@ pub const CRAWL_DOMAIN_ORDER: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `crawl.analysis.max_pending_bytes`'s default: 16 MiB (spec #2194).
+pub const DEFAULT_ANALYSIS_MAX_PENDING_BYTES: u64 = 16 * 1024 * 1024;
+
+/// `crawl.analysis.max_pending_bytes` (spec #2194).
+pub const CRAWL_ANALYSIS_MAX_PENDING_BYTES: Setting = Setting {
+    name: "crawl.analysis.max_pending_bytes",
+    description: "The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.",
+    kind: ValueKind::Count,
+    default: sixteen_mebibytes,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// What a Spare page holds while it waits for its Session's next request
 /// (ADR 0143).
 pub const SPARE_PAGES: &[&str] = &["live", "blank"];
@@ -1017,6 +1035,10 @@ fn sixteen() -> Value {
     Value::from(16_u64)
 }
 
+fn sixteen_mebibytes() -> Value {
+    Value::from(DEFAULT_ANALYSIS_MAX_PENDING_BYTES)
+}
+
 fn no() -> Value {
     Value::Bool(false)
 }
@@ -1058,6 +1080,42 @@ pub const WORK_ITEM_RETRIED: Metric = Metric {
     unit: "{work_item}",
     labels: &[],
     stability: Stability::Stable,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `goodfetch.crawl.analysis_pending_bytes`: the bytes of fetched pages
+/// waiting for analysis and their handlers (spec #2194; ADR 0050).
+pub const ANALYSIS_PENDING_BYTES: Metric = Metric {
+    name: "goodfetch.crawl.analysis_pending_bytes",
+    description: "The bytes of fetched pages waiting for analysis and their handlers across the live crawl Runs, summed over them.",
+    instrument: Instrument::UpDownCounter,
+    unit: "By",
+    labels: &[],
+    stability: Stability::Experimental,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `goodfetch.crawl.analysis_held_seconds`: the time crawl admission spent
+/// held back by `crawl.analysis.max_pending_bytes` (spec #2194; ADR 0050).
+pub const ANALYSIS_HELD_SECONDS: Metric = Metric {
+    name: "goodfetch.crawl.analysis_held_seconds",
+    description: "The time crawl Runs spent with admission held back by `crawl.analysis.max_pending_bytes`.",
+    instrument: Instrument::Counter,
+    unit: "s",
+    labels: &[],
+    stability: Stability::Experimental,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `goodfetch.crawl.analysis_pending_bytes_peak`: the most bytes of fetched
+/// pages waiting for analysis a crawl Run held at once (spec #2194; ADR 0050).
+pub const ANALYSIS_PENDING_BYTES_PEAK: Metric = Metric {
+    name: "goodfetch.crawl.analysis_pending_bytes_peak",
+    description: "The most bytes of fetched pages waiting for analysis and their handlers a crawl Run held at once.",
+    instrument: Instrument::Gauge,
+    unit: "By",
+    labels: &[],
+    stability: Stability::Experimental,
     arrived_in: ARRIVED_IN,
 };
 
@@ -1124,7 +1182,14 @@ pub const ENTRIES: Entries = Entries {
         PARTITIONS_EXCEED_GROUP_MEMBERS,
     ],
     plugin_kinds: &[],
-    metrics: &[WORK_ITEM_QUEUED, WORK_ITEM_LEASED, WORK_ITEM_RETRIED],
+    metrics: &[
+        WORK_ITEM_QUEUED,
+        WORK_ITEM_LEASED,
+        WORK_ITEM_RETRIED,
+        ANALYSIS_PENDING_BYTES,
+        ANALYSIS_HELD_SECONDS,
+        ANALYSIS_PENDING_BYTES_PEAK,
+    ],
     settings: &[
         TIMEOUT_HANDLER,
         CRAWL_HANDLE_STATUSES,
@@ -1136,6 +1201,7 @@ pub const ENTRIES: Entries = Entries {
         CRAWL_HANDLER_CONCURRENCY,
         CRAWL_DOMAIN_KEYS,
         CRAWL_DOMAIN_ORDER,
+        CRAWL_ANALYSIS_MAX_PENDING_BYTES,
         CRAWL_KEEP_ALIVE,
         CRAWL_BROWSER_PAGE_REUSE,
         CRAWL_BROWSER_SPARE_PAGE,

@@ -128,6 +128,7 @@ use crate::driver::{
 use crate::expected_page::{self, Verdict};
 use crate::gate::{Admitted, ChainGate, EndedLease, Gate, HandOver, Lease, RobotsTxtFetch};
 use crate::light_browser::{LightBrowser, LightSession};
+use crate::pending_bytes::{AttemptBytes, PendingBytesGuard};
 use crate::proxied::SessionProxies;
 use crate::redundant::{OfRun, Redundant, Requester};
 use crate::transports::{
@@ -257,6 +258,7 @@ impl Served {
         pages.links.remove(page_id);
         pages.encodings.remove(page_id);
         pages.replays.remove(page_id);
+        pages.pending_bytes.remove(page_id);
         let use_signals = pages.use_signals.remove(page_id).unwrap_or_default();
         let page = Arc::unwrap_or_clone(pages.open.remove(page_id)?);
         let key = AttemptKey::from_hand_over(&page.hand_over);
@@ -378,6 +380,7 @@ impl Served {
                 pages.encodings.remove(&page_id);
                 pages.replays.remove(&page_id);
                 pages.use_signals.remove(&page_id);
+                pages.pending_bytes.remove(&page_id);
             }
             let stray_owners: Vec<PageId> = pages
                 .own_browser_owners
@@ -777,6 +780,7 @@ pub struct AttemptPages {
     served: Arc<Served>,
     key: AttemptKey,
     run: Arc<BrowserRun>,
+    attempt_bytes: AttemptBytes,
 }
 
 impl AttemptPages {
@@ -793,6 +797,7 @@ impl AttemptPages {
 impl Drop for AttemptPages {
     fn drop(&mut self) {
         self.served.reclaim_attempt(&self.key, Some(&self.run));
+        self.attempt_bytes.release_all();
     }
 }
 
@@ -855,6 +860,9 @@ struct Pages {
     /// The plan each `discovered_api` page replays its calls by, and the
     /// waits armed on it (ADR 0020).
     replays: BTreeMap<PageId, Replaying>,
+    /// The pending-analysis byte guard held by each open served page until it
+    /// closes or its attempt's [`AttemptPages`] guard drops (spec #2194).
+    pending_bytes: BTreeMap<PageId, PendingBytesGuard>,
 }
 
 impl Pages {
@@ -869,6 +877,7 @@ impl Pages {
             self.encodings.remove(page_id);
             self.replays.remove(page_id);
             self.use_signals.remove(page_id);
+            self.pending_bytes.remove(page_id);
         }
         for page_id in owned.browser.iter().chain(owned.own_browser.iter()) {
             if let Some(read) = self.browser.remove(page_id)
@@ -1658,6 +1667,7 @@ impl FetchTiers {
     pub fn attempt_pages(&self, hand_over: Arc<HandOver>) -> AttemptPages {
         let key = AttemptKey::from_hand_over(&hand_over);
         let run = Arc::clone(hand_over.run());
+        let attempt_bytes = hand_over.attempt_bytes.clone();
         lock(&self.served.handed).insert(
             key.clone(),
             AttemptEntry {
@@ -1672,6 +1682,7 @@ impl FetchTiers {
             served: Arc::clone(&self.served),
             key,
             run,
+            attempt_bytes,
         }
     }
 
@@ -2229,6 +2240,7 @@ impl FetchTiers {
             fetched,
             read: opened,
             redirects,
+            body_guard,
         }: Followed<Opened>,
         (hand_over, forced, ahead, deferred_cache): (
             &Arc<HandOver>,
@@ -2327,6 +2339,9 @@ impl FetchTiers {
             }),
         );
         pages.opened(&page_id, opened);
+        if let Some(guard) = body_guard {
+            pages.pending_bytes.insert(page_id.clone(), guard);
+        }
         let key = AttemptKey::from_hand_over(hand_over);
         if let Some(owned) = pages.by_attempt.get_mut(&key) {
             owned.served.insert(page_id.clone());

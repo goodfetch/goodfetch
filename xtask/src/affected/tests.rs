@@ -348,6 +348,7 @@ fn the_kennel_does_not_run_for_a_change_neither_its_build_nor_its_tests_reach(
 #[case::an_image_beside_the_adrs(&["docs/adr/0135-local-gate.md", "docs/adr/flow.svg"], "quick")]
 #[case::no_change(&[], "quick")]
 #[case::the_quality_register(&["TESTING.md"], "full")]
+#[case::the_quality_register_manifest(&["ci/quality-register.toml"], "full")]
 #[case::a_crate(&["crates/goodfetch-collie/src/main.rs"], "full")]
 #[case::markdown_a_crate_owns(&["crates/foxhound/README.md"], "full")]
 #[case::a_skill(&["skills/collie/SKILL.md"], "full")]
@@ -571,6 +572,10 @@ fn a_change_to_the_register_runs_perf() {
     let selection = select_paths(&["TESTING.md"]);
 
     assert!(selection.selects(Job::Perf), "{selection}");
+
+    let manifest = select_paths(&["ci/quality-register.toml"]);
+
+    assert!(manifest.selects(Job::Perf), "{manifest}");
 }
 
 /// TESTING.md as a change's base holds it, for the cases below.

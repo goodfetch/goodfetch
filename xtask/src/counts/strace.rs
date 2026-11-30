@@ -61,7 +61,11 @@ const TRACE_FOLDER: &str = "trace";
 /// The part of the merge gate this is, as a skip names it.
 const PART: &str = "xtask counts --strace";
 
-pub(super) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
+pub(super) fn run(
+    arguments: &Arguments,
+    should_prove: bool,
+    environment: &Environment,
+) -> Result<ExitCode> {
     if !cfg!(target_os = "linux") {
         return skip(environment, "strace runs on Linux only");
     }
@@ -79,8 +83,8 @@ pub(super) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     let at_once = arguments.callgrind_at_once(environment)?;
     let mut findings = Vec::new();
     for family in families {
-        let executable = arguments.executable_for(family, false, environment)?;
-        if arguments.prove {
+        let executable = arguments.executable_for(family, super::BuildProfile::Dev, environment)?;
+        if should_prove {
             for bypass in family.bypasses {
                 let caught = !traced(family, &executable, Some(bypass), at_once)?
                     .findings()

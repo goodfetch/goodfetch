@@ -8,8 +8,9 @@ use rstest::rstest;
 use crate::workspace::{Outcome, Workspace, finding};
 
 const TESTING: &str = "TESTING.md";
+const MANIFEST: &str = "ci/quality-register.toml";
 
-/// A register in the real one's shape, with the sections the guard reads.
+/// A `TESTING.md` in the real one's shape, with the text sections the guard reads.
 const REGISTER: &str = "\
 # Testing
 
@@ -27,30 +28,6 @@ Until the gate's spec builds them, this prose changes freely.
 
 - **A change the Floor would flag carries a commit trailer.**
 
-### Enforced
-
-| Dimension | Rule | Checked by | Runs at |
-|---|---|---|---|
-| Rust lints | 0 warnings | `just lint` | merge gate |
-| `F2.syncs` | ≤ 2 per attempt | `xtask counts` | implementer done |
-
-### Measured, not yet enforced
-
-The ratchet.
-
-| Row | Metric, per unit | Contract | Today | Benchmark | Direction |
-|---|---|---|---|---|---|
-| `F1.parses` | parses per page | ≤ 1 (0 streaming) | 3 | B1 | must not grow |
-| `F1.file_opens` | files per page | 2 | after #1583 | B1 | must not grow |
-| `C3.commands` | commands | no cap yet | after #1583 | B2 | must not grow |
-| `coverage.project` | line coverage | none: a ratchet | 62.5 | `just coverage all` | must not fall (0.5 %) |
-
-### Exceptions
-
-| ID | Rule | Path | Reason | Owner | Expires | Removed by |
-|---|---|---|---|---|---|---|
-| X1 | `F1.parses`, `F1.file_opens` | F1 | 3 parses | Jean-Baptiste Manillier | 2027-01-30 | #1577 |
-
 ### Rules
 
 - **Tightening is silent; loosening is loud.**
@@ -60,12 +37,92 @@ The ratchet.
 Not the register.
 ";
 
+/// A typed `ci/quality-register.toml` in the real one's shape.
+const MANIFEST_TOML: &str = r##"
+version = 1
+
+[[enforced_check]]
+dimension = "Rust lints"
+rule = "0 warnings"
+checked_by = ["just lint"]
+runs_at = "merge gate"
+
+[[enforced_check]]
+dimension = "F2.syncs"
+rule = "≤ 2 per attempt"
+checked_by = ["xtask counts"]
+runs_at = "implementer done"
+
+[[exception]]
+id = "X1"
+rules = ["F1.parses", "F1.file_opens"]
+path = "F1"
+reason = "3 parses"
+owner = "Jean-Baptiste Manillier"
+expires = "2027-01-30"
+removed_by = "#1577"
+
+[[row]]
+id = "F1.parses"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "parses per page"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 1, text = "≤ 1 (0 streaming)" }
+today = { value = 3 }
+tolerance = 0
+
+[[row]]
+id = "F1.file_opens"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "files per page"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 2, text = "2" }
+today = { not_run_yet = "#1583" }
+tolerance = 0
+
+[[row]]
+id = "C3.commands"
+path = "C3"
+family = "B2"
+unit = "attempts"
+metric = "commands"
+tier = "telemetry"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { text = "no cap yet" }
+today = { not_run_yet = "#1583" }
+tolerance = 0
+
+[[row]]
+id = "coverage.project"
+path = "meta"
+family = "perf"
+unit = "percent"
+metric = "line coverage"
+tier = "telemetry"
+runs_at = "perf"
+scaling = "marginal_slope"
+direction = "must_not_fall"
+contract = { text = "none: a ratchet" }
+today = { value = 62.5 }
+tolerance = 0.005
+"##;
+
 const TEST: &str = "#[test]\nfn it_holds() {\n    assert!(true);\n}\n";
 
 /// A repository holding the register and `files`, committed: the merge base.
 fn repository(files: &[(&str, &str)]) -> (Workspace, String) {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(TESTING, REGISTER.as_bytes());
+    workspace.write(MANIFEST, MANIFEST_TOML.as_bytes());
     for (path, contents) in files {
         workspace.write(path, contents.as_bytes());
     }
@@ -358,122 +415,154 @@ fn a_kept_test_is_not_deleted(
 /// Each way of weakening the register, against the register's own rules.
 #[rstest]
 #[case::contract_raised(
-    "| ≤ 1 (0 streaming) | 3 |",
-    "| ≤ 2 (0 streaming) | 3 |",
+    MANIFEST,
+    "contract = { max = 1, text = \"≤ 1 (0 streaming)\" }",
+    "contract = { max = 2, text = \"≤ 2 (0 streaming)\" }",
     "row-weakened",
     "F1.parses"
 )]
 #[case::contract_detail_changed(
-    "| ≤ 1 (0 streaming) | 3 |",
-    "| ≤ 1 (1 streaming) | 3 |",
+    MANIFEST,
+    "contract = { max = 1, text = \"≤ 1 (0 streaming)\" }",
+    "contract = { max = 1, text = \"≤ 1 (1 streaming)\" }",
     "row-weakened",
     "F1.parses"
 )]
 #[case::contract_lost_its_number(
-    "| 2 | after #1583 |",
-    "| no cap | after #1583 |",
+    MANIFEST,
+    "contract = { max = 2, text = \"2\" }",
+    "contract = { text = \"no cap\" }",
     "row-weakened",
     "F1.file_opens"
 )]
 #[case::today_raised(
-    "| ≤ 1 (0 streaming) | 3 |",
-    "| ≤ 1 (0 streaming) | 4 |",
+    MANIFEST,
+    "today = { value = 3 }",
+    "today = { value = 4 }",
     "row-weakened",
     "F1.parses"
 )]
 #[case::today_lost_its_number(
-    "| ≤ 1 (0 streaming) | 3 |",
-    "| ≤ 1 (0 streaming) | later |",
+    MANIFEST,
+    "today = { value = 3 }",
+    "today = { note = \"later\" }",
     "row-weakened",
     "F1.parses"
 )]
 #[case::ratchet_lowered_where_it_must_not_fall(
-    "| 62.5 |",
-    "| 60 |",
+    MANIFEST,
+    "today = { value = 62.5 }",
+    "today = { value = 60 }",
     "row-weakened",
     "coverage.project"
 )]
 #[case::direction_changed(
-    "| 3 | B1 | must not grow |",
-    "| 3 | B1 | none |",
+    MANIFEST,
+    "direction = \"must_not_fall\"",
+    "direction = \"must_not_grow\"",
     "row-weakened",
-    "F1.parses"
+    "coverage.project"
 )]
 #[case::measured_row_removed(
-    "| `F1.file_opens` | files per page | 2 | after #1583 | B1 | must not grow |\n",
+    MANIFEST,
+    "[[row]]\nid = \"F1.file_opens\"\npath = \"F1\"\nfamily = \"B1\"\nunit = \"pages\"\nmetric = \"files per page\"\ntier = \"telemetry\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { max = 2, text = \"2\" }\ntoday = { not_run_yet = \"#1583\" }\ntolerance = 0\n",
     "",
     "row-weakened",
     "F1.file_opens"
 )]
 #[case::enforced_row_removed(
-    "| Rust lints | 0 warnings | `just lint` | merge gate |\n",
+    MANIFEST,
+    "[[enforced_check]]\ndimension = \"Rust lints\"\nrule = \"0 warnings\"\nchecked_by = [\"just lint\"]\nruns_at = \"merge gate\"\n",
     "",
     "row-weakened",
     "Rust lints"
 )]
 #[case::enforced_limit_raised(
-    "| ≤ 2 per attempt |",
-    "| ≤ 3 per attempt |",
+    MANIFEST,
+    "rule = \"≤ 2 per attempt\"",
+    "rule = \"≤ 3 per attempt\"",
     "row-weakened",
     "F2.syncs"
 )]
-#[case::enforced_command_changed("| `xtask counts` |", "| `true` |", "row-weakened", "F2.syncs")]
+#[case::enforced_command_changed(
+    MANIFEST,
+    "checked_by = [\"xtask counts\"]",
+    "checked_by = [\"true\"]",
+    "row-weakened",
+    "F2.syncs"
+)]
 #[case::enforced_moment_changed(
-    "| `xtask counts` | implementer done |",
-    "| `xtask counts` | never |",
+    MANIFEST,
+    "runs_at = \"implementer done\"",
+    "runs_at = \"never\"",
     "row-weakened",
     "F2.syncs"
 )]
 #[case::enforced_demoted(
-    "| `F2.syncs` | ≤ 2 per attempt | `xtask counts` | implementer done |\n",
+    MANIFEST,
+    "[[enforced_check]]\ndimension = \"F2.syncs\"\nrule = \"≤ 2 per attempt\"\nchecked_by = [\"xtask counts\"]\nruns_at = \"implementer done\"\n",
     "",
     "row-weakened",
     "F2.syncs"
 )]
-#[case::exception_extended("| 2027-01-30 |", "| 2027-06-30 |", "exception-weakened", "X1")]
+#[case::exception_extended(
+    MANIFEST,
+    "expires = \"2027-01-30\"",
+    "expires = \"2027-06-30\"",
+    "exception-weakened",
+    "X1"
+)]
 #[case::exception_widened(
-    "| `F1.parses`, `F1.file_opens` | F1 |",
-    "| `F1.parses`, `F1.file_opens`, `F2.syncs` | F1 |",
+    MANIFEST,
+    "rules = [\"F1.parses\", \"F1.file_opens\"]",
+    "rules = [\"F1.parses\", \"F1.file_opens\", \"F2.syncs\"]",
     "exception-weakened",
     "X1"
 )]
 #[case::exception_added(
-    "| 2027-01-30 | #1577 |\n",
-    "| 2027-01-30 | #1577 |\n| X2 | `F2.syncs` | F2 | gap | Owner | 2027-01-30 | #1577 |\n",
+    MANIFEST,
+    "removed_by = \"#1577\"\n",
+    "removed_by = \"#1577\"\n\n[[exception]]\nid = \"X2\"\nrules = [\"F2.syncs\"]\npath = \"F2\"\nreason = \"gap\"\nowner = \"Owner\"\nexpires = \"2027-01-30\"\nremoved_by = \"#1577\"\n",
     "exception-added",
     "X2"
 )]
 #[case::floor_bullet_removed(
+    TESTING,
     "- **No new suppression comment,** except these forms:\n",
     "",
     "row-weakened",
     "Floor"
 )]
 #[case::floor_form_added(
+    TESTING,
     "  - Rust: `#[expect(lint, reason = \"…\")]`.\n",
     "  - Rust: `#[expect(lint, reason = \"…\")]`.\n  - Rust: `#[allow(lint)]`.\n",
     "row-weakened",
     "Floor"
 )]
 #[case::gate_files_narrowed(
+    TESTING,
     "`gate/guard.rs`, `gate/benches/`",
     "`gate/guard.rs`",
     "row-weakened",
     "Floor"
 )]
 #[case::recorded_changes_edited(
+    TESTING,
     "- **A change the Floor would flag carries a commit trailer.**\n",
     "- **A change the Floor would flag needs nothing.**\n",
     "row-weakened",
     "Recorded changes"
 )]
 #[case::rules_edited(
+    TESTING,
     "- **Tightening is silent; loosening is loud.**\n",
     "- **Tightening is silent; loosening is silent.**\n",
     "row-weakened",
     "Rules"
 )]
 fn a_weakened_register_is_flagged_and_a_trailer_accepts_it(
+    #[case] file: &str,
     #[case] from: &str,
     #[case] to: &str,
     #[case] kind: &str,
@@ -481,7 +570,7 @@ fn a_weakened_register_is_flagged_and_a_trailer_accepts_it(
 ) {
     let run = |message: &str| {
         let (workspace, base) = repository(&[]);
-        workspace.edit(TESTING, from, to);
+        workspace.edit(file, from, to);
         guard(&workspace, &base, message)
     };
 
@@ -501,78 +590,93 @@ fn a_weakened_register_is_flagged_and_a_trailer_accepts_it(
 
 /// Tightening is silent.
 #[rstest]
-#[case::contract_lowered("| ≤ 1 (0 streaming) | 3 |", "| 0 | 3 |")]
-#[case::contract_set_on_a_ratchet("| no cap yet |", "| ≤ 12 |")]
-#[case::today_lowered("| ≤ 1 (0 streaming) | 3 |", "| ≤ 1 (0 streaming) | 2 |")]
-#[case::first_figure("| 2 | after #1583 |", "| 2 | 2 |")]
-#[case::figure_awaited_differently("| no cap yet | after #1583 |", "| no cap yet | from #1577 |")]
-#[case::ratchet_raised_where_it_must_not_fall("| 62.5 |", "| 70 (the weekly job) |")]
+#[case::contract_lowered(
+    MANIFEST,
+    "contract = { max = 1, text = \"≤ 1 (0 streaming)\" }",
+    "contract = { max = 0, text = \"0\" }"
+)]
+#[case::contract_set_on_a_ratchet(
+    MANIFEST,
+    "contract = { text = \"no cap yet\" }",
+    "contract = { max = 12, text = \"≤ 12\" }"
+)]
+#[case::today_lowered(MANIFEST, "today = { value = 3 }", "today = { value = 2 }")]
+#[case::first_figure(
+    MANIFEST,
+    "contract = { max = 2, text = \"2\" }\ntoday = { not_run_yet = \"#1583\" }",
+    "contract = { max = 2, text = \"2\" }\ntoday = { value = 2 }"
+)]
+#[case::figure_awaited_differently(
+    MANIFEST,
+    "contract = { text = \"no cap yet\" }\ntoday = { not_run_yet = \"#1583\" }",
+    "contract = { text = \"no cap yet\" }\ntoday = { not_run_yet = \"#1577\" }"
+)]
+#[case::ratchet_raised_where_it_must_not_fall(
+    MANIFEST,
+    "today = { value = 62.5 }",
+    "today = { value = 70, note = \"(the weekly job)\" }"
+)]
 #[case::row_added(
-    "| `C3.commands` |",
-    "| `C4.new` | reads | 1 | after #1583 | B2 | must not grow |\n| `C3.commands` |"
+    MANIFEST,
+    "id = \"C3.commands\"",
+    "id = \"C4.new\"\npath = \"C4\"\nfamily = \"B2\"\nunit = \"navigations\"\nmetric = \"reads\"\ntier = \"telemetry\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { max = 1 }\ntoday = { not_run_yet = \"#1583\" }\ntolerance = 0\n\n[[row]]\nid = \"C3.commands\""
 )]
 #[case::enforced_row_added(
-    "| Rust lints |",
-    "| Python lints | 0 errors | `uv run ruff` | merge gate |\n| Rust lints |"
+    MANIFEST,
+    "dimension = \"Rust lints\"",
+    "dimension = \"Python lints\"\nrule = \"0 errors\"\nchecked_by = [\"uv run ruff\"]\nruns_at = \"merge gate\"\n\n[[enforced_check]]\ndimension = \"Rust lints\""
 )]
-#[case::enforced_limit_lowered("| ≤ 2 per attempt |", "| ≤ 1 per attempt |")]
+#[case::enforced_limit_lowered(
+    MANIFEST,
+    "rule = \"≤ 2 per attempt\"",
+    "rule = \"≤ 1 per attempt\""
+)]
 #[case::exception_removed(
-    "| X1 | `F1.parses`, `F1.file_opens` | F1 | 3 parses | Jean-Baptiste Manillier | 2027-01-30 | #1577 |\n",
+    MANIFEST,
+    "[[exception]]\nid = \"X1\"\nrules = [\"F1.parses\", \"F1.file_opens\"]\npath = \"F1\"\nreason = \"3 parses\"\nowner = \"Jean-Baptiste Manillier\"\nexpires = \"2027-01-30\"\nremoved_by = \"#1577\"\n",
     ""
 )]
-#[case::exception_shortened("| 2027-01-30 |", "| 2026-12-30 |")]
-#[case::exception_narrowed("| `F1.parses`, `F1.file_opens` | F1 |", "| `F1.parses` | F1 |")]
-#[case::exception_reworded("| 3 parses |", "| 3 parses, measured |")]
-#[case::prose_above_the_floor("this prose changes freely", "this prose changed")]
-#[case::prose_past_the_register("Not the register.", "Still not the register.")]
-fn a_tightened_register_is_silent(#[case] from: &str, #[case] to: &str) {
+#[case::exception_shortened(MANIFEST, "expires = \"2027-01-30\"", "expires = \"2026-12-30\"")]
+#[case::exception_narrowed(
+    MANIFEST,
+    "rules = [\"F1.parses\", \"F1.file_opens\"]",
+    "rules = [\"F1.parses\"]"
+)]
+#[case::exception_reworded(MANIFEST, "reason = \"3 parses\"", "reason = \"3 parses, measured\"")]
+#[case::prose_above_the_floor(TESTING, "this prose changes freely", "this prose changed")]
+#[case::prose_past_the_register(TESTING, "Not the register.", "Still not the register.")]
+fn a_tightened_register_is_silent(#[case] file: &str, #[case] from: &str, #[case] to: &str) {
     let (workspace, base) = repository(&[]);
-    workspace.edit(TESTING, from, to);
+    workspace.edit(file, from, to);
 
     assert_clean(&guard(&workspace, &base, "docs: tighten the register"));
 }
 
-/// A measured row that left its table for the Enforced one was promoted.
+/// A telemetry row promoted to `enforced` is silent.
 #[test]
 fn a_promoted_row_is_silent() {
     let (workspace, base) = repository(&[]);
     workspace.edit(
-        TESTING,
-        "| `F1.file_opens` | files per page | 2 | after #1583 | B1 | must not grow |\n",
-        "",
-    );
-    workspace.edit(
-        TESTING,
-        "| Rust lints |",
-        "| `F1.file_opens` | 2 per page | `xtask counts` | merge gate |\n| Rust lints |",
+        MANIFEST,
+        "id = \"F1.file_opens\"\npath = \"F1\"\nfamily = \"B1\"\nunit = \"pages\"\nmetric = \"files per page\"\ntier = \"telemetry\"",
+        "id = \"F1.file_opens\"\npath = \"F1\"\nfamily = \"B1\"\nunit = \"pages\"\nmetric = \"files per page\"\ntier = \"enforced\"",
     );
 
     assert_clean(&guard(&workspace, &base, "docs: promote a row"));
 }
 
-/// The register with `F1.parses` promoted to the Enforced section's table of
-/// counted work, its Today `today`.
-fn with_counted_work(register: &str, today: &str) -> String {
-    register
-        .replace(
-            "| `F1.parses` | parses per page | ≤ 1 (0 streaming) | 3 | B1 | must not grow |\n",
-            "",
-        )
-        .replace(
-            "\n### Measured, not yet enforced",
-            &format!(
-                "\n#### Counted work\n\n\
-                 | Row | Metric, per unit | Contract | Today | Benchmark | Direction |\n\
-                 |---|---|---|---|---|---|\n\
-                 | `F1.parses` | parses per page | ≤ 1 (0 streaming) | {today} | B1 | must not grow |\n\n\
-                 ### Measured, not yet enforced"
-            ),
-        )
+/// The manifest with `F1.parses` promoted to `tier = "enforced"`, its Today `today`.
+fn with_counted_work(manifest: &str, today: &str) -> String {
+    manifest.replace(
+        "id = \"F1.parses\"\npath = \"F1\"\nfamily = \"B1\"\nunit = \"pages\"\nmetric = \"parses per page\"\ntier = \"telemetry\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { max = 1, text = \"≤ 1 (0 streaming)\" }\ntoday = { value = 3 }",
+        &format!(
+            "id = \"F1.parses\"\npath = \"F1\"\nfamily = \"B1\"\nunit = \"pages\"\nmetric = \"parses per page\"\ntier = \"enforced\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = {{ max = 1, text = \"≤ 1 (0 streaming)\" }}\ntoday = {{ value = {today} }}"
+        ),
+    )
 }
 
-/// A measured row moved to the Enforced section's table of counted work keeps
-/// its Contract and Today there: moving it is silent, and so is lowering its
-/// figure, while raising it is loud.
+/// A telemetry row promoted to `enforced` keeps its Contract and Today ratchet:
+/// promoting is silent, lowering is silent, raising is loud.
 #[rstest]
 #[case::promoted_at_its_figure("3", &[])]
 #[case::promoted_with_a_lower_figure("2", &[])]
@@ -582,7 +686,7 @@ fn a_row_promoted_to_the_counted_work_keeps_its_ratchet(
     #[case] expected: &[(&str, &str)],
 ) {
     let (workspace, base) = repository(&[]);
-    workspace.write(TESTING, with_counted_work(REGISTER, today).as_bytes());
+    workspace.write(MANIFEST, with_counted_work(MANIFEST_TOML, today).as_bytes());
 
     let outcome = guard(&workspace, &base, "docs: promote a row");
 
@@ -596,20 +700,21 @@ fn a_row_promoted_to_the_counted_work_keeps_its_ratchet(
 /// An enforced row of counted work that is removed, demoted or raised is loud.
 #[rstest]
 #[case::removed(
-    "| `F1.parses` | parses per page | ≤ 1 (0 streaming) | 3 | B1 | must not grow |\n",
+    "[[row]]\nid = \"F1.parses\"\npath = \"F1\"\nfamily = \"B1\"\nunit = \"pages\"\nmetric = \"parses per page\"\ntier = \"enforced\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { max = 1, text = \"≤ 1 (0 streaming)\" }\ntoday = { value = 3 }\ntolerance = 0\n",
     ""
 )]
 #[case::demoted(
-    "| `F1.parses` | parses per page | ≤ 1 (0 streaming) | 3 | B1 | must not grow |\n\n### Measured, not yet enforced\n\nThe ratchet.\n\n| Row | Metric, per unit | Contract | Today | Benchmark | Direction |\n|---|---|---|---|---|---|\n",
-    "\n### Measured, not yet enforced\n\nThe ratchet.\n\n| Row | Metric, per unit | Contract | Today | Benchmark | Direction |\n|---|---|---|---|---|---|\n| `F1.parses` | parses per page | ≤ 1 (0 streaming) | 3 | B1 | must not grow |\n"
+    "metric = \"parses per page\"\ntier = \"enforced\"",
+    "metric = \"parses per page\"\ntier = \"telemetry\""
 )]
-#[case::raised("| ≤ 1 (0 streaming) | 3 |", "| ≤ 1 (0 streaming) | 4 |")]
+#[case::raised("today = { value = 3 }", "today = { value = 4 }")]
 fn an_enforced_row_of_counted_work_weakened_is_flagged(#[case] from: &str, #[case] to: &str) {
-    let base_register = with_counted_work(REGISTER, "3");
+    let base_manifest = with_counted_work(MANIFEST_TOML, "3");
     let workspace = Workspace::from_fixture("empty");
-    workspace.write(TESTING, base_register.as_bytes());
+    workspace.write(TESTING, REGISTER.as_bytes());
+    workspace.write(MANIFEST, base_manifest.as_bytes());
     let base = workspace.commit_all();
-    workspace.edit(TESTING, from, to);
+    workspace.edit(MANIFEST, from, to);
 
     let outcome = guard(&workspace, &base, "docs: change the register");
 
@@ -677,6 +782,7 @@ fn a_new_gate_file_or_another_file_is_silent(#[case] path: &str) {
 #[case::the_callgrind_readers_folder("crates/goodfetch-test-support/src/callgrind/at_once.rs")]
 #[case::the_counting_vfs("crates/goodfetch-test-support/src/counting_vfs.rs")]
 #[case::the_counting_vfs_folder("crates/goodfetch-test-support/src/counting_vfs/tests.rs")]
+#[case::the_quality_register_manifest("ci/quality-register.toml")]
 fn the_workspaces_floor_holds_what_the_counts_measure_with(#[case] path: &str) {
     let testing = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../TESTING.md"),
@@ -694,9 +800,16 @@ fn the_workspaces_floor_holds_what_the_counts_measure_with(#[case] path: &str) {
     let run = |message: &str| {
         let workspace = Workspace::from_fixture("empty");
         workspace.write(TESTING, REGISTER.replace(fixtures, workspaces).as_bytes());
-        workspace.write(path, b"fn original() {}\n");
+        workspace.write(MANIFEST, MANIFEST_TOML.as_bytes());
+        if path != MANIFEST {
+            workspace.write(path, b"fn original() {}\n");
+        }
         let base = workspace.commit_all();
-        workspace.write(path, b"fn loosened() {}\n");
+        if path == MANIFEST {
+            workspace.append(path, "\n# comment edit\n");
+        } else {
+            workspace.write(path, b"fn loosened() {}\n");
+        }
         guard(&workspace, &base, message)
     };
 
@@ -798,12 +911,12 @@ fn a_trailer_from_before_the_merge_base_does_not_count() {
 
 /// A guard that could not run never reads as clean: exit 2 and no verdict.
 #[rstest]
-#[case::register_gone("## Quality register", "## Something else")]
-#[case::column_gone("| Contract | Today |", "| Limit | Today |")]
-#[case::row_with_too_few_cells("| `C3.commands` | commands | no cap yet |", "| `C3.commands` |")]
-fn an_unreadable_register_is_an_error(#[case] from: &str, #[case] to: &str) {
+#[case::register_gone(TESTING, "## Quality register", "## Something else")]
+#[case::malformed_manifest(MANIFEST, "version = 1", "version = \"one\"")]
+#[case::unknown_manifest_field(MANIFEST, "version = 1", "version = 1\nunknown = true")]
+fn an_unreadable_register_is_an_error(#[case] file: &str, #[case] from: &str, #[case] to: &str) {
     let (workspace, base) = repository(&[]);
-    workspace.edit(TESTING, from, to);
+    workspace.edit(file, from, to);
 
     let outcome = guard(&workspace, &base, "docs: break it");
 
@@ -828,16 +941,21 @@ fn a_merge_base_with_no_register_weakens_nothing() {
     workspace.write(TESTING, b"# Testing\n");
     let base = workspace.commit_all();
     workspace.write(TESTING, REGISTER.as_bytes());
+    workspace.write(MANIFEST, MANIFEST_TOML.as_bytes());
 
     assert_clean(&guard(&workspace, &base, "docs: add the register"));
 }
 
-/// The repository's own register reads, so a table reshaped for it fails here
+/// The repository's own register reads, so a reshaped manifest fails here
 /// and not at the next merge.
 #[test]
 fn the_real_register_reads() {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(TESTING, include_str!("../../../TESTING.md").as_bytes());
+    workspace.write(
+        MANIFEST,
+        include_str!("../../../ci/quality-register.toml").as_bytes(),
+    );
     let base = workspace.commit_all();
     workspace.append(TESTING, "\nA line past the register.\n");
 

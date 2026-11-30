@@ -1,26 +1,30 @@
 //! `xtask counts` (ADR 0140): runs a family's benchmark or a path's rows,
 //! reads the Counted work each cell did, divides each count by the units of
-//! the outcome that did the work, reads each row's limit from `TESTING.md`'s
-//! Quality register, prints every figure and fails over a limit, naming the
-//! row, its figure and its limit. It is the "Checked by" of every counted
-//! row, and runs at implementer done (`just counts`) and in the merge gate's
-//! `perf` step.
+//! the outcome that did the work (or computes affine marginal slopes
+//! `(C(N2) - C(N1)) / (N2 - N1)` for `Scaling::MarginalSlope` rows with
+//! baseline points), reads each row's limit and tier from
+//! `ci/quality-register.toml`, prints every figure, fails over a limit on
+//! `tier = "enforced"` rows, and reports non-blocking notes on
+//! `tier = "telemetry"` rows pre-`0.1.0`.
 //!
-//! `--plant <row>` has the benchmark do one extra unit of the row's work, as
-//! `--prove` does for every row and expects the failure: each counter proves
-//! it can fail (the register's rules).
-//!
-//! `--strace` runs B1 and B2 under `strace` and fails when what it sees of
-//! the Run trace's folders and files, and of the syncs of the files a
-//! counting VFS holds, differs from the counters (ADR 0140), so a bypass of
-//! the counted functions fails; `--bypass <work>` plants one.
-//!
-//! `--valgrind` runs the rows read under Valgrind in place of the counted ones
-//! (ADR 0140's "Runs at"): each family's Callgrind and DHAT targets, whose
-//! figure per unit is the difference between a scenario and the run of its
-//! benchmark that sends nothing, so no start-up cost hides a change, and
-//! B1's example in the benchmarks' profile, which runs its handled cell
-//! under Callgrind for `E1.handled_page_wire_share`.
+//! - `--fast`: runs cross-platform deterministic in-memory `CountedWork` and
+//!   `CountingVfs` invariants (`runs_at = "counts_fast"`) across `B1`–`B4`
+//!   with zero Valgrind, zero `strace`, and zero `--prove`.
+//! - `--deep`: runs Callgrind/DHAT rows under the unified `bench` profile
+//!   (including `B4` median-of-3 Callgrind), `E1.handled_page_wire_share`
+//!   under `GOODFETCH_CALLGRIND_NAMES`, and Linux `strace` cross-checks
+//!   (`runs_at = "counts_deep"`).
+//! - `--plant <row>` has the benchmark do one extra unit of the row's work, as
+//!   `--prove` (or conditional `--prove-if-changed <rev>`) does for every row
+//!   and expects the failure: each counter proves it can fail (the register's
+//!   rules).
+//! - `--strace` runs B1 and B2 under `strace` and fails when what it sees of
+//!   the Run trace's folders and files, and of the syncs of the files a
+//!   counting VFS holds, differs from the counters (ADR 0140), so a bypass of
+//!   the counted functions fails; `--bypass <work>` plants one.
+//! - `--valgrind` runs the rows read under Valgrind in place of the counted
+//!   ones (ADR 0140's "Runs at"): each family's Callgrind and DHAT targets and
+//!   B1's `E1.handled_page_wire_share`.
 //!
 //! Size: one concern, the command's one register of counted rows (`ROWS`, a
 //! row per counted work of every family) and the run, verdict and proof that
@@ -30,7 +34,6 @@
     reason = "xtask is synchronous; the blocking-fs and process bans target async crates (STYLE.md)"
 )]
 
-mod register;
 mod strace;
 
 use std::collections::BTreeMap;
@@ -47,8 +50,9 @@ use crate::environment::{CALLGRIND_AT_ONCE_VARIABLE, Environment};
 use crate::output;
 use crate::perf::{self, Figure, Measured};
 use crate::products;
-
-use register::Limit;
+use crate::register::manifest::{
+    Limit, QualityRegister, Row as RegisterRow, RunsAt, Scaling, Tier,
+};
 
 /// A benchmark family: the one target whose run reads every row it counts.
 struct Family {
@@ -181,6 +185,23 @@ enum UnderValgrind {
     Example,
 }
 
+/// Which B3 Valgrind transport cell a figure applies to: `stdio` (`default`
+/// and `log_off`) or `websocket` (`websocket`, `#3629`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ValgrindTransport {
+    Stdio,
+    WebSocket,
+}
+
+impl ValgrindTransport {
+    fn matches_cell(self, cell: &str) -> bool {
+        match self {
+            Self::Stdio => cell != "websocket",
+            Self::WebSocket => cell == "websocket",
+        }
+    }
+}
+
 /// A figure read under Valgrind, of one scenario of its family's benchmark.
 #[derive(Clone, Copy)]
 struct ValgrindFigure {
@@ -190,6 +211,8 @@ struct ValgrindFigure {
     figure: Figure,
     /// The `#[bench::…]`, its cell's suffix left out.
     scenario: &'static str,
+    /// Which transport cell(s) this row holds.
+    transport: ValgrindTransport,
 }
 
 const fn message_row(
@@ -207,6 +230,27 @@ const fn message_row(
             target,
             figure,
             scenario,
+            transport: ValgrindTransport::Stdio,
+        })),
+    }
+}
+
+const fn message_row_websocket(
+    name: &'static str,
+    target: &'static str,
+    figure: Figure,
+    scenario: &'static str,
+) -> Row {
+    Row {
+        name,
+        family: "B3",
+        unit: "messages",
+        happens: true,
+        valgrind: Some(UnderValgrind::Benchmark(ValgrindFigure {
+            target,
+            figure,
+            scenario,
+            transport: ValgrindTransport::WebSocket,
         })),
     }
 }
@@ -217,7 +261,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-const ROWS: [Row; 155] = [
+const ROWS: [Row; 165] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -232,6 +276,10 @@ const ROWS: [Row; 155] = [
         happens: false,
         valgrind: None,
     },
+    b1("F1.selector_compilations.startup", "engines", false),
+    b1("F2.transactions.run", "runs", true),
+    b1("F2.syncs.run", "runs", true),
+    b1("F2.configuration_reads.engine", "engines", true),
     Row {
         name: "F1.readability_runs",
         family: "B1",
@@ -773,6 +821,42 @@ const ROWS: [Row; 155] = [
     message_row("E1.bytes_allocated", "heap", Figure::TotalBytes, SMALL),
     message_row(
         "E1.bytes_allocated_large",
+        "heap",
+        Figure::TotalBytes,
+        LARGE,
+    ),
+    message_row_websocket(
+        "E1.instructions.websocket",
+        "instructions",
+        Figure::Instructions,
+        SMALL,
+    ),
+    message_row_websocket(
+        "E1.instructions_large.websocket",
+        "instructions",
+        Figure::Instructions,
+        LARGE,
+    ),
+    message_row_websocket(
+        "E1.allocations.websocket",
+        "heap",
+        Figure::TotalAllocations,
+        SMALL,
+    ),
+    message_row_websocket(
+        "E1.allocations_large.websocket",
+        "heap",
+        Figure::TotalAllocations,
+        LARGE,
+    ),
+    message_row_websocket(
+        "E1.bytes_allocated.websocket",
+        "heap",
+        Figure::TotalBytes,
+        SMALL,
+    ),
+    message_row_websocket(
+        "E1.bytes_allocated_large.websocket",
         "heap",
         Figure::TotalBytes,
         LARGE,
@@ -1397,7 +1481,40 @@ const fn b4(name: &'static str, unit: &'static str, happens: bool) -> Row {
     }
 }
 
+/// How `xtask counts` selects and runs rows.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RunMode {
+    /// Legacy counted rows (all `valgrind: None` rows).
+    Default,
+    /// Fast, cross-platform deterministic in-memory `CountedWork` + `CountingVfs`
+    /// invariants (`runs_at = "counts_fast"`): zero Valgrind, zero `strace`.
+    Fast,
+    /// Deep Callgrind, DHAT (`bench` profile, including `B4`),
+    /// `E1.handled_page_wire_share` (`GOODFETCH_CALLGRIND_NAMES`), and Linux
+    /// `strace` cross-checks (`runs_at = "counts_deep"`).
+    Deep,
+    /// Legacy Valgrind-only mode (`--valgrind`).
+    Valgrind,
+}
+
+/// Cargo build profile for a family's example binary.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BuildProfile {
+    /// Unoptimized `dev` profile (fast builds for `--fast` / `--strace`).
+    Dev,
+    /// Unified `--profile bench` build without `GOODFETCH_CALLGRIND_NAMES`
+    /// (upgrades `B4` and other `--deep` Callgrind examples to `bench`).
+    Bench,
+    /// `--profile bench` in [`CALLGRIND_NAMES_FOLDER`] with
+    /// `GOODFETCH_CALLGRIND_NAMES=1` for `E1.handled_page_wire_share`.
+    BenchCallgrindNames,
+}
+
 #[derive(clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI boolean flags (--fast, --deep, --valgrind, --strace, --prove) resolved into RunMode"
+)]
 pub(crate) struct Arguments {
     /// Only this family's rows (B1, B2, B3, B4).
     #[arg(long)]
@@ -1410,12 +1527,26 @@ pub(crate) struct Arguments {
     #[arg(long)]
     row: Option<String>,
     /// Has the benchmark do one extra unit of this row's work.
-    #[arg(long, conflicts_with = "prove")]
+    #[arg(long, conflicts_with_all = ["prove", "prove_if_changed"])]
     plant: Option<String>,
     /// Plants one extra unit of each row's work in turn and fails unless
     /// each is caught, naming its row.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prove_if_changed")]
     prove: bool,
+    /// Runs `--prove` only when counter-infrastructure inputs changed since
+    /// `REV` (for example `origin/main`); skips cleanly when untouched.
+    #[arg(long, value_name = "REV", conflicts_with_all = ["plant", "prove"])]
+    prove_if_changed: Option<String>,
+    /// Runs only fast, cross-platform deterministic in-memory `CountedWork`
+    /// and `CountingVfs` invariants (`runs_at = "counts_fast"`): zero
+    /// Valgrind, zero `strace`.
+    #[arg(long, conflicts_with_all = ["deep", "valgrind", "strace"])]
+    fast: bool,
+    /// Runs deep Callgrind/DHAT checks under the unified `bench` profile
+    /// (including `B4`), `E1.handled_page_wire_share`, and Linux `strace`
+    /// cross-checks (`runs_at = "counts_deep"`).
+    #[arg(long, conflicts_with_all = ["fast", "valgrind", "strace"])]
+    deep: bool,
     /// Runs this executable as the family `<family>=<path>` names, in place
     /// of building its target.
     #[arg(long, value_name = "FAMILY=PATH", value_parser = named_executable)]
@@ -1426,11 +1557,11 @@ pub(crate) struct Arguments {
     /// Runs B1 and B2 under `strace`, in place of the counted rows, and fails
     /// when what it sees of the opens, folders and syncs the counters count
     /// differs from them.
-    #[arg(long, conflicts_with_all = ["valgrind", "plant", "path", "row"])]
+    #[arg(long, conflicts_with_all = ["valgrind", "fast", "deep", "plant", "path", "row"])]
     strace: bool,
     /// With `--strace`, has the benchmark do one raw unit of this work
     /// (`open`, `directory`, `sync`) beside its counted function.
-    #[arg(long, requires = "strace", conflicts_with = "prove")]
+    #[arg(long, requires = "strace", conflicts_with_all = ["prove", "prove_if_changed"])]
     bypass: Option<String>,
     /// Lets each benchmark run at most this many Callgrind processes at
     /// once, below its own bound of half the cores, at most eight; without
@@ -1471,6 +1602,19 @@ struct Cell {
     units: BTreeMap<String, u64>,
     /// Each row's whole count.
     counts: BTreeMap<String, u64>,
+    /// Optional baseline units `N1` from a shorter point on the same affine
+    /// curve `C(N) = a + b*N`, used with `baseline_counts` to evaluate
+    /// `Scaling::MarginalSlope` as `(C(N2) - C(N1)) / (N2 - N1)`.
+    #[serde(default)]
+    baseline_units: BTreeMap<String, u64>,
+    /// Optional baseline counts `C(N1)` paired with `baseline_units`.
+    #[serde(default)]
+    baseline_counts: BTreeMap<String, u64>,
+    /// Optional multi-trial Callgrind samples (for example median-of-3 runs
+    /// for `adblock` hash-seeded rows): when non-empty for a row, `verdict`
+    /// judges the median sample rather than worst-of-N.
+    #[serde(default)]
+    samples: BTreeMap<String, Vec<u64>>,
     /// The files a counting VFS opened, whose syncs it counts: what
     /// `--strace` holds its syncs to.
     #[serde(default)]
@@ -1484,25 +1628,24 @@ struct Cell {
 pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
     // A cap that is no whole number of 1 or more fails before anything runs.
     arguments.callgrind_at_once(environment)?;
-    if arguments.strace {
-        return strace::run(arguments, environment);
+    let should_prove = resolve_prove(arguments, environment)?;
+    if arguments.prove_if_changed.is_some() && !should_prove {
+        return Ok(ExitCode::SUCCESS);
     }
+    if arguments.strace {
+        return strace::run(arguments, should_prove, environment);
+    }
+    let mode = arguments.mode();
     let root = environment.root.as_path();
-    let register = register::read(root)?;
-    let uncounted = uncounted(&register.rows, arguments);
+    let register = QualityRegister::read(root)?;
+    let uncounted = uncounted(&register.rows, arguments, mode);
     if !uncounted.is_empty() {
         return Ok(check::report(&uncounted));
     }
-    let limits = register.limits;
-    let rows: Vec<&Row> = ROWS
-        .iter()
-        .filter(|row| row.valgrind.is_some() == arguments.valgrind)
-        .filter(|row| arguments.selects_row(row.family, row.name))
-        .collect();
-    // A row not run yet is a counted row: no Valgrind run holds it.
+    let rows = select_rows(arguments, mode, &register);
     let not_run_yet: Vec<&NotRunYet> = NOT_RUN_YET
         .iter()
-        .filter(|_| !arguments.valgrind)
+        .filter(|_| matches!(mode, RunMode::Default | RunMode::Fast))
         .filter(|row| arguments.selects_row(row.family, row.name))
         .collect();
     if rows.is_empty() && not_run_yet.is_empty() {
@@ -1521,7 +1664,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         return Ok(check::report(&unheld));
     }
     for row in &not_run_yet {
-        let limit = match limits.get(row.name) {
+        let limit = match register.limit(row.name, row.family, DEFAULT_CELL) {
             Some(limit) => format!("limit {limit}"),
             None if !row.capped => "a ratchet with no figure yet".to_owned(),
             None => bail!("the Quality register has no row {}", row.name),
@@ -1531,19 +1674,147 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
             row.name, row.builder
         ));
     }
-    let executables = arguments.executables(environment, &rows)?;
-    if arguments.prove {
-        return prove(&rows, &executables, &limits, arguments, environment);
+    let executables = arguments.executables(environment, &rows, mode, &register)?;
+    if should_prove {
+        return prove(&rows, &executables, &register, arguments, environment);
     }
+    let mut findings = run_selected_rows(
+        &rows,
+        &not_run_yet,
+        &executables,
+        &register,
+        arguments,
+        environment,
+    )?;
+    if should_run_deep_strace(arguments, mode)
+        && strace::run(arguments, false, environment)? != ExitCode::SUCCESS
+    {
+        findings.push(Finding::new(
+            "strace-failed",
+            "strace",
+            "`xtask counts --deep` Linux strace cross-check failed",
+        ));
+    }
+    Ok(check::report(&findings))
+}
+
+fn resolve_prove(arguments: &Arguments, environment: &Environment) -> Result<bool> {
+    if arguments.prove {
+        return Ok(true);
+    }
+    let Some(base) = &arguments.prove_if_changed else {
+        return Ok(false);
+    };
+    let changed = changed_files_since(&environment.root, base)?;
+    if changed.iter().any(|path| is_counter_infra_path(path)) {
+        return Ok(true);
+    }
+    output::line(&format!(
+        "counts: skipping --prove (no counter-infrastructure inputs changed since {base})"
+    ));
+    Ok(false)
+}
+
+/// Whether `path` (repository-relative, forward-slash separated) is part of the
+/// counter infrastructure whose edits require running `--prove`.
+pub(crate) fn is_counter_infra_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    normalized.starts_with("crates/goodfetch-counted-work/")
+        || normalized.starts_with("crates/goodfetch-test-support/src/callgrind")
+        || normalized.starts_with("crates/goodfetch-test-support/src/counting_vfs")
+        || normalized.starts_with("crates/goodfetch-engine/benches/")
+        || normalized.starts_with("crates/goodfetch-engine/examples/support/")
+        || normalized.starts_with("xtask/src/counts")
+        || normalized.ends_with("/examples/counts.rs")
+        || normalized.ends_with("/examples/counts-extraction.rs")
+}
+
+fn changed_files_since(root: &Path, base: &str) -> Result<Vec<String>> {
+    let range = format!("{base}...HEAD");
+    let output = Command::new("git")
+        .args(["diff", "--name-only", &range])
+        .current_dir(root)
+        .output()
+        .with_context(|| format!("running git diff --name-only {range}"))?;
+    if !output.status.success() {
+        bail!(
+            "git diff --name-only {range} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn select_rows<'a>(
+    arguments: &Arguments,
+    mode: RunMode,
+    register: &QualityRegister,
+) -> Vec<&'a Row> {
+    ROWS.iter()
+        .filter(|row| arguments.selects_row(row.family, row.name))
+        .filter(|row| match mode {
+            RunMode::Default => row.valgrind.is_none(),
+            RunMode::Valgrind => row.valgrind.is_some(),
+            RunMode::Fast => {
+                row.valgrind.is_none()
+                    && register
+                        .resolve_counted(row.name)
+                        .is_none_or(|(reg, _)| reg.runs_at == RunsAt::CountsFast)
+            }
+            RunMode::Deep => register
+                .resolve_counted(row.name)
+                .is_none_or(|(reg, _)| reg.runs_at == RunsAt::CountsDeep),
+        })
+        .collect()
+}
+
+fn should_run_deep_strace(arguments: &Arguments, mode: RunMode) -> bool {
+    cfg!(target_os = "linux")
+        && mode == RunMode::Deep
+        && arguments.executable.is_empty()
+        && arguments.path.is_none()
+        && arguments.row.is_none()
+        && arguments.plant.is_none()
+        && arguments
+            .family
+            .as_deref()
+            .is_none_or(|family| family == "B1" || family == "B2")
+}
+
+/// Key for built executables: a family may need distinct binaries in `--deep`
+/// (its normal `bench` example for Callgrind prepares and its
+/// `GOODFETCH_CALLGRIND_NAMES` example for `E1.handled_page_wire_share`).
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct ExecutableKey {
+    family: &'static str,
+    valgrind_example: bool,
+}
+
+fn run_selected_rows(
+    rows: &[&Row],
+    not_run_yet: &[&NotRunYet],
+    executables: &BTreeMap<ExecutableKey, PathBuf>,
+    register: &QualityRegister,
+    arguments: &Arguments,
+    environment: &Environment,
+) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
-    let mut families: Vec<&str> = rows.iter().map(|row| row.family).collect();
-    families.sort_unstable();
-    families.dedup();
-    for family in families {
-        let of_family: Vec<&Row> = rows
+    let mut groups: Vec<(&'static str, RowBucket)> = rows
+        .iter()
+        .map(|row| (row.family, RowBucket::of(row)))
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    for (family, bucket) in groups {
+        let of_group: Vec<&Row> = rows
             .iter()
             .copied()
-            .filter(|row| row.family == family)
+            .filter(|row| row.family == family && RowBucket::of(row) == bucket)
             // A plant's run answers for what it planted: it counts no other
             // row Valgrind would have to run for.
             .filter(|row| {
@@ -1553,43 +1824,75 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
                     .is_none_or(|plant| plant == row.name)
             })
             .collect();
-        // A family's benchmark plants only its own rows.
         let plant = arguments
             .plant
             .as_deref()
-            .filter(|planted| of_family.iter().any(|row| row.name == *planted));
-        let cells = family_cells(family, &rows, &executables, plant, arguments, environment)?;
-        findings.extend(verdict(&of_family, &cells, &limits)?);
-        findings.extend(
-            not_run_yet
-                .iter()
-                .filter(|row| row.family == family)
-                .filter_map(|row| done_though_not_run(row, &cells)),
-        );
+            .filter(|planted| of_group.iter().any(|row| row.name == *planted));
+        let cells = bucket_cells(
+            family,
+            bucket,
+            &of_group,
+            executables,
+            plant,
+            arguments,
+            environment,
+        )?;
+        findings.extend(verdict(&of_group, &cells, register, VerdictMode::Normal)?);
+        if bucket == RowBucket::Example {
+            findings.extend(
+                not_run_yet
+                    .iter()
+                    .filter(|row| row.family == family)
+                    .filter_map(|row| done_though_not_run(row, &cells)),
+            );
+        }
     }
-    Ok(check::report(&findings))
+    Ok(findings)
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum RowBucket {
+    Example,
+    ValgrindExample,
+    ValgrindBenchmark,
+}
+
+impl RowBucket {
+    fn of(row: &Row) -> Self {
+        match row.valgrind {
+            None => Self::Example,
+            Some(UnderValgrind::Example) => Self::ValgrindExample,
+            Some(UnderValgrind::Benchmark(_)) => Self::ValgrindBenchmark,
+        }
+    }
 }
 
 /// Each enforced row of the register's counted work, of a family and name
 /// this run asks for, that [`ROWS`] has no counter for: it would go uncounted
 /// and pass.
-fn uncounted(held: &[register::Held], arguments: &Arguments) -> Vec<Finding> {
+fn uncounted(held: &[RegisterRow], arguments: &Arguments, mode: RunMode) -> Vec<Finding> {
     held.iter()
-        .filter(|row| row.enforced)
-        .filter(|row| {
-            row.families
-                .iter()
-                .any(|family| arguments.selects_row(family, &row.name))
+        .filter(|row| row.tier == Tier::Enforced && row.is_counts_family())
+        .filter(|row| match mode {
+            RunMode::Fast => row.runs_at == RunsAt::CountsFast,
+            RunMode::Deep => row.runs_at == RunsAt::CountsDeep,
+            RunMode::Default | RunMode::Valgrind => true,
         })
         .filter(|row| {
-            !row.counted_as
+            row.family
+                .as_slice()
+                .iter()
+                .any(|family| arguments.selects_row(family, &row.id))
+        })
+        .filter(|row| {
+            !row.counted_as()
                 .iter()
                 .all(|name| ROWS.iter().any(|counter| counter.name == name))
         })
         .map(|row| {
             Finding::new(
                 "row-without-counter",
-                &row.name,
+                &row.id,
                 "the register enforces this row, and `xtask counts`' ROWS has no counter for it",
             )
         })
@@ -1598,12 +1901,12 @@ fn uncounted(held: &[register::Held], arguments: &Arguments) -> Vec<Finding> {
 
 /// Each of `rows`, the counters this run reads, that no row of the register
 /// holds.
-fn unheld(rows: &[&Row], held: &[register::Held]) -> Vec<Finding> {
+fn unheld(rows: &[&Row], held: &[RegisterRow]) -> Vec<Finding> {
     rows.iter()
         .filter(|counter| {
             !held
                 .iter()
-                .any(|row| row.counted_as.iter().any(|name| name == counter.name))
+                .any(|row| row.counted_as().iter().any(|name| name == counter.name))
         })
         .map(|counter| {
             Finding::new(
@@ -1619,28 +1922,31 @@ fn unheld(rows: &[&Row], held: &[register::Held]) -> Vec<Finding> {
 /// counter that does not see it.
 fn prove(
     rows: &[&Row],
-    executables: &BTreeMap<&'static str, PathBuf>,
-    limits: &BTreeMap<String, Limit>,
+    executables: &BTreeMap<ExecutableKey, PathBuf>,
+    register: &QualityRegister,
     arguments: &Arguments,
     environment: &Environment,
 ) -> Result<ExitCode> {
     let mut findings = Vec::new();
-    // A Valgrind plant does the same work whichever row it names, so one
-    // run of a family's targets proves all its rows.
-    let mut planted: BTreeMap<&str, Vec<Cell>> = BTreeMap::new();
+    // A Valgrind benchmark plant does the same work whichever row it names, so
+    // one run of a family's targets proves all its rows.
+    let mut planted: BTreeMap<(&str, RowBucket), Vec<Cell>> = BTreeMap::new();
     for row in rows {
-        if !planted.contains_key(row.family) || !arguments.valgrind {
-            let cells = family_cells(
+        let bucket = RowBucket::of(row);
+        let key = (row.family, bucket);
+        if !planted.contains_key(&key) || bucket != RowBucket::ValgrindBenchmark {
+            let cells = bucket_cells(
                 row.family,
+                bucket,
                 rows,
                 executables,
                 Some(row.name),
                 arguments,
                 environment,
             )?;
-            planted.insert(row.family, cells);
+            planted.insert(key, cells);
         }
-        let caught = verdict(&[row], &planted[row.family], limits)?
+        let caught = verdict(&[row], &planted[&key], register, VerdictMode::Prove)?
             .iter()
             .any(|finding| finding.kind == "over-limit" && finding.subject == row.name);
         output::line(&format!(
@@ -1659,23 +1965,43 @@ fn prove(
     Ok(check::report(&findings))
 }
 
-/// What `family`'s rows counted, each extra unit of `plant` done.
-fn family_cells(
+/// What `family`'s rows in `bucket` counted, each extra unit of `plant` done.
+fn bucket_cells(
     family: &str,
+    bucket: RowBucket,
     rows: &[&Row],
-    executables: &BTreeMap<&'static str, PathBuf>,
+    executables: &BTreeMap<ExecutableKey, PathBuf>,
     plant: Option<&str>,
     arguments: &Arguments,
     environment: &Environment,
 ) -> Result<Vec<Cell>> {
     let at_once = arguments.callgrind_at_once(environment)?;
-    if !arguments.valgrind {
-        cells(&executables[family], plant, false, at_once)
-    } else if let Some(executable) = executables.get(family) {
-        cells(executable, plant, true, at_once)
-    } else {
-        valgrind_cells(family, rows, plant, environment)
+    let fast = arguments.mode() == RunMode::Fast;
+    match bucket {
+        RowBucket::Example => {
+            let executable = &executables[&ExecutableKey {
+                family: family_static(family)?,
+                valgrind_example: false,
+            }];
+            cells(executable, plant, false, fast, at_once)
+        }
+        RowBucket::ValgrindExample => {
+            let executable = &executables[&ExecutableKey {
+                family: family_static(family)?,
+                valgrind_example: true,
+            }];
+            cells(executable, plant, true, false, at_once)
+        }
+        RowBucket::ValgrindBenchmark => valgrind_cells(family, rows, plant, environment),
     }
+}
+
+fn family_static(family: &str) -> Result<&'static str> {
+    FAMILIES
+        .iter()
+        .find(|of| of.name == family)
+        .map(|of| of.name)
+        .with_context(|| format!("no family {family}"))
 }
 
 /// Runs `family`'s Valgrind targets for `rows` and answers each cell's
@@ -1732,6 +2058,7 @@ fn valgrind_cells(
             units: BTreeMap::from([("messages".to_owned(), benchmark.units)]),
             counts: figures
                 .iter()
+                .filter(|(_, figure)| figure.transport.matches_cell(name))
                 .filter_map(|(row, figure)| {
                     let scenario = read(
                         figure.target,
@@ -1746,6 +2073,9 @@ fn valgrind_cells(
                     Some((row.name.to_owned(), scenario.saturating_sub(empty)))
                 })
                 .collect(),
+            baseline_units: BTreeMap::new(),
+            baseline_counts: BTreeMap::new(),
+            samples: BTreeMap::new(),
             vfs_files: Vec::new(),
             setup_syncs: 0,
         })
@@ -1793,6 +2123,18 @@ fn run_valgrind_target(
 }
 
 impl Arguments {
+    fn mode(&self) -> RunMode {
+        if self.fast {
+            RunMode::Fast
+        } else if self.deep {
+            RunMode::Deep
+        } else if self.valgrind {
+            RunMode::Valgrind
+        } else {
+            RunMode::Default
+        }
+    }
+
     /// Whether this run selects `family` by `--executable` (any family when
     /// none is named) as well as `--family`, `--path` and `--row`.
     fn selects_row(&self, family: &str, name: &str) -> bool {
@@ -1846,7 +2188,7 @@ impl Arguments {
     fn executable_for(
         &self,
         family: &Family,
-        optimized: bool,
+        profile: BuildProfile,
         environment: &Environment,
     ) -> Result<PathBuf> {
         match self
@@ -1855,28 +2197,64 @@ impl Arguments {
             .find(|named| named.family == family.name)
         {
             Some(named) => Ok(environment.path(&named.path)),
-            None => build(family, optimized, environment),
+            None => build(family, profile, environment),
         }
     }
 
     /// Each family's executable that this run runs: the one `--executable`
-    /// names, else its built target. Under `--valgrind`, only a family whose
-    /// example reads a row, in the benchmarks' optimized build.
+    /// names, else its built target. In `--deep` (and for `B4`'s Callgrind
+    /// rows), examples compile under the unified `--profile bench` profile;
+    /// `E1.handled_page_wire_share` uses `BenchCallgrindNames`.
     fn executables(
         &self,
         environment: &Environment,
         rows: &[&Row],
-    ) -> Result<BTreeMap<&'static str, PathBuf>> {
+        mode: RunMode,
+        register: &QualityRegister,
+    ) -> Result<BTreeMap<ExecutableKey, PathBuf>> {
         let mut executables = BTreeMap::new();
         for family in FAMILIES {
-            if !rows.iter().any(|row| {
-                row.family == family.name
-                    && (!self.valgrind || matches!(row.valgrind, Some(UnderValgrind::Example)))
-            }) {
-                continue;
+            let needs_example = rows
+                .iter()
+                .any(|row| row.family == family.name && row.valgrind.is_none());
+            if needs_example {
+                let family_has_deep = rows.iter().any(|row| {
+                    row.family == family.name
+                        && row.valgrind.is_none()
+                        && register
+                            .resolve_counted(row.name)
+                            .is_some_and(|(reg, _)| reg.runs_at == RunsAt::CountsDeep)
+                });
+                let profile = if mode == RunMode::Deep
+                    || (mode == RunMode::Default && family.name == "B4" && family_has_deep)
+                {
+                    BuildProfile::Bench
+                } else {
+                    BuildProfile::Dev
+                };
+                let executable = self.executable_for(&family, profile, environment)?;
+                executables.insert(
+                    ExecutableKey {
+                        family: family.name,
+                        valgrind_example: false,
+                    },
+                    executable,
+                );
             }
-            let executable = self.executable_for(&family, self.valgrind, environment)?;
-            executables.insert(family.name, executable);
+            let needs_valgrind_example = rows.iter().any(|row| {
+                row.family == family.name && matches!(row.valgrind, Some(UnderValgrind::Example))
+            });
+            if needs_valgrind_example {
+                let executable =
+                    self.executable_for(&family, BuildProfile::BenchCallgrindNames, environment)?;
+                executables.insert(
+                    ExecutableKey {
+                        family: family.name,
+                        valgrind_example: true,
+                    },
+                    executable,
+                );
+            }
         }
         Ok(executables)
     }
@@ -1919,23 +2297,25 @@ fn done_though_not_run(row: &NotRunYet, cells: &[Cell]) -> Option<Finding> {
     ))
 }
 
-/// Builds `family`'s target and answers its executable: in the benchmarks'
-/// profile when it runs `optimized`, as what it reads under Valgrind is
-/// read in the build `just perf` measures, else in the dev profile.
-fn build(family: &Family, optimized: bool, environment: &Environment) -> Result<PathBuf> {
-    let folder = if optimized {
-        Some(
+/// Builds `family`'s target and answers its executable under `profile`.
+fn build(family: &Family, profile: BuildProfile, environment: &Environment) -> Result<PathBuf> {
+    let callgrind_names_dir = match profile {
+        BuildProfile::BenchCallgrindNames => Some(
             crate::metadata::target_directory(&environment.cargo, &environment.root)?
                 .join(CALLGRIND_NAMES_FOLDER),
-        )
-    } else {
-        None
+        ),
+        BuildProfile::Dev | BuildProfile::Bench => None,
     };
-    let output = build_command(family, folder.as_deref(), &environment.cargo)
-        .current_dir(&environment.root)
-        .stderr(Stdio::inherit())
-        .output()
-        .with_context(|| format!("building {}'s benchmark", family.name))?;
+    let output = build_command(
+        family,
+        profile,
+        callgrind_names_dir.as_deref(),
+        &environment.cargo,
+    )
+    .current_dir(&environment.root)
+    .stderr(Stdio::inherit())
+    .output()
+    .with_context(|| format!("building {}'s benchmark", family.name))?;
     if !output.status.success() {
         bail!("cargo build of {}'s benchmark failed", family.name);
     }
@@ -1945,12 +2325,15 @@ fn build(family: &Family, optimized: bool, environment: &Environment) -> Result<
         .with_context(|| format!("cargo build reported no executable for {}", family.name))?;
     // Every family's example is `counts`, which Cargo leaves at one path, so
     // the next family's build would replace this one before it runs.
-    let own = environment.root.join(EXECUTABLES_OUT).join(format!(
-        "{}-{}{}",
-        family.name,
-        family.target,
-        if optimized { "-bench" } else { "" }
-    ));
+    let suffix = match profile {
+        BuildProfile::Dev => "",
+        BuildProfile::Bench => "-bench",
+        BuildProfile::BenchCallgrindNames => "-bench-names",
+    };
+    let own = environment
+        .root
+        .join(EXECUTABLES_OUT)
+        .join(format!("{}-{}{suffix}", family.name, family.target));
     if let Some(folder) = own.parent() {
         std::fs::create_dir_all(folder)
             .with_context(|| format!("creating {}", folder.display()))?;
@@ -1960,49 +2343,59 @@ fn build(family: &Family, optimized: bool, environment: &Environment) -> Result<
     Ok(own)
 }
 
-/// The Cargo command that builds `family`'s example: in the benchmarks'
-/// profile, in `optimized_in`, when that folder is given, else in the dev
-/// profile.
+/// The Cargo command that builds `family`'s example under `profile`.
 ///
-/// The optimized build also sets [`CALLGRIND_NAMES_VARIABLE`], on which the
-/// build scripts of `goodfetch-engine` and `goodfetch-fetch-tier` set
-/// `goodfetch_callgrind_names` on those two crates alone: the wire's
-/// functions are never inlined there, so that Callgrind names them. It
-/// builds in a folder of its own, [`CALLGRIND_NAMES_FOLDER`], because Cargo
-/// keeps one copy of a crate per profile and folder: in `cargo bench`'s
-/// folder, which builds the readers without it, the two builds would
-/// rebuild in turn the readers and the workspace's crates above them on
-/// every run. Every other crate gets no flag of its own, so its compiler
-/// call is `cargo bench`'s and sccache serves it from that build. The
-/// product, and every other benchmark, keep the wire's functions inlined.
-/// The dev build runs without the variable too, whatever the shell exports.
-fn build_command(family: &Family, optimized_in: Option<&Path>, cargo: &OsStr) -> Command {
+/// [`BuildProfile::Bench`] compiles in the unified `--profile bench` profile
+/// without `GOODFETCH_CALLGRIND_NAMES` (including `B4` `counts-extraction`).
+/// [`BuildProfile::BenchCallgrindNames`] additionally builds in
+/// `callgrind_names_dir` with [`CALLGRIND_NAMES_VARIABLE`] set so Callgrind
+/// names wire functions in `E1.handled_page_wire_share` without invalidating
+/// normal `bench` artifacts.
+fn build_command(
+    family: &Family,
+    profile: BuildProfile,
+    callgrind_names_dir: Option<&Path>,
+    cargo: &OsStr,
+) -> Command {
     let mut command = crate::child_cargo::command(cargo);
     command
         .args(["build", "--message-format", "json-render-diagnostics"])
         .args(["-p", family.package, "--example", family.target]);
-    if let Some(folder) = optimized_in {
-        command
-            .args(["--profile", "bench", "--target-dir"])
-            .arg(folder)
-            .env(CALLGRIND_NAMES_VARIABLE, "1");
-    } else {
-        command.env_remove(CALLGRIND_NAMES_VARIABLE);
+    match profile {
+        BuildProfile::Dev => {
+            command.env_remove(CALLGRIND_NAMES_VARIABLE);
+        }
+        BuildProfile::Bench => {
+            command
+                .args(["--profile", "bench"])
+                .env_remove(CALLGRIND_NAMES_VARIABLE);
+        }
+        BuildProfile::BenchCallgrindNames => {
+            command.args(["--profile", "bench"]);
+            if let Some(folder) = callgrind_names_dir {
+                command.args(["--target-dir"]).arg(folder);
+            }
+            command.env(CALLGRIND_NAMES_VARIABLE, "1");
+        }
     }
     command
 }
 
 /// What `executable` counted, each extra unit of `plant` done: its rows
-/// read under Valgrind when `valgrind`, its counted rows else.
+/// read under Valgrind when `valgrind`, fast in-memory rows when `fast`, else
+/// its counted rows.
 fn cells(
     executable: &Path,
     plant: Option<&str>,
     valgrind: bool,
+    fast: bool,
     at_once: Option<NonZeroUsize>,
 ) -> Result<Vec<Cell>> {
     let mut command = Command::new(executable);
     if valgrind {
         command.arg("--valgrind");
+    } else if fast {
+        command.arg("--fast");
     }
     if let Some(plant) = plant {
         command.args(["--plant", plant]);
@@ -2057,97 +2450,254 @@ fn one_of(unit: &str) -> &str {
     }
 }
 
+/// Whether `verdict` runs in normal gate/check mode (where `tier = "telemetry"`
+/// rows report non-blocking notes pre-`0.1.0`) or `--prove` mode (where every
+/// counter must report `over-limit` on a planted unit of work).
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum VerdictMode {
+    Normal,
+    Prove,
+}
+
 /// Prints each row's figure in each of `cells` and answers what fails.
 fn verdict(
     rows: &[&Row],
     cells: &[Cell],
-    limits: &BTreeMap<String, Limit>,
+    register: &QualityRegister,
+    mode: VerdictMode,
 ) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
     for row in rows {
         for cell in cells {
-            let limit = register::limit(limits, row.name, row.family, &cell.name)
-                .with_context(|| format!("the Quality register has no row {}", row.name))?;
-            let (Some(count), Some(units)) = (cell.counts.get(row.name), cell.units.get(row.unit))
-            else {
-                findings.push(Finding::new(
-                    "row-not-counted",
-                    row.name,
-                    format!(
-                        "the cell `{}` printed no count or no {}",
-                        cell.name, row.unit
-                    ),
-                ));
-                continue;
-            };
-            if *units == 0 && !row.happens {
-                if *count == 0 {
-                    output::line(&format!(
-                        "{} [{}]: no {} in this cell",
-                        row.name, cell.name, row.unit
-                    ));
-                } else {
-                    findings.push(Finding::new(
-                        "over-limit",
-                        row.name,
-                        format!(
-                            "{count} with no {} in the cell `{}`, over its limit of {limit}",
-                            row.unit, cell.name
-                        ),
-                    ));
-                }
-                continue;
-            }
-            // A feature off may take the whole outcome away, which is what
-            // its cell shows.
-            if *units == 0 && cell.name != DEFAULT_CELL {
-                output::line(&format!("{} [{}]: no {}", row.name, cell.name, row.unit));
-                continue;
-            }
-            if *units == 0 || (row.happens && *count == 0 && cell.name == DEFAULT_CELL) {
-                findings.push(Finding::new(
-                    "work-not-done",
-                    row.name,
-                    format!(
-                        "the cell `{}` did none of the work it counts: {count} over {units} {}",
-                        cell.name, row.unit
-                    ),
-                ));
-                continue;
-            }
-            let figure = Limit::figure(*count, *units);
-            output::line(&format!(
-                "{} [{}]: {figure} per {}, limit {limit} ({count} over {units})",
-                row.name,
-                cell.name,
-                one_of(row.unit),
-            ));
-            let limit_held = if row.valgrind.is_some()
-                || [
-                    CLEAN_UP_INSTRUCTIONS,
-                    SELECTOR_COMPILATION_INSTRUCTIONS,
-                    GENERIC_SET_INSTRUCTIONS,
-                ]
-                .contains(&row.name)
-            {
-                limit.with_valgrind_tolerance()
-            } else {
-                *limit
-            };
-            if limit_held.exceeded_by(*count, *units) {
-                findings.push(Finding::new(
-                    "over-limit",
-                    row.name,
-                    format!(
-                        "{figure} per {} in the cell `{}`, over its limit of {limit}",
-                        one_of(row.unit),
-                        cell.name
-                    ),
-                ));
+            if let Some(finding) = verdict_for_cell(row, cell, register, mode)? {
+                findings.push(finding);
             }
         }
     }
     Ok(findings)
+}
+
+/// Demotes a finding on a `tier = "telemetry"` row to a non-blocking note in
+/// normal runs while keeping it as a finding during `--prove` (ADR 0140, #4159).
+fn tier_outcome(reg_row: &RegisterRow, mode: VerdictMode, finding: Finding) -> Option<Finding> {
+    if mode == VerdictMode::Normal && reg_row.tier == Tier::Telemetry {
+        check::note(&[finding]);
+        None
+    } else {
+        Some(finding)
+    }
+}
+
+/// Evaluates one `(row, cell)` pair against `register`, returning a finding if
+/// the cell fails or is missing counted work.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single cell-row evaluation dispatch across Valgrind transport, affine slopes, zero-unit guards, and tier verdict demotion"
+)]
+fn verdict_for_cell(
+    row: &Row,
+    cell: &Cell,
+    register: &QualityRegister,
+    mode: VerdictMode,
+) -> Result<Option<Finding>> {
+    if let Some(UnderValgrind::Benchmark(figure)) = row.valgrind
+        && !figure.transport.matches_cell(&cell.name)
+    {
+        return Ok(None);
+    }
+    let (reg_row, kind) = register
+        .resolve_counted(row.name)
+        .with_context(|| format!("the Quality register has no row {}", row.name))?;
+    let limit = reg_row
+        .limit_for(row.family, &cell.name, kind)
+        .with_context(|| format!("the Quality register has no limit for {}", row.name))?;
+    let sample_median = cell
+        .samples
+        .get(row.name)
+        .and_then(|samples| median_u64(samples).map(|median| (median, samples.len())));
+    let count_value = sample_median
+        .map(|(median, _)| median)
+        .or_else(|| cell.counts.get(row.name).copied());
+    let (Some(count), Some(units)) = (count_value, cell.units.get(row.unit)) else {
+        return Ok(tier_outcome(
+            reg_row,
+            mode,
+            Finding::new(
+                "row-not-counted",
+                row.name,
+                format!(
+                    "the cell `{}` printed no count or no {}",
+                    cell.name, row.unit
+                ),
+            ),
+        ));
+    };
+    let affine_slope = affine_marginal_slope(reg_row, row, cell, count, *units);
+    let (eval_count, eval_units) = match affine_slope {
+        Some((delta_count, delta_units, _, _)) => (delta_count, delta_units),
+        None => (count, *units),
+    };
+    if eval_units == 0 && !row.happens {
+        if eval_count == 0 {
+            output::line(&format!(
+                "{} [{}]: no {} in this cell",
+                row.name, cell.name, row.unit
+            ));
+            return Ok(None);
+        }
+        return Ok(tier_outcome(
+            reg_row,
+            mode,
+            Finding::new(
+                "over-limit",
+                row.name,
+                format!(
+                    "{eval_count} with no {} in the cell `{}`, over its limit of {limit}",
+                    row.unit, cell.name
+                ),
+            ),
+        ));
+    }
+    // A feature off may take the whole outcome away, which is what its cell shows.
+    if eval_units == 0 && cell.name != DEFAULT_CELL {
+        output::line(&format!("{} [{}]: no {}", row.name, cell.name, row.unit));
+        return Ok(None);
+    }
+    if eval_units == 0 || (row.happens && count == 0 && cell.name == DEFAULT_CELL) {
+        return Ok(tier_outcome(
+            reg_row,
+            mode,
+            Finding::new(
+                "work-not-done",
+                row.name,
+                format!(
+                    "the cell `{}` did none of the work it counts: {count} over {eval_units} {}",
+                    cell.name, row.unit
+                ),
+            ),
+        ));
+    }
+    let figure = Limit::figure(eval_count, eval_units);
+    print_figure(
+        row,
+        &cell.name,
+        figure,
+        limit,
+        count,
+        *units,
+        eval_count,
+        eval_units,
+        affine_slope,
+        sample_median,
+    );
+    let limit_held = effective_limit(row, reg_row, limit);
+    if limit_held.exceeded_by(eval_count, eval_units) {
+        return Ok(tier_outcome(
+            reg_row,
+            mode,
+            Finding::new(
+                "over-limit",
+                row.name,
+                format!(
+                    "{figure} per {} in the cell `{}`, over its limit of {limit}",
+                    one_of(row.unit),
+                    cell.name
+                ),
+            ),
+        ));
+    }
+    Ok(None)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "formatting helper factoring figure output out of verdict_for_cell"
+)]
+fn print_figure(
+    row: &Row,
+    cell_name: &str,
+    figure: Limit,
+    limit: Limit,
+    count: u64,
+    units: u64,
+    eval_count: u64,
+    eval_units: u64,
+    affine_slope: Option<(u64, u64, u64, u64)>,
+    sample_median: Option<(u64, usize)>,
+) {
+    let unit = one_of(row.unit);
+    match (affine_slope, sample_median) {
+        (Some((delta_count, delta_units, base_count, base_units)), _) => {
+            output::line(&format!(
+                "{} [{cell_name}]: {figure} per {unit}, limit {limit} (marginal slope: {delta_count} over {delta_units}, from {base_count}/{base_units} to {count}/{units})",
+                row.name,
+            ));
+        }
+        (None, Some((_, trial_count))) => {
+            output::line(&format!(
+                "{} [{cell_name}]: {figure} per {unit}, limit {limit} (median of {trial_count} runs: {eval_count} over {eval_units})",
+                row.name,
+            ));
+        }
+        (None, None) => {
+            output::line(&format!(
+                "{} [{cell_name}]: {figure} per {unit}, limit {limit} ({eval_count} over {eval_units})",
+                row.name,
+            ));
+        }
+    }
+}
+
+/// Returns the exact integer median of `samples` (or `None` when empty).
+pub(crate) fn median_u64(samples: &[u64]) -> Option<u64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        Some(sorted[mid])
+    } else {
+        Some(sorted[mid - 1].midpoint(sorted[mid]))
+    }
+}
+
+fn affine_marginal_slope(
+    reg_row: &RegisterRow,
+    row: &Row,
+    cell: &Cell,
+    count: u64,
+    units: u64,
+) -> Option<(u64, u64, u64, u64)> {
+    if reg_row.scaling != Scaling::MarginalSlope {
+        return None;
+    }
+    let base_count = *cell.baseline_counts.get(row.name)?;
+    let base_units = *cell.baseline_units.get(row.unit)?;
+    (units > base_units).then_some((
+        count.saturating_sub(base_count),
+        units - base_units,
+        base_count,
+        base_units,
+    ))
+}
+
+fn effective_limit(row: &Row, reg_row: &RegisterRow, limit: Limit) -> Limit {
+    if reg_row.tolerance > 0.0 {
+        limit.with_tolerance(reg_row.tolerance)
+    } else if row.valgrind.is_some()
+        || [
+            CLEAN_UP_INSTRUCTIONS,
+            SELECTOR_COMPILATION_INSTRUCTIONS,
+            GENERIC_SET_INSTRUCTIONS,
+        ]
+        .contains(&row.name)
+    {
+        Limit::from_thousandths(perf::with_valgrind_tolerance(limit.thousandths()))
+    } else {
+        limit
+    }
 }
 
 #[cfg(test)]

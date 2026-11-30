@@ -1,3 +1,7 @@
+//! Size: one concern, the CLI orchestration, plan rendering, and record
+//! writing for `xtask gate` (ADR 0135), delegating pure planning, record
+//! signing, and history walkback to its submodules.
+//!
 //! `xtask gate`, the incremental local gate (ADR 0135): `just pre-merge all` on
 //! a head that descends from a head whose gate already ran reruns only the
 //! steps, and the members' tests, that the change since then reaches, by `xtask
@@ -18,7 +22,7 @@
 //!   and the `just` command of each step (`steps`), which `ci/pre-merge.sh`
 //!   follows.
 //! - **plan**: prints the `previous`, `head`, `members` and `unowned` lines,
-//!   then each step's `<step>.action` (`run`, `part`,
+//!   the `perf.base` line, then each step's `<step>.action` (`run`, `part`,
 //!   `reuse`, `covered` for the Quick suite and the codegen tests, whose
 //!   tests the Pre-merge suite's units hold, `left` for a step a hosted job
 //!   leaves to the layer that owns it, or the Release cell to its own steps,
@@ -88,7 +92,7 @@ use anyhow::{Context as _, Result, bail};
 use crate::affected::{self, Job, Range, RepoPath, WorkspaceMembers};
 use crate::environment::Environment;
 use crate::{git, github, metadata, output};
-use earlier::Previous;
+use earlier::{PerfBase, Previous};
 use evidence::RustInputs;
 use plan::{
     Action, GateRun, Head, Layer, LintReads, Outcome, Pin, Planned, Touched, UNOWNED, short, unit,
@@ -448,8 +452,18 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         &touched,
     );
     let previous_head = previous.map(|record| record.head.as_str());
-    let machine = render(previous_head, &head, &members, &unowned, &planned);
-    output::error(&plan_log(records, &earlier, &hosted, &planned, &beyond));
+    let perf_base = earlier::perf_base(root, records, &head, &base, &key)?;
+    let machine = render(
+        previous_head,
+        perf_base.last_green_perf(),
+        &head,
+        &members,
+        &unowned,
+        &planned,
+    );
+    output::error(&plan_log(
+        records, &earlier, &hosted, &planned, &perf_base, &beyond,
+    ));
     output::line(machine.trim_end());
     if options.dry_run {
         return Ok(());
@@ -550,6 +564,7 @@ fn plan_log(
     previous: &Previous,
     hosted: &[GateRun],
     planned: &[Planned],
+    perf_base: &PerfBase,
     beyond: &[String],
 ) -> String {
     let mut log = String::new();
@@ -577,6 +592,7 @@ fn plan_log(
         record.as_ref().map(|(head, file)| (*head, file.as_path())),
         planned,
     ));
+    log.push_str(&describe_perf_base(perf_base));
     if !beyond.is_empty() {
         log.push_str(
             "Evidence reaches these members, which `xtask affected` does not select (they rerun):\n",
@@ -621,7 +637,7 @@ fn plan_dirty(plan_file: &Path, form: steps::Form) -> Result<()> {
             })
         })
         .collect();
-    let machine = render(None, NO_HEAD, &BTreeSet::new(), &[], &planned);
+    let machine = render(None, None, NO_HEAD, &BTreeSet::new(), &[], &planned);
     output::line(machine.trim_end());
     Ok(())
 }
@@ -878,6 +894,7 @@ const NO_HEAD: &str = "none";
 /// a value is one line.
 fn render(
     previous: Option<&str>,
+    perf_base: Option<&str>,
     head: &str,
     members: &BTreeSet<String>,
     unowned: &[String],
@@ -905,6 +922,7 @@ fn render(
             unowned.join(" ")
         },
     );
+    line("perf.base", perf_base.unwrap_or("-"));
     for Planned {
         step,
         action,
@@ -951,6 +969,16 @@ fn plan_value<'a>(plan: &'a str, key: &str) -> Result<&'a str> {
     }
 }
 
+fn describe_perf_base(perf_base: &PerfBase) -> String {
+    match perf_base {
+        PerfBase::LastGreenPerf(last_green) => format!(
+            "The perf step compares the head with {}, the head of the last gate whose perf step passed, so cumulative regressions merged via quick gates are caught (amended ADR 0071).\n",
+            short(last_green)
+        ),
+        PerfBase::NoPerfRecorded => "The perf step compares the head with its own base: no record of an earlier gate whose perf step passed is on the base's history.\n".to_owned(),
+        PerfBase::RunOnTheBase | PerfBase::BaseAlreadyGreen => String::new(),
+    }
+}
 /// The plan in words, for the run's log: each step rerun or reused, and
 /// from which run, record, head and layer.
 fn describe(previous: Option<(&str, &Path)>, planned: &[Planned]) -> String {

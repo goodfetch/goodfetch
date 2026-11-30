@@ -1,7 +1,9 @@
 //! The limits on what the engine reads from outside (ADR 0067, SC-05,
-//! pitfall H14), so a hostile site cannot exhaust the engine's memory:
+//! pitfall H14; spec #2194), so a hostile site cannot exhaust the engine's memory:
 //! `network.max_body_size`, the decoded bytes of one body the engine itself
-//! reads, never a download, which the disk governor bounds (ADR 0122);
+//! reads (including a crawl's rendered document under
+//! `crawl.analysis.budget_scope: all_bodies`), never a download, which the
+//! disk governor bounds (ADR 0122);
 //! `network.max_decompression_ratio`, the decoded bytes per received byte
 //! once a decoded body passes 1 MiB; and `network.max_json_depth`, the
 //! nesting of JSON the engine parses from outside. Past any of them the call
@@ -39,6 +41,7 @@
 //!   `message_too_deep`.
 
 use goodfetch_protocol::connection::Form;
+use goodfetch_protocol::entries::ANALYSIS_BUDGET_RULE;
 use goodfetch_protocol::response_limits::{
     DEFAULT_MAX_BODY_SIZE, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_MAX_JSON_DEPTH, LimitSetting,
     MAX_JSON_DEPTH_CEILING, NETWORK_MAX_BODY_SIZE, NETWORK_MAX_DECOMPRESSION_RATIO,
@@ -94,6 +97,31 @@ impl Limits {
     /// Run with none.
     pub fn of_run(settings: Option<&RunSettings>) -> Self {
         settings.map_or_else(Self::default, |settings| Self::of(settings.resolved()))
+    }
+
+    /// Under `crawl.analysis.budget_scope: all_bodies`, judges a crawl's
+    /// rendered document (`bytes` of serialized HTML at `url`) against
+    /// `network.max_body_size` (spec #2194; #3250). Under `waiting` or without
+    /// Run settings, always answers `Ok(())`.
+    ///
+    /// # Errors
+    ///
+    /// `LimitExceeded` naming `network.max_body_size` when under `all_bodies`
+    /// and `bytes > network.max_body_size`.
+    pub fn judge_rendered_document(
+        settings: Option<&Resolved>,
+        url: &str,
+        bytes: u64,
+    ) -> Result<(), LimitExceeded> {
+        let Some(resolved) = settings else {
+            return Ok(());
+        };
+        if resolved.value(ANALYSIS_BUDGET_RULE.scope).as_str()
+            != Some(ANALYSIS_BUDGET_RULE.all_bodies)
+        {
+            return Ok(());
+        }
+        Self::of(resolved).judge_decoded(url, bytes, None)
     }
 
     /// Judges a body another reader decoded, such as a browser: `decoded`

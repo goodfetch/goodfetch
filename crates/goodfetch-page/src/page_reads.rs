@@ -317,15 +317,30 @@ async fn evaluate_isolated(
 
 /// The document of the page `cdp` drives as the DOM holds it now,
 /// serialized once, with its URL and base URL: two commands, each counted
-/// on `C2.serialization_commands` (ADR 0140).
+/// on `C2.serialization_commands` (ADR 0140). Under
+/// `crawl.analysis.budget_scope: all_bodies`, judges the serialized HTML
+/// against `network.max_body_size` (#3250).
 ///
 /// # Errors
 ///
-/// The browser's failure as reading the document's code.
-pub(crate) async fn document(cdp: &CdpPage) -> Result<SerializedDocument, CallError> {
-    cdp.counting(Row::PageSerializationCommands)
+/// The browser's failure as reading the document's code, or
+/// `response_limit_exceeded` naming `network.max_body_size` when under
+/// `all_bodies` and the rendered document exceeds it.
+pub(crate) async fn document(
+    cdp: &CdpPage,
+    settings: Option<&goodfetch_engine::settings::RunSettings>,
+) -> Result<SerializedDocument, CallError> {
+    let document = cdp
+        .counting(Row::PageSerializationCommands)
         .serialized_document(&Call::Document)
-        .await
+        .await?;
+    goodfetch_engine::response_limits::Limits::judge_rendered_document(
+        settings.map(goodfetch_engine::settings::RunSettings::resolved),
+        &document.url,
+        u64::try_from(document.html.len()).unwrap_or(u64::MAX),
+    )
+    .map_err(|exceeded| exceeded.error())?;
+    Ok(document)
 }
 
 /// The URL of the document the main frame of the page `cdp` drives holds:

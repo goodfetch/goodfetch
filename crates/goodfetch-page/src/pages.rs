@@ -2856,7 +2856,10 @@ impl Pages {
         let for_model = context.is_some_and(|ctx| ctx.surface().acts_for_model());
         let document = page
             .life
-            .call(PageEvent::read(for_model), page_reads::document(&cdp))
+            .call(
+                PageEvent::read(for_model),
+                page_reads::document(&cdp, page.run.identity.settings()),
+            )
             .await?;
         let request = params.formats;
         let (_, session) = self.sessions.own_settings(&page.session)?;

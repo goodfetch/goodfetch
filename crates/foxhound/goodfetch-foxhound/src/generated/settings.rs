@@ -286,6 +286,52 @@ pub mod crawl {
         }
     }
 
+    /// The `crawl.analysis.*` settings.
+    pub mod analysis {
+
+        /// What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.
+        ///
+        /// `crawl.analysis.budget_scope`.
+        pub const BUDGET_SCOPE: crate::settings::Setting<BudgetScope> =
+            crate::settings::Setting::new(
+                "crawl.analysis.budget_scope",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.
+        ///
+        /// `crawl.analysis.max_pending_bytes`. `None` clears it.
+        pub const MAX_PENDING_BYTES: crate::settings::Setting<Option<u64>> =
+            crate::settings::Setting::new(
+                "crawl.analysis.max_pending_bytes",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// A word a setting of this module takes, as the catalog spells it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum BudgetScope {
+            /// `waiting`.
+            Waiting,
+            /// `all_bodies`.
+            AllBodies,
+        }
+
+        impl ::goodfetch_protocol::catalog::SettingWord for BudgetScope {
+            fn word(&self) -> &'static str {
+                match self {
+                    Self::Waiting => "waiting",
+                    Self::AllBodies => "all_bodies",
+                }
+            }
+        }
+    }
+
     /// The `crawl.browser.*` settings.
     pub mod browser {
 

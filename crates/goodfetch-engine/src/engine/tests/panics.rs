@@ -1001,6 +1001,7 @@ async fn start_or_resume_panicking_crawl(
                     settings: Some(settings.clone()),
                     retry_failed: false,
                     redeclared: true,
+                    detached: false,
                     accept_plugin_change: Vec::new(),
                     accepted_by: None,
                 })

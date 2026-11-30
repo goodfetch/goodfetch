@@ -1260,6 +1260,7 @@ impl Opening {
             settings,
             retry_failed,
             redeclared,
+            detached,
             accept_plugin_change,
             accepted_by,
         } = resume;
@@ -1323,11 +1324,13 @@ impl Opening {
         let (writer, needs) = (Arc::clone(&self.writer), recorded.needs);
         let run = self
             .go_live(lifecycle, (timeout, checkpoint_interval), move |registry| {
+                // A detached Run is no Connection's, so no Connection's end
+                // stops it (ADR 0102).
                 Self::build_resumed_live(
                     registry,
                     (run_id, run, let_finish, folder),
                     (recorded, held.fixed_settings, weakened, progress_message),
-                    (writer, lock, connection, lifecycle),
+                    (writer, lock, connection.filter(|_| !detached), lifecycle),
                 )
             })
             .await?;

@@ -479,6 +479,61 @@ fn run_c7_page_spare_reuse(options: &BrickRunOptions) -> Result<WorkerOutput, Mi
     run_c7_in_memory(options)
 }
 
+async fn drive_c7_in_memory_session(
+    ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
+    pages: u64,
+    work: &CountedWork,
+) -> Result<(u64, u64), MicroError> {
+    // One BrowserContext created once per Session (`C7.contexts_created = 1`).
+    send_cdp_ws(ws, 1, "Target.createBrowserContext", serde_json::json!({})).await?;
+    work.count(Row::ContextsCreated);
+
+    let mut cold = 0u64;
+    let mut spare = 0u64;
+    let mut next_id = 2u64;
+    let mut spare_pool: Vec<String> = Vec::new();
+
+    for idx in 0..pages {
+        if let Some(target_id) = spare_pool.pop() {
+            send_cdp_ws(
+                ws,
+                next_id,
+                "Page.navigate",
+                serde_json::json!({ "targetId": target_id, "url": "about:blank" }),
+            )
+            .await?;
+            next_id += 1;
+            work.count(Row::PageOpeningCommands);
+            spare = spare.saturating_add(1);
+            spare_pool.push(target_id);
+        } else {
+            send_cdp_ws(
+                ws,
+                next_id,
+                "Target.createTarget",
+                serde_json::json!({ "url": "about:blank" }),
+            )
+            .await?;
+            next_id += 1;
+            work.count(Row::PageOpeningCommands);
+            send_cdp_ws(
+                ws,
+                next_id,
+                "Target.attachToTarget",
+                serde_json::json!({ "targetId": format!("target-{idx}"), "flatten": true }),
+            )
+            .await?;
+            next_id += 1;
+            work.count(Row::PageOpeningCommands);
+            cold = cold.saturating_add(1);
+            if spare_pool.len() < 2 {
+                spare_pool.push(format!("target-{idx}"));
+            }
+        }
+    }
+    Ok((cold, spare))
+}
+
 fn run_c7_in_memory(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
     let pages = scaled(options, 16, 64);
     let runtime = build_runtime(2)?;
@@ -515,62 +570,10 @@ fn run_c7_in_memory(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErro
                     detail: err.to_string(),
                 })?;
 
-        // One BrowserContext created once per Session (`C7.contexts_created = 1`).
-        send_cdp_ws(
-            &mut ws,
-            1,
-            "Target.createBrowserContext",
-            serde_json::json!({}),
-        )
-        .await?;
-        work.count(Row::ContextsCreated);
-
-        let mut cold = 0u64;
-        let mut spare = 0u64;
-        let mut next_id = 2u64;
-        let mut spare_pool: Vec<String> = Vec::new();
-
-        for idx in 0..pages {
-            if let Some(target_id) = spare_pool.pop() {
-                send_cdp_ws(
-                    &mut ws,
-                    next_id,
-                    "Page.navigate",
-                    serde_json::json!({ "targetId": target_id, "url": "about:blank" }),
-                )
-                .await?;
-                next_id += 1;
-                work.count(Row::PageOpeningCommands);
-                spare = spare.saturating_add(1);
-                spare_pool.push(target_id);
-            } else {
-                send_cdp_ws(
-                    &mut ws,
-                    next_id,
-                    "Target.createTarget",
-                    serde_json::json!({ "url": "about:blank" }),
-                )
-                .await?;
-                next_id += 1;
-                work.count(Row::PageOpeningCommands);
-                send_cdp_ws(
-                    &mut ws,
-                    next_id,
-                    "Target.attachToTarget",
-                    serde_json::json!({ "targetId": format!("target-{idx}"), "flatten": true }),
-                )
-                .await?;
-                next_id += 1;
-                work.count(Row::PageOpeningCommands);
-                cold = cold.saturating_add(1);
-                if spare_pool.len() < 2 {
-                    spare_pool.push(format!("target-{idx}"));
-                }
-            }
-        }
+        let counts = drive_c7_in_memory_session(&mut ws, pages, &work).await?;
         let _ = ws.close(None).await;
         while peer.join_next().await.is_some() {}
-        Ok::<(u64, u64), MicroError>((cold, spare))
+        Ok::<(u64, u64), MicroError>(counts)
     })?;
 
     let after = TokioMetricsSnapshot::capture(handle);
@@ -597,6 +600,87 @@ fn run_c7_in_memory(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErro
     })
 }
 
+async fn drive_c7_chrome_session(
+    ws_url: &str,
+    pages: u64,
+    work: &CountedWork,
+) -> Result<(String, u64), MicroError> {
+    let parsed = url::Url::parse(ws_url).map_err(|err| MicroError::WorkerFailed {
+        brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+        detail: format!("invalid Chrome DevTools URL `{ws_url}`: {err}"),
+    })?;
+    let host = parsed.host_str().unwrap_or("127.0.0.1");
+    let port = parsed.port_or_known_default().unwrap_or(9222);
+    let stream = TcpStream::connect((host, port))
+        .await
+        .map_err(|source| MicroError::Io {
+            context: format!("connecting to Chrome DevTools `{host}:{port}`"),
+            source,
+        })?;
+    let (mut ws, _) = tokio_tungstenite::client_async(ws_url, stream)
+        .await
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+            detail: format!("connecting to Chrome DevTools `{ws_url}`: {err}"),
+        })?;
+    let ver_reply = send_cdp_ws(&mut ws, 1, "Browser.getVersion", serde_json::json!({})).await?;
+    let version = ver_reply
+        .result
+        .as_ref()
+        .and_then(|v| v.get("product"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("chrome-for-testing")
+        .to_owned();
+
+    let ctx_reply = send_cdp_ws(
+        &mut ws,
+        2,
+        "Target.createBrowserContext",
+        serde_json::json!({}),
+    )
+    .await?;
+    work.count(Row::ContextsCreated);
+    let ctx_id = ctx_reply
+        .result
+        .as_ref()
+        .and_then(|v| v.get("browserContextId"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    let mut next_id = 3u64;
+    let mut opened_count = 0u64;
+    for _ in 0..pages {
+        let create = send_cdp_ws(
+            &mut ws,
+            next_id,
+            "Target.createTarget",
+            serde_json::json!({ "url": "about:blank", "browserContextId": ctx_id }),
+        )
+        .await?;
+        next_id += 1;
+        work.count(Row::PageOpeningCommands);
+        if let Some(target_id) = create
+            .result
+            .as_ref()
+            .and_then(|v| v.get("targetId"))
+            .and_then(serde_json::Value::as_str)
+        {
+            let _ = send_cdp_ws(
+                &mut ws,
+                next_id,
+                "Target.closeTarget",
+                serde_json::json!({ "targetId": target_id }),
+            )
+            .await?;
+            next_id += 1;
+            opened_count = opened_count.saturating_add(1);
+        }
+    }
+    let _ = ws.close(None).await;
+    Ok((version, opened_count))
+}
+
 /// Launches pinned local Chrome for Testing in headless mode, drives real CDP
 /// `Target.createBrowserContext`, `Target.createTarget`, `Target.attachToTarget`,
 /// and `Target.closeTarget`, and tears down Chrome atomically on drop.
@@ -617,83 +701,8 @@ fn run_c7_with_chrome(
     let before = TokioMetricsSnapshot::capture(handle);
     let work = CountedWork::default();
 
-    let (browser_version, opened) = runtime.block_on(async {
-        let parsed = url::Url::parse(&ws_url).map_err(|err| MicroError::WorkerFailed {
-            brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
-            detail: format!("invalid Chrome DevTools URL `{ws_url}`: {err}"),
-        })?;
-        let host = parsed.host_str().unwrap_or("127.0.0.1");
-        let port = parsed.port_or_known_default().unwrap_or(9222);
-        let stream = TcpStream::connect((host, port))
-            .await
-            .map_err(|source| MicroError::Io {
-                context: format!("connecting to Chrome DevTools `{host}:{port}`"),
-                source,
-            })?;
-        let (mut ws, _) = tokio_tungstenite::client_async(&ws_url, stream)
-            .await
-            .map_err(|err| MicroError::WorkerFailed {
-                brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
-                detail: format!("connecting to Chrome DevTools `{ws_url}`: {err}"),
-            })?;
-        let ver_reply =
-            send_cdp_ws(&mut ws, 1, "Browser.getVersion", serde_json::json!({})).await?;
-        let version = ver_reply
-            .result
-            .as_ref()
-            .and_then(|v| v.get("product"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("chrome-for-testing")
-            .to_owned();
-
-        let ctx_reply = send_cdp_ws(
-            &mut ws,
-            2,
-            "Target.createBrowserContext",
-            serde_json::json!({}),
-        )
-        .await?;
-        work.count(Row::ContextsCreated);
-        let ctx_id = ctx_reply
-            .result
-            .as_ref()
-            .and_then(|v| v.get("browserContextId"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-
-        let mut next_id = 3u64;
-        let mut opened_count = 0u64;
-        for _ in 0..pages {
-            let create = send_cdp_ws(
-                &mut ws,
-                next_id,
-                "Target.createTarget",
-                serde_json::json!({ "url": "about:blank", "browserContextId": ctx_id }),
-            )
-            .await?;
-            next_id += 1;
-            work.count(Row::PageOpeningCommands);
-            if let Some(target_id) = create
-                .result
-                .as_ref()
-                .and_then(|v| v.get("targetId"))
-                .and_then(serde_json::Value::as_str)
-            {
-                let _ = send_cdp_ws(
-                    &mut ws,
-                    next_id,
-                    "Target.closeTarget",
-                    serde_json::json!({ "targetId": target_id }),
-                )
-                .await?;
-                next_id += 1;
-                opened_count = opened_count.saturating_add(1);
-            }
-        }
-        let _ = ws.close(None).await;
-        Ok::<(String, u64), MicroError>((version, opened_count))
-    })?;
+    let (browser_version, opened) =
+        runtime.block_on(drive_c7_chrome_session(&ws_url, pages, &work))?;
 
     drop(child_guard);
     let after = TokioMetricsSnapshot::capture(handle);

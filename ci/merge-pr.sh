@@ -356,9 +356,27 @@ read_pull_request() {
     esac
   fi
 }
+# Pre-lock pre-filter (spec #4185, issue 4196): verifies sign-offs, commit
+# messages, floor-guard, and commit secret scans against the pull request head
+# before acquiring the exclusive merge worktree lock, so pushes that bypassed
+# local hooks fail immediately without stalling the merge queue.
+pre_lock_filter() {
+  local check failed=()
+  for check in dco commit-messages floor-guard commit-leaks; do
+    if ! just "$check" "origin/$base" "$head"; then
+      failed+=("$check")
+    fi
+  done
+  if [[ ${#failed[@]} -gt 0 ]]; then
+    echo "error: pull request #$number failed pre-lock pre-filter (${failed[*]}), before acquiring the merge lock" >&2
+    exit 1
+  fi
+}
+
 # Before the lock and any wait, so a pull request the gate refuses is refused
 # at once and holds nothing.
 read_pull_request
+pre_lock_filter
 
 # One worktree for every gate, locked and held by one gate at a time, reset
 # to the head it gates (ci/gate-worktree.sh).
@@ -404,6 +422,7 @@ done
 # Called as a command of its own, so `set -e` holds in its body.
 if [[ -n $waiting_for ]]; then
   read_pull_request
+  pre_lock_filter
 fi
 
 here=$(cd "$(dirname "$0")" && pwd)

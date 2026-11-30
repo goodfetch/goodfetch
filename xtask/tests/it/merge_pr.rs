@@ -201,6 +201,11 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
              echo 'a test failed'; exit 3\n\
            fi\n\
          fi\n\
+         if [ \"$1\" = dco ] || [ \"$1\" = commit-messages ] || [ \"$1\" = floor-guard ] || [ \"$1\" = commit-leaks ]; then\n\
+           if [ -f \"{prefilter_fails}\" ] && grep -qx \"$1\" \"{prefilter_fails}\"; then\n\
+             echo \"pre-filter $1 failed\" >&2; exit 1\n\
+           fi\n\
+         fi\n\
          if [ \"$1\" = _gate-verify ]; then\n\
            if [ -f \"{verdict_fails}\" ]; then\n\
              echo 'Gate verdict failed' >&2; exit 1\n\
@@ -224,6 +229,7 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
         failing = folder.join("failing").display(),
         verdict_fails = folder.join("verdict-fails").display(),
         verdict_origins = folder.join("verdict-origins").display(),
+        prefilter_fails = folder.join("prefilter-fails").display(),
     )
 }
 
@@ -423,7 +429,9 @@ fn a_gate_refuses_to_start_while_its_target_file_system_is_short_of_space() {
         run.stdout
     );
     assert!(
-        !run.calls.iter().any(|call| call.starts_with("just ")),
+        !run.calls
+            .iter()
+            .any(|call| call.starts_with("just pre-merge")),
         "{:?}",
         run.calls
     );
@@ -731,7 +739,9 @@ fn a_full_gate_without_a_lazyfs_build_fails_before_any_step(#[case] lazyfs: Opti
     assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
     assert!(run.stdout.contains("GOODFETCH_LAZYFS"), "{}", run.stdout);
     assert!(
-        !run.calls.iter().any(|call| call.starts_with("just ")),
+        !run.calls
+            .iter()
+            .any(|call| call.starts_with("just pre-merge")),
         "{:?}",
         run.calls
     );
@@ -760,7 +770,7 @@ fn a_selection_without_its_gate_or_with_it_twice_merges_nothing(#[case] selectio
     assert!(
         !run.calls
             .iter()
-            .any(|call| call.starts_with("just ") || call.starts_with("gh pr merge")),
+            .any(|call| call.starts_with("just pre-merge") || call.starts_with("gh pr merge")),
         "{:?}",
         run.calls
     );
@@ -784,7 +794,7 @@ fn a_gate_the_script_does_not_know_merges_nothing() {
     assert!(
         !run.calls
             .iter()
-            .any(|call| call.starts_with("just ") || call.starts_with("gh pr merge")),
+            .any(|call| call.starts_with("just pre-merge") || call.starts_with("gh pr merge")),
         "{:?}",
         run.calls
     );
@@ -1354,7 +1364,9 @@ fn a_gate_waits_for_the_run_in_the_backstops_worktree_and_says_so(
     run.wait().unwrap();
     until_the_gate_merged(&workspace, &stand_in);
     assert!(
-        !before_the_end.iter().any(|call| call.starts_with("just ")),
+        !before_the_end
+            .iter()
+            .any(|call| call.starts_with("just pre-merge")),
         "{before_the_end:?}"
     );
     assert!(caller.wait().unwrap().success());
@@ -1403,7 +1415,9 @@ while :; do sleep 0.02; done"#,
     until_the_gate_merged(&workspace, &stand_in);
     assert_eq!(ended.code(), Some(143));
     assert!(
-        !before_the_end.iter().any(|call| call.starts_with("just ")),
+        !before_the_end
+            .iter()
+            .any(|call| call.starts_with("just pre-merge")),
         "{before_the_end:?}"
     );
     assert!(caller.wait().unwrap().success());
@@ -2112,7 +2126,7 @@ fn assert_nothing_ran_or_held(workspace: &Workspace, calls: &[String]) {
     assert!(
         !calls
             .iter()
-            .any(|call| call.starts_with("just ") || call.starts_with("gh pr merge")),
+            .any(|call| call.starts_with("just pre-merge") || call.starts_with("gh pr merge")),
         "{calls:?}"
     );
     assert!(!gate_lock(workspace).exists());
@@ -2372,5 +2386,62 @@ fn verified_reused_origins_appear_in_the_merge_commit_body() {
     assert!(
         merged.contains("aaa111, bbb222"),
         "merge commit must name every verified reused origin: {merged}"
+    );
+}
+
+/// Pre-lock pre-filter (spec #4185, issue 4196): a pull request failing any of
+/// `dco`, `commit-messages`, `floor-guard`, or `commit-leaks` exits non-zero
+/// with a clear diagnostic and never creates or touches the merge worktree
+/// lock or lock-guard file.
+#[rstest]
+#[case::dco("dco")]
+#[case::commit_messages("commit-messages")]
+#[case::floor_guard("floor-guard")]
+#[case::commit_leaks("commit-leaks")]
+fn pre_lock_filter_refuses_bad_commits_before_acquiring_the_merge_lock(#[case] failed_check: &str) {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(
+        stand_in.join("prefilter-fails"),
+        format!("{failed_check}\n"),
+    )
+    .unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("pre-lock pre-filter") && run.stdout.contains(failed_check),
+        "diagnostic must name pre-lock pre-filter and `{failed_check}`: {}",
+        run.stdout
+    );
+    assert!(
+        !gate_lock(&workspace).exists(),
+        "merge lock folder must never be created on pre-lock failure"
+    );
+    assert!(
+        !workspace
+            .path()
+            .join(".claude/worktrees/merge-gate.lock-guard")
+            .exists(),
+        "merge lock guard file must never be created or touched on pre-lock failure"
+    );
+    assert!(
+        run.calls
+            .iter()
+            .any(|call| call == &format!("just {failed_check} origin/main {head}")),
+        "pre-lock filter must invoke `just {failed_check} origin/main {head}`: {:?}",
+        run.calls
+    );
+    assert!(
+        !run.calls
+            .iter()
+            .any(|call| call.starts_with("just pre-merge") || call.starts_with("gh pr merge")),
+        "a pre-lock rejection must never start the gate or merge: {:?}",
+        run.calls
     );
 }

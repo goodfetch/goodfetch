@@ -2801,13 +2801,18 @@ dependencies = [
 name = "goodfetch-bench"
 version = "0.0.0"
 dependencies = [
+ "chacha20 0.10.2",
+ "clap",
+ "goodfetch-counted-work",
  "goodfetch-dev-workspace-hack",
+ "goodfetch-runtime",
  "goodfetch-workspace-hack",
  "libc",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 

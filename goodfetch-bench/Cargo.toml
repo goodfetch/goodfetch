@@ -9,13 +9,23 @@ repository.workspace = true
 publish = false
 
 [[bin]]
+name = "goodfetch-bench"
+path = "src/main.rs"
+
+[[bin]]
 name = "bench_tree_fixture"
 path = "src/bin/bench_tree_fixture.rs"
 
 [dependencies]
+chacha20.workspace = true
+clap.workspace = true
+goodfetch-counted-work.workspace = true
+goodfetch-runtime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "net", "macros"] }
 goodfetch-workspace-hack.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -32,7 +42,6 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-tempfile.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
 
 [lints]

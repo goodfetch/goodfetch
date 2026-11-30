@@ -1,8 +1,28 @@
 # Which of goodfetch-bench's top-level modules may import which (ADR 0126).
 [modules]
 backend = ["identity", "types"]
+bricks = ["schema", "telemetry", "workloads"]
 gate = ["identity", "types"]
 identity = ["types"]
 lock = ["types"]
 platform = ["backend", "identity", "types"]
+profiler = ["schema", "types"]
+runner = [
+    "backend",
+    "bricks",
+    "gate",
+    "identity",
+    "lock",
+    "platform",
+    "profiler",
+    "schema",
+    "telemetry",
+    "types",
+    "valgrind",
+    "workloads",
+]
+schema = ["identity", "types"]
+telemetry = ["schema", "types"]
 types = []
+valgrind = ["schema", "types"]
+workloads = ["schema"]

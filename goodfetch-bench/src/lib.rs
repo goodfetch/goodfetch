@@ -1,5 +1,5 @@
 //! Cross-platform benchmarking harness and fail-closed host metrology core for
-//! Collie and Foxhound (ADRs 0025, 0071, 0087; spec #4140).
+//! Collie and Foxhound (ADRs 0025, 0071, 0087; specs #4140, #4142).
 //!
 //! This crate carries zero POSIX or shell assumptions in its core domain model:
 //! every OS-specific isolation, accounting, and probing primitive sits behind
@@ -7,13 +7,21 @@
 //! error semantics.
 
 pub mod backend;
+pub mod bricks;
 pub mod gate;
 pub mod identity;
 pub mod lock;
 pub mod platform;
+pub mod profiler;
+pub mod runner;
+pub mod schema;
+pub mod telemetry;
 pub mod types;
+pub mod valgrind;
+pub mod workloads;
 
 pub use backend::{HostBackend, IdentityContext};
+pub use bricks::{BrickRunOptions, BrickSpec, all_bricks, resolve_target};
 pub use gate::{
     DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,
     evaluate_mid_block_breach, evaluate_probe, plan_disjoint_cores, validate_capabilities,
@@ -26,9 +34,16 @@ pub use platform::linux::LinuxHostBackend;
 pub use platform::macos::MacOsHostBackend;
 #[cfg(target_os = "windows")]
 pub use platform::windows::WindowsHostBackend;
+pub use runner::{MicroRunRequest, run_micro, run_micro_with_backend};
+pub use schema::{
+    BenchmarkLayer, BrickTrialRecord, CallgrindAggregation, CallgrindMetrics, CountedMetrics,
+    CountingVfsMetrics, DhatMetrics, MeasurementMode, MicroError, ProfileArtifact,
+    TRIAL_SCHEMA_VERSION, TokioRuntimeMetrics, TrialArtifact, TrialMode, ValgrindStatus,
+    WallMetrics, WorkerOutput, WorkloadDescriptor,
+};
 pub use types::{
     CommandSpec, CoreAssignment, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities,
     HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkShaperMode, OptimizationFlag,
-    OptionalCapabilities, OptionalCapabilityState, PageCacheMode, PgoDisclosure, ProcessTreeUsage,
-    RunTermination, ThermalState, TransparentHugePagesState, WorkloadKind, WorkloadRun,
+    PageCacheMode, PgoDisclosure, ProcessTreeUsage, RunTermination, ThermalState,
+    TransparentHugePagesState, WorkloadKind, WorkloadRun,
 };

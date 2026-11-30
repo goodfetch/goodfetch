@@ -1,0 +1,101 @@
+//! Registry and dispatcher for all Layer 1 targetable atomic microbenchmark
+//! families and synthetic sync-vs-async calibration fixtures (spec #4142).
+
+pub mod synthetic;
+
+use std::collections::BTreeMap;
+
+use crate::schema::{MicroError, TrialMode, WorkerOutput, WorkloadDescriptor};
+use crate::workloads::dev_descriptor;
+
+/// Runtime options passed to a microbenchmark worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrickRunOptions {
+    /// Active measurement mode (`counted` or `wall`).
+    pub mode: TrialMode,
+    /// Optional scale override (for example `10000`, `100000`, `1000000`, `10000000`).
+    pub scale_override: Option<u64>,
+}
+
+/// Static specification of one targetable Layer 1 brick case.
+#[derive(Clone, Copy, Debug)]
+pub struct BrickSpec {
+    /// Brick family name (`http-fetch`, `parse-extract`, `frontier`, ...).
+    pub family: &'static str,
+    /// Case name within the family (`h1-reuse`, `dom-query-tree`, ...).
+    pub case: &'static str,
+    /// One-line summary shown by `--list`.
+    pub description: &'static str,
+    /// Label describing one completed workload unit.
+    pub unit_label: &'static str,
+    /// Default scale units for this brick case.
+    pub default_scale: u64,
+    /// Whether this brick relies on `adblock` hash seeding (requires median-of-3 Callgrind).
+    pub adblock_seeded: bool,
+    /// Existing workspace crate bench/example target referenced or reused without `#[path]` duplication.
+    pub workspace_target: Option<&'static str>,
+    /// Execution entry point running inside the isolated worker process.
+    pub run: fn(&BrickRunOptions) -> Result<WorkerOutput, MicroError>,
+}
+
+impl BrickSpec {
+    /// Full `<family>/<case>` identifier.
+    #[must_use]
+    pub fn id(&self) -> String {
+        format!("{}/{}", self.family, self.case)
+    }
+
+    /// Builds the deterministic Layer 1 [`WorkloadDescriptor`] for this brick.
+    #[must_use]
+    pub fn workload_descriptor(&self, scale_override: Option<u64>) -> WorkloadDescriptor {
+        let scale = scale_override.unwrap_or(self.default_scale);
+        let mut params = BTreeMap::new();
+        params.insert("unit_label".to_owned(), self.unit_label.to_owned());
+        if self.adblock_seeded {
+            params.insert("callgrind_aggregation".to_owned(), "median_of_3".to_owned());
+        }
+        if let Some(target) = self.workspace_target {
+            params.insert("workspace_target".to_owned(), target.to_owned());
+        }
+        dev_descriptor(self.family, self.case, scale, params)
+    }
+}
+
+/// Returns every registered Layer 1 microbenchmark brick in deterministic order.
+#[must_use]
+pub fn all_bricks() -> Vec<&'static BrickSpec> {
+    let mut bricks: Vec<&'static BrickSpec> = Vec::new();
+    bricks.extend(synthetic::BRICKS.iter());
+    bricks
+}
+
+/// Resolves a CLI selector (`<family>` or `<family>/<case>`) to one or more
+/// matching [`BrickSpec`]s.
+///
+/// # Errors
+///
+/// Returns [`MicroError::UnknownTarget`] when no registered family or case matches.
+pub fn resolve_target(target: &str) -> Result<Vec<&'static BrickSpec>, MicroError> {
+    let bricks = all_bricks();
+    if let Some((family, case)) = target.split_once('/') {
+        let matched: Vec<&'static BrickSpec> = bricks
+            .into_iter()
+            .filter(|b| b.family == family && b.case == case)
+            .collect();
+        if matched.is_empty() {
+            return Err(MicroError::UnknownTarget {
+                target: target.to_owned(),
+            });
+        }
+        return Ok(matched);
+    }
+
+    let matched: Vec<&'static BrickSpec> =
+        bricks.into_iter().filter(|b| b.family == target).collect();
+    if matched.is_empty() {
+        return Err(MicroError::UnknownTarget {
+            target: target.to_owned(),
+        });
+    }
+    Ok(matched)
+}

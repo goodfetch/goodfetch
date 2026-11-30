@@ -79,6 +79,7 @@ mod release;
 mod runs;
 mod shards;
 mod steps;
+mod t3;
 mod verdict;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -240,6 +241,12 @@ pub(crate) enum Command {
         /// unless `--observe-t2` is set.
         #[arg(long)]
         non_test_failure: bool,
+    },
+    /// Event-driven `T3` full-workspace safety net debt tracking and host
+    /// preflight checks (`D1`, spec `#4188` / `#4213`).
+    T3 {
+        #[command(subcommand)]
+        command: t3::Command,
     },
 }
 
@@ -419,6 +426,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 non_test_failure,
             );
         }
+        Command::T3 { command } => return t3::run(command, environment),
     }
     Ok(ExitCode::SUCCESS)
 }

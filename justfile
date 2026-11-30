@@ -2752,6 +2752,16 @@ _quick-record by head base form status:
       --head "{{ head }}" --base "{{ base }}" --form {{ form }} --status {{ status }} --now "$(date +%s)" \
       --environment "$variables" ${zizmor_token:+--zizmor-online}
 
+# Event-driven, zero-cron `T3` full-workspace safety net (ADR 0135, spec #4188
+# / #4213, D1): runs with `fail-fast = false`, fails closed under 65 GB free
+# disk or a held `quiet share` lock, and resets `N/10 merges since last green
+# T3` on green. `--mode quiet-window` (default) covers all suites plus
+# `counts --deep`, `xtask perf`, and isolated `Daemon soak`; `--mode
+# disjoint-cores` reserves 16 cores / 64 GiB RAM via `cgroup v2` for functional
+# suites and 32-target fuzzing.
+t3-run *args:
+    ci/t3-run.sh {{ args }}
+
 # The incremental gate's backstop (ADR 0135), started by hand on `main`'s
 # head, since no cron or timer runs tests (ADR 0135's note of 2026-11-26),
 # each run with that commit's own scripts: in a gate

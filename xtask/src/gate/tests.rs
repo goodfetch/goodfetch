@@ -209,7 +209,7 @@ const ALWAYS: [&str; 14] = [
 
 #[test]
 fn a_variable_only_the_launcher_reads_is_not_one_of_the_steps() {
-    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_GATE_CGROUP=auto\nGOODFETCH_GATE_CORES=12\nGOODFETCH_GATE_CPUS=0-11\nGOODFETCH_GATE_FAIL_FAST=1\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_IN_CGROUP=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MEMORY_HIGH_GB=45\nGOODFETCH_GATE_MIN_FREE_GB=65\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_GATE_T2_CHUNK_SIZE=1\nGOODFETCH_GATE_TIMING_FILE=/tmp/timings.tsv\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_QUIET_SHARE_LOCK=/locks/bench.lock\nGOODFETCH_QUIET_SHARE_LOCK_HELD=1\nGOODFETCH_RESULTS_DIR=/vol/results\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint";
+    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_GATE_CGROUP=auto\nGOODFETCH_GATE_CORES=12\nGOODFETCH_GATE_CPUS=0-11\nGOODFETCH_GATE_FAIL_FAST=1\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_IN_CGROUP=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MEMORY_HIGH_GB=45\nGOODFETCH_GATE_MIN_FREE_GB=65\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_GATE_T2_CHUNK_SIZE=1\nGOODFETCH_GATE_TIMING_FILE=/tmp/timings.tsv\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_QUIET_SHARE_LOCK=/locks/bench.lock\nGOODFETCH_QUIET_SHARE_LOCK_HELD=1\nGOODFETCH_RESULTS_DIR=/vol/results\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint\nGOODFETCH_T3_CORES=16\nGOODFETCH_T3_MEMORY_HIGH_GB=64\nGOODFETCH_T3_MODE=disjoint-cores\nGOODFETCH_T3_STATE=/vol/t3-state.json";
 
     assert_eq!(
         step_variables(launched, Path::new("/merge-gate")),
@@ -2606,4 +2606,153 @@ fn circuit_breaker_trips_on_junit_embedded_infra_fault() {
         ),
         "expected infra fault trip from JUnit failure message: {decision:?}"
     );
+}
+
+#[test]
+fn t3_merge_debt_increments_alerts_at_threshold_and_resets_on_green() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("t3-state.json");
+
+    let initial = super::t3::load_state(&state_path).unwrap();
+    let initial_report = super::t3::debt_report(&initial, None, super::t3::DEFAULT_MERGE_THRESHOLD);
+    assert_eq!(initial_report.merges, 0);
+    assert!(!initial_report.alert);
+    assert_eq!(
+        initial_report.summary_line(),
+        "0/10 merges since last green T3"
+    );
+
+    for expected in 1..=9 {
+        let report =
+            super::t3::record_merge(&state_path, super::t3::DEFAULT_MERGE_THRESHOLD).unwrap();
+        assert_eq!(report.merges, expected);
+        assert!(!report.alert, "should not alert at {expected}/10");
+        assert_eq!(
+            report.summary_line(),
+            format!("{expected}/10 merges since last green T3")
+        );
+    }
+
+    let tenth = super::t3::record_merge(&state_path, super::t3::DEFAULT_MERGE_THRESHOLD).unwrap();
+    assert_eq!(tenth.merges, 10);
+    assert!(tenth.alert);
+    assert!(
+        tenth
+            .summary_line()
+            .contains("10/10 merges since last green T3"),
+        "{}",
+        tenth.summary_line()
+    );
+    assert!(
+        tenth.summary_line().contains("ALERT"),
+        "{}",
+        tenth.summary_line()
+    );
+
+    let reset = super::t3::record_green(
+        &state_path,
+        "0123456789abcdef0123456789abcdef01234567",
+        super::t3::T3Mode::QuietWindow,
+        "2026-11-30T18:00:00Z",
+        super::t3::DEFAULT_MERGE_THRESHOLD,
+    )
+    .unwrap();
+    assert_eq!(reset.merges, 0);
+    assert!(!reset.alert);
+    assert_eq!(reset.summary_line(), "0/10 merges since last green T3");
+
+    let reloaded = super::t3::load_state(&state_path).unwrap();
+    assert_eq!(
+        reloaded.last_green_commit.as_deref(),
+        Some("0123456789abcdef0123456789abcdef01234567")
+    );
+    assert_eq!(reloaded.merges_since_last_green, 0);
+}
+
+#[test]
+fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
+    let host = super::host::HostCapacity {
+        os: super::host::HostOs::Linux,
+        total_cpus: 32,
+        total_memory_gib: 128,
+        systemd_user_cgroup_v2: true,
+    };
+
+    // Low disk (< 65 GB) fails closed.
+    let low_disk = super::t3::check_preflight(
+        super::t3::T3Mode::QuietWindow,
+        64,
+        super::host::DEFAULT_MIN_FREE_GB,
+        &lock_path,
+        false,
+        host,
+        None,
+    );
+    let low_disk_err = format!("{:#}", low_disk.unwrap_err());
+    assert!(low_disk_err.contains("64 GB"), "{low_disk_err}");
+    assert!(low_disk_err.contains("65 GB"), "{low_disk_err}");
+
+    // Held quiet-share lock fails closed with holder metadata.
+    let holder_path = dir.path().join("goodfetch-bench-host.lock.holder");
+    std::fs::write(&holder_path, "pid=99999 owner=bench-run\n").unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let held = super::t3::check_preflight(
+        super::t3::T3Mode::DisjointCores,
+        120,
+        super::host::DEFAULT_MIN_FREE_GB,
+        &lock_path,
+        false,
+        host,
+        None,
+    );
+    let held_err = format!("{:#}", held.unwrap_err());
+    assert!(held_err.contains("quiet-share"), "{held_err}");
+    assert!(held_err.contains("bench-run"), "{held_err}");
+    drop(lock_file);
+
+    // Passing preflight in both modes preserves fail_fast = false and proper resource caps.
+    let quiet = super::t3::check_preflight(
+        super::t3::T3Mode::QuietWindow,
+        120,
+        super::host::DEFAULT_MIN_FREE_GB,
+        &lock_path,
+        false,
+        host,
+        None,
+    )
+    .unwrap();
+    assert!(!quiet.fail_fast);
+    assert!(quiet.phases.contains(&"counts-deep"));
+    assert!(quiet.phases.contains(&"perf"));
+    assert!(quiet.phases.contains(&"daemon-soak"));
+    assert!(quiet.phases.contains(&"fuzz-32"));
+
+    let disjoint = super::t3::check_preflight(
+        super::t3::T3Mode::DisjointCores,
+        120,
+        super::host::DEFAULT_MIN_FREE_GB,
+        &lock_path,
+        false,
+        host,
+        None,
+    )
+    .unwrap();
+    assert!(!disjoint.fail_fast);
+    assert_eq!(disjoint.budget.allocated_cpus, 16);
+    assert_eq!(disjoint.budget.memory_high_gib, 64);
+    assert!(!disjoint.phases.contains(&"counts-deep"));
+    assert!(!disjoint.phases.contains(&"perf"));
+    assert!(!disjoint.phases.contains(&"daemon-soak"));
+    assert!(disjoint.phases.contains(&"nextest-t3"));
+    assert!(disjoint.phases.contains(&"fuzz-32"));
 }

@@ -1,6 +1,7 @@
 //! Registry and dispatcher for all Layer 1 targetable atomic microbenchmark
 //! families and synthetic sync-vs-async calibration fixtures (spec #4142).
 
+pub mod browser_cdp;
 pub mod frontier;
 pub mod http_fetch;
 pub mod ipc_runtime;
@@ -82,6 +83,7 @@ pub fn all_bricks() -> Vec<&'static BrickSpec> {
     bricks.extend(memory::BRICKS.iter());
     bricks.extend(politeness::BRICKS.iter());
     bricks.extend(ipc_runtime::BRICKS.iter());
+    bricks.extend(browser_cdp::BRICKS.iter());
     bricks
 }
 

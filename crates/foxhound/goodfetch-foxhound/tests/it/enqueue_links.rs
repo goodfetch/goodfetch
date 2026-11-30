@@ -550,7 +550,7 @@ fn composed_locators_refuse_on_forced_http_tier_instead_of_dropping_steps() {
                 let reply = inside.call(method, &params);
                 codes.push(reply["error"]["data"]["code"].clone());
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());

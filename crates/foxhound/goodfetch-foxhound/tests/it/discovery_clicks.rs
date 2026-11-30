@@ -520,7 +520,7 @@ fn browser_links_enqueue_links_and_discovery_clicks_honor_composed_locator_steps
             if handle["crawl_request"]["label"].as_str() == Some("home") {
                 answers = Some(call_composed_link_ops(inside, handle));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(attached.finished());

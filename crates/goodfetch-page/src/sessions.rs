@@ -446,6 +446,41 @@ const POOL_BORROWED: Attributes = Attributes {
     owner: Owner::Pool,
 };
 
+/// Whether a page opens for an interactive caller (`run.new_page` /
+/// `session.new_page`) or for Foxhound's crawl browser-tier pool
+/// (`BrowserPages::open`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageRole {
+    /// Interactive caller page: always opened shown (`Visibility::Visible`).
+    Interactive,
+    /// Crawl browser-tier pool page: opened hidden (`Visibility::Hidden`) when
+    /// headless, non-stealth, and engine-launched so Chromium skips
+    /// `/favicon.ico` fetches (#1608, #2100).
+    Pool,
+}
+
+/// Target visibility for a Foxhound browser-tier pool page (#2100).
+///
+/// Headless, non-stealth, engine-launched pool pages open with
+/// `Target.createTarget { hidden: true }` so Chromium has no tab UI icon to
+/// draw and never issues extra `/favicon.ico` requests. Headful, `stealth`,
+/// and Borrowed-browser Sessions stay `Visibility::Visible`.
+fn pool_page_visibility(open: &Session) -> Visibility {
+    let settings = SessionSettings::new(
+        &open.settings,
+        open.run.identity.settings().map(RunSettings::resolved),
+    );
+    let headless: bool = value_as(&BROWSER_HEADLESS, settings.scoped(&BROWSER_HEADLESS).0);
+    if headless
+        && open.access_mode != crate::access_mode::AccessMode::Stealth
+        && open.borrowed_source.is_none()
+    {
+        Visibility::Hidden
+    } else {
+        Visibility::Visible
+    }
+}
+
 /// Who opens a Session no `run.new_session` call opens.
 enum Opener {
     /// The Run's first `run.new_page`: its default Session, kept in run
@@ -496,9 +531,23 @@ const INTERCEPTION_ONLY: &str = "interception_only";
 /// through its egress relay.
 const EGRESS_RELAY: &str = "egress_relay";
 
-/// One page this engine holds: open, or crashed.
+/// One page this engine holds: open, or crashed. Shared behind an `Arc` so
+/// every page call's lookup bumps one reference count instead of cloning its
+/// fields (case C3-4).
 #[derive(Clone)]
-pub(crate) struct OpenPage {
+pub(crate) struct OpenPage(Arc<OpenPageInner>);
+
+impl std::ops::Deref for OpenPage {
+    type Target = OpenPageInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// The state of an [`OpenPage`].
+#[derive(Clone)]
+pub(crate) struct OpenPageInner {
     pub(crate) run: Arc<BrowserRun>,
     /// Its Session.
     pub(crate) session: SessionId,
@@ -541,6 +590,22 @@ pub(crate) struct OpenPage {
     _admission: Arc<Permit>,
     /// Its place among its browser's open pages, left at the same moment.
     in_browser: Arc<InBrowser>,
+}
+
+impl OpenPage {
+    pub(super) fn new(inner: OpenPageInner) -> Self {
+        Self(Arc::new(inner))
+    }
+
+    /// Returns a copy of this handle with `owner` and `page_check` replaced
+    /// for a reused page's next request.
+    pub(super) fn for_next_request(&self, owner: PageOwner, page_check: Arc<Checking>) -> Self {
+        Self(Arc::new(OpenPageInner {
+            owner,
+            page_check,
+            ..(*self.0).clone()
+        }))
+    }
 }
 
 impl OpenPage {
@@ -1544,12 +1609,24 @@ impl Sessions {
     /// Opens a page in the Session `session`, once the governor admits one
     /// more browser page, or in the place `held` if it holds one; `closed`
     /// when the Session is closed.
-    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(session_id = %session.0, page_id = tracing::field::Empty))]
     pub(crate) async fn new_page(
         &self,
         session: &SessionId,
         settings: &Map<String, Value>,
         held: &HeldPlace,
+        context: &CallContext,
+    ) -> Result<PageOpened, CallError> {
+        self.open_page(session, settings, held, PageRole::Interactive, context)
+            .await
+    }
+
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(session_id = %session.0, page_id = tracing::field::Empty))]
+    async fn open_page(
+        &self,
+        session: &SessionId,
+        settings: &Map<String, Value>,
+        held: &HeldPlace,
+        role: PageRole,
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
         let open = self.session(session, context).await?;
@@ -1569,9 +1646,13 @@ impl Sessions {
             Some(held) => held,
             None => admit_browser_page(&run, &value, context.events()).await?,
         };
+        let visibility = match role {
+            PageRole::Interactive => Visibility::Visible,
+            PageRole::Pool => pool_page_visibility(&open),
+        };
         // A Session closed while the page waited, or whose browser went
         // under it, raises what its table says now (#697, S8, S9).
-        let (driver, in_browser) = match open.seat.new_page(Visibility::Visible).await {
+        let (driver, in_browser) = match open.seat.new_page(visibility).await {
             Ok(opened) => opened,
             Err(error) => return Err(open.life.settled(error).await),
         };
@@ -2221,7 +2302,14 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
         let session = self.pool_session(run_id, pooled, context).await?;
-        Box::pin(self.new_page(&session, &Map::new(), &pooled.place, context)).await
+        Box::pin(self.open_page(
+            &session,
+            &Map::new(),
+            &pooled.place,
+            PageRole::Pool,
+            context,
+        ))
+        .await
     }
 
     /// Whether the pooled Session `pooled` names in `run_id` has already

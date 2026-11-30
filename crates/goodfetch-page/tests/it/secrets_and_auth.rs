@@ -126,7 +126,7 @@ async fn scripted_browser(
                     let decl = command["params"]["functionDeclaration"]
                         .as_str()
                         .unwrap_or("");
-                    if decl.contains("async function check") {
+                    if decl.contains("this.check(") {
                         json!({
                             "result": {
                                 "result": {

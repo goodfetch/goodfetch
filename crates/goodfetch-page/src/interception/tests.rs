@@ -26,8 +26,8 @@ use tokio::sync::watch;
 
 use super::navigations::PendingNavigation;
 use super::{
-    EngineRequests, Interception, Learned, LeftFailure, PageInterception, PageState, Scope,
-    SessionInterception, steps,
+    DeferredFrames, EngineRequests, Interception, Learned, LeftFailure, PageInterception,
+    PageState, Scope, SessionInterception, steps,
 };
 use crate::cdp::{PausedId, RequestHeaders};
 use crate::live_run::LiveRun;
@@ -83,6 +83,13 @@ fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> Page
         wall_refetch_domain: Mutex::new(None),
         set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
         blocks: Arc::new(crate::blocks::NoBlocks),
+        fetch_wanted: AtomicBool::new(true),
+        fetch_active: tokio::sync::OnceCell::from(()),
+        deferred_driver: Mutex::new(None),
+        deferred_frames: Mutex::new(DeferredFrames {
+            fetch_enabled: true,
+            frames: Vec::new(),
+        }),
     }
 }
 

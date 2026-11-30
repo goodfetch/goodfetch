@@ -915,7 +915,7 @@ fn deleting_saved_identity_deletes_partition(
     site: &Site,
     checks: &mut Checks,
 ) -> Result<(), Gone> {
-    let Ok(planted) = site.proving_ground.plant_canary("session_cookie") else {
+    let Ok(planted) = site.plant_canary("session_cookie") else {
         checks.check(
             "the Proving ground plants a Session cookie canary for Saved identity deletion",
             false,

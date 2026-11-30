@@ -454,7 +454,7 @@ pub(super) fn domain_erasure(
     site: &Site,
     checks: &mut Checks,
 ) -> Result<(), Gone> {
-    let Ok(planted) = site.proving_ground.plant_canary("endpoint_token") else {
+    let Ok(planted) = site.plant_canary("endpoint_token") else {
         checks.check(
             "the Proving ground plants a canary for domain erasure",
             false,
@@ -511,7 +511,7 @@ pub(super) fn domain_erasure(
             erased["response_cache_entries"].as_u64().unwrap_or(0) >= 2,
         );
     }
-    connection.keep(person.take_exchanged());
+    connection.absorb(&mut person);
     person.close();
 
     if let Some(cache_dir) = &cache_dir {

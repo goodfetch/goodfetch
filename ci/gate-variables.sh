@@ -5,7 +5,7 @@
 # the same environment. `xtask gate` leaves out the launchers' own
 # (GOODFETCH_GATE_MIN_FREE_GB, GOODFETCH_GATE_RECORDS, GOODFETCH_GATE_LAYER,
 # GOODFETCH_QUICK_BASE, GOODFETCH_PERF_PULL_REQUEST, …) and the thread and
-# job caps the gate removes before its steps, and reads a path inside the
+# job caps the gate sizes dynamically before its steps, and reads a path inside the
 # worktree relative to it, as the justfile's RUSTC_WRAPPER (issue 3791).
 set -euo pipefail
 

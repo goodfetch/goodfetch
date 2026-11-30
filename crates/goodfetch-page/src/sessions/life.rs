@@ -183,6 +183,39 @@ impl PageLife {
         *self.shared.state.borrow() == PageState::Open
     }
 
+    /// Applies a single lifecycle `event` to this page's state table.
+    fn apply_event(&self, event: PageEvent) -> Result<PageEffect, CallError> {
+        let mut outcome = None;
+        self.shared.state.send_if_modified(|state| {
+            let next = lifecycle::page(*state, event);
+            let changed = match &next {
+                Ok((to, _)) if to != state => {
+                    *state = *to;
+                    true
+                }
+                Ok(_) | Err(_) => false,
+            };
+            outcome = Some(next);
+            changed
+        });
+        match outcome.expect("invariant: the table was asked") {
+            Ok((_, effect)) => Ok(effect),
+            Err(invalid) => Err(self.refused(invalid)),
+        }
+    }
+
+    /// Transitions the page from `Open` to `Spare` when released back to its
+    /// Session (ADR 0143, ADR 0146).
+    pub(crate) fn release_to_spare(&self) -> Result<PageEffect, CallError> {
+        self.apply_event(PageEvent::Release)
+    }
+
+    /// Transitions a `Spare` page back to `Open` when its Session's next
+    /// request takes it (ADR 0143, ADR 0146).
+    pub(crate) fn reuse_from_spare(&self) -> Result<PageEffect, CallError> {
+        self.apply_event(PageEvent::Reuse)
+    }
+
     /// Waits until the page's lease ended it (`LeaseEnded`, P31), after
     /// which the engine closes its target.
     ///
@@ -413,7 +446,9 @@ impl PageLife {
                     | PageEffect::BrowserCrash
                     | PageEffect::Confirm
                     | PageEffect::CloseOvertaken
-                    | PageEffect::Release),
+                    | PageEffect::Release
+                    | PageEffect::Spare
+                    | PageEffect::Reuse),
                 )) => {
                     return Err(invalid_transition(
                         "page",
@@ -576,7 +611,9 @@ impl PageLife {
                 | PageEffect::EndPause
                 | PageEffect::Confirm
                 | PageEffect::CloseOvertaken
-                | PageEffect::Release,
+                | PageEffect::Release
+                | PageEffect::Spare
+                | PageEffect::Reuse,
                 _,
             ) => None,
         };

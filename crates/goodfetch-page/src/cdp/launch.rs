@@ -35,8 +35,8 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{
     BrowserCache, BrowserChoice, BrowserSource, BuildPlatform, CHROME_HEADLESS_SHELL,
-    CacheLocation, CacheMode, HeldArtifact, Pins, Platform, PlatformNotice, browser_source,
-    installed_browser,
+    CacheLocation, CacheMode, HeldArtifact, Pins, Platform, PlatformNotice, VerifyMode,
+    browser_source, installed_browser,
 };
 use goodfetch_engine::children::Children;
 use goodfetch_engine::clock::Clock;
@@ -52,8 +52,8 @@ use goodfetch_engine::sandbox_probe::{self, Probed};
 use goodfetch_engine::settings::{Resolved, RunSettings, get_or_default};
 use goodfetch_engine::transport;
 use goodfetch_protocol::browser_cache::{
-    BROWSER_EXECUTABLE_PATH, BROWSER_NOT_INSTALLED, BrowserNotInstalledDetails, MissingBrowser,
-    READ_ONLY,
+    ArtifactKind, BROWSER_EXECUTABLE_PATH, BROWSER_NOT_INSTALLED, BrowserNotInstalledDetails,
+    MissingBrowser, READ_ONLY, VERIFY,
 };
 #[cfg(target_os = "linux")]
 use goodfetch_protocol::page::BROWSER_HEADLESS;
@@ -294,6 +294,22 @@ pub(crate) async fn is_installed(
     }
 }
 
+/// The [`BrowserCache`] configured for `on` in `home`, honoring
+/// `browser_cache.read_only` and `browser_cache.verify` and counting full
+/// content digests on `on`'s `CountedWork` (`C7.cache_digests`).
+fn browser_cache(on: &RunIdentity, home: &Home) -> BrowserCache {
+    let settings = on.settings().map(RunSettings::resolved);
+    let read_only = get_or_default(settings, &READ_ONLY);
+    let verify: &str = get_or_default(settings, &VERIFY);
+    BrowserCache::new(
+        &CacheLocation::new(home.root(), home.browsers_path().map(Path::to_path_buf)),
+        on.owner().blocking_threads(),
+    )
+    .in_mode(CacheMode::of(read_only))
+    .with_verify(VerifyMode::of(verify))
+    .with_work(on.metrics().counted_work().clone())
+}
+
 /// The browser's executable, the build it holds while it runs, and its
 /// kind, as `goodfetch.browser.running`'s `browser` label names it: the
 /// pinned release's headless shell under `browser.headless_shell`, which
@@ -346,12 +362,7 @@ async fn executable(
             } else {
                 (name, "chrome_for_testing")
             };
-            let read_only = get_or_default(on.settings().map(RunSettings::resolved), &READ_ONLY);
-            let cache = BrowserCache::new(
-                &CacheLocation::new(home.root(), home.browsers_path().map(Path::to_path_buf)),
-                on.owner().blocking_threads(),
-            )
-            .in_mode(CacheMode::of(read_only));
+            let cache = browser_cache(on, home);
             let pinned = pins.browser(name, platform).ok_or_else(|| {
                 CallError::new(
                     &BROWSER_NOT_INSTALLED,
@@ -484,7 +495,7 @@ pub(crate) async fn launch(
     stopping: CancellationToken,
 ) -> Result<Launched, CallError> {
     if let Launcher::Scripted(scripted) = launcher {
-        return launch_scripted((run, on), scripted, window, stopping).await;
+        return launch_scripted((run, on), (scripted, home, pins), window, stopping).await;
     }
     let settings = run.identity.settings().map(RunSettings::resolved);
     let headless = window == Window::Headless;
@@ -607,10 +618,30 @@ async fn check_sandbox_probe(
 /// `browser_launch_failed` once the [`ScriptedBrowsers`] are gone.
 async fn launch_scripted(
     (run, on): (&BrowserRun, &RunIdentity),
-    scripted: &Scripted,
+    (scripted, home, pins): (&Scripted, &Home, &Pins),
     window: Window,
     stopping: CancellationToken,
 ) -> Result<Launched, CallError> {
+    let held = if let Some(pinned) = pins
+        .for_platform(None)
+        .find(|artifact| artifact.id.kind == ArtifactKind::Browser)
+    {
+        let cache = browser_cache(on, home);
+        let fetching = fetching(on).await;
+        let prepared = cache
+            .prepare(
+                pinned,
+                &pins.pinned_by,
+                &fetching,
+                on.clock().timestamp(),
+                &mut |_progress| {},
+            )
+            .await
+            .map_err(|error| error.to_call_error())?;
+        Some(prepared.artifact)
+    } else {
+        None
+    };
     let executable = Path::new(SCRIPTED);
     let (engine, browser) = tokio::io::duplex(SCRIPTED_PIPE);
     scripted
@@ -640,7 +671,7 @@ async fn launch_scripted(
             stop_driver,
         ),
         stopping,
-        (exits, released.clone()),
+        (exits, released.clone(), held),
     ));
     Ok(Launched {
         connection,
@@ -660,7 +691,11 @@ async fn supervise_scripted(
     on: RunIdentity,
     (connection, driver, stop_driver): (Connection, Driving, CancellationToken),
     stopping: CancellationToken,
-    (exits, released): (watch::Sender<Option<BrowserExit>>, CancellationToken),
+    (exits, released, held): (
+        watch::Sender<Option<BrowserExit>>,
+        CancellationToken,
+        Option<HeldArtifact>,
+    ),
 ) {
     let close = Deadline::of_resolved(on.settings().map(RunSettings::resolved), &TIMEOUT_CLOSE);
     let closed = async {
@@ -682,7 +717,7 @@ async fn supervise_scripted(
             let _ = driver.await;
         }
     }
-    drop(connection);
+    drop((connection, held));
     exits.send_replace(Some(BrowserExit {
         code: stopping.is_cancelled().then_some(0),
         signal: None,
@@ -1294,7 +1329,7 @@ mod tests {
                         stop_driver,
                     ),
                     stopping.clone(),
-                    (exits, released.clone()),
+                    (exits, released.clone(), None),
                 ),
                 async move {
                     // Queue a command the browser will never answer, then ask to stop.

@@ -940,6 +940,63 @@ pub const CRAWL_DOMAIN_ORDER: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// What a Spare page holds while it waits for its Session's next request
+/// (ADR 0143).
+pub const SPARE_PAGES: &[&str] = &["live", "blank"];
+
+/// `crawl.browser.page_reuse` (ADR 0143).
+pub const CRAWL_BROWSER_PAGE_REUSE: Setting = Setting {
+    name: "crawl.browser.page_reuse",
+    description: "Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.",
+    kind: ValueKind::Boolean,
+    default: yes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl.browser.spare_page` (ADR 0143).
+pub const CRAWL_BROWSER_SPARE_PAGE: Setting = Setting {
+    name: "crawl.browser.spare_page",
+    description: "What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.",
+    kind: ValueKind::Choice(SPARE_PAGES),
+    default: live_spare_page,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl.browser.spare_page_idle` (ADR 0143).
+pub const CRAWL_BROWSER_SPARE_PAGE_IDLE: Setting = Setting {
+    name: "crawl.browser.spare_page_idle",
+    description: "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.",
+    kind: ValueKind::Duration,
+    default: thirty_seconds,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn live_spare_page() -> Value {
+    Value::from("live")
+}
+
+fn thirty_seconds() -> Value {
+    Value::from(30_000_u64)
+}
+
 fn fewest_in_flight() -> Value {
     Value::from("fewest_in_flight")
 }
@@ -1080,6 +1137,9 @@ pub const ENTRIES: Entries = Entries {
         CRAWL_DOMAIN_KEYS,
         CRAWL_DOMAIN_ORDER,
         CRAWL_KEEP_ALIVE,
+        CRAWL_BROWSER_PAGE_REUSE,
+        CRAWL_BROWSER_SPARE_PAGE,
+        CRAWL_BROWSER_SPARE_PAGE_IDLE,
     ],
     hook_stages: &[],
     shared_type_values: &[],

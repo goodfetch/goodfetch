@@ -3,12 +3,15 @@
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
 
+use std::collections::BTreeMap;
+
 use rstest::rstest;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
+use super::dir::{DirChange, Directory, InodeId, join_path, normalize_dir, split_parent};
 use super::{
     AfterCrashError, Change, Crash, CrashKind, CrashVfs, CrashVfsError, File, IoFault, Landed,
-    after_crash,
+    LandedDir, after_crash,
 };
 use crate::env::TestEnv;
 
@@ -167,6 +170,9 @@ fn after_crash_fails_a_database_written_without_a_journal_through_a_power_cut() 
     let env = TestEnv::new();
     let vfs = CrashVfs::register(&env.unique_name("crash-vfs"), DAMAGING_SEED).unwrap();
     let crashed = open(&vfs);
+    // Persist the file's directory entry first so the power cut exercises torn
+    // writes on an existing file rather than dropping the file's creation.
+    vfs.sync_dir("");
     crashed
         .execute_batch(
             "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;
@@ -345,4 +351,323 @@ fn the_vfs_counts_each_sync_of_a_commit() {
         .unwrap();
 
     assert!(vfs.syncs() > before);
+}
+
+#[test]
+fn unsynced_create_disappears_on_power_cut() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("dir-create-unsynced"), env.seed()).unwrap();
+    vfs.write_file("state/head.json", b"v1");
+    assert!(vfs.sync_file("state/head.json"));
+
+    let crash = vfs.crash(CrashKind::PowerCut);
+
+    assert!(!vfs.exists("state/head.json"));
+    assert_eq!(crash.directories.len(), 1);
+    assert_eq!(crash.directories[0].path, "state");
+    assert_eq!(crash.directories[0].landed, LandedDir::None);
+}
+
+#[test]
+fn synced_create_survives_power_cut() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("dir-create-synced"), env.seed()).unwrap();
+    vfs.write_file("state/head.json", b"v1");
+    assert!(vfs.sync_file("state/head.json"));
+    vfs.sync_dir("state");
+
+    let crash = vfs.crash(CrashKind::PowerCut);
+
+    assert_eq!(crash.directories, []);
+    assert_eq!(
+        vfs.read_file("state/head.json").as_deref(),
+        Some(b"v1".as_slice())
+    );
+}
+
+#[test]
+fn unsynced_rename_reverts_on_power_cut() {
+    let env = TestEnv::new();
+
+    for seed in 0..16 {
+        let vfs = CrashVfs::register(
+            &env.unique_name(&format!("dir-rename-unsynced-{seed}")),
+            seed,
+        )
+        .unwrap();
+        vfs.write_file("state/head.json", b"old");
+        assert!(vfs.sync_file("state/head.json"));
+        vfs.sync_dir("state");
+        vfs.write_file("state/.head.tmp", b"new");
+        assert!(vfs.sync_file("state/.head.tmp"));
+        assert!(vfs.rename_file("state/.head.tmp", "state/head.json"));
+
+        let crash = vfs.crash(CrashKind::PowerCut);
+
+        assert_eq!(
+            vfs.read_file("state/head.json").as_deref(),
+            Some(b"old".as_slice()),
+            "seed {seed}: unsynced rename must not be durable: {crash:?}"
+        );
+    }
+}
+
+#[test]
+fn synced_rename_survives_power_cut() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("dir-rename-synced"), env.seed()).unwrap();
+    vfs.write_file("state/head.json", b"old");
+    assert!(vfs.sync_file("state/head.json"));
+    vfs.sync_dir("state");
+    vfs.write_file("state/.head.tmp", b"new");
+    assert!(vfs.sync_file("state/.head.tmp"));
+    assert!(vfs.rename_file("state/.head.tmp", "state/head.json"));
+    vfs.sync_dir("state");
+
+    vfs.crash(CrashKind::PowerCut);
+
+    assert_eq!(
+        vfs.read_file("state/head.json").as_deref(),
+        Some(b"new".as_slice())
+    );
+    assert!(!vfs.exists("state/.head.tmp"));
+}
+
+#[test]
+fn unsynced_unlink_reverts_on_power_cut() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("dir-unlink-unsynced"), env.seed()).unwrap();
+    vfs.write_file("state/lock", b"held");
+    assert!(vfs.sync_file("state/lock"));
+    vfs.sync_dir("state");
+    assert!(vfs.unlink_file("state/lock"));
+
+    vfs.crash(CrashKind::PowerCut);
+
+    assert_eq!(
+        vfs.read_file("state/lock").as_deref(),
+        Some(b"held".as_slice())
+    );
+}
+
+#[test]
+fn synced_unlink_persists_through_power_cut() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("dir-unlink-synced"), env.seed()).unwrap();
+    vfs.write_file("state/lock", b"held");
+    assert!(vfs.sync_file("state/lock"));
+    vfs.sync_dir("state");
+    assert!(vfs.unlink_file("state/lock"));
+    vfs.sync_dir("state");
+
+    vfs.crash(CrashKind::PowerCut);
+
+    assert!(!vfs.exists("state/lock"));
+}
+
+#[rstest]
+#[case::only_source_synced(true, false, false, false)]
+#[case::only_destination_synced(false, true, true, true)]
+#[case::both_dirs_synced(true, true, false, true)]
+fn cross_directory_rename_requires_both_parent_dirs_synced(
+    #[case] sync_src: bool,
+    #[case] sync_dst: bool,
+    #[case] expect_src: bool,
+    #[case] expect_dst: bool,
+) {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("dir-cross-rename"), env.seed()).unwrap();
+    vfs.write_file("src/item", b"moved");
+    assert!(vfs.sync_file("src/item"));
+    vfs.sync_dir("src");
+    assert!(vfs.rename_file("src/item", "dst/item"));
+    if sync_src {
+        vfs.sync_dir("src");
+    }
+    if sync_dst {
+        vfs.sync_dir("dst");
+    }
+
+    vfs.crash(CrashKind::PowerCut);
+
+    assert_eq!(
+        (vfs.exists("src/item"), vfs.exists("dst/item")),
+        (expect_src, expect_dst)
+    );
+    if expect_dst {
+        assert_eq!(
+            vfs.read_file("dst/item").as_deref(),
+            Some(b"moved".as_slice())
+        );
+    }
+}
+
+#[rstest]
+#[case::none(LandedDir::None, &[("kept", 0)])]
+#[case::prefix_one(LandedDir::Prefix { count: 1 }, &[("kept", 0), ("tmp", 1)])]
+#[case::prefix_two(LandedDir::Prefix { count: 2 }, &[("kept", 1)])]
+#[case::reordered_rename_without_create(
+    LandedDir::Reordered { changes: vec![1] },
+    &[("kept", 0)],
+)]
+#[case::reordered_create_and_unlink(
+    LandedDir::Reordered { changes: vec![0, 2] },
+    &[("tmp", 1)],
+)]
+#[case::all(LandedDir::All, &[])]
+fn directory_land_applies_the_drawn_mutations(
+    #[case] landed: LandedDir,
+    #[case] expected: &[(&str, u64)],
+) {
+    let mut directory = Directory {
+        durable: BTreeMap::from([("kept".to_owned(), InodeId(0))]),
+        current: BTreeMap::new(),
+        unsynced: vec![
+            DirChange::Create {
+                name: "tmp".to_owned(),
+                inode: InodeId(1),
+            },
+            DirChange::Rename {
+                from: "tmp".to_owned(),
+                to: "kept".to_owned(),
+            },
+            DirChange::Unlink {
+                name: "kept".to_owned(),
+            },
+        ],
+    };
+
+    directory.land(&landed);
+
+    let expected: BTreeMap<String, InodeId> = expected
+        .iter()
+        .map(|(name, id)| ((*name).to_owned(), InodeId(*id)))
+        .collect();
+    assert_eq!(directory.durable, expected);
+    assert_eq!(directory.current, expected);
+    assert_eq!(directory.unsynced, []);
+}
+
+#[test]
+fn resurrected_unlinked_create_still_lands_and_clears_its_unsynced_writes_on_power_cut() {
+    let env = TestEnv::new();
+    let payload = b"unsynced-bytes-must-not-survive-whole";
+    let mut saw_resurrected = false;
+
+    for seed in 0_u64..64 {
+        let vfs = CrashVfs::register(&env.unique_name(&format!("resurrect-{seed}")), seed).unwrap();
+        vfs.write_file("state/ephemeral", payload);
+        assert!(vfs.unlink_file("state/ephemeral"));
+
+        let crash = vfs.crash(CrashKind::PowerCut);
+
+        assert!(
+            crash
+                .files
+                .iter()
+                .any(|file| file.path == "state/ephemeral"),
+            "seed {seed}: unlinked-before-sync_dir inode must be landed and reported in crash.files"
+        );
+        if let Some(bytes) = vfs.read_file("state/ephemeral") {
+            saw_resurrected = true;
+            assert_ne!(
+                bytes.as_slice(),
+                payload.as_slice(),
+                "seed {seed}: resurrected file must not retain 100% of unsynced bytes across PowerCut"
+            );
+            // Second crash must see zero stale unsynced writes left over from before the first crash.
+            let second = vfs.crash(CrashKind::PowerCut);
+            assert_eq!(
+                second.files,
+                [],
+                "seed {seed}: no stale unsynced writes after crash"
+            );
+        }
+    }
+
+    assert!(
+        saw_resurrected,
+        "seed sweep must exercise at least one resurrected Create after unlink"
+    );
+}
+
+#[test]
+fn windows_paths_normalize_sync_dir_and_preserve_separators_in_crash_reports() {
+    assert_eq!(
+        split_parent(r"C:\tmp\seed-0\audit.sqlite"),
+        (r"C:\tmp\seed-0".to_owned(), "audit.sqlite".to_owned())
+    );
+    assert_eq!(normalize_dir(r"C:\tmp\seed-0\"), r"C:\tmp\seed-0");
+    assert_eq!(
+        join_path(r"C:\tmp\seed-0", "audit.sqlite"),
+        r"C:\tmp\seed-0\audit.sqlite"
+    );
+    assert_eq!(
+        split_parent(r"C:\audit.sqlite"),
+        (r"C:\".to_owned(), "audit.sqlite".to_owned())
+    );
+    assert_eq!(normalize_dir(r"C:\"), r"C:\");
+    assert_eq!(join_path(r"C:\", "audit.sqlite"), r"C:\audit.sqlite");
+
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("windows-paths"), env.seed()).unwrap();
+    vfs.write_file(r"C:\tmp\seed-0\state.json", b"unsynced");
+    vfs.sync_dir(r"C:\tmp\seed-0\");
+
+    let crash = vfs.crash(CrashKind::PowerCut);
+
+    assert_eq!(crash.directories, []);
+    assert!(vfs.exists(r"C:\tmp\seed-0\state.json"));
+    assert_eq!(crash.files.len(), 1);
+    assert_eq!(crash.files[0].path, r"C:\tmp\seed-0\state.json");
+}
+
+#[test]
+fn process_crash_preserves_unsynced_create_rename_and_unlink() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("dir-process-crash"), env.seed()).unwrap();
+    vfs.write_file("state/keep", b"old");
+    vfs.write_file("state/remove", b"gone");
+    assert!(vfs.sync_file("state/keep"));
+    assert!(vfs.sync_file("state/remove"));
+    vfs.sync_dir("state");
+
+    vfs.write_file("state/created", b"fresh");
+    vfs.write_file("state/tmp", b"renamed");
+    assert!(vfs.rename_file("state/tmp", "state/keep"));
+    assert!(vfs.unlink_file("state/remove"));
+    let crash = vfs.crash(CrashKind::Process);
+
+    assert_eq!(crash.directories.len(), 1);
+    assert_eq!(crash.directories[0].landed, LandedDir::All);
+    assert_eq!(
+        vfs.read_file("state/created").as_deref(),
+        Some(b"fresh".as_slice())
+    );
+    assert_eq!(
+        vfs.read_file("state/keep").as_deref(),
+        Some(b"renamed".as_slice())
+    );
+    assert!(!vfs.exists("state/tmp"));
+    assert!(!vfs.exists("state/remove"));
+}
+
+#[test]
+fn sqlite_create_without_sync_disappears_on_power_cut() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("sqlite-unsynced-create"), env.seed()).unwrap();
+    let connection = open(&vfs);
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; CREATE TABLE item (value TEXT);",
+        )
+        .unwrap();
+
+    vfs.crash(CrashKind::PowerCut);
+
+    assert!(!vfs.exists(DATABASE));
+    assert!(matches!(
+        after_crash(&vfs, DATABASE),
+        Err(AfterCrashError::Open(_))
+    ));
 }

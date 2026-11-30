@@ -149,6 +149,12 @@ async fn run_press_and_hold(fail_drag: bool) -> (Result<Landed, String>, Vec<(St
                         "Page.createIsolatedWorld" => {
                             played.send(&[replay::answer(&command, json!({ "executionContextId": 1 }))]).await;
                         }
+                        "Runtime.evaluate" => {
+                            played.send(&[replay::answer(
+                                &command,
+                                json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                            )]).await;
+                        }
                         "Runtime.callFunctionOn" => {
                             played.send(&[replay::answer(
                                 &command,
@@ -269,6 +275,10 @@ fn click_request<'a>(
 /// Drives `guard::act` against a scripted CDP page on a paused clock so
 /// deadline slicing, post-deadline refusal, and `last` preservation are
 /// verified deterministically without real wall-clock waits.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single scripted CDP harness for guard check, disarm, and deadline-slicing tests"
+)]
 async fn run_act_scripted(timeout: Duration, checks: Vec<ScriptedCheck>) -> ActRun {
     let clock = Clock::paused(SystemTime::UNIX_EPOCH);
     let env = TestEnv::new();
@@ -334,6 +344,14 @@ async fn run_act_scripted(timeout: Duration, checks: Vec<ScriptedCheck>) -> ActR
                         "Page.createIsolatedWorld" => {
                             played
                                 .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                .await;
+                        }
+                        "Runtime.evaluate" => {
+                            played
+                                .send(&[replay::answer(
+                                    &command,
+                                    json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                )])
                                 .await;
                         }
                         "Runtime.callFunctionOn" => {

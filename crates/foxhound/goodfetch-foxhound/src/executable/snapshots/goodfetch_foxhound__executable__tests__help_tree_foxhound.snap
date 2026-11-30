@@ -1225,6 +1225,7 @@ Arguments:
   <RUN_ID>  The Run
 
 Options:
+      --attempt <ATTEMPT>  The crawl attempt whose handler opens the page: the page takes that attempt's navigation gate and Lease check. Absent, the page is the program's own, with neither (ADR 0087)
       --set <KEY=VALUE>    Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
       --settings <FILE|->  Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
       --json               Prints the result as JSON
@@ -1708,6 +1709,7 @@ Arguments:
   <SESSION_ID>  The Session
 
 Options:
+      --attempt <ATTEMPT>  The crawl attempt whose handler opens the page: the page takes that attempt's navigation gate and Lease check. Absent, the page is the program's own, with neither (ADR 0087)
       --set <KEY=VALUE>    Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
       --settings <FILE|->  Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
       --json               Prints the result as JSON

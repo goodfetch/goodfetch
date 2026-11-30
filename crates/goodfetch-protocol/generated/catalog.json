@@ -3772,6 +3772,7 @@
             "block_classifications",
             "builds",
             "cache_body_writes",
+            "cache_digests",
             "cache_file_opens",
             "cache_lookups",
             "calls",
@@ -3804,6 +3805,9 @@
             "fill_commands",
             "formatting_off",
             "handler_analysis_handoffs",
+            "hop_commands",
+            "hop_pages_opened",
+            "hop_pauses",
             "host_cache_bytes",
             "host_cache_entries",
             "human_input_commands",
@@ -3825,6 +3829,7 @@
             "page_tasks",
             "page_waits",
             "parses",
+            "pauses_at_defaults",
             "pending_orphans",
             "plugin_answer_parses",
             "plugin_serializations",
@@ -3837,6 +3842,8 @@
             "read_commands",
             "readability_runs",
             "reads",
+            "relay_auth_pages",
+            "release_commands",
             "robots_parses",
             "robots_reads",
             "round_trips",
@@ -3845,6 +3852,7 @@
             "run_file_opens",
             "run_spawns",
             "run_transactions",
+            "runner_registrations",
             "script_compilations",
             "script_sends",
             "scroll_collect_commands",
@@ -9151,6 +9159,30 @@
       "arrived_in": "0.1",
       "authority": "machine",
       "clearable": false,
+      "default": "changed",
+      "deprecated": null,
+      "description": "When a launch digests a held build's files in the Browser cache: `changed` by default, which walks the build's files and digests again only when a file's size, modification time, change time or identity differs from the last verified digest, a file was added or removed, or the digest record is missing or unreadable; `every_launch` digests every file at every launch. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "browser_cache.verify",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "enum": [
+          "changed",
+          "every_launch"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
       "default": 2592000000,
       "deprecated": null,
       "description": "How long the Response cache keeps an entry, whatever its freshness: 30 days, after which it is deleted in every mode. Set in user configuration or an Operator policy only.",
@@ -10209,6 +10241,80 @@
         "minLength": 1,
         "pattern": "^([^/\\\\\\u0000-\\u001f\\u007f-\\u009f.][^/\\\\\\u0000-\\u001f\\u007f-\\u009f]*|\\.[^/\\\\\\u0000-\\u001f\\u007f-\\u009f.][^/\\\\\\u0000-\\u001f\\u007f-\\u009f]*|\\.\\.[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+)$",
         "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
+      "description": "Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.",
+      "fixed_for_run": false,
+      "name": "crawl.browser.page_reuse",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "live",
+      "deprecated": null,
+      "description": "What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.",
+      "fixed_for_run": false,
+      "name": "crawl.browser.spare_page",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "enum": [
+          "live",
+          "blank"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": 30000,
+      "deprecated": null,
+      "description": "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it.",
+      "fixed_for_run": false,
+      "name": "crawl.browser.spare_page_idle",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
       },
       "weakening": null,
       "weakens": false

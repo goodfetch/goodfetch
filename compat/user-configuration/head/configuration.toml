@@ -131,6 +131,7 @@ critical_free = 4
 [settings.browser_cache]
 max_unused_age = 30000
 read_only = true
+verify = "changed"
 
 [settings.browser]
 mirror = "https://mirror.example/chrome-for-testing-public"
@@ -496,6 +497,11 @@ engine_panicked = true
 
 [settings.crawl.handler]
 concurrency = 4
+
+[settings.crawl.browser]
+page_reuse = true
+spare_page = "live"
+spare_page_idle = 30000
 
 [settings.crawl.scope]
 strategy = "same_hostname"

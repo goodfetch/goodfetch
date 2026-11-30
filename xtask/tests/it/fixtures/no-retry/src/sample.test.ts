@@ -13,3 +13,11 @@ test("passes a Crawl the setting that retries its own requests", () => {
   const settings = { crawl: { handler: { concurrency: 1 }, retry: { handlerFailed: true } } };
   expect(settings.crawl.retry.handlerFailed).toBe(true);
 });
+
+test("passes a Crawl the setting that bounds its request retries", () => {
+  const retryMax = 2;
+  const zero = { crawl: { retry: { max: 0 } } };
+  const bounded = { crawl: { retry: { max: retryMax } } };
+  expect(zero.crawl.retry.max).toBe(0);
+  expect(bounded.crawl.retry.max).toBe(2);
+});

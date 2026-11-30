@@ -215,6 +215,9 @@ on_exit() {
     (cd "$worktree" && cargo run --quiet --locked --bin xtask -- sweep-target --read-since "$started") ||
       echo "warning: the gate's target/ was not swept" >&2
   fi
+  if declare -F gate_release_quiet_share_lock >/dev/null 2>&1; then
+    gate_release_quiet_share_lock
+  fi
   [[ -z $locked ]] || gate_worktree_unlock
   echo "$status" >"$run.status"
 }
@@ -487,9 +490,12 @@ gate="prepare"
 source "$(dirname "$0")/gate-worktree.sh"
 # shellcheck source=ci/output-value.sh
 source "$(dirname "$0")/output-value.sh"
+# shellcheck source=ci/gate-host.sh
+source "$(dirname "$0")/gate-host.sh"
 lock_wait_started=$(date -u +%s)
 gate_worktree_lock
 locked=1
+gate_acquire_quiet_share_lock "merge-pr:#$number" "$common"
 
 # The nightly fuzzing gives way to a gate (ci/fuzz-nightly.sh): it takes its
 # lock before it reads this one, as the gate has taken this one before it reads
@@ -562,16 +568,8 @@ keep_failed_gate() {
 
 # A gate's builds, a dependency change's included, take up to this much on
 # the file system of its `target/`, which can be another than the
-# checkout's (a mount of its own).
-min_free_gb=${GOODFETCH_GATE_MIN_FREE_GB:-30}
-on=$worktree/target
-[[ -e $on ]] || on=$root
-read -r free_gb mount < <(df -Pk "$on" | awk 'NR == 2 { print int($4 / 1048576), $6 }')
-if ((free_gb < min_free_gb)); then
-  echo "error: the gate's target/ is on $mount, which has $free_gb GB free, under the $min_free_gb GB a gate's builds need (GOODFETCH_GATE_MIN_FREE_GB); free space there first, for example with \`cargo run --bin xtask -- sweep-target --target $worktree/target --unused-hours 25\`" >&2
-  exit 1
-fi
-echo "The gate's target/ is on $mount, with $free_gb GB free (at least $min_free_gb GB needed)"
+# checkout's (a mount of its own); default 65 GB (spec #4186, #4201).
+gate_check_free_disk "$worktree/target" "The gate's target/"
 
 # A head without its base's tip becomes the merge of the two, pushed to the
 # pull request's branch so the pull request's head is the commit the gate

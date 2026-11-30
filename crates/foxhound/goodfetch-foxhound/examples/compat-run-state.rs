@@ -1397,6 +1397,64 @@ fn tiers() -> goodfetch_fetch_tier::FetchTiers {
         .tiers()
 }
 
+/// Drives `scenario()` against the attached engine over `dialer`, returning
+/// the final response (`run.pause`).
+async fn run_scenario(
+    dialer: transport::InMemoryDialer,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let (reader, mut writer) = dialer.connect().await?.split();
+    let mut messages = BufReader::new(reader).lines();
+    let mut last = Value::Null;
+    let mut enqueuing = None;
+    let mut pushing = BTreeMap::new();
+    // The home page's handler request, held until `compat.learned`
+    // answered.
+    let mut home = None;
+    let mut learned = false;
+    for message in scenario() {
+        writer.write_all(&line(&message)?).await?;
+        loop {
+            let received: Value = serde_json::from_str(
+                &messages
+                    .next_line()
+                    .await?
+                    .ok_or("the engine closed early")?,
+            )?;
+            if received["method"] == "crawl_request.handle" {
+                if received["params"]["crawl_request"]["url"] == "https://shop.test/" {
+                    if learned {
+                        writer.write_all(&line(&enqueue(&received))?).await?;
+                        enqueuing = Some(received);
+                    } else {
+                        home = Some(received);
+                    }
+                } else if received["params"]["crawl_request"]["label"] == "home" {
+                    let push = start_home_pushes(&mut pushing, received);
+                    writer.write_all(&line(&push)?).await?;
+                } else {
+                    writer.write_all(&line(&handle(&received))?).await?;
+                }
+            } else if let Some(next) = after_home_step(&mut enqueuing, &mut pushing, &received)? {
+                writer.write_all(&line(&next)?).await?;
+            } else if received["id"] == message["id"] {
+                if received.get("error").is_some() {
+                    return Err(format!("the scenario failed: {received}").into());
+                }
+                learned |= message["method"] == "compat.learned";
+                if learned && let Some(request) = home.take() {
+                    writer.write_all(&line(&enqueue(&request))?).await?;
+                    enqueuing = Some(request);
+                }
+                last = received;
+                break;
+            }
+        }
+    }
+    writer.shutdown().await?;
+    while messages.next_line().await?.is_some() {}
+    Ok(last)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let folder = PathBuf::from(
         std::env::args_os()
@@ -1425,64 +1483,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let paused = runtime.block_on(async {
         let (network, dialer) = transport::in_memory();
-        let client = async {
-            let (reader, mut writer) = dialer.connect().await?.split();
-            let mut messages = BufReader::new(reader).lines();
-            let mut last = Value::Null;
-            let mut enqueuing = None;
-            let mut pushing = BTreeMap::new();
-            // The home page's handler request, held until `compat.learned`
-            // answered.
-            let mut home = None;
-            let mut learned = false;
-            for message in scenario() {
-                writer.write_all(&line(&message)?).await?;
-                loop {
-                    let received: Value = serde_json::from_str(
-                        &messages
-                            .next_line()
-                            .await?
-                            .ok_or("the engine closed early")?,
-                    )?;
-                    if received["method"] == "crawl_request.handle" {
-                        if received["params"]["crawl_request"]["url"] == "https://shop.test/" {
-                            if learned {
-                                writer.write_all(&line(&enqueue(&received))?).await?;
-                                enqueuing = Some(received);
-                            } else {
-                                home = Some(received);
-                            }
-                        } else if received["params"]["crawl_request"]["label"] == "home" {
-                            let push = start_home_pushes(&mut pushing, received);
-                            writer.write_all(&line(&push)?).await?;
-                        } else {
-                            writer.write_all(&line(&handle(&received))?).await?;
-                        }
-                    } else if let Some(next) =
-                        after_home_step(&mut enqueuing, &mut pushing, &received)?
-                    {
-                        writer.write_all(&line(&next)?).await?;
-                    } else if received["id"] == message["id"] {
-                        if received.get("error").is_some() {
-                            return Err(format!("the scenario failed: {received}").into());
-                        }
-                        learned |= message["method"] == "compat.learned";
-                        if learned && let Some(request) = home.take() {
-                            writer.write_all(&line(&enqueue(&request))?).await?;
-                            enqueuing = Some(request);
-                        }
-                        last = received;
-                        break;
-                    }
-                }
-            }
-            writer.shutdown().await?;
-            while messages.next_line().await?.is_some() {}
-            Ok::<_, Box<dyn std::error::Error>>(last)
-        };
         let (served, talked) = tokio::join!(
             engine.run_attached(Network::InMemory(network), dependencies(home.path())),
-            client
+            run_scenario(dialer)
         );
         served?;
         talked

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import inspect
 import logging
 import math
@@ -43,7 +44,7 @@ from goodfetch_collie_client.handle import Subscription
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Mapping
+    from collections.abc import Awaitable, Callable, Coroutine, Mapping
 
     from anyio.streams.memory import (
         MemoryObjectReceiveStream,
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
     )
     from pydantic import BaseModel
 
+    from goodfetch_collie_client._opened import Opened
     from goodfetch_collie_client._shared_subscription import SharedSubscription
     from goodfetch_collie_client.handle import AsyncListener
 
@@ -194,6 +196,8 @@ class Listening(Generic[_Model]):
 
     Or `attempt_ended`, whose class is outside `Exception` (ADR 0093).
     """
+    opened: Opened | None = None
+    """The values `event` opens, whose own events the call also carries, if any."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -416,36 +420,47 @@ class _Subscribed(Generic[_Model]):
 
     async def _deliver(self, receive: MemoryObjectReceiveStream[object]) -> None:
         regranting = Regranting()
+        opened = self._listening.opened
         with receive:
             async for batch in receive:
                 for event, data in batch_of(batch):
                     if self._closed:
                         return
-                    if event == self._listening.event and not await self._heard(data):
-                        return
+                    if event == self._listening.event:
+                        if not await self._heard(data):
+                            return
+                    elif opened is not None and opened.takes(event):
+                        await opened.deliver(event, data, self._run_listener)
                     if regranting.settle():
                         await self._grant(REGRANT)
 
-    async def _heard(self, data: object) -> bool:
-        """Gives one event's payload to the listener; false once it threw."""
-        payload = result_of(self._listening.payload, object_members(data) or {})
+    async def _run_listener(self, call: Callable[[], Awaitable[None] | None]) -> None:
+        """Runs one listener under the stop scope so closing its value cancels it."""
         scope, heard = anyio.CancelScope(), anyio.Event()
         self._hearing = (scope, heard)
         by = _heard_by.set(self)
         try:
             with scope:
-                returned = self._listening.listener(payload)
+                returned = call()
                 if inspect.isawaitable(returned):
                     await returned
+        finally:
+            _heard_by.reset(by)
+            self._hearing = None
+            heard.set()
+
+    async def _heard(self, data: object) -> bool:
+        """Gives one event's payload to the listener; false once it threw."""
+        payload = result_of(self._listening.payload, object_members(data) or {})
+        try:
+            await self._run_listener(
+                functools.partial(self._listening.listener, payload)
+            )
         except (Exception, BaseGoodfetchError) as error:
             # `attempt_ended` included: a listener is no attempt (ADR 0093).
             self.close()
             self._listening.failed(error)
             return False
-        finally:
-            _heard_by.reset(by)
-            self._hearing = None
-            heard.set()
         return True
 
 

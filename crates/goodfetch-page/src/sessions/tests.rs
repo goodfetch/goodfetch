@@ -48,10 +48,10 @@ use goodfetch_protocol::governor::BROWSER_PAGE_MEMORY_CAP;
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::run::{RunId, RunKind, Tags};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
-use goodfetch_test_support::{OUTCOME_TARGET, TestEnv, capturing};
+use goodfetch_test_support::{CertifiedFakeCdp, OUTCOME_TARGET, TestEnv, capturing};
 use rstest::rstest;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::watch;
 
 use super::life::{Ending, PageLife};
@@ -397,78 +397,12 @@ async fn session_panicked(params: Value, context: CallContext) -> Result<Value, 
     }))
 }
 
-/// Longer than a browser treated as crashed takes to say so, on the
-/// paused clock, which moves on only once every task waits.
-const CRASH_KNOWN_WITHIN: Duration = Duration::from_secs(60);
-
-/// Plays a browser with a window on `pipe`, as [`played_browser_counting`]
-/// does, counting nothing.
-async fn played_browser(pipe: DuplexStream) {
-    played_browser_counting(pipe, &watch::channel(0).0).await;
-}
-
-/// Plays a browser with a window on `pipe`, whose commands and answers
-/// are JSON texts each ended by a NUL: it answers its version, a browser
-/// context's creation, a page's target, its attach, its frame tree, its
-/// worlds and its scripts, and every other command with an empty result,
-/// until the engine asks it to close or lets go of the pipe. Each command
-/// it reads counts on `commands`.
-async fn played_browser_counting(pipe: DuplexStream, commands: &watch::Sender<usize>) {
-    let (reader, mut writer) = tokio::io::split(pipe);
-    let mut reader = BufReader::new(reader);
-    let mut text = Vec::new();
-    while reader.read_until(0, &mut text).await.unwrap() > 0 {
-        if text.last() == Some(&0) {
-            text.pop();
-        }
-        let command: Value = serde_json::from_slice(&text).unwrap();
-        text.clear();
-        commands.send_modify(|read| *read += 1);
-        let method = command["method"].as_str().unwrap();
-        let result = match method {
-            "Browser.getVersion" => json!({
-                "protocolVersion": "1.3",
-                "product": "Scripted/1.0",
-                "revision": "0",
-                "userAgent": "Scripted",
-                "jsVersion": "0",
-            }),
-            "Target.createBrowserContext" => json!({ "browserContextId": "context" }),
-            "Target.createTarget" => json!({ "targetId": "page-target" }),
-            "Target.attachToTarget" => json!({ "sessionId": "page-session" }),
-            "Page.getFrameTree" => json!({ "frameTree": { "frame": {
-                "id": "page-target",
-                "loaderId": "loader",
-                "url": "about:blank",
-                "domainAndRegistry": "",
-                "securityOrigin": "null",
-                "mimeType": "text/html",
-                "secureContextType": "InsecureScheme",
-                "crossOriginIsolatedContextType": "NotIsolated",
-                "gatedAPIFeatures": [],
-            } } }),
-            "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
-            "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script" }),
-            "Runtime.evaluate" | "Runtime.callFunctionOn" => {
-                json!({ "result": { "type": "undefined" } })
-            }
-            _ => json!({}),
-        };
-        let mut answer = json!({ "id": command["id"], "result": result });
-        if let Some(session) = command.get("sessionId") {
-            answer["sessionId"] = session.clone();
-        }
-        let mut written = serde_json::to_vec(&answer).unwrap();
-        written.push(0);
-        if writer.write_all(&written).await.is_err() || method == "Browser.close" {
-            return;
-        }
-    }
-}
+/// Longer than a browser treated as crashed takes to say so.
+const CRASH_KNOWN_WITHIN: Duration = Duration::from_secs(10);
 
 /// `test.browser_panicked`: starts the Run `run_id` with its browsers
-/// shown in a window, reaches it in a Sessions table of its own whose
-/// browsers are scripted, and seats its default Session in the Run's first
+/// shown in a window, reaches it in a Sessions table of its own backed by
+/// [`CertifiedFakeCdp`], and seats its default Session in the Run's first
 /// browser; then panics in a task of that browser's owner. Answers how the
 /// browser ended, as its pages read it, whether the Session took its crash,
 /// and whether the Run is still live.
@@ -485,7 +419,10 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
         .await
         .unwrap();
     let run = started_under(&run_id, &context, Some(settings)).await?;
-    let (launcher, mut browsers) = Launcher::scripted(None);
+    let fake = CertifiedFakeCdp::new()
+        .start_ws()
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let sessions = Sessions::new(
         (Vec::new(), launcher),
         Interception::default(),
@@ -530,27 +467,17 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
             "crash_taken": open.seat.crash_count_of(1).initialized(),
             "run_live": context.runs().live(run.identity.id().clone()).await.is_ok(),
         }))
-    };
-    let played = async {
-        if let Some(pipe) = browsers.next().await {
-            played_browser(pipe).await;
-        }
-    };
-    let (panicked, ()) = tokio::join!(
-        async {
-            let panicked = panicked.await;
-            // The Run's end closes a browser the panic left open.
-            let_go(&run).await;
-            panicked
-        },
-        played
-    );
+    }
+    .await;
+    // The Run's end closes a browser the panic left open.
+    let_go(&run).await;
+    fake.shutdown();
     panicked
 }
 
 /// `test.request_replaced`: starts the Run `run_id` with its browsers
-/// shown in a window, reaches it in a Sessions table of its own whose
-/// browsers are scripted, and opens a page of its default Session, keeping
+/// shown in a window, reaches it in a Sessions table of its own backed by
+/// [`CertifiedFakeCdp`], and opens a page of its default Session, keeping
 /// a world in it; then replaces the page's request part under a value
 /// whose lease ended. Answers the page's ID before and after, what a call
 /// on each meets, whether the two name one browser's page, how many
@@ -569,7 +496,10 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         .await
         .unwrap();
     let run = started_under(&run_id, &context, Some(settings)).await?;
-    let (launcher, mut browsers) = Launcher::scripted(None);
+    let fake = CertifiedFakeCdp::new()
+        .start_ws()
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let sessions = Sessions::new(
         (Vec::new(), launcher),
         Interception::default(),
@@ -589,7 +519,6 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         )
         .await?;
     let session = super::session_id(run.identity.id(), position);
-    let commands = watch::channel(0).0;
     let replaced = async {
         let opened = sessions
             .new_page(&session, &Map::new(), &HeldPlace::default(), &context)
@@ -609,11 +538,11 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
             Ok((7, false))
         );
         first.owner.consent_walls().detected();
-        let before = *commands.borrow();
+        let before = fake.received().len();
         let next = sessions
             .replace_request(&opened.page_id, PageValue::new(Admits, LeaseGone))
             .await?;
-        let read = *commands.borrow() - before;
+        let read = fake.received().len() - before;
         let earlier = sessions.page(&opened.page_id).await.err();
         let now = sessions.page(&next).await;
         let same_page = now
@@ -642,20 +571,10 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
             "first_handle_lease_ended": ended(first.lease()),
             "next_lease_ended": now.ok().and_then(|now| ended(now.lease())),
         }))
-    };
-    let played = async {
-        if let Some(pipe) = browsers.next().await {
-            played_browser_counting(pipe, &commands).await;
-        }
-    };
-    let (replaced, ()) = tokio::join!(
-        async {
-            let replaced = replaced.await;
-            let_go(&run).await;
-            replaced
-        },
-        played
-    );
+    }
+    .await;
+    let_go(&run).await;
+    fake.shutdown();
     replaced
 }
 
@@ -725,12 +644,16 @@ fn engine() -> Engine {
     Engine::new(identity, &composition).unwrap()
 }
 
-fn dependencies(env: &TestEnv) -> Dependencies {
+fn dependencies(env: &TestEnv, paused: bool) -> Dependencies {
     Dependencies {
         environment: BTreeMap::new(),
         keychain: goodfetch_engine::secrets::Keychain::absent(),
         home: Home::new(env.home().to_owned()),
-        clock: Clock::paused(env.start_time()),
+        clock: if paused {
+            Clock::paused(env.start_time())
+        } else {
+            Clock::system()
+        },
         entropy: Entropy::seeded(env.seed()),
         blocking: BlockingPolicy::Inline,
         run_state_location: RunStateLocation::PerMajor,
@@ -746,11 +669,31 @@ fn call(env: &TestEnv, method: &str, params: Value) -> Value {
     answer
 }
 
+/// Like [`call`], but runs on the live system clock and unpaused runtime for
+/// tests that connect to a loopback [`CertifiedFakeCdp`] WebSocket server.
+fn call_live(env: &TestEnv, method: &str, params: Value) -> Value {
+    let [answer] = calls_on(env, [(method, params)], false);
+    answer
+}
+
 /// Runs the engine while a Client says `hello`, then makes each call of
 /// `sent` in turn, and answers their replies in the same order.
 fn calls<const N: usize>(env: &TestEnv, sent: [(&str, Value); N]) -> [Value; N] {
+    calls_on(env, sent, true)
+}
+
+fn calls_on<const N: usize>(env: &TestEnv, sent: [(&str, Value); N], paused: bool) -> [Value; N] {
     let engine = engine();
-    goodfetch_test_support::runtime().block_on(async {
+    let rt = if paused {
+        goodfetch_test_support::runtime()
+    } else {
+        goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("invariant: runtime starts")
+    };
+    rt.block_on(async {
+        let deps = dependencies(env, paused);
         let (network, dialer) = transport::in_memory();
         let client = async {
             let (reader, mut writer) = dialer.connect().await.unwrap().split();
@@ -791,7 +734,7 @@ fn calls<const N: usize>(env: &TestEnv, sent: [(&str, Value); N]) -> [Value; N] 
             answers
         };
         let (served, answers) = tokio::join!(
-            engine.run_attached(Network::InMemory(network), dependencies(env)),
+            engine.run_attached(Network::InMemory(network), deps),
             client
         );
         served.unwrap();
@@ -970,7 +913,7 @@ fn a_panic_in_a_browsers_task_is_its_crash_and_its_run_goes_on() {
     let (subscriber, captured) = capturing(&[(OUTCOME_TARGET, tracing::Level::TRACE)]);
 
     let reply = tracing::subscriber::with_default(subscriber, || {
-        call(
+        call_live(
             &env,
             "test.browser_panicked",
             json!({ "run_id": "browser-panicked" }),
@@ -1004,7 +947,7 @@ fn a_panic_in_a_browsers_task_is_its_crash_and_its_run_goes_on() {
 fn a_page_whose_request_part_is_replaced_answers_its_new_id_alone() {
     let env = TestEnv::new();
 
-    let reply = call(
+    let reply = call_live(
         &env,
         "test.request_replaced",
         json!({ "run_id": "request-replaced" }),
@@ -1204,7 +1147,10 @@ async fn unsupported_page_check_open(
         .await
         .unwrap();
     let run = started_under(&run_id, &context, Some(settings)).await?;
-    let (launcher, mut browsers) = Launcher::scripted(None);
+    let fake = CertifiedFakeCdp::new()
+        .start_ws()
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let sessions = Sessions::new(
         (Vec::new(), launcher),
         Interception::default(),
@@ -1263,27 +1209,18 @@ async fn unsupported_page_check_open(
         .await
         .expect_err("unsupported glob page_check must fail at new_session");
 
-    let opened_next = sessions.new_session(
-        goodfetch_protocol::page::session::NewSessionParams {
-            run_id: run_id.clone(),
-            source: None,
-            settings: valid_glob_map,
-        },
-        &context,
-    );
-    let played = async {
-        if let Some(pipe) = browsers.next().await {
-            played_browser(pipe).await;
-        }
-    };
-    let (opened_next, ()) = tokio::join!(
-        async {
-            let result = opened_next.await;
-            let_go(&run).await;
-            result
-        },
-        played
-    );
+    let opened_next = sessions
+        .new_session(
+            goodfetch_protocol::page::session::NewSessionParams {
+                run_id: run_id.clone(),
+                source: None,
+                settings: valid_glob_map,
+            },
+            &context,
+        )
+        .await;
+    let_go(&run).await;
+    fake.shutdown();
     Ok(json!({
         "held_err": held_err.code(),
         "held_position": held_position,
@@ -1300,7 +1237,7 @@ async fn unsupported_page_check_open(
 fn unsupported_page_check_fails_at_session_open_without_leaking_claims_or_positions() {
     let env = TestEnv::new();
 
-    let reply = call(
+    let reply = call_live(
         &env,
         "test.unsupported_page_check_open",
         json!({ "run_id": "bad-page-check" }),

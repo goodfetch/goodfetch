@@ -194,6 +194,15 @@ impl CertifiedFakeCdp {
         &self.received
     }
 
+    /// Main frame ID for an attached flat `session_id`, if any.
+    #[must_use]
+    pub fn frame_id_for_session(&self, session_id: &str) -> Option<&str> {
+        let session = self.sessions.get(session_id)?;
+        self.targets
+            .get(&session.target_id)
+            .map(|target| target.frame_id.as_str())
+    }
+
     /// Starts a loopback WebSocket server backed by `self`, matching the
     /// transport of `chrome_for_testing_debugged`.
     ///

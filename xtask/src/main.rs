@@ -537,9 +537,9 @@ enum Command {
     /// Fails on a setting that could turn telemetry on and on an analytics
     /// client in `Cargo.lock`, `uv.lock` or `pnpm-lock.yaml` (ADR 0043).
     Telemetry,
-    /// Fails on any unlisted `*_for_test` production seam or any
-    /// `ScriptedBrowsers` / `Launcher::scripted` call outside the governed
-    /// allowlist in `docs/testing/dependencies-in-tests.md` (spec #4190).
+    /// Fails on any unlisted `*_for_test` production seam or any retired
+    /// `ScriptedBrowsers` / `Launcher::scripted` reference across the
+    /// workspace (`docs/testing/dependencies-in-tests.md`, spec #4190).
     TestSeams,
     /// Multi-axis test slicing across cargo nextest, Vitest, pytest, and
     /// Playwright by product, surface, cost tier, module/area, milestone, or

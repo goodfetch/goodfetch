@@ -20,18 +20,3 @@ Every permitted test-only seam in production crates and every shared Certified s
 | `CertifiedFakeCdp` | `crates/goodfetch-test-support/src/certified_fake_cdp.rs` | Certified stand-in | Dual-target CDP conformance-proved stand-in for pure CDP framing, transport disconnects, and `B2` microbenchmarks (`D5`). |
 | `write_for_test` | `crates/goodfetch-engine/src/mask.rs` | `#[cfg(test)]` production seam | Holds the `Mask` write lock in panic-interruption tests (ADR 0148). |
 | `lock_for_test` | `crates/goodfetch-engine/src/ledger/charging/live.rs` | `#[cfg(test)]` production seam | Holds the charging lock in panic-interruption tests (ADR 0148). |
-
-### Transitional ScriptedBrowsers freeze list
-
-Frozen pending migration to real Chrome for Testing (`#4224`) and cutover to `CertifiedFakeCdp` (`#4225`). No new file may be added here; each migrated file is removed from this list so uncertified scripted usage cannot return.
-
-- `crates/goodfetch-page/src/cdp/launch.rs`
-- `crates/goodfetch-page/src/cdp/import.rs`
-- `crates/goodfetch-page/src/lib.rs`
-- `crates/goodfetch-page/src/sessions/tests.rs`
-- `crates/goodfetch-page/benches/session.rs`
-- `crates/goodfetch-page/tests/it/borrow.rs`
-- `crates/goodfetch-page/tests/it/gesture_input.rs`
-- `crates/goodfetch-page/tests/it/lending.rs`
-- `crates/goodfetch-page/tests/it/page_events_lost.rs`
-- `crates/goodfetch-page/tests/it/root_events_lost.rs`

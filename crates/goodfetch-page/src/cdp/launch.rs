@@ -27,6 +27,7 @@ mod preferences;
 use headful::Display;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 
 use crate::browser_run::BrowserRun;
@@ -64,9 +65,8 @@ use goodfetch_protocol::security::{SECURITY_BROWSER_SANDBOX, SECURITY_RAW_CDP_EG
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer, TIMEOUT_CLOSE,
 };
-use tokio::io::DuplexStream;
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 /// The folder of the Run's Browser data folders, in its folder: one per
@@ -81,68 +81,59 @@ const DEFAULT_PROFILE: &str = "Default";
 /// browsers the engine starts (Chrome's folder is `.com.google.Chrome.*`).
 const CHROMIUM_SOCKET: &str = "/.org.chromium.Chromium.XXXXXX/SingletonSocket";
 
-/// The size of a scripted browser's pipe, each way.
-const SCRIPTED_PIPE: usize = 1 << 16;
-
-/// How many browsers a scripted launcher hands on before the one playing
-/// them took the first: a launch waits for room past it.
-const SCRIPTED_HANDOVERS: usize = 1;
-
-/// The executable a scripted browser names, where a launched one names its
-/// path.
-const SCRIPTED: &str = "scripted";
-
 /// How the engine starts a Run's browser, a value its composition chooses
 /// (ADR 0059): the Browser cache's build, as a process over its debugging
-/// pipe, or a scripted browser, which a benchmark or a test plays on the
-/// other end of an in-memory pipe, with no process, Browser data folder or
-/// build of its own.
+/// pipe, or a loopback CDP WebSocket endpoint (`ws://127.0.0.1:<port>/…` or
+/// `ws://[::1]:<port>/…`), such as a certified stand-in or debugged local
+/// Chromium (spec `#4190`).
 #[derive(Clone, Debug)]
 pub enum Launcher {
     /// The Browser cache's build, or the installed browser (ADR 0017).
     Executable,
-    /// A scripted browser: [`Launcher::scripted`].
-    Scripted(Scripted),
+    /// A loopback CDP WebSocket endpoint: [`Launcher::cdp_endpoint`].
+    CdpEndpoint(CdpEndpoint),
 }
 
-/// Where a scripted launcher hands each browser it launches, and the
-/// process that browser's memory is read from.
+/// A loopback CDP WebSocket endpoint that pooled browser launches connect to
+/// through `cdp::borrowed::open_local_ws` (validating `ip.is_loopback()`),
+/// with an optional OS process ID for governor `/proc` tests (ADR 0140's C7).
 #[derive(Clone, Debug)]
-pub struct Scripted {
-    browsers: mpsc::Sender<DuplexStream>,
+pub struct CdpEndpoint {
+    url: String,
     process: Option<u32>,
 }
 
-/// The browsers a scripted launcher launched, each its end of its pipe: the
-/// engine writes each command as JSON followed by a NUL byte, as it writes
-/// to Chromium's debugging pipe, and reads the answers and events so.
-#[derive(Debug)]
-pub struct ScriptedBrowsers(mpsc::Receiver<DuplexStream>);
+impl CdpEndpoint {
+    /// Targets the loopback `ws://` CDP endpoint at `url`, reading browser
+    /// memory from `process` when given (none walks nothing).
+    #[must_use]
+    pub fn new(url: impl Into<String>, process: Option<u32>) -> Self {
+        Self {
+            url: url.into(),
+            process,
+        }
+    }
 
-impl ScriptedBrowsers {
-    /// The next browser launched; `None` once the launcher is gone, with
-    /// the engine that held it.
-    ///
-    /// # Cancel safety
-    ///
-    /// Cancel-safe: a browser not yet taken stays for the next call.
-    pub async fn next(&mut self) -> Option<DuplexStream> {
-        self.0.recv().await
+    /// The loopback WebSocket URL this endpoint targets.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Optional OS process ID whose memory the browser pool reads.
+    #[must_use]
+    pub const fn process(&self) -> Option<u32> {
+        self.process
     }
 }
 
 impl Launcher {
-    /// A launcher of scripted browsers, each handed to the
-    /// [`ScriptedBrowsers`] it answers with as it launches, whose memory
-    /// the browser pool reads from `process`, as it reads a launched
-    /// browser's from its process's (ADR 0140's C7): none walks nothing.
+    /// A launcher connecting pooled browsers to the loopback `ws://` CDP
+    /// endpoint at `url`, reading browser memory from `process` when given
+    /// (ADR 0140's C7): none walks nothing.
     #[must_use]
-    pub fn scripted(process: Option<u32>) -> (Self, ScriptedBrowsers) {
-        let (browsers, launched) = mpsc::channel(SCRIPTED_HANDOVERS);
-        (
-            Self::Scripted(Scripted { browsers, process }),
-            ScriptedBrowsers(launched),
-        )
+    pub fn cdp_endpoint(url: impl Into<String>, process: Option<u32>) -> Self {
+        Self::CdpEndpoint(CdpEndpoint::new(url, process))
     }
 }
 
@@ -236,17 +227,20 @@ async fn fetching(on: &RunIdentity) -> Fetching {
 /// Whether a browser can be started for `on` without downloading a missing
 /// build into the Browser cache (ADR 0048; issue 1638).
 ///
-/// A scripted launcher is available while its receiver stays open. A Borrowed
-/// browser (`session.source.cdp_url`) needs no cached build. For a local
-/// launch, checks whether the pinned build's executable already exists in the
-/// cache (or an installed distribution browser is present on platforms that
-/// use one) without starting a download or hashing the whole tree.
+/// A loopback [`Launcher::CdpEndpoint`] is available whenever its URL passes
+/// loopback validation. A Borrowed browser (`session.source.cdp_url`) needs no
+/// cached build. For a local launch, checks whether the pinned build's
+/// executable already exists in the cache (or an installed distribution
+/// browser is present on platforms that use one) without starting a download
+/// or hashing the whole tree.
 pub(crate) async fn is_installed(
     on: &RunIdentity,
     (launcher, home, pins): (&Launcher, &Home, &Pins),
 ) -> bool {
     match launcher {
-        Launcher::Scripted(scripted) => !scripted.browsers.is_closed(),
+        Launcher::CdpEndpoint(endpoint) => {
+            super::borrowed::validate_loopback_ws(endpoint.url()).is_ok()
+        }
         Launcher::Executable => {
             let settings = on.settings().map(RunSettings::resolved);
             if settings.is_some_and(|resolved| {
@@ -483,8 +477,8 @@ pub(crate) async fn launch(
     ),
     stopping: CancellationToken,
 ) -> Result<Launched, CallError> {
-    if let Launcher::Scripted(scripted) = launcher {
-        return launch_scripted((run, on), scripted, window, stopping).await;
+    if let Launcher::CdpEndpoint(endpoint) = launcher {
+        return launch_cdp_endpoint((run, on), endpoint, window, stopping).await;
     }
     let settings = run.identity.settings().map(RunSettings::resolved);
     let headless = window == Window::Headless;
@@ -595,50 +589,39 @@ async fn check_sandbox_probe(
     Ok(Some(probed))
 }
 
-/// Launches a scripted browser of the Run: its end of a new pipe goes to
-/// `scripted`'s [`ScriptedBrowsers`] once the one handed on before was
-/// taken, and it shows headless or not as `window` says, on no display;
-/// `stopping` asks it to close, as it asks a launched one, within the
-/// Run's `timeout.close`. Its supervision is a task of `on`'s owner, the
-/// browser's.
+/// Connects a Run's pooled browser to a loopback CDP WebSocket endpoint via
+/// `cdp::borrowed::open_local_ws` (validating `ip.is_loopback()`). `stopping`
+/// asks it to close within the Run's `timeout.close`, draining both the CDP
+/// driver and WebSocket bridge tasks on shutdown (issue 2594).
 ///
 /// # Errors
 ///
-/// `browser_launch_failed` once the [`ScriptedBrowsers`] are gone.
-async fn launch_scripted(
+/// `browser_launch_failed` when `endpoint.url()` is not a loopback `ws://`
+/// address, refuses the connection, or the Run trace's CDP log cannot start.
+async fn launch_cdp_endpoint(
     (run, on): (&BrowserRun, &RunIdentity),
-    scripted: &Scripted,
+    endpoint: &CdpEndpoint,
     window: Window,
     stopping: CancellationToken,
 ) -> Result<Launched, CallError> {
-    let executable = Path::new(SCRIPTED);
-    let (engine, browser) = tokio::io::duplex(SCRIPTED_PIPE);
-    scripted
-        .browsers
-        .send(browser)
-        .await
-        .map_err(|_| launch_failed(executable, None, "no one plays the scripted browser"))?;
-    let (reader, writer) = tokio::io::split(engine);
+    let executable = Path::new(endpoint.url());
+    let socket = super::borrowed::open_local_ws(endpoint.url()).await?;
     let log = command_log(run, executable).await?;
     let owner = on.owner().state_owner();
     let hook: goodfetch_cdp::OwnerHook = std::sync::Arc::new(move || owner.interrupted());
-    let (connection, driver) = Connection::new_owned(
-        reader,
-        writer,
+    let stop_transport = CancellationToken::new();
+    let (connection, driver, bridge) = super::borrowed::bridge_local_ws(
+        socket,
         run.identity.metrics().counted_work().clone(),
         log,
         hook,
+        stop_transport.clone(),
     );
     let (exits, exit) = watch::channel(None);
     let released = CancellationToken::new();
-    let stop_driver = CancellationToken::new();
-    on.spawn(supervise_scripted(
+    on.spawn(supervise_cdp_endpoint(
         on.clone(),
-        (
-            connection.clone(),
-            Box::pin(driver.run_until(stop_driver.clone().cancelled_owned())),
-            stop_driver,
-        ),
+        (connection.clone(), driver, bridge, stop_transport),
         stopping,
         (exits, released.clone()),
     ));
@@ -647,18 +630,24 @@ async fn launch_scripted(
         exit,
         executable: executable.to_path_buf(),
         headless: window == Window::Headless,
-        process: scripted.process,
+        process: endpoint.process(),
         released,
     })
 }
 
-/// Runs a scripted browser's connection until it ends or `stopping`, which
-/// asks it to close within the Run's `timeout.close`; then stops and awaits
-/// `driver` so its requests channel is always closed and drained (issue 2594),
-/// says how it ended, and releases it.
-async fn supervise_scripted(
+/// Runs a loopback CDP endpoint's connection and WebSocket bridge until either
+/// ends or `stopping` asks it to close within the Run's `timeout.close`; then
+/// stops and awaits both `driver` and `bridge` so the requests channel is
+/// always closed and drained (issue 2594), reports how it ended, and releases
+/// it.
+async fn supervise_cdp_endpoint(
     on: RunIdentity,
-    (connection, driver, stop_driver): (Connection, Driving, CancellationToken),
+    (connection, driver, bridge, stop_transport): (
+        Connection,
+        Driving,
+        Pin<Box<dyn Future<Output = ()> + Send>>,
+        CancellationToken,
+    ),
     stopping: CancellationToken,
     (exits, released): (watch::Sender<Option<BrowserExit>>, CancellationToken),
 ) {
@@ -675,11 +664,19 @@ async fn supervise_scripted(
             .await;
     };
     tokio::pin!(driver);
+    tokio::pin!(bridge);
     tokio::select! {
-        _ = &mut driver => {}
+        _ = &mut driver => {
+            stop_transport.cancel();
+            (&mut bridge).await;
+        }
+        () = &mut bridge => {
+            let _ = (&mut driver).await;
+        }
         () = closed => {
-            stop_driver.cancel();
-            let _ = driver.await;
+            stop_transport.cancel();
+            let _ = (&mut driver).await;
+            (&mut bridge).await;
         }
     }
     drop(connection);
@@ -914,7 +911,7 @@ async fn stop_display(display: Option<Display>, clock: &Clock) {
 }
 
 /// The driver of a browser's connection, which its supervisor runs.
-type Driving = std::pin::Pin<Box<dyn Future<Output = goodfetch_cdp::Ended> + Send>>;
+pub(super) type Driving = std::pin::Pin<Box<dyn Future<Output = goodfetch_cdp::Ended> + Send>>;
 
 /// The browser's process, started through the engine's `children` module
 /// in a process group of its own, which dies with the value (ADR 0024).
@@ -1043,24 +1040,6 @@ pub(super) async fn start_pipe(
     work: CountedWork,
 ) -> std::io::Result<(Connection, Driving, Process)> {
     start(command, work, None, std::sync::Arc::new(|| {})).await
-}
-
-/// Connects a short-lived scripted browser over an in-memory pipe for tests
-/// running under [`Launcher::Scripted`].
-pub(super) async fn start_scripted_pipe(
-    scripted: &Scripted,
-    work: CountedWork,
-) -> Result<(Connection, Driving), CallError> {
-    let executable = Path::new(SCRIPTED);
-    let (engine, browser) = tokio::io::duplex(SCRIPTED_PIPE);
-    scripted
-        .browsers
-        .send(browser)
-        .await
-        .map_err(|_| launch_failed(executable, None, "no one plays the scripted browser"))?;
-    let (reader, writer) = tokio::io::split(engine);
-    let (connection, driver) = Connection::new(reader, writer, work, None);
-    Ok((connection, Box::pin(driver.run())))
 }
 
 impl Process {
@@ -1254,81 +1233,124 @@ async fn supervise(supervised: Supervised) {
 mod tests {
     use std::time::Duration;
 
-    use goodfetch_cdp::{Connection, Failure};
+    use goodfetch_cdp::Failure;
     use goodfetch_counted_work::CountedWork;
-    use goodfetch_test_support::{TestEnv, runtime};
+    use goodfetch_test_support::{CdpPipeAction, CertifiedFakeCdp, TestEnv};
     use serde_json::json;
     use tokio::sync::watch;
     use tokio_util::sync::CancellationToken;
 
-    use super::supervise_scripted;
-    use crate::cdp::driver::replay::Played;
+    use super::{CdpEndpoint, Launcher, is_installed, supervise_cdp_endpoint};
+    use crate::cdp::borrowed;
     use crate::live_run::LiveRun;
 
-    /// Issue 2594: when `stopping` triggers `Browser.close` and the scripted
-    /// browser answers `Browser.close` without closing the pipe,
-    /// `supervise_scripted` stops and awaits `driver` so its requests channel
-    /// closes and drains instead of dropping `driver` mid-flight.
+    /// Issue 2594: when `stopping` triggers `Browser.close` and the loopback
+    /// CDP endpoint answers `Browser.close` without closing the WebSocket,
+    /// `supervise_cdp_endpoint` stops and awaits both `driver` and `bridge` so
+    /// its requests channel closes and drains instead of dropping mid-flight.
     #[test]
-    fn supervise_scripted_stops_and_drains_driver_on_close() {
+    fn supervise_cdp_endpoint_stops_and_drains_driver_on_close() {
         let env = TestEnv::new();
-        let outcome = runtime().block_on(async {
+        let stopping = CancellationToken::new();
+        let stopping_in_hook = stopping.clone();
+        let fake = CertifiedFakeCdp::new()
+            .start_ws_with_hook(Box::new(move |cmd, _cdp| match cmd.method.as_str() {
+                "Page.enable" => {
+                    stopping_in_hook.cancel();
+                    CdpPipeAction::Withhold
+                }
+                "Browser.close" => CdpPipeAction::Respond {
+                    messages: vec![json!({ "id": cmd.id, "result": {} })],
+                    close_transport: false,
+                },
+                _ => CdpPipeAction::Forward,
+            }))
+            .expect("CertifiedFakeCdp WebSocket starts");
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("invariant: runtime starts");
+        let outcome = rt.block_on(async {
             let (live, served) = LiveRun::start(&env).await;
-            let (engine, browser) = tokio::io::duplex(1 << 16);
-            let (reader, writer) = tokio::io::split(engine);
-            let (connection, driver) =
-                Connection::new(reader, writer, CountedWork::default(), None);
-            let mut played = Played::from_duplex(browser);
-            let stopping = CancellationToken::new();
-            let stop_driver = CancellationToken::new();
+            let socket = borrowed::open_local_ws(fake.url())
+                .await
+                .expect("connects to loopback CertifiedFakeCdp");
+            let stop_transport = CancellationToken::new();
+            let (connection, driver, bridge) = borrowed::bridge_local_ws(
+                socket,
+                CountedWork::default(),
+                None,
+                std::sync::Arc::new(|| {}),
+                stop_transport.clone(),
+            );
             let (exits, _exit) = watch::channel(None);
             let released = CancellationToken::new();
 
             let ((), (), result) = tokio::join!(
                 served,
-                supervise_scripted(
+                supervise_cdp_endpoint(
                     live.run.identity.clone(),
-                    (
-                        connection.clone(),
-                        Box::pin(driver.run_until(stop_driver.clone().cancelled_owned())),
-                        stop_driver,
-                    ),
-                    stopping.clone(),
+                    (connection.clone(), driver, bridge, stop_transport),
+                    stopping,
                     (exits, released.clone()),
                 ),
                 async move {
-                    // Queue a command the browser will never answer, then ask to stop.
-                    let pending = connection.send_raw(
-                        "Page.enable",
-                        None,
-                        json!({}),
-                        Duration::from_secs(60),
-                    );
-                    let stopping_for_browser = stopping.clone();
-                    let browser_task = async move {
-                        let first = played.command().await;
-                        assert_eq!(first["method"], "Page.enable");
-                        stopping_for_browser.cancel();
-                        let close = played.command().await;
-                        assert_eq!(close["method"], "Browser.close");
-                        // Answer Browser.close while keeping the pipe open.
-                        played
-                            .send(&[json!({ "id": close["id"], "result": {} })])
-                            .await;
-                        released.cancelled().await;
-                        drop(played);
-                    };
-                    let (pending_res, ()) = tokio::join!(pending, browser_task);
+                    let res = connection
+                        .send_raw("Page.enable", None, json!({}), Duration::from_secs(10))
+                        .await;
+                    released.cancelled().await;
                     drop((connection, live));
-                    pending_res
+                    res
                 }
             );
             result
         });
+        fake.shutdown();
 
         assert!(
             matches!(outcome, Err(Failure::Disconnected)),
-            "expected Disconnected once supervise_scripted stopped driver, got {outcome:?}"
+            "expected Disconnected once supervise_cdp_endpoint stopped driver, got {outcome:?}"
         );
+    }
+
+    #[test]
+    fn cdp_endpoint_rejects_non_loopback_address() {
+        let env = TestEnv::new();
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("invariant: runtime starts");
+        rt.block_on(async {
+            let (live, served) = LiveRun::start(&env).await;
+            let remote = Launcher::CdpEndpoint(CdpEndpoint::new(
+                "ws://192.0.2.1:9222/devtools/browser/fake",
+                None,
+            ));
+            let ((), (installed, connect_err)) = tokio::join!(served, async move {
+                let home = goodfetch_engine::home::Home::new(env.home().to_owned());
+                let pins = goodfetch_engine::browser_cache::Pins {
+                    pinned_by: goodfetch_protocol::browser_cache::PinnedBy {
+                        product: goodfetch_protocol::catalog::Product::Collie,
+                        product_version: goodfetch_protocol::connection::ProductVersion::parse(
+                            "0.0.0",
+                        )
+                        .expect("invariant: literal version"),
+                    },
+                    artifacts: Vec::new(),
+                };
+                let installed = is_installed(&live.run.identity, (&remote, &home, &pins)).await;
+                let connect_err =
+                    borrowed::open_local_ws("ws://192.0.2.1:9222/devtools/browser/fake")
+                        .await
+                        .expect_err("non-loopback CdpEndpoint must be rejected");
+                drop(live);
+                (installed, connect_err)
+            });
+            assert!(
+                !installed,
+                "non-loopback CdpEndpoint must not report installed"
+            );
+            assert_eq!(connect_err.code(), "browser_launch_failed");
+        });
     }
 }

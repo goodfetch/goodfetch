@@ -92,6 +92,7 @@ impl CertifiedFakeCdpWs {
                                 .name(format!("certified-fake-cdp-conn-{idx}"))
                                 .spawn(move || {
                                     let _ = stream.set_nonblocking(false);
+                                    let _ = stream.set_nodelay(true);
                                     let _ =
                                         stream.set_read_timeout(Some(Duration::from_millis(50)));
                                     if let Ok(mut ws) = tungstenite::accept(stream) {
@@ -181,6 +182,7 @@ fn serve_ws_single(
             Ok((stream, _)) => {
                 connections.fetch_add(1, Ordering::SeqCst);
                 let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
                 if let Ok(mut ws) = tungstenite::accept(stream)
                     && let Ok(mut guard) = state.lock()
@@ -236,9 +238,12 @@ fn serve_ws_client(
                 };
                 record_new(cdp, prev_len, received);
                 for message in messages {
-                    if ws.send(Message::Text(message.to_string().into())).is_err() {
+                    if ws.write(Message::Text(message.to_string().into())).is_err() {
                         return;
                     }
+                }
+                if ws.flush().is_err() {
+                    return;
                 }
                 if close_transport {
                     let _ = ws.close(None);

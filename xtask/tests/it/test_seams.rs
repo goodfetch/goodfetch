@@ -1,7 +1,8 @@
 //! Integration tests for `xtask test-seams` (spec `#4190`, `#4223` / `#4225`):
 //! proves that adding an unlisted `pub fn *_for_test` seam in a production
-//! crate or adding a new `ScriptedBrowsers` / `Launcher::scripted` call fails
-//! `just lint`'s test-seams check.
+//! crate, referencing retired `ScriptedBrowsers` / `Launcher::scripted` /
+//! `Launcher::Scripted`, or reintroducing the retired transitional freeze list
+//! fails `just lint`'s test-seams check.
 
 use crate::workspace::{Workspace, finding};
 
@@ -18,10 +19,6 @@ const BASE_GUIDE: &str = "\
 |---|---|---|---|
 | `CertifiedFakeCdp` | `crates/goodfetch-test-support/src/certified_fake_cdp.rs` | Certified stand-in | Dual-target CDP stand-in. |
 | `write_for_test` | `crates/goodfetch-engine/src/mask.rs` | `#[cfg(test)]` production seam | Panic-interruption test lock. |
-
-### Transitional ScriptedBrowsers freeze list
-
-- `crates/goodfetch-page/tests/it/existing.rs`
 ";
 
 fn workspace(guide: &str, files: &[(&str, &str)]) -> Workspace {
@@ -39,12 +36,12 @@ fn workspace(guide: &str, files: &[(&str, &str)]) -> Workspace {
 }
 
 #[test]
-fn allowlisted_seams_and_frozen_files_pass() {
+fn allowlisted_seams_pass_with_zero_scripted_usage() {
     let workspace = workspace(
         BASE_GUIDE,
         &[(
-            "crates/goodfetch-page/tests/it/existing.rs",
-            "fn t() { let _ = Launcher::scripted(None); }\n",
+            "crates/goodfetch-page/tests/it/clean.rs",
+            "fn t() { /* CertifiedFakeCdp or real Chrome */ }\n",
         )],
     );
 
@@ -58,16 +55,10 @@ fn allowlisted_seams_and_frozen_files_pass() {
 fn unlisted_pub_for_test_seam_in_production_crate_fails() {
     let workspace = workspace(
         BASE_GUIDE,
-        &[
-            (
-                "crates/goodfetch-page/tests/it/existing.rs",
-                "fn t() { let _ = Launcher::scripted(None); }\n",
-            ),
-            (
-                "crates/goodfetch-page/src/extra.rs",
-                "pub fn sneak_for_test() {}\n",
-            ),
-        ],
+        &[(
+            "crates/goodfetch-page/src/extra.rs",
+            "pub fn sneak_for_test() {}\n",
+        )],
     );
 
     let outcome = workspace.xtask(&["test-seams"]);
@@ -83,12 +74,12 @@ fn unlisted_pub_for_test_seam_in_production_crate_fails() {
 }
 
 #[test]
-fn new_scripted_browsers_call_outside_freeze_list_fails() {
+fn any_scripted_browsers_or_launcher_scripted_usage_fails() {
     let workspace = workspace(
         BASE_GUIDE,
         &[
             (
-                "crates/goodfetch-page/tests/it/existing.rs",
+                "crates/goodfetch-page/tests/it/old_launcher.rs",
                 "fn t() { let _ = Launcher::scripted(None); }\n",
             ),
             (
@@ -102,32 +93,32 @@ fn new_scripted_browsers_call_outside_freeze_list_fails() {
 
     assert_eq!(
         outcome.findings(),
-        vec![finding(
-            "frozen-scripted-browsers",
-            "crates/goodfetch-page/tests/it/new_test.rs"
-        )]
+        vec![
+            finding(
+                "forbidden-scripted-browsers",
+                "crates/goodfetch-page/tests/it/new_test.rs"
+            ),
+            finding(
+                "forbidden-scripted-browsers",
+                "crates/goodfetch-page/tests/it/old_launcher.rs"
+            ),
+        ]
     );
     assert_eq!(outcome.code, 1);
 }
 
 #[test]
-fn stale_transitional_freeze_entry_fails_so_migration_locks_in() {
-    let workspace = workspace(
-        BASE_GUIDE,
-        &[(
-            "crates/goodfetch-page/tests/it/existing.rs",
-            "fn t() { /* migrated to real Chromium */ }\n",
-        )],
+fn reintroducing_transitional_freeze_list_fails() {
+    let guide_with_freeze = format!(
+        "{BASE_GUIDE}\n### Transitional ScriptedBrowsers freeze list\n\n- `crates/goodfetch-page/tests/it/existing.rs`\n"
     );
+    let workspace = workspace(&guide_with_freeze, &[]);
 
     let outcome = workspace.xtask(&["test-seams"]);
 
     assert_eq!(
         outcome.findings(),
-        vec![finding(
-            "stale-scripted-browsers-entry",
-            "crates/goodfetch-page/tests/it/existing.rs"
-        )]
+        vec![finding("retired-scripted-browsers-freeze-list", GUIDE)]
     );
     assert_eq!(outcome.code, 1);
 }

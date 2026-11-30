@@ -1,17 +1,15 @@
-//! The governed test-seam and `ScriptedBrowsers` freeze lint (spec `#4190`,
-//! `#4223` / `#4225`): reads the governed allowlist and optional shrinking
-//! transitional freeze list from `docs/testing/dependencies-in-tests.md` and
-//! verifies that:
+//! The governed test-seam and retired `ScriptedBrowsers` lint (spec `#4190`,
+//! `#4223` / `#4225`): reads the governed allowlist from
+//! `docs/testing/dependencies-in-tests.md` and verifies that:
 //!
 //! 1. Every `pub` / `pub(...)` `fn *_for_test` in production crates under
 //!    `crates/` (excluding test-only crates and test files) is listed in the
 //!    governed allowlist table; no unlisted test-only seam can sneak in.
-//! 2. Every file referencing `ScriptedBrowsers`, `Launcher::scripted`, or
-//!    `Launcher::Scripted` under `crates/` is in the transitional freeze list
-//!    (which shrinks to empty and is removed in `#4225`, enforcing zero
-//!    remaining `ScriptedBrowsers` usage across the workspace).
-//! 3. Every allowlisted or transitional entry still exists in source (ratchet:
-//!    migrated files must be removed from the transitional list immediately).
+//! 2. Zero files under `crates/` reference retired `ScriptedBrowsers`,
+//!    `Launcher::scripted`, or `Launcher::Scripted`, and the retired
+//!    transitional freeze list cannot be reintroduced into the guide.
+//! 3. Every allowlisted entry still exists in source (ratchet: removed seams
+//!    must be removed from the allowlist immediately).
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -33,10 +31,10 @@ const GUIDE: &str = "docs/testing/dependencies-in-tests.md";
 /// Heading introducing the governed test-seam allowlist table.
 const ALLOWLIST_HEADING: &str = "### Governed test-seam allowlist";
 
-/// Heading introducing the shrinking transitional `ScriptedBrowsers` freeze list.
-const FREEZE_HEADING: &str = "### Transitional ScriptedBrowsers freeze list";
+/// Retired heading that must not return once `ScriptedBrowsers` is deleted.
+const RETIRED_FREEZE_HEADING: &str = "### Transitional ScriptedBrowsers freeze list";
 
-/// Uncertified scripted-browser tokens forbidden outside the transitional freeze list.
+/// Uncertified scripted-browser tokens forbidden workspace-wide.
 const SCRIPTED_TOKENS: [&str; 3] = [
     "ScriptedBrowsers",
     "Launcher::scripted",
@@ -66,8 +64,8 @@ struct Policy {
     for_test_seams: BTreeSet<(String, String)>,
     /// `(path, symbol_name)` pairs for non-`*_for_test` governed stand-ins (e.g. `CertifiedFakeCdp`).
     stand_ins: BTreeSet<(String, String)>,
-    /// Files temporarily permitted to reference `ScriptedBrowsers` / `Launcher::scripted`.
-    transitional_scripted: BTreeSet<String>,
+    /// Whether the retired transitional freeze list heading reappeared in the guide.
+    has_retired_freeze_heading: bool,
 }
 
 pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
@@ -82,6 +80,16 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
             "missing-test-seam-allowlist",
             GUIDE,
             format!("{GUIDE} must contain `{ALLOWLIST_HEADING}` with at least one governed entry"),
+        ));
+    }
+
+    if policy.has_retired_freeze_heading {
+        findings.push(Finding::new(
+            "retired-scripted-browsers-freeze-list",
+            GUIDE,
+            format!(
+                "{GUIDE} still contains `{RETIRED_FREEZE_HEADING}`: `ScriptedBrowsers` is retired (spec #4190 / #4225) and no transitional freeze list is permitted"
+            ),
         ));
     }
 
@@ -151,26 +159,13 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
         }
     }
 
-    // Check `ScriptedBrowsers` / `Launcher::scripted` against transitional freeze list.
+    // Enforce zero `ScriptedBrowsers` / `Launcher::scripted` / `Launcher::Scripted` usage workspace-wide.
     for path in &found_scripted {
-        if !policy.transitional_scripted.contains(path) {
-            findings.push(Finding::new(
-                "frozen-scripted-browsers",
-                path,
-                "uncertified `ScriptedBrowsers` / `Launcher::scripted` usage is frozen (spec #4190); use pinned Chrome for Testing or `CertifiedFakeCdp` instead",
-            ));
-        }
-    }
-    for path in &policy.transitional_scripted {
-        if !found_scripted.contains(path) {
-            findings.push(Finding::new(
-                "stale-scripted-browsers-entry",
-                path,
-                format!(
-                    "{GUIDE} lists `{path}` in the transitional freeze list, but it no longer uses `ScriptedBrowsers`: remove it to lock in the migration"
-                ),
-            ));
-        }
+        findings.push(Finding::new(
+            "forbidden-scripted-browsers",
+            path,
+            "uncertified `ScriptedBrowsers` / `Launcher::scripted` is retired (spec #4190 / #4225); use pinned Chrome for Testing or `CertifiedFakeCdp` instead",
+        ));
     }
 
     Ok(findings)
@@ -181,7 +176,6 @@ fn parse_policy(markdown: &str) -> Policy {
     enum Section {
         Other,
         Allowlist,
-        Freeze,
     }
 
     let mut policy = Policy::default();
@@ -189,45 +183,38 @@ fn parse_policy(markdown: &str) -> Policy {
     for line in markdown.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("### ") {
+            if trimmed == RETIRED_FREEZE_HEADING {
+                policy.has_retired_freeze_heading = true;
+            }
             section = if trimmed == ALLOWLIST_HEADING {
                 Section::Allowlist
-            } else if trimmed == FREEZE_HEADING {
-                Section::Freeze
             } else {
                 Section::Other
             };
             continue;
         }
-        match section {
-            Section::Allowlist if trimmed.starts_with('|') => {
-                let cells: Vec<&str> = trimmed
-                    .trim_matches('|')
-                    .split('|')
-                    .map(str::trim)
-                    .collect();
-                if cells.len() < 2 || cells[0] == "Seam" || cells[0].starts_with("---") {
-                    continue;
-                }
-                let Some(seam) = strip_backticks(cells[0]) else {
-                    continue;
-                };
-                let Some(path) = strip_backticks(cells[1]) else {
-                    continue;
-                };
-                if seam.ends_with("_for_test") {
-                    policy
-                        .for_test_seams
-                        .insert((path.to_owned(), seam.to_owned()));
-                } else {
-                    policy.stand_ins.insert((path.to_owned(), seam.to_owned()));
-                }
+        if section == Section::Allowlist && trimmed.starts_with('|') {
+            let cells: Vec<&str> = trimmed
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect();
+            if cells.len() < 2 || cells[0] == "Seam" || cells[0].starts_with("---") {
+                continue;
             }
-            Section::Freeze if trimmed.starts_with("- ") => {
-                if let Some(path) = strip_backticks(trimmed.trim_start_matches("- ").trim()) {
-                    policy.transitional_scripted.insert(path.to_owned());
-                }
+            let Some(seam) = strip_backticks(cells[0]) else {
+                continue;
+            };
+            let Some(path) = strip_backticks(cells[1]) else {
+                continue;
+            };
+            if seam.ends_with("_for_test") {
+                policy
+                    .for_test_seams
+                    .insert((path.to_owned(), seam.to_owned()));
+            } else {
+                policy.stand_ins.insert((path.to_owned(), seam.to_owned()));
             }
-            _ => {}
         }
     }
     policy

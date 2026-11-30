@@ -1,10 +1,9 @@
 //! B2 (ADR 0140): a Collie Session the whole engine drives, through the
-//! protocol, against a scripted browser that answers each command at once. The
-//! engine's Borrowed browser path reaches it, so every line of a Session's
-//! code runs, its CDP connection and its command log included, with no
-//! test-only way in: the connection runs over the in-memory pipe that
-//! `check_and_arm` uses, which the engine bridges to the browser's WebSocket
-//! on loopback.
+//! protocol, against [`CertifiedFakeCdp`] (spec `#4190`) answering each
+//! command at once over loopback WebSocket. The engine's Borrowed browser
+//! path and `Launcher::CdpEndpoint` pool path reach it over real WebSocket
+//! transport, so every line of a Session's code runs, its CDP connection and
+//! its command log included, with no test-only pipe seam.
 //!
 //! Shared by the counts cell (`examples/counts.rs`) and its test
 //! (`tests/it/session_counts.rs`). The browser counts each command by its ID,
@@ -105,10 +104,9 @@ use goodfetch_protocol::daemon::DaemonEndpoint;
 use goodfetch_protocol::live_view::CHANNEL_PATH;
 use goodfetch_protocol::page::{PageId, PageResponse, SessionId};
 use goodfetch_protocol::run::RunId;
+use goodfetch_test_support::CertifiedFakeCdp;
 use serde_json::{Map, Value, json};
-use tokio::io::{
-    AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, ReadHalf, WriteHalf,
-};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::WebSocketStream;
@@ -135,12 +133,10 @@ pub(crate) fn counting(work: &CountedWork, row: Row) -> Plant {
 /// The Run the scenario starts.
 pub(crate) const RUN: &str = "session-counts";
 
-/// The browser's one page's target and frame, and the session its events
-/// are written on: each attachment gets a session of its own, as Chromium
-/// gives it, numbered after it (see [`Attachments`]).
+/// Placeholder session and frame tokens rewritten to each attachment's real
+/// [`CertifiedFakeCdp`] session and frame IDs on send.
 const SESSION: &str = "page-session";
-const TARGET: &str = "page-target";
-const FRAME: &str = TARGET;
+const FRAME: &str = "page-target";
 
 /// How long the counts must hold still for the Session's work to have ended:
 /// what the engine sends on its own after a call answered.
@@ -149,13 +145,14 @@ const QUIET: Duration = Duration::from_millis(100);
 /// The browser a Session's pages open in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Browsers {
-    /// A Borrowed browser the program names, the scripted browser on a
-    /// WebSocket: one page, navigated to each of [`PAGES`] in turn.
+    /// A Borrowed browser the program names, backed by [`CertifiedFakeCdp`] on
+    /// a loopback WebSocket: one page, navigated to each of [`PAGES`] in turn.
     Borrowed,
-    /// The Run's browser pool, whose launcher starts the scripted browser on
-    /// an in-memory pipe (C7): one page per document of [`PAGES`], each
-    /// opened, navigated and closed through `BrowserPages` in one Session
-    /// of the pool, as Foxhound's crawl opens its handlers' pages.
+    /// The Run's browser pool, whose [`Launcher::CdpEndpoint`] connects to
+    /// [`CertifiedFakeCdp`] over loopback WebSocket (C7): one page per
+    /// document of [`PAGES`], each opened, navigated and closed through
+    /// `BrowserPages` in one Session of the pool, as Foxhound's crawl opens
+    /// its handlers' pages.
     Pool,
 }
 
@@ -561,6 +558,7 @@ impl Units {
 struct Request {
     url: String,
     network_id: String,
+    frame_id: String,
     kind: &'static str,
     /// Whether its response was paused.
     responded: bool,
@@ -577,13 +575,14 @@ struct Requests {
 
 impl Requests {
     /// Pauses a request of `kind` to `url`, sent from the document at
-    /// `document`: its events, as the browser sends them, its
+    /// `document` in `frame_id`: its events, as the browser sends them, its
     /// `Network.requestWillBeSent` first for one a page's events follow.
     fn pause(
         &mut self,
         url: &str,
         kind: &'static str,
         document: &str,
+        frame_id: &str,
         units: &Units,
     ) -> Vec<Value> {
         self.next += 1;
@@ -618,7 +617,7 @@ impl Requests {
                     "initiator": { "type": "parser" },
                     "redirectHasExtraInfo": false,
                     "type": kind,
-                    "frameId": FRAME,
+                    "frameId": frame_id,
                 },
             }));
         }
@@ -628,7 +627,7 @@ impl Requests {
             "params": {
                 "requestId": id,
                 "request": request,
-                "frameId": FRAME,
+                "frameId": frame_id,
                 "resourceType": kind,
                 "networkId": network_id,
             },
@@ -640,6 +639,7 @@ impl Requests {
             Request {
                 url: url.to_owned(),
                 network_id,
+                frame_id: frame_id.to_owned(),
                 kind,
                 responded: false,
                 failed: false,
@@ -703,7 +703,7 @@ impl Requests {
                             "initialPriority": "VeryHigh",
                             "referrerPolicy": "strict-origin-when-cross-origin",
                         },
-                        "frameId": FRAME,
+                        "frameId": request.frame_id,
                         "resourceType": request.kind,
                         "networkId": request.network_id,
                         "responseStatusCode": status,
@@ -713,7 +713,8 @@ impl Requests {
             }
             "Fetch.continueResponse" if request.kind == "Document" => {
                 let url = request.url.clone();
-                let mut events = navigated(&url, &request.network_id);
+                let frame_id = request.frame_id.clone();
+                let mut events = navigated(&url, &request.network_id, &frame_id);
                 // The page's subresources, before its `load`: an egress-refused
                 // image, a Filter-list-blocked script, a redirect stand-in
                 // script, a plain image that `browser.block_resources` blocks
@@ -732,7 +733,7 @@ impl Requests {
                     .expect("invariant: a navigation loads");
                 let load = events.split_off(at);
                 for (sub_url, kind) in subresources {
-                    events.extend(self.pause(sub_url, kind, &url, units));
+                    events.extend(self.pause(sub_url, kind, &url, &frame_id, units));
                 }
                 events.extend(load);
                 events
@@ -778,71 +779,26 @@ impl BlockClassifier for ReadsMarkers {
     }
 }
 
-/// The `result` of `method` as the browser answers it on `page`, and the
-/// events it sends right after.
-pub(crate) fn answered(
+/// Answers a B2 benchmark workload command on `page` (returning `None` for
+/// standard CDP lifecycle/protocol commands handled by [`CertifiedFakeCdp`]).
+fn benchmark_answered(
     method: &str,
     params: &Value,
+    frame_id: &str,
     page: &mut Page,
-) -> Result<(Value, Vec<Value>), Value> {
-    Ok(match method {
-        "Browser.getVersion" => (
-            json!({
-                "protocolVersion": "1.3",
-                "product": "Scripted/1.0",
-                "revision": "0",
-                "userAgent": "Scripted",
-                "jsVersion": "0",
-            }),
-            Vec::new(),
-        ),
-        "Target.getBrowserContexts" => (
-            json!({ "browserContextIds": [], "defaultBrowserContextId": "context" }),
-            Vec::new(),
-        ),
-        "Target.createBrowserContext" => (json!({ "browserContextId": "context" }), Vec::new()),
-        "Target.createTarget" => {
-            // The pool's pages open one after another, each on its own
-            // blank document; a headless browser's identity read opens one
-            // in the background first.
-            if params["background"] != json!(true) {
-                *page = Page::blank();
-            }
-            (json!({ "targetId": TARGET }), Vec::new())
-        }
-        "Target.closeTarget" => (json!({ "success": true }), Vec::new()),
-        "Target.attachToTarget" => (json!({ "sessionId": SESSION }), Vec::new()),
-        "Page.getFrameTree" => (
-            json!({ "frameTree": { "frame": {
-                "id": FRAME,
-                "loaderId": "loader",
-                "url": "about:blank",
-                "domainAndRegistry": "",
-                "securityOrigin": "null",
-                "mimeType": "text/html",
-                "adFrameStatus": { "adFrameType": "none" },
-                "secureContextType": "InsecureScheme",
-                "crossOriginIsolatedContextType": "NotIsolated",
-                "gatedAPIFeatures": [],
-            } } }),
-            Vec::new(),
-        ),
-        "Page.createIsolatedWorld" => {
-            let context = u64::try_from(page.worlds.len()).expect("invariant: a few worlds") + 1;
-            let frame = params["frameId"].as_str().unwrap_or_default().to_owned();
-            page.worlds.insert(context, (frame, page.loader.clone()));
-            (json!({ "executionContextId": context }), Vec::new())
-        }
-        "Page.addScriptToEvaluateOnNewDocument" => (json!({ "identifier": "script" }), Vec::new()),
-        "Runtime.callFunctionOn" => call_function_on(params, page)?,
+) -> Option<Result<(Value, Vec<Value>), Value>> {
+    Some(Ok(match method {
+        "Runtime.callFunctionOn" => return Some(call_function_on(params, frame_id, page)),
         "Runtime.evaluate" => {
-            gone(page, &params["contextId"])?;
+            if let Err(err) = gone(page, &params["contextId"]) {
+                return Some(Err(err));
+            }
             let expression = params["expression"].as_str().unwrap_or_default();
             if expression.contains("navigator.userAgentData") {
-                return Ok((
+                return Some(Ok((
                     json!({ "result": { "type": "object", "value": client_hints() } }),
                     Vec::new(),
-                ));
+                )));
             }
             (json!({ "result": { "type": "undefined" } }), Vec::new())
         }
@@ -850,9 +806,9 @@ pub(crate) fn answered(
             let url = params["url"].as_str().unwrap_or_default();
             url.clone_into(&mut page.loader);
             if url.starts_with(BUILDS_OWN) {
-                return Ok((json!({ "frameId": FRAME }), Vec::new()));
+                return Some(Ok((json!({ "frameId": frame_id }), Vec::new())));
             }
-            (json!({ "frameId": FRAME, "loaderId": url }), Vec::new())
+            (json!({ "frameId": frame_id, "loaderId": url }), Vec::new())
         }
         "DOM.getDocument" => (
             json!({ "root": {
@@ -873,8 +829,19 @@ pub(crate) fn answered(
             json!({ "body": "/* cached */", "base64Encoded": false }),
             Vec::new(),
         ),
-        _ => (json!({}), Vec::new()),
-    })
+        "Fetch.continueRequest"
+        | "Fetch.continueResponse"
+        | "Fetch.fulfillRequest"
+        | "Fetch.failRequest"
+        | "Page.startScreencast"
+        | "Page.stopScreencast"
+        | "Page.screencastFrameAck"
+        | "Input.dispatchMouseEvent"
+        | "Input.dispatchKeyEvent"
+        | "Input.insertText"
+        | "Storage.setCookies" => (json!({}), Vec::new()),
+        _ => return None,
+    }))
 }
 
 /// The browser's error for a call in `context`, a world of a document `page`
@@ -892,7 +859,11 @@ fn gone(page: &Page, context: &Value) -> Result<(), Value> {
 /// Answers `Runtime.callFunctionOn` on `page`: handle calls on an installed
 /// walker, one-time walker installations (`returnByValue: false`), or guard/
 /// engine reads on an execution context.
-fn call_function_on(params: &Value, page: &mut Page) -> Result<(Value, Vec<Value>), Value> {
+fn call_function_on(
+    params: &Value,
+    frame_id: &str,
+    page: &mut Page,
+) -> Result<(Value, Vec<Value>), Value> {
     if let Some(object_id) = params["objectId"].as_str() {
         gone_walker(page, object_id)?;
         return Ok((
@@ -907,7 +878,7 @@ fn call_function_on(params: &Value, page: &mut Page) -> Result<(Value, Vec<Value
             .worlds
             .get(&context)
             .cloned()
-            .unwrap_or_else(|| (FRAME.to_owned(), page.loader.clone()));
+            .unwrap_or_else(|| (frame_id.to_owned(), page.loader.clone()));
         let handle = format!("walker-{}", page.walkers.len() + 1);
         page.walkers
             .insert(handle.clone(), (frame, loader, context));
@@ -1032,16 +1003,22 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     (json!({ "result": { "type": "undefined" } }), Vec::new())
 }
 
-/// The events the browser sends once it answered `method` with `params`,
-/// past [`answered`]'s: a navigation's document pauses as it leaves, and each
-/// answer to a paused request moves that request on.
-fn moved_on(method: &str, params: &Value, requests: &mut Requests, units: &Units) -> Vec<Value> {
+/// The events the browser sends once it answered `method` with `params`:
+/// a navigation's document pauses as it leaves, and each answer to a paused
+/// request moves that request on.
+fn moved_on(
+    method: &str,
+    params: &Value,
+    frame_id: &str,
+    requests: &mut Requests,
+    units: &Units,
+) -> Vec<Value> {
     if method == "Page.navigate" {
         let url = params["url"].as_str().unwrap_or_default();
         if url.starts_with(BUILDS_OWN) {
             return Vec::new();
         }
-        return requests.pause(url, "Document", url, units);
+        return requests.pause(url, "Document", url, frame_id, units);
     }
     if method == "Fetch.continueRequest" {
         units.continued.fetch_add(1, Ordering::Relaxed);
@@ -1137,7 +1114,7 @@ fn socket_and_console_events(request: &str) -> [Value; 6] {
 
 /// Document network events (`requestWillBeSent`, `responseReceived`,
 /// `dataReceived`, `loadingFinished`) for a 200 HTML navigation to `url`.
-fn document_network_events(url: &str, request: &str) -> [Value; 4] {
+fn document_network_events(url: &str, request: &str, frame_id: &str) -> [Value; 4] {
     [
         json!({
             "method": "Network.requestWillBeSent",
@@ -1158,7 +1135,7 @@ fn document_network_events(url: &str, request: &str) -> [Value; 4] {
                 "initiator": { "type": "other" },
                 "redirectHasExtraInfo": false,
                 "type": "Document",
-                "frameId": FRAME,
+                "frameId": frame_id,
             },
         }),
         json!({
@@ -1182,7 +1159,7 @@ fn document_network_events(url: &str, request: &str) -> [Value; 4] {
                     "securityState": "neutral",
                 },
                 "hasExtraInfo": false,
-                "frameId": FRAME,
+                "frameId": frame_id,
             },
         }),
         json!({
@@ -1211,9 +1188,9 @@ fn document_network_events(url: &str, request: &str) -> [Value; 4] {
 /// the network answered with a 200, and that committed and loaded, firing
 /// every network, WebSocket, lifecycle, console, and uncaught-exception event
 /// a page can produce (`C1.page_events_no_listener`, ADR 0140, #2374).
-fn navigated(url: &str, request: &str) -> Vec<Value> {
+fn navigated(url: &str, request: &str, frame_id: &str) -> Vec<Value> {
     let frame = json!({
-        "id": FRAME,
+        "id": frame_id,
         "loaderId": url,
         "url": url,
         "domainAndRegistry": "",
@@ -1228,11 +1205,11 @@ fn navigated(url: &str, request: &str) -> Vec<Value> {
         json!({
             "method": "Page.lifecycleEvent",
             "sessionId": SESSION,
-            "params": { "frameId": FRAME, "loaderId": url, "name": name, "timestamp": 0.0 },
+            "params": { "frameId": frame_id, "loaderId": url, "name": name, "timestamp": 0.0 },
         })
     };
     let mut events = vec![lifecycle("init")];
-    events.extend(document_network_events(url, request));
+    events.extend(document_network_events(url, request, frame_id));
     events.extend([
         json!({
             "method": "Page.frameNavigated",
@@ -1274,86 +1251,35 @@ struct Heard {
     reading: Arc<Reading>,
 }
 
-/// How the browser hears the engine: a Borrowed browser's WebSocket, or a
-/// launched one's debugging pipe, each message JSON followed by a NUL byte.
-pub(crate) enum Wire {
-    Socket(Box<WebSocketStream<TcpStream>>),
-    Pipe {
-        reader: BufReader<ReadHalf<DuplexStream>>,
-        writer: WriteHalf<DuplexStream>,
-    },
-}
+/// How the browser hears the engine: over its loopback CDP WebSocket.
+struct Wire(Box<WebSocketStream<TcpStream>>);
 
 impl Wire {
-    /// The browser's end of a launched browser's pipe.
-    pub(crate) fn pipe(pipe: DuplexStream) -> Self {
-        let (reader, writer) = tokio::io::split(pipe);
-        Self::Pipe {
-            reader: BufReader::new(reader),
-            writer,
-        }
-    }
-
     /// The engine's next message; `None` once it closed its end.
-    pub(crate) async fn next(&mut self) -> Option<String> {
-        match self {
-            Self::Socket(socket) => loop {
-                match socket.next().await? {
-                    Ok(Message::Text(text)) => return Some(text.as_str().to_owned()),
-                    Ok(_) => {}
-                    Err(_) => return None,
-                }
-            },
-            Self::Pipe { reader, .. } => {
-                let mut message = Vec::new();
-                reader.read_until(0, &mut message).await.ok()?;
-                (message.pop() == Some(0)).then_some(())?;
-                String::from_utf8(message).ok()
+    async fn next(&mut self) -> Option<String> {
+        loop {
+            match self.0.next().await? {
+                Ok(Message::Text(text)) => return Some(text.as_str().to_owned()),
+                Ok(_) => {}
+                Err(_) => return None,
             }
         }
     }
 
     /// Sends `message`: whether the engine still reads.
-    pub(crate) async fn send(&mut self, message: String) -> bool {
-        match self {
-            Self::Socket(socket) => socket.send(Message::text(message)).await.is_ok(),
-            Self::Pipe { writer, .. } => {
-                let mut framed = message.into_bytes();
-                framed.push(0);
-                writer.write_all(&framed).await.is_ok()
-            }
-        }
+    async fn send(&mut self, message: String) -> bool {
+        self.0.send(Message::text(message)).await.is_ok()
     }
 }
 
-/// The sessions a browser's attachments got: one each, as Chromium gives
-/// it, so the events of a pool page closed before do not reach its
-/// successor's. A headless browser's identity read is a background page's,
-/// whose navigation no Session asked for.
+/// Tracks background identity-read target attachments (whose navigations no
+/// Session asked for).
 #[derive(Default)]
 struct Attachments {
-    /// The session each `Target.attachToTarget` was answered, by its ID.
-    sessions: BTreeMap<u64, String>,
     /// Whether the target created last opened in the background.
     background_next: bool,
     /// The background pages' sessions.
     background: BTreeSet<String>,
-}
-
-impl Attachments {
-    /// The session of the attachment the command `id` asked for.
-    fn attach(&mut self, id: u64) -> String {
-        let number = self.sessions.len() + 1;
-        let session = self
-            .sessions
-            .entry(id)
-            .or_insert_with(|| format!("{SESSION}-{number}"))
-            .clone();
-        if self.background_next {
-            self.background.insert(session.clone());
-        }
-        session
-    }
 }
 
 /// The screencast the browser plays of its page, as Chromium's: a frame as
@@ -1461,10 +1387,59 @@ fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
     }
 }
 
-/// The browser: reads each command of its one connection, does `plant`,
-/// answers at once, until the engine closes it or asks it to close. Each
-/// event a command on a page's session leads to goes on that session.
+/// Dispatches one CDP command through [`benchmark_answered`] or
+/// [`CertifiedFakeCdp::handle_raw`], returning the outgoing messages, whether
+/// to close the transport, and any workload-specific events.
+fn dispatch_browser_command(
+    text: &str,
+    command: &Value,
+    (id, method, frame_id): (u64, &str, &str),
+    (fake, page, attachments): (&mut CertifiedFakeCdp, &mut Page, &mut Attachments),
+) -> (Vec<Value>, bool, Vec<Value>) {
+    if let Some(handled) = benchmark_answered(method, &command["params"], frame_id, page) {
+        let (mut answer, events) = match handled {
+            Ok((result, events)) => (json!({ "id": id, "result": result }), events),
+            Err(error) => (json!({ "id": id, "error": error }), Vec::new()),
+        };
+        if let Some(session) = command.get("sessionId") {
+            answer["sessionId"] = session.clone();
+        }
+        return (vec![answer], false, events);
+    }
+    let exchange = fake.handle_raw(text);
+    if method == "Target.attachToTarget"
+        && attachments.background_next
+        && let Some(sid) = exchange
+            .messages
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(id)))
+            .and_then(|m| m["result"]["sessionId"].as_str())
+    {
+        attachments.background.insert(sid.to_owned());
+    }
+    if method == "Page.createIsolatedWorld"
+        && let Some(ctx) = exchange
+            .messages
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(id)))
+            .and_then(|m| m["result"]["executionContextId"].as_u64())
+    {
+        let frame = command["params"]["frameId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        page.worlds.insert(ctx, (frame, page.loader.clone()));
+    }
+    (exchange.messages, exchange.close_transport, Vec::new())
+}
+
+/// The browser backed by [`CertifiedFakeCdp`]: reads each command of its one
+/// WebSocket connection, runs `plant`, routes standard CDP protocol/target
+/// lifecycle through [`CertifiedFakeCdp`], answers B2 benchmark workload
+/// commands, and sends each command's response and events until the engine
+/// closes it or asks it to close.
 async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
+    let mut fake = CertifiedFakeCdp::new();
     let mut seen = BTreeSet::new();
     let mut page = Page::blank();
     let mut requests = Requests::default();
@@ -1476,21 +1451,19 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
             .as_u64()
             .expect("invariant: a command has an ID");
         let method = command["method"].as_str().unwrap_or_default();
+        let session_id = command.get("sessionId").and_then(Value::as_str);
         let first = seen.insert(id);
         if first {
             counts.units.commands.fetch_add(1, Ordering::Relaxed);
-            // A headless browser's identity read opens a page of its own, no
-            // Session's.
             if method == "Target.createTarget" {
                 let background = command["params"]["background"] == json!(true);
                 attachments.background_next = background;
                 if !background {
+                    page = Page::blank();
                     counts.pages.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            let on_background = command["sessionId"]
-                .as_str()
-                .is_some_and(|session| attachments.background.contains(session));
+            let on_background = session_id.is_some_and(|s| attachments.background.contains(s));
             if method == "Page.navigate" && !on_background {
                 counts.navigations.fetch_add(1, Ordering::Relaxed);
             }
@@ -1499,48 +1472,48 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>) {
         if let Some(plant) = &plant {
             plant();
         }
-        let (mut answer, mut events) = match answered(method, &command["params"], &mut page) {
-            Ok((result, events)) => (json!({ "id": id, "result": result }), events),
-            Err(error) => (json!({ "id": id, "error": error }), Vec::new()),
-        };
+        let frame_id = session_id
+            .and_then(|sid| fake.frame_id_for_session(sid))
+            .unwrap_or(FRAME)
+            .to_owned();
+        let (mut messages, close_transport, mut extra_events) = dispatch_browser_command(
+            &text,
+            &command,
+            (id, method, &frame_id),
+            (&mut fake, &mut page, &mut attachments),
+        );
         if first {
-            events.extend(moved_on(
+            extra_events.extend(moved_on(
                 method,
                 &command["params"],
+                &frame_id,
                 &mut requests,
                 &counts.units,
             ));
-            // A headless browser's identity read's page is no Session's.
-            let on_background = command["sessionId"]
-                .as_str()
-                .is_some_and(|session| attachments.background.contains(session));
+            let on_background = session_id.is_some_and(|s| attachments.background.contains(s));
             if !on_background {
-                events.extend(screencast.heard(method));
+                extra_events.extend(screencast.heard(method));
             }
         }
-        if method == "Target.attachToTarget" {
-            answer["result"]["sessionId"] = json!(attachments.attach(id));
-        }
         if let Some(session) = command.get("sessionId") {
-            answer["sessionId"] = session.clone();
-            for event in &mut events {
+            for event in &mut extra_events {
                 if event.get("sessionId").is_some() {
                     event["sessionId"] = session.clone();
                 }
             }
         }
+        messages.extend(extra_events);
+        let event_count = messages.iter().filter(|m| m.get("id").is_none()).count();
         counts.units.events.fetch_add(
-            u64::try_from(events.len()).expect("invariant: a command leads to few events"),
+            u64::try_from(event_count).expect("invariant: a command leads to few events"),
             Ordering::Relaxed,
         );
-        let mut messages = vec![answer];
-        messages.extend(events);
         for message in messages {
             if !wire.send(message.to_string()).await {
                 return;
             }
         }
-        if method == "Browser.close" {
+        if close_transport || method == "Browser.close" {
             return;
         }
     }
@@ -2337,8 +2310,8 @@ fn in_memory_daemon(path: &str) -> (DaemonListener, InMemoryDialer) {
     (listener, dialer)
 }
 
-/// A loopback listener for the borrowed browser's `DevTools`, and the URL a
-/// Run connects to it by.
+/// A loopback listener for the browser's `DevTools`, and the URL a Run
+/// connects to it by.
 async fn devtools_listener() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -2346,7 +2319,7 @@ async fn devtools_listener() -> (TcpListener, String) {
     let address = listener.local_addr().expect("invariant: it is bound");
     (
         listener,
-        format!("ws://{address}/devtools/browser/scripted"),
+        format!("ws://{address}/devtools/browser/certified-fake"),
     )
 }
 
@@ -2372,9 +2345,6 @@ pub(crate) fn counted(
         json!({ "resolve": { STAND_IN_HOST: ["192.0.2.1"] } }),
     );
     let work = metrics.counted_work().clone();
-    // The pool reads its scripted browser's memory from this process's.
-    let (launcher, started) = Launcher::scripted(Some(std::process::id()));
-    let engine = engine(metrics, launcher);
     let heard = Heard::default();
     let (mut during_reads, mut by_fields) = (BTreeMap::new(), ByFields::new());
     let runtime = goodfetch_runtime::current_thread()
@@ -2383,11 +2353,14 @@ pub(crate) fn counted(
         .expect("invariant: the runtime starts");
     let ((attempts, sessions_opened, encodings), frames) = runtime.block_on(async {
         let (listener, cdp_url) = devtools_listener().await;
+        // The pool reads its loopback CDP endpoint's memory from this process's.
+        let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
+        let engine = engine(metrics, launcher);
         let (daemon_listener, dialer) = in_memory_daemon(SOCKET);
         let (live_view_listener, live_view_dialer) = in_memory_daemon("b2-daemon-address");
         let served: std::pin::Pin<Box<dyn Future<Output = ()>>> = match browsers {
             Browsers::Borrowed => Box::pin(browser_end(listener, heard.clone(), plant)),
-            Browsers::Pool => Box::pin(launched_ends(started, heard.clone(), plant)),
+            Browsers::Pool => Box::pin(pool_ends(listener, heard.clone(), plant, None)),
         };
         let (watch, watched) = oneshot::channel();
         let watch = (viewer == Viewer::On).then_some(watch);
@@ -2485,16 +2458,17 @@ pub(crate) fn alive_around_a_recycle(home: &Path, metrics: Metrics) -> (u64, u64
         ),
     ]);
     let work = metrics.counted_work().clone();
-    let (launcher, started) = Launcher::scripted(Some(std::process::id()));
-    let engine = engine(metrics, launcher);
     let heard = Heard::default();
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()
         .build()
         .expect("invariant: the runtime starts");
     runtime.block_on(async {
+        let (listener, cdp_url) = devtools_listener().await;
+        let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
+        let engine = engine(metrics, launcher);
         let (network, dialer) = transport::in_memory();
-        let served = launched_ends(started, heard.clone(), None);
+        let served = pool_ends(listener, heard.clone(), None, None);
         let client = async {
             let mut client = Client::connected(&dialer).await;
             client.start_run(settings).await;
@@ -2565,9 +2539,6 @@ pub(crate) fn recycle_on_governor_sample(
             json!({ "browser": { "memory_cap": memory_cap } }),
         ),
     ]);
-    let (launcher, mut started) = Launcher::scripted(Some(browser_pid));
-    let engine = engine(metrics, launcher)
-        .with_governor(goodfetch_engine::governor::System::linux_files(proc));
     let heard = Heard::default();
     let launched_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let runtime = goodfetch_runtime::current_thread()
@@ -2575,24 +2546,17 @@ pub(crate) fn recycle_on_governor_sample(
         .build()
         .expect("invariant: the runtime starts");
     runtime.block_on(async {
+        let (listener, cdp_url) = devtools_listener().await;
+        let launcher = Launcher::cdp_endpoint(&cdp_url, Some(browser_pid));
+        let engine = engine(metrics, launcher)
+            .with_governor(goodfetch_engine::governor::System::linux_files(proc));
         let (network, dialer) = transport::in_memory();
-        let count_for_ends = Arc::clone(&launched_count);
-        let served = async {
-            let mut browsers = FuturesUnordered::new();
-            loop {
-                tokio::select! {
-                    pipe = started.next() => match pipe {
-                        Some(pipe) => {
-                            count_for_ends.fetch_add(1, Ordering::SeqCst);
-                            browsers.push(browser(Wire::pipe(pipe), heard.clone(), None));
-                        }
-                        None => break,
-                    },
-                    Some(()) = browsers.next(), if !browsers.is_empty() => {}
-                }
-            }
-            while browsers.next().await.is_some() {}
-        };
+        let served = pool_ends(
+            listener,
+            heard.clone(),
+            None,
+            Some(Arc::clone(&launched_count)),
+        );
         let client = async {
             let mut client = Client::connected(&dialer).await;
             client.start_run(settings).await;
@@ -2643,16 +2607,17 @@ pub(crate) fn alive_around_a_retirement(home: &Path, metrics: Metrics) -> (u64, 
         json!({ "private_ranges": [PAGES_RANGE] }),
     )]);
     let work = metrics.counted_work().clone();
-    let (launcher, started) = Launcher::scripted(Some(std::process::id()));
-    let engine = engine(metrics, launcher);
     let heard = Heard::default();
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()
         .build()
         .expect("invariant: the runtime starts");
     runtime.block_on(async {
+        let (listener, cdp_url) = devtools_listener().await;
+        let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
+        let engine = engine(metrics, launcher);
         let (network, dialer) = transport::in_memory();
-        let served = launched_ends(started, heard.clone(), None);
+        let served = pool_ends(listener, heard.clone(), None, None);
         let client = async {
             let mut client = Client::connected(&dialer).await;
             client.start_run(settings).await;
@@ -2719,22 +2684,31 @@ async fn browser_end(listener: TcpListener, heard: Heard, plant: Option<Plant>) 
     let socket = tokio_tungstenite::accept_async(stream)
         .await
         .expect("invariant: the engine speaks WebSocket");
-    browser(Wire::Socket(Box::new(socket)), heard, plant).await;
+    browser(Wire(Box::new(socket)), heard, plant).await;
 }
 
-/// Plays each browser the pool launches, all at once, until the launcher is
-/// gone.
-async fn launched_ends(
-    mut launched: goodfetch_page::ScriptedBrowsers,
+/// Accepts every loopback WebSocket connection the browser pool launches and
+/// plays each browser concurrently until the engine ends.
+async fn pool_ends(
+    listener: TcpListener,
     heard: Heard,
     plant: Option<Plant>,
+    accepted: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) {
     let mut browsers = FuturesUnordered::new();
     loop {
         tokio::select! {
-            pipe = launched.next() => match pipe {
-                Some(pipe) => browsers.push(browser(Wire::pipe(pipe), heard.clone(), plant.clone())),
-                None => break,
+            incoming = listener.accept() => match incoming {
+                Ok((stream, _)) => {
+                    if let Some(count) = &accepted {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let socket = tokio_tungstenite::accept_async(stream)
+                        .await
+                        .expect("invariant: the engine speaks WebSocket");
+                    browsers.push(browser(Wire(Box::new(socket)), heard.clone(), plant.clone()));
+                }
+                Err(_) => break,
             },
             Some(()) = browsers.next(), if !browsers.is_empty() => {}
         }

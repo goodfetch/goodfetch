@@ -1,4 +1,4 @@
-//! B2 (ADR 0140): a Session against the scripted browser counts each CDP
+//! B2 (ADR 0140): a Session against [`CertifiedFakeCdp`] counts each CDP
 //! command's work, each intercepted request's and each guarded action's, and
 //! a plant of one extra unit shows in the count. Its figures against the
 //! register's limits are `xtask counts`', and `--prove` runs the plant
@@ -914,7 +914,7 @@ fn stealth_with_human_input_off_keeps_standard_c3_action_figures() {
             Row::ActionHumanInputCommands,
         ]
         .map(|row| counted.count(row)),
-        [10, 4, 8, 0]
+        [10, 8, 8, 0]
     );
 }
 

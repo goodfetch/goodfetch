@@ -154,7 +154,7 @@ pub(crate) fn profile_browser_major(
     if matches!(
         browser,
         BrowserName::Chrome | BrowserName::Edge | BrowserName::Brave
-    ) && !matches!(launcher, Launcher::Scripted(_))
+    ) && !matches!(launcher, Launcher::CdpEndpoint(_))
     {
         let exe = launch::resolve_installed_executable(browser).ok()?;
         return read_executable_major_version(&exe);
@@ -263,11 +263,19 @@ pub(crate) async fn read_chromium_browser(
 
     let (connection, process): (Connection, Option<Process>) =
         match (launcher, &prepared.executable) {
-            (Launcher::Scripted(scripted), None) => {
-                let (connection, driver) = launch::start_scripted_pipe(scripted, work).await?;
+            (Launcher::CdpEndpoint(endpoint), None) => {
+                let socket = super::borrowed::open_local_ws(endpoint.url()).await?;
+                let (connection, driver, bridge) = super::borrowed::bridge_local_ws(
+                    socket,
+                    work,
+                    None,
+                    std::sync::Arc::new(|| {}),
+                    reader_owner.child_token(),
+                );
                 reader_owner.spawn(async move {
                     let _ = driver.await;
                 });
+                reader_owner.spawn(bridge);
                 (connection, None)
             }
             (_, Some(executable)) => {
@@ -341,7 +349,7 @@ async fn prepare_source(
     let chromium_profile = request.chromium_profile.clone();
     let explicit_exe = request.executable.clone();
     let layer = request.layer;
-    let is_scripted = matches!(launcher, Launcher::Scripted(_));
+    let is_cdp_endpoint = matches!(launcher, Launcher::CdpEndpoint(_));
 
     owner
         .blocking(move || {
@@ -381,7 +389,7 @@ async fn prepare_source(
                     }
                     Some(path)
                 }
-                None if is_scripted => None,
+                None if is_cdp_endpoint => None,
                 None => {
                     let candidates = launch::candidate_executables(browser);
                     let found = candidates.iter().find(|path| path.is_file()).cloned();

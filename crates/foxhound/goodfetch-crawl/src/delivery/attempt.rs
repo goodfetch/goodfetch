@@ -125,7 +125,7 @@ use goodfetch_protocol::foxhound::provenance::{
 };
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::foxhound::settings::{
-    POLITENESS_DOMAIN_ADAPTIVE_DELAY, POLITENESS_DOMAIN_DELAY,
+    POLITENESS_DOMAIN_ADAPTIVE_DELAY, POLITENESS_DOMAIN_CONCURRENCY, POLITENESS_DOMAIN_DELAY,
 };
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::{NAVIGATION_FAILED, PageId, PageResponse};
@@ -556,6 +556,7 @@ pub(super) async fn run_hand_over(
                 .unwrap_or_default()
         },
         adaptive_delay: !replaying && settings.get(&POLITENESS_DOMAIN_ADAPTIVE_DELAY),
+        domain_concurrency: settings.get(&POLITENESS_DOMAIN_CONCURRENCY),
         pace: goodfetch_frontier::Pace::of(settings),
         site_preferences,
         robots_txt,

@@ -50,6 +50,10 @@
 //! document fails at once with `response_not_document`, on every tier,
 //! never escalating; `response.body` reads its response's body, stored in
 //! the Run's folder once asked for.
+//!
+//! Size: one concern, dispatching and serving the JSON-RPC calls a
+//! document-tier page answers itself (waits, reads, `page.request`, and
+//! escalation), with its shared helpers right beside their callers.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -743,51 +747,14 @@ async fn sent_with(
         headers,
         body,
     };
+    let has_secrets = params
+        .secret_headers
+        .as_ref()
+        .is_some_and(|m| !m.is_empty())
+        || params.json_secrets.as_ref().is_some_and(|m| !m.is_empty());
     let mut chain = vec![hop.url.to_string()];
     loop {
-        leased(hand_over, PAGE_REQUEST.name)?;
-        // The Run's egress policy judges the hop before anything is sent
-        // for it, robots.txt included (spec #565).
-        hand_over
-            .of_run
-            .address_check(&hop.url)
-            .await
-            .map_err(|refused| refused.error())?;
-        let permit = {
-            let _waiting = hand_over.lease.permit_wait(hop.url.as_str());
-            gate.admitted(&hop.url)
-                .await
-                .map_err(|refusal| refused(hop.url.as_str(), &gate::refusal(refusal)))?
-        };
-        // The wait for the permit may outlast the lease.
-        leased(hand_over, PAGE_REQUEST.name)?;
-        // Each hop marks the attempt's send window before it goes out
-        // (ADR 0106).
-        run.send_window
-            .sending(Some(hand_over.lease.as_ref()), PAGE_REQUEST.name)
-            .await?;
-        // An Effect or Secret-bearing request a handler sends through
-        // `page.request` never goes through a Fetch backend (ADRs 0092, 0104
-        // and 0106).
-        let has_secrets = params
-            .secret_headers
-            .as_ref()
-            .is_some_and(|m| !m.is_empty())
-            || params.json_secrets.as_ref().is_some_and(|m| !m.is_empty());
-        let transport = if run.send_window.in_effect() || has_secrets {
-            http.engine_transport()
-        } else {
-            Arc::clone(&http.transport)
-        };
-        let fetched = fetch(
-            transport.as_ref(),
-            &hop,
-            &http.bounds,
-            &run.identity.clock(),
-        )
-        .await;
-        drop(permit);
-        let fetched = fetched.map_err(FetchFailure::into_error)?;
+        let fetched = send_hop(run, hand_over, &gate, http, &hop, has_secrets).await?;
         match location(&fetched) {
             // A count of 0 answers the 3xx itself.
             Some(_) if max_redirects == 0 => {}
@@ -818,6 +785,59 @@ async fn sent_with(
         .map_err(|refusal| refused(fetched.url.as_str(), &refusal))?;
         return Ok(fetched);
     }
+}
+
+/// Admits, sends, and records latency for one hop of a served page's
+/// `page.request` (ADRs 0086 and 0106; #1621).
+async fn send_hop(
+    run: &Arc<goodfetch_page::BrowserRun>,
+    hand_over: &Arc<HandOver>,
+    gate: &Gate,
+    http: &super::HttpTier,
+    hop: &Hop,
+    has_secrets: bool,
+) -> Result<Fetched, CallError> {
+    leased(hand_over, PAGE_REQUEST.name)?;
+    // The Run's egress policy judges the hop before anything is sent
+    // for it, robots.txt included (spec #565).
+    hand_over
+        .of_run
+        .address_check(&hop.url)
+        .await
+        .map_err(|refused| refused.error())?;
+    let permit = {
+        let _waiting = hand_over.lease.permit_wait(hop.url.as_str());
+        gate.admitted(&hop.url)
+            .await
+            .map_err(|refusal| refused(hop.url.as_str(), &gate::refusal(refusal)))?
+    };
+    // The wait for the permit may outlast the lease.
+    leased(hand_over, PAGE_REQUEST.name)?;
+    // Record the hop's send for every run sharing its domain key before
+    // it leaves (ADR 0086; #1621).
+    hand_over.sent(hop.url.as_str(), false).await?;
+    // Each hop marks the attempt's send window before it goes out
+    // (ADR 0106).
+    run.send_window
+        .sending(Some(hand_over.lease.as_ref()), PAGE_REQUEST.name)
+        .await?;
+    // An Effect or Secret-bearing request a handler sends through
+    // `page.request` never goes through a Fetch backend (ADRs 0092, 0104
+    // and 0106).
+    let transport = if run.send_window.in_effect() || has_secrets {
+        http.engine_transport()
+    } else {
+        Arc::clone(&http.transport)
+    };
+    let sent = run.identity.clock().now();
+    let fetched = fetch(transport.as_ref(), hop, &http.bounds, &run.identity.clock()).await;
+    drop(permit);
+    let fetched = fetched.map_err(FetchFailure::into_error)?;
+    hand_over
+        .of_run
+        .answered(hop, run.identity.clock().now().duration_since(sent))
+        .await;
+    Ok(fetched)
 }
 
 /// Whether the lease of `hand_over`, the attempt a served page belongs

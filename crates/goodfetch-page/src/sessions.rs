@@ -41,6 +41,7 @@
 //! to handle, and the pages each Session holds itself (ADR 0146), a page's
 //! end and the tables of states are in their own modules.
 
+mod charset_refetch;
 mod ends;
 mod index;
 mod life;
@@ -443,7 +444,6 @@ const POOL_BORROWED: Attributes = Attributes {
 };
 
 /// Who opens a Session no `run.new_session` call opens.
-#[derive(Clone, Copy)]
 enum Opener {
     /// The Run's first `run.new_page`: its default Session, kept in run
     /// state.
@@ -455,24 +455,32 @@ enum Opener {
     Pool {
         address_ordinal: Option<u64>,
         proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
+        local_cdp: Option<String>,
     },
 }
 
 impl Opener {
-    fn proxy_kind(self) -> Option<goodfetch_protocol::page::proxy::ProxyKind> {
+    fn proxy_kind(&self) -> Option<goodfetch_protocol::page::proxy::ProxyKind> {
         match self {
-            Self::Pool { proxy_kind, .. } => proxy_kind,
+            Self::Pool { proxy_kind, .. } => *proxy_kind,
             Self::Default => None,
         }
     }
 
-    fn address_ordinal(self, position: u32) -> u64 {
+    fn address_ordinal(&self, position: u32) -> u64 {
         match self {
             Self::Pool {
                 address_ordinal: Some(ordinal),
                 ..
-            } => ordinal,
+            } => *ordinal,
             Self::Default | Self::Pool { .. } => rotation_ordinal(position),
+        }
+    }
+
+    fn local_cdp(&self) -> Option<&str> {
+        match self {
+            Self::Pool { local_cdp, .. } => local_cdp.as_deref(),
+            Self::Default => None,
         }
     }
 }
@@ -692,6 +700,78 @@ fn lease_holds(value: &PageValue) -> Result<(), CallError> {
     }
 }
 
+/// Admits a `BrowserPage` permit from `run`'s Resource governor (ADR 0040):
+/// fast-paths when capacity is free, otherwise names the wait on the lease
+/// without renewing it, logs at `info`, emits `governor.waiting_for_admission`
+/// so Clients can distinguish governor throttling from a hang (FQ107), and
+/// re-checks the lease once admitted.
+pub(super) async fn admit_browser_page(
+    run: &BrowserRun,
+    value: &PageValue,
+    events: &goodfetch_engine::events::Events,
+) -> Result<goodfetch_engine::governor::Permit, CallError> {
+    if let Some(permit) = run.governor.share().try_admit(WorkKind::BrowserPage) {
+        return Ok(permit);
+    }
+    let cancel = run.identity.owner().child_token();
+    let stopped = || {
+        CallError::new(
+            &RUN_NOT_FOUND,
+            format!(
+                "The Run `{}` stopped while waiting for Resource governor admission.",
+                run.identity.id()
+            ),
+            &RunDetails {
+                run_id: run.identity.id().clone(),
+                path: None,
+            },
+        )
+    };
+    // Wait out the governor's initial startup sample (`system_info().is_none()`
+    // and `target == 0`) before announcing a pressure wait. Once the first
+    // sample arrives, a `target == 0` under `floor = 0` memory pressure still
+    // announces `waiting_for_admission`.
+    if run.governor.system_info().is_none()
+        && run.governor.share().usage(WorkKind::BrowserPage).1 == 0
+    {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(stopped()),
+            () = run.governor.share().turn(WorkKind::BrowserPage) => {}
+            () = run.governor.wait_for_first_sample() => {}
+        }
+        if let Some(permit) = run.governor.share().try_admit(WorkKind::BrowserPage) {
+            return Ok(permit);
+        }
+    }
+    let _waiting = value
+        .lease()
+        .map(|lease| lease.admission_wait(WorkKind::BrowserPage));
+    let info = run.governor.waiting_info(WorkKind::BrowserPage);
+    tracing::info!(
+        run_id = %run.identity.id(),
+        work_kind = %info.work_kind.as_str(),
+        level = ?info.level,
+        in_use = info.in_use,
+        target = info.target,
+        "waiting for Resource governor admission to open a browser page"
+    );
+    events
+        .publish(
+            &goodfetch_protocol::governor::WAITING_FOR_ADMISSION,
+            Some(run.identity.id().as_str()),
+            &info,
+        )
+        .await;
+    let permit = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(stopped()),
+        permit = run.governor.share().admit(WorkKind::BrowserPage) => permit,
+    };
+    lease_holds(value)?;
+    Ok(permit)
+}
+
 /// What the engine opens a page of its own in a Session for
 /// ([`Sessions::engine_page`]), which says what a move of the Session then
 /// would race: storage a program's navigation has yet to write is not carried
@@ -719,6 +799,10 @@ pub(crate) struct EnginePage {
     in_browser: Option<InBrowser>,
     /// Its Session's owner, which its close runs on when it is dropped.
     owner: TaskStarter,
+    /// Whether `browser_fetch` continued a document response into Blink, so
+    /// teardown must stop Blink's parser and block paused subresources before
+    /// `Target.closeTarget` detaches `Fetch` (issue 1636).
+    document_continued: bool,
 }
 
 impl EnginePage {
@@ -727,11 +811,42 @@ impl EnginePage {
         &self.driver
     }
 
-    /// Closes it now.
+    /// Its driver and a mutable flag set by `browser_fetch` once a document
+    /// response is handed to Blink (and cleared if the target is lost first).
+    pub(crate) fn fetch_parts(&mut self) -> (&PageDriver, &mut bool) {
+        (&self.driver, &mut self.document_continued)
+    }
+
+    /// Closes it now, stopping subresources first if a document was handed to
+    /// Blink.
     pub(crate) async fn close(mut self) {
         if let Some(in_browser) = self.in_browser.take() {
+            if self.document_continued {
+                crate::cdp::CdpPage::of(&self.driver)
+                    .stop_subresources()
+                    .await;
+            }
             self.driver.close().await;
             drop(in_browser);
+        }
+    }
+
+    /// Fails `paused` with `AbortReason::Aborted` and closes this page in the
+    /// background, used when a pending browser-fetch body is dropped unread
+    /// (issue 1632).
+    pub(crate) fn close_failing(mut self, paused: crate::cdp::PausedId) {
+        if let Some(in_browser) = self.in_browser.take() {
+            let driver = self.driver.clone();
+            self.owner.spawn(async move {
+                let _ = crate::cdp::CdpPage::of(&driver)
+                    .fail(
+                        &paused,
+                        goodfetch_protocol::page::route::AbortReason::Aborted,
+                    )
+                    .await;
+                driver.close().await;
+                drop(in_browser);
+            });
         }
     }
 }
@@ -740,7 +855,11 @@ impl Drop for EnginePage {
     fn drop(&mut self) {
         if let Some(in_browser) = self.in_browser.take() {
             let driver = self.driver.clone();
+            let stop = self.document_continued;
             self.owner.spawn(async move {
+                if stop {
+                    crate::cdp::CdpPage::of(&driver).stop_subresources().await;
+                }
                 driver.close().await;
                 drop(in_browser);
             });
@@ -799,6 +918,23 @@ impl Sessions {
         run: &RunIdentity,
     ) -> Result<Option<DocumentRequest>, Unread> {
         DocumentRequest::of_browser(&self.pins, run).await
+    }
+
+    /// Whether a browser can be started for `run` without downloading a
+    /// missing build into the Browser cache (ADR 0048; issue 1638).
+    pub(crate) async fn browser_available(&self, run: &BrowserRun, context: &CallContext) -> bool {
+        let pins = Pins {
+            pinned_by: PinnedBy {
+                product: context.identity().product,
+                product_version: context.identity().product_version.clone(),
+            },
+            artifacts: self.pins.clone(),
+        };
+        crate::cdp::launch::is_installed(
+            &run.identity,
+            (&self.launcher, context.engine().home(), &pins),
+        )
+        .await
     }
 
     /// Opens a Session of the live Run `params` names, from its own source,
@@ -1233,11 +1369,12 @@ impl Sessions {
         // A pool Session's relay binds the position its pool gave it, which
         // its HTTP requests leave from too (ADR 0044's #682 note).
         let address_ordinal = opener.address_ordinal(position);
+        let local_cdp = opener.local_cdp().map(str::to_owned);
         let relay = open_relay(
             (run, &owner),
             own,
             proxy.as_ref(),
-            borrowed.is_some(),
+            borrowed.is_some() || local_cdp.is_some(),
             &pool,
             address_ordinal,
             context,
@@ -1260,15 +1397,18 @@ impl Sessions {
         } else {
             None
         };
-        let seat = open_seat(
-            &pool,
-            borrowed,
-            carried,
-            placement(run, own, fingerprint.as_ref(), gpc, source.profile()),
-            egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
-            emulation.clone(),
-            TaskStarter::clone(&owner),
-        );
+        let seat = match (borrowed, local_cdp) {
+            (None, Some(ws_url)) => pool.local_cdp_seat(ws_url, TaskStarter::clone(&owner)),
+            _ => open_seat(
+                &pool,
+                borrowed,
+                carried,
+                placement(run, own, fingerprint.as_ref(), gpc, source.profile()),
+                egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
+                emulation.clone(),
+                TaskStarter::clone(&owner),
+            ),
+        };
         if let Opener::Default = opener {
             self.record(
                 run,
@@ -1280,7 +1420,7 @@ impl Sessions {
             )
             .await?;
         }
-        let attributes = match (opener, borrowed.is_some()) {
+        let attributes = match (&opener, borrowed.is_some()) {
             (Opener::Default, false) => FRESH,
             (Opener::Default, true) => BORROWED,
             (Opener::Pool { .. }, false) => POOL,
@@ -1420,7 +1560,7 @@ impl Sessions {
         lease_holds(&value)?;
         let admission = match held.take() {
             Some(held) => held,
-            None => run.governor.share().admit(WorkKind::BrowserPage).await,
+            None => admit_browser_page(&run, &value, context.events()).await?,
         };
         // A Session closed while the page waited, or whose browser went
         // under it, raises what its table says now (#697, S8, S9).
@@ -1621,7 +1761,7 @@ impl Sessions {
         let settings = page_settings(&Map::new(), &run, context)?;
         let value = self.handler_pages.value(run.identity.id(), session);
         lease_holds(&value)?;
-        let admission = run.governor.share().admit(WorkKind::BrowserPage).await;
+        let admission = admit_browser_page(&run, &value, context.events()).await?;
         let (driver, in_browser) = match open.seat.attach_existing_page_on(browser, target_id).await
         {
             Ok(opened) => opened,
@@ -2120,10 +2260,6 @@ impl Sessions {
                 .entry(pooled.id.clone())
                 .or_default(),
         );
-        let opener = Opener::Pool {
-            address_ordinal: pooled.address_ordinal,
-            proxy_kind: pooled.proxy_kind,
-        };
         let position = *cell
             .get_or_try_init(|| {
                 self.open_held_with_settings(
@@ -2131,7 +2267,11 @@ impl Sessions {
                     &source,
                     (&identity, &emulation),
                     &own,
-                    opener,
+                    Opener::Pool {
+                        address_ordinal: pooled.address_ordinal,
+                        proxy_kind: pooled.proxy_kind,
+                        local_cdp: pooled.local_cdp.clone(),
+                    },
                     context,
                 )
             })
@@ -2451,6 +2591,7 @@ impl Sessions {
                 .with_progress(open.run.progress.clone(), open.run.identity.clock()),
             in_browser: Some(in_browser),
             owner: TaskStarter::clone(&open.owner),
+            document_continued: false,
         })
     }
 
@@ -3611,25 +3752,26 @@ async fn fingerprint_of(
     Ok(FingerprintPlan::of(plan, identity))
 }
 
-/// The signer of a Session of `run` that opens `identified` with the
-/// signing `plan`, none for one that does not sign: its key resolved now,
-/// once for the Session, from its Secret reference, so a rotated key is
-/// the next Session's, and its nonces drawn from the Run's `Entropy` (ADR
-/// 0045; #1551).
+/// Builds a [`RequestSigner`] for `run` from `plan`, resolving its Secret
+/// reference once for the Session (so a rotated key is the next Session's),
+/// validating its Ed25519 JWK and `identified.signature_agent`, and drawing
+/// nonces from the Run's `Entropy` (ADR 0045; issues 1551 and 2497).
 ///
 /// # Errors
 ///
-/// The Secret's error when its reference gives no value, and
-/// `setting_invalid` naming the setting, never its value, when the key
-/// cannot sign.
-async fn open_signing(
+/// The Secret provider's own error when the reference cannot be resolved, and
+/// `setting_invalid` naming the setting (never its value) when the key or
+/// agent cannot sign.
+///
+/// # Cancel safety
+///
+/// Dropping the future stops resolving the secret and leaves no Session state
+/// mutated.
+pub async fn open_signing_plan(
     run: &Arc<BrowserRun>,
-    plan: Option<&SigningPlan>,
+    plan: &SigningPlan,
     context: &CallContext,
-) -> Result<Option<Arc<RequestSigner>>, CallError> {
-    let Some(plan) = plan else {
-        return Ok(None);
-    };
+) -> Result<Arc<RequestSigner>, CallError> {
     let purpose = Purpose {
         placeholder: IDENTIFIED_SIGNING_KEY.name,
         domain: None,
@@ -3661,7 +3803,18 @@ async fn open_signing(
                 context,
             )
         })?;
-    Ok(Some(Arc::new(signer)))
+    Ok(Arc::new(signer))
+}
+
+async fn open_signing(
+    run: &Arc<BrowserRun>,
+    plan: Option<&SigningPlan>,
+    context: &CallContext,
+) -> Result<Option<Arc<RequestSigner>>, CallError> {
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
+    open_signing_plan(run, plan, context).await.map(Some)
 }
 
 /// The Borrowed browser a Session opens on from the source `named`: none

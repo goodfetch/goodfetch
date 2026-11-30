@@ -327,13 +327,15 @@ fn the_suite_runs_unchanged_against_collies_attached_engine_and_daemon(
 }
 
 /// The fetch suite's cases, in their order.
-const FETCH_CASES: [&str; 28] = [
+const FETCH_CASES: [&str; 30] = [
     "a-request-fetched-over-http-hands-its-handler-the-document-on-a-page",
     "a-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler",
+    "an-http2-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler",
     "a-body-its-connections-close-delimits-reaches-the-handler-whole",
     "a-request-the-site-never-processed-is-sent-once-more-and-counted-nowhere",
     "a-redirect-loop-fails-with-too-many-redirects-at-a-cost-of-fetch-redirect-max-and-one-requests",
     "each-redirect-status-sends-its-next-hop-with-the-method-and-body-fetch-specifies",
+    "an-authorization-header-is-dropped-across-origins-and-kept-on-the-same-origin",
     "a-3xx-fetch-does-not-follow-fails-with-response-not-ok-unless-crawl-handle-statuses-lists-it",
     "each-redirect-hop-goes-through-the-navigation-gate",
     "a-redirect-to-an-admitted-key-or-out-of-scope-ends-skipped",
@@ -382,7 +384,7 @@ const FETCH_CASES: [&str; 28] = [
 /// an entry whose body file was changed, and `cache.clear` of a partition
 /// or a domain deletes only what its filters keep.
 ///
-/// Covers: story:5-124, story:5-125, story:5-126, story:5-127, story:5-128, story:6-307, story:6-36, story:6-37, story:6-38, story:6-42, story:6-43, story:6-44
+/// Covers: story:5-124, story:5-125, story:5-126, story:5-127, story:5-128, story:5-139, story:6-307, story:6-36, story:6-37, story:6-38, story:6-42, story:6-43, story:6-44
 #[test]
 fn the_fetch_suite_is_proved_against_foxhounds_attached_engine() {
     let env = TestEnv::new();

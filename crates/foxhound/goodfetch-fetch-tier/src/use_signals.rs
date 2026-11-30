@@ -35,6 +35,8 @@ use tokio::sync::OnceCell;
 use crate::sync::AsyncMutex as Mutex;
 use url::Url;
 
+use crate::headers::Headers;
+
 /// The path of `TDMRep`'s well-known file on an origin.
 pub(crate) const TDMREP_FILE: &str = "/.well-known/tdmrep.json";
 
@@ -117,7 +119,13 @@ pub struct UseSignals {
 
 impl UseSignals {
     /// The signals `headers` carry; a value it cannot read says nothing.
-    pub fn of(headers: &[(String, String)]) -> Self {
+    pub fn of(headers: &Headers) -> Self {
+        Self::of_pairs(headers.as_pairs())
+    }
+
+    /// The signals raw `(name, value)` header pairs carry without allocating a
+    /// [`Headers`] list (Shared path `C4`; issue 1730).
+    pub fn of_pairs(headers: &[(String, String)]) -> Self {
         let mut signals = Self::default();
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("tdm-reservation") {

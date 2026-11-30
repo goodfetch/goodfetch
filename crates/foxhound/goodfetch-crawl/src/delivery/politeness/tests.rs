@@ -81,6 +81,7 @@ fn handled() -> Answer {
     Answer::Handled(CrawlRequestHandled {
         records: Vec::new(),
         skipped: None,
+        expected_records: None,
     })
 }
 

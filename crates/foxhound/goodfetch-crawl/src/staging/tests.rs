@@ -109,6 +109,7 @@ fn enqueue(
             method: &method,
             body: None,
             headers: None,
+            secret_headers: None,
             label: "page",
             payload: None,
             priority: 0,

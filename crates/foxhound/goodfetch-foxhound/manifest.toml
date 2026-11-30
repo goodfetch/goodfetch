@@ -607,6 +607,16 @@ form = "read"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "Seed"
+member = "secret_header"
+entry = "none"
+reason = "A Secret-placeholder request header a request seed is sent with, carried by `crawl.start`, with no round trip of its own."
+only = "TypeScript's `seed` takes it as its options' `secretHeaders`."
+words = ["secret", "header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Seed"
 member = "body"
 entry = "none"
 reason = "The body a request seed is sent with, carried by `crawl.start`, with no round trip of its own."
@@ -1536,6 +1546,16 @@ entry = "none"
 reason = "An extra request header an enqueued request is sent with, carried by `crawl_request.enqueue`, with no round trip of its own."
 only = "TypeScript's `enqueue` takes it as its options' `headers`."
 words = ["header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Enqueue"
+member = "secret_header"
+entry = "none"
+reason = "A Secret-placeholder request header an enqueued request is sent with, carried by `crawl_request.enqueue`, with no round trip of its own."
+only = "TypeScript's `enqueue` takes it as its options' `secretHeaders`."
+words = ["secret", "header"]
 form = "read"
 
 [[member]]
@@ -2686,6 +2706,16 @@ form = "read"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "blocking::Enqueue"
+member = "secret_header"
+entry = "none"
+reason = "A Secret-placeholder request header an enqueued request is sent with, carried by `crawl_request.enqueue`, with no round trip of its own."
+only = "TypeScript's `enqueue` takes it as its options' `secretHeaders`."
+words = ["secret", "header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Enqueue"
 member = "body"
 entry = "none"
 reason = "The body an enqueued request is sent with, carried by `crawl_request.enqueue`, with no round trip of its own."
@@ -3158,6 +3188,10 @@ reason = "Operator Sink operations (issues 1128, 1146 and 1149); CLI and SDK vie
 [[unreached]]
 entries = ["crawl_request.enqueue_links_by_clicking_elements"]
 reason = "Issue 1087 builds the engine operation; Foxhound's SDK surface adds `enqueue_links_by_clicking_elements` in area 11."
+
+[[unreached]]
+entries = ["crawl_request.kept_response", "crawl_request.kept_responses"]
+reason = "Issue 778 builds the engine operations; Foxhound's SDK surface adds `kept_response` and `kept_responses` in area 11 (issue 1476)."
 
 [[target]]
 crate = "goodfetch-collie-client"

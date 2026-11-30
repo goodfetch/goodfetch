@@ -1876,6 +1876,7 @@ fn pooled(name: &str) -> PooledSession {
         address_ordinal: None,
         proxy_kind: None,
         place: HeldPlace::default(),
+        local_cdp: None,
     }
 }
 
@@ -1923,6 +1924,7 @@ fn pool_pages(pages: &PoolPages) -> Contribution {
                         headers: None,
                         body: None,
                         bypass_cache: false,
+                        filter_lists_off: false,
                     };
                     let pooled = pooled(params["pooled"].as_str().unwrap_or(POOLED));
                     let (page_id, _) = pages.open(&run_id, &pooled, own, &context).await?;

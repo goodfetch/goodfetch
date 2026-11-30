@@ -1556,12 +1556,6 @@ fn an_operator_policy_loosened_cap_applies_to_a_new_crawl_only() {
 ///
 /// Covers: story:5-128, story:5-118, setting:fetch.tier
 #[rstest::rstest]
-/// Covers: error:capability_unavailable
-#[case::by_the_run(
-    json!({ "fetch": { "tier": "discovered_api" } }),
-    json!({}),
-    json!(["capability_unavailable", "fetch.tier", "discovered_api"])
-)]
 /// The light-browser tier is built, but only a Run that switches
 /// `fetch.light_browser` on takes it (ADR 0020).
 ///
@@ -1571,11 +1565,11 @@ fn an_operator_policy_loosened_cap_applies_to_a_new_crawl_only() {
     json!({}),
     json!(["capability_unavailable", "fetch.light_browser", "light_browser"])
 )]
-/// Covers: error:capability_unavailable
-#[case::by_a_label(
+/// Covers: error:capability_unavailable, setting:fetch.light_browser
+#[case::light_browser_by_a_label(
     json!({}),
-    json!({ "list": { "settings": { "fetch": { "tier": "discovered_api" } } } }),
-    json!(["capability_unavailable", "fetch.tier", "discovered_api"])
+    json!({ "list": { "settings": { "fetch": { "tier": "light_browser" } } } }),
+    json!(["capability_unavailable", "fetch.light_browser", "light_browser"])
 )]
 /// Covers: error:setting_not_applicable
 #[case::a_key_a_label_does_not_take(
@@ -1728,12 +1722,6 @@ fn a_crawl_setting_a_fetch_key_it_cannot_apply_is_refused_before_it_begins(
     json!({}),
     json!(["setting_not_applicable", "crawl.keep_url_fragment", null])
 )]
-/// Covers: setting:fetch.kept_responses.urls, error:capability_unavailable
-#[case::responses_kept_on_the_browser(
-    json!({}),
-    json!({ "api": { "settings": { "fetch": { "tier": "browser", "kept_responses": { "urls": ["**/api/*"] } } } } }),
-    json!(["capability_unavailable", "fetch.kept_responses.urls", "kept_responses"])
-)]
 fn a_label_whose_settings_can_never_be_served_is_refused_at_the_runs_start(
     #[case] settings: Value,
     #[case] labels: Value,
@@ -1741,6 +1729,51 @@ fn a_label_whose_settings_can_never_be_served_is_refused_at_the_runs_start(
 ) {
     a_crawl_forcing_a_fetch_tier_not_built_is_refused_with_capability_unavailable(
         settings, labels, expected,
+    );
+}
+
+/// `fetch.kept_responses.urls` accepts globs and regex matchers alongside
+/// `fetch.kept_responses.max_size` on the browser tier, and rejects an
+/// unsupported regex at `crawl.start` with `pattern_unsupported` (ADR 0110).
+///
+/// Covers: story:5-141, setting:fetch.kept_responses.urls, setting:fetch.kept_responses.max_size
+#[test]
+fn a_label_keeping_responses_on_the_browser_starts_and_rejects_unsupported_patterns() {
+    let env = TestEnv::new();
+    let engine = engine();
+    let (refused, _) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "seeds": [{ "url": "https://shop.test/", "label": "api" }],
+                        "labels": {
+                            "api": {
+                                "settings": {
+                                    "fetch": {
+                                        "tier": "browser",
+                                        "kept_responses": {
+                                            "urls": [{ "kind": "regex", "pattern": "a(?=b)" }],
+                                            "max_size": 1024
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+    let error = refused["error"].clone();
+    assert_eq!(
+        error["data"]["code"],
+        json!("pattern_unsupported"),
+        "{refused}"
     );
 }
 

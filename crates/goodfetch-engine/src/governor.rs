@@ -35,7 +35,7 @@ use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::governor::{
     CRITICAL, Concurrency, CpuReading, GovernorLevel, HOST_MEMORY, KindConcurrency,
     LAST_RESORT_AFTER, MEMORY_ALLOWANCE, MemoryReading, PRESSURE, SAMPLE_INTERVAL, SystemInfo,
-    WorkKind,
+    WaitingForAdmission, WorkKind,
 };
 use goodfetch_protocol::storage::StorageLevel;
 use tokio::sync::watch;
@@ -111,6 +111,36 @@ impl RunGovernor {
     /// sampled: what a Run's progress says of its concurrency.
     pub fn system_info(&self) -> Option<SystemInfo> {
         self.system_info.borrow().clone()
+    }
+
+    /// Waits until the governor has recorded its first sample, returning at
+    /// once if a sample is already available.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses nothing: callers can await it again.
+    pub async fn wait_for_first_sample(&self) {
+        if self.system_info.borrow().is_some() {
+            return;
+        }
+        let mut rx = self.system_info.clone();
+        let _ = rx.wait_for(Option::is_some).await;
+    }
+
+    /// Snapshot describing a call waiting on the Resource governor for `kind`
+    /// (ADR 0040, FQ107), combining live `(in_use, target)` with the latest
+    /// pressure sample when available.
+    #[must_use]
+    pub fn waiting_info(&self, kind: WorkKind) -> WaitingForAdmission {
+        let (in_use, target) = self.share.usage(kind);
+        let sample = self.system_info.borrow();
+        WaitingForAdmission {
+            work_kind: kind,
+            level: sample.as_ref().map(|info| info.level),
+            pressure_source: sample.as_ref().and_then(|info| info.pressure_source),
+            in_use,
+            target,
+        }
     }
 }
 

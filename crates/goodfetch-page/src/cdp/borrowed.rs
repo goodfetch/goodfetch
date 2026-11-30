@@ -155,6 +155,60 @@ pub(crate) async fn connect(
             &error.to_string(),
         )
     })?;
+    connect_ws((run, on), &address, socket).await
+}
+
+/// Opens a CDP connection over WebSocket to an engine-managed loopback
+/// server (`ws://127.0.0.1:<port>/`, such as `lightpanda serve`, issue 1653),
+/// reusing `goodfetch-cdp`'s `Connection` and the WebSocket bridge without
+/// launching a second CDP client.
+///
+/// # Errors
+///
+/// `browser_launch_failed` when `ws_url` is not a loopback `ws://` address,
+/// the server refuses the connection or the Run trace's CDP log cannot start.
+pub(crate) async fn connect_local(
+    (run, on): (&BrowserRun, &RunIdentity),
+    ws_url: &str,
+) -> Result<Connection, CallError> {
+    let parsed = Url::parse(ws_url)
+        .ok()
+        .filter(|parsed| parsed.scheme() == WEBSOCKET)
+        .ok_or_else(|| local_unreachable(ws_url, "not a local ws:// address"))?;
+    let ip: std::net::IpAddr = match parsed.host() {
+        Some(Host::Ipv4(ip)) if ip.is_loopback() => std::net::IpAddr::V4(ip),
+        Some(Host::Ipv6(ip)) if ip.is_loopback() => std::net::IpAddr::V6(ip),
+        _ => return Err(local_unreachable(ws_url, "not a loopback address")),
+    };
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let stream = TcpStream::connect((ip, port))
+        .await
+        .map_err(|error| local_unreachable(ws_url, &error.to_string()))?;
+    let (socket, _) =
+        tokio_tungstenite::client_async_with_config(ws_url, stream, Some(websocket_config()))
+            .await
+            .map_err(|error| local_unreachable(ws_url, &error.to_string()))?;
+    connect_ws((run, on), ws_url, socket).await
+}
+
+fn local_unreachable(address: &str, why: &str) -> CallError {
+    CallError::new(
+        &BROWSER_LAUNCH_FAILED,
+        format!("the local browser at {address} cannot be reached: {why}"),
+        &BrowserLaunchFailedDetails {
+            executable: address.to_owned(),
+            exit: None,
+        },
+    )
+}
+
+/// Bridges an already-upgraded CDP WebSocket `socket` onto a
+/// [`goodfetch_cdp::Connection`] owned by `on`.
+async fn connect_ws(
+    (run, on): (&BrowserRun, &RunIdentity),
+    address: &str,
+    socket: WebSocketStream<TcpStream>,
+) -> Result<Connection, CallError> {
     let log = super::command_log::command_log(run)
         .await
         .map_err(|error| {
@@ -162,7 +216,7 @@ pub(crate) async fn connect(
                 &BROWSER_LAUNCH_FAILED,
                 format!("the Run trace's CDP log cannot start: {error}"),
                 &BrowserLaunchFailedDetails {
-                    executable: address.clone(),
+                    executable: address.to_owned(),
                     exit: None,
                 },
             )
@@ -180,7 +234,7 @@ pub(crate) async fn connect(
     );
     on.spawn(async move {
         let ended = driver.run().await;
-        tracing::debug!(?ended, "a Borrowed browser's connection ended");
+        tracing::debug!(?ended, "a WebSocket CDP browser connection ended");
     });
     on.spawn(bridge(socket, bridge_end, on.owner().child_token()));
     Ok(connection)

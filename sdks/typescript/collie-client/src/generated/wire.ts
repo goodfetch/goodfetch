@@ -233,6 +233,7 @@ export type CollieWireType =
   | "RecordingSaveAsParams"
   | "RedoneReport"
   | "RequestFailure"
+  | "RequestSeed"
   | "ResourcesExhaustedDetails"
   | "ResponseBodyParams"
   | "ResponseOrigin"
@@ -295,6 +296,8 @@ export type CollieWireType =
   | "ScheduleTrigger"
   | "SchemaValidatorFailedDetails"
   | "SecretsResolveParams"
+  | "Seed"
+  | "SeedBatch"
   | "SessionCookiesParams"
   | "SessionCookiesResult"
   | "SessionLoginHandleParams"
@@ -338,6 +341,7 @@ export type CollieWireType =
   | "WaitForLoadStateParams"
   | "WaitForRequestFinishedParams"
   | "WaitForUrlParams"
+  | "WaitingForAdmission"
   | "WebError"
   | "WebSocketClosed"
   | "WebSocketFrame"
@@ -573,6 +577,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RecordingSaveAsParams": { fields: { "run_id": "runId" } },
     "RedoneReport": { fields: { "batch_writes": "batchWrites" } },
     "RequestFailure": { fields: { "error_text": "errorText" } },
+    "RequestSeed": { fields: { "secret_headers": "secretHeaders" } },
     "ResourcesExhaustedDetails": { fields: { "free_bytes": "freeBytes" } },
     "ResponseBodyParams": { fields: { "page_id": "pageId", "request_id": "requestId" } },
     "ResponseOrigin": { fields: { "fetched_at": ["fetchedAt", "time"], "recorded_at": ["recordedAt", "time"], "run_id": "runId" } },
@@ -635,6 +640,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ScheduleTrigger": { type: "EveryTrigger" },
     "SchemaValidatorFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_type": "exceptionType" } },
     "SecretsResolveParams": { fields: { "run_id": "runId" } },
+    "Seed": { type: "RequestSeed" },
+    "SeedBatch": { fields: { "seeds": ["seeds", { items: { type: "Seed" } }] } },
     "SessionCookiesParams": { fields: { "session_id": "sessionId" } },
     "SessionCookiesResult": { fields: { "cookies": ["cookies", { items: { type: "Cookie" } }] } },
     "SessionLoginHandleParams": { fields: { "page_id": "pageId", "session_id": "sessionId" } },
@@ -678,6 +685,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "WaitForLoadStateParams": { fields: { "page_id": "pageId" } },
     "WaitForRequestFinishedParams": { fields: { "page_id": "pageId" } },
     "WaitForUrlParams": { fields: { "page_id": "pageId", "wait_until": "waitUntil" } },
+    "WaitingForAdmission": { fields: { "in_use": "inUse", "pressure_source": "pressureSource", "work_kind": "workKind" } },
     "WebError": { fields: { "page_id": "pageId" } },
     "WebSocketClosed": { fields: { "page_id": "pageId", "web_socket_id": "webSocketId" } },
     "WebSocketFrame": { fields: { "page_id": "pageId", "web_socket_id": "webSocketId" } },
@@ -881,6 +889,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "cdp_session.event": { type: "CdpSessionEvent" },
     "engine.system_info": { type: "SystemInfo" },
     "events.resync": { type: "Resync" },
+    "governor.waiting_for_admission": { type: "WaitingForAdmission" },
     "group.lead_reachability_changed": { type: "GroupLeadReachabilityChanged" },
     "needs_you.changed": { type: "NeedsYouChange" },
     "page.close": { type: "PageFired" },

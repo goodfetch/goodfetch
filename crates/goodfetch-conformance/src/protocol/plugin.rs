@@ -17,6 +17,8 @@
 //! not declare is never reached, nor is any case once the Plugin closed the
 //! Connection, which leaves their capabilities `unproved`.
 
+use std::path::PathBuf;
+
 use goodfetch_protocol::case_log::CaseLogEntry;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::plugin::{
@@ -36,7 +38,7 @@ use super::connection::{Connection, Gone};
 use super::target::{PluginTarget, StartError, Started};
 use crate::case_list::{CaseList, DeclaredCapability};
 use crate::host::{RUNTIME, platform};
-use crate::proving_ground::{ProvingGround, ProvingGroundError};
+use crate::proving_ground::{HarnessAnswer, HarnessCall, ProvingGround, ProvingGroundError};
 use crate::writer::{WriteError, write_document};
 
 mod extract;
@@ -332,7 +334,14 @@ pub fn run_plugin_suite(
 ) -> Result<ConformanceDocument, PluginSuiteError> {
     let task_list = proving_ground.task_list()?;
     let (launch_target, _temp_ca) = if suite.kind == fetch::KIND {
-        let ca = proving_ground.certificate_authority()?;
+        let HarnessAnswer::CertificateAuthority(ca) =
+            proving_ground.harness(HarnessCall::CertificateAuthority)?
+        else {
+            unreachable!("invariant: CertificateAuthority answers CertificateAuthority");
+        };
+        let HarnessAnswer::Address(address) = proving_ground.harness(HarnessCall::Address)? else {
+            unreachable!("invariant: Address answers Address");
+        };
         let temp_ca = TempCaFile::write(&ca).map_err(|source| {
             PluginSuiteError::Start(StartError::Spawn {
                 executable: target.executable.clone(),
@@ -344,7 +353,7 @@ pub fn run_plugin_suite(
         target
             .environment
             .entry("GOODFETCH_PROVING_GROUND_ADDRESS".to_owned())
-            .or_insert_with(|| proving_ground.address().to_owned());
+            .or_insert(address);
         target
             .environment
             .entry("GOODFETCH_PROVING_GROUND_CA_FILE".to_owned())

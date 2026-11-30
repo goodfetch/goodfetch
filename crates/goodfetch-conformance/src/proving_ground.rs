@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 /// A protocol-suite harness operation against a running Proving ground.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HarnessCall<'a> {
+    /// Returns the `host:port` address the Proving ground serves on.
+    Address,
     /// Reads the address parts and optional network fixtures needed to set up
     /// a [`Site`](crate::protocol::cases::Site).
     Bootstrap,
@@ -66,6 +68,8 @@ pub(crate) struct SiteBootstrap {
 
 /// The Proving ground's answer to a [`HarnessCall`].
 pub(crate) enum HarnessAnswer {
+    /// Answer to [`HarnessCall::Address`].
+    Address(String),
     /// Answer to [`HarnessCall::Bootstrap`].
     Bootstrap(SiteBootstrap),
     /// Answer to [`HarnessCall::Observations`].
@@ -245,6 +249,7 @@ impl ProvingGround {
         call: HarnessCall<'_>,
     ) -> Result<HarnessAnswer, ProvingGroundError> {
         match call {
+            HarnessCall::Address => Ok(HarnessAnswer::Address(self.address.clone())),
             HarnessCall::Bootstrap => {
                 let url = self.url("/network-fixtures");
                 let fixtures = match Self::answer(&url, self.agent.get(&url).call()) {

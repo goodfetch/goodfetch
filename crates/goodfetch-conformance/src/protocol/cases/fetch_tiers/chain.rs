@@ -891,7 +891,7 @@ pub(super) fn redirect_authorization(
     let major = home.and_then(|home| walls::major_of(home, first));
     let authority = checks.needs(
         "the Proving ground serves its certificate authority",
-        site.proving_ground.certificate_authority(),
+        site.certificate_authority(),
     );
     let (Some(major), Some(authority)) = (major, authority) else {
         checks.check(
@@ -942,7 +942,7 @@ fn auth_redirect_settings(connection: &Connection, site: &Site) -> Value {
                 }
             }
         }),
-        connection.acts_for_model(),
+        connection,
     );
     if let Some(addr) = settings["network"]["resolve"][HOST].clone().as_array() {
         settings["network"]["resolve"][OTHER_HOST] = Value::Array(addr.clone());

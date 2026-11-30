@@ -204,6 +204,12 @@ struct LightCallState {
     stored_body: Option<BodyHandle>,
 }
 
+/// Snapshot of a browser page's non-document and kept-response state.
+struct BrowserPageState {
+    not_document: Option<reading::NotDocument>,
+    kept_responses: Option<(crate::kept_responses::KeptResponses, Arc<BrowserRun>)>,
+}
+
 impl Served {
     /// The served page `page_id`, while it is open.
     fn served_page(&self, page_id: &PageId) -> Option<Arc<ServedPage>> {
@@ -342,16 +348,13 @@ impl Served {
 
     /// The non-document response and kept responses held for the browser page
     /// `page_id`, if any.
-    fn browser_page_state(
-        &self,
-        page_id: &PageId,
-    ) -> Option<(
-        Option<reading::NotDocument>,
-        Option<(crate::kept_responses::KeptResponses, Arc<BrowserRun>)>,
-    )> {
+    fn browser_page_state(&self, page_id: &PageId) -> Option<BrowserPageState> {
         let pages = lock(&self.pages);
         let read = pages.browser.get(page_id)?;
-        Some((read.not_document.clone(), read.kept_responses.clone()))
+        Some(BrowserPageState {
+            not_document: read.not_document.clone(),
+            kept_responses: read.kept_responses.clone(),
+        })
     }
 
     /// Snapshot of the live `light_browser` page `page_id` for call dispatch,

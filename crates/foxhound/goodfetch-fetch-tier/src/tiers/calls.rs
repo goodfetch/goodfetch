@@ -312,8 +312,8 @@ pub(super) fn on_browser(
     operation: &'static str,
     params: ReadParams<'_>,
 ) -> Option<Served> {
-    let (held, kept) = tiers.browser_page_state(page_id)?;
-    if let Some(held) = held {
+    let state = tiers.browser_page_state(page_id)?;
+    if let Some(held) = state.not_document {
         if Row::of(operation).is_some_and(Row::reads_document) {
             return Some(ready(Err(not_document(&held.content_type, operation))));
         }
@@ -333,7 +333,7 @@ pub(super) fn on_browser(
         }
     }
     if operation == RESPONSE_BODY.name
-        && let Some((kept, run)) = kept
+        && let Some((kept, run)) = state.kept_responses
         && let Some(asked) = read::<ResponseBodyParams>(params)
         && let Some(body) = kept.body(&asked.request_id, &run)
     {

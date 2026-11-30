@@ -178,6 +178,7 @@ use crate::politeness::{
     OnStorageFailures, OnStoreDegraded, PolitenessOptions, PolitenessTables, RunPoliteness,
     RunPolitenessParts, SharedPoliteness, SharedPolitenessParts, StoreDegradedStatus,
 };
+use crate::response_cache::ResponseCache;
 use crate::robots_txt::OwnCopies;
 use crate::run_files::{self, KeepError, KeptExport, RunFiles};
 use crate::run_identity::{self, RunIdentity, StopAsker};
@@ -513,6 +514,9 @@ pub struct Resume {
     /// so its kind's [`Driving::reopen_check`] is not run: a start's
     /// resume, or `run.retry_failed` after one.
     pub redeclared: bool,
+    /// Whether the resumed Run outlives the Connection that resumed it
+    /// (ADR 0102): its start checked that nothing in the program serves it.
+    pub detached: bool,
     /// Third-party Plugins whose changed digest this resume accepts (ADR 0033).
     pub accept_plugin_change: Vec<String>,
     /// Who asked to accept any third-party Plugin digest change on resume,
@@ -4310,6 +4314,9 @@ struct Erasing {
     install: Option<Arc<InstallDatabase>>,
     /// The Run index, as this engine opened it.
     index: RunIndex,
+    /// The Response cache, whose entries for the discarded Run are cleared
+    /// before `Discarded` releases the Run ID (ADRs 0001 and 0046).
+    response_cache: ResponseCache,
 }
 
 /// Why the run file a crash left at `off` of the Run `run_id` was not
@@ -4375,8 +4382,10 @@ struct Erased {
 }
 
 impl Erasing {
-    /// Erases the Run `run_id` in `folder` (ADRs 0001 and 0036): its state
-    /// under its writer lock, then its Run index row, marked *erased*.
+    /// Erases the Run `run_id` in `folder` (ADRs 0001, 0036 and 0046): its
+    /// state under its writer lock, then its Run index row (marked *erased*),
+    /// and finally its Response cache entries via
+    /// [`ResponseCache::forget_run`].
     async fn erase(mut self, run_id: RunId, folder: PathBuf) -> Erased {
         let discarding = discard::Discarding {
             owner: &self.owner,
@@ -4422,7 +4431,16 @@ impl Erasing {
             Ok(false) if discarded == discard::Discarded::Absent => {
                 Err(RunError::NotFound(run_id.clone()))
             }
-            Ok(_) => Ok(()),
+            Ok(_) => self
+                .response_cache
+                .forget_run(&run_id)
+                .await
+                .map_err(|error| RunError::Internal {
+                    run_id: run_id.clone(),
+                    message: format!(
+                        "the Run `{run_id}` was discarded, but the Response cache keeps what it fetched: {error}; `cache clear --run-id {run_id}` deletes it"
+                    ),
+                }),
             Err(error) => Err(error),
         };
         Erased {
@@ -5545,6 +5563,7 @@ impl Registry {
             vfs: self.setup.run_state.vfs.clone(),
             install: self.setup.install.clone(),
             index: self.setup.engine.run_index().clone(),
+            response_cache: self.setup.engine.response_cache().clone(),
         };
         let registry = self.runs.clone();
         self.for_one_run.spawn(async move {

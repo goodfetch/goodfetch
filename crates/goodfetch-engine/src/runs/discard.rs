@@ -10,21 +10,25 @@
 //!
 //! The Run's Run index row is the registry's to mark erased. A Profile
 //! directory a Run uses in place and a Borrowed browser are outside the run
-//! folder, the person's own, and never touched (ADR 0056). No Response
-//! cache, compiled Clean-up rules or `filter_lists.extra` list is kept
-//! outside a run folder yet (ADRs 0046 and 0047): the ticket that keeps one
-//! deletes the discarded Run's entries here.
+//! folder, the person's own, and never touched (ADR 0056). The Run's
+//! Response cache entries are cleared via [`ResponseCache::forget_run`] (in
+//! [`discard_unclean`] and the registry's erase path, ADRs 0001 and 0046).
+//! No compiled Clean-up rules or `filter_lists.extra` list is kept outside a
+//! run folder yet (ADR 0047): the ticket that keeps one deletes the
+//! discarded Run's entries here.
 
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use goodfetch_protocol::run::RunId;
 use rusqlite::{Connection, OptionalExtension as _};
 
 use super::RUN_FILE;
 use super::writer::{LOCK_FILE, retried, try_lock};
 use crate::clock::Clock;
 use crate::entropy::Entropy;
+use crate::response_cache::ResponseCache;
 use crate::run_state::install::InstallDatabase;
 use crate::run_state::{Durability, RunStateError, sqlite_error};
 use crate::sqlite_store::{self, Access, File};
@@ -132,11 +136,12 @@ pub(super) async fn discard(
 /// Answers whether it discarded it.
 pub(super) async fn discard_unclean(
     discarding: Discarding<'_>,
-    run_id: &str,
+    run_id: &RunId,
     folder: &Path,
     vfs: Option<&str>,
     install: Option<&Arc<InstallDatabase>>,
     durability: Durability,
+    response_cache: &ResponseCache,
 ) -> Result<bool, DiscardError> {
     let Discarding {
         owner,
@@ -160,8 +165,16 @@ pub(super) async fn discard_unclean(
     if !checked(file.clone(), vfs.map(str::to_owned)).await? {
         return Ok(false);
     }
+    // No data from a discarded Run survives in the Response cache (ADR 0001).
+    // Clear it after confirming unclean state under the writer lock and before
+    // removing `run.sqlite` so a cache failure stays retryable on the next
+    // start without touching a live Run.
+    response_cache
+        .forget_run(run_id)
+        .await
+        .map_err(|error| DiscardError::Io(error.to_string()))?;
     let (id, at, opened_with, held) = (
-        run_id.to_owned(),
+        run_id.as_str().to_owned(),
         folder.to_owned(),
         vfs.map(str::to_owned),
         install.cloned(),

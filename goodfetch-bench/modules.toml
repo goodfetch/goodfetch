@@ -1,5 +1,18 @@
 # Which of goodfetch-bench's top-level modules may import which (ADR 0126).
 [modules]
+ablation = [
+    "backend",
+    "bricks",
+    "gate",
+    "identity",
+    "lock",
+    "platform",
+    "proving_ground",
+    "schema",
+    "telemetry",
+    "types",
+    "valgrind",
+]
 backend = ["identity", "types"]
 bricks = ["schema", "telemetry", "workloads"]
 extraction = ["platform", "proving_ground", "schema", "telemetry"]

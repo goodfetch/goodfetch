@@ -6,6 +6,7 @@
 //! [`backend::HostBackend`] with explicit capability disclosure and fail-closed
 //! error semantics.
 
+pub mod ablation;
 pub mod backend;
 pub mod bricks;
 pub mod extraction;
@@ -23,6 +24,12 @@ pub mod types;
 pub mod valgrind;
 pub mod workloads;
 
+pub use ablation::{
+    ABLATION_REPORT_SCHEMA_VERSION, AblationDryRunRow, AblationMetrics, AblationProduct,
+    AblationReport, AblationRequest, AblationRowKind, AblationRowResult, AblationRowStatus,
+    AblationWorkerOutput, CostModel, InteractionOverhead, MarginalDelta, SettingDiff, run_ablation,
+    run_ablation_with_backend, run_ablation_worker,
+};
 pub use backend::{HostBackend, IdentityContext};
 pub use bricks::{BrickRunOptions, BrickSpec, all_bricks, resolve_target};
 pub use extraction::{

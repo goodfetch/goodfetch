@@ -32,6 +32,7 @@ goodfetch-encoding.workspace = true
 goodfetch-engine.workspace = true
 goodfetch-extractor.workspace = true
 goodfetch-fetch-tier.workspace = true
+goodfetch-foxhound.workspace = true
 goodfetch-frontier.workspace = true
 goodfetch-mcp.workspace = true
 goodfetch-page.workspace = true

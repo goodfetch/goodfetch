@@ -15,6 +15,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use goodfetch_bench::ablation::foxhound::run_foxhound_sidecar;
+use goodfetch_bench::ablation::{
+    AblationProduct, AblationRequest, run_ablation, run_ablation_worker,
+};
 use goodfetch_bench::bricks::{BrickRunOptions, all_bricks, resolve_target};
 use goodfetch_bench::extraction::{
     DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, ExtractionRequest, run_extraction,
@@ -52,9 +56,17 @@ enum Command {
     /// Run coordinated-omission-free open-loop latency benchmarks with merged `HdrHistograms` (Layer 2).
     #[command(name = "open-loop")]
     OpenLoop(OpenLoopArgs),
+    /// Run Layer 2 feature-by-feature ablation over Foxhound or Collie minimal cores.
+    Ablation(AblationArgs),
     /// Internal isolated worker process spawned by `HostBackend` / Valgrind / `samply`.
     #[command(name = "__worker", hide = true)]
     Worker(WorkerArgs),
+    /// Internal isolated Layer 2 ablation worker subprocess.
+    #[command(name = "__ablation-worker", hide = true)]
+    AblationWorker(AblationWorkerArgs),
+    /// Internal attached JSON-RPC sidecar process for `+attached_ipc` ablation.
+    #[command(name = "__ablation-sidecar", hide = true)]
+    AblationSidecar(AblationSidecarArgs),
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -211,6 +223,90 @@ struct OpenLoopArgs {
 }
 
 #[derive(Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flag struct exposes independent boolean CLI switches"
+)]
+struct AblationArgs {
+    /// Product to ablate (`foxhound` or `collie`).
+    #[arg(long, value_enum)]
+    product: AblationProduct,
+    /// Optional single-feature toggle to target (runs `core` + that toggle).
+    #[arg(long)]
+    feature: Option<String>,
+    /// Measurement mode (`wall`, `counted`, or `both`).
+    #[arg(long, value_enum, default_value_t = MeasurementMode::Wall)]
+    mode: MeasurementMode,
+    /// Verify resolved settings and single-feature diffs without executing workloads.
+    #[arg(long)]
+    dry_run: bool,
+    /// Opt into `dev-isolated` execution class (`publishable = false`).
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Allow `dev-isolated` wall runs to emit an `invalidated_host` artifact on quiet-host breach.
+    #[arg(long)]
+    allow_invalidated_artifact: bool,
+    /// OS page-cache conditioning mode (`cold`, `warm`, or `unchanged`).
+    #[arg(long, value_enum, default_value_t = CliPageCache::Unchanged)]
+    page_cache: CliPageCache,
+    /// Fail closed with `unsupported_on_os("valgrind")` if Valgrind is unavailable.
+    #[arg(long)]
+    require_valgrind: bool,
+    /// Skip Valgrind Callgrind/DHAT on counted runs.
+    #[arg(long)]
+    skip_valgrind: bool,
+    /// Base page count `N1` for Foxhound crawls (`N2 = 2 * N1` for 2-point marginal `ΔIr`).
+    #[arg(long, default_value_t = 10)]
+    pages: u64,
+    /// Deterministic Proving ground seed.
+    #[arg(long, default_value_t = 4170)]
+    seed: u64,
+    /// Explicit comma-separated quiet-share cores for `dev-isolated` wall runs.
+    #[arg(long, value_delimiter = ',')]
+    quiet_cores: Vec<u32>,
+    /// Override exclusive host lock file path.
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
+    /// Optional explicit path to `goodfetch-proving-ground` binary.
+    #[arg(long)]
+    proving_ground_bin: Option<PathBuf>,
+    /// Optional address of an already running `goodfetch-proving-ground` server.
+    #[arg(long)]
+    proving_ground_addr: Option<SocketAddr>,
+    /// Override `valgrind` executable path.
+    #[arg(long, hide = true)]
+    valgrind_bin: Option<PathBuf>,
+    /// Linux container image for transparent off-Linux Valgrind routing.
+    #[arg(long)]
+    valgrind_container_image: Option<String>,
+    /// Write the structured JSON ablation report to this path.
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct AblationWorkerArgs {
+    #[arg(long, value_enum)]
+    product: AblationProduct,
+    #[arg(long)]
+    row: String,
+    #[arg(long)]
+    proving_ground_addr: SocketAddr,
+    #[arg(long, default_value_t = 10)]
+    pages: u64,
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct AblationSidecarArgs {
+    #[arg(long, value_enum)]
+    product: AblationProduct,
+    #[arg(long)]
+    home: PathBuf,
+}
+
+#[derive(Args)]
 struct WorkerArgs {
     /// Full `<family>/<case>` brick identifier.
     #[arg(long)]
@@ -232,7 +328,121 @@ fn main() -> ExitCode {
         Command::Micro(args) => run_micro_cli(args),
         Command::Extraction(args) => run_extraction_cli(args),
         Command::OpenLoop(args) => run_open_loop_cli(args),
+        Command::Ablation(args) => run_ablation_cli(args),
         Command::Worker(args) => run_worker_cli(&args),
+        Command::AblationWorker(args) => run_ablation_worker_cli(&args),
+        Command::AblationSidecar(args) => run_ablation_sidecar_cli(&args),
+    }
+}
+
+fn run_ablation_cli(args: AblationArgs) -> ExitCode {
+    let valgrind_policy = match (args.require_valgrind, args.skip_valgrind) {
+        (true, true) => {
+            eprintln!("error: `--require-valgrind` cannot be combined with `--skip-valgrind`");
+            return ExitCode::from(2);
+        }
+        (true, false) => ValgrindPolicy::Require,
+        (false, true) => ValgrindPolicy::Skip,
+        (false, false) => ValgrindPolicy::Auto,
+    };
+    let reproduction_command = std::env::args().collect::<Vec<_>>().join(" ");
+    let request = AblationRequest {
+        product: args.product,
+        feature: args.feature,
+        mode: args.mode,
+        dry_run: args.dry_run,
+        allow_dev_slot: args.allow_dev_slot,
+        allow_invalidated_artifact: args.allow_invalidated_artifact,
+        page_cache: args.page_cache.into(),
+        valgrind_policy,
+        pages: args.pages,
+        seed: args.seed,
+        quiet_cores: args.quiet_cores,
+        lock_path: args.lock_path,
+        proving_ground_bin: args.proving_ground_bin,
+        proving_ground_addr: args.proving_ground_addr,
+        valgrind_bin: args.valgrind_bin,
+        valgrind_container_image: args.valgrind_container_image,
+        json_out: args.json,
+        reproduction_command,
+    };
+
+    match run_ablation(&request) {
+        Ok(report) => {
+            if request.json_out.is_none() {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("error: failed to serialize ablation report: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print!("{}", report.format_markdown_table());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_ablation_worker_cli(args: &AblationWorkerArgs) -> ExitCode {
+    let current_exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            eprintln!("error: resolving current exe: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let output = match run_ablation_worker(
+        args.product,
+        &args.row,
+        args.proving_ground_addr,
+        args.pages,
+        &current_exe,
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(out_path) = args.out.as_deref() {
+        match serde_json::to_string(&output) {
+            Ok(json) => {
+                if let Err(err) = std::fs::write(out_path, json) {
+                    eprintln!(
+                        "error: writing ablation worker output `{}`: {err}",
+                        out_path.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(err) => {
+                eprintln!("error: serializing ablation worker output: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_ablation_sidecar_cli(args: &AblationSidecarArgs) -> ExitCode {
+    let res = match args.product {
+        AblationProduct::Foxhound => run_foxhound_sidecar(&args.home),
+        AblationProduct::Collie => Err(goodfetch_bench::schema::MicroError::InvalidArgument(
+            "Collie sidecar is not used for ablation".to_owned(),
+        )),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

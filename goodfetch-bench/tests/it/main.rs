@@ -5,6 +5,7 @@
     reason = "integration tests spawn the goodfetch-bench CLI and read emitted JSON artifacts synchronously"
 )]
 
+mod ablation;
 mod browser_cdp;
 mod core;
 mod extraction;

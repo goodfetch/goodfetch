@@ -2817,6 +2817,7 @@ dependencies = [
  "goodfetch-engine",
  "goodfetch-extractor",
  "goodfetch-fetch-tier",
+ "goodfetch-foxhound",
  "goodfetch-frontier",
  "goodfetch-mcp",
  "goodfetch-page",

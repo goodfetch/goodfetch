@@ -19,6 +19,7 @@ mod j047;
 mod j048;
 mod j051;
 mod j052;
+mod j052_steps;
 mod j053;
 mod j058;
 mod j059;

@@ -24,7 +24,7 @@ mod charset;
 // The tests of the pure modules a benchmark compiles in through `#[path]`
 // sit beside them, declared here, so the benchmark builds without them.
 #[cfg(test)]
-#[path = "charset/tests.rs"]
+#[path = "charset/tests/mod.rs"]
 mod charset_tests;
 mod choice;
 mod content_types;

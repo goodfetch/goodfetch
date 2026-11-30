@@ -59,9 +59,6 @@ reason = "It judges the shards' results, runs the exercise audit over their reco
 job = "pull-request.yml#size-estimate"
 reason = "It builds both Products' ci executables on Linux x64 to estimate sizes against main's saved report and updates one non-blocking pull-request comment via GitHub API, running none of the product's tests (issue 204)."
 
-[[deny]]
-job = "update-screenshots.yml#update"
-
 # The Release suite's cells (ADR 0108). The hosted Linux cells deny in a
 # network namespace, the Windows cell with firewall rules on the product's
 # programs, and the visual job in the hosted tier's container, whose network
@@ -114,68 +111,6 @@ job = "pull-request.yml#ci-image"
 reason = "It builds the hosted tier's CI image from the tree's Containerfile, whose steps download its tools, and saves it into the Actions cache on `main` (#3480); it runs none of the product."
 
 [[outside]]
-job = "lab.yml#lab"
-reason = "It runs the frozen R&D lab under rnd/, which is no Product."
-
-[[outside]]
-job = "cache-warming.yml#warm"
-reason = "It fetches and builds the tier's targets without running them."
-
-# Test health (ADR 0064): the jobs that run tests deny; those that read and
-# write the results store, GitHub's interface and the ceiling run none of the
-# product.
-[[deny]]
-job = "test-health.yml#quarantined"
-
-[[deny]]
-job = "test-health.yml#constrained"
-
-[[outside]]
-job = "test-health.yml#report"
-reason = "It scans the results store, keeps the flaky-test and live-check issues, checks the performance figures for drift and builds the Allure report; it runs none of the product (ADRs 0064 and 0071)."
-
-[[outside]]
-job = "test-health.yml#budget"
-reason = "It counts the month's minutes from the results store; it runs none of the product."
-
-# The coverage job (ADR 0072): its tests run the instrumented product under
-# the deny; `budget` only counts the month's minutes, and `compare` only reads
-# the reports and keeps its issue.
-[[deny]]
-job = "coverage.yml#coverage"
-
-[[outside]]
-job = "coverage.yml#compare"
-reason = "It compares the job's reports with the Quality register and opens its issue through GitHub's API (ADR 0072); it runs none of the product."
-
-[[outside]]
-job = "coverage.yml#budget"
-reason = "It counts the month's minutes from the results store; it runs none of the product."
-
-[[deny]]
-job = "diagnostic.yml#rerun"
-
-[[outside]]
-job = "diagnostic.yml#rerun-macos-arm64"
-reason = "It runs a failed macOS arm64 cell's tests again as that cell runs them: outside the deny (ADR 0043's amendment of 2026-11-22)."
-
-[[outside]]
-job = "diagnostic.yml#rerun-macos-x64"
-reason = "As rerun-macos-arm64, for a failed macOS x64 cell on an Intel runner (ADR 0043's amendment of 2026-11-22)."
-
-[[outside]]
-job = "diagnostic.yml#select"
-reason = "It reads the failed run's JUnit files and the results store to choose the tests to run again; it runs none of the product."
-
-[[outside]]
-job = "results.yml#ingest"
-reason = "The ingest copies JUnit files into the results store and runs none of the product (ADR 0064)."
-
-[[outside]]
-job = "results.yml#daily"
-reason = "The daily ingest copies JUnit files into the results store and runs none of the product (ADRs 0064 and 0135)."
-
-[[outside]]
 job = "release-suite.yml#plan"
 reason = "It reads and writes the Release runs' records through GitHub's API to choose the cells, and runs none of the product."
 
@@ -192,26 +127,8 @@ job = "release-suite.yml#ci-image"
 reason = "It builds the hosted tier's CI image from the tree's Containerfile, whose steps download its tools, and saves it into the Actions cache on `main` (#3480); it runs none of the product."
 
 [[outside]]
-job = "watchlist.yml#watchlist"
-reason = "It reads the vendor names of the two public watchlists, webappanalyzer and Scrapfly's Antibot-Detector, and opens issues through GitHub's API; it runs none of the product (ADRs 0035 and 0043)."
-
-[[outside]]
 job = "codeql.yml#analyze"
 reason = "CodeQL reads the sources without building them (`build-mode: none`) and runs none of the product (ADR 0067); it is skipped while the repository is private."
-
-[[outside]]
-job = "proving-ground-online.yml#deploy"
-reason = "It builds the Proving ground at a release tag and ships it, with Anubis and cloudflared, to the online copy's host over SSH and BotID's page to Vercel (#168, ADR 0032); it runs none of the product."
-
-# The docs site (ADRs 0030 and 0068): its build runs xtask's render and
-# Docusaurus, none of the product.
-[[outside]]
-job = "docs.yml#deploy"
-reason = "It builds the docs site, deploys it to Vercel and runs the Live check docs-deploy-smoke through goodfetch.dev/docs; it runs none of the product."
-
-[[outside]]
-job = "docs.yml#external-links"
-reason = "It builds the docs site and runs the Live check docs-external-links, which reaches every site the docs link to; it runs none of the product."
 
 # The nightly tier (ADRs 0061 and 0064). The Release suite's rerun is its own
 # release-suite.yml run; this job only dispatches and watches it.
@@ -260,15 +177,6 @@ endpoints = []
 
 [[named]]
 job = "live.yml#provider"
-exception = "model"
-endpoints = ["ai-gateway.vercel.sh:443"]
-
-[[outside]]
-job = "record-models.yml#gate"
-reason = "Runs bench's live-gate check on repository variable and worst-case USD from committed bench/live-ai-caps.json; makes zero network calls and runs none of the product (ADR 0065, #415)."
-
-[[named]]
-job = "record-models.yml#record"
 exception = "model"
 endpoints = ["ai-gateway.vercel.sh:443"]
 

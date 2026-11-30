@@ -33,6 +33,7 @@ pub mod notifications;
 pub mod outcomes;
 pub mod progress;
 pub mod provenance;
+pub mod record;
 pub mod rejections;
 pub mod report;
 pub mod search;

@@ -38,7 +38,6 @@ use crate::catalog::{
     ProtocolVersion, Reach, Setting, SharedType, SharedTypeValue, Stability, StreamInput,
     ValueKind, ValueShape, schema_of,
 };
-use crate::foxhound::crawl::Seed;
 use crate::jsonrpc::RequestId;
 use crate::open_value::UnknownValue;
 use crate::page::PageId;
@@ -429,6 +428,210 @@ pub struct SeedAttempt {
     /// The attempt's lease epoch, as `crawl_request.handle` gave it.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub lease_epoch: u64,
+}
+
+/// What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
+/// syndication seed, which seeds the entries of an RSS or Atom feed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Seed {
+    /// One request.
+    Request(RequestSeed),
+    /// The entries of a sitemap, or of the sitemaps a site's robots.txt
+    /// names.
+    Sitemap(SitemapSeed),
+    /// The entries of an RSS 2.0, RSS 1.0 or Atom 1.0 syndication feed
+    /// (ADR 0139).
+    Syndication(SyndicationSeed),
+}
+
+/// A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
+/// RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
+/// running, through the domain policy, Politeness and robots.txt, running no
+/// handler; each entry's link is checked as an enqueue is, at depth 0, with
+/// the Label of the first rule whose pattern matches its URL and no Payload,
+/// and one no rule matches is not added, with `no_rule`, while one outside the
+/// scope is not added, with `out_of_scope`. The seed widens the crawl's scope
+/// by the host of the URL it names. In a batch crawl it is read once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SyndicationSeed {
+    /// The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub syndication: String,
+    /// The rules that give each entry its Label, in order: the first whose
+    /// pattern matches the entry's URL wins.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub rules: Vec<SitemapRule>,
+}
+
+/// A sitemap seed (ADRs 0093 and 0120; CO-10): `sitemap` names a sitemap,
+/// or a site's robots.txt (its path `/robots.txt`), whose `Sitemap:` lines
+/// are read. The engine reads it, and every sitemap index it nests, once
+/// the Run is running, through the domain policy, Politeness and robots.txt,
+/// running no handler; each entry is checked as an enqueue is, at depth 0,
+/// with the Label of the first rule whose pattern matches its URL and no
+/// Payload, and one no rule matches is not added, with `no_rule`. The seed
+/// widens the crawl's scope by the host of the URL it names, and an entry
+/// outside the scope is not added, with `out_of_scope`, so a robots.txt
+/// seed admits its own host's entries from a sitemap on another host it
+/// names, and no other host's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SitemapSeed {
+    /// The URL of the sitemap, or of the site's robots.txt.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub sitemap: String,
+    /// The rules that give each entry its Label, in order: the first whose
+    /// pattern matches the entry's URL wins.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub rules: Vec<SitemapRule>,
+}
+
+/// One rule of a sitemap seed: a URL pattern, a glob as
+/// `crawl.scope.include` takes them, matched in the engine, and the Label
+/// it gives the entries it matches, which take no Payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SitemapRule {
+    /// The URL pattern.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub pattern: String,
+    /// The Label of the entries it matches.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub label: String,
+}
+
+/// One request a crawl starts from (ADR 0093): a URL, the Label that picks
+/// its handler and its Payload, and how it is sent and identified.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestSeed {
+    /// Its URL.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: String,
+    /// Its Label.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub label: String,
+    /// The data the program attaches for its handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub payload: Option<Value>,
+    /// Its priority among the requests of its domain: higher goes first,
+    /// and a priority never orders requests of different domains (ADR
+    /// 0004); 0 by default.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub priority: i64,
+    // ADR 0038: wire request structs declare their fields inline rather than
+    // flattening a shared helper so `deny_unknown_fields` and flat JSON Schema
+    // definitions stay intact alongside `CrawlRequestEnqueueParams`.
+    // jscpd:ignore-start
+    /// Whether it goes ahead of every request its domain holds pending,
+    /// whatever their priority, as Crawlee's `forefront` (ADR 0005): of two
+    /// such requests, the later goes first; `false` by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub forefront: bool,
+    /// The method it is sent with: `GET` by default.
+    #[serde(default, skip_serializing_if = "HttpMethod::is_get")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub method: HttpMethod,
+    /// Extra request headers sent with the request (ADR 0093). Forbidden
+    /// headers (`Host`, `Cookie`, `Authorization`, `Proxy-*`, method
+    /// overrides; ADR 0033) are refused with `header_forbidden`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub headers: BTreeMap<String, String>,
+    /// The body it is sent with, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub body: Option<HttpBody>,
+    /// Its identity in the Frontier, declared by the program in place of
+    /// its method, its URL's key and its body's hash: a canonicalization
+    /// of the program's own, which always wins (ADR 0005).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub key: Option<String>,
+    // jscpd:ignore-end
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes a reference"
+)]
+fn is_zero(priority: &i64) -> bool {
+    *priority == 0
+}
+
+/// A crawl's seeds, at least one (ADR 0102).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Seeds(Vec<Seed>);
+
+impl Seeds {
+    /// The seeds `seeds`, in the order given, or none when `seeds` is
+    /// empty: a crawl starts from at least one.
+    pub fn new(seeds: Vec<Seed>) -> Option<Self> {
+        (!seeds.is_empty()).then_some(Self(seeds))
+    }
+
+    /// Each seed, in the order given.
+    pub fn iter(&self) -> impl Iterator<Item = &Seed> {
+        self.0.iter()
+    }
+}
+
+impl<'de> Deserialize<'de> for Seeds {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(Vec::<Seed>::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("a crawl starts from at least one seed"))
+    }
+}
+
+impl JsonSchema for Seeds {
+    fn schema_name() -> Cow<'static, str> {
+        "Seeds".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let seed = generator.subschema_for::<Seed>();
+        json_schema!({
+            "description": "A crawl's seeds, at least one.",
+            "type": "array",
+            "items": seed,
+            "minItems": 1,
+        })
+    }
+}
+
+/// One work item of a crawl as its handler receives it (ADR 0093).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrawlRequest {
+    /// Its ID within the Run.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub id: String,
+    /// Its URL.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: String,
+    /// Its Label.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub label: String,
+    /// Its Payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub payload: Option<Value>,
+    /// The method it is sent with.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub method: HttpMethod,
+    /// Extra request headers carried from its seed or enqueue, if any.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub headers: BTreeMap<String, String>,
+    /// The body it is sent with, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub body: Option<HttpBody>,
 }
 
 /// What `run.add_seed` takes: one seed for a running crawl.

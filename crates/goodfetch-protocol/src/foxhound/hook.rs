@@ -15,7 +15,8 @@ use crate::catalog::{
     Entries, ErrorCodeDefinition, ErrorGroup, HandlerRequest, ProtocolVersion, Stability, schema_of,
 };
 use crate::connection::WaitedFor;
-use crate::foxhound::crawl::{CrawlRequest, PushedRecord};
+use crate::foxhound::frontier::CrawlRequest;
+use crate::foxhound::record::PushedRecord;
 use crate::hook::ReportedHookStage;
 use crate::open_value::UnknownValue;
 use crate::page::request::SecretHeader;

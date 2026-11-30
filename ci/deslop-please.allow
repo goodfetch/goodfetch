@@ -259,8 +259,6 @@ module-cycle goodfetch_conformance::protocol::connection,goodfetch_conformance::
 module-cycle goodfetch_fetch_tier::xpath::syntax,goodfetch_fetch_tier::xpath::tokens
 module-cycle goodfetch_page::cdp::children,goodfetch_page::cdp::driver,goodfetch_page::cdp::masking,goodfetch_page::cdp::paused
 module-cycle goodfetch_page::cdp::driver::carry,goodfetch_page::cdp::driver::page_reader,goodfetch_page::cdp::driver::popups
-module-cycle goodfetch_protocol::foxhound::crawl,goodfetch_protocol::foxhound::declaration,goodfetch_protocol::foxhound::frontier,goodfetch_protocol::foxhound::hook,goodfetch_protocol::foxhound::outcomes,goodfetch_protocol::foxhound::report
-module-cycle goodfetch_protocol::foxhound::dataset,goodfetch_protocol::foxhound::dataset_view
 module-cycle goodfetch_test_support::endpoints::http,goodfetch_test_support::endpoints::http_proxy,goodfetch_test_support::endpoints::json_rpc,goodfetch_test_support::endpoints::runner,goodfetch_test_support::endpoints::websocket
 shallow-module goodfetch_collie_client::generated
 shallow-module goodfetch_collie_client::run
@@ -289,5 +287,3 @@ tangle goodfetch_page::cdp::driver::Browser,goodfetch_page::cdp::driver::Browser
 tangle goodfetch_page::interception::PageState,goodfetch_page::interception::navigations::Pending
 tangle goodfetch_page::pool::Browsers,goodfetch_page::pool::Hold,goodfetch_page::pool::InBrowser,goodfetch_page::pool::Opening,goodfetch_page::pool::PlaceCommand,goodfetch_page::pool::Pool,goodfetch_page::pool::Pooled,goodfetch_page::pool::Seat,goodfetch_page::pool::SeatShared,goodfetch_page::pool::Shared,goodfetch_page::pool::keep_place,goodfetch_page::pool::lock
 tangle goodfetch_page::sessions::Sessions,goodfetch_page::sessions::robots_txt::Reader,goodfetch_page::sessions::session_pages::SessionPopups
-tangle goodfetch_protocol::page::read::FieldLocator,goodfetch_protocol::page::read::decode::LocatorVisitor
-tangle goodfetch_protocol::page::read::PageField,goodfetch_protocol::page::read::decode::FieldVisitor

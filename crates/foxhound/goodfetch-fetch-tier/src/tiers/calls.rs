@@ -34,6 +34,11 @@
 //!   `page.wait_for_request_finished`, answered from the calls the page's
 //!   next navigation replays (the `replayed` module).
 //!
+//! Size: one concern — the served-page call dispatcher and its per-operation
+//! handlers (`answer`, `answer_light`, `on_browser`, locator waits, reads,
+//! `page.request`, and `response.body`) kept together so every tier's
+//! escalation, refusal, and served-call path shares one table.
+//!
 //! Any other call is one the tier cannot serve exactly. Once a call
 //! escalated, every later call on the page fails as it did. A navigation
 //! or a `page.request` checks the lease of the page's attempt before each

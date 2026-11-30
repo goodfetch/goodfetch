@@ -3,12 +3,13 @@
 //! per-domain Politeness and the robots.txt of the host each navigation
 //! goes to, and Collie's `LeaseCheck`, the attempt's own.
 //!
-//! While an attempt's handler runs, the attempt hands its Run's pages over
-//! ([`FetchTiers::hand_over`](crate::FetchTiers::hand_over)): every page
-//! that opens in the Run's Sessions meanwhile takes the value of the
-//! attempt handed over last, and every page opened from it takes its
-//! opener's. The gate then admits each navigation, redirect hop,
-//! `page.request` and service worker's navigation request of such a page:
+//! While an attempt runs, [`FetchTiers::attempt_pages`](crate::FetchTiers::attempt_pages)
+//! binds its pages under `(crawl_request_id, lease_epoch)`: its own crawl
+//! page, every page its handler opens carrying that pair, and every popup
+//! opened from them take that attempt's value; a page opened without the pair
+//! is a program's page and takes neither gate nor lease. The gate then admits
+//! each navigation, redirect hop, `page.request` and service worker's
+//! navigation request of such a page:
 //!
 //! - **Its permit.** A request to the attempt's own domain key goes under
 //!   the Permit the attempt's admission holds, its document having arrived
@@ -104,10 +105,11 @@ use goodfetch_page::page_value::{
 };
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::crawl::{
-    RESPONSE_UNAVAILABLE, RETRY_AFTER_UNPARSABLE, UnparsableRetryAfter,
+    ATTEMPT_ENDED, RESPONSE_UNAVAILABLE, RETRY_AFTER_UNPARSABLE, UnparsableRetryAfter,
 };
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
+use goodfetch_protocol::page::PageAttempt;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use serde_json::json;
 use url::Url;
@@ -173,6 +175,8 @@ pub struct HandOver {
     pub of_run: Arc<RunHandOver>,
     /// The ID of its crawl request.
     pub crawl_request: String,
+    /// The lease epoch of this attempt of its crawl request.
+    pub lease_epoch: u64,
     /// The domain key of its crawl request, whose Permit its admission
     /// holds.
     pub domain_key: String,
@@ -570,6 +574,15 @@ impl HandOver {
         &self.of_run.run
     }
 
+    /// The `(crawl_request_id, lease_epoch)` pair identifying this attempt.
+    #[must_use]
+    pub fn attempt(&self) -> PageAttempt {
+        PageAttempt {
+            crawl_request_id: self.crawl_request.clone(),
+            lease_epoch: self.lease_epoch,
+        }
+    }
+
     /// A copy of this hand-over carrying `secret_headers` from the attempt's
     /// `before_request` Hooks (ADRs 0092 and 0104).
     #[must_use]
@@ -623,6 +636,9 @@ impl HandOver {
     ///
     /// Dropping the future ends the wait; it holds nothing else.
     pub(crate) async fn wait_until(&self, url: &str, until: SystemTime) {
+        if self.of_run.replaying() {
+            return;
+        }
         let _waiting = self.lease.permit_wait(url);
         let clock = self.run().identity.clock();
         if let Ok(wait) = until.duration_since(clock.wall()) {
@@ -918,6 +934,44 @@ impl LeaseCheck for Lease {
 
     fn effect_attempt(&self) -> Option<EffectAttempt> {
         self.0.lease.effect_attempt()
+    }
+}
+
+/// A lease check for a page opening whose `(crawl_request_id, lease_epoch)`
+/// names no live attempt: fails closed with `attempt_ended` so a stale or
+/// ended handler attempt can never open an ungated page.
+#[derive(Debug)]
+pub(crate) struct EndedLease {
+    crawl_request_id: String,
+    lease_epoch: u64,
+}
+
+impl EndedLease {
+    pub(crate) fn new(attempt: &PageAttempt) -> Self {
+        Self {
+            crawl_request_id: attempt.crawl_request_id.clone(),
+            lease_epoch: attempt.lease_epoch,
+        }
+    }
+}
+
+impl LeaseCheck for EndedLease {
+    fn check(&self) -> Result<(), LeaseEnded> {
+        Err(LeaseEnded::Released)
+    }
+
+    fn withheld(&self, ended: LeaseEnded, method: &str) -> CallError {
+        CallError::new(
+            &ATTEMPT_ENDED,
+            format!(
+                "the attempt `{}` (epoch {}) already ended ({ended}), so it sent nothing more (`{method}` withheld)",
+                self.crawl_request_id, self.lease_epoch
+            ),
+            &json!({
+                "crawl_request_id": self.crawl_request_id,
+                "lease_epoch": self.lease_epoch,
+            }),
+        )
     }
 }
 
@@ -1265,14 +1319,17 @@ impl Gate {
         let preferences = &hand_over.site_preferences;
         let key = hand_over.keys.key(url.as_str());
         let own = key == self.0.domain_key;
+        let replaying = hand_over.replaying();
         // Only another key's start runs from this last start: the attempt's
-        // own key takes its start after the file's last one at once.
-        let before = if own {
+        // own key takes its start after the file's last one at once. Under
+        // replay, no request reaches a site so no Politeness permit or wait
+        // is taken (ADR 0105).
+        let before = if own || replaying {
             None
         } else {
             self.last_start(&key).await
         };
-        let permit = if own {
+        let permit = if own || replaying {
             Permit::unlimited()
         } else {
             self.beside(&key).await
@@ -1287,16 +1344,20 @@ impl Gate {
                 self.0.site_file(location)
             })
             .await?;
-        let crawl_delay = allowed.crawl_delay.unwrap_or_default();
-        let start = if own_document && own {
-            self.start_after_robots_txt(&key, reading.as_ref(), crawl_delay)
-                .await
-        } else {
-            self.start(&key, own, before, reading.as_ref(), crawl_delay)
-                .await
-        };
-        if let Some(wait) = start.and_then(|start| start.duration_since(run.clock().wall()).ok()) {
-            run.clock().sleep(wait).await;
+        if !replaying {
+            let crawl_delay = allowed.crawl_delay.unwrap_or_default();
+            let start = if own_document && own {
+                self.start_after_robots_txt(&key, reading.as_ref(), crawl_delay)
+                    .await
+            } else {
+                self.start(&key, own, before, reading.as_ref(), crawl_delay)
+                    .await
+            };
+            if let Some(wait) =
+                start.and_then(|start| start.duration_since(run.clock().wall()).ok())
+            {
+                run.clock().sleep(wait).await;
+            }
         }
         // Stamped before the request leaves, so their ways to the site take
         // no part in a gap here. A gap can still fall short of the delay by

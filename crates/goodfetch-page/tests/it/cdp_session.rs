@@ -521,11 +521,21 @@ impl LeaseCheck for ToggleLease {
 struct LeasedPages(Arc<watch::Sender<bool>>);
 
 impl HandlerPages for LeasedPages {
-    fn value(&self, _run: &RunId, _session: &SessionId) -> PageValue {
+    fn value(
+        &self,
+        _run: &RunId,
+        _session: &SessionId,
+        _opening: goodfetch_page::page_value::PageOpening<'_>,
+    ) -> PageValue {
         PageValue::new(AlwaysAdmits, ToggleLease(Arc::clone(&self.0)))
     }
 
-    fn observer(&self, _run: &RunId, _session: &SessionId) -> Option<Observer> {
+    fn observer(
+        &self,
+        _run: &RunId,
+        _session: &SessionId,
+        _opening: goodfetch_page::page_value::PageOpening<'_>,
+    ) -> Option<Observer> {
         None
     }
 }

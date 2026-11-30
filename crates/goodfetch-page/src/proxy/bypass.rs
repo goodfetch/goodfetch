@@ -8,18 +8,155 @@
 //! name without a dot. `<-loopback>`, which keeps loopback on the proxy,
 //! matches nothing.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// Whether a request to `url` skips the proxy under `bypass`, the
-/// Session's `proxy.bypass`.
-pub(crate) fn bypassed(bypass: Option<&str>, url: &str) -> bool {
-    let (Some(bypass), Ok(url)) = (bypass, url::Url::parse(url)) else {
-        return false;
-    };
-    let Some(host) = host_of(&url) else {
-        return false;
-    };
-    rules(bypass).any(|rule| matches(rule, &url, &host))
+/// Pre-compiled `proxy.bypass` rules for a Session (ADR 0140, C5-6): parsed
+/// once when the Session opens so per-request checks never split strings,
+/// lowercase patterns, or parse CIDR ranges again.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BypassRules(Vec<CompiledRule>);
+
+#[derive(Clone, Debug)]
+enum CompiledRule {
+    Local,
+    Ipv4Range {
+        network: u32,
+        mask: u32,
+    },
+    Ipv6Range {
+        network: u128,
+        mask: u128,
+    },
+    Host {
+        scheme: Option<String>,
+        port: Option<u16>,
+        pattern: String,
+    },
+}
+
+impl BypassRules {
+    /// Parses `bypass` into pre-compiled rules.
+    pub(crate) fn parse(bypass: Option<&str>) -> Self {
+        let Some(bypass) = bypass else {
+            return Self(Vec::new());
+        };
+        let compiled = rules(bypass).filter_map(CompiledRule::parse).collect();
+        Self(compiled)
+    }
+
+    /// Whether a request to `url` skips the proxy.
+    pub(crate) fn matches(&self, url: &str) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        self.matches_url(&parsed)
+    }
+
+    /// Whether a request to the already-parsed `url` skips the proxy.
+    pub(crate) fn matches_url(&self, url: &url::Url) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let Some(host) = host_of(url) else {
+            return false;
+        };
+        let host_ip = match url.host() {
+            Some(url::Host::Ipv4(addr)) => Some(IpAddr::V4(addr)),
+            Some(url::Host::Ipv6(addr)) => Some(IpAddr::V6(addr)),
+            _ => None,
+        };
+        self.0.iter().any(|rule| rule.matches(url, &host, host_ip))
+    }
+}
+
+impl CompiledRule {
+    fn parse(rule: &str) -> Option<Self> {
+        match rule {
+            "<-loopback>" => return None,
+            "<local>" => return Some(Self::Local),
+            _ => {}
+        }
+        if let Some((network, prefix)) = rule.split_once('/')
+            && !rule.contains("://")
+        {
+            let network = network.trim_start_matches('[').trim_end_matches(']');
+            let (Ok(addr), Ok(prefix)) = (network.parse::<IpAddr>(), prefix.parse::<u32>()) else {
+                return None;
+            };
+            return match addr {
+                IpAddr::V4(addr) if prefix <= 32 => {
+                    let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+                    Some(Self::Ipv4Range {
+                        network: u32::from(addr) & mask,
+                        mask,
+                    })
+                }
+                IpAddr::V6(addr) if prefix <= 128 => {
+                    let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
+                    Some(Self::Ipv6Range {
+                        network: u128::from(addr) & mask,
+                        mask,
+                    })
+                }
+                _ => None,
+            };
+        }
+        let (scheme, rest) = match rule.split_once("://") {
+            Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+            None => (None, rule),
+        };
+        let (pattern, port) = split_port(rest);
+        let pattern = pattern.to_ascii_lowercase();
+        let pattern = if pattern.starts_with('.') {
+            format!("*{pattern}")
+        } else {
+            pattern
+        };
+        Some(Self::Host {
+            scheme,
+            port,
+            pattern,
+        })
+    }
+
+    fn matches(&self, url: &url::Url, host: &str, host_ip: Option<IpAddr>) -> bool {
+        match self {
+            Self::Local => !host.contains(['.', ':']),
+            Self::Ipv4Range { network, mask } => match host_ip {
+                Some(IpAddr::V4(addr)) => u32::from(addr) & mask == *network,
+                _ => host
+                    .parse::<Ipv4Addr>()
+                    .is_ok_and(|addr| u32::from(addr) & mask == *network),
+            },
+            Self::Ipv6Range { network, mask } => match host_ip {
+                Some(IpAddr::V6(addr)) => u128::from(addr) & mask == *network,
+                _ => host
+                    .parse::<Ipv6Addr>()
+                    .is_ok_and(|addr| u128::from(addr) & mask == *network),
+            },
+            Self::Host {
+                scheme,
+                port,
+                pattern,
+            } => {
+                if scheme
+                    .as_deref()
+                    .is_some_and(|scheme| !scheme.eq_ignore_ascii_case(url.scheme()))
+                {
+                    return false;
+                }
+                if let Some(port) = port
+                    && url.port_or_known_default() != Some(*port)
+                {
+                    return false;
+                }
+                glob(pattern, host)
+            }
+        }
+    }
 }
 
 /// The rules of `bypass`, the Session's `proxy.bypass`, each trimmed: the
@@ -42,40 +179,6 @@ fn host_of(url: &url::Url) -> Option<String> {
     })
 }
 
-/// Whether the one rule `rule` matches `url`, whose host is `host`.
-fn matches(rule: &str, url: &url::Url, host: &str) -> bool {
-    match rule {
-        "<-loopback>" => return false,
-        "<local>" => return !host.contains(['.', ':']),
-        _ => {}
-    }
-    if let Some((network, prefix)) = rule.split_once('/')
-        && !rule.contains("://")
-    {
-        return in_range(network, prefix, host);
-    }
-    let (scheme, rest) = match rule.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme), rest),
-        None => (None, rule),
-    };
-    if scheme.is_some_and(|scheme| !scheme.eq_ignore_ascii_case(url.scheme())) {
-        return false;
-    }
-    let (pattern, port) = split_port(rest);
-    if let Some(port) = port
-        && url.port_or_known_default() != Some(port)
-    {
-        return false;
-    }
-    let pattern = pattern.to_ascii_lowercase();
-    let pattern = if pattern.starts_with('.') {
-        format!("*{pattern}")
-    } else {
-        pattern
-    };
-    glob(&pattern, host)
-}
-
 /// A host pattern and the port after it, if it names one: `[::1]:8080`,
 /// `host:8080`, or a pattern alone.
 fn split_port(rest: &str) -> (&str, Option<u16>) {
@@ -93,29 +196,6 @@ fn split_port(rest: &str) -> (&str, Option<u16>) {
             Err(_) => (rest, None),
         },
         _ => (rest, None),
-    }
-}
-
-/// Whether `host`, an IP address, is in the range `network/prefix`.
-fn in_range(network: &str, prefix: &str, host: &str) -> bool {
-    let network = network.trim_start_matches('[').trim_end_matches(']');
-    let (Ok(network), Ok(prefix), Ok(address)) = (
-        network.parse::<IpAddr>(),
-        prefix.parse::<u32>(),
-        host.parse::<IpAddr>(),
-    ) else {
-        return false;
-    };
-    match (network, address) {
-        (IpAddr::V4(network), IpAddr::V4(address)) if prefix <= 32 => {
-            let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
-            u32::from(network) & mask == u32::from(address) & mask
-        }
-        (IpAddr::V6(network), IpAddr::V6(address)) if prefix <= 128 => {
-            let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
-            u128::from(network) & mask == u128::from(address) & mask
-        }
-        _ => false,
     }
 }
 

@@ -177,16 +177,15 @@ fn each_event_visits_one_reader_of_the_connection_with_a_route_and_a_listener_on
 }
 
 /// On each of the two documents with actions, a click, two fills sent at
-/// once and a press each wait for one check, which sends one command and
-/// `check.js`'s source with it (X11). Each kind's commands: the click checks,
-/// moves, presses and releases the pointer and disarms; each fill checks and
-/// inserts its text, the second in its turn after the first, which costs it
-/// no command more; the press checks, sends its key down and up, and waits
-/// for the renderer.
-/// Each navigation's charset read makes the guard's world in its document
-/// before them, the earlier document's being gone, so no action makes it
-/// and no check finds it gone. The program's reads are waits whose checks
-/// count on these rows too, and are C2's: the figures leave them out.
+/// once and a press each wait for one check, which sends one command on the
+/// document's kept guard bundle handle (`objectId`) and sends no script
+/// source (`C3.script_sends == 0`, #1893). The guard bundle is evaluated
+/// once per document (three times across the three documents), and neither
+/// `check.js`, `disarm.js`, nor `set_value.js` is sent again. Each kind's
+/// commands: the click checks, moves, presses and releases the pointer and
+/// disarms; each fill checks and inserts its text, the second in its turn
+/// after the first, which costs it no command more; the press checks, sends
+/// its key down and up, and waits for the renderer.
 #[test]
 fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
     let counted = run(None);
@@ -197,8 +196,10 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
         BTreeMap::from([("click", 2), ("fill", 4), ("press", 2)])
     );
     assert_eq!(checks, 8);
-    assert_eq!(counted.count(Row::ActionScriptSends), checks);
+    assert_eq!(counted.count(Row::ActionScriptSends), 0);
     assert_eq!(counted.count(Row::ActionCheckCommands), checks);
+    assert_eq!(counted.guard_installs, counted.documents);
+    assert_eq!(counted.guard_source_sends, counted.guard_installs);
     assert_eq!(
         [
             Row::ActionClickCommands,
@@ -469,6 +470,7 @@ fn a_session_counts_each_intercepted_requests_work() {
     assert_eq!(
         [
             Row::InterceptedFetchMessages,
+            Row::InterceptedPausesAtDefaults,
             Row::InterceptedAnswers,
             Row::InterceptedMatches,
             Row::InterceptedSpawns,
@@ -477,7 +479,59 @@ fn a_session_counts_each_intercepted_requests_work() {
             Row::InterceptedCompilations,
         ]
         .map(|row| work.read(row)),
-        [2 * paused + 1, paused, requests, 0, refused, 0, 0]
+        [2 * paused + 1, paused, paused, requests, 0, refused, 0, 0]
+    );
+}
+
+/// A clean relayed pool Session (all Filter lists and `browser.block_resources`
+/// off, no route, placeholder, or gate) primes the egress relay's 407
+/// credentials once per Session (`C7.relay_auth_pages == 1`) and opens its
+/// pages without `Fetch.enable`, pausing zero requests and sending zero
+/// per-request `Fetch` messages (`C5.fetch_messages_no_rule == 0`, #1895).
+#[test]
+fn a_clean_relayed_pool_session_primes_auth_once_and_pauses_nothing() {
+    let settings = Map::from_iter([
+        (
+            "filter_lists".to_owned(),
+            json!({
+                "ads": false,
+                "trackers": false,
+                "annoyances": false,
+                "first_party_scripts": false,
+            }),
+        ),
+        ("browser".to_owned(), json!({ "block_resources": [] })),
+    ]);
+    let Counted {
+        requests,
+        paused,
+        refused,
+        fulfilled,
+        sessions_opened,
+        pages_opened,
+        work,
+        ..
+    } = run_in(Browsers::Pool, settings, None);
+
+    assert_eq!((sessions_opened, pages_opened), (1, 1));
+    assert_eq!((requests, paused, refused, fulfilled), (18, 0, 0, 0));
+    assert_eq!(
+        [
+            Row::InterceptedFetchMessages,
+            Row::InterceptedPausesAtDefaults,
+            Row::InterceptedAnswers,
+            Row::InterceptedMatches,
+            Row::InterceptedSpawns,
+            Row::InterceptedCompilations,
+            Row::RelayAuthPages,
+        ]
+        .map(|row| work.read(row)),
+        [0, 0, 0, 0, 0, 0, 1]
+    );
+    assert!(
+        work.read(Row::PageOpeningCommands) <= pages_opened * 13,
+        "clean pool opening commands should stay at or below 13 per page: {} over {pages_opened}",
+        work.read(Row::PageOpeningCommands)
     );
 }
 
@@ -503,6 +557,7 @@ fn a_session_with_block_resources_blocks_its_images_with_no_compilations_or_spaw
     assert_eq!(
         [
             Row::InterceptedFetchMessages,
+            Row::InterceptedPausesAtDefaults,
             Row::InterceptedAnswers,
             Row::InterceptedMatches,
             Row::InterceptedSpawns,
@@ -511,7 +566,7 @@ fn a_session_with_block_resources_blocks_its_images_with_no_compilations_or_spaw
             Row::InterceptedCompilations,
         ]
         .map(|row| work.read(row)),
-        [2 * paused + 1, paused, requests, 0, refused, 0, 0]
+        [2 * paused + 1, paused, paused, requests, 0, refused, 0, 0]
     );
 }
 
@@ -593,6 +648,9 @@ fn an_identified_session_signs_each_request_with_one_answer_and_nothing_compiled
 /// request's unit is answered by a command, so the row passes its limit.
 #[rstest]
 #[case::fetch_messages(Row::InterceptedFetchMessages)]
+#[case::pauses_at_defaults(Row::InterceptedPausesAtDefaults)]
+#[case::relay_auth_pages(Row::RelayAuthPages)]
+#[case::cache_digests(Row::CacheDigests)]
 #[case::spawns(Row::InterceptedSpawns)]
 #[case::file_opens(Row::InterceptedFileOpens)]
 #[case::matches(Row::InterceptedMatches)]
@@ -673,6 +731,7 @@ fn a_navigation_reads_document_encoding_without_runtime_evaluate() {
     let Counted {
         navigations,
         encodings,
+        guard_installs,
         ..
     } = run_at(
         home.path(),
@@ -682,14 +741,20 @@ fn a_navigation_reads_document_encoding_without_runtime_evaluate() {
     );
 
     assert_eq!(navigations, 3);
+    assert_eq!(guard_installs, navigations);
     assert_eq!(
         encodings,
         vec![Some("UTF-8".to_owned()); usize::try_from(navigations).unwrap_or(0)]
     );
     let methods = logged_methods(home.path()).expect("the command log was written");
-    assert!(
-        !methods.iter().any(|method| method == "Runtime.evaluate"),
-        "a navigation must not send Runtime.evaluate for document encoding: {methods:?}"
+    let evaluates = methods
+        .iter()
+        .filter(|method| method.as_str() == "Runtime.evaluate")
+        .count();
+    assert_eq!(
+        evaluates,
+        usize::try_from(guard_installs).unwrap_or(0),
+        "only the one-per-document guard bundle installations send Runtime.evaluate, never navigation encoding reads: {methods:?}"
     );
 }
 
@@ -797,16 +862,29 @@ fn a_planted_unit_adds_one_to_a_navigation_row_a_command(#[case] row: Row) {
     assert_eq!(work.read(row), unplanted + commands, "{}", row.name());
 }
 
-/// In the browser pool (C7), the three pages open one after another in one
-/// Session of the pool, in the one browser it launched: memory is judged on
-/// governor samples, so opening a page walks no browser processes.
+/// In the browser pool (C7), the three pages run in one Session of the pool
+/// with page reuse on (`spare_page: live`), reusing one target across all three
+/// requests: memory is judged on governor samples, so opening a page walks no
+/// browser processes.
 #[test]
 fn a_pool_page_walks_no_browsers_memory_when_opening() {
     let Counted {
-        pages_opened, work, ..
+        pages_opened,
+        pages_released,
+        work,
+        ..
     } = run_in(Browsers::Pool, Map::new(), None);
 
-    assert_eq!((pages_opened, work.read(Row::PoolWalks)), (3, 0));
+    assert_eq!(
+        (
+            pages_opened,
+            pages_released,
+            work.read(Row::PoolWalks),
+            work.read(Row::RunnerRegistrations),
+            work.read(Row::PageReleaseCommands),
+        ),
+        (1, 3, 0, 1, 0)
+    );
 }
 
 /// A page's opening awaits each of its commands in turn (C7): its target's
@@ -822,21 +900,92 @@ fn a_borrowed_pages_opening_counts_each_command_it_awaits() {
         pages_opened, work, ..
     } = run(None);
 
-    assert_eq!((pages_opened, work.read(Row::PageOpeningCommands)), (1, 12));
+    assert_eq!(
+        (
+            pages_opened,
+            work.read(Row::PageOpeningCommands),
+            work.read(Row::RunnerRegistrations),
+        ),
+        (1, 12, 1)
+    );
 }
 
 /// A pool page of the headless browser takes its window's identity too
-/// (`Emulation.setUserAgentOverride`), one command more; the Session's
-/// browser context was made as the Session opened, before its first page.
+/// (`Emulation.setUserAgentOverride`), one command more; with page reuse on,
+/// all three pages share one target (13 opening commands, 1 runner
+/// registration, 0 release commands); with reuse off, each opens its own
+/// target (3 * 13 opening commands, 3 runner registrations); with
+/// `spare_page: blank`, each release sends one `Page.navigate("about:blank")`
+/// (`C7.release_commands` = 3 over 3 releases).
 #[test]
 fn a_pool_pages_opening_counts_its_windows_identity_too() {
-    let Counted {
-        pages_opened, work, ..
-    } = run_in(Browsers::Pool, Map::new(), None);
-
+    let reused = run_in(Browsers::Pool, Map::new(), None);
     assert_eq!(
-        (pages_opened, work.read(Row::PageOpeningCommands)),
-        (3, 3 * 13)
+        (
+            reused.pages_opened,
+            reused.pages_released,
+            reused.work.read(Row::PageOpeningCommands),
+            reused.work.read(Row::RunnerRegistrations),
+            reused.work.read(Row::PageReleaseCommands),
+        ),
+        (1, 3, 13, 1, 0)
+    );
+
+    let hops = run_in(Browsers::PoolHops, Map::new(), None);
+    assert_eq!(
+        (
+            hops.pages_opened,
+            hops.pages_released,
+            hops.hops,
+            hops.work.read(Row::PageOpeningCommands),
+            hops.work.read(Row::RunnerRegistrations),
+            hops.work.read(Row::PageReleaseCommands),
+            hops.count(Row::HopPagesOpened),
+            hops.count(Row::HopCommands),
+            hops.count(Row::HopPauses),
+        ),
+        (1, 3, 2, 13, 1, 0, 0, 8, 4)
+    );
+
+    let off = run_in(Browsers::PoolReuseOff, Map::new(), None);
+    assert_eq!(
+        (
+            off.pages_opened,
+            off.pages_released,
+            off.work.read(Row::PageOpeningCommands),
+            off.work.read(Row::RunnerRegistrations),
+            off.work.read(Row::PageReleaseCommands),
+        ),
+        (3, 3, 3 * 13, 3, 0)
+    );
+
+    let blank = run_in(Browsers::PoolSpareBlank, Map::new(), None);
+    assert_eq!(
+        (
+            blank.pages_opened,
+            blank.pages_released,
+            blank.work.read(Row::PageOpeningCommands),
+            blank.work.read(Row::RunnerRegistrations),
+            blank.work.read(Row::PageReleaseCommands),
+        ),
+        (1, 3, 13, 1, 3)
+    );
+}
+
+/// A plant adds one unit of `C7.runner_registrations` or `C7.release_commands`
+/// per command the browser reads.
+#[rstest]
+#[case::runner_registrations(Row::RunnerRegistrations)]
+#[case::release_commands(Row::PageReleaseCommands)]
+#[case::hop_pages_opened(Row::HopPagesOpened)]
+#[case::hop_commands(Row::HopCommands)]
+#[case::hop_pauses(Row::HopPauses)]
+fn a_planted_unit_adds_one_c7_reuse_row_a_command(#[case] row: Row) {
+    let unplanted = run_in(Browsers::Pool, Map::new(), None);
+    let planted = run_in(Browsers::Pool, Map::new(), Some(row));
+    assert_eq!(
+        planted.work.read(row),
+        unplanted.work.read(row) + planted.commands
     );
 }
 
@@ -856,6 +1005,89 @@ fn a_session_makes_its_browser_context_once(#[case] browsers: Browsers, #[case] 
     assert_eq!(
         (sessions_opened, work.read(Row::ContextsCreated)),
         (1, made)
+    );
+}
+
+/// A pool browser launch with a matching digest record skips content digesting
+/// (`C7.cache_digests == 0`), and `browser_cache.verify = "every_launch"` in
+/// user configuration digests once per launch (`C7.cache_digests == 1`)
+/// (#2180).
+///
+/// Covers: setting:browser_cache.verify
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous test setup writes configuration.toml before the engine runtime starts"
+)]
+#[test]
+fn pool_launch_counts_zero_cache_digests_with_matching_record_and_one_under_every_launch() {
+    let Counted { launches, work, .. } = run_in(Browsers::Pool, Map::new(), None);
+    assert_eq!((launches, work.read(Row::CacheDigests)), (1, 0));
+
+    // With `browser_cache.verify = "every_launch"` in user configuration, the
+    // pool launch digests the seeded fixture build once.
+    let home = tempfile::tempdir().expect("invariant: temp folder");
+    let config_dir = home.path().join("0.0");
+    std::fs::create_dir_all(&config_dir).expect("invariant: config dir");
+    std::fs::write(
+        config_dir.join("configuration.toml"),
+        "version = \"0.1\"\n\n[settings]\nbrowser_cache.verify = \"every_launch\"\n",
+    )
+    .expect("invariant: config file");
+    let Counted { launches, work, .. } = session::counted(
+        (Browsers::Pool, Armed::Nothing, Viewer::Off),
+        home.path(),
+        Metrics::none(),
+        Map::new(),
+        None,
+    );
+    assert_eq!((launches, work.read(Row::CacheDigests)), (1, 1));
+}
+
+/// Foxhound browser-tier pool pages open hidden (`Target.createTarget` with
+/// `hidden: true`) when headless and non-stealth so Chromium skips
+/// `/favicon.ico` fetches, while headful, stealth, and interactive Borrowed
+/// pages stay visible (#2100).
+#[rstest]
+#[case::pool_headless_standard(Browsers::Pool, Map::new(), 1, 1)]
+#[case::pool_headless_reuse_off(Browsers::PoolReuseOff, Map::new(), 3, 3)]
+#[case::pool_headless_identified(Browsers::Pool, session::identified(), 1, 1)]
+#[case::pool_headful(
+    Browsers::Pool,
+    Map::from_iter([("browser".to_owned(), json!({ "headless": false }))]),
+    1,
+    0
+)]
+#[case::pool_stealth_headless(
+    Browsers::Pool,
+    Map::from_iter([
+        (
+            "browser".to_owned(),
+            json!({ "access_mode": "stealth", "headless": true }),
+        ),
+        (
+            "stealth".to_owned(),
+            json!({ "human_input": false, "generated_identity": false }),
+        ),
+        ("egress".to_owned(), json!({ "offline": true })),
+    ]),
+    1,
+    0
+)]
+#[case::interactive_borrowed(Browsers::Borrowed, Map::new(), 1, 0)]
+fn pool_pages_open_hidden_when_headless_non_stealth_and_visible_otherwise(
+    #[case] browsers: Browsers,
+    #[case] settings: Map<String, Value>,
+    #[case] expected_pages: u64,
+    #[case] expected_hidden: u64,
+) {
+    let Counted {
+        pages_opened,
+        hidden_pages,
+        ..
+    } = run_in(browsers, settings, None);
+    assert_eq!(
+        (pages_opened, hidden_pages),
+        (expected_pages, expected_hidden)
     );
 }
 
@@ -914,7 +1146,7 @@ fn stealth_with_human_input_off_keeps_standard_c3_action_figures() {
             Row::ActionHumanInputCommands,
         ]
         .map(|row| counted.count(row)),
-        [10, 4, 8, 0]
+        [10, 8, 8, 0]
     );
 }
 

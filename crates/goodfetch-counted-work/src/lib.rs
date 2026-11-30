@@ -497,9 +497,36 @@ rows! {
     /// its target's creation to its last set-up (ADR 0146): a task one of
     /// those starts later counts nothing here.
     PageTasks => "C7.page_tasks", "page_opening", "page_tasks";
+    /// `C7.runner_registrations`: a Consent prompt runner bundle registration
+    /// (`Page.addScriptToEvaluateOnNewDocument`) on a page target created
+    /// (ADR 0143).
+    RunnerRegistrations => "C7.runner_registrations", "page_opening", "runner_registrations";
+    /// `C7.release_commands`: a CDP command sent while releasing a page to
+    /// its Session as a Spare page (ADR 0143): removing armed init scripts,
+    /// disabling `Runtime` when a handler enabled it, or navigating to
+    /// `about:blank` under `spare_page: blank`.
+    PageReleaseCommands => "C7.release_commands", "page_opening", "release_commands";
+    /// `C7.hop_pages_opened`: a hidden page target created for a browser-fetch
+    /// HTTP hop (ADR 0143; #3266).
+    HopPagesOpened => "C7.hop_pages_opened", "page_opening", "hop_pages_opened";
+    /// `C7.hop_commands`: a CDP command sent while driving a browser-fetch HTTP
+    /// hop (ADR 0143; #3266).
+    HopCommands => "C7.hop_commands", "page_opening", "hop_commands";
+    /// `C7.hop_pauses`: a `Fetch.requestPaused` event answered while driving a
+    /// browser-fetch HTTP hop (ADR 0143; #3266).
+    HopPauses => "C7.hop_pauses", "page_opening", "hop_pauses";
+    /// `C7.relay_auth_pages`: a hidden page opened once per Session to answer
+    /// its egress relay's 407 challenge so clean pages pause nothing (#1895).
+    RelayAuthPages => "C7.relay_auth_pages", "page_opening", "relay_auth_pages";
+    /// `C7.cache_digests`: a full content digest of a held build's files in
+    /// the Browser cache at a browser launch (#2180).
+    CacheDigests => "C7.cache_digests", "page_opening", "cache_digests";
     /// `C5.fetch_messages_no_rule`: a message of CDP's `Fetch` domain, a
     /// command sent or an event read, for a page's requests.
     InterceptedFetchMessages => "C5.fetch_messages_no_rule", "intercepted_request", "fetch_messages_no_rule";
+    /// `C5.pauses_at_defaults`: a `Fetch.requestPaused` event received for a
+    /// page's request or response (ADR 0140, #1895).
+    InterceptedPausesAtDefaults => "C5.pauses_at_defaults", "intercepted_request", "pauses_at_defaults";
     /// `C5.spawns`: a task started for a paused request or response whose
     /// verdict needs no wait, which the Page's reader answers itself.
     InterceptedSpawns => "C5.spawns", "intercepted_request", "spawns";

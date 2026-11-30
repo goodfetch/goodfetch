@@ -19363,6 +19363,19 @@
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
         },
+        "attempt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PageAttempt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "catalog_only": true,
+          "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
+        },
         "run_id": {
           "$ref": "#/$defs/RunId",
           "arrived_in": "0.1",
@@ -19387,6 +19400,19 @@
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
+        },
+        "attempt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PageAttempt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "catalog_only": true,
+          "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
         },
         "session_id": {
           "$ref": "#/$defs/SessionId",
@@ -20468,6 +20494,29 @@
           "type": "string"
         }
       ]
+    },
+    "PageAttempt": {
+      "additionalProperties": false,
+      "description": "The crawl attempt a page is opened for: a handler's\n`page.session().new_page()` or `run.new_page` naming its attempt\n(ADR 0087; ADR 0093). Only a crawl's Run has attempts.",
+      "properties": {
+        "crawl_request_id": {
+          "arrived_in": "0.1",
+          "description": "The ID of the crawl request whose attempt opens the page.",
+          "type": "string"
+        },
+        "lease_epoch": {
+          "arrived_in": "0.1",
+          "description": "The attempt's lease epoch, as `crawl_request.handle` gave it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "crawl_request_id",
+        "lease_epoch"
+      ],
+      "type": "object"
     },
     "PageBodyParams": {
       "additionalProperties": false,
@@ -39730,6 +39779,25 @@
               "crawl": {
                 "additionalProperties": false,
                 "properties": {
+                  "browser": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "spare_page_idle": {
+                        "anyOf": [
+                          {
+                            "description": "A duration in milliseconds.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it."
+                      }
+                    },
+                    "type": "object"
+                  },
                   "continuous": {
                     "additionalProperties": false,
                     "properties": {
@@ -41813,6 +41881,13 @@
                   "read_only": {
                     "description": "Whether a Run's Chromium launches only read the Browser cache: `false` by default. When on, a build with its pinned digest is launched with no use recorded, a build of the wrong digest is refused with `browser_not_installed` and left in place, and a missing build is never downloaded: `artifact_unavailable_offline` under `egress.offline`, `browser_not_installed` otherwise. The engine then writes no file of its own in the cache, its write check's included; the browser still writes in its build's files as it does at every launch. Each Product's testing kit turns it on, so a test leaves the caller's cache as it found it.",
                     "type": "boolean"
+                  },
+                  "verify": {
+                    "description": "When a launch digests a held build's files in the Browser cache: `changed` by default, which walks the build's files and digests again only when a file's size, modification time, change time or identity differs from the last verified digest, a file was added or removed, or the digest record is missing or unreadable; `every_launch` digests every file at every launch. Set in user configuration or an Operator policy only.",
+                    "enum": [
+                      "changed",
+                      "every_launch"
+                    ]
                   }
                 },
                 "type": "object"
@@ -42435,6 +42510,36 @@
               "crawl": {
                 "additionalProperties": false,
                 "properties": {
+                  "browser": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "page_reuse": {
+                        "description": "Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.",
+                        "type": "boolean"
+                      },
+                      "spare_page": {
+                        "description": "What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.",
+                        "enum": [
+                          "live",
+                          "blank"
+                        ]
+                      },
+                      "spare_page_idle": {
+                        "anyOf": [
+                          {
+                            "description": "A duration in milliseconds.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it."
+                      }
+                    },
+                    "type": "object"
+                  },
                   "content_types": {
                     "description": "The media types a Label's handler takes, each `type/subtype`, `type/*` or `*/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.",
                     "items": {
@@ -49084,6 +49189,13 @@
                   "read_only": {
                     "description": "Whether a Run's Chromium launches only read the Browser cache: `false` by default. When on, a build with its pinned digest is launched with no use recorded, a build of the wrong digest is refused with `browser_not_installed` and left in place, and a missing build is never downloaded: `artifact_unavailable_offline` under `egress.offline`, `browser_not_installed` otherwise. The engine then writes no file of its own in the cache, its write check's included; the browser still writes in its build's files as it does at every launch. Each Product's testing kit turns it on, so a test leaves the caller's cache as it found it.",
                     "type": "boolean"
+                  },
+                  "verify": {
+                    "description": "When a launch digests a held build's files in the Browser cache: `changed` by default, which walks the build's files and digests again only when a file's size, modification time, change time or identity differs from the last verified digest, a file was added or removed, or the digest record is missing or unreadable; `every_launch` digests every file at every launch. Set in user configuration or an Operator policy only.",
+                    "enum": [
+                      "changed",
+                      "every_launch"
+                    ]
                   }
                 },
                 "type": "object"
@@ -49706,6 +49818,36 @@
               "crawl": {
                 "additionalProperties": false,
                 "properties": {
+                  "browser": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "page_reuse": {
+                        "description": "Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.",
+                        "type": "boolean"
+                      },
+                      "spare_page": {
+                        "description": "What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.",
+                        "enum": [
+                          "live",
+                          "blank"
+                        ]
+                      },
+                      "spare_page_idle": {
+                        "anyOf": [
+                          {
+                            "description": "A duration in milliseconds.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it."
+                      }
+                    },
+                    "type": "object"
+                  },
                   "content_types": {
                     "description": "The media types a Label's handler takes, each `type/subtype`, `type/*` or `*/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.",
                     "items": {
@@ -56951,6 +57093,13 @@
                   "read_only": {
                     "description": "Whether a Run's Chromium launches only read the Browser cache: `false` by default. When on, a build with its pinned digest is launched with no use recorded, a build of the wrong digest is refused with `browser_not_installed` and left in place, and a missing build is never downloaded: `artifact_unavailable_offline` under `egress.offline`, `browser_not_installed` otherwise. The engine then writes no file of its own in the cache, its write check's included; the browser still writes in its build's files as it does at every launch. Each Product's testing kit turns it on, so a test leaves the caller's cache as it found it.",
                     "type": "boolean"
+                  },
+                  "verify": {
+                    "description": "When a launch digests a held build's files in the Browser cache: `changed` by default, which walks the build's files and digests again only when a file's size, modification time, change time or identity differs from the last verified digest, a file was added or removed, or the digest record is missing or unreadable; `every_launch` digests every file at every launch. Set in user configuration or an Operator policy only.",
+                    "enum": [
+                      "changed",
+                      "every_launch"
+                    ]
                   }
                 },
                 "type": "object"
@@ -57573,6 +57722,36 @@
               "crawl": {
                 "additionalProperties": false,
                 "properties": {
+                  "browser": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "page_reuse": {
+                        "description": "Whether a crawl releases a healthy browser page back to its Session as a Spare page so the Session's next request navigates it instead of opening a new page target: on by default (ADR 0143). Off opens and closes one page target per request.",
+                        "type": "boolean"
+                      },
+                      "spare_page": {
+                        "description": "What a Spare page holds while it waits for its Session's next request (ADR 0143). `live`, the default, keeps the last document loaded and closes the page if that document starts a main-frame navigation on its own; `blank` navigates it to `about:blank` at release.",
+                        "enum": [
+                          "live",
+                          "blank"
+                        ]
+                      },
+                      "spare_page_idle": {
+                        "anyOf": [
+                          {
+                            "description": "A duration in milliseconds.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "How long a Spare page waits with no request before closing: 30 s by default (ADR 0143). Unset (`null`), it stays open until its Session retires, its browser is recycled, or the Resource governor closes it."
+                      }
+                    },
+                    "type": "object"
+                  },
                   "content_types": {
                     "description": "The media types a Label's handler takes, each `type/subtype`, `type/*` or `*/*`, set for the Run or for one of its Labels, whose own list wins for its requests: `text/html` and `application/xhtml+xml` by default. A response that would reach the handler (a 2xx, or a status `crawl.handle_statuses` lists) of another type ends its request `skipped` with the reason `content_type` before its body is read, never retried. The type is the response's `Content-Type` essence, or, when it names none, the type the pinned Chromium's MIME sniffer gives its first 1,024 bytes; a response with neither a type nor a body is an empty HTML document. An accepted type that is not HTML or XHTML reaches the handler with its body in its response and a page holding no document, whose document calls fail with `response_not_document`. A handler's own navigations are not checked. A value that is no list of media ranges is refused with `setting_invalid` when the crawl starts.",
                     "items": {

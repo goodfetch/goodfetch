@@ -181,7 +181,7 @@ impl Staged {
     pub(crate) fn place(self) -> io::Result<()> {
         let kept = self.files.join(&self.sha256);
         self.partial.persist(&kept).map_err(|error| error.error)?;
-        crate::durable::sync_folder(&self.files);
+        crate::durable::sync_folder(&self.files)?;
         Ok(())
     }
 

@@ -53,6 +53,7 @@ use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::page::{LocatorStep, PageId, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::watch;
 
 use crate::cdp::driver::PageDriver;
 use crate::cdp::{CdpPage, HidingEvent, HidingEvents, NotTaken};
@@ -231,7 +232,10 @@ pub(crate) struct Hiding {
 
 /// One page under live hiding.
 pub(crate) struct PageHiding {
-    page_id: PageId,
+    /// The Page ID of the request the page serves now (ADR 0146; #2182): read
+    /// from the request part's one watch cell so Provenance rows after reuse
+    /// name the current request's Page ID.
+    page_id: watch::Receiver<PageId>,
     session_id: SessionId,
     driver: PageDriver,
     identity: RunIdentity,
@@ -308,7 +312,7 @@ impl PageHiding {
     /// The code of opening a page when the browser refuses the `DOM` or
     /// the `CSS` domain.
     pub(crate) async fn start(
-        (page_id, session_id): (&PageId, &SessionId),
+        (page_id, session_id): (watch::Receiver<PageId>, &SessionId),
         driver: &PageDriver,
         (identity, trace): (&RunIdentity, &RunTrace),
         clean_up: &PageCleanUp,
@@ -317,11 +321,12 @@ impl PageHiding {
     ) -> Result<Option<Arc<Self>>, CallError> {
         let mode = Mode::of(&clean_up.live_hiding);
         let cosmetic = clean_up.cosmetic.clone().filter(|_| mode != Mode::Off);
+        let current_page_id = page_id.borrow().clone();
         provenance(
             trace,
             json!({
                 "action": "live_hiding",
-                "page_id": page_id,
+                "page_id": current_page_id,
                 "session_id": session_id,
                 "mode": mode.name(),
                 "applied": cosmetic.is_some(),
@@ -332,7 +337,7 @@ impl PageHiding {
             return Ok(None);
         };
         let page = Arc::new(Self {
-            page_id: page_id.clone(),
+            page_id,
             session_id: session_id.clone(),
             driver: driver.clone(),
             identity: identity.clone(),
@@ -617,6 +622,7 @@ impl PageHiding {
                 page.refresh(&frame).await;
             }
         }
+        let current_page_id = self.page_id.borrow().clone();
         for rule in applied
             .iter()
             .filter(|rule| hiding.contains(&rule.selector))
@@ -625,7 +631,7 @@ impl PageHiding {
                 &self.trace,
                 json!({
                     "action": "live_hiding_lifted",
-                    "page_id": self.page_id,
+                    "page_id": current_page_id,
                     "session_id": self.session_id,
                     "rule": rule.selector,
                     "list": rule.list.name(),
@@ -655,6 +661,32 @@ pub(crate) struct Hidden<'a> {
     session_id: &'a SessionId,
 }
 
+/// Streams both live-hiding and consent-runner selectors directly into CDP
+/// JSON serialization with zero `Vec` or `String` clones (case C3-3).
+struct RuleSelectors<'a> {
+    live: &'a [CssRule],
+    runner: &'a [String],
+}
+
+impl Serialize for RuleSelectors<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.live
+                .iter()
+                .map(|rule| rule.selector.as_str())
+                .chain(self.runner.iter().map(String::as_str)),
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct HiddenByArg<'a> {
+    selector: &'a str,
+    #[serde(skip_serializing_if = "<[LocatorStep]>::is_empty")]
+    steps: &'a [LocatorStep],
+    rules: RuleSelectors<'a>,
+}
+
 impl Hidden<'_> {
     /// When a rule hid the target `selector` matches on the page's main
     /// frame, lifts it: a live-hiding rule for the page's Session, every
@@ -669,13 +701,6 @@ impl Hidden<'_> {
         form: Form,
         operation: &str,
     ) -> Result<bool, Unanswered> {
-        #[derive(Serialize)]
-        struct HiddenBy<'a> {
-            selector: &'a str,
-            rules: &'a [&'a str],
-            #[serde(skip_serializing_if = "<[_]>::is_empty")]
-            steps: &'a [LocatorStep],
-        }
         let live = match self.live {
             Some(page) => page.applied_rules().await,
             None => Arc::from([]),
@@ -684,20 +709,21 @@ impl Hidden<'_> {
         if live.is_empty() && runner.is_empty() {
             return Ok(false);
         }
-        let rules: Vec<&str> = live
-            .iter()
-            .map(|rule| rule.selector.as_str())
-            .chain(runner.iter().map(String::as_str))
-            .collect();
+        // Only the frame's currently applied cosmetic/consent selectors are
+        // tested (because inspector stylesheets created via
+        // `CSS.createStyleSheet` are invisible to `document.styleSheets`), and
+        // they are streamed directly from the cached `Arc` slices with zero
+        // copies (case C3-3).
+        let arg = HiddenByArg {
+            selector: locator.selector,
+            steps: locator.steps,
+            rules: RuleSelectors {
+                live: &live,
+                runner: &runner,
+            },
+        };
         let hiding: Vec<String> = turn
-            .call_if_readable(
-                &HIDDEN_BY_SCRIPT,
-                &HiddenBy {
-                    selector: locator.selector,
-                    rules: &rules,
-                    steps: locator.steps,
-                },
-            )
+            .call_if_readable(&HIDDEN_BY_SCRIPT, &arg)
             .await?
             .unwrap_or_default();
         if hiding.is_empty() {
@@ -853,12 +879,13 @@ mod tests {
         let sheets = Arc::new(Sheets::new(driver, &live.run.identity));
         let session = Arc::new(SessionHiding::default());
         let page_id = PageId("page-1".to_owned());
+        let page_id_rx = tokio::sync::watch::Sender::new(page_id.clone()).subscribe();
         let session_id = SessionId("session-1".to_owned());
         let live_hiding = drive(
             played,
             sheet_writes,
             PageHiding::start(
-                (&page_id, &session_id),
+                (page_id_rx, &session_id),
                 driver,
                 (&live.run.identity, &live.run.trace),
                 &clean_up,

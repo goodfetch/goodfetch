@@ -451,6 +451,9 @@ pub(crate) enum PageState {
     Navigating,
     /// A Human pause holds it.
     Paused,
+    /// Released back to its Session as a Spare page awaiting its Session's
+    /// next browser-tier request (ADR 0143, ADR 0146; #2182).
+    Spare,
     /// Its renderer or its browser crashed; terminal.
     Crashed,
     /// Its close was sent, or its handler's lease ended; its target is not
@@ -513,6 +516,11 @@ pub(crate) enum PageEvent {
     /// Its reader fell 4,096 events behind, so the engine closes it (ADR
     /// 0146).
     EventsLost,
+    /// Released back to its Session as a Spare page (ADR 0143, ADR 0146).
+    Release,
+    /// Taken from its Session's Spare pages to serve the Session's next
+    /// request (ADR 0143, ADR 0146).
+    Reuse,
 }
 
 impl PageEvent {
@@ -576,6 +584,11 @@ pub(crate) enum PageEffect {
     CloseOvertaken,
     /// What is left is released.
     Release,
+    /// The page moves to `Spare` for its Session's next request (ADR 0143).
+    Spare,
+    /// The Spare page returns to `Open` for the Session's next request
+    /// (ADR 0143).
+    Reuse,
 }
 
 /// A transition a page's table refuses.
@@ -618,9 +631,11 @@ pub(crate) fn page(
             PageEvent::RendererCrash => Ok((PageState::Crashed, PageEffect::RendererCrash)),
             PageEvent::BrowserQuit => Ok((PageState::Closed, PageEffect::Quit)),
             PageEvent::BrowserCrash => Ok((PageState::Crashed, PageEffect::BrowserCrash)),
-            PageEvent::Committed | PageEvent::NavFailed | PageEvent::PauseEnded => {
-                refused(Refusal::Internal)
-            }
+            PageEvent::Release => Ok((PageState::Spare, PageEffect::Spare)),
+            PageEvent::Committed
+            | PageEvent::NavFailed
+            | PageEvent::PauseEnded
+            | PageEvent::Reuse => refused(Refusal::Internal),
         },
         PageState::Navigating => match event {
             PageEvent::Gesture | PageEvent::Pause => Ok((PageState::Navigating, PageEffect::Wait)),
@@ -640,7 +655,9 @@ pub(crate) fn page(
             PageEvent::RendererCrash => Ok((PageState::Crashed, PageEffect::RendererCrash)),
             PageEvent::BrowserQuit => Ok((PageState::Closed, PageEffect::Quit)),
             PageEvent::BrowserCrash => Ok((PageState::Crashed, PageEffect::BrowserCrash)),
-            PageEvent::Judged | PageEvent::PauseEnded => refused(Refusal::Internal),
+            PageEvent::Judged | PageEvent::PauseEnded | PageEvent::Release | PageEvent::Reuse => {
+                refused(Refusal::Internal)
+            }
         },
         PageState::Paused => match event {
             PageEvent::Gesture | PageEvent::ModelRead | PageEvent::Goto | PageEvent::Pause => {
@@ -660,7 +677,32 @@ pub(crate) fn page(
             PageEvent::RendererCrash => Ok((PageState::Crashed, PageEffect::RendererCrash)),
             PageEvent::BrowserQuit => Ok((PageState::Closed, PageEffect::Quit)),
             PageEvent::BrowserCrash => Ok((PageState::Crashed, PageEffect::BrowserCrash)),
-            PageEvent::Committed | PageEvent::NavFailed => refused(Refusal::Internal),
+            PageEvent::Committed | PageEvent::NavFailed | PageEvent::Release | PageEvent::Reuse => {
+                refused(Refusal::Internal)
+            }
+        },
+        PageState::Spare => match event {
+            PageEvent::Gesture
+            | PageEvent::Read
+            | PageEvent::ModelRead
+            | PageEvent::Goto
+            | PageEvent::Pause => refused(Refusal::Program(CLOSED.name)),
+            PageEvent::Reuse => Ok((PageState::Open, PageEffect::Reuse)),
+            PageEvent::ExternalNav
+            | PageEvent::Close
+            | PageEvent::LeaseEnded
+            | PageEvent::MemoryExceeded
+            | PageEvent::EventsLost => Ok((PageState::Closing, PageEffect::Close)),
+            PageEvent::TargetDestroyed => Ok((PageState::Closed, PageEffect::ClosedInBrowser)),
+            PageEvent::RendererCrash => Ok((PageState::Crashed, PageEffect::RendererCrash)),
+            PageEvent::BrowserQuit => Ok((PageState::Closed, PageEffect::Quit)),
+            PageEvent::BrowserCrash => Ok((PageState::Crashed, PageEffect::BrowserCrash)),
+            PageEvent::TargetEvent => Ok((PageState::Spare, PageEffect::Nothing)),
+            PageEvent::Committed
+            | PageEvent::NavFailed
+            | PageEvent::Judged
+            | PageEvent::PauseEnded
+            | PageEvent::Release => refused(Refusal::Internal),
         },
         PageState::Crashed => match event {
             PageEvent::Gesture
@@ -672,6 +714,7 @@ pub(crate) fn page(
             | PageEvent::LeaseEnded
             | PageEvent::MemoryExceeded
             | PageEvent::EventsLost => Ok((PageState::Crashed, PageEffect::Release)),
+            PageEvent::Release | PageEvent::Reuse => refused(Refusal::Internal),
             PageEvent::ExternalNav
             | PageEvent::Committed
             | PageEvent::NavFailed
@@ -693,6 +736,7 @@ pub(crate) fn page(
             PageEvent::BrowserQuit | PageEvent::BrowserCrash => {
                 Ok((PageState::Closed, PageEffect::CloseOvertaken))
             }
+            PageEvent::Release | PageEvent::Reuse => refused(Refusal::Internal),
             PageEvent::ExternalNav
             | PageEvent::Committed
             | PageEvent::NavFailed
@@ -711,6 +755,7 @@ pub(crate) fn page(
             | PageEvent::ModelRead
             | PageEvent::Goto
             | PageEvent::Pause => refused(Refusal::Program(CLOSED.name)),
+            PageEvent::Release | PageEvent::Reuse => refused(Refusal::Internal),
             PageEvent::ExternalNav
             | PageEvent::Committed
             | PageEvent::NavFailed

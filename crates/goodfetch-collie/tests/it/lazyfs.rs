@@ -166,6 +166,98 @@ fn a_consent_domain_allowed_before_a_power_cut_is_still_allowed_after_it() {
     );
 }
 
+/// A Checkpoint acknowledged before a power cut is intact on disk and resumable
+/// after it: its temporary SQLite backup was synced, renamed into place, and
+/// its folder synced before `run.checkpoint` answered (ADR 0002, #4221).
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test verifies Checkpoint metadata and removes the live run folder on its own thread, outside any async worker"
+)]
+fn a_checkpoint_acknowledged_before_a_power_cut_is_intact_and_resumable_after_it() {
+    let env = TestEnv::for_lazyfs();
+    let checkpoint = env.home().join("checkpoints").join("cut.sqlite");
+    let location = checkpoint.display().to_string();
+    let home = LazyFs::mount(&env, env.home()).unwrap();
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let started = engine.ask(
+        1,
+        "run.start",
+        &json!({ "run_id": "checkpoint-cut", "tags": ["checkpointed"] }),
+    );
+    let checkpointed = engine.ask(
+        2,
+        "run.checkpoint",
+        &json!({ "run_id": "checkpoint-cut", "location": location }),
+    );
+    let expected_size = checkpointed["result"]["size"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("run.checkpoint failed: {checkpointed}"));
+
+    engine.kill();
+    home.clear_cache().unwrap();
+    drop(home);
+    let _home = LazyFs::mount(&env, env.home()).unwrap();
+
+    let kept_size = std::fs::metadata(&checkpoint).unwrap().len();
+    let (integrity, run_id, tags) = {
+        let connection = Connection::open(&checkpoint).unwrap();
+        let integrity: String = connection
+            .pragma_query_value(None, "integrity_check", |row| row.get(0))
+            .unwrap();
+        let run_id: String = connection
+            .query_row("SELECT run_id FROM run", [], |row| row.get(0))
+            .unwrap();
+        let tags: Vec<String> = connection
+            .prepare("SELECT tag FROM tags ORDER BY position")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (integrity, run_id, tags)
+    };
+
+    // Remove the live run folder so `run.resume` restores strictly from the
+    // Checkpoint file that survived the power cut.
+    let run_folder = HomeLayout::of(env.home()).run_folder("checkpoint-cut");
+    if run_folder.exists() {
+        std::fs::remove_dir_all(&run_folder).unwrap();
+    }
+
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let resumed = engine.ask(
+        3,
+        "run.resume",
+        &json!({ "run_id": "checkpoint-cut", "checkpoint": location }),
+    );
+    let _ = engine.finish();
+
+    assert_eq!(
+        (
+            &started["result"]["started_as"],
+            kept_size,
+            integrity.as_str(),
+            run_id.as_str(),
+            tags,
+            &resumed["result"]["started_as"],
+        ),
+        (
+            &json!("new"),
+            expected_size,
+            "ok",
+            "checkpoint-cut",
+            vec!["checkpointed".to_owned()],
+            &json!("resumed"),
+        ),
+        "{checkpointed} {resumed}"
+    );
+}
+
 /// A `hello` from the CLI, a person's surface, which may answer a consent
 /// wall.
 fn from_the_cli() -> Value {

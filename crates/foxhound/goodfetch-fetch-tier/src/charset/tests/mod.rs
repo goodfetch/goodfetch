@@ -142,7 +142,6 @@ fn a_document_is_decoded_in_the_encoding_found(
     assert_eq!(decode(body, found.unwrap()), text);
 }
 
-#[path = "tests/stream.rs"]
 mod stream;
 
 mod prescan_target {

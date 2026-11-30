@@ -73,6 +73,7 @@ mod metadata;
 mod mocking_lockfile;
 mod models;
 mod modules;
+mod nextest_parity;
 mod no_retry;
 mod notices;
 mod os_services;
@@ -370,6 +371,9 @@ enum Command {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
+    /// Fails when `.config/nextest.toml` (`leak-timeout` and Quick
+    /// `slow-timeout`) drifts from `docs/testing/` (#4234).
+    NextestParity,
     /// Fails on any setting, flag, variable or workflow pattern that retries a
     /// test (ADRs 0064 and 0074).
     NoRetry,
@@ -888,6 +892,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
                 workspace.map_or_else(|| root.to_path_buf(), |folder| root.join(folder));
             Ok(check::report(&modules::check(cargo, &workspace)?))
         }
+        Command::NextestParity => Ok(check::report(&nextest_parity::check(root)?)),
         Command::NoRetry => Ok(check::report(&no_retry::check(root)?)),
         Command::Notices(arguments) => notices::run(&arguments, environment),
         Command::OsServices { command } => os_services::run(command, environment),

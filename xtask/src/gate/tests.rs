@@ -1306,7 +1306,8 @@ const BESIDE_STEPS: [&str; 8] = [
 #[case::preflight(Form::Preflight)]
 fn each_entry_has_the_owner_the_table_of_owning_layers_names(#[case] form: Form) {
     const GATE_HOST: [&str; 3] = ["perf", "counts", "stress"];
-    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 8] = [
+    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 9] = [
+        "cross-compile",
         "windows",
         "tlc",
         "fuzz-check",

@@ -55,6 +55,7 @@ mod judged_commits;
 mod junit;
 mod junit_summary;
 mod kennel;
+mod known_failures;
 mod lazyfs;
 mod license_allowlist;
 mod live_checks;

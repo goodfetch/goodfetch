@@ -843,3 +843,107 @@ fn the_real_register_reads() {
 
     assert_clean(&guard(&workspace, &base, "docs: add a line"));
 }
+
+const KNOWN_FAILURES: &str = "ci/known-failures.toml";
+
+const ONE_KNOWN_FAILURE: &str = r##"
+[[failure]]
+runner = "nextest"
+id = "goodfetch-engine::it dispatch::slow_path"
+issue = "#4201"
+recorded_at = "2026-11-30"
+reason = "Captured in D9 diagnostic baseline."
+"##;
+
+const TWO_KNOWN_FAILURES: &str = r##"
+[[failure]]
+runner = "nextest"
+id = "goodfetch-engine::it dispatch::slow_path"
+issue = "#4201"
+recorded_at = "2026-11-30"
+reason = "Captured in D9 diagnostic baseline."
+
+[[failure]]
+runner = "vitest"
+id = "sdks/ts/collie/src/client.test.ts::reconnect"
+issue = "#4202"
+recorded_at = "2026-11-30"
+reason = "Captured in D9 diagnostic baseline."
+"##;
+
+/// Known-failure ratchet (spec #4185, issue 4199): adding an entry without an
+/// explicit `Quality-change: ci/known-failures.toml: <reason>` trailer fails.
+#[test]
+fn unauthorized_known_failure_addition_fails_floor_guard() {
+    let (workspace, base) = repository(&[(KNOWN_FAILURES, ONE_KNOWN_FAILURE)]);
+    workspace.write(KNOWN_FAILURES, TWO_KNOWN_FAILURES.as_bytes());
+
+    let outcome = guard(&workspace, &base, "test: add a known failure");
+
+    assert_eq!(outcome.code, 1, "{}", outcome.stdout);
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("known-failure-added", KNOWN_FAILURES)]
+    );
+}
+
+/// An owner-authorized baseline addition accompanied by the `Quality-change`
+/// trailer passes `floor-guard` with a note.
+#[test]
+fn authorized_known_failure_addition_passes_with_quality_change_trailer() {
+    let (workspace, base) = repository(&[(KNOWN_FAILURES, ONE_KNOWN_FAILURE)]);
+    workspace.write(KNOWN_FAILURES, TWO_KNOWN_FAILURES.as_bytes());
+
+    let outcome = guard(
+        &workspace,
+        &base,
+        "chore(ci): record D9 diagnostic baseline\n\nQuality-change: ci/known-failures.toml: owner-authorized D9 diagnostic baseline",
+    );
+
+    assert_eq!(outcome.code, 0, "{}{}", outcome.stdout, outcome.stderr);
+    assert_eq!(outcome.findings(), vec![]);
+    assert_eq!(
+        outcome.notes(),
+        vec![finding("quality-change", KNOWN_FAILURES)]
+    );
+}
+
+/// Removing an entry from `ci/known-failures.toml` tightens the ratchet and
+/// passes freely without any trailer.
+#[test]
+fn removing_known_failure_passes_floor_guard_without_trailer() {
+    let (workspace, base) = repository(&[(KNOWN_FAILURES, TWO_KNOWN_FAILURES)]);
+    workspace.write(KNOWN_FAILURES, ONE_KNOWN_FAILURE.as_bytes());
+
+    assert_clean(&guard(&workspace, &base, "fix: resolve tracked failure"));
+}
+
+/// Malformed or unlinked entries in `ci/known-failures.toml` fail `floor-guard`
+/// unconditionally, even when a `Quality-change` trailer is present.
+#[test]
+fn malformed_known_failure_entry_fails_even_with_trailer() {
+    let (workspace, base) = repository(&[(KNOWN_FAILURES, "")]);
+    workspace.write(
+        KNOWN_FAILURES,
+        br#"
+[[failure]]
+runner = "nextest"
+id = "crate::broken"
+issue = "TBD"
+recorded_at = "2026-11-30"
+reason = "missing real issue"
+"#,
+    );
+
+    let outcome = guard(
+        &workspace,
+        &base,
+        "chore(ci): bad entry\n\nQuality-change: ci/known-failures.toml: trying to bypass validation",
+    );
+
+    assert_eq!(outcome.code, 1, "{}", outcome.stdout);
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("known-failures-invalid", KNOWN_FAILURES)]
+    );
+}

@@ -5,6 +5,10 @@
 //! `--product foxhound|collie`, single-feature targeting via `--feature <name>`,
 //! `--mode wall|counted|both`, `--allow-dev-slot`, and `--dry-run` config
 //! verification without affecting `just quick` or `just merge`.
+//!
+//! Size: one concern, the Layer 2 ablation orchestrator (schema, marginal deltas,
+//! interaction overhead, dry-run validation, and HostBackend dispatch) kept together
+//! alongside its `foxhound` and `collie` product submodules.
 #![expect(
     clippy::disallowed_methods,
     reason = "goodfetch-bench orchestrates isolated worker subprocesses and JSON artifacts synchronously (STYLE.md)"

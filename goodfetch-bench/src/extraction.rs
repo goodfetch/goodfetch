@@ -10,6 +10,9 @@
 //! Supports both the deterministic, copyright-free 5-template Proving ground
 //! corpus (`corpus.localhost`) and an optional out-of-Git local open-license
 //! corpus directory (`--local-corpus`).
+//!
+//! Size: one concern, the Layer 2 HTML extraction corpus loader, token F1 and
+//! ROUGE-LSum scorer, Pareto frontier computation, and real extractor driver.
 #![expect(
     clippy::disallowed_methods,
     reason = "goodfetch-bench reads local corpus directories and writes JSON reports synchronously (STYLE.md)"

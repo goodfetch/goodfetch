@@ -1876,12 +1876,13 @@ counts *args:
     cargo run --quiet --bin xtask -- counts {{ args }}
 
 # The counted performance figures of what changed, against `base` (the merge
-# base with `origin/main` by default), with CI's thresholds (ADR 0071); the
-# Quality register's counted rows are `just counted-rows`'. Natively on
-# Linux, in the pinned CI image through Docker or Podman elsewhere, and
-# listed as skipped without either (ci/perf.sh).
-perf base="":
-    ci/perf.sh {{ base }}
+# base with `origin/main` by default), with CI's thresholds (ADR 0071), or
+# `just perf drift-scan` / `just perf checkpoint` for the local E-Divisive
+# checkpoint series (amended ADR 0071); the Quality register's counted rows
+# are `just counted-rows`'. Natively on Linux, in the pinned CI image through
+# Docker or Podman elsewhere, and listed as skipped without either (ci/perf.sh).
+perf *args:
+    ci/perf.sh {{ args }}
 
 # The Quality register's counted rows alone, as the gate runs them, a step
 # of their own beside perf's: `counts --fast`, then `counts --deep`, and

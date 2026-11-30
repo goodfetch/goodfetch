@@ -11,14 +11,14 @@ use std::path::{Path, PathBuf};
 
 use crate::workspace::Workspace;
 
-/// The counted rows' calls, in the order the script makes them.
-const COUNTS: [&str; 6] = [
-    "counts",
-    "counts --prove",
-    "counts --strace",
-    "counts --strace --prove",
-    "counts --valgrind",
-    "counts --valgrind --prove",
+/// The counted rows' calls, in the order the script makes them: fast rows
+/// with conditional `--prove-if-changed`, then deep Callgrind/DHAT/strace rows
+/// with conditional `--prove-if-changed`.
+const COUNTS: [&str; 4] = [
+    "counts --fast",
+    "counts --fast --prove-if-changed HEAD",
+    "counts --deep",
+    "counts --deep --prove-if-changed HEAD",
 ];
 
 /// A folder of stand-ins: Valgrind and gungraun-runner, which the script
@@ -153,7 +153,7 @@ fn the_counted_rows_run_alone_at_low_priority() {
 fn a_red_counted_row_fails_the_counted_rows_with_its_status() {
     let workspace = Workspace::from_fixture("empty");
     let stand_ins = stand_ins(&workspace);
-    std::fs::write(stand_ins.join("failing"), "counts --strace").unwrap();
+    std::fs::write(stand_ins.join("failing"), "counts --deep").unwrap();
 
     let run = perf(&workspace, &stand_ins, "--counted-rows");
 
@@ -162,7 +162,7 @@ fn a_red_counted_row_fails_the_counted_rows_with_its_status() {
 }
 
 /// The rows read under Valgrind run through gungraun-runner: a local host
-/// without it runs the others and lists the rest as skipped.
+/// without it runs the fast rows and lists the deep rows as skipped.
 #[test]
 fn without_gungraun_the_counted_rows_list_the_valgrind_rows_as_skipped() {
     let workspace = Workspace::from_fixture("empty");
@@ -172,11 +172,69 @@ fn without_gungraun_the_counted_rows_list_the_valgrind_rows_as_skipped() {
     let run = perf(&workspace, &stand_ins, "--counted-rows");
 
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert_eq!(run.calls, COUNTS[..4], "{}", run.stderr);
+    assert_eq!(run.calls, COUNTS[..2], "{}", run.stderr);
     assert!(
         run.skipped.starts_with("just counted-rows: skipped"),
         "{}",
         run.skipped
+    );
+}
+
+/// `ci/perf.sh drift-scan` dispatches directly to `xtask perf drift-scan`
+/// without requiring Valgrind or gungraun-runner.
+#[test]
+fn perf_script_dispatches_drift_scan_without_valgrind() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_ins = stand_ins(&workspace);
+    std::fs::remove_file(stand_ins.join("valgrind")).unwrap();
+    std::fs::remove_file(stand_ins.join("gungraun-runner")).unwrap();
+
+    let run = perf(&workspace, &stand_ins, "drift-scan");
+
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.calls, ["perf drift-scan"], "{}", run.stderr);
+}
+
+/// `xtask perf checkpoint` appends manual/milestone checkpoints locally, and
+/// `xtask perf drift-scan` performs a read-only E-Divisive scan localizing a
+/// `+3%` step change to its introducing commit once 15+ checkpoints exist.
+#[test]
+fn checkpoint_writer_and_read_only_drift_scan_localize_step_change() {
+    let workspace = Workspace::from_fixture("empty");
+    let series = workspace.path().join("local-series/checkpoints.jsonl");
+    let noise: [f64; 20] = [
+        -3.0, 2.5, -1.5, 3.5, -2.0, 1.5, -3.5, 2.0, -1.0, 1.0, -2.0, 3.0, -1.5, 2.5, -3.0, 1.0,
+        -2.5, 3.0, -1.0, 2.0,
+    ];
+    for (i, delta) in noise.iter().enumerate() {
+        let base = if i < 12 { 1000.0 } else { 1030.0 };
+        let value = base + delta;
+        let kind = if i % 6 == 0 { "milestone" } else { "manual" };
+        let outcome = workspace.xtask(&[
+            "perf",
+            "checkpoint",
+            "--kind",
+            kind,
+            "--commit",
+            &format!("main-{i:02}"),
+            "--metric",
+            &format!("goodfetch-engine/dispatch Ir={value:.2}"),
+            "--series",
+            series.to_str().unwrap(),
+        ]);
+        assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
+    }
+
+    let before_bytes = std::fs::read(&series).unwrap();
+    let scan = workspace.xtask(&["perf", "drift-scan", "--series", series.to_str().unwrap()]);
+    let after_bytes = std::fs::read(&series).unwrap();
+
+    assert_eq!(scan.code, 0, "{}\n{}", scan.stdout, scan.stderr);
+    assert_eq!(before_bytes, after_bytes, "drift-scan must be read-only");
+    assert!(
+        scan.stdout.contains("main-12"),
+        "expected step change localized to commit main-12:\n{}",
+        scan.stdout
     );
 }
 

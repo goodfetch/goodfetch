@@ -26,6 +26,14 @@ source "$root/ci/container.sh"
 source "$root/ci/output-value.sh"
 
 requested=${1:-}
+if [[ $requested == drift-scan ]]; then
+  shift
+  exec cargo run --quiet --bin xtask -- perf drift-scan "$@"
+fi
+if [[ $requested == checkpoint ]]; then
+  shift
+  exec cargo run --quiet --bin xtask -- perf checkpoint "$@"
+fi
 counting=no recipe="just perf"
 if [[ $requested == --counted-rows ]]; then
   counting=yes recipe="just counted-rows"
@@ -76,17 +84,23 @@ command -v valgrind >/dev/null 2>&1 || skip "$recipe" "Valgrind is not installed
 #    (`GOODFETCH_CALLGRIND_NAMES`), and Linux `strace` cross-checks.
 # 3. `--prove`: runs ONLY when explicitly requested (`GOODFETCH_COUNTS_PROVE=1`)
 #    or when counter-infrastructure inputs changed since `prove_base`.
-counted_rows() {
-  local prove_base
-  prove_base=$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse HEAD~1 2>/dev/null || echo HEAD)
+counted_rows_fast() {
+  local prove_base=$1
   nice -n 10 cargo run --quiet --bin xtask -- counts --fast
-  nice -n 10 cargo run --quiet --bin xtask -- counts --deep
   if [[ ${GOODFETCH_COUNTS_PROVE:-0} == 1 ]]; then
     nice -n 10 cargo run --quiet --bin xtask -- counts --fast --prove
+  else
+    nice -n 10 cargo run --quiet --bin xtask -- counts --fast --prove-if-changed "$prove_base"
+  fi
+}
+
+counted_rows_deep() {
+  local prove_base=$1
+  nice -n 10 cargo run --quiet --bin xtask -- counts --deep
+  if [[ ${GOODFETCH_COUNTS_PROVE:-0} == 1 ]]; then
     nice -n 10 cargo run --quiet --bin xtask -- counts --deep --prove
     nice -n 10 cargo run --quiet --bin xtask -- counts --strace --prove
   else
-    nice -n 10 cargo run --quiet --bin xtask -- counts --fast --prove-if-changed "$prove_base"
     nice -n 10 cargo run --quiet --bin xtask -- counts --deep --prove-if-changed "$prove_base"
   fi
 }
@@ -95,9 +109,11 @@ counted_rows() {
 # for load beside other work), so they yield the CPU to the gate's other
 # steps and take all of it on an idle host.
 if [[ $counting == yes ]]; then
+  prove_base=$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse --verify --quiet HEAD~1 2>/dev/null || echo HEAD)
+  counted_rows_fast "$prove_base"
   command -v gungraun-runner >/dev/null 2>&1 ||
     skip "just counted-rows" "the rows read under Valgrind need gungraun-runner, which is not installed on this host"
-  counted_rows
+  counted_rows_deep "$prove_base"
   exit 0
 fi
 

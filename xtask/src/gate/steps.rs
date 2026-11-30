@@ -40,8 +40,8 @@ pub(crate) enum Step {
     /// Early cross-compile guard (ADR 0135; spec #4185, issue 4195): compiles
     /// every workspace test binary (`tests/it/` included) without running
     /// tests, checks benchmark targets, and runs `cargo check` for Windows and
-    /// Linux musl targets so cross-platform and integration-test compile
-    /// errors can never merge silently on the quick gate.
+    /// Linux musl targets. Runs in the full forms (`all`, `changed`); moved out
+    /// of `quick` until M1 finishes (owner decision, 2026-11-30 18:30Z).
     CrossCompile,
     Lint,
     FeatureCombinations,
@@ -556,11 +556,7 @@ const fn in_the_quick_form(step: Step) -> bool {
     step.judges_the_whole_change()
         || matches!(
             step,
-            Step::CrossCompile
-                | Step::Lint
-                | Step::Quick
-                | Step::JourneysTasks
-                | Step::CodegenTests
+            Step::Lint | Step::Quick | Step::JourneysTasks | Step::CodegenTests
         )
 }
 

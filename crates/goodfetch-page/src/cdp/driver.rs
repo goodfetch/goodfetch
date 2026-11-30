@@ -245,6 +245,14 @@ tokio::task_local! {
     /// on `C7.relay_auth_pages` (#1895). Work the opening spawns, which it
     /// does not await, counts nothing there.
     static OPENING: bool;
+
+    /// Set while a page releases to become a Spare page: each command sent
+    /// meanwhile counts on `C7.release_commands` (ADR 0143).
+    static RELEASING: ();
+
+    /// Set while a browser-fetch HTTP hop runs: each command sent meanwhile
+    /// counts on `C7.hop_commands` (ADR 0143; #3266).
+    static HOP: ();
 }
 
 /// Runs `opening`, a page's opening, from its target's creation to its last
@@ -255,6 +263,18 @@ tokio::task_local! {
 pub(crate) async fn counted_as_opening<F: Future>(work: &CountedWork, opening: F) -> F::Output {
     let opening = Box::pin(OPENING.scope(true, opening));
     tasks::counting_starts(work.clone(), Row::PageTasks, opening).await
+}
+
+/// Runs `releasing`, a page's release work to become a Spare page, counting
+/// each CDP command it sends on `C7.release_commands` (ADR 0143).
+pub(crate) async fn counted_as_releasing<F: Future>(releasing: F) -> F::Output {
+    Box::pin(RELEASING.scope((), releasing)).await
+}
+
+/// Runs `hop`, a browser-fetch HTTP hop, counting each CDP command it sends
+/// on `C7.hop_commands` (ADR 0143; #3266).
+pub(crate) async fn counted_as_hop<F: Future>(hop: F) -> F::Output {
+    Box::pin(HOP.scope((), hop)).await
 }
 
 /// What is a browser's own, which its owner's value holds and every handle
@@ -509,6 +529,12 @@ impl Browser {
         if OPENING.try_with(|&opening| opening).unwrap_or(false) {
             self.work.count(Row::PageOpeningCommands);
         }
+        if RELEASING.try_with(|()| ()).is_ok() {
+            self.work.count(Row::PageReleaseCommands);
+        }
+        if HOP.try_with(|()| ()).is_ok() {
+            self.work.count(Row::HopCommands);
+        }
     }
 
     /// The Error code `failure` raises from `call`, naming how the browser
@@ -761,7 +787,10 @@ impl Behind {
     ///
     /// Dropping the future stops waiting: the browser still closes.
     pub(crate) async fn stop(&self) {
-        self.owned().0.stop().await;
+        match self {
+            Self::Launched(browser) => browser.close().await,
+            Self::Borrowed(browser) => browser.stop().await,
+        }
     }
 }
 
@@ -1057,6 +1086,10 @@ pub(crate) struct LocalBrowser {
     /// every task started for it, so its stop closes the browser and ends
     /// them all.
     owner: TaskOwner,
+    /// Cancelled when [`LocalBrowser::close`] shuts down this browser, after
+    /// the Run's Sessions have waited for any in-flight detached page closes
+    /// (#2181), rather than racing them on the Run's token.
+    close_browser: CancellationToken,
     /// The browser's own state, which its owner holds.
     state: Arc<BrowserState>,
     launched: OnceCell<Browser>,
@@ -1094,6 +1127,7 @@ impl LocalBrowser {
             number,
             window,
             owner,
+            close_browser: CancellationToken::new(),
             state,
             launched: OnceCell::new(),
             released: Mutex::new(None),
@@ -1111,6 +1145,7 @@ impl LocalBrowser {
     ///
     /// Dropping the future stops waiting: the browser still closes.
     pub(crate) async fn close(&self) {
+        self.close_browser.cancel();
         self.owner.stop().await;
     }
 
@@ -1183,6 +1218,12 @@ impl Attempt {
     }
 }
 
+impl Drop for LocalBrowser {
+    fn drop(&mut self) {
+        self.close_browser.cancel();
+    }
+}
+
 impl Connect for LocalBrowser {
     fn uses_default_context(&self) -> bool {
         self.profile.is_some()
@@ -1199,7 +1240,7 @@ impl Connect for LocalBrowser {
                     released.cancelled().await;
                 }
                 let tasks = self.run.identity.starting_on(&self.owner);
-                let attempt = self.owner.child_token();
+                let attempt = self.close_browser.child_token();
                 let launched = launch(
                     (&self.run, &tasks),
                     (&self.launcher, &self.home, &self.pins),
@@ -1682,11 +1723,20 @@ impl<B: Connect> SessionDriver<B> {
     }
 
     /// Opens a page in the Session, of `visibility`, its navigations'
-    /// deadline its Run's `timeout.navigation`.
+    /// deadline its Run's `timeout.navigation`, counted on
+    /// `C7.opening_commands` and `C7.page_tasks`.
     pub(crate) async fn new_page(&self, visibility: Visibility) -> Result<PageDriver, CallError> {
         let browser = self.browser.connect().await?;
         let work = browser.work.clone();
         counted_as_opening(&work, self.new_page_in(browser, visibility)).await
+    }
+
+    /// Opens an engine-internal hidden page (such as a browser-fetch HTTP hop
+    /// page) in the Session without counting its setup on program-page
+    /// `C7.opening_commands` / `C7.page_tasks` (#2100, #3266).
+    pub(crate) async fn new_engine_page(&self) -> Result<PageDriver, CallError> {
+        let browser = self.browser.connect().await?;
+        self.new_page_in(browser, Visibility::Hidden).await
     }
 
     /// Opens a page in the Session, of `visibility`, in its browser
@@ -1879,8 +1929,9 @@ pub(crate) struct PageShared {
     /// page's.
     waits: Option<Arc<PermitWaits>>,
     /// The document reader Foxhound registered on it, no part of its
-    /// value: none on a program's page (ADR 0119).
-    reader: Option<page_value::Reader>,
+    /// value: none on a program's page (ADR 0119), replaced with its
+    /// request part on Spare-page reuse (ADR 0143).
+    reader: Arc<watch::Sender<Option<page_value::Reader>>>,
 }
 
 /// One page's target, driven over its CDP session.
@@ -1925,7 +1976,7 @@ impl PageDriver {
                 other_code: Arc::new(watch::Sender::new(0)),
                 value: RequestValue::new(PageValue::empty()),
                 waits: None,
-                reader: None,
+                reader: Arc::new(watch::Sender::new(None)),
             }),
         }
     }
@@ -2375,14 +2426,25 @@ impl PageDriver {
 
     /// The page reading its documents through `reader`, when one is
     /// registered.
-    pub(crate) fn with_reader(mut self, reader: Option<page_value::Reader>) -> Self {
-        Arc::make_mut(&mut self.shared).reader = reader;
+    pub(crate) fn with_reader(self, reader: Option<page_value::Reader>) -> Self {
+        self.reader.send_replace(reader);
         self
     }
 
+    /// Replaces the document reader registered on the page (shared across all
+    /// driver clones, including interception's reader task, ADR 0143).
+    pub(crate) fn replace_reader(&self, reader: Option<page_value::Reader>) {
+        self.reader.send_replace(reader);
+    }
+
     /// The document reader registered on the page, if any.
-    pub(crate) fn reader(&self) -> Option<&page_value::Reader> {
-        self.reader.as_ref()
+    pub(crate) fn reader(&self) -> Option<page_value::Reader> {
+        self.reader.borrow().clone()
+    }
+
+    /// Whether the page's target or its browser connection has already ended.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.browser.connection.is_closed() || self.page_reader.is_ended()
     }
 
     /// Asks the page's navigation gate to admit `navigation`, answering its
@@ -2573,6 +2635,25 @@ impl PageDriver {
                 Some(&self.session),
                 &page::CloseParams {},
                 &Call::Action { operation },
+            )
+            .await
+            .map(drop)
+    }
+
+    /// Navigates the page to `about:blank` during release (`spare_page: blank`,
+    /// ADR 0143), sending `Page.navigate` unleased so a released attempt's
+    /// ended lease does not withhold it.
+    pub(crate) async fn navigate_blank(&self) -> Result<(), Failure> {
+        self.browser
+            .send_unleased(
+                Some(&self.session),
+                &page::NavigateParams {
+                    url: "about:blank".to_owned(),
+                    referrer: None,
+                    transition_type: None,
+                    frame_id: None,
+                    referrer_policy: None,
+                },
             )
             .await
             .map(drop)

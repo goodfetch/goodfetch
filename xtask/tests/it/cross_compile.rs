@@ -1,9 +1,9 @@
-//! The early `CrossCompile` guard step in the `T1` gate form (ADR 0135;
-//! spec #4185, issue 4195): proves `xtask gate steps` schedules
-//! `cross-compile` in the `quick`, `batch`, `all`, and `changed` forms (and
-//! omits it in `docs`), and proves `ci/cross-compile.sh` fails red when a
-//! `tests/it/` integration binary, a benchmark target, or a Windows/musl
-//! target-gated module fails to compile.
+//! The early `CrossCompile` guard step in the full gate forms (ADR 0135;
+//! spec #4185, issue 4195; 2026-11-30 18:30Z owner decision): proves
+//! `xtask gate steps` schedules `cross-compile` in the `all` and `changed`
+//! forms (and omits it in `quick`, `batch`, and `docs`), and proves
+//! `ci/cross-compile.sh` fails red when a `tests/it/` integration binary, a
+//! benchmark target, or a Windows/musl target-gated module fails to compile.
 #![cfg(unix)]
 
 use std::path::Path;
@@ -60,8 +60,6 @@ fn run_cross_compile(workspace: &Path) -> std::process::Output {
 }
 
 #[rstest]
-#[case::quick("quick")]
-#[case::batch("batch")]
 #[case::all("all")]
 #[case::changed("changed")]
 fn gate_steps_include_cross_compile_before_lint(#[case] form: &str) {
@@ -84,6 +82,22 @@ fn gate_steps_include_cross_compile_before_lint(#[case] form: &str) {
         "cross-compile must run before lint in form {form}: {steps:?}"
     );
     assert_eq!(value(&outcome, "cross-compile.just"), "cross-compile");
+}
+
+#[rstest]
+#[case::quick("quick")]
+#[case::batch("batch")]
+fn gate_steps_omit_cross_compile_in_quick_and_batch_forms(#[case] form: &str) {
+    let workspace = Workspace::from_fixture("empty");
+
+    let outcome = workspace.xtask(&["gate", "steps", "--form", form]);
+    assert_eq!(outcome.code, 0, "form {form}: {}", outcome.stderr);
+    let steps_raw = value(&outcome, "steps");
+    let steps: Vec<&str> = steps_raw.split(' ').collect();
+    assert!(
+        !steps.contains(&"cross-compile"),
+        "{form} form must not run cross-compile: {steps:?}"
+    );
 }
 
 #[test]

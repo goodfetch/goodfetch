@@ -2307,7 +2307,7 @@ impl PageContext {
                 }
                 RedirectAction::Handle => {
                     if let Some(reader) = self.driver.reader() {
-                        self.read_document(reader, paused, status, true).await;
+                        self.read_document(&reader, paused, status, true).await;
                     } else {
                         let read = self.read_paused_body(paused.id()).await;
                         self.stage_read_paused(paused, &read);
@@ -2347,7 +2347,7 @@ impl PageContext {
             && !cdp_response::redirects(status)
             && let Some(reader) = self.driver.reader()
         {
-            self.read_document(reader, paused, status, false).await;
+            self.read_document(&reader, paused, status, false).await;
             return;
         }
         // A response that never came (an error-stage pause) has no document

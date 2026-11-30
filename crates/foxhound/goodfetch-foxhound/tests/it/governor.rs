@@ -398,22 +398,28 @@ fn a_handler_waiting_for_governor_admission_is_named_in_progress_and_handler_los
     }));
 
     // Wait for the handler request (page 1 holds the governor's 1 floor permit).
-    loop {
+    let handle = loop {
         let message = engine.next().expect("engine closed before handle");
         if message["method"] == "crawl_request.handle" {
-            break;
+            break message["params"].clone();
         }
         if message["id"] == "start" {
             assert!(message.get("result").is_some(), "{message}");
         }
-    }
+    };
 
     // Ask for a second browser page while still holding the first.
     engine.send(&json!({
         "jsonrpc": "2.0",
         "id": "second-page",
         "method": "run.new_page",
-        "params": { "run_id": "handler-adm" },
+        "params": {
+            "run_id": "handler-adm",
+            "attempt": {
+                "crawl_request_id": handle["crawl_request"]["id"],
+                "lease_epoch": handle["lease_epoch"],
+            },
+        },
     }));
 
     let waiting = wait_for_in_flight_phase(&mut engine, "handler-adm", "waiting_for_admission");

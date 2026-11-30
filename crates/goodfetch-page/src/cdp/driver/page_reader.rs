@@ -109,6 +109,12 @@ impl PageReader {
         &self.0.worlds
     }
 
+    /// Whether the page's event reader has already stopped (target detached,
+    /// browser closed, or reader fell behind).
+    pub(super) fn is_ended(&self) -> bool {
+        self.0.asks.is_closed()
+    }
+
     /// Ensures the reader is listed under `session`, a child target's
     /// session, so its navigation and detach events reach the reader.
     pub(super) fn watch_session(&self, session: &TargetSession) {

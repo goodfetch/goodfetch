@@ -2585,6 +2585,16 @@ impl PageInterception {
             state.routes.replace_request();
             lock(&state.failure).take();
             state.navigation.ended();
+            state.filter_lists_off.store(false, Ordering::Release);
+            state.lists_blocked.store(0, Ordering::Release);
+            state.lists_blocked_wall.store(0, Ordering::Release);
+            state.removed_fields.store(0, Ordering::Release);
+            lock(&state.hook_blocked).clear();
+            state.has_hook_blocks.store(false, Ordering::Release);
+            lock(&state.pending_cache).take();
+            state.navigation_cache_hit.store(false, Ordering::Release);
+            lock(&state.set_cookie_headers).clear();
+            lock(&state.discovery).take();
         }
     }
 }

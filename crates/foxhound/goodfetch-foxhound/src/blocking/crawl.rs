@@ -1167,3 +1167,76 @@ const _: () = {
     send_sync_static::<ReadRecords<()>>();
     send_sync_static::<ReadRejectedRecords>();
 };
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use goodfetch_collie_client::transport::Endpoint;
+    use goodfetch_collie_client::{ClientConnection, ConnectionRuntime};
+    use serde_json::Value;
+
+    use super::{Crawl, CrawlContext};
+    use crate::crawl::tests::{
+        assert_attempt_new_pages, foxhound_hello, run_fake_attempt_engine, scripted_network,
+    };
+    use crate::crawl_requests::CrawlRequests;
+    use crate::{Seed, StartCrawl};
+
+    /// Blocking [`CrawlContext`] handlers bind `ctx.page()?.session().new_page()`
+    /// to their `(crawl_request_id, lease_epoch)` across worker threads, while
+    /// program `Run::new_page()` omits `attempt` (#2288).
+    #[test]
+    fn blocking_crawl_handler_attaches_attempt_pair_on_session_new_page() {
+        let (network, lines, writer) = scripted_network();
+        let runtime = goodfetch_test_support::real_time_runtime();
+        let seen = runtime.block_on(async {
+            let peer = run_fake_attempt_engine(
+                lines,
+                writer,
+                "run-blocking-crawl",
+                &[("req-1", 3), ("req-2", 4)],
+            );
+            let program = async {
+                let (connection, _) = ClientConnection::open(
+                    ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                    &network,
+                    &Endpoint::InMemory,
+                    foxhound_hello(),
+                )
+                .await
+                .unwrap();
+                let requests = Arc::new(CrawlRequests::default());
+                let mut crawl = Crawl::new();
+                let page = crawl.label::<Value>("page").unwrap();
+                crawl
+                    .handle(&page, |ctx: CrawlContext<Value>| {
+                        let _opened = ctx.page()?.session().new_page().send()?;
+                        Ok(())
+                    })
+                    .unwrap();
+
+                let run = StartCrawl::new(
+                    &connection,
+                    &requests,
+                    &crawl,
+                    [Seed::new("https://shop.test/req-1", &page, Value::Null)],
+                )
+                .await
+                .unwrap();
+                let program_page = run.run().new_page().await.unwrap();
+                let report = crawl.inner.serve(&run).await.unwrap();
+                assert_eq!(
+                    report.report.lifecycle,
+                    goodfetch_protocol::run::Lifecycle::Finished
+                );
+                drop(program_page);
+                connection.close().await.unwrap();
+            };
+            let (recorded, ()) = tokio::join!(peer, program);
+            recorded
+        });
+
+        assert_attempt_new_pages(&seen, &[("req-1", 3), ("req-2", 4)]);
+    }
+}

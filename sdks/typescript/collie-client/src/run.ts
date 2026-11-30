@@ -517,7 +517,7 @@ function withPageAttempt<Types extends Record<keyof Types, OperationTypes>>(
       options: CallOptions,
     ): Promise<Types[Name]["result"]> {
       if (
-        (operation === "session.new_page" || operation === "run.new_page") &&
+        operation === "session.new_page" &&
         typeof params === "object" &&
         params !== null &&
         !("attempt" in params)

@@ -1028,3 +1028,125 @@ async fn page_opening_matches_exact_attempt_and_program_page_is_ungated() {
 
     live.finish().await;
 }
+
+/// Out-of-order drops of overlapping [`OwnOpening`] guards (e.g. a cancelled
+/// tier-race navigation unwinding after an escalation already entered its own
+/// opening) must preserve the newer opening's `own_hand_over`, while LIFO drops
+/// restore the enclosing opening's `own_hand_over`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test builds a test runtime for the in-memory OwnOpening drop-order test"
+)]
+#[tokio::test]
+async fn own_opening_out_of_order_drop_preserves_newer_hand_over() {
+    use goodfetch_engine::lease::LeaseCheck;
+
+    use super::{BorrowedAttemptKey, FetchTiers, OwnOpening};
+
+    let live = LiveRun::start().await;
+    let run_id = live.browser.identity.id().clone();
+    let (of_run, second_copies) = test_run_hand_over(&live).await;
+    let lease: Arc<dyn LeaseCheck> = Arc::new(ToggleLease {
+        released: crate::sync::Mutex::new(false),
+    });
+    let limits =
+        goodfetch_engine::response_limits::Limits::of_run(live.browser.identity.settings());
+    let base = test_hand_over(&of_run, &second_copies, "req-race", 1, Arc::clone(&lease));
+    let first = Arc::new(base.capturing(crate::Capture::under(limits)));
+    let second = Arc::new(base.capturing(crate::Capture::under(limits)));
+
+    let tiers = FetchTiers::new();
+    let guard = tiers.attempt_pages(Arc::clone(&base));
+    let attempt = base.attempt();
+    let lookup = BorrowedAttemptKey::from_hand_over(&base);
+
+    // Out-of-order drop: #1 enters, #2 enters, #1 drops first -> #2 stays active.
+    let opening_1 = OwnOpening::enter(&tiers.served, lookup, Arc::clone(&first));
+    let opening_2 = OwnOpening::enter(&tiers.served, lookup, Arc::clone(&second));
+    let active_before = tiers
+        .lookup_attempt(&run_id, &attempt, true)
+        .expect("active opening");
+    assert!(Arc::ptr_eq(&active_before, &second));
+
+    drop(opening_1);
+    let active_after_first_drop = tiers
+        .lookup_attempt(&run_id, &attempt, true)
+        .expect("newer opening must survive out-of-order drop of older opening");
+    assert!(Arc::ptr_eq(&active_after_first_drop, &second));
+
+    drop(opening_2);
+    let restored_base = tiers
+        .lookup_attempt(&run_id, &attempt, true)
+        .expect("base hand_over restored once all openings drop");
+    assert!(Arc::ptr_eq(&restored_base, &base));
+
+    // Nested LIFO drop: #1 enters, #2 enters, #2 drops first -> #1 restored.
+    let outer = OwnOpening::enter(&tiers.served, lookup, Arc::clone(&first));
+    let inner = OwnOpening::enter(&tiers.served, lookup, Arc::clone(&second));
+    drop(inner);
+    let restored_outer = tiers
+        .lookup_attempt(&run_id, &attempt, true)
+        .expect("enclosing opening restored on LIFO drop");
+    assert!(Arc::ptr_eq(&restored_outer, &first));
+    drop(outer);
+    assert!(Arc::ptr_eq(
+        &tiers.lookup_attempt(&run_id, &attempt, true).unwrap(),
+        &base
+    ));
+
+    drop(guard);
+    assert!(tiers.table_counts().is_empty());
+    live.finish().await;
+}
+
+/// [`AttemptPages::scoped_hand_over`] applies a temporary [`HandOver`] (such as
+/// attaching a browser-sample `Capture`) only while its guard is held and
+/// restores the base [`HandOver`] on drop so subsequent tiers never see stale
+/// capture state.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test builds a test runtime for the in-memory scoped_hand_over test"
+)]
+#[tokio::test]
+async fn scoped_hand_over_restores_previous_on_drop() {
+    use goodfetch_engine::lease::LeaseCheck;
+
+    use super::FetchTiers;
+
+    let live = LiveRun::start().await;
+    let run_id = live.browser.identity.id().clone();
+    let (of_run, second_copies) = test_run_hand_over(&live).await;
+    let lease: Arc<dyn LeaseCheck> = Arc::new(ToggleLease {
+        released: crate::sync::Mutex::new(false),
+    });
+    let limits =
+        goodfetch_engine::response_limits::Limits::of_run(live.browser.identity.settings());
+    let base = test_hand_over(&of_run, &second_copies, "req-sample", 1, lease);
+    let with_capture = Arc::new(base.capturing(crate::Capture::under(limits)));
+
+    let tiers = FetchTiers::new();
+    let guard = tiers.attempt_pages(Arc::clone(&base));
+    let attempt = base.attempt();
+    assert!(
+        tiers
+            .lookup_attempt(&run_id, &attempt, false)
+            .unwrap()
+            .capture
+            .is_none()
+    );
+
+    {
+        let _scope = guard.scoped_hand_over(Arc::clone(&with_capture));
+        let during = tiers.lookup_attempt(&run_id, &attempt, false).unwrap();
+        assert!(during.capture.is_some());
+        assert!(Arc::ptr_eq(&during, &with_capture));
+    }
+
+    let after = tiers.lookup_attempt(&run_id, &attempt, false).unwrap();
+    assert!(after.capture.is_none());
+    assert!(Arc::ptr_eq(&after, &base));
+
+    drop(guard);
+    assert!(tiers.table_counts().is_empty());
+    live.finish().await;
+}

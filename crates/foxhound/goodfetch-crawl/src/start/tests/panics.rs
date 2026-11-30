@@ -201,12 +201,44 @@ fn a_run_stopped_while_a_page_is_served_leaves_no_table_entry() {
     );
 }
 
-/// An attempt that panics leaves zero entries in
-/// [`goodfetch_fetch_tier::FetchTiers`]'s tables (#2288).
+/// An attempt that panics while a served page is live (`pages.open >= 1`)
+/// leaves zero entries in [`goodfetch_fetch_tier::FetchTiers`]'s tables
+/// (#2288).
 #[test]
 fn an_attempt_that_panics_leaves_no_table_entry() {
+    use std::sync::{Arc, OnceLock};
+
+    use goodfetch_fetch_tier::{FetchTiers, TableCounts};
+    use goodfetch_memory_site::{MemorySite, Page};
+
+    const SERVED_PAGE: &str = "/served-then-panics";
+    const PANIC_LICENSE: &str = "/panics-license.xml";
+
     let env = TestEnv::new();
-    let fetch_tiers = tiers();
+    let tiers_slot: Arc<OnceLock<FetchTiers>> = Arc::new(OnceLock::new());
+    let during_slot: Arc<OnceLock<TableCounts>> = Arc::new(OnceLock::new());
+    let tiers_for_site = Arc::clone(&tiers_slot);
+    let during_for_site = Arc::clone(&during_slot);
+    let fetch_tiers = MemorySite::new(move |url| match url.path() {
+        SERVED_PAGE => Page::html(
+            "<!doctype html><html><head><title>Page</title></head><body><h1>Page</h1></body></html>",
+        )
+        .with_header(
+            "link",
+            r#"<https://shop.test/panics-license.xml>; rel="license"; type="application/rsl+xml""#,
+        ),
+        PANIC_LICENSE => {
+            let counts = tiers_for_site
+                .get()
+                .expect("tiers slot initialized before crawl")
+                .table_counts();
+            let _ = during_for_site.set(counts);
+            panic!("the test's site panics during RSL check while served page is live");
+        }
+        _ => Page::html("<!doctype html><html><body></body></html>"),
+    })
+    .tiers();
+    assert!(tiers_slot.set(fetch_tiers.clone()).is_ok());
     let engine = engine_with(fetch_tiers.clone());
 
     let report = crawl_on(
@@ -219,11 +251,15 @@ fn an_attempt_that_panics_leaves_no_table_entry() {
                     json!({
                         "labels": { "page": {} },
                         "run_id": "panic-table",
-                        "seeds": [{ "url": format!("https://shop.test{PANICS}"), "label": "page" }],
+                        "seeds": [{ "url": format!("https://shop.test{SERVED_PAGE}"), "label": "page" }],
                         "settings": {
                             "crawl": {
                                 "handler": { "concurrency": 1 },
                                 "retry": { "engine_panicked": false },
+                            },
+                            "site_preferences": {
+                                "respect_use_signals": true,
+                                "purpose": "collect",
                             },
                         },
                     }),
@@ -241,6 +277,22 @@ fn an_attempt_that_panics_leaves_no_table_entry() {
     )
     .0;
 
+    let during = during_slot
+        .get()
+        .copied()
+        .expect("panic must happen during RSL license fetch while served page is live");
+    assert!(
+        during.open >= 1,
+        "served page must be live in pages.open when attempt panics, got {during:?}"
+    );
+    assert_eq!(
+        during.handed, 1,
+        "attempt hand-over must be live when attempt panics, got {during:?}"
+    );
+    assert_eq!(
+        during.by_attempt, 1,
+        "attempt ownership must be live when attempt panics, got {during:?}"
+    );
     assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
     assert_eq!(report["result"]["requests"]["failed"], json!(1), "{report}");
     let after = fetch_tiers.table_counts();

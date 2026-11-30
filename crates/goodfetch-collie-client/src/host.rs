@@ -152,7 +152,7 @@ impl<Id> Host<Id> {
     {
         let call = self.run.open_call(method, self.open(params));
         let call = if let Some(attempt) = &self.attempt
-            && matches!(method, "session.new_page" | "run.new_page")
+            && method == "session.new_page"
         {
             call.wire_attempt(attempt.clone())
         } else {

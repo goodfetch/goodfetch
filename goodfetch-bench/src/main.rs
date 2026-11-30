@@ -19,6 +19,7 @@ use goodfetch_bench::bricks::{BrickRunOptions, all_bricks, resolve_target};
 use goodfetch_bench::extraction::{
     DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, ExtractionRequest, run_extraction,
 };
+use goodfetch_bench::open_loop::{ArrivalSchedule, OpenLoopRequest, OpenLoopTarget, run_open_loop};
 use goodfetch_bench::runner::{MicroRunRequest, run_micro};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
 use goodfetch_bench::types::PageCacheMode;
@@ -48,6 +49,9 @@ enum Command {
     Micro(MicroArgs),
     /// Score HTML extraction quality (F1, ROUGE-LSum) and cost Pareto frontier (Layer 2).
     Extraction(ExtractionArgs),
+    /// Run coordinated-omission-free open-loop latency benchmarks with merged `HdrHistograms` (Layer 2).
+    #[command(name = "open-loop")]
+    OpenLoop(OpenLoopArgs),
     /// Internal isolated worker process spawned by `HostBackend` / Valgrind / `samply`.
     #[command(name = "__worker", hide = true)]
     Worker(WorkerArgs),
@@ -172,6 +176,40 @@ struct ExtractionArgs {
     json: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliScheduleKind {
+    ConstantRate,
+    Poisson,
+}
+
+#[derive(Args)]
+struct OpenLoopArgs {
+    /// Target service (`daemon-rpc`, `goodfetch-mcp`, `live-view`, `collie-pool`, `politeness-jitter`); omit to run all 5.
+    #[arg(long, value_enum)]
+    target: Option<OpenLoopTarget>,
+    /// Arrival schedule distribution (`constant-rate` or `poisson`).
+    #[arg(long, value_enum, default_value_t = CliScheduleKind::ConstantRate)]
+    schedule: CliScheduleKind,
+    /// Target arrival rate in requests per second.
+    #[arg(long, default_value_t = 100.0)]
+    rate: f64,
+    /// Number of scheduled arrivals per trial.
+    #[arg(long, default_value_t = 120)]
+    requests: u64,
+    /// Number of independent trials merged via `HdrHistogram::merge`.
+    #[arg(long, default_value_t = 2)]
+    trials: u32,
+    /// Connection/session concurrency for pooled targets.
+    #[arg(long, default_value_t = 4)]
+    concurrency: usize,
+    /// Deterministic RNG seed for Poisson arrivals.
+    #[arg(long, default_value_t = 4169)]
+    seed: u64,
+    /// Write the structured JSON open-loop report to this path.
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
 #[derive(Args)]
 struct WorkerArgs {
     /// Full `<family>/<case>` brick identifier.
@@ -193,7 +231,48 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Micro(args) => run_micro_cli(args),
         Command::Extraction(args) => run_extraction_cli(args),
+        Command::OpenLoop(args) => run_open_loop_cli(args),
         Command::Worker(args) => run_worker_cli(&args),
+    }
+}
+
+fn run_open_loop_cli(args: OpenLoopArgs) -> ExitCode {
+    let schedule = match args.schedule {
+        CliScheduleKind::ConstantRate => ArrivalSchedule::ConstantRate {
+            rate_per_sec: args.rate,
+        },
+        CliScheduleKind::Poisson => ArrivalSchedule::Poisson {
+            rate_per_sec: args.rate,
+            seed: args.seed,
+        },
+    };
+    let request = OpenLoopRequest {
+        target: args.target,
+        schedule,
+        requests_per_trial: args.requests,
+        trials: args.trials,
+        concurrency: args.concurrency,
+        json_out: args.json,
+    };
+    match run_open_loop(&request) {
+        Ok(report) => {
+            if request.json_out.is_none() {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("error: failed to serialize open-loop report: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print!("{}", report.format_markdown_table());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

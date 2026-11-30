@@ -11,6 +11,7 @@ mod extraction;
 mod frontier_storage;
 mod http_parse;
 mod memory_politeness_ipc;
+mod open_loop;
 
 use std::path::PathBuf;
 use std::process::{Command, Output};

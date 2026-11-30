@@ -2818,6 +2818,7 @@ dependencies = [
  "goodfetch-extractor",
  "goodfetch-fetch-tier",
  "goodfetch-frontier",
+ "goodfetch-mcp",
  "goodfetch-page",
  "goodfetch-protocol",
  "goodfetch-runtime",

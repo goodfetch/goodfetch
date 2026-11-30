@@ -12,6 +12,7 @@ pub mod extraction;
 pub mod gate;
 pub mod identity;
 pub mod lock;
+pub mod open_loop;
 pub mod platform;
 pub mod profiler;
 pub mod proving_ground;
@@ -37,6 +38,11 @@ pub use gate::{
 };
 pub use identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
 pub use lock::{HostLockGuard, HostLockManager};
+pub use open_loop::{
+    ArrivalSample, ArrivalSchedule, OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport,
+    OpenLoopRequest, OpenLoopTarget, OpenLoopTrialRecord, SimulatedTrial, TargetOpenLoopReport,
+    generate_arrival_offsets_ns, run_open_loop, simulate_open_loop,
+};
 #[cfg(target_os = "linux")]
 pub use platform::linux::LinuxHostBackend;
 #[cfg(target_os = "macos")]

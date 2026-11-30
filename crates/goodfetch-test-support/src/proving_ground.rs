@@ -401,6 +401,20 @@ impl ProvingGround {
             .map_err(|error| ProvingGroundError::Oracle(error.to_string()))
     }
 
+    /// `PUT /limited-proxy-hold` on its own address: holds the `limited`
+    /// forward proxy's first in-flight request while `held` is `true`, so two
+    /// concurrent requests deterministically meet at the proxy.
+    ///
+    /// # Errors
+    ///
+    /// `Oracle` when it gave no answer.
+    pub fn set_limited_proxy_hold(&self, held: bool) -> Result<(), ProvingGroundError> {
+        ureq::put(format!("http://{}/limited-proxy-hold", self.address))
+            .send_json(serde_json::json!({ "held": held }))
+            .map(drop)
+            .map_err(|error| ProvingGroundError::Oracle(error.to_string()))
+    }
+
     /// The client certificate its hosts that require mutual TLS accept,
     /// from `GET /client-certificate` and `GET /client-key`: the
     /// certificate written beside the certificate authority's file, the key

@@ -71,6 +71,7 @@ fn seed(url: &str) -> Seed {
         method: HttpMethod::get(),
         body: None,
         headers: std::collections::BTreeMap::new(),
+        secret_headers: std::collections::BTreeMap::new(),
         key: None,
     })
 }

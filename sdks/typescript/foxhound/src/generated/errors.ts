@@ -3,7 +3,7 @@
 import { PageError, ProgramError, RefusedError, UnavailableError, detailsOf, isCollieError, isGoodfetchError, retryAfterOf } from "@goodfetch/collie-client/generated";
 import type { CollieError, ErrorClass, ErrorFields } from "@goodfetch/collie-client/generated";
 import type { RunDetails } from "@goodfetch/collie-client/generated/types";
-import type { BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
+import type { BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
 import { foxhoundWire } from "./wire.ts";
 
 /**
@@ -418,6 +418,22 @@ export class ResponseUnavailableError extends PageError<"response_unavailable"> 
 }
 
 /**
+ * The handler called `keptResponse` or `keptResponses` on a crawl request whose Label keeps no responses (`fetch.kept_responses.urls` is empty). Set `fetch.kept_responses.urls` on the Label or the Run.
+ */
+export class ResponsesNotKeptError extends ProgramError<"responses_not_kept"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<ResponsesNotKeptDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "ResponsesNotKeptError", code: "responses_not_kept", group: "program", retryable: false });
+    this.typedDetails = detailsOf<ResponsesNotKeptDetails>(fields.details, ["label"]);
+  }
+}
+
+/**
  * The handler asked for its attempt to run again, with `ctx.retry(message)`, whose message this is; the attempt committed nothing, and its request is retried under `crawl.retry.max`. When the retries run out, the request ends `failed` with this error.
  */
 export class RetryRequestedError extends PageError<"retry_requested"> {
@@ -558,6 +574,7 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   response_not_document: ResponseNotDocumentError,
   response_not_ok: ResponseNotOKError,
   response_unavailable: ResponseUnavailableError,
+  responses_not_kept: ResponsesNotKeptError,
   retry_requested: RetryRequestedError,
   run_not_continuous: RunNotContinuousError,
   sample_crawl_refused: SampleCrawlRefusedError,
@@ -601,6 +618,7 @@ export type FoxhoundErrorCode =
   | "response_not_document"
   | "response_not_ok"
   | "response_unavailable"
+  | "responses_not_kept"
   | "retry_requested"
   | "run_not_continuous"
   | "sample_crawl_refused"
@@ -611,7 +629,7 @@ export type FoxhoundErrorCode =
   | "staging_full"
   | "websub_listener_required";
 
-const foxhoundErrorCodes: ReadonlySet<string> = new Set<FoxhoundErrorCode>(["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "fetch_backend_unavailable", "fetch_handler_failed", "handler_failed", "handler_lost", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "partitions_exceed_group_members", "partitions_need_group", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "retry_requested", "run_not_continuous", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "sink_handler_failed", "sink_unavailable", "staging_full", "websub_listener_required"]);
+const foxhoundErrorCodes: ReadonlySet<string> = new Set<FoxhoundErrorCode>(["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "fetch_backend_unavailable", "fetch_handler_failed", "handler_failed", "handler_lost", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "partitions_exceed_group_members", "partitions_need_group", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "responses_not_kept", "retry_requested", "run_not_continuous", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "sink_handler_failed", "sink_unavailable", "staging_full", "websub_listener_required"]);
 
 /** An error with one of the Error codes Foxhound raises, which its `code` narrows to the code's class. */
 export type FoxhoundError =
@@ -646,6 +664,7 @@ export type FoxhoundError =
   | ResponseNotDocumentError
   | ResponseNotOKError
   | ResponseUnavailableError
+  | ResponsesNotKeptError
   | RetryRequestedError
   | RunNotContinuousError
   | SampleCrawlRefusedError

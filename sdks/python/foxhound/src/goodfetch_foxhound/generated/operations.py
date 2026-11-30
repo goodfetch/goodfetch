@@ -11,8 +11,8 @@ from typing import Final, Literal
 from goodfetch_collie_client.caller import AsyncCaller, Caller, result_of
 from goodfetch_collie_client.markers import warn_deprecated_settings, warn_experimental
 
-from goodfetch_collie_client.generated.models import RunParams
-from .models import CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams
+from goodfetch_collie_client.generated.models import PageResponse, RunParams
+from .models import CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams
 from .settings import DEPRECATED_SETTINGS
 
 
@@ -63,6 +63,22 @@ class AsyncFoxhoundOperations:
         """
         warn_experimental("crawl_request.enqueue_links_by_clicking_elements")
         return result_of(EnqueuedLinksByClickingElements, await self._caller.call("crawl_request.enqueue_links_by_clicking_elements", params))
+
+    async def crawl_request_kept_response(self, params: CrawlRequestKeptResponseParams) -> PageResponse:
+        """Returns the first kept response of the crawl request's own page whose URL matches `url`, in arrival order, waiting under `timeout.wait` for one to arrive from the start of the request's navigation (redirects and service workers included) until its attempt ends (ADRs 0110 and 0121). The response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Past `timeout`, raises `deadline_exceeded` naming `timeout.wait` and the matcher, with a fix naming `fetch.kept_responses.urls`. Fails with `attempt_ended` once the attempt ends.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("crawl_request.kept_response")
+        return result_of(PageResponse, await self._caller.call("crawl_request.kept_response", params))
+
+    async def crawl_request_kept_responses(self, params: CrawlRequestKeptResponsesParams) -> CrawlRequestKeptResponses:
+        """Lists the kept responses of the crawl request's own page kept so far, optionally filtered by `url`, in arrival order and without waiting (ADRs 0110 and 0121). Each response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Fails with `attempt_ended` once the attempt ends.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("crawl_request.kept_responses")
+        return result_of(CrawlRequestKeptResponses, await self._caller.call("crawl_request.kept_responses", params))
 
     async def crawl_request_links(self, params: CrawlRequestLinksParams) -> CrawlRequestLinks:
         """Reads each element a locator matches on the page a handler's attempt was given, in document order, as a handler context's `enqueueLinks` gives them to its Payload function: its `href` as written, its URL (the `href` resolved against the document's base URL, its query percent-encoded in the document's encoding, as a browser encodes it), its text and its attributes. A page no fetch tier serves fails with `closed`, a selector that is no CSS selector with `invalid_params`, and an attempt whose lease no longer holds with `attempt_ended`.
@@ -298,6 +314,22 @@ class FoxhoundOperations:
         warn_experimental("crawl_request.enqueue_links_by_clicking_elements")
         return result_of(EnqueuedLinksByClickingElements, self._caller.call("crawl_request.enqueue_links_by_clicking_elements", params))
 
+    def crawl_request_kept_response(self, params: CrawlRequestKeptResponseParams) -> PageResponse:
+        """Returns the first kept response of the crawl request's own page whose URL matches `url`, in arrival order, waiting under `timeout.wait` for one to arrive from the start of the request's navigation (redirects and service workers included) until its attempt ends (ADRs 0110 and 0121). The response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Past `timeout`, raises `deadline_exceeded` naming `timeout.wait` and the matcher, with a fix naming `fetch.kept_responses.urls`. Fails with `attempt_ended` once the attempt ends.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("crawl_request.kept_response")
+        return result_of(PageResponse, self._caller.call("crawl_request.kept_response", params))
+
+    def crawl_request_kept_responses(self, params: CrawlRequestKeptResponsesParams) -> CrawlRequestKeptResponses:
+        """Lists the kept responses of the crawl request's own page kept so far, optionally filtered by `url`, in arrival order and without waiting (ADRs 0110 and 0121). Each response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Fails with `attempt_ended` once the attempt ends.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("crawl_request.kept_responses")
+        return result_of(CrawlRequestKeptResponses, self._caller.call("crawl_request.kept_responses", params))
+
     def crawl_request_links(self, params: CrawlRequestLinksParams) -> CrawlRequestLinks:
         """Reads each element a locator matches on the page a handler's attempt was given, in document order, as a handler context's `enqueueLinks` gives them to its Payload function: its `href` as written, its URL (the `href` resolved against the document's base URL, its query percent-encoded in the document's encoding, as a browser encodes it), its text and its attributes. A page no fetch tier serves fails with `closed`, a selector that is no CSS selector with `invalid_params`, and an attempt whose lease no longer holds with `attempt_ended`.
 
@@ -489,6 +521,8 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "crawl_request.enqueue",
     "crawl_request.enqueue_links",
     "crawl_request.enqueue_links_by_clicking_elements",
+    "crawl_request.kept_response",
+    "crawl_request.kept_responses",
     "crawl_request.links",
     "crawl_request.push",
     "dataset.list",
@@ -524,6 +558,8 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "crawl_request.enqueue": "idempotent_write",
     "crawl_request.enqueue_links": "idempotent_write",
     "crawl_request.enqueue_links_by_clicking_elements": "idempotent_write",
+    "crawl_request.kept_response": "read",
+    "crawl_request.kept_responses": "read",
     "crawl_request.links": "read",
     "crawl_request.push": "idempotent_write",
     "dataset.list": "read",

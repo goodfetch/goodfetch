@@ -536,6 +536,48 @@ impl UntouchedReaders {
         refresh::in_tree(url, document, &self.refresh)
     }
 
+    /// The refresh directive `html`, an HTML document at `url` on the browser
+    /// tier, holds in its markup (ADRs 0118 and 0140): skips pages that never
+    /// name `refresh`, reads via the pre-compiled streaming pass when it can
+    /// (zero tree parses, zero compilations), and falls back to `refresh::in_tree`
+    /// only when the streaming pass cannot vouch for `<noscript>`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0138: browser-tier refresh stub fallback parsed only when the markup names `refresh` and the streaming pass cannot vouch for `<noscript>`"
+    )]
+    pub(crate) fn markup_refresh(
+        &self,
+        url: &Url,
+        html: &str,
+        work: &CountedWork,
+    ) -> Option<Refresh> {
+        if !html
+            .as_bytes()
+            .windows(7)
+            .any(|window| window.eq_ignore_ascii_case(b"refresh"))
+        {
+            return None;
+        }
+        if let Some(stream) = &self.stream {
+            let query = [Query {
+                selector: &stream.refresh,
+                first: false,
+            }];
+            if let Some(mut read) = stream.streaming.read(html, &query) {
+                let metas = read.pop().unwrap_or_default();
+                return refresh::first_of(
+                    url,
+                    metas.iter().filter_map(|meta| {
+                        let own = meta.held.first()?;
+                        Some((own.attr("http-equiv"), own.attr("content")))
+                    }),
+                );
+            }
+        }
+        let document = work.parse_html(Row::PageParses, html);
+        refresh::in_tree(url, &document, &self.refresh)
+    }
+
     /// The `href` of `document`'s first `<base>` with one, as written.
     pub(crate) fn base_href(&self, document: &ParsedHtml) -> Option<String> {
         document

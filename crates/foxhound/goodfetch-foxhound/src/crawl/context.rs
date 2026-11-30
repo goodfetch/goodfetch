@@ -12,7 +12,6 @@ use goodfetch_protocol::foxhound::crawl::{
 use goodfetch_protocol::foxhound::dataset::{
     CRAWL_REQUEST_PUSH, CrawlRequestPushParams, CrawlRequestPushed,
 };
-use goodfetch_protocol::foxhound::fetch::{RESPONSE_NOT_DOCUMENT, ResponseNotDocumentDetails};
 use goodfetch_protocol::run::RunId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -50,31 +49,6 @@ fn attempt_ended(attempt: &Attempt) -> Error {
     )
 }
 
-/// The `response_not_document` of `ctx.page()` on an attempt the engine
-/// served no page for.
-fn response_not_document(attempt: &Attempt) -> Error {
-    let content_type = attempt
-        .params
-        .response
-        .as_ref()
-        .and_then(|response| response.headers.get("content-type"))
-        .cloned()
-        .unwrap_or_default();
-    Error::of_sdk(
-        &RESPONSE_NOT_DOCUMENT,
-        &format!(
-            "the crawl request `{}`'s response is not a document, so its handler has no page",
-            attempt.params.crawl_request.id
-        ),
-        "Read the response's body from the request's response instead of its page.",
-        &ResponseNotDocumentDetails {
-            content_type,
-            call: "ctx.page".to_owned(),
-            fix: "ctx.response".to_owned(),
-        },
-    )
-}
-
 /// How a handler ended its attempt itself, which the serve answers
 /// whatever the handler then returned.
 #[derive(Clone, Debug)]
@@ -93,7 +67,7 @@ pub(super) struct Attempt {
     /// The crawl's Run, bound to the attempt.
     run: AttemptRun,
     /// The page `params` names, served from the request's document.
-    page: Option<Page>,
+    page: Page,
     pub(super) params: CrawlRequestHandleParams,
     crawl: CrawlId,
     /// The names of the Labels the crawl declares, in order, which the
@@ -113,10 +87,7 @@ impl Attempt {
         crawl: CrawlId,
         declared: Arc<[String]>,
     ) -> Self {
-        let page = params
-            .page_id
-            .clone()
-            .map(|page_id| run.page_of(page_id, params.session.id.clone()));
+        let page = run.page_of(params.page_id.clone(), params.session.id.clone());
         Self {
             run: AttemptRun::new(
                 run,
@@ -260,10 +231,7 @@ impl<P> CrawlContext<P> {
     /// `response_not_document` when the request's response is no document
     /// the engine serves as a page.
     pub fn page(&self) -> Result<&Page, Error> {
-        self.attempt
-            .page
-            .as_ref()
-            .ok_or_else(|| response_not_document(&self.attempt))
+        Ok(&self.attempt.page)
     }
 
     /// Skips the request: it ends `skipped`, with the reason `handler` and

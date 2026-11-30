@@ -151,6 +151,7 @@ mod backoff_classes;
 mod body_limits;
 mod bounds;
 mod browser_fetch;
+mod browser_redirects;
 mod certificates;
 mod checkpoint_resume;
 mod client_conformance;

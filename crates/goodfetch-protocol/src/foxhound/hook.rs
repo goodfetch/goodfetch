@@ -214,7 +214,7 @@ pub const CRAWL_HOOK_HANDLE: HandlerRequest = HandlerRequest {
     arrived_in: ARRIVED_IN,
 };
 
-pub use crate::hook::{HOOK_DUPLICATE, HookDuplicateDetails};
+pub use crate::hook::{HOOK_DUPLICATE, HookDuplicateDetails, is_allowed_crawl_secret_header};
 
 /// A Hook that can never run (ADR 0104).
 pub const HOOK_INEFFECTIVE: ErrorCodeDefinition = ErrorCodeDefinition {

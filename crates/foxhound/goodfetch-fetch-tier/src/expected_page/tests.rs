@@ -39,6 +39,7 @@ fn check(login_page: Option<PageMatch>, expected_page: Option<PageMatch>) -> Pag
     PageCheck {
         login_page,
         expected_page,
+        off: false,
     }
 }
 
@@ -110,4 +111,22 @@ fn a_page_judged_alone_is_parsed_once_for_its_noindex_mark(
         .collect();
     assert_eq!(judge(&check, URL, html, &headers, &work).1, noindex);
     assert_eq!(work.read(Row::PageParses), parses);
+}
+
+/// Issue 3107: `PageCheck { off: true, .. }` runs no check, compiles no
+/// selectors, and parses no document.
+#[test]
+fn page_check_off_skips_matching_and_parsing() {
+    let off = PageCheck {
+        login_page: None,
+        expected_page: None,
+        off: true,
+    };
+    let work = goodfetch_counted_work::CountedWork::default();
+    assert_eq!(
+        judge(&off, URL, NOINDEXED, &BTreeMap::new(), &work),
+        (Verdict::Expected, false)
+    );
+    assert_eq!(work.read(Row::PageParses), 0);
+    assert_eq!(super::selectors(&off).count(), 0);
 }

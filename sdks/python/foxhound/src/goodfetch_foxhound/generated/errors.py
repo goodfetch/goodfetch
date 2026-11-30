@@ -13,7 +13,7 @@ from goodfetch_collie_client.generated.errors import PageError, ProgramError, Re
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError, ErrorClass, ErrorFields, retry_after_of
 from goodfetch_collie_client.caller import details_of
 from goodfetch_collie_client.generated.models import RunDetails
-from .models import BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
+from .models import BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
 
 
 class AttemptEndedError(BaseGoodfetchError):
@@ -339,6 +339,18 @@ class ResponseUnavailableError(PageError):
         self.typed_details = details_of(ResponseUnavailableDetails, self.details)
 
 
+class ResponsesNotKeptError(ProgramError):
+    """The handler called `keptResponse` or `keptResponses` on a crawl request whose Label keeps no responses (`fetch.kept_responses.urls` is empty). Set `fetch.kept_responses.urls` on the Label or the Run."""
+
+    typed_details: ResponsesNotKeptDetails | None
+    """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="responses_not_kept", group="program", retryable=False, **fields)
+        self.typed_details = details_of(ResponsesNotKeptDetails, self.details)
+
+
 class RetryRequestedError(PageError):
     """The handler asked for its attempt to run again, with `ctx.retry(message)`, whose message this is; the attempt committed nothing, and its request is retried under `crawl.retry.max`. When the retries run out, the request ends `failed` with this error."""
 
@@ -458,6 +470,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "response_not_document": ResponseNotDocumentError,
     "response_not_ok": ResponseNotOKError,
     "response_unavailable": ResponseUnavailableError,
+    "responses_not_kept": ResponsesNotKeptError,
     "retry_requested": RetryRequestedError,
     "run_not_continuous": RunNotContinuousError,
     "sample_crawl_refused": SampleCrawlRefusedError,

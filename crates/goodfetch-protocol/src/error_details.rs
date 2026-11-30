@@ -161,6 +161,7 @@ details! {
     crate::foxhound::crawl::CrawlNotImportableDetails => foxhound::CRAWL_NOT_IMPORTABLE,
     crate::foxhound::crawl::HandlerFailedDetails => foxhound::HANDLER_FAILED,
     crate::foxhound::crawl::LabelUnknownDetails => foxhound::LABEL_UNKNOWN,
+    crate::foxhound::crawl::ResponsesNotKeptDetails => foxhound::RESPONSES_NOT_KEPT,
     crate::foxhound::crawl::ResponseUnavailableDetails => foxhound::RESPONSE_UNAVAILABLE,
     crate::foxhound::crawl::StagingFullDetails => foxhound::STAGING_FULL,
     crate::foxhound::dataset::DatasetDuplicateDetails => foxhound::DATASET_DUPLICATE,

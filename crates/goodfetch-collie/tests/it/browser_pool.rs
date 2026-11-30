@@ -30,7 +30,7 @@
 use std::time::{Duration, Instant};
 
 use goodfetch_protocol::page::{PageOpened, SessionId};
-use goodfetch_test_client::{HomeLayout, robots_txt_read, robots_txt_readings};
+use goodfetch_test_client::{HomeLayout, contexts_created, robots_txt_read, robots_txt_readings};
 #[cfg(unix)]
 use goodfetch_test_support::skipped_without_gui_session;
 use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
@@ -294,6 +294,10 @@ fn sessions_of_one_run_share_a_browser_process_up_to_its_contexts_and_never_anot
 #[case::past_its_memory_cap(json!({ "memory_cap": 1 }))]
 fn a_recycled_browser_hands_its_session_over_with_its_cookies_and_storage(#[case] limit: Value) {
     let env = TestEnv::new();
+    let memory_cap = limit.get("memory_cap").is_some();
+    if memory_cap {
+        env.user_configuration("governor.sample_interval = 100\n");
+    }
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
     let mut engine = started_with(
@@ -308,11 +312,14 @@ fn a_recycled_browser_hands_its_session_over_with_its_cookies_and_storage(#[case
 
     let first = page_in(&mut engine, 3, &session);
     let stored = store(&mut engine, 4, &proving_ground, &first, "first");
+    if memory_cap {
+        engine.wait_for_browser_sample("sample-recycled");
+    }
     let second = page_in(&mut engine, 5, &session);
     let carried = store(&mut engine, 6, &proving_ground, &second, "second");
     let while_left_open = browsers_once(&env, 2);
     let closed = engine.ask(7, "session.close", &json!({ "session_id": session }));
-    let once_closed = browsers_once(&env, 1);
+    let once_closed = browsers_once(&env, 0);
     let _ = engine.ask(8, "run.finish", &json!({ "run_id": "recycled" }));
     let _ = engine.finish();
 
@@ -339,7 +346,7 @@ fn a_recycled_browser_hands_its_session_over_with_its_cookies_and_storage(#[case
                 "/storage/found?mark=none".to_owned(),
                 "/storage/found?mark=first".to_owned(),
             ],
-            (2, &json!({}), 1),
+            (2, &json!({}), 0),
         )
     );
 }
@@ -356,19 +363,24 @@ fn a_recycled_browser_hands_its_session_over_with_its_cookies_and_storage(#[case
 #[case::past_its_memory_cap(json!({ "memory_cap": 1 }))]
 fn storage_written_after_the_engines_own_page_read_robots_txt_is_carried(#[case] limit: Value) {
     let env = TestEnv::new();
+    let memory_cap = limit.get("memory_cap").is_some();
+    if memory_cap {
+        env.user_configuration("governor.sample_interval = 100\n");
+    }
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let mut engine = started_with(
-        &env,
-        &cache,
-        &proving_ground,
-        "reading",
-        &pool(limit),
-        |_| {},
+    let mut settings = pool(limit);
+    settings.insert(
+        "site_preferences".to_owned(),
+        json!({ "read_robots_txt_for_navigation": true }),
     );
+    let mut engine = started_with(&env, &cache, &proving_ground, "reading", &settings, |_| {});
     let session = new_session(&mut engine, 2, "reading");
     let first = page_in(&mut engine, 3, &session);
     let stored = store(&mut engine, 4, &proving_ground, &first, "first");
+    if memory_cap {
+        engine.wait_for_browser_sample("sample-reading");
+    }
     robots_txt_read(&env, "reading");
 
     let written = engine.ask(
@@ -414,19 +426,21 @@ fn storage_written_after_the_engines_own_page_read_robots_txt_is_carried(#[case]
 #[case::past_its_memory_cap(json!({ "memory_cap": 1 }))]
 fn a_session_that_only_sends_requests_moves_off_its_recycled_browser(#[case] limit: Value) {
     let env = TestEnv::new();
+    let memory_cap = limit.get("memory_cap").is_some();
+    if memory_cap {
+        env.user_configuration("governor.sample_interval = 100\n");
+    }
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let mut engine = started_with(
-        &env,
-        &cache,
-        &proving_ground,
-        "requests",
-        &pool(limit),
-        |_| {},
-    );
+    let mut settings = pool(limit);
+    settings.insert("browser".to_owned(), json!({ "cdp_command_log": true }));
+    let mut engine = started_with(&env, &cache, &proving_ground, "requests", &settings, |_| {});
     let session = new_session(&mut engine, 2, "requests");
     let page = page_in(&mut engine, 3, &session);
     let stored = store(&mut engine, 4, &proving_ground, &page, "first");
+    if memory_cap {
+        engine.wait_for_browser_sample("sample-requests");
+    }
     let url = proving_ground.url("scope.test", "/storage/found?mark=requested");
     let statuses: Vec<Value> = (5..8)
         .map(|id| {
@@ -438,9 +452,9 @@ fn a_session_that_only_sends_requests_moves_off_its_recycled_browser(#[case] lim
                 .clone()
         })
         .collect();
-    let replaced = browsers_once(&env, 2);
     let _ = engine.ask(8, "run.finish", &json!({ "run_id": "requests" }));
     let _ = engine.finish();
+    let replaced = contexts_created(&env, "requests") >= 2;
 
     assert_eq!(
         (
@@ -452,7 +466,7 @@ fn a_session_that_only_sends_requests_moves_off_its_recycled_browser(#[case] lim
         (
             json!(200),
             vec![json!(200), json!(200), json!(200)],
-            2,
+            true,
             Some((
                 "/storage/found?mark=requested".to_owned(),
                 json!([["mark", "first"]])
@@ -476,6 +490,10 @@ fn a_request_while_a_navigation_is_in_flight_moves_no_session() {
     let cache = browser_cache(&env).unwrap();
     let mut settings = pool(json!({ "recycle_pages": 1 }));
     settings.insert("browser".to_owned(), json!({ "cdp_command_log": true }));
+    settings.insert(
+        "site_preferences".to_owned(),
+        json!({ "read_robots_txt_for_navigation": true }),
+    );
     let mut engine = started_with(&env, &cache, &proving_ground, "racing", &settings, |_| {});
     let session = new_session(&mut engine, 2, "racing");
     let page = page_in(&mut engine, 3, &session);
@@ -579,6 +597,10 @@ fn a_session_closed_while_its_robots_txt_read_waits_leaves_its_browser_idle() {
     let mut settings = pool(json!({ "recycle_idle": 500 }));
     settings.insert("timeout".to_owned(), json!({ "navigation": 120_000 }));
     settings.insert("browser".to_owned(), json!({ "cdp_command_log": true }));
+    settings.insert(
+        "site_preferences".to_owned(),
+        json!({ "read_robots_txt_for_navigation": true }),
+    );
     let mut engine = started_with(&env, &cache, &proving_ground, "stalled", &settings, |_| {});
 
     let session = new_session(&mut engine, 2, "stalled");
@@ -618,6 +640,10 @@ fn a_robots_txt_read_that_stalls_past_the_navigation_timeout_is_unreachable() {
     let cache = browser_cache(&env).unwrap();
     let mut settings = Map::new();
     settings.insert("timeout".to_owned(), json!({ "navigation": 3_000 }));
+    settings.insert(
+        "site_preferences".to_owned(),
+        json!({ "read_robots_txt_for_navigation": true }),
+    );
     let mut engine = started_with(&env, &cache, &proving_ground, "stalls", &settings, |_| {});
 
     let session = new_session(&mut engine, 2, "stalls");

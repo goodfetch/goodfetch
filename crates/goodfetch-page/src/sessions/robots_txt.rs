@@ -157,7 +157,7 @@ impl Reader {
     ) -> Result<Answer, NotRead> {
         // A navigation call cancelled meanwhile closes the engine's page as
         // it drops.
-        let engine_page = self
+        let mut engine_page = self
             .sessions
             .engine_page(&self.session, &self.value, EngineWork::ArrivingDocument)
             .await
@@ -173,7 +173,8 @@ impl Reader {
             read: browser_fetch::BodyRead::Streamed,
             placeholders: None,
         };
-        let fetched = browser_fetch::send(engine_page.driver(), steps, &request).await;
+        let (driver, document_continued) = engine_page.fetch_parts();
+        let fetched = browser_fetch::send(driver, document_continued, steps, &request).await;
         engine_page.close().await;
         let failed = match fetched {
             Ok(fetched) => match fetched.body {

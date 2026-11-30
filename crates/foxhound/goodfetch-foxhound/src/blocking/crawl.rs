@@ -618,6 +618,16 @@ impl Enqueue {
         self.with(|enqueue| enqueue.header(name, value))
     }
 
+    /// The request, sent with the Secret-placeholder header `name`, as
+    /// [`crate::Enqueue::secret_header`].
+    pub fn secret_header(
+        self,
+        name: impl Into<String>,
+        value: goodfetch_protocol::page::request::SecretHeader,
+    ) -> Self {
+        self.with(|enqueue| enqueue.secret_header(name, value))
+    }
+
     /// The request, sent with `body`, as [`crate::Enqueue::body`].
     pub fn body(self, body: impl Into<Vec<u8>>) -> Self {
         self.with(|enqueue| enqueue.body(body))

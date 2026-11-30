@@ -201,15 +201,19 @@ fn page_context(
         files: Mutex::new(None),
         own: Mutex::new(None),
         lists_on: false,
+        filter_lists_off: AtomicBool::new(false),
         lists_version: None,
         scriptlets: None,
         retrying: AtomicBool::new(false),
         navigation_cache_hit: AtomicBool::new(false),
         lists_blocked: AtomicU64::new(0),
+        lists_blocked_wall: AtomicU64::new(0),
+        removed_fields: std::sync::atomic::AtomicU16::new(0),
         learned: Arc::new(Learned::default()),
         hook_blocked: Mutex::new(Vec::new()),
         has_hook_blocks: AtomicBool::new(false),
         on_document: None,
+        charset_refetch: None,
         bodies: events.bodies(),
         discovery: Mutex::new(None),
         caching,
@@ -595,7 +599,8 @@ fn read_document_respects_stop_missing_and_charset_staging() {
                 )
                 .await;
             tokio::join!(
-                h.context.read_document(&stop_reader, &stop_paused, 200),
+                h.context
+                    .read_document(&stop_reader, &stop_paused, 200, false),
                 reply_body_and_next(&mut h.played, "Fetch.fulfillRequest", Some(&SHIFT_JIS)),
             );
             finish_network(
@@ -625,7 +630,7 @@ fn read_document_respects_stop_missing_and_charset_staging() {
                 .await;
             tokio::join!(
                 h.context
-                    .read_document(&charset_reader, &missing_paused, 200),
+                    .read_document(&charset_reader, &missing_paused, 200, false),
                 reply_body_and_next(&mut h.played, "Fetch.fulfillRequest", None),
             );
             finish_network(
@@ -652,7 +657,7 @@ fn read_document_respects_stop_missing_and_charset_staging() {
                 .await;
             tokio::join!(
                 h.context
-                    .read_document(&charset_reader, &charset_paused, 200),
+                    .read_document(&charset_reader, &charset_paused, 200, false),
                 reply_body_and_next(&mut h.played, "Fetch.fulfillRequest", Some(&SHIFT_JIS)),
             );
             let charset_bytes = h
@@ -693,6 +698,7 @@ fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
                 .await,
             overrides: Overrides::default(),
             navigation: true,
+            own_fetch: false,
         };
         let (served, ()) = tokio::join!(
             h.context.serve(&held_serve, head.clone(), &SHIFT_JIS),
@@ -722,6 +728,7 @@ fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
                 .await,
             overrides: Overrides::default(),
             navigation: true,
+            own_fetch: false,
         };
         let taken_body = Taken::Body {
             status: 200,
@@ -739,6 +746,7 @@ fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
                 .await,
             overrides: Overrides::default(),
             navigation: true,
+            own_fetch: false,
         };
         let taken_nothing = Taken::Nothing(Some(StagedBody::Whole(Bytes::from_static(&SHIFT_JIS))));
         tokio::join!(

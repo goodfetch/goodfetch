@@ -172,6 +172,10 @@ reason = "test-only adapter: the Stub gateway, a stand-in of Goodfetch Cloud's g
 crate = "goodfetch-dev-workspace-hack"
 reason = "dev/test-only workspace-hack: tests take it in [dev-dependencies], no Product ships it (ADR 0094)"
 
+[[bans.deny]]
+crate = "goodfetch-bench"
+reason = "non-product benchmarking harness: never shipped in Collie (ADR 0087)"
+
 # xtask codegen: begin, Foxhound's crates, which Collie's executable never ships (ADR 0087). Never edit by hand; run `xtask codegen`.
 [[bans.deny]]
 crate = "goodfetch-crawl"

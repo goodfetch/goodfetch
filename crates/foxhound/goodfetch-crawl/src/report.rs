@@ -32,6 +32,7 @@ use goodfetch_protocol::foxhound::settings::FETCH_BLOCK_CLASSIFICATION;
 use goodfetch_protocol::run::{
     AxisReason, Lifecycle, NothingDone, RunDetails, RunKind, RunParams, RunReport, SeedsKept,
 };
+use goodfetch_protocol::settings::SESSION_PAGE_CHECK;
 use rusqlite::{Connection, OptionalExtension as _};
 
 /// The handler of `run.report_so_far` (ADR 0139).
@@ -105,8 +106,9 @@ async fn report_so_far(
 pub(crate) struct CrawlParts;
 
 /// Applies the crawl's fact-only Verdict rule for weakened settings (ADR 0029):
-/// switching off `fetch.block_classification` removes a check the crawl's
-/// results rely on, whether or not the Run's end was written.
+/// switching off `fetch.block_classification` or `session.page_check` removes
+/// a check the crawl's results rely on, whether or not the Run's end was
+/// written.
 fn apply_weakened_verdict(report: &mut RunReport) {
     if report
         .weakened
@@ -118,6 +120,21 @@ fn apply_weakened_verdict(report: &mut RunReport) {
             message: format!(
                 "`{}` was switched off: no document was read for a Challenge or a captcha, so a page a site blocked may be among the results.",
                 FETCH_BLOCK_CLASSIFICATION.name
+            ),
+            count: None,
+            call_id: None,
+        });
+    }
+    if report
+        .weakened
+        .iter()
+        .any(|setting| setting.key == SESSION_PAGE_CHECK.name)
+    {
+        report.needs_review(AxisReason {
+            code: SESSION_PAGE_CHECK.name.to_owned(),
+            message: format!(
+                "`{}` was switched off: no Page check ran, so pages were delivered unchecked.",
+                SESSION_PAGE_CHECK.name
             ),
             count: None,
             call_id: None,

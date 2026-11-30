@@ -44,8 +44,8 @@ mod native {
 
     #[repr(C)]
     struct MachTimebaseInfo {
-        numer: u32,
-        denom: u32,
+        numerator: u32,
+        denominator: u32,
     }
 
     unsafe extern "C" {
@@ -276,11 +276,17 @@ mod native {
     }
 
     impl MacOsAccumulator {
-        fn sample(&mut self, guard: &mut ProcessGroupGuard, numer: u32, denom: u32, dt: f64) {
+        fn sample(
+            &mut self,
+            guard: &mut ProcessGroupGuard,
+            numerator: u32,
+            denominator: u32,
+            dt: f64,
+        ) {
             let live_pids = collect_descendants(guard.child.id());
             for &pid in &live_pids {
                 guard.seen_pids.insert(pid);
-                if let Some(sample) = read_pid_rusage(pid, numer, denom) {
+                if let Some(sample) = read_pid_rusage(pid, numerator, denominator) {
                     self.per_pid
                         .entry(pid)
                         .and_modify(|prev| {
@@ -368,7 +374,7 @@ mod native {
             reaped: false,
         };
 
-        let (numer, denom) = read_timebase();
+        let (numerator, denominator) = read_timebase();
         let started = Instant::now();
         let deadline = started + spec.timeout;
         let sample_interval = spec
@@ -382,7 +388,7 @@ mod native {
             let now = Instant::now();
             let dt = now.saturating_duration_since(last_tick).as_secs_f64();
             last_tick = now;
-            acc.sample(&mut guard, numer, denom, dt);
+            acc.sample(&mut guard, numerator, denominator, dt);
 
             match guard.child.try_wait() {
                 Ok(Some(status)) => {
@@ -425,16 +431,19 @@ mod native {
     }
 
     fn read_timebase() -> (u32, u32) {
-        let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
+        let mut info = MachTimebaseInfo {
+            numerator: 1,
+            denominator: 1,
+        };
         // SAFETY: `info` is a valid writable `MachTimebaseInfo`.
-        if unsafe { mach_timebase_info(&raw mut info) } == 0 && info.denom > 0 {
-            (info.numer, info.denom)
+        if unsafe { mach_timebase_info(&raw mut info) } == 0 && info.denominator > 0 {
+            (info.numerator, info.denominator)
         } else {
             (1, 1)
         }
     }
 
-    fn read_pid_rusage(pid: u32, numer: u32, denom: u32) -> Option<MacOsRusageSample> {
+    fn read_pid_rusage(pid: u32, numerator: u32, denominator: u32) -> Option<MacOsRusageSample> {
         let raw_pid = c_int::try_from(pid).ok()?;
         let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
         // SAFETY: `info` is a writable `rusage_info_v4` matching `RUSAGE_INFO_V4`.
@@ -451,8 +460,8 @@ mod native {
         // SAFETY: `proc_pid_rusage` returned 0 so `info` is initialized.
         let info = unsafe { info.assume_init() };
         Some(MacOsRusageSample {
-            user_ns: mach_ticks_to_ns(info.ri_user_time, numer, denom),
-            system_ns: mach_ticks_to_ns(info.ri_system_time, numer, denom),
+            user_ns: mach_ticks_to_ns(info.ri_user_time, numerator, denominator),
+            system_ns: mach_ticks_to_ns(info.ri_system_time, numerator, denominator),
             phys_footprint_bytes: info.ri_phys_footprint,
             lifetime_max_phys_footprint_bytes: info.ri_lifetime_max_phys_footprint,
         })

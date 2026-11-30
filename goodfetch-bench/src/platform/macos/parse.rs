@@ -25,20 +25,20 @@ pub struct MacOsRusageSample {
     pub lifetime_max_phys_footprint_bytes: u64,
 }
 
-/// Converts Mach absolute time ticks to nanoseconds using `(numer, denom)`
+/// Converts Mach absolute time ticks to nanoseconds using `(numerator, denominator)`
 /// from `mach_timebase_info`.
-pub fn mach_ticks_to_ns(ticks: u64, numer: u32, denom: u32) -> u64 {
-    if denom == 0 {
+pub fn mach_ticks_to_ns(ticks: u64, numerator: u32, denominator: u32) -> u64 {
+    if denominator == 0 {
         return ticks;
     }
     let scaled = u128::from(ticks)
-        .saturating_mul(u128::from(numer))
-        .checked_div(u128::from(denom))
+        .saturating_mul(u128::from(numerator))
+        .checked_div(u128::from(denominator))
         .unwrap_or(0);
     u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
-/// Aggregates monotonic per-PID `rusage_info_v2` records across an entire
+/// Aggregates monotonic per-PID `rusage_info_v4` records across an entire
 /// process tree (including descendants that exited mid-run).
 ///
 /// Returns `(total_cpu, current_tree_phys_footprint_bytes, summed_lifetime_max_bytes)`.

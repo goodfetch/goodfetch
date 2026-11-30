@@ -113,8 +113,9 @@ use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::continuous::{RevisitChangeCheck, RevisitOnUnchanged};
 use goodfetch_protocol::foxhound::crawl::{
-    ATTEMPT_ENDED, CRAWL_REQUEST_HANDLE, CrawlRequestHandleParams, CrawlRequestHandled,
-    HANDLER_FAILED, LEASE_LOST, RESPONSE_NOT_OK, WORK_ITEM_LEASED,
+    ATTEMPT_ENDED, CRAWL_ANALYSIS_BUDGET_SCOPE, CRAWL_ANALYSIS_MAX_PENDING_BYTES,
+    CRAWL_REQUEST_HANDLE, CrawlRequestHandleParams, CrawlRequestHandled, HANDLER_FAILED,
+    LEASE_LOST, RESPONSE_NOT_OK, WORK_ITEM_LEASED,
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::hook::CrawlHookStage;
@@ -129,6 +130,7 @@ use goodfetch_protocol::foxhound::settings::{
 };
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::{NAVIGATION_FAILED, PageId, PageResponse};
+use goodfetch_protocol::response_limits::NETWORK_MAX_BODY_SIZE;
 use goodfetch_protocol::settings::SESSION_PAGE_CHECK;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_session_pool::escalation::{self, Action, Met};
@@ -567,12 +569,11 @@ pub(super) async fn run_hand_over(
         pending_bytes: goodfetch_fetch_tier::PendingBytes::for_run_with(
             run.browser.identity.metrics(),
             goodfetch_fetch_tier::BudgetScope::parse(
-                settings
-                    .get::<&str>(&goodfetch_protocol::foxhound::crawl::CRAWL_ANALYSIS_BUDGET_SCOPE),
+                settings.get::<&str>(&CRAWL_ANALYSIS_BUDGET_SCOPE),
             )
             .expect("invariant: crawl.analysis.budget_scope is resolved from the catalog enum"),
-            settings.get(&goodfetch_protocol::foxhound::crawl::CRAWL_ANALYSIS_MAX_PENDING_BYTES),
-            settings.get(&goodfetch_protocol::response_limits::NETWORK_MAX_BODY_SIZE),
+            settings.get(&CRAWL_ANALYSIS_MAX_PENDING_BYTES),
+            settings.get(&NETWORK_MAX_BODY_SIZE),
         ),
     })
 }

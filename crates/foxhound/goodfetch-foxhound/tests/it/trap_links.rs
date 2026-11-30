@@ -109,7 +109,7 @@ fn the_browser_tier_never_follows_a_link_a_person_cannot_see() {
                 );
                 answered = reply.get("result").unwrap_or(&reply).clone();
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let suspected = provenance(&env, "trap-links", "trap_link_suspected");
@@ -206,7 +206,7 @@ fn enqueuing<'a>(
             );
             *answered = reply.get("result").unwrap_or(&reply).clone();
         }
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 }
 
@@ -383,7 +383,7 @@ fn a_noindex_page_failing_its_page_check_ends_decoy() {
         &settings(&proving_ground, &json!({})),
         &mut |_: &mut Inside<'_>, _: &Value| {
             handled += 1;
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = endings(&mut engine, "labyrinth");

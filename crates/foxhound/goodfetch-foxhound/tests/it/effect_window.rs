@@ -106,7 +106,7 @@ fn an_attempts_fetch_hop_marks_its_own_body_sent_and_not_another_attempts() {
                 &json!({ "page_id": handle["page_id"], "url": next }),
             ));
         }
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     });
     assert!(engine.finished());
 

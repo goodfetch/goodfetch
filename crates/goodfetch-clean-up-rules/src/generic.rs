@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use adblock::Engine;
-use dom_query::Matcher;
+use dom_query::{Matcher, NodeRef};
 
 use crate::index::Index;
 use crate::list::{List, ListSet};
@@ -93,7 +93,9 @@ impl Generic {
             .as_ref()
     }
 
-    pub(crate) fn index(&self) -> &Index {
-        &self.index
+    /// Into `candidates`, the positions of the generic rules `node` could
+    /// match, in rule order, each once.
+    pub(crate) fn candidates(&self, node: &NodeRef<'_>, candidates: &mut Vec<usize>) {
+        self.index.candidates(node, candidates);
     }
 }

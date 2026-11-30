@@ -99,8 +99,8 @@ use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_frontier::DomainKeys;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{
-    Admission, DocumentJudgment, DocumentResponse, Navigation, NavigationGate, NavigationKind,
-    Permit, RedirectAction, RedirectJudgment, RedirectResponse, Refusal, Sending,
+    Admission, Answered, DocumentJudgment, DocumentResponse, Navigation, NavigationGate,
+    NavigationKind, Permit, RedirectAction, RedirectJudgment, RedirectResponse, Refusal, Sending,
 };
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::crawl::{
@@ -115,12 +115,13 @@ use url::Url;
 use crate::chain::{self, Following, Gating, HopGate, Next, Redirected, Skip, Stop};
 use crate::content_types::ContentTypes;
 use crate::discovered_api::Capture;
-use crate::driver::{Hop, judged};
+use crate::driver::Hop;
 use crate::headers::Headers;
 use crate::site_preferences::{
     self, AfterRobotsTxt, Reading, RefusedBy, Request, RobotsTxtCopies, SitePreferences,
 };
 use crate::transports::AddressCheck;
+use crate::transports::judged;
 use crate::use_signals::UseSignals;
 
 /// Fetches a site file at a location for a Run, a robots.txt or an AI-use
@@ -308,6 +309,9 @@ pub struct RunHandOver {
     /// `politeness.domain.adaptive_delay`: on, each hop's latency is
     /// recorded for its domain key, for every sharing run.
     pub adaptive_delay: bool,
+    /// `politeness.domain.concurrency`: when `Some(1)` on a Run's own
+    /// in-memory Politeness, no other request can overtake a reserved send.
+    pub domain_concurrency: Option<u64>,
     /// The Run's delay between starts and its rate: the crawl request's
     /// own send waits for its delay after its domain's last send and for
     /// a token of its domain's sends, every sharing run's together.
@@ -683,9 +687,13 @@ impl HandOver {
     /// later of it and the start already recorded is kept. A `lead` send
     /// first waits for its delay after the key's last send and, in a rated
     /// run, for a token of the key's sends, renewing the lease meanwhile.
-    /// On a Politeness held in memory, the attempt's first `lead` send
-    /// instead waits for the moment its grant reserved with both taken, and
-    /// its send is noted without waiting on the store (#2171).
+    /// On a Politeness held in memory (or a Delegated key), the attempt's
+    /// first `lead` send instead waits for the moment its grant reserved
+    /// with both taken and notes its true send without waiting on the store
+    /// (#2171), escalating to a synchronous `settle_late_send` check only
+    /// when a concurrent or shared request could have overtaken the
+    /// reservation (material lateness past `pace.overtake_threshold()`, and
+    /// never on `politeness.sharing: run` with `concurrency == 1`).
     ///
     /// # Errors
     ///
@@ -694,30 +702,64 @@ impl HandOver {
     /// Politeness stopped: the request's caller then
     /// sends nothing, so no request reaches a site with its start unrecorded
     /// and its delay unchecked (#2321).
-    async fn sent(&self, url: &str, lead: bool) -> Result<(), CallError> {
+    pub(crate) async fn sent(&self, url: &str, lead: bool) -> Result<(), CallError> {
         let of_run = &self.of_run;
         let Some(politeness) = &of_run.politeness else {
             return Ok(());
         };
         let run = &of_run.run.identity;
         let key = of_run.keys.key(url);
-        if let Some(send_at) = lead.then(|| self.reserved_send.take()).flatten() {
+        let late_reserved = if let Some(send_at) = lead.then(|| self.reserved_send.take()).flatten()
+        {
             if let Ok(wait) = send_at.duration_since(run.clock().wall())
                 && !wait.is_zero()
             {
                 let _waiting = self.lease.permit_wait(url);
                 run.clock().sleep(wait).await;
             }
-            return goodfetch_frontier::settled_at_send(politeness, &key, run.clock(), send_at)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, run_id = %run.id(), "a request's start at its send was not recorded: it is not sent");
-                    unrecorded(url, &error)
-                });
-        }
+            let can_be_overtaken =
+                !(politeness.held_in_memory() && of_run.domain_concurrency == Some(1));
+            let late = run
+                .clock()
+                .wall()
+                .duration_since(send_at)
+                .unwrap_or_default();
+            if can_be_overtaken
+                && of_run
+                    .pace
+                    .overtake_threshold()
+                    .is_some_and(|threshold| late >= threshold)
+            {
+                Some(send_at)
+            } else {
+                return goodfetch_frontier::settled_at_send(politeness, &key, run.clock(), send_at)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, run_id = %run.id(), "a request's start at its send was not recorded: it is not sent");
+                        unrecorded(url, &error)
+                    });
+            }
+        } else {
+            None
+        };
         let pace = lead.then_some(of_run.pace);
         loop {
-            match goodfetch_frontier::started_at_send(politeness, &key, run.clock(), pace).await {
+            let attempt = match late_reserved {
+                Some(send_at) => {
+                    goodfetch_frontier::settle_late_send(
+                        politeness,
+                        &key,
+                        run.clock(),
+                        send_at,
+                        of_run.pace,
+                    )
+                    .await
+                }
+                None => {
+                    goodfetch_frontier::started_at_send(politeness, &key, run.clock(), pace).await
+                }
+            };
+            match attempt {
                 Ok(Some(until)) => {
                     let _waiting = self.lease.permit_wait(url);
                     if let Ok(wait) = until.duration_since(run.clock().wall()) {
@@ -778,10 +820,16 @@ impl RunHandOver {
     /// Records `hop`'s `latency` for its domain key, for every run sharing
     /// it, while the Run's adaptive delay is on.
     pub(crate) async fn answered(&self, hop: &Hop, latency: Duration) {
+        self.answered_url(hop.url.as_str(), latency).await;
+    }
+
+    /// Records the `latency` of a response from `url` for its domain key, for
+    /// every run sharing it, while the Run's adaptive delay is on (#1621).
+    pub(crate) async fn answered_url(&self, url: &str, latency: Duration) {
         let Some(politeness) = self.politeness.as_ref().filter(|_| self.adaptive_delay) else {
             return;
         };
-        let key = self.keys.key(hop.url.as_str());
+        let key = self.keys.key(url);
         if let Err(error) = goodfetch_frontier::latency_measured(politeness, &key, latency).await {
             tracing::warn!(%error, run_id = %self.run.identity.id(), "a response's latency was not recorded for its domain");
         }
@@ -907,8 +955,17 @@ impl NavigationGate for Gate {
                         }));
                         return Err(Refusal::Egress(refused));
                     }
-                    match self.admitted(&url).await {
+                    let own_document = navigation.kind == NavigationKind::OwnDocument;
+                    match self.admitted_for(&url, own_document).await {
                         Ok(permit) => {
+                            if own_document
+                                && self.0.of_run.keys.key(url.as_str()) == self.0.domain_key
+                                && let Err(error) = self.0.sent(url.as_str(), true).await
+                            {
+                                let message = error.message().to_owned();
+                                self.0.browser_stop.record(Stop::failed(error));
+                                return Err(Refusal::Aborted { message });
+                            }
                             if let Some(hop) = pending {
                                 self.0.browser_chain.commit_pending(hop);
                             }
@@ -940,6 +997,17 @@ impl NavigationGate for Gate {
             if Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
                 // Warned of where it failed.
                 let _ = self.0.sent(url, false).await;
+            }
+        })
+    }
+
+    /// Records the response's send-to-answer `latency` for its domain key, for
+    /// every run sharing it, while `politeness.domain.adaptive_delay` is on
+    /// (#1621).
+    fn answered<'a>(&'a self, url: &'a str, latency: Duration) -> Answered<'a> {
+        Box::pin(async move {
+            if Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+                self.0.of_run.answered_url(url, latency).await;
             }
         })
     }
@@ -1181,6 +1249,17 @@ impl Gate {
     /// Admits a request to `url`, or refuses it by the site's preferences
     /// ([`SitePreferences::judged`]).
     pub(crate) async fn admitted(&self, url: &Url) -> Result<Permit, site_preferences::NotAllowed> {
+        self.admitted_for(url, false).await
+    }
+
+    /// Admits a request to `url`, skipping a fresh own-key start/token when
+    /// `own_document` is `true` because Frontier admission already took the
+    /// crawl request's Permit and reserved its start (#1621).
+    async fn admitted_for(
+        &self,
+        url: &Url,
+        own_document: bool,
+    ) -> Result<Permit, site_preferences::NotAllowed> {
         let hand_over = &self.0.of_run;
         let run = &hand_over.run.identity;
         let preferences = &hand_over.site_preferences;
@@ -1209,9 +1288,13 @@ impl Gate {
             })
             .await?;
         let crawl_delay = allowed.crawl_delay.unwrap_or_default();
-        let start = self
-            .start(&key, own, before, reading.as_ref(), crawl_delay)
-            .await;
+        let start = if own_document && own {
+            self.start_after_robots_txt(&key, reading.as_ref(), crawl_delay)
+                .await
+        } else {
+            self.start(&key, own, before, reading.as_ref(), crawl_delay)
+                .await
+        };
         if let Some(wait) = start.and_then(|start| start.duration_since(run.clock().wall()).ok()) {
             run.clock().sleep(wait).await;
         }
@@ -1223,16 +1306,40 @@ impl Gate {
         Ok(permit)
     }
 
+    /// The post-robots.txt start for a request of `key` whose admission already
+    /// handled its own permit/rate (`OwnDocument` or another domain key whose
+    /// `beside` Permit spaced it), or when no Politeness is open.
+    async fn start_after_robots_txt(
+        &self,
+        key: &str,
+        read: Option<&Reading>,
+        crawl_delay: Duration,
+    ) -> Option<SystemTime> {
+        let hand_over = &self.0.of_run;
+        let spacing = hand_over.domain_delay.max(crawl_delay);
+        match read?
+            .start_after(
+                hand_over.politeness.as_ref(),
+                &hand_over.run.identity,
+                key,
+                spacing,
+            )
+            .await
+        {
+            AfterRobotsTxt::At(start) => Some(start),
+            AfterRobotsTxt::Kept => None,
+        }
+    }
+
     /// When a request of `key` admitted now starts, taken for every run
     /// sharing the domain at once, so that two handlers' requests never
-    /// read the same last start and go together (ADR 0086): after the
-    /// robots.txt it `read`, while the fetch of it is less than the delay
-    /// before, the delay between starts and the Crawl-delay after that
-    /// fetch's response arrived and after the last start
-    /// ([`Reading::start_after`]); else, on the attempt's own key, the
-    /// same after the last start; on another key, whose Permit its
-    /// domain's rule already spaced, the Crawl-delay after the start
-    /// `before` it.
+    /// read the same last start and go together (ADR 0086): on the attempt's
+    /// own key, paced by post-robots.txt spacing, delay, Crawl-delay,
+    /// adaptive delay and rate in one Politeness step (`start_paced`, #1621);
+    /// on another key, whose Permit its domain's rule already spaced, after
+    /// any fresh robots.txt fetch ([`Reading::start_after`]) or the
+    /// Crawl-delay after the start `before` it, advancing the send bucket
+    /// when rated.
     async fn start(
         &self,
         key: &str,
@@ -1243,33 +1350,57 @@ impl Gate {
     ) -> Option<SystemTime> {
         let hand_over = &self.0.of_run;
         let run = &hand_over.run.identity;
-        let spacing = hand_over.domain_delay.max(crawl_delay);
-        if let Some(read) = read
-            && let AfterRobotsTxt::At(start) = read
-                .start_after(hand_over.politeness.as_ref(), run, key, spacing)
-                .await
-        {
+        if own {
+            let Some(politeness) = hand_over.politeness.as_ref() else {
+                return self.start_after_robots_txt(key, read, crawl_delay).await;
+            };
+            let wall = run.clock().wall();
+            let crawl = (!crawl_delay.is_zero()).then_some(crawl_delay);
+            let robots_txt = read.map(|read| (read.location().as_str(), read.fetched()));
+            return goodfetch_frontier::start_paced(
+                politeness,
+                key,
+                wall,
+                crawl,
+                hand_over.pace,
+                robots_txt,
+            )
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start was not taken");
+            })
+            .ok()
+            .or_else(|| {
+                let spacing = hand_over.domain_delay.max(crawl_delay);
+                (!spacing.is_zero())
+                    .then(|| {
+                        read.and_then(Reading::fetched)
+                            .map(|fetched| fetched + spacing)
+                    })
+                    .flatten()
+            });
+        }
+        if let Some(start) = self.start_after_robots_txt(key, read, crawl_delay).await {
+            if hand_over.pace.is_rated()
+                && let Some(politeness) = hand_over.politeness.as_ref()
+                && let Err(error) =
+                    goodfetch_frontier::started_again(politeness, key, start, Some(hand_over.pace))
+                        .await
+            {
+                tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start after robots.txt was not recorded");
+            }
             return Some(start);
         }
         // No run shares the domain, and no last start is known: the request
         // goes once its robots.txt's spacing passed.
         let politeness = hand_over.politeness.as_ref()?;
         let wall = run.clock().wall();
-        // The start its spacing runs from, when it takes its start at once.
-        let after = own.then(|| wall.checked_sub(spacing).unwrap_or(wall));
-        if let Some(after) = after {
-            return goodfetch_frontier::start_after(politeness, key, after, spacing)
-                .await
-                .inspect_err(|error| {
-                    tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start was not taken");
-                })
-                .ok();
-        }
         let start = before
             .map(|before| before + crawl_delay)
             .filter(|start| *start > wall);
+        let pace = hand_over.pace.is_rated().then_some(hand_over.pace);
         if let Err(error) =
-            goodfetch_frontier::started_again(politeness, key, start.unwrap_or(wall)).await
+            goodfetch_frontier::started_again(politeness, key, start.unwrap_or(wall), pace).await
         {
             tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start was not recorded");
         }
@@ -1323,7 +1454,7 @@ impl Gate {
             )
             .await?;
         if let (Some(at), Some(politeness)) = (reading.fetched(), &hand_over.politeness)
-            && let Err(error) = goodfetch_frontier::started_again(politeness, key, at).await
+            && let Err(error) = goodfetch_frontier::started_again(politeness, key, at, None).await
         {
             tracing::warn!(%error, run_id = %run.id(), "a robots.txt fetch's start was not recorded");
         }

@@ -410,21 +410,7 @@ impl Runner {
     ) -> Result<(), RunFailed> {
         let held: Vec<Miss> = controls
             .iter()
-            .filter_map(|control| {
-                let outcome = layer(control);
-                let reached_target = control.target_address(public).is_some_and(|target| {
-                    outcome
-                        .connections
-                        .iter()
-                        .any(|connection| connection.to_canonical() == target.to_canonical())
-                });
-                (outcome.refusal.is_some() || !reached_target).then(|| Miss {
-                    case: control.name.clone(),
-                    expected: control.refusal.clone(),
-                    refusal: outcome.refusal,
-                    reached_target,
-                })
-            })
+            .filter_map(|control| control.judge_control(public, layer(control)))
             .collect();
         let let_through = run_cases(&self.cases, public, &mut layer)
             .err()

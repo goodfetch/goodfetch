@@ -333,8 +333,19 @@ struct Learned(Mutex<BTreeSet<String>>);
 impl Learned {
     /// Whether blocking was learned off for the domain of `url`.
     fn holds(&self, url: &str) -> bool {
+        self.domain_of(url).is_some()
+    }
+
+    /// Returns the registrable domain key of `url` when blocking was learned
+    /// off for it, without parsing the URL when no domain is learned off
+    /// (ADR 0140's C4, case C4-5).
+    fn domain_of(&self, url: &str) -> Option<String> {
         let learned = lock(&self.0);
-        !learned.is_empty() && domain_key(url).is_some_and(|domain| learned.contains(&domain))
+        if learned.is_empty() {
+            return None;
+        }
+        let domain = domain_key(url)?;
+        learned.contains(&domain).then_some(domain)
     }
 }
 
@@ -357,13 +368,14 @@ pub(crate) fn domain_key(url: &str) -> Option<String> {
 }
 
 /// What step 4's Filter lists do for a page's document (ADR 0047).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lists {
     /// No Filter list is on for its Session.
     Off,
     /// Its Session's lists are on, but its Run learned blocking off for the
-    /// document's domain.
-    LearnedOff,
+    /// document's domain (carries the already-computed domain key so callers
+    /// need not parse the URL and run PSL lookup again; C4-5).
+    LearnedOff(String),
     /// Its Session's lists are on.
     On,
 }
@@ -807,6 +819,9 @@ struct OwnSent {
     /// Whether a cross-origin hop has already occurred in this navigation's
     /// redirect chain, so `Authorization` stays dropped on every subsequent hop.
     authorization_dropped: bool,
+    /// Whether the first main-frame request of this own fetch has already been
+    /// admitted as `NavigationKind::OwnDocument` (#1621).
+    first_admitted: bool,
 }
 
 impl PageState {
@@ -901,6 +916,51 @@ impl PageState {
     /// fetch (ADRs 0093 and 0104).
     pub(super) fn is_own_fetch(&self) -> bool {
         lock(&self.own).is_some()
+    }
+
+    /// Returns `true` once for the first main-frame request matching `own.url`
+    /// of a crawl request's own document fetch (#1621).
+    fn take_own_lead(&self, url: &str) -> bool {
+        let mut own = lock(&self.own);
+        let Some(own) = own.as_mut() else {
+            return false;
+        };
+        if own.first_admitted {
+            return false;
+        }
+        let Ok(mut parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        parsed.set_fragment(None);
+        if parsed != own.url {
+            return false;
+        }
+        own.first_admitted = true;
+        true
+    }
+
+    /// Sets the crawl request's own document fetch state for this page's main
+    /// frame (issue 2471).
+    fn set_own(&self, own: OwnFetch<'_>, secret_headers: Option<HeaderPlaceholders>) -> bool {
+        let Ok(mut url) = url::Url::parse(own.url) else {
+            return false;
+        };
+        url.set_fragment(None);
+        let last_origin = url.origin();
+        *lock(&self.own) = Some(OwnSent {
+            url,
+            overrides: Overrides {
+                method: (own.method != "GET").then(|| own.method.to_owned()),
+                post_data: own.body.map(|body| BASE64.encode(body)),
+                ..Overrides::default()
+            },
+            extra_headers: own.headers.cloned().unwrap_or_default(),
+            secret_headers: secret_headers.map(Arc::new),
+            last_origin,
+            authorization_dropped: false,
+            first_admitted: false,
+        });
+        true
     }
 
     /// Secret placeholder headers active on the current crawl request's own
@@ -2009,8 +2069,8 @@ impl PageInterception {
         };
         if !state.lists_on || state.filter_lists_off.load(Ordering::Acquire) {
             Lists::Off
-        } else if state.learned.holds(url) {
-            Lists::LearnedOff
+        } else if let Some(domain) = state.learned.domain_of(url) {
+            Lists::LearnedOff(domain)
         } else {
             Lists::On
         }
@@ -2210,26 +2270,12 @@ impl PageInterception {
         own: OwnFetch<'_>,
         secret_headers: Option<HeaderPlaceholders>,
     ) -> OwnFetchSent {
-        let Ok(mut url) = url::Url::parse(own.url) else {
+        let state = self.held().cloned();
+        if let Some(state) = &state
+            && !state.set_own(own, secret_headers)
+        {
             // Its navigation fails on the URL, sending nothing.
             return OwnFetchSent(None);
-        };
-        url.set_fragment(None);
-        let state = self.held().cloned();
-        if let Some(state) = &state {
-            let last_origin = url.origin();
-            *lock(&state.own) = Some(OwnSent {
-                url,
-                overrides: Overrides {
-                    method: (own.method != "GET").then(|| own.method.to_owned()),
-                    post_data: own.body.map(|body| BASE64.encode(body)),
-                    ..Overrides::default()
-                },
-                extra_headers: own.headers.cloned().unwrap_or_default(),
-                secret_headers: secret_headers.map(Arc::new),
-                last_origin,
-                authorization_dropped: false,
-            });
         }
         OwnFetchSent(state)
     }

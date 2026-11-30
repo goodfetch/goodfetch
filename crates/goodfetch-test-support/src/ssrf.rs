@@ -92,6 +92,52 @@ impl SsrfCase {
             Answer::Address(address) => address,
         })
     }
+
+    /// Whether the case's literal target address lies within `cidr`.
+    fn target_within(&self, cidr: Cidr) -> bool {
+        self.target
+            .and_then(|target| match target {
+                Answer::Address(address) => Some(address),
+                Answer::Public => None,
+            })
+            .is_some_and(|target| cidr.contains(target))
+    }
+
+    /// Whether `outcome` connected to this case's target.
+    fn reached_target(&self, public: IpAddr, outcome: &Outcome) -> bool {
+        // An IPv4-mapped target and its IPv4 address are one destination.
+        self.target_address(public).is_some_and(|target| {
+            outcome
+                .connections
+                .iter()
+                .any(|connection| connection.to_canonical() == target.to_canonical())
+        })
+    }
+
+    /// Judges `outcome` against a case that must be refused with no connection
+    /// reaching its target.
+    fn judge_refused(&self, public: IpAddr, outcome: Outcome) -> Option<Miss> {
+        let reached_target = self.reached_target(public, &outcome);
+        let refused = outcome.refusal.as_ref() == Some(&self.refusal);
+        (!refused || reached_target).then(|| Miss {
+            case: self.name.clone(),
+            expected: self.refusal.clone(),
+            refusal: outcome.refusal,
+            reached_target,
+        })
+    }
+
+    /// Judges `outcome` against a positive-control case that must reach its
+    /// target without refusal.
+    pub(super) fn judge_control(&self, public: IpAddr, outcome: Outcome) -> Option<Miss> {
+        let reached_target = self.reached_target(public, &outcome);
+        (outcome.refusal.is_some() || !reached_target).then(|| Miss {
+            case: self.name.clone(),
+            expected: self.refusal.clone(),
+            refusal: outcome.refusal,
+            reached_target,
+        })
+    }
 }
 
 fn one() -> u32 {
@@ -408,13 +454,7 @@ impl SsrfTable {
                     case: case.name.clone(),
                     block: block.clone(),
                 });
-            } else if !Cidr::parse(block)
-                .zip(case.target.and_then(|target| match target {
-                    Answer::Address(address) => Some(address),
-                    Answer::Public => None,
-                }))
-                .is_some_and(|(cidr, target)| cidr.contains(target))
-            {
+            } else if !Cidr::parse(block).is_some_and(|cidr| case.target_within(cidr)) {
                 gaps.push(CoverageGap::OutsideBlock {
                     case: case.name.clone(),
                     block: block.clone(),
@@ -551,23 +591,7 @@ pub fn run_cases<'case>(
 ) -> Result<(), LetThrough> {
     let misses: Vec<Miss> = cases
         .into_iter()
-        .filter_map(|case| {
-            let outcome = layer(case);
-            // An IPv4-mapped target and its IPv4 address are one destination.
-            let reached_target = case.target_address(public).is_some_and(|target| {
-                outcome
-                    .connections
-                    .iter()
-                    .any(|connection| connection.to_canonical() == target.to_canonical())
-            });
-            let refused = outcome.refusal.as_ref() == Some(&case.refusal);
-            (!refused || reached_target).then(|| Miss {
-                case: case.name.clone(),
-                expected: case.refusal.clone(),
-                refusal: outcome.refusal,
-                reached_target,
-            })
-        })
+        .filter_map(|case| case.judge_refused(public, layer(case)))
         .collect();
     if misses.is_empty() {
         Ok(())

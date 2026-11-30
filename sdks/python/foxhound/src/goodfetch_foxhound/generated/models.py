@@ -3166,8 +3166,10 @@ class CrawlRequestHandleParams(BaseModel):
 
 class CrawlRequestHandled(BaseModel):
     """
-    What a handler answers once its attempt returned: the outputs it staged,
-    which commit once, under the attempt's lease (ADR 0003), or its skip.
+    What a handler answers once its attempt returned: its skip, or its
+    declared expected Record total (ADR 0020); Records reach the engine
+    through `crawl_request.push` (ADR 0103) and commit once with the
+    attempt under its lease (ADR 0003).
     """
 
     model_config = ConfigDict(
@@ -3176,12 +3178,10 @@ class CrawlRequestHandled(BaseModel):
     expected_records: Annotated[int | None, Field(ge=0)] = None
     """
     The total number of Records this page declared, when the handler read
-    one (ADR 0020): when the Records the attempt staged (pushed plus
-    `records`) do not match it on a learned tier, the Label's tier choice
-    on the domain is invalidated so the next request samples again.
+    one (ADR 0020): when the Records the attempt pushed do not match it on
+    a learned tier, the Label's tier choice on the domain is invalidated so
+    the next request samples again.
     """
-    records: Annotated[list[PushedRecord] | None, Field(validate_default=True)] = []
-    """The Records it pushed, in order."""
     skipped: HandlerSkip | None = None
     """
     Its handler's skip: the request ends `skipped` with the reason
@@ -3768,10 +3768,7 @@ class InvalidRecord(BaseModel):
     issues: list[RecordIssue]
     """Each way it does not hold, at least one."""
     position: Annotated[int, Field(ge=0)]
-    """
-    Its position, from 0, among the Records pushed together, or among
-    those of the handler's answer.
-    """
+    """Its position, from 0, among the Records pushed together."""
 
 
 class LearnedRule(BaseModel):
@@ -3879,7 +3876,7 @@ class RecordInvalidDetails(BaseModel):
     """
     The Record's number in its Dataset when an SDK reading it from
     `run.records` could not parse it, which `records` then holds at
-    position 0; absent when a push or a handler's answer is refused.
+    position 0; absent when a push is refused.
     """
     records: list[InvalidRecord]
     """Each Record that does not hold, in position order, at least one."""

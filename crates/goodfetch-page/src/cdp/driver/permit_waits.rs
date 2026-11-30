@@ -45,6 +45,11 @@ impl PermitWaits {
         Self::with_progress(clock, None)
     }
 
+    /// The Run's clock.
+    pub(super) fn clock(&self) -> Clock {
+        self.clock
+    }
+
     /// The waits of a page whose Run reads time from `clock` and whose Human
     /// pauses suspend enclosing deadlines through `progress`.
     pub(super) fn with_progress(clock: Clock, progress: Option<Progress>) -> Arc<Self> {

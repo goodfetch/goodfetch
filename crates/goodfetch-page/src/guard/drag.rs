@@ -11,7 +11,7 @@ use goodfetch_protocol::page::Locator;
 use super::check::{self, CheckExtras, DRAG_SOURCE_EVENTS, Seen, Step, Target};
 use super::{
     Acted, ActionBudget, Asked, CHECK_GRACE, CHECK_SCRIPT, Landed, Request, SLICE, at_deadline,
-    deadline_error, landed, lift_hiding, mismatched, settled, sleep_window, unreadable,
+    deadline_error, landed, lift_hiding, mismatched, no_value, settled, sleep_window,
 };
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
@@ -80,20 +80,25 @@ pub(super) async fn run(
             let grace = remaining.saturating_add(CHECK_GRACE);
             tokio::select! {
                 biased;
-                res = budget.track(turn.check(&CHECK_SCRIPT, argument)) => Some(res),
+                res = budget.track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, &argument)) => Some(res),
                 () = sleep_window(clock, progress.as_ref(), grace) => None,
             }
         } else {
-            Some(budget.track(turn.check(&CHECK_SCRIPT, argument)).await)
+            Some(
+                budget
+                    .track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, &argument))
+                    .await,
+            )
         };
         let Some(check_result) = check_result else {
             return Err(deadline_error(request, last_source, budget.spent()));
         };
         let seen = match check_result {
-            Ok(value) => {
+            Ok(Some(seen)) => {
                 answered_source = true;
-                Seen::read(&value).map_err(|error| unreadable(&value, &error))?
+                seen
             }
+            Ok(None) => return Err(no_value()),
             Err(Unanswered::WorldGone) => continue,
             Err(Unanswered::Failed(error)) => return Err(error),
         };
@@ -163,20 +168,25 @@ pub(super) async fn run(
                 let grace = remaining.saturating_add(CHECK_GRACE);
                 tokio::select! {
                     biased;
-                    res = budget.track(turn.check(&CHECK_SCRIPT, argument)) => Some(res),
+                    res = budget.track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, &argument)) => Some(res),
                     () = sleep_window(clock, progress.as_ref(), grace) => None,
                 }
             } else {
-                Some(budget.track(turn.check(&CHECK_SCRIPT, argument)).await)
+                Some(
+                    budget
+                        .track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, &argument))
+                        .await,
+                )
             };
             let Some(check_result) = check_result else {
                 return Err(target_deadline(request, target_ref, last_target, budget));
             };
             let seen = match check_result {
-                Ok(value) => {
+                Ok(Some(seen)) => {
                     answered_target = true;
-                    Seen::read(&value).map_err(|error| unreadable(&value, &error))?
+                    seen
                 }
+                Ok(None) => return Err(no_value()),
                 Err(Unanswered::WorldGone) => continue,
                 Err(Unanswered::Failed(error)) => return Err(error),
             };

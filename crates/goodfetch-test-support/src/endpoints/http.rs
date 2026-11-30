@@ -7,8 +7,7 @@
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 
-use super::connection::{Connection, ListenerAddress, ListenerTls, is_closed, is_silent};
-use super::runner::Observed;
+use super::connection::{Connection, ListenerAddress, ListenerTls, Observed, is_closed, is_silent};
 
 /// An HTTP/1.1 request.
 pub(super) struct Request<'a> {

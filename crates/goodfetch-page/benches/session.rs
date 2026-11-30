@@ -773,8 +773,8 @@ impl BlockClassifier for ReadsMarkers {
         None
     }
 
-    fn markers(&self, _status: u16) -> Vec<&'static str> {
-        vec!["captcha-delivery"]
+    fn markers(&self, _status: u16) -> &'static [&'static str] {
+        &["captcha-delivery"]
     }
 }
 
@@ -1070,30 +1070,75 @@ fn signed(params: &Value) -> bool {
     })
 }
 
-/// The events of a navigation to `url`, its document's request `request`, that
-/// the network answered with a 200, and that committed and loaded.
-fn navigated(url: &str, request: &str) -> Vec<Value> {
-    let frame = json!({
-        "id": FRAME,
-        "loaderId": url,
-        "url": url,
-        "domainAndRegistry": "",
-        "securityOrigin": url,
-        "mimeType": "text/html",
-        "adFrameStatus": { "adFrameType": "none" },
-        "secureContextType": "InsecureScheme",
-        "crossOriginIsolatedContextType": "NotIsolated",
-        "gatedAPIFeatures": [],
-    });
-    let lifecycle = |name: &str| {
+/// WebSocket, console, and uncaught-exception events fired on every navigated
+/// page (`C1.page_events_no_listener`, ADR 0140, #2374).
+fn socket_and_console_events(request: &str) -> [Value; 6] {
+    let socket_id = format!("{request}-ws");
+    [
         json!({
-            "method": "Page.lifecycleEvent",
+            "method": "Network.webSocketCreated",
             "sessionId": SESSION,
-            "params": { "frameId": FRAME, "loaderId": url, "name": name, "timestamp": 0.0 },
-        })
-    };
-    vec![
-        lifecycle("init"),
+            "params": {
+                "requestId": socket_id,
+                "url": "ws://192.0.2.1/ws",
+            },
+        }),
+        json!({
+            "method": "Network.webSocketFrameSent",
+            "sessionId": SESSION,
+            "params": {
+                "requestId": socket_id,
+                "timestamp": 0.0,
+                "response": { "opcode": 1.0, "mask": true, "payloadData": "ping" },
+            },
+        }),
+        json!({
+            "method": "Network.webSocketFrameReceived",
+            "sessionId": SESSION,
+            "params": {
+                "requestId": socket_id,
+                "timestamp": 0.0,
+                "response": { "opcode": 1.0, "mask": false, "payloadData": "pong" },
+            },
+        }),
+        json!({
+            "method": "Network.webSocketClosed",
+            "sessionId": SESSION,
+            "params": {
+                "requestId": socket_id,
+                "timestamp": 0.0,
+            },
+        }),
+        json!({
+            "method": "Runtime.consoleAPICalled",
+            "sessionId": SESSION,
+            "params": {
+                "type": "log",
+                "args": [{ "type": "string", "value": "page log" }],
+                "executionContextId": 1,
+                "timestamp": 1.0e15,
+            },
+        }),
+        json!({
+            "method": "Runtime.exceptionThrown",
+            "sessionId": SESSION,
+            "params": {
+                "timestamp": 1.0e15,
+                "exceptionDetails": {
+                    "exceptionId": 1,
+                    "text": "Uncaught Error: page error",
+                    "lineNumber": 1,
+                    "columnNumber": 1,
+                },
+            },
+        }),
+    ]
+}
+
+/// Document network events (`requestWillBeSent`, `responseReceived`,
+/// `dataReceived`, `loadingFinished`) for a 200 HTML navigation to `url`.
+fn document_network_events(url: &str, request: &str) -> [Value; 4] {
+    [
         json!({
             "method": "Network.requestWillBeSent",
             "sessionId": SESSION,
@@ -1141,19 +1186,77 @@ fn navigated(url: &str, request: &str) -> Vec<Value> {
             },
         }),
         json!({
+            "method": "Network.dataReceived",
+            "sessionId": SESSION,
+            "params": {
+                "requestId": request,
+                "timestamp": 0.0,
+                "dataLength": 100,
+                "encodedDataLength": 100,
+            },
+        }),
+        json!({
+            "method": "Network.loadingFinished",
+            "sessionId": SESSION,
+            "params": {
+                "requestId": request,
+                "timestamp": 0.0,
+                "encodedDataLength": 100.0,
+            },
+        }),
+    ]
+}
+
+/// The events of a navigation to `url`, its document's request `request`, that
+/// the network answered with a 200, and that committed and loaded, firing
+/// every network, WebSocket, lifecycle, console, and uncaught-exception event
+/// a page can produce (`C1.page_events_no_listener`, ADR 0140, #2374).
+fn navigated(url: &str, request: &str) -> Vec<Value> {
+    let frame = json!({
+        "id": FRAME,
+        "loaderId": url,
+        "url": url,
+        "domainAndRegistry": "",
+        "securityOrigin": url,
+        "mimeType": "text/html",
+        "adFrameStatus": { "adFrameType": "none" },
+        "secureContextType": "InsecureScheme",
+        "crossOriginIsolatedContextType": "NotIsolated",
+        "gatedAPIFeatures": [],
+    });
+    let lifecycle = |name: &str| {
+        json!({
+            "method": "Page.lifecycleEvent",
+            "sessionId": SESSION,
+            "params": { "frameId": FRAME, "loaderId": url, "name": name, "timestamp": 0.0 },
+        })
+    };
+    let mut events = vec![lifecycle("init")];
+    events.extend(document_network_events(url, request));
+    events.extend([
+        json!({
             "method": "Page.frameNavigated",
             "sessionId": SESSION,
             "params": { "frame": frame, "type": "Navigation" },
         }),
         lifecycle("commit"),
         lifecycle("DOMContentLoaded"),
+        json!({
+            "method": "Page.domContentEventFired",
+            "sessionId": SESSION,
+            "params": { "timestamp": 0.0 },
+        }),
+    ]);
+    events.extend(socket_and_console_events(request));
+    events.extend([
         lifecycle("load"),
         json!({
             "method": "Page.loadEventFired",
             "sessionId": SESSION,
             "params": { "timestamp": 0.0 },
         }),
-    ]
+    ]);
+    events
 }
 
 /// What the browser end counts, from outside the connection: every command

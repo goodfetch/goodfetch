@@ -40,7 +40,8 @@ use tokio::sync::watch;
 
 use crate::content_types::Accepts;
 use crate::driver::{
-    FetchBounds, FetchFailure, Fetched, Hop, OwnDocument, Transport, fetch_accepting, fetch_anew,
+    FetchBounds, FetchFailure, FetchOptions, Fetched, Hop, OwnDocument, Reuse, Transport,
+    fetch_with,
 };
 use crate::headers::Headers;
 use crate::hedging::{Budget, Latencies, repeatable};
@@ -157,7 +158,7 @@ impl Redundant {
     /// reads: the
     /// answer of an identical request in flight from its Session when one
     /// is, else its own, hedged when its route is slow, of its `own`
-    /// document as [`fetch_accepting`] says. Requests whose
+    /// document as [`fetch_with`] says. Requests whose
     /// `fetch.encoding` differs share an answer: each reads its text under
     /// its own.
     ///
@@ -246,12 +247,31 @@ impl Redundant {
             lock(&hedges.budget).sent();
         }
         let Some(hedges) = self.hedges.as_ref().filter(|_| repeatable) else {
-            return fetch_accepting(transport, hop, bounds, &clock, own).await;
+            return fetch_with(
+                transport,
+                hop,
+                bounds,
+                &clock,
+                FetchOptions {
+                    own,
+                    ..FetchOptions::default()
+                },
+            )
+            .await;
         };
         let route = format!("{}@{}", requester.label, requester.domain_key);
         let threshold = lock(&hedges.latencies).threshold(&route);
         let started = clock.now();
-        let first = fetch_accepting(transport, hop, bounds, &clock, own);
+        let first = fetch_with(
+            transport,
+            hop,
+            bounds,
+            &clock,
+            FetchOptions {
+                own,
+                ..FetchOptions::default()
+            },
+        );
         tokio::pin!(first);
         let outcome = match threshold {
             None => first.await,
@@ -371,7 +391,17 @@ async fn hedged(
         requester.second_copies.give_back(copy).await;
         return first.await;
     }
-    let hedge = fetch_anew(transport, hop, bounds, &clock, own);
+    let hedge = fetch_with(
+        transport,
+        hop,
+        bounds,
+        &clock,
+        FetchOptions {
+            reuse: Reuse::Never,
+            own,
+            keep: None,
+        },
+    );
     tokio::pin!(hedge);
     let (outcome, answered_by) = tokio::select! {
         biased;

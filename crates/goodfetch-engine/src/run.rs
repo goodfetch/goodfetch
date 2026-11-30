@@ -77,7 +77,8 @@ use crate::run_identity::RunIdentity;
 use crate::run_state::RunStateError;
 use crate::runs::{
     Aborter, Behind, EndedBy, FixedSettingChanged, Forwarded, FromCheckpoint, ListError, Resume,
-    Resumed, RollbackBy, RunError, Start, StartError, Started, StorageExhausted, UnsupportedFolder,
+    Resumed, RollbackBy, RunError, SafeStop, Start, StartError, Started, StopTimeout,
+    StorageExhausted, UnsupportedFolder,
 };
 use crate::secrets::secret_error;
 use crate::settings::{
@@ -948,7 +949,7 @@ fn filesystem_unsupported(run_id: RunId, refused: &UnsupportedFolder) -> CallErr
     )
 }
 
-/// The failure the owner of a Run answered a forwarded read with.
+/// The failure the owner of a Run answered a forwarded call with.
 fn forwarded(failure: goodfetch_protocol::jsonrpc::ErrorObject) -> CallError {
     match goodfetch_protocol::entries::error_code(&failure.data.code) {
         Some(definition) => CallError::new(definition, failure.message, &failure.data.details),
@@ -982,42 +983,71 @@ fn interrupted(run_id: RunId) -> CallError {
     )
 }
 
-/// Reads `operation` with `params` of the Run `run_id` through the engine
-/// that works it, when that is another engine (ADR 0102): its answer, or
-/// `None` for the read to go on here, from the Run's committed state. A
-/// read never takes the Run's writer lock.
+/// Forwards `operation` with `params` of the Run `run_id` to the engine that
+/// works it, when that is another engine (ADRs 0031 and 0102): its answer, or
+/// `None` for the caller to go on here (from the Run's committed state for
+/// reads, or lock-checked local handling for actions like `run.checkpoint`).
 ///
 /// # Errors
 ///
-/// The failure the owner answered.
+/// The failure the owner answered, or `engine_stopped` if the registry stopped.
 ///
 /// # Cancel safety
 ///
-/// Dropping the future abandons the read; the owner may still answer it,
-/// to no one.
+/// Dropping the future stops waiting; the owner may still complete the
+/// forwarded read or live action.
 pub async fn through_owner<R: DeserializeOwned>(
     context: &CallContext,
     operation: &'static Operation,
     run_id: &RunId,
     params: &impl Serialize,
 ) -> Result<Option<R>, CallError> {
+    let (needs, params) = owner_call(operation, params);
+    let answer = context
+        .runs()
+        .through_owner(run_id, needs, operation.name, params)
+        .await
+        .map_err(|error| run_error(error, context))?;
+    decode_owner_answer(operation.name, answer)
+}
+
+/// As [`through_owner`], for a live action (such as `run.pause`) that must
+/// answer `run_busy` rather than falling back to local state when another
+/// engine keeps the Run's writer lock and did not answer.
+async fn through_owner_or_busy<R: DeserializeOwned>(
+    context: &CallContext,
+    operation: &'static Operation,
+    run_id: &RunId,
+    params: &impl Serialize,
+) -> Result<Option<R>, CallError> {
+    let (needs, params) = owner_call(operation, params);
+    let answer = context
+        .runs()
+        .through_owner_or_busy(run_id, needs, operation.name, params)
+        .await
+        .map_err(|error| run_error(error, context))?;
+    decode_owner_answer(operation.name, answer)
+}
+
+fn owner_call(operation: &'static Operation, params: &impl Serialize) -> (Product, Value) {
     let needs = if operations_of(Product::Collie).any(|known| known.name == operation.name) {
         Product::Collie
     } else {
         Product::Foxhound
     };
     let params = serde_json::to_value(params).expect("invariant: params encode");
-    let answer = context
-        .runs()
-        .through_owner(run_id, needs, operation.name, params)
-        .await
-        .map_err(|error| run_error(error, context))?;
+    (needs, params)
+}
+
+fn decode_owner_answer<R: DeserializeOwned>(
+    operation: &str,
+    answer: Option<Value>,
+) -> Result<Option<R>, CallError> {
     answer
         .map(|answer| {
             serde_json::from_value(answer).map_err(|error| {
                 internal(format!(
-                    "the Run's owner answered `{}` with no value of its result: {error}",
-                    operation.name
+                    "the Run's owner answered `{operation}` with no value of its result: {error}",
                 ))
             })
         })
@@ -1333,7 +1363,10 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                 None,
                 settings,
                 timeout,
-                ResumeSource::Start { redeclared: true },
+                ResumeSource::Start {
+                    redeclared: true,
+                    detached: false,
+                },
                 params.accept_plugin_change,
             )
             .await?;
@@ -1518,31 +1551,44 @@ async fn finish(params: RunFinishParams, context: CallContext) -> Result<RunRepo
 /// and 0102).
 async fn stop(params: RunStopParams, context: CallContext) -> Result<RunReport, CallError> {
     // A `timeout` of 0 is refused before the stop is asked.
-    let given = match params.timeout {
-        Some(Some(millis)) => Some(Some(Deadline::argument(&TIMEOUT_CLOSE, millis)?)),
-        Some(None) => Some(None),
-        None => None,
+    let (given, forward_timeout) = match params.timeout {
+        Some(Some(millis)) => (
+            Some(Some(Deadline::argument(&TIMEOUT_CLOSE, millis)?)),
+            StopTimeout::Millis(millis),
+        ),
+        Some(None) => (Some(None), StopTimeout::None),
+        None => (None, StopTimeout::Default),
     };
     // The stop is asked before the call's first await, so a call its Client
     // cancels still stops the Run; only the wait ends with it (#1743).
-    let stopping = context
-        .runs()
-        .stop_at_safe_point(params.run_id.clone(), StoppedBy::Program);
+    let stopping = context.runs().stop_at_safe_point(
+        params.run_id.clone(),
+        StoppedBy::Program,
+        forward_timeout,
+    );
     let report = match given {
         Some(Some(deadline)) => {
             deadline
                 .within(
                     &context.engine().clock(),
                     WaitedFor::RUN_SAFE_POINT,
-                    stopping,
+                    stopping.wait(),
                 )
                 .await?
         }
-        Some(None) => stopping.await,
-        None => {
-            let (deadline, phase) = close_wait(&context, &params.run_id).await;
-            wait_stop_phases(&deadline, &context, phase, stopping).await?
-        }
+        Some(None) => stopping.wait().await,
+        None => match stopping.resolve().await {
+            Ok(SafeStop::Local {
+                report,
+                settings,
+                phase,
+            }) => {
+                let deadline = Deadline::of_resolved(settings.as_ref(), &TIMEOUT_CLOSE);
+                wait_stop_phases(&deadline, &context, phase, report.wait()).await?
+            }
+            Ok(SafeStop::Remote(taken)) => taken.await.unwrap_or(Err(RunError::Stopped)),
+            Err(error) => Err(error),
+        },
     };
     ending(report.map_err(|error| run_error(error, &context))?)
 }
@@ -1622,30 +1668,6 @@ async fn wait_stop_phases<T>(
         .await
 }
 
-/// The `timeout.close` the live Run `run_id` resolved (or its default), along
-/// with its stop-phase watch if the Run is live in this engine.
-async fn close_wait(
-    context: &CallContext,
-    run_id: &RunId,
-) -> (
-    Deadline,
-    Option<tokio::sync::watch::Receiver<crate::runs::StopPhase>>,
-) {
-    match context.runs().live(run_id.clone()).await {
-        Ok(run) => {
-            let resolved = run
-                .identity
-                .settings()
-                .map(|settings| settings.resolved().clone());
-            (
-                Deadline::of_resolved(resolved.as_ref(), &TIMEOUT_CLOSE),
-                Some(run.end.stop_phase()),
-            )
-        }
-        Err(_) => (Deadline::of_resolved(None, &TIMEOUT_CLOSE), None),
-    }
-}
-
 /// What a call that ends a Run answers once it ended: its report, or the
 /// error its ending raises, the one that failed a `failed` Run or a write
 /// at its end that failed (ADRs 0102 and 0116).
@@ -1704,6 +1726,11 @@ async fn checkpoint(
     params: RunCheckpointParams,
     context: CallContext,
 ) -> Result<Checkpoint, CallError> {
+    if let Some(checkpoint) =
+        through_owner(&context, &RUN_CHECKPOINT, &params.run_id, &params).await?
+    {
+        return Ok(checkpoint);
+    }
     context
         .runs()
         .checkpoint(params.run_id, params.location.map(PathBuf::from))
@@ -1712,6 +1739,11 @@ async fn checkpoint(
 }
 
 async fn pause(params: RunParams, context: CallContext) -> Result<RunReport, CallError> {
+    if let Some(report) =
+        through_owner_or_busy(&context, &RUN_PAUSE, &params.run_id, &params).await?
+    {
+        return Ok(report);
+    }
     context
         .runs()
         .stop(params.run_id, StopReason::Pause, None)
@@ -1781,10 +1813,13 @@ pub enum ResumeSource {
     /// `run.resume`: runs `reopen_check` and restores any persisted recording.
     Resume,
     /// `run.start` or `crawl.start`: owns its own recording; skips
-    /// `reopen_check` only when `redeclared` is `true`.
+    /// `reopen_check` only when `redeclared` is `true`, and detaches the
+    /// resumed Run from its Connection when `detached` is `true`.
     Start {
         /// Whether this start redeclared what `reopen_check` guards.
         redeclared: bool,
+        /// Whether the resumed Run outlives the Connection that started it.
+        detached: bool,
     },
 }
 
@@ -1810,7 +1845,13 @@ pub async fn resume_run(
     source: ResumeSource,
     accept_plugin_change: Vec<String>,
 ) -> Result<RunStarted, CallError> {
-    let redeclared = matches!(source, ResumeSource::Start { redeclared: true });
+    let (redeclared, detached) = match source {
+        ResumeSource::Resume => (false, false),
+        ResumeSource::Start {
+            redeclared,
+            detached,
+        } => (redeclared, detached),
+    };
     let accepted_by = (!accept_plugin_change.is_empty()).then(|| RollbackBy {
         actor: if context.answers_as_a_person() {
             Actor::Person {
@@ -1833,6 +1874,7 @@ pub async fn resume_run(
             settings: Some(settings.clone()),
             retry_failed: false,
             redeclared,
+            detached,
             accept_plugin_change,
             accepted_by,
         })

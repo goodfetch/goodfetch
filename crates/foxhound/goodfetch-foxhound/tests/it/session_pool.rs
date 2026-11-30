@@ -71,9 +71,7 @@ fn handle(proving_ground: &ProvingGround, params: &Value) -> Value {
     let (head, _) = response.split_once("\r\n\r\n").unwrap();
     match block_cause(head) {
         Some(cause) => failure("blocked", &json!({ "cause": cause })),
-        None => {
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "url": url } }] } })
-        }
+        None => json!({ "result": {} }),
     }
 }
 

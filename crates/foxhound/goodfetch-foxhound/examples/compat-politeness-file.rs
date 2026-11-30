@@ -89,7 +89,7 @@ fn handle(request: &Value) -> Option<Value> {
                 "data": { "code": "response_unavailable", "retryable": false, "status": 503 },
             },
         })),
-        _ => Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "records": [] } })),
+        _ => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
     }
 }
 

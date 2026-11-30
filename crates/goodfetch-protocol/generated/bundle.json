@@ -5685,26 +5685,17 @@
     },
     "CrawlRequestHandled": {
       "additionalProperties": false,
-      "description": "What a handler answers once its attempt returned: the outputs it staged,\nwhich commit once, under the attempt's lease (ADR 0003), or its skip.",
+      "description": "What a handler answers once its attempt returned: its skip, or its\ndeclared expected Record total (ADR 0020); Records reach the engine\nthrough `crawl_request.push` (ADR 0103) and commit once with the\nattempt under its lease (ADR 0003).",
       "properties": {
         "expected_records": {
           "arrived_in": "0.1",
-          "description": "The total number of Records this page declared, when the handler read\none (ADR 0020): when the Records the attempt staged (pushed plus\n`records`) do not match it on a learned tier, the Label's tier choice\non the domain is invalidated so the next request samples again.",
+          "description": "The total number of Records this page declared, when the handler read\none (ADR 0020): when the Records the attempt pushed do not match it on\na learned tier, the Label's tier choice on the domain is invalidated so\nthe next request samples again.",
           "format": "uint64",
           "minimum": 0,
           "type": [
             "integer",
             "null"
           ]
-        },
-        "records": {
-          "arrived_in": "0.1",
-          "default": [],
-          "description": "The Records it pushed, in order.",
-          "items": {
-            "$ref": "#/$defs/PushedRecord"
-          },
-          "type": "array"
         },
         "skipped": {
           "anyOf": [
@@ -14065,7 +14056,7 @@
         },
         "position": {
           "arrived_in": "0.1",
-          "description": "Its position, from 0, among the Records pushed together, or among\nthose of the handler's answer.",
+          "description": "Its position, from 0, among the Records pushed together.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -27175,7 +27166,7 @@
         },
         "number": {
           "arrived_in": "0.1",
-          "description": "The Record's number in its Dataset when an SDK reading it from\n`run.records` could not parse it, which `records` then holds at\nposition 0; absent when a push or a handler's answer is refused.",
+          "description": "The Record's number in its Dataset when an SDK reading it from\n`run.records` could not parse it, which `records` then holds at\nposition 0; absent when a push is refused.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -44683,7 +44674,7 @@
                     "type": "object"
                   },
                   "records": {
-                    "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler answers or pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
+                    "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
                     "type": "boolean"
                   },
                   "search": {
@@ -51974,7 +51965,7 @@
                     "type": "object"
                   },
                   "records": {
-                    "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler answers or pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
+                    "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
                     "type": "boolean"
                   },
                   "search": {
@@ -59861,7 +59852,7 @@
                     "type": "object"
                   },
                   "records": {
-                    "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler answers or pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
+                    "description": "Whether the crawl keeps Records (ADR 0103): each Record a handler pushes, or a code-free crawl reads from a page, checked against its Dataset's schema and committed with its attempt. On by default. Off, for a crawl that only fetches and follows, no Record is validated, encoded or committed, and a code-free crawl reads no format or field for one; a Record named for a Dataset the crawl does not declare is still refused with `dataset_unknown`. Each succeeded request's outcome says `records_off`, `run.records` reads none, and the Run report's warning `records_off` says why; it is recorded in the Audit log and listed in the run's result.",
                     "type": "boolean"
                   },
                   "search": {

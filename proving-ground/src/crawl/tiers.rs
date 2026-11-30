@@ -1,6 +1,7 @@
-//! The `tiers` family on `tiers.test` (ADRs 0020 and 0093; CO-15; no
-//! task): one host whose pages need a browser on some paths and not on
-//! others, so a crawl learns a tier per Label and per path segment.
+//! The `tiers` family on `tiers.test` and its IDNA twin
+//! `xn--bcher-kva.tiers.test` (`bücher.tiers.test`, ADR 0120) (ADRs 0020 and
+//! 0093; CO-15; no task): one host whose pages need a browser on some paths
+//! and not on others, so a crawl learns a tier per Label and per path segment.
 //!
 //! - `/products/<n>`: a static listing, its products in its own markup as
 //!   `li.product`, the same on every tier.
@@ -55,6 +56,12 @@
 //!   engine's `network.max_json_depth`: a plan learned on the first lists
 //!   meets it when it replays a later one (ADR 0067).
 //!
+//! - `/url-identity/...`, `/url-identity/list/...`, and `/api/url-identity/...`:
+//!   static pages, list shells, and a paginated JSON API for URL identity
+//!   conformance (ADR 0120; story:6-211), served on `tiers.test`,
+//!   `xn--bcher-kva.tiers.test`, and literal loopback IPv4 addresses so every
+//!   fetch tier's wire request target and `Host` header can be observed.
+//!
 //! `n` runs from 1 to 99, written without leading zeros; each listing holds
 //! three entries named from the seed and `n`. A query `hold=<ms>`, from 1
 //! to [`MAX_HOLD_MS`], holds the answer that long and names the hold in
@@ -70,10 +77,17 @@ use hyper::StatusCode;
 use super::rungs::of_the_pinned_browser;
 use super::{Held, Page, Visit, canonical_number, document, name};
 use crate::generator;
+use crate::observation::{URL_IDENTITY_API_PREFIX, URL_IDENTITY_PREFIX};
 use crate::sync::Mutex;
 
 pub(super) const HOST: &str = "tiers.test";
+/// `bücher.tiers.test` in punycode (ADR 0120): the IDNA host of the URL
+/// identity conformance cases, served alongside [`HOST`].
+pub(super) const IDN_HOST: &str = "xn--bcher-kva.tiers.test";
 pub(super) const FAMILY: &str = "tiers";
+
+/// Path prefix for list shells whose script calls the URL identity JSON API.
+const URL_IDENTITY_LIST_PREFIX: &str = "/url-identity/list/";
 
 /// The generator place of the family's values.
 const FAMILY_PLACE: u64 = 40;
@@ -386,7 +400,66 @@ fn list_api(visit: &Visit<'_>, state: &State, kind: &str, number: u64) -> Option
     })
 }
 
+/// The script of `/url-identity/list/<rest>`: it loads its JSON API pages by
+/// page number while preserving the exact raw path suffix and query string of
+/// the document URL, so `discovered_api` replays carry the same URL identity
+/// spelling (ADR 0120).
+const URL_IDENTITY_LIST_SCRIPT: &str = r#"const suffix = location.pathname.slice("/url-identity/list/".length);
+const baseQuery = location.search.length > 1 ? location.search.slice(1) + "&" : "";
+for (let page = 1; page !== null; ) {
+  page = load(`/api/url-identity/list/${suffix}?${baseQuery}page=${page}`).next;
+}
+"#;
+
+/// Number of pages served by the URL identity JSON API.
+const URL_IDENTITY_LIST_PAGES: u64 = 2;
+
+/// Answers a `/url-identity/...` or `/api/url-identity/...` request on any
+/// host (including literal loopback IPv4, routed by `Site::route` before
+/// `Site::control`).
+pub(super) fn url_identity_page(seed: u64, request: &super::Request<'_>) -> Option<Page> {
+    let path = request.path;
+    if path.starts_with(URL_IDENTITY_API_PREFIX) {
+        let page = request
+            .parameter("page")
+            .and_then(canonical_number)
+            .unwrap_or(1);
+        let value = if (1..=URL_IDENTITY_LIST_PAGES).contains(&page) {
+            let next = (page < URL_IDENTITY_LIST_PAGES).then_some(page + 1);
+            serde_json::json!({
+                "items": list_items(seed, "scroll", 1, page),
+                "next": next,
+            })
+        } else {
+            serde_json::json!({ "items": [], "next": null })
+        };
+        return Some(Page::text("application/json", value.to_string()));
+    }
+    if path.starts_with(URL_IDENTITY_LIST_PREFIX) {
+        let body = format!(
+            "<h1>url-identity list</h1>\n<ul class=\"feed\"></ul>\n<script>\n{LIST_LOADER}{URL_IDENTITY_LIST_SCRIPT}</script>\n"
+        );
+        return Some(Page::ok(format!(
+            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><link rel=\"icon\" href=\"data:,\"><title>url-identity list</title></head>\n<body>\n{body}</body>\n</html>\n"
+        )));
+    }
+    if path.starts_with(URL_IDENTITY_PREFIX) {
+        let escaped = request
+            .target()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        return Some(Page::ok(format!(
+            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><link rel=\"icon\" href=\"data:,\"><title>url-identity</title></head>\n<body>\n<h1>url-identity</h1>\n<p class=\"target\">{escaped}</p>\n</body>\n</html>\n"
+        )));
+    }
+    None
+}
+
 pub(super) fn respond(visit: &Visit<'_>, state: &State) -> Page {
+    if let Some(page) = url_identity_page(visit.seed, visit.request) {
+        return page;
+    }
     let path = visit.request.path;
     if let Some((kind, number)) = path
         .strip_prefix("/api/")

@@ -73,6 +73,35 @@ impl<F: StoreFile> KeptStore<F> {
         }
     }
 
+    /// The store's file.
+    pub(crate) fn file(&self) -> &F {
+        &self.file
+    }
+
+    /// Starts the writer actor now if it is not running, so later writes on a
+    /// Shared path pay no actor start (ADR 0140).
+    pub(crate) fn start(&self) {
+        self.writer.start();
+    }
+
+    /// Queues `work` on the writer's connection without waiting for an answer
+    /// or starting a task, passing its outcome to `done`: whether the writer's
+    /// mailbox took it. While the file is not on disk and no connection is
+    /// kept, `work` is skipped without creating the file.
+    pub(crate) fn try_write<W, D>(&self, work: W, done: D) -> bool
+    where
+        W: FnOnce(&F, &Connection) -> Result<(), F::Error> + Send + 'static,
+        D: FnOnce(Result<(), F::Error>) + Send + 'static,
+    {
+        let file = Arc::clone(&self.file);
+        self.writer.try_run(move |kept| {
+            if kept.is_none() && !file.exists() {
+                return;
+            }
+            done(on(&*file, kept, F::open, work));
+        })
+    }
+
     /// Runs `work` on the reads' connection, on a blocking thread of the
     /// writer's owner, the connection opened now if none is kept, and
     /// answers what it returned; with a `missing` answer, that one while

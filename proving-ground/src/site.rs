@@ -455,6 +455,9 @@ impl Site {
             }
             return self.family(host, &name, request);
         }
+        if let Some(reply) = crawl::url_identity_page(self.seed, host, request) {
+            return reply;
+        }
         self.control(request)
     }
 

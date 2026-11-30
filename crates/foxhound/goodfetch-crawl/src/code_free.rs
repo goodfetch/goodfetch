@@ -787,10 +787,7 @@ impl CodeFree {
                 run_id: params.run_id.clone(),
                 crawl_request_id: params.crawl_request.id.clone(),
                 lease_epoch: params.lease_epoch,
-                locator: Locator {
-                    page_id: page_id.clone(),
-                    selector: rule.links.clone(),
-                },
+                locator: Locator::new(page_id.clone(), rule.links.clone()),
                 label: rule.label.clone(),
                 payload: None,
                 payloads: None,

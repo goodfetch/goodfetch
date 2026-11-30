@@ -15,7 +15,10 @@
 // function, so its helpers live inside it.
 /* eslint-disable unicorn/consistent-function-scoping -- CDP sends the function alone */
 // eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
-async function check({ selector, handle, action, events, slice, min, max, human_scroll }) {
+async function check(
+  { selector, steps, handle, action, events, slice, min, max, human_scroll },
+  resolveLocator,
+) {
   const world = globalThis;
   // The arm's key, in the guard's world's own registry, which no page sees.
   const ARM = Symbol.for("goodfetch.guard.arm");
@@ -60,24 +63,17 @@ async function check({ selector, handle, action, events, slice, min, max, human_
     const text = clip((element.textContent ?? "").slice(0, 200).replace(/\s+/g, " ").trim(), 50);
     return `${opening}${text}</${element.localName}>`;
   };
-  // CSS, inside open shadow roots too, as Playwright's CSS engine matches.
+  // CSS and composed locator steps, inside open shadow roots too (ADR 0085).
+  const shown = (element) => {
+    const box = element.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility === "visible";
+  };
   const query = () => {
     if (handle !== undefined) {
       const element = world[Symbol.for("goodfetch.guard.targets")]?.get(handle);
       return element?.isConnected ? [element] : [];
     }
-    const found = [];
-    const visit = (root) => {
-      found.push(...root.querySelectorAll(selector));
-      for (const element of root.querySelectorAll("*"))
-        if (element.shadowRoot) visit(element.shadowRoot);
-    };
-    visit(document);
-    return found;
-  };
-  const shown = (element) => {
-    const box = element.getBoundingClientRect();
-    return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility === "visible";
+    return resolveLocator(document, selector, steps, shown);
   };
   const disabled = (element) =>
     element.matches(":disabled") || element.closest('[aria-disabled="true"]') !== null;
@@ -133,7 +129,11 @@ async function check({ selector, handle, action, events, slice, min, max, human_
     try {
       found = query();
     } catch (error) {
-      return { state: "invalid", message: String(error?.message ?? error) };
+      return {
+        state: "invalid",
+        selector: error?.goodfetchSelector,
+        message: String(error?.message ?? error),
+      };
     }
     if (WAITS.includes(action)) return reached(found);
     if (found.length === 0) return waiting("attached", "no element matches");

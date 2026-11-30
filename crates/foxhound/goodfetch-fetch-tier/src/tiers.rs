@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use crate::sync::{Mutex, MutexGuard};
@@ -1992,16 +1992,16 @@ impl FetchTiers {
     /// Dropping the future loses only what it reads; the page stays open.
     pub async fn links(
         &self,
-        page_id: &PageId,
-        selector: &str,
+        locator: &goodfetch_protocol::page::Locator,
+        operation: &'static str,
         work: &CountedWork,
     ) -> Option<Result<ServedLinks, LinksUnread>> {
         let opened = {
             let pages = lock(&self.served.pages);
-            pages.open.get(page_id).map(|page| {
+            pages.open.get(&locator.page_id).map(|page| {
                 let encoding = pages
                     .encodings
-                    .get(page_id)
+                    .get(&locator.page_id)
                     .copied()
                     .unwrap_or(encoding_rs::UTF_8);
                 (
@@ -2012,11 +2012,23 @@ impl FetchTiers {
             })
         };
         let Some((served, encoding, untouched)) = opened else {
-            return self.browser_links(page_id, selector, work).await;
+            return self.browser_links(locator, work).await;
         };
+        if !locator.steps.is_empty() {
+            if let Err(error) =
+                goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
+            {
+                return Some(Err(LinksUnread::Page(error)));
+            }
+            return Some(Err(LinksUnread::Page(self.unserved(
+                &locator.page_id,
+                operation,
+                false,
+            ))));
+        }
         // The readers of its untouched page read the links the Run asked
         // for as they read it.
-        if let Some(read) = untouched.links(selector) {
+        if let Some(read) = untouched.links(&locator.selector) {
             return Some(
                 read.map(|elements| ServedLinks {
                     url: served.url.clone(),
@@ -2029,7 +2041,7 @@ impl FetchTiers {
         }
         // Any other selector reads the page's kept tree while a handler
         // reads it, else a parse of its document (ADR 0138).
-        let selector = selector.to_owned();
+        let selector = locator.selector.clone();
         let work = served.run.identity.metrics().counted_work().clone();
         let document = Arc::clone(&served);
         let read = calls::on_tree(&served, move |tree| {
@@ -2067,7 +2079,12 @@ impl FetchTiers {
         }
         // A selector that matches nothing reads the document's base URL
         // alone.
-        let read = self.browser_links(page_id, ":not(*)", work).await?;
+        let read = self
+            .browser_links(
+                &goodfetch_protocol::page::Locator::new(page_id.clone(), ":not(*)"),
+                work,
+            )
+            .await?;
         Some(
             read.map(|read| read.base_url)
                 .map_err(|unread| match unread {
@@ -2170,26 +2187,33 @@ impl FetchTiers {
         )
     }
 
-    /// The elements `selector` matches in the browser page `page_id`'s
-    /// document, as [`FetchTiers::links`] reads them; `None` for a page no
-    /// browser holds.
+    /// The elements `locator` matches in its browser page's document, as
+    /// [`FetchTiers::links`] reads them; `None` for a page no browser holds.
     async fn browser_links(
         &self,
-        page_id: &PageId,
-        selector: &str,
+        locator: &goodfetch_protocol::page::Locator,
         work: &CountedWork,
     ) -> Option<Result<ServedLinks, LinksUnread>> {
+        static READ_SCRIPT: LazyLock<String> = LazyLock::new(|| {
+            goodfetch_page::locator::wrap_call_function(goodfetch_frontier::trap_links::READ)
+        });
         let pages = self.served.browser.get()?;
+        if !locator.steps.is_empty()
+            && let Err(error) =
+                goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
+        {
+            return Some(Err(LinksUnread::Page(error)));
+        }
         // Checked through the engine's cache, so a Run's pages compile the
         // selector once between them (#1884's C2-3).
-        if let Err(invalid) = document::matcher(selector, work) {
+        if let Err(invalid) = document::matcher(&locator.selector, work) {
             return Some(Err(LinksUnread::Selector(invalid)));
         }
         let answer = match pages
             .read(
-                page_id,
-                goodfetch_frontier::trap_links::READ,
-                goodfetch_frontier::trap_links::read_params(selector),
+                &locator.page_id,
+                &READ_SCRIPT,
+                goodfetch_frontier::trap_links::read_params(&locator.selector, &locator.steps),
                 CosmeticSelectors::Include,
                 CRAWL_REQUEST_LINKS.name,
             )
@@ -2201,6 +2225,16 @@ impl FetchTiers {
             Err(error) if error.code() == CLOSED.name => return None,
             Err(error) => return Some(Err(LinksUnread::Page(error))),
         };
+        if let Some(invalid) = answer.get("invalid") {
+            let selector = invalid.get("selector").and_then(serde_json::Value::as_str);
+            let message = invalid
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("invalid locator");
+            return Some(Err(LinksUnread::Page(goodfetch_page::locator::unparsed(
+                selector, message,
+            ))));
+        }
         let Some((url, base_url, encoding, elements)) = document::browser_matched(&answer) else {
             return Some(Err(LinksUnread::Page(CallError::protocol(
                 ProtocolFailure::InternalError,
@@ -2548,9 +2582,7 @@ impl FetchTiers {
                 "the engine's composition handed the fetch tiers no browser pages",
             ));
         };
-        pages
-            .discover_links_by_clicking(&locator.page_id, &locator.selector, context)
-            .await
+        pages.discover_links_by_clicking(locator, context).await
     }
 
     /// As [`FetchTiers::browser`], bypassing the Session's HTTP cache for the
@@ -3456,7 +3488,7 @@ fn wrap_warc_if_all(
 
 /// How many redirects a robots.txt fetch follows: RFC 9309 §2.3.1.2's
 /// least.
-const ROBOTS_TXT_REDIRECTS: usize = 5;
+const ROBOTS_TXT_REDIRECTS: usize = goodfetch_engine::robots_txt::MAX_REDIRECTS;
 
 impl HttpTier {
     /// The tier as the pool Session `session`, holding the local addresses
@@ -3826,10 +3858,11 @@ impl HttpTier {
     }
 
     /// Fetches the robots.txt at `location` for `run` (ADR 0086), following
-    /// up to five redirects as RFC 9309 §2.3.1.2 asks: a `3xx` past them,
-    /// or one naming no location, answers as itself, which disallows
-    /// everything until a later fetch; a failed fetch answers why. Only its
-    /// first 500 KiB are read and decoded, all RFC 9309 has a crawler
+    /// up to five redirects as RFC 9309 §2.3.1.2 asks: a `3xx` with a valid
+    /// `Location` past them answers as itself, which is unavailable (no rules
+    /// apply, recorded in the Run's Provenance); a `3xx` naming no valid
+    /// `Location` or a failed fetch answers unreachable with its reason. Only
+    /// its first 500 KiB are read and decoded, all RFC 9309 has a crawler
     /// parse, under the Run's limits (ADR 0067).
     ///
     /// # Cancel safety
@@ -3877,7 +3910,16 @@ impl HttpTier {
                     redirects += 1;
                     url = next;
                 }
-                _ => {
+                Some(_) => {
+                    return Answer::Response {
+                        status: fetched.status,
+                        body: Vec::new(),
+                    };
+                }
+                None if (300..400).contains(&fetched.status) => {
+                    return Answer::Unreachable(format!("answered {}", fetched.status));
+                }
+                None => {
                     return Answer::Response {
                         status: fetched.status,
                         body: fetched.body.to_vec(),

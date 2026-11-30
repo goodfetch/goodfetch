@@ -46,6 +46,7 @@ impl Caching {
         clock: Clock,
     ) -> Option<Arc<Self>> {
         (!source.sends_only()).then(|| {
+            source.warm();
             Arc::new(Self {
                 source,
                 partition: Partition {

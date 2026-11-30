@@ -36069,6 +36069,7 @@
             "opens",
             "origin_transactions",
             "owner_round_trips",
+            "page_events_no_listener",
             "page_learning",
             "page_tasks",
             "page_waits",

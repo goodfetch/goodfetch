@@ -888,11 +888,9 @@ fn human_pause_withholds_page_events_from_model_listeners_without_encoding() {
         let mut model = events.listen(PageEventName::Request, true);
         let encodes_before = work.read(Row::MessageEncodes);
         let hold = events.hold_for_human_pause();
-        events.publish(
-            PageEventName::Request,
-            &PAGE_REQUEST,
-            &sample_request("https://login.test/during-model-only"),
-        );
+        events.publish(PageEventName::Request, &PAGE_REQUEST, || {
+            sample_request("https://login.test/during-model-only")
+        });
         assert_eq!(
             work.read(Row::MessageEncodes),
             encodes_before,
@@ -907,11 +905,9 @@ fn human_pause_withholds_page_events_from_model_listeners_without_encoding() {
         let mut program = events.listen(PageEventName::Request, false);
         let encodes_before = work.read(Row::MessageEncodes);
         let hold = events.hold_for_human_pause();
-        events.publish(
-            PageEventName::Request,
-            &PAGE_REQUEST,
-            &sample_request("https://login.test/during-both"),
-        );
+        events.publish(PageEventName::Request, &PAGE_REQUEST, || {
+            sample_request("https://login.test/during-both")
+        });
         assert_eq!(work.read(Row::MessageEncodes), encodes_before + 1);
         let (prog_seen, _) = program.taken();
         let (model_seen, _) = model.taken();
@@ -920,11 +916,9 @@ fn human_pause_withholds_page_events_from_model_listeners_without_encoding() {
         assert_eq!(hold.finish(), 1);
 
         // 3. After pause ends, model listener receives subsequent events.
-        events.publish(
-            PageEventName::Request,
-            &PAGE_REQUEST,
-            &sample_request("https://login.test/after-pause"),
-        );
+        events.publish(PageEventName::Request, &PAGE_REQUEST, || {
+            sample_request("https://login.test/after-pause")
+        });
         let (model_after, _) = model.taken();
         assert_eq!(model_after.len(), 1);
         assert_eq!(
@@ -1098,6 +1092,244 @@ fn human_pause_withholds_model_load_state_and_url_waits_until_release() {
             model_url
                 .await
                 .expect("model wait_for_url resolves on pause release");
+        };
+
+        tokio::select! {
+            biased;
+            () = ran => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Every network, WebSocket, lifecycle, console, and uncaught-exception CDP
+/// event a page can fire.
+fn all_page_cdp_events(frame_id: &str, request_id: &str, url: &str) -> Vec<Value> {
+    let [sent, response, finished] = network_events(request_id, url, &json!({}), 100.0);
+    vec![
+        sent,
+        response,
+        event(
+            "Network.dataReceived",
+            json!({
+                "requestId": request_id,
+                "timestamp": 0.5,
+                "dataLength": 100,
+                "encodedDataLength": 100,
+            }),
+        ),
+        finished,
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": format!("{request_id}-failed"),
+                "loaderId": request_id,
+                "documentURL": url,
+                "request": {
+                    "url": format!("{url}/blocked.png"),
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "Low",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.1,
+                "wallTime": 1.1,
+                "initiator": { "type": "parser" },
+                "redirectHasExtraInfo": false,
+                "type": "Image",
+                "frameId": frame_id,
+            }),
+        ),
+        event(
+            "Network.loadingFailed",
+            json!({
+                "requestId": format!("{request_id}-failed"),
+                "timestamp": 1.2,
+                "type": "Image",
+                "errorText": "net::ERR_BLOCKED_BY_CLIENT",
+            }),
+        ),
+        event(
+            "Network.webSocketCreated",
+            json!({
+                "requestId": format!("{request_id}-ws"),
+                "url": "wss://example.test/socket",
+            }),
+        ),
+        event(
+            "Network.webSocketFrameSent",
+            json!({
+                "requestId": format!("{request_id}-ws"),
+                "timestamp": 1.3,
+                "response": { "opcode": 1.0, "mask": true, "payloadData": "ping" },
+            }),
+        ),
+        event(
+            "Network.webSocketFrameReceived",
+            json!({
+                "requestId": format!("{request_id}-ws"),
+                "timestamp": 1.4,
+                "response": { "opcode": 1.0, "mask": false, "payloadData": "pong" },
+            }),
+        ),
+        event(
+            "Network.webSocketClosed",
+            json!({
+                "requestId": format!("{request_id}-ws"),
+                "timestamp": 1.5,
+            }),
+        ),
+        event("Page.domContentEventFired", json!({ "timestamp": 1.6 })),
+        event("Page.loadEventFired", json!({ "timestamp": 1.7 })),
+        event(
+            "Runtime.consoleAPICalled",
+            json!({
+                "type": "log",
+                "args": [{ "type": "string", "value": "unheard console line" }],
+                "executionContextId": 1,
+                "timestamp": 1.0e15,
+            }),
+        ),
+        event(
+            "Runtime.exceptionThrown",
+            json!({
+                "timestamp": 1.0e15,
+                "exceptionDetails": {
+                    "exceptionId": 1,
+                    "text": "Uncaught Error: unheard",
+                    "lineNumber": 1,
+                    "columnNumber": 1,
+                },
+            }),
+        ),
+    ]
+}
+
+/// A page with no `page.on` listener formats and encodes no page event across
+/// every network, WebSocket, lifecycle, console, exception, close, and popup
+/// event (ADR 0140's `C1.page_events_no_listener`, #2374).
+/// Covers: story:5-48
+#[test]
+fn a_page_with_no_listener_formats_and_encodes_no_page_event() {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::page::events::PAGE_CLOSE;
+    use goodfetch_protocol::page::session_pages::{PAGE_POPUP, PagePopup};
+    use goodfetch_protocol::page::{PageOpened, SessionId};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-unheard".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let work = live.run.identity.metrics().counted_work().clone();
+        let encodes_before = work.read(Row::MessageEncodes);
+        let formatted_before = work.read(Row::PageEventsNoListener);
+
+        let ran = async {
+            let mut batch = all_page_cdp_events(replay::FRAME, "req-1", "https://example.test/");
+            batch.push(main_frame_navigated("req-1", "https://example.test/"));
+            assert!(played.send(&batch).await);
+            // Wait until the trailing main-frame navigation is processed so
+            // every event before it has passed through `take_in`.
+            let mut document = events.shared.document.subscribe();
+            document
+                .wait_for(|doc| doc.generation() >= 1)
+                .await
+                .expect("document advances");
+
+            events.publish_end(PageEventName::Close, &PAGE_CLOSE);
+            let mut popup_built = false;
+            events.publish(PageEventName::Popup, &PAGE_POPUP, || {
+                popup_built = true;
+                PagePopup {
+                    page_id: PageId("page-unheard".to_owned()),
+                    popup: PageOpened {
+                        page_id: PageId("popup-1".to_owned()),
+                        session_id: SessionId("session-1".to_owned()),
+                    },
+                }
+            });
+            assert!(
+                !popup_built,
+                "publish must not build a payload when no listener is armed"
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = ran => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        assert_eq!(work.read(Row::PageEventsNoListener), formatted_before);
+        assert_eq!(work.read(Row::MessageEncodes), encodes_before);
+
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Arming one `page.on` listener counts and encodes only events of that kind,
+/// leaving un-listened events (including `page_error` while `Runtime` is on
+/// and `console` once the listener drops) unformatted and uncounted (#2374).
+/// Covers: story:5-48
+#[test]
+fn a_page_with_one_listener_formats_and_counts_only_its_listened_events() {
+    use goodfetch_counted_work::Row;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-console".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let work = live.run.identity.metrics().counted_work().clone();
+        let encodes_before = work.read(Row::MessageEncodes);
+        let formatted_before = work.read(Row::PageEventsNoListener);
+
+        let ran = async {
+            let mut console = events.listen(PageEventName::Console, false);
+            let enable = played.command().await;
+            assert_eq!(enable["method"], "Runtime.enable", "{enable}");
+            assert!(played.send(&[answer(&enable, json!({}))]).await);
+
+            let mut first = all_page_cdp_events(replay::FRAME, "req-1", "https://example.test/1");
+            first.push(main_frame_navigated("req-1", "https://example.test/1"));
+            assert!(played.send(&first).await);
+
+            let heard = console
+                .heard()
+                .await
+                .expect("console listener receives log");
+            assert_eq!(heard["text"], "unheard console line");
+            let mut document = events.shared.document.subscribe();
+            document
+                .wait_for(|doc| doc.generation() >= 1)
+                .await
+                .expect("first document advances");
+
+            assert_eq!(work.read(Row::PageEventsNoListener), formatted_before + 1);
+            assert_eq!(work.read(Row::MessageEncodes), encodes_before + 1);
+
+            // Drop the console listener while `Runtime` stays enabled: later
+            // console and exception events must not be formatted or encoded.
+            drop(console);
+            let mut second = all_page_cdp_events(replay::FRAME, "req-2", "https://example.test/2");
+            second.push(main_frame_navigated("req-2", "https://example.test/2"));
+            assert!(played.send(&second).await);
+            document
+                .wait_for(|doc| doc.generation() >= 2)
+                .await
+                .expect("second document advances");
+
+            assert_eq!(work.read(Row::PageEventsNoListener), formatted_before + 1);
+            assert_eq!(work.read(Row::MessageEncodes), encodes_before + 1);
         };
 
         tokio::select! {

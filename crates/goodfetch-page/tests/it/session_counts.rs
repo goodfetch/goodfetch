@@ -215,12 +215,36 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
     assert_eq!(counted.count(Row::ActionOwnerRoundTrips), 8);
 }
 
+/// A page with no `page.on` listener formats no page event even when every
+/// network, WebSocket, lifecycle, console, and uncaught-exception event fires;
+/// a page with a `page.on("request")` listener formats only its 15 request
+/// events across the 3 pages (`C1.page_events_no_listener`, ADR 0140, #2374).
+/// Covers: story:5-48
+#[test]
+fn a_session_with_no_listener_formats_no_page_events_and_a_listener_counts_only_its_own() {
+    let unheard = run(None);
+    assert!(unheard.events > 0, "the browser sent no event");
+    assert_eq!(unheard.work.read(Row::PageEventsNoListener), 0);
+
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let listened = counted(
+        (Browsers::Borrowed, Armed::RouteAndListener, Viewer::Off),
+        home.path(),
+        metrics,
+        Map::new(),
+        None,
+    );
+    assert_eq!(listened.work.read(Row::PageEventsNoListener), 15);
+}
+
 /// A plant adds one unit of its row per command, which takes the row past
 /// its limit.
 #[rstest]
 #[case::sends(Row::CdpSends, 2)]
 #[case::log_sends(Row::CdpLogSendsOff, 1)]
 #[case::file_opens(Row::CdpFileOpens, 1)]
+#[case::page_events_no_listener(Row::PageEventsNoListener, 1)]
 /// A page's walk is planted per command, at least one per page opened.
 #[case::pool_walks(Row::PoolWalks, 1)]
 fn a_planted_unit_adds_one_a_command(#[case] row: Row, #[case] per_command: u64) {

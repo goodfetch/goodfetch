@@ -4,9 +4,11 @@
 pub mod parse;
 
 pub use parse::{
-    CgroupCpuStat, ProcStatCpuTicks, accumulate_ram_gb_seconds, classify_thermal_millicelsius,
-    compute_cpu_idle_percent, format_allowed_cpus, parse_cgroup_v2_path, parse_cpu_stat,
-    parse_meminfo, parse_proc_stat_cpu, parse_psi_some_avg10, parse_smaps_rollup,
+    CgroupCpuStat, ProcPidCpuTicks, ProcStatCpuTicks, classify_thermal_millicelsius,
+    compute_cpu_idle_percent, compute_disk_busy_percent, compute_reserved_cores_idle_percent,
+    format_allowed_cpus, parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms,
+    parse_meminfo, parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
+    parse_psi_some_avg10, parse_smaps_rollup,
 };
 
 #[cfg(target_os = "linux")]
@@ -22,16 +24,19 @@ mod native {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use crate::backend::{HostBackend, IdentityContext};
-    use crate::identity::HostIdentity;
+    use crate::identity::{HostIdentity, HostSystemMetadata};
     use crate::platform::linux::parse::{
-        CgroupCpuStat, accumulate_ram_gb_seconds, classify_thermal_millicelsius,
-        compute_cpu_idle_percent, format_allowed_cpus, parse_cgroup_v2_path, parse_cpu_stat,
-        parse_meminfo, parse_proc_stat_cpu, parse_psi_some_avg10, parse_smaps_rollup,
+        CgroupCpuStat, ProcPidCpuTicks, classify_thermal_millicelsius, compute_cpu_idle_percent,
+        compute_disk_busy_percent, compute_reserved_cores_idle_percent, format_allowed_cpus,
+        parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms, parse_meminfo,
+        parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
+        parse_psi_some_avg10, parse_smaps_rollup,
     };
+    use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
-        CommandSpec, CoreIsolationMode, HostCapabilities, HostError, HostProbe, MemoryBreakdown,
-        OptionalCapabilities, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage,
-        RunTermination, TransparentHugePagesState, WorkloadRun,
+        CommandSpec, CoreIsolationMode, CpuUsage, HostCapabilities, HostError, HostProbe,
+        MemoryBreakdown, OptionalCapabilities, OptionalCapabilityState, PageCacheMode,
+        ProcessTreeUsage, RunTermination, TransparentHugePagesState, WorkloadRun,
     };
 
     /// Native Linux [`HostBackend`] backed by rootless user `cgroup v2` scopes,
@@ -43,55 +48,6 @@ mod native {
         /// Creates a new native Linux host backend.
         pub const fn new() -> Self {
             Self
-        }
-
-        /// Builds a complete [`HostIdentity`] card from live Linux host metadata
-        /// and caller-supplied build/run context.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`HostError`] if probing fails.
-        pub fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
-            let caps = self.capabilities();
-            let probe = self.probe()?;
-            let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-            let (physical_memory_bytes, _) = parse_meminfo(&meminfo);
-            let cpu_model = read_cpu_model();
-            let kernel =
-                read_trimmed("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".to_owned());
-            let os = read_os_pretty_name().unwrap_or_else(|| "Linux".to_owned());
-            let hardware = read_dmi_product_name().unwrap_or_else(|| cpu_model.clone());
-            let smt_enabled = read_trimmed("/sys/devices/system/cpu/smt/active")
-                .and_then(|s| s.parse::<u8>().ok())
-                .map(|v| v != 0);
-            let turbo_enabled = read_turbo_enabled();
-
-            Ok(HostIdentity {
-                hardware,
-                os,
-                kernel,
-                arch: std::env::consts::ARCH.to_owned(),
-                cpu_model,
-                logical_cpus: std::thread::available_parallelism()
-                    .map_or(1, std::num::NonZero::get),
-                physical_memory_bytes,
-                smt_enabled,
-                turbo_enabled,
-                thp_state: probe.thp_state,
-                allocator: ctx.allocator.clone(),
-                build_profile: ctx.build_profile.clone(),
-                pgo: ctx.pgo.clone(),
-                symbol_ordering: ctx.symbol_ordering,
-                pinned_versions: ctx.pinned_versions.clone(),
-                execution_class: ctx.execution_class,
-                publishable: ctx.execution_class.publishable(),
-                host_status: None,
-                capabilities: caps,
-                core_assignment: ctx.core_assignment.clone(),
-                page_cache_mode: ctx.page_cache_mode,
-                network_shaper_mode: ctx.network_shaper_mode,
-                reproduction_command: ctx.reproduction_command.clone(),
-            })
         }
     }
 
@@ -123,66 +79,45 @@ mod native {
         }
 
         fn probe(&self) -> Result<HostProbe, HostError> {
-            let before_cpu = std::fs::read_to_string("/proc/stat")
-                .ok()
-                .and_then(|s| parse_proc_stat_cpu(&s));
-            let before_disk = read_disk_io_ms();
-            std::thread::sleep(Duration::from_millis(50));
-            let after_cpu = std::fs::read_to_string("/proc/stat")
-                .ok()
-                .and_then(|s| parse_proc_stat_cpu(&s));
-            let after_disk = read_disk_io_ms();
+            Ok(probe_linux(&[]))
+        }
 
-            let cpu_idle_percent = match (before_cpu, after_cpu) {
-                (Some(b), Some(a)) => compute_cpu_idle_percent(b, a),
-                _ => None,
-            };
-            let disk_busy_percent = match (before_disk, after_disk) {
-                (Some(b), Some(a)) => {
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "50ms disk busy delta fits exactly in f64"
-                    )]
-                    let busy = (a.saturating_sub(b) as f64 / 50.0) * 100.0;
-                    Some(busy.clamp(0.0, 100.0))
-                }
-                _ => None,
-            };
+        fn probe_reserved_cores(&self, reserved_cores: &[u32]) -> Result<HostProbe, HostError> {
+            Ok(probe_linux(reserved_cores))
+        }
 
-            let cpu_psi_some_avg10 = std::fs::read_to_string("/proc/pressure/cpu")
-                .ok()
-                .and_then(|s| parse_psi_some_avg10(&s));
-            let memory_psi_some_avg10 = std::fs::read_to_string("/proc/pressure/memory")
-                .ok()
-                .and_then(|s| parse_psi_some_avg10(&s));
-            let io_psi_some_avg10 = std::fs::read_to_string("/proc/pressure/io")
-                .ok()
-                .and_then(|s| parse_psi_some_avg10(&s));
-
+        fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
+            let caps = self.capabilities();
+            let probe = self.probe()?;
             let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-            let (_, memory_available_percent) = parse_meminfo(&meminfo);
-            let memory_pressure_critical = memory_available_percent.is_some_and(|pct| pct < 5.0)
-                || memory_psi_some_avg10.is_some_and(|psi| psi >= 10.0);
+            let (physical_memory_bytes, _) = parse_meminfo(&meminfo);
+            let cpu_model = read_cpu_model();
+            let kernel =
+                read_trimmed("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".to_owned());
+            let os = read_os_pretty_name().unwrap_or_else(|| "Linux".to_owned());
+            let hardware = read_dmi_product_name().unwrap_or_else(|| cpu_model.clone());
+            let smt_enabled = read_trimmed("/sys/devices/system/cpu/smt/active")
+                .and_then(|s| s.parse::<u8>().ok())
+                .map(|v| v != 0);
+            let turbo_enabled = read_turbo_enabled();
 
-            let thermal_state = classify_thermal_millicelsius(read_max_thermal_millic());
-            let thp_state = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
-                .map_or(TransparentHugePagesState::Unknown, |s| {
-                    TransparentHugePagesState::parse_linux_sysfs(&s)
-                });
-
-            Ok(HostProbe {
-                cpu_idle_percent,
-                cpu_psi_some_avg10,
-                memory_psi_some_avg10,
-                memory_available_percent,
-                memory_pressure_critical,
-                io_psi_some_avg10,
-                disk_busy_percent,
-                thermal_state,
-                reserved_cores_idle_percent: cpu_idle_percent,
-                thp_state,
-                active_conflicting_processes: Vec::new(),
-            })
+            Ok(HostIdentity::from_parts(
+                HostSystemMetadata {
+                    hardware,
+                    os,
+                    kernel,
+                    arch: std::env::consts::ARCH.to_owned(),
+                    cpu_model,
+                    logical_cpus: std::thread::available_parallelism()
+                        .map_or(1, std::num::NonZero::get),
+                    physical_memory_bytes,
+                    smt_enabled,
+                    turbo_enabled,
+                },
+                caps,
+                probe.thp_state,
+                ctx.to_build_params(),
+            ))
         }
 
         fn prepare_page_cache(
@@ -200,6 +135,75 @@ mod native {
         fn run_workload(&self, spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
             self.prepare_page_cache(&spec.program, spec.page_cache)?;
             run_in_rootless_cgroup(spec)
+        }
+    }
+
+    fn probe_linux(reserved_cores: &[u32]) -> HostProbe {
+        let before_stat = std::fs::read_to_string("/proc/stat").ok();
+        let before_disk = read_disk_io_ms();
+        let sample_start = Instant::now();
+        std::thread::sleep(Duration::from_millis(50));
+        let elapsed_ms = sample_start.elapsed().as_secs_f64() * 1000.0;
+        let after_stat = std::fs::read_to_string("/proc/stat").ok();
+        let after_disk = read_disk_io_ms();
+
+        let cpu_idle_percent = match (
+            before_stat.as_deref().and_then(parse_proc_stat_cpu),
+            after_stat.as_deref().and_then(parse_proc_stat_cpu),
+        ) {
+            (Some(b), Some(a)) => compute_cpu_idle_percent(b, a),
+            _ => None,
+        };
+        let reserved_cores_idle_percent = if reserved_cores.is_empty() {
+            cpu_idle_percent
+        } else {
+            match (before_stat.as_deref(), after_stat.as_deref()) {
+                (Some(b), Some(a)) => compute_reserved_cores_idle_percent(
+                    &parse_proc_stat_per_cpu(b),
+                    &parse_proc_stat_per_cpu(a),
+                    reserved_cores,
+                ),
+                _ => None,
+            }
+        };
+        let disk_busy_percent = match (before_disk, after_disk) {
+            (Some(b), Some(a)) => compute_disk_busy_percent(&b, &a, elapsed_ms),
+            _ => None,
+        };
+
+        let cpu_psi_some_avg10 = std::fs::read_to_string("/proc/pressure/cpu")
+            .ok()
+            .and_then(|s| parse_psi_some_avg10(&s));
+        let memory_psi_some_avg10 = std::fs::read_to_string("/proc/pressure/memory")
+            .ok()
+            .and_then(|s| parse_psi_some_avg10(&s));
+        let io_psi_some_avg10 = std::fs::read_to_string("/proc/pressure/io")
+            .ok()
+            .and_then(|s| parse_psi_some_avg10(&s));
+
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let (_, memory_available_percent) = parse_meminfo(&meminfo);
+        let memory_pressure_critical = memory_available_percent.is_some_and(|pct| pct < 5.0)
+            || memory_psi_some_avg10.is_some_and(|psi| psi >= 10.0);
+
+        let thermal_state = classify_thermal_millicelsius(read_max_thermal_millic());
+        let thp_state = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .map_or(TransparentHugePagesState::Unknown, |s| {
+                TransparentHugePagesState::parse_linux_sysfs(&s)
+            });
+
+        HostProbe {
+            cpu_idle_percent,
+            cpu_psi_some_avg10,
+            memory_psi_some_avg10,
+            memory_available_percent,
+            memory_pressure_critical,
+            io_psi_some_avg10,
+            disk_busy_percent,
+            thermal_state,
+            reserved_cores_idle_percent,
+            thp_state,
+            active_conflicting_processes: Vec::new(),
         }
     }
 
@@ -229,21 +233,11 @@ mod native {
         Ok(())
     }
 
-    fn read_through_file(path: &Path) -> Result<(), HostError> {
-        let mut file = File::open(path).map_err(|source| HostError::Io {
-            context: format!("opening `{}` to warm page cache", path.display()),
-            source,
-        })?;
-        std::io::copy(&mut file, &mut std::io::sink()).map_err(|source| HostError::Io {
-            context: format!("reading `{}` into page cache", path.display()),
-            source,
-        })?;
-        Ok(())
-    }
-
     #[derive(Default)]
     struct SampleAccumulator {
         cpu_stat: CgroupCpuStat,
+        per_pid_cpu: BTreeMap<u32, ProcPidCpuTicks>,
+        root_pid: u32,
         peak_memory_bytes: u64,
         ram_gb_seconds: f64,
         memory_samples: u64,
@@ -253,8 +247,13 @@ mod native {
 
     impl SampleAccumulator {
         fn into_usage(self, wall_seconds: f64) -> ProcessTreeUsage {
+            let cpu = if self.cpu_stat.usage_usec > 0 {
+                self.cpu_stat.to_cpu_usage()
+            } else {
+                fallback_proc_cpu_usage(&self.per_pid_cpu, self.root_pid)
+            };
             ProcessTreeUsage {
-                cpu: self.cpu_stat.to_cpu_usage(),
+                cpu,
                 peak_memory_bytes: self.peak_memory_bytes,
                 ram_gb_seconds: self.ram_gb_seconds,
                 memory_samples: self.memory_samples,
@@ -262,6 +261,35 @@ mod native {
                 processes_observed: self.max_processes.max(1),
                 wall_seconds,
             }
+        }
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "converting /proc/<pid>/stat ticks to seconds requires libc::sysconf(_SC_CLK_TCK) (STYLE.md)"
+    )]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "clock tick counts convert cleanly to CPU seconds as f64"
+    )]
+    fn fallback_proc_cpu_usage(
+        per_pid: &BTreeMap<u32, ProcPidCpuTicks>,
+        root_pid: u32,
+    ) -> CpuUsage {
+        // SAFETY: `sysconf(_SC_CLK_TCK)` is a read-only POSIX query.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let ticks_per_sec = if hz > 0 { hz as f64 } else { 100.0 };
+        let sum_user: u64 = per_pid.values().map(|t| t.utime).sum();
+        let sum_sys: u64 = per_pid.values().map(|t| t.stime).sum();
+        let (root_user, root_sys) = per_pid.get(&root_pid).map_or((0, 0), |r| {
+            (
+                r.utime.saturating_add(r.cutime),
+                r.stime.saturating_add(r.cstime),
+            )
+        });
+        CpuUsage {
+            user_seconds: sum_user.max(root_user) as f64 / ticks_per_sec,
+            system_seconds: sum_sys.max(root_sys) as f64 / ticks_per_sec,
         }
     }
 
@@ -337,6 +365,13 @@ mod native {
     fn run_in_rootless_cgroup(spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
         let use_systemd_scope =
             matches!(probe_cgroup_v2(), OptionalCapabilityState::Available { .. });
+        if !use_systemd_scope && !spec.pinned_cores.is_empty() {
+            return Err(HostError::UnsupportedOnOs {
+                capability: "core pinning (AllowedCPUs)".to_owned(),
+                os: "linux".to_owned(),
+                detail: "rootless cgroup v2 scope is unavailable, so hard core pinning cannot be enforced; enable user cgroup v2 delegation or run without pinned cores".to_owned(),
+            });
+        }
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -363,7 +398,10 @@ mod native {
             .clamp(Duration::from_millis(5), Duration::from_millis(250));
 
         let mut last_tick = started;
-        let mut acc = SampleAccumulator::default();
+        let mut acc = SampleAccumulator {
+            root_pid,
+            ..SampleAccumulator::default()
+        };
 
         let termination = loop {
             if use_systemd_scope && guard.cgroup_dir.is_none() {
@@ -457,6 +495,22 @@ mod native {
 
         let proc_count = u32::try_from(pids.len()).unwrap_or(u32::MAX);
         acc.max_processes = acc.max_processes.max(proc_count);
+
+        for &pid in &pids {
+            if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some(ticks) = parse_proc_pid_stat_cpu_ticks(&raw)
+            {
+                acc.per_pid_cpu
+                    .entry(pid)
+                    .and_modify(|prev| {
+                        prev.utime = prev.utime.max(ticks.utime);
+                        prev.stime = prev.stime.max(ticks.stime);
+                        prev.cutime = prev.cutime.max(ticks.cutime);
+                        prev.cstime = prev.cstime.max(ticks.cstime);
+                    })
+                    .or_insert(ticks);
+            }
+        }
 
         let mut total_pss = 0u64;
         let mut unique_set_total = 0u64;
@@ -687,7 +741,7 @@ mod native {
                 "-p",
                 "MemoryAccounting=yes",
                 "--",
-                "/bin/true",
+                "true",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -780,24 +834,10 @@ mod native {
         }
     }
 
-    fn read_disk_io_ms() -> Option<u64> {
+    fn read_disk_io_ms() -> Option<BTreeMap<String, u64>> {
         let raw = std::fs::read_to_string("/proc/diskstats").ok()?;
-        let mut max_io_ms = 0u64;
-        let mut saw_any = false;
-        for line in raw.lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 13 {
-                let dev = fields[2];
-                if dev.starts_with("loop") || dev.starts_with("ram") {
-                    continue;
-                }
-                if let Ok(io_ms) = fields[12].parse::<u64>() {
-                    max_io_ms = max_io_ms.max(io_ms);
-                    saw_any = true;
-                }
-            }
-        }
-        saw_any.then_some(max_io_ms)
+        let map = parse_diskstats_io_ms(&raw);
+        (!map.is_empty()).then_some(map)
     }
 
     fn read_max_thermal_millic() -> Option<i64> {

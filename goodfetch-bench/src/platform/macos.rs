@@ -22,35 +22,36 @@ pub use parse::{
 )]
 mod native {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::ffi::{CStr, c_int, c_uint, c_void};
+    use std::ffi::{CStr, CString, c_char, c_int, c_short, c_uint, c_void};
     use std::fs::File;
+    use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     use crate::backend::{HostBackend, IdentityContext};
-    use crate::identity::HostIdentity;
-    use crate::platform::linux::parse::accumulate_ram_gb_seconds;
+    use crate::identity::{HostIdentity, HostSystemMetadata};
     use crate::platform::macos::parse::{
         MacOsRusageSample, aggregate_tree_rusage, classify_xcpm_thermal_level, mach_ticks_to_ns,
         macos_capabilities, parse_iostat_sample, parse_pmset_therm, parse_vm_pressure_level,
         validate_macos_page_cache,
     };
+    use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
         CommandSpec, HostCapabilities, HostError, HostProbe, MemoryBreakdown,
         OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination, ThermalState,
         TransparentHugePagesState, WorkloadRun,
     };
 
-    #[repr(C)]
-    struct MachTimebaseInfo {
-        numerator: u32,
-        denominator: u32,
-    }
-
     unsafe extern "C" {
-        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
-        fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) -> c_int;
+        fn posix_spawnattr_set_qos_class_np(
+            attr: *mut libc::posix_spawnattr_t,
+            qos_class: c_uint,
+        ) -> c_int;
+        fn posix_spawn_file_actions_addchdir_np(
+            file_actions: *mut libc::posix_spawn_file_actions_t,
+            path: *const c_char,
+        ) -> c_int;
     }
 
     /// Apple `QOS_CLASS_USER_INTERACTIVE` (`0x21`) requesting P-core scheduling.
@@ -88,50 +89,6 @@ mod native {
                 });
             }
             Ok(file)
-        }
-
-        /// Builds a complete [`HostIdentity`] card from live macOS host metadata.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`HostError`] if probing fails.
-        pub fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
-            let caps = self.capabilities();
-            let probe = self.probe()?;
-            let hardware = sysctl_string(c"hw.model").unwrap_or_else(|| "Apple Mac".to_owned());
-            let product_version = read_cmd_stdout("sw_vers", &["-productVersion"])
-                .unwrap_or_else(|| "unknown".to_owned());
-            let kernel = sysctl_string(c"kern.osrelease").unwrap_or_else(|| "Darwin".to_owned());
-            let cpu_model = sysctl_string(c"machdep.cpu.brand_string")
-                .unwrap_or_else(|| "Apple Silicon".to_owned());
-            let physical_memory_bytes = sysctl_copy::<u64>(c"hw.memsize");
-
-            Ok(HostIdentity {
-                hardware,
-                os: format!("macOS {product_version}"),
-                kernel,
-                arch: std::env::consts::ARCH.to_owned(),
-                cpu_model,
-                logical_cpus: std::thread::available_parallelism()
-                    .map_or(1, std::num::NonZero::get),
-                physical_memory_bytes,
-                smt_enabled: None,
-                turbo_enabled: None,
-                thp_state: probe.thp_state,
-                allocator: ctx.allocator.clone(),
-                build_profile: ctx.build_profile.clone(),
-                pgo: ctx.pgo.clone(),
-                symbol_ordering: ctx.symbol_ordering,
-                pinned_versions: ctx.pinned_versions.clone(),
-                execution_class: ctx.execution_class,
-                publishable: ctx.execution_class.publishable(),
-                host_status: None,
-                capabilities: caps,
-                core_assignment: ctx.core_assignment.clone(),
-                page_cache_mode: ctx.page_cache_mode,
-                network_shaper_mode: ctx.network_shaper_mode,
-                reproduction_command: ctx.reproduction_command.clone(),
-            })
         }
     }
 
@@ -177,6 +134,36 @@ mod native {
             })
         }
 
+        fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
+            let caps = self.capabilities();
+            let probe = self.probe()?;
+            let hardware = sysctl_string(c"hw.model").unwrap_or_else(|| "Apple Mac".to_owned());
+            let product_version = read_cmd_stdout("sw_vers", &["-productVersion"])
+                .unwrap_or_else(|| "unknown".to_owned());
+            let kernel = sysctl_string(c"kern.osrelease").unwrap_or_else(|| "Darwin".to_owned());
+            let cpu_model = sysctl_string(c"machdep.cpu.brand_string")
+                .unwrap_or_else(|| "Apple Silicon".to_owned());
+            let physical_memory_bytes = sysctl_copy::<u64>(c"hw.memsize");
+
+            Ok(HostIdentity::from_parts(
+                HostSystemMetadata {
+                    hardware,
+                    os: format!("macOS {product_version}"),
+                    kernel,
+                    arch: std::env::consts::ARCH.to_owned(),
+                    cpu_model,
+                    logical_cpus: std::thread::available_parallelism()
+                        .map_or(1, std::num::NonZero::get),
+                    physical_memory_bytes,
+                    smt_enabled: None,
+                    turbo_enabled: None,
+                },
+                caps,
+                probe.thp_state,
+                ctx.to_build_params(),
+            ))
+        }
+
         fn prepare_page_cache(
             &self,
             executable: &Path,
@@ -184,14 +171,7 @@ mod native {
         ) -> Result<(), HostError> {
             validate_macos_page_cache(mode)?;
             if mode == PageCacheMode::Warm {
-                let mut file = File::open(executable).map_err(|source| HostError::Io {
-                    context: format!("opening `{}` to warm page cache", executable.display()),
-                    source,
-                })?;
-                std::io::copy(&mut file, &mut std::io::sink()).map_err(|source| HostError::Io {
-                    context: format!("reading `{}` into page cache", executable.display()),
-                    source,
-                })?;
+                read_through_file(executable)?;
             }
             Ok(())
         }
@@ -203,20 +183,45 @@ mod native {
     }
 
     struct ProcessGroupGuard {
-        child: Child,
+        root_pid: libc::pid_t,
         seen_pids: BTreeSet<u32>,
         reaped: bool,
     }
 
     impl ProcessGroupGuard {
-        fn terminate_group(&mut self) -> u32 {
-            if let Ok(pgid) = libc::pid_t::try_from(self.child.id())
-                && pgid > 1
-            {
-                // SAFETY: `pgid` is the dedicated process group created for the child.
-                let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        fn root_pid_u32(&self) -> u32 {
+            u32::try_from(self.root_pid).unwrap_or(0)
+        }
+
+        fn try_wait(&mut self) -> Result<Option<RunTermination>, HostError> {
+            let mut status: c_int = 0;
+            // SAFETY: `self.root_pid` is a child spawned by `posix_spawnp` in this process.
+            let waited = unsafe { libc::waitpid(self.root_pid, &raw mut status, libc::WNOHANG) };
+            if waited == 0 {
+                return Ok(None);
             }
-            let _ = self.child.kill();
+            if waited < 0 {
+                return Err(HostError::Io {
+                    context: "polling workload exit status on macOS".to_owned(),
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+            self.reaped = true;
+            let code = if libc::WIFEXITED(status) {
+                Some(libc::WEXITSTATUS(status))
+            } else {
+                None
+            };
+            Ok(Some(RunTermination::Exited { code }))
+        }
+
+        fn terminate_group(&mut self) -> u32 {
+            if self.root_pid > 1 {
+                // SAFETY: `root_pid` is the dedicated process group leader spawned via `POSIX_SPAWN_SETPGROUP`.
+                let _ = unsafe { libc::killpg(self.root_pid, libc::SIGKILL) };
+                // SAFETY: send `SIGKILL` directly to root PID as well.
+                let _ = unsafe { libc::kill(self.root_pid, libc::SIGKILL) };
+            }
             for &pid in &self.seen_pids {
                 if let Ok(raw_pid) = libc::pid_t::try_from(pid)
                     && raw_pid > 1
@@ -226,7 +231,9 @@ mod native {
                 }
             }
             if !self.reaped {
-                let _ = self.child.wait();
+                let mut status: c_int = 0;
+                // SAFETY: reap the spawned child after sending `SIGKILL`.
+                let _ = unsafe { libc::waitpid(self.root_pid, &raw mut status, 0) };
                 self.reaped = true;
             }
             let settle_deadline = Instant::now() + Duration::from_millis(500);
@@ -283,7 +290,7 @@ mod native {
             denominator: u32,
             dt: f64,
         ) {
-            let live_pids = collect_descendants(guard.child.id());
+            let live_pids = collect_descendants(guard.root_pid_u32());
             for &pid in &live_pids {
                 guard.seen_pids.insert(pid);
                 if let Some(sample) = read_pid_rusage(pid, numerator, denominator) {
@@ -334,43 +341,169 @@ mod native {
         }
     }
 
-    fn spawn_in_process_group(spec: &CommandSpec) -> Result<Child, HostError> {
-        use std::os::unix::process::CommandExt as _;
+    struct SpawnAttrGuard(libc::posix_spawnattr_t);
 
-        let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args);
-        if let Some(cwd) = &spec.cwd {
-            cmd.current_dir(cwd);
+    impl Drop for SpawnAttrGuard {
+        fn drop(&mut self) {
+            // SAFETY: initialized by `posix_spawnattr_init` in `SpawnAttrGuard::new`.
+            unsafe {
+                libc::posix_spawnattr_destroy(&raw mut self.0);
+            }
         }
-        cmd.envs(&spec.env);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+    }
 
-        // SAFETY: `setpgid(0, 0)` places the child in a dedicated process group
-        // and `pthread_set_qos_class_self_np` requests P-core QoS before exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-                Ok(())
-            });
+    struct FileActionsGuard(libc::posix_spawn_file_actions_t);
+
+    impl Drop for FileActionsGuard {
+        fn drop(&mut self) {
+            // SAFETY: initialized by `posix_spawn_file_actions_init` in `FileActionsGuard::new`.
+            unsafe {
+                libc::posix_spawn_file_actions_destroy(&raw mut self.0);
+            }
         }
+    }
 
-        cmd.spawn().map_err(|source| HostError::Io {
-            context: format!("spawning `{}` on macOS", spec.program.display()),
-            source,
+    fn cstring_from_bytes(bytes: &[u8], context: &str) -> Result<CString, HostError> {
+        CString::new(bytes).map_err(|_| HostError::ExecutionFailed {
+            detail: format!("embedded NUL byte in {context}"),
         })
     }
 
+    fn build_spawn_env(extra: &BTreeMap<String, String>) -> Result<Vec<CString>, HostError> {
+        let mut merged: BTreeMap<String, String> = std::env::vars().collect();
+        for (k, v) in extra {
+            merged.insert(k.clone(), v.clone());
+        }
+        merged
+            .into_iter()
+            .map(|(k, v)| cstring_from_bytes(format!("{k}={v}").as_bytes(), "environment variable"))
+            .collect()
+    }
+
+    fn build_spawn_file_actions(cwd: Option<&Path>) -> Result<FileActionsGuard, HostError> {
+        let mut raw_actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
+        // SAFETY: `raw_actions` is writable for `posix_spawn_file_actions_init`.
+        let fa_rc = unsafe { libc::posix_spawn_file_actions_init(&raw mut raw_actions) };
+        if fa_rc != 0 {
+            return Err(HostError::Io {
+                context: "posix_spawn_file_actions_init".to_owned(),
+                source: std::io::Error::from_raw_os_error(fa_rc),
+            });
+        }
+        let mut actions = FileActionsGuard(raw_actions);
+        for (fd, oflag) in [
+            (0, libc::O_RDONLY),
+            (1, libc::O_WRONLY),
+            (2, libc::O_WRONLY),
+        ] {
+            // SAFETY: redirects stdio fd 0/1/2 to `/dev/null` in the spawned child.
+            let open_rc = unsafe {
+                libc::posix_spawn_file_actions_addopen(
+                    &raw mut actions.0,
+                    fd,
+                    c"/dev/null".as_ptr(),
+                    oflag,
+                    0,
+                )
+            };
+            if open_rc != 0 {
+                return Err(HostError::Io {
+                    context: format!("redirecting fd {fd} to /dev/null via posix_spawn"),
+                    source: std::io::Error::from_raw_os_error(open_rc),
+                });
+            }
+        }
+        if let Some(dir) = cwd {
+            let cwd_c = cstring_from_bytes(dir.as_os_str().as_bytes(), "working directory")?;
+            // SAFETY: sets child working directory inside `posix_spawn`.
+            let chdir_rc =
+                unsafe { posix_spawn_file_actions_addchdir_np(&raw mut actions.0, cwd_c.as_ptr()) };
+            if chdir_rc != 0 {
+                return Err(HostError::Io {
+                    context: format!("setting cwd `{}` via posix_spawn", dir.display()),
+                    source: std::io::Error::from_raw_os_error(chdir_rc),
+                });
+            }
+        }
+        Ok(actions)
+    }
+
+    fn spawn_in_process_group(spec: &CommandSpec) -> Result<libc::pid_t, HostError> {
+        let mut raw_attr: libc::posix_spawnattr_t = std::ptr::null_mut();
+        // SAFETY: `raw_attr` is writable for `posix_spawnattr_init`.
+        let rc = unsafe { libc::posix_spawnattr_init(&raw mut raw_attr) };
+        if rc != 0 {
+            return Err(HostError::Io {
+                context: "posix_spawnattr_init".to_owned(),
+                source: std::io::Error::from_raw_os_error(rc),
+            });
+        }
+        let mut attr = SpawnAttrGuard(raw_attr);
+        let flags = c_short::try_from(libc::POSIX_SPAWN_SETPGROUP).unwrap_or(0);
+        // SAFETY: `attr.0` is initialized and places the child into a fresh process group
+        // with Apple `QOS_CLASS_USER_INTERACTIVE` without calling non-async-signal-safe hooks after fork.
+        let attr_rc = unsafe {
+            let r1 = libc::posix_spawnattr_setflags(&raw mut attr.0, flags);
+            let r2 = if r1 == 0 {
+                libc::posix_spawnattr_setpgroup(&raw mut attr.0, 0)
+            } else {
+                r1
+            };
+            if r2 == 0 {
+                let _ =
+                    posix_spawnattr_set_qos_class_np(&raw mut attr.0, QOS_CLASS_USER_INTERACTIVE);
+            }
+            r2
+        };
+        if attr_rc != 0 {
+            return Err(HostError::Io {
+                context: "configuring posix_spawnattr on macOS".to_owned(),
+                source: std::io::Error::from_raw_os_error(attr_rc),
+            });
+        }
+
+        let actions = build_spawn_file_actions(spec.cwd.as_deref())?;
+
+        let prog_c = cstring_from_bytes(spec.program.as_os_str().as_bytes(), "program path")?;
+        let mut argv_owned = Vec::with_capacity(spec.args.len() + 1);
+        argv_owned.push(prog_c.clone());
+        for arg in &spec.args {
+            argv_owned.push(cstring_from_bytes(arg.as_bytes(), "argument")?);
+        }
+        let mut argv: Vec<*mut c_char> = argv_owned.iter().map(|s| s.as_ptr().cast_mut()).collect();
+        argv.push(std::ptr::null_mut());
+
+        let env_owned = build_spawn_env(&spec.env)?;
+        let mut envp: Vec<*mut c_char> = env_owned.iter().map(|s| s.as_ptr().cast_mut()).collect();
+        envp.push(std::ptr::null_mut());
+
+        let mut pid: libc::pid_t = 0;
+        // SAFETY: `prog_c`, `actions`, `attr`, `argv`, and `envp` remain alive for the duration of `posix_spawnp`.
+        let spawn_rc = unsafe {
+            libc::posix_spawnp(
+                &raw mut pid,
+                prog_c.as_ptr(),
+                &raw const actions.0,
+                &raw const attr.0,
+                argv.as_ptr(),
+                envp.as_ptr(),
+            )
+        };
+        if spawn_rc != 0 {
+            return Err(HostError::Io {
+                context: format!("spawning `{}` on macOS", spec.program.display()),
+                source: std::io::Error::from_raw_os_error(spawn_rc),
+            });
+        }
+        Ok(pid)
+    }
+
     fn run_in_process_group(spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
-        let child = spawn_in_process_group(spec)?;
-        let root_pid = child.id();
+        let root_pid = spawn_in_process_group(spec)?;
+        let root_u32 = u32::try_from(root_pid).unwrap_or(0);
         let mut guard = ProcessGroupGuard {
-            child,
-            seen_pids: BTreeSet::from([root_pid]),
+            root_pid,
+            seen_pids: BTreeSet::from([root_u32]),
             reaped: false,
         };
 
@@ -390,20 +523,8 @@ mod native {
             last_tick = now;
             acc.sample(&mut guard, numerator, denominator, dt);
 
-            match guard.child.try_wait() {
-                Ok(Some(status)) => {
-                    guard.reaped = true;
-                    break RunTermination::Exited {
-                        code: status.code(),
-                    };
-                }
-                Ok(None) => {}
-                Err(source) => {
-                    return Err(HostError::Io {
-                        context: "polling workload exit status on macOS".to_owned(),
-                        source,
-                    });
-                }
+            if let Some(term) = guard.try_wait()? {
+                break term;
             }
 
             if Instant::now() >= deadline {
@@ -430,14 +551,16 @@ mod native {
         })
     }
 
+    #[expect(
+        deprecated,
+        reason = "uses libc::mach_timebase_info directly rather than adding a separate mach2 workspace dependency"
+    )]
     fn read_timebase() -> (u32, u32) {
-        let mut info = MachTimebaseInfo {
-            numerator: 1,
-            denominator: 1,
-        };
-        // SAFETY: `info` is a valid writable `MachTimebaseInfo`.
-        if unsafe { mach_timebase_info(&raw mut info) } == 0 && info.denominator > 0 {
-            (info.numerator, info.denominator)
+        // SAFETY: an all-zero `mach_timebase_info_data_t` is valid and populated below.
+        let mut info: libc::mach_timebase_info_data_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid writable `libc::mach_timebase_info_data_t`.
+        if unsafe { libc::mach_timebase_info(&raw mut info) } == 0 && info.denom > 0 {
+            (info.numer, info.denom)
         } else {
             (1, 1)
         }

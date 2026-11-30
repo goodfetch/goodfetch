@@ -179,12 +179,78 @@ pub fn validate_windows_page_cache(
     Ok(())
 }
 
+/// Quotes a single Windows command-line argument following MSVC `CommandLineToArgvW` rules.
+pub fn quote_windows_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty() || arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"'));
+    if !needs_quotes {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..=(backslashes * 2) {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push('"');
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Formats a Windows `CreateProcessW` command line from `program` and `args`.
+pub fn build_windows_command_line(program: &str, args: &[String]) -> String {
+    let mut line = quote_windows_arg(program);
+    for arg in args {
+        line.push(' ');
+        line.push_str(&quote_windows_arg(arg));
+    }
+    line
+}
+
+/// Parses the 3-line combined `powershell` host metadata output
+/// (`cpu_model`, `os_version`, `hardware`), applying sensible fallbacks.
+pub fn parse_windows_host_metadata(raw: Option<&str>) -> (String, String, String) {
+    let mut lines = raw
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let cpu_model = lines
+        .next()
+        .map_or_else(|| "Windows CPU".to_owned(), str::to_owned);
+    let os_version = lines
+        .next()
+        .map_or_else(|| "Windows".to_owned(), str::to_owned);
+    let hardware = lines
+        .next()
+        .map_or_else(|| cpu_model.clone(), str::to_owned);
+    (cpu_model, os_version, hardware)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::gate::validate_capabilities;
     use crate::platform::windows::parse::{
-        SystemTimesTicks, build_affinity_mask, compute_system_cpu_idle_percent,
-        evaluate_windows_memory_commit, job_cpu_usage, parse_typeperf_disk_busy,
+        SystemTimesTicks, build_affinity_mask, build_windows_command_line,
+        compute_system_cpu_idle_percent, evaluate_windows_memory_commit, job_cpu_usage,
+        parse_typeperf_disk_busy, parse_windows_host_metadata, quote_windows_arg,
         validate_windows_page_cache, windows_capabilities,
     };
     use crate::types::{
@@ -260,5 +326,19 @@ mod tests {
         let csv = "\"(PDH-CSV 4.0)\",\"\\\\HOST\\LogicalDisk(_Total)\\% Idle Time\"\n\"11/30/2026 02:35:01.123\",\"94.250000\"\n";
         let busy = parse_typeperf_disk_busy(csv).expect("disk busy");
         assert!((busy - 5.75).abs() < 1e-9);
+
+        assert_eq!(quote_windows_arg("simple"), "simple");
+        assert_eq!(quote_windows_arg(r#"a "b" c\"#), r#""a \"b\" c\\""#);
+        assert_eq!(
+            build_windows_command_line(r"C:\My Bench\tool.exe", &["--flag".to_owned()]),
+            r#""C:\My Bench\tool.exe" --flag"#
+        );
+
+        let (cpu_m, os_v, hw) = parse_windows_host_metadata(Some(
+            "AMD Ryzen 9 7950X\nMicrosoft Windows 11 Pro 10.0.26100\nWorkstation X1\n",
+        ));
+        assert_eq!(cpu_m, "AMD Ryzen 9 7950X");
+        assert_eq!(os_v, "Microsoft Windows 11 Pro 10.0.26100");
+        assert_eq!(hw, "Workstation X1");
     }
 }

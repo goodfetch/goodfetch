@@ -195,15 +195,10 @@ pub fn plan_disjoint_cores(
             })
         }
         ExecutionClass::DevIsolated => {
-            let reserved: Vec<u32> = if reserved_quiet_cores.is_empty() {
-                let tail = logical_cpus.min(4);
-                let start = logical_cpus.saturating_sub(tail);
-                (start..logical_cpus)
-                    .filter_map(|idx| u32::try_from(idx).ok())
-                    .collect()
-            } else {
-                reserved_quiet_cores.to_vec()
-            };
+            if reserved_quiet_cores.is_empty() {
+                return None;
+            }
+            let reserved = reserved_quiet_cores.to_vec();
             if reserved.len() < 2 {
                 return Some(CoreAssignment {
                     proving_ground_cores: Vec::new(),
@@ -223,6 +218,11 @@ pub fn plan_disjoint_cores(
 
 /// Evaluates a single pure [`HostProbe`] snapshot against `request` and
 /// `thresholds`, returning every observed contract breach (empty means calm).
+///
+/// Mandatory cross-platform metrics (`cpu_idle_percent`, `memory_available_percent`,
+/// `disk_busy_percent`, and `reserved_cores_idle_percent` for `dev-isolated` timed
+/// wall runs) fail closed when `None`. Linux-only kernel PSI metrics remain
+/// optional so macOS and Windows hosts pass when PSI is absent.
 pub fn evaluate_probe(
     probe: &HostProbe,
     request: &GateRequest,
@@ -236,13 +236,24 @@ pub fn evaluate_probe(
             return breaches;
         }
         (ExecutionClass::DevIsolated, WorkloadKind::TimedWall) => {
-            if let Some(idle) = probe.reserved_cores_idle_percent
-                && idle < thresholds.min_reserved_cores_idle_percent
-            {
-                breaches.push(format!(
-                    "reserved quiet-share cores idle {idle:.1}% < {:.1}%",
-                    thresholds.min_reserved_cores_idle_percent
-                ));
+            if request.reserved_quiet_cores.is_empty() {
+                breaches.push(
+                    "dev-isolated timed wall run requires explicit reserved quiet-share cores"
+                        .to_owned(),
+                );
+            }
+            match probe.reserved_cores_idle_percent {
+                Some(idle) if idle < thresholds.min_reserved_cores_idle_percent => {
+                    breaches.push(format!(
+                        "reserved quiet-share cores idle {idle:.1}% < {:.1}%",
+                        thresholds.min_reserved_cores_idle_percent
+                    ));
+                }
+                None => {
+                    breaches
+                        .push("reserved quiet-share cores idle telemetry unavailable".to_owned());
+                }
+                Some(_) => {}
             }
             check_io_and_thermal(probe, thresholds, &mut breaches);
             if probe.memory_pressure_critical {
@@ -256,13 +267,17 @@ pub fn evaluate_probe(
                     probe.active_conflicting_processes.join(", ")
                 ));
             }
-            if let Some(idle) = probe.cpu_idle_percent
-                && idle < thresholds.min_cpu_idle_percent
-            {
-                breaches.push(format!(
-                    "host CPU idle {idle:.1}% < {:.1}%",
-                    thresholds.min_cpu_idle_percent
-                ));
+            match probe.cpu_idle_percent {
+                Some(idle) if idle < thresholds.min_cpu_idle_percent => {
+                    breaches.push(format!(
+                        "host CPU idle {idle:.1}% < {:.1}%",
+                        thresholds.min_cpu_idle_percent
+                    ));
+                }
+                None => {
+                    breaches.push("host CPU idle telemetry unavailable".to_owned());
+                }
+                Some(_) => {}
             }
             if let Some(cpu_psi) = probe.cpu_psi_some_avg10
                 && cpu_psi > thresholds.max_cpu_psi_some_avg10
@@ -280,13 +295,17 @@ pub fn evaluate_probe(
                     thresholds.max_memory_psi_some_avg10
                 ));
             }
-            if let Some(avail) = probe.memory_available_percent
-                && avail < thresholds.min_memory_available_percent
-            {
-                breaches.push(format!(
-                    "available physical memory {avail:.1}% < {:.1}%",
-                    thresholds.min_memory_available_percent
-                ));
+            match probe.memory_available_percent {
+                Some(avail) if avail < thresholds.min_memory_available_percent => {
+                    breaches.push(format!(
+                        "available physical memory {avail:.1}% < {:.1}%",
+                        thresholds.min_memory_available_percent
+                    ));
+                }
+                None => {
+                    breaches.push("available physical memory telemetry unavailable".to_owned());
+                }
+                Some(_) => {}
             }
             if probe.memory_pressure_critical {
                 breaches.push("OS kernel reported critical memory pressure".to_owned());
@@ -311,13 +330,17 @@ fn check_io_and_thermal(
             thresholds.max_io_psi_some_avg10
         ));
     }
-    if let Some(disk_busy) = probe.disk_busy_percent
-        && disk_busy > thresholds.max_disk_busy_percent
-    {
-        breaches.push(format!(
-            "disk busy {disk_busy:.1}% > {:.1}%",
-            thresholds.max_disk_busy_percent
-        ));
+    match probe.disk_busy_percent {
+        Some(disk_busy) if disk_busy > thresholds.max_disk_busy_percent => {
+            breaches.push(format!(
+                "disk busy {disk_busy:.1}% > {:.1}%",
+                thresholds.max_disk_busy_percent
+            ));
+        }
+        None => {
+            breaches.push("disk busy telemetry unavailable".to_owned());
+        }
+        Some(_) => {}
     }
     if probe.thermal_state.is_throttled() {
         breaches.push(format!(
@@ -431,7 +454,7 @@ mod tests {
         DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,
         evaluate_mid_block_breach, evaluate_probe, plan_disjoint_cores, validate_capabilities,
     };
-    use crate::identity::HostIdentity;
+    use crate::identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
     use crate::types::{
         CoreIsolationMode, ExecutionClass, HostCapabilities, HostError, HostFailureStatus,
         HostProbe, NetworkShaperMode, OptimizationFlag, OptionalCapabilities,
@@ -735,37 +758,87 @@ mod tests {
     }
 
     #[test]
-    fn mid_block_breach_propagates_invalidated_host_to_every_derived_view() {
-        let identity = HostIdentity {
-            hardware: "Test Host".to_owned(),
-            os: "Linux".to_owned(),
-            kernel: "6.8.0".to_owned(),
-            arch: "x86_64".to_owned(),
-            cpu_model: "EPYC".to_owned(),
+    fn mandatory_none_telemetry_fails_closed_while_optional_linux_psi_none_passes() {
+        let thresholds = QuietThresholds::default();
+
+        // macOS / Windows probe with None for Linux-only PSI passes strict-exclusive.
+        let mut non_linux_quiet = quiet_probe();
+        non_linux_quiet.cpu_psi_some_avg10 = None;
+        non_linux_quiet.memory_psi_some_avg10 = None;
+        non_linux_quiet.io_psi_some_avg10 = None;
+        assert_eq!(
+            evaluate_probe(&non_linux_quiet, &strict_request(), &thresholds),
+            Vec::<String>::new()
+        );
+
+        // Missing mandatory telemetry in strict-exclusive must fail closed.
+        let mut missing_strict = non_linux_quiet.clone();
+        missing_strict.cpu_idle_percent = None;
+        missing_strict.memory_available_percent = None;
+        missing_strict.disk_busy_percent = None;
+        let strict_breaches = evaluate_probe(&missing_strict, &strict_request(), &thresholds);
+        assert_eq!(strict_breaches.len(), 3);
+
+        // DevIsolated TimedWall with missing reserved telemetry or empty reserved cores fails closed.
+        let empty_dev_req = GateRequest {
+            execution_class: ExecutionClass::DevIsolated,
+            workload_kind: WorkloadKind::TimedWall,
+            page_cache: PageCacheMode::Warm,
+            network_shaper: NetworkShaperMode::None,
             logical_cpus: 16,
-            physical_memory_bytes: None,
-            smt_enabled: Some(true),
-            turbo_enabled: Some(false),
-            thp_state: TransparentHugePagesState::Madvise,
-            allocator: "mimalloc".to_owned(),
-            build_profile: "release".to_owned(),
-            pgo: PgoDisclosure::Disabled,
-            symbol_ordering: OptimizationFlag::Disabled,
-            pinned_versions: BTreeMap::new(),
-            execution_class: ExecutionClass::StrictExclusive,
-            publishable: true,
-            host_status: None,
-            capabilities: linux_caps(),
-            core_assignment: plan_disjoint_cores(
+            reserved_quiet_cores: Vec::new(),
+            allow_invalidated_artifact: false,
+        };
+        let mut missing_dev = non_linux_quiet;
+        missing_dev.reserved_cores_idle_percent = None;
+        missing_dev.disk_busy_percent = None;
+        let dev_breaches = evaluate_probe(&missing_dev, &empty_dev_req, &thresholds);
+        assert_eq!(dev_breaches.len(), 3);
+        assert!(
+            plan_disjoint_cores(
                 16,
                 CoreIsolationMode::LinuxCgroupCpuset,
-                ExecutionClass::StrictExclusive,
-                &[],
-            ),
-            page_cache_mode: PageCacheMode::Cold,
-            network_shaper_mode: NetworkShaperMode::ProvingGroundUserSpace,
-            reproduction_command: "goodfetch-bench run".to_owned(),
-        };
+                ExecutionClass::DevIsolated,
+                &[]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn mid_block_breach_propagates_invalidated_host_to_every_derived_view() {
+        let identity = HostIdentity::from_parts(
+            HostSystemMetadata {
+                hardware: "Test Host".to_owned(),
+                os: "Linux".to_owned(),
+                kernel: "6.8.0".to_owned(),
+                arch: "x86_64".to_owned(),
+                cpu_model: "EPYC".to_owned(),
+                logical_cpus: 16,
+                physical_memory_bytes: None,
+                smt_enabled: Some(true),
+                turbo_enabled: Some(false),
+            },
+            linux_caps(),
+            TransparentHugePagesState::Madvise,
+            HostIdentityBuildParams {
+                allocator: "mimalloc".to_owned(),
+                build_profile: "release".to_owned(),
+                pgo: PgoDisclosure::Disabled,
+                symbol_ordering: OptimizationFlag::Disabled,
+                pinned_versions: BTreeMap::new(),
+                execution_class: ExecutionClass::StrictExclusive,
+                core_assignment: plan_disjoint_cores(
+                    16,
+                    CoreIsolationMode::LinuxCgroupCpuset,
+                    ExecutionClass::StrictExclusive,
+                    &[],
+                ),
+                page_cache_mode: PageCacheMode::Cold,
+                network_shaper_mode: NetworkShaperMode::ProvingGroundUserSpace,
+                reproduction_command: "goodfetch-bench run".to_owned(),
+            },
+        );
 
         let mut mid_breach = quiet_probe();
         mid_breach.thermal_state = ThermalState::Critical;
@@ -785,7 +858,7 @@ mod tests {
         let raw_view = DerivedViewEnvelope::new("raw", invalidated_identity.clone(), 1234u64);
         let cost_view = DerivedViewEnvelope::new("cost", invalidated_identity, "$0.02");
         for view_id in [&raw_view.identity, &cost_view.identity] {
-            assert!(!view_id.publishable);
+            assert!(!view_id.is_publishable());
             assert_eq!(
                 view_id.host_status,
                 Some(HostFailureStatus::InvalidatedHost)
@@ -797,6 +870,6 @@ mod tests {
             wrapped.identity.host_status,
             Some(HostFailureStatus::InvalidatedHost)
         );
-        assert!(!wrapped.identity.publishable);
+        assert!(!wrapped.identity.is_publishable());
     }
 }

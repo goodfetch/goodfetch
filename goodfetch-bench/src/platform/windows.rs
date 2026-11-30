@@ -6,8 +6,9 @@
 pub mod parse;
 
 pub use parse::{
-    SystemTimesTicks, build_affinity_mask, compute_system_cpu_idle_percent,
-    evaluate_windows_memory_commit, job_cpu_usage, parse_typeperf_disk_busy,
+    SystemTimesTicks, build_affinity_mask, build_windows_command_line,
+    compute_system_cpu_idle_percent, evaluate_windows_memory_commit, job_cpu_usage,
+    parse_typeperf_disk_busy, parse_windows_host_metadata, quote_windows_arg,
     ticks_100ns_to_seconds, validate_windows_page_cache, windows_capabilities,
 };
 
@@ -18,17 +19,19 @@ pub use parse::{
 )]
 #[expect(
     unsafe_code,
-    reason = "Windows Job Object isolation, hard affinity masks, whole-job accounting, and system probes require Win32 FFI (STYLE.md)"
+    reason = "Windows Job Object isolation, suspended process launch, hard affinity masks, whole-job accounting, and system probes require Win32 FFI (STYLE.md)"
 )]
 mod native {
-    use std::collections::BTreeSet;
-    use std::fs::File;
-    use std::os::windows::io::AsRawHandle as _;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
     use std::path::Path;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, FILETIME, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_MORE_DATA, FALSE, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_AFFINITY,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -38,21 +41,25 @@ mod native {
         TerminateJobObject,
     };
     use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
-        GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        GetExitCodeProcess, GetSystemTimes, OpenProcess, PROCESS_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
+        WaitForSingleObject,
     };
 
     use crate::backend::{HostBackend, IdentityContext};
-    use crate::identity::HostIdentity;
-    use crate::platform::linux::parse::accumulate_ram_gb_seconds;
+    use crate::identity::{HostIdentity, HostSystemMetadata};
     use crate::platform::windows::parse::{
-        SystemTimesTicks, build_affinity_mask, compute_system_cpu_idle_percent,
-        evaluate_windows_memory_commit, job_cpu_usage, parse_typeperf_disk_busy,
-        validate_windows_page_cache, windows_capabilities,
+        SystemTimesTicks, build_affinity_mask, build_windows_command_line,
+        compute_system_cpu_idle_percent, evaluate_windows_memory_commit, job_cpu_usage,
+        parse_typeperf_disk_busy, parse_windows_host_metadata, validate_windows_page_cache,
+        windows_capabilities,
     };
+    use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
         CommandSpec, CpuUsage, HostCapabilities, HostError, HostProbe, MemoryBreakdown,
         OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination, ThermalState,
@@ -68,71 +75,6 @@ mod native {
         /// Creates a new native Windows host backend.
         pub const fn new() -> Self {
             Self
-        }
-
-        /// Builds a complete [`HostIdentity`] card from live Windows host metadata.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`HostError`] if probing fails.
-        pub fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
-            let caps = self.capabilities();
-            let probe = self.probe()?;
-            let physical_memory_bytes = read_memory_status().map(|s| s.ullTotalPhys);
-            let cpu_model = read_cmd_first_line(
-                "powershell",
-                &[
-                    "-NoProfile",
-                    "-Command",
-                    "(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)",
-                ],
-            )
-            .unwrap_or_else(|| "Windows CPU".to_owned());
-            let os_version = read_cmd_first_line(
-                "powershell",
-                &[
-                    "-NoProfile",
-                    "-Command",
-                    "(Get-CimInstance Win32_OperatingSystem | ForEach-Object { \"$($_.Caption) $($_.Version)\" })",
-                ],
-            )
-            .unwrap_or_else(|| "Windows".to_owned());
-            let hardware = read_cmd_first_line(
-                "powershell",
-                &[
-                    "-NoProfile",
-                    "-Command",
-                    "(Get-CimInstance Win32_ComputerSystem | Select-Object -ExpandProperty Model)",
-                ],
-            )
-            .unwrap_or_else(|| cpu_model.clone());
-
-            Ok(HostIdentity {
-                hardware,
-                os: os_version.clone(),
-                kernel: os_version,
-                arch: std::env::consts::ARCH.to_owned(),
-                cpu_model,
-                logical_cpus: std::thread::available_parallelism()
-                    .map_or(1, std::num::NonZero::get),
-                physical_memory_bytes,
-                smt_enabled: None,
-                turbo_enabled: None,
-                thp_state: probe.thp_state,
-                allocator: ctx.allocator.clone(),
-                build_profile: ctx.build_profile.clone(),
-                pgo: ctx.pgo.clone(),
-                symbol_ordering: ctx.symbol_ordering,
-                pinned_versions: ctx.pinned_versions.clone(),
-                execution_class: ctx.execution_class,
-                publishable: ctx.execution_class.publishable(),
-                host_status: None,
-                capabilities: caps,
-                core_assignment: ctx.core_assignment.clone(),
-                page_cache_mode: ctx.page_cache_mode,
-                network_shaper_mode: ctx.network_shaper_mode,
-                reproduction_command: ctx.reproduction_command.clone(),
-            })
         }
     }
 
@@ -181,6 +123,44 @@ mod native {
             })
         }
 
+        fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
+            let caps = self.capabilities();
+            let probe = self.probe()?;
+            let physical_memory_bytes = read_memory_status().map(|s| s.ullTotalPhys);
+            let combined = read_cmd_stdout(
+                "powershell",
+                &[
+                    "-NoProfile",
+                    "-Command",
+                    concat!(
+                        "(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name); ",
+                        "(Get-CimInstance Win32_OperatingSystem | ForEach-Object { \"$($_.Caption) $($_.Version)\" }); ",
+                        "(Get-CimInstance Win32_ComputerSystem | Select-Object -ExpandProperty Model)"
+                    ),
+                ],
+            );
+            let (cpu_model, os_version, hardware) =
+                parse_windows_host_metadata(combined.as_deref());
+
+            Ok(HostIdentity::from_parts(
+                HostSystemMetadata {
+                    hardware,
+                    os: os_version.clone(),
+                    kernel: os_version,
+                    arch: std::env::consts::ARCH.to_owned(),
+                    cpu_model,
+                    logical_cpus: std::thread::available_parallelism()
+                        .map_or(1, std::num::NonZero::get),
+                    physical_memory_bytes,
+                    smt_enabled: None,
+                    turbo_enabled: None,
+                },
+                caps,
+                probe.thp_state,
+                ctx.to_build_params(),
+            ))
+        }
+
         fn prepare_page_cache(
             &self,
             executable: &Path,
@@ -188,14 +168,7 @@ mod native {
         ) -> Result<(), HostError> {
             validate_windows_page_cache(mode, false)?;
             if mode == PageCacheMode::Warm {
-                let mut file = File::open(executable).map_err(|source| HostError::Io {
-                    context: format!("opening `{}` to warm page cache", executable.display()),
-                    source,
-                })?;
-                std::io::copy(&mut file, &mut std::io::sink()).map_err(|source| HostError::Io {
-                    context: format!("reading `{}` into page cache", executable.display()),
-                    source,
-                })?;
+                read_through_file(executable)?;
             }
             Ok(())
         }
@@ -208,16 +181,41 @@ mod native {
 
     struct JobGuard {
         job: HANDLE,
-        child: Child,
+        process: HANDLE,
         reaped: bool,
     }
 
     impl JobGuard {
+        fn try_wait(&mut self) -> Result<Option<RunTermination>, HostError> {
+            // SAFETY: `self.process` is a valid Win32 process handle owned by this guard.
+            let wait_rc = unsafe { WaitForSingleObject(self.process, 0) };
+            if wait_rc != WAIT_OBJECT_0 {
+                return Ok(None);
+            }
+            let mut exit_code: u32 = 0;
+            // SAFETY: `self.process` has exited and `exit_code` is writable.
+            let ok = unsafe { GetExitCodeProcess(self.process, &raw mut exit_code) };
+            self.reaped = true;
+            if ok == FALSE {
+                return Err(HostError::Io {
+                    context: "reading workload exit code on Windows".to_owned(),
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+            Ok(Some(RunTermination::Exited {
+                code: Some(exit_code.cast_signed()),
+            }))
+        }
+
         fn terminate_job(&mut self) -> u32 {
-            // SAFETY: `self.job` is a valid Job Object handle owned by this guard.
+            // SAFETY: `self.job` is a valid Win32 Job Object handle owned by this guard.
             let _ = unsafe { TerminateJobObject(self.job, 1) };
+            // SAFETY: `self.process` is a valid Win32 process handle owned by this guard;
+            // terminating it directly prevents a hang if job assignment did not occur.
+            let _ = unsafe { TerminateProcess(self.process, 1) };
             if !self.reaped {
-                let _ = self.child.wait();
+                // SAFETY: bounded wait reaps the terminated root process without risking an indefinite hang.
+                let _ = unsafe { WaitForSingleObject(self.process, 5_000) };
                 self.reaped = true;
             }
             let settle_deadline = Instant::now() + Duration::from_millis(500);
@@ -236,9 +234,10 @@ mod native {
             if !self.reaped {
                 let _ = self.terminate_job();
             }
-            // SAFETY: `self.job` is owned exclusively by this guard; closing it
-            // also triggers `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+            // SAFETY: `self.process` and `self.job` are owned exclusively by this guard;
+            // closing `self.job` triggers `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
             unsafe {
+                CloseHandle(self.process);
                 CloseHandle(self.job);
             }
         }
@@ -247,8 +246,8 @@ mod native {
     #[derive(Default)]
     struct JobAccumulator {
         cpu: CpuUsage,
-        peak_memory_bytes: u64,
-        peak_private_ws_bytes: u64,
+        peak_job_memory_bytes: u64,
+        peak_private_working_set_bytes: u64,
         ram_gb_seconds: f64,
         memory_samples: u64,
         max_processes: u32,
@@ -258,50 +257,55 @@ mod native {
     impl JobAccumulator {
         fn sample(&mut self, job: HANDLE, dt: f64) {
             if let Some(acct) = query_job_accounting(job) {
-                self.cpu = job_cpu_usage(acct.TotalUserTime, acct.TotalKernelTime);
+                let usage = job_cpu_usage(acct.TotalUserTime, acct.TotalKernelTime);
+                self.cpu.user_seconds = self.cpu.user_seconds.max(usage.user_seconds);
+                self.cpu.system_seconds = self.cpu.system_seconds.max(usage.system_seconds);
                 self.max_processes = self
                     .max_processes
-                    .max(acct.TotalProcesses)
-                    .max(acct.ActiveProcesses);
+                    .max(acct.TotalProcesses.max(acct.ActiveProcesses));
             }
-            if let Some(peak_job) = query_job_peak_memory(job) {
-                self.peak_memory_bytes = self.peak_memory_bytes.max(peak_job);
+            if let Some(peak) = query_job_peak_memory(job) {
+                self.peak_job_memory_bytes = self.peak_job_memory_bytes.max(peak);
             }
+
             let pids = query_job_pids(job);
-            let mut sum_private = 0u64;
-            for pid in &pids {
-                self.seen_pids.insert(*pid);
-                sum_private = sum_private.saturating_add(read_pid_private_bytes(*pid));
+            let mut sum_private_ws = 0u64;
+            for pid in pids {
+                self.seen_pids.insert(pid);
+                sum_private_ws = sum_private_ws.saturating_add(read_pid_private_working_set(pid));
             }
-            if sum_private > 0 {
-                self.peak_private_ws_bytes = self.peak_private_ws_bytes.max(sum_private);
-                self.peak_memory_bytes = self.peak_memory_bytes.max(sum_private);
-                self.ram_gb_seconds += accumulate_ram_gb_seconds(sum_private, dt);
+            if sum_private_ws > 0 {
+                self.peak_private_working_set_bytes =
+                    self.peak_private_working_set_bytes.max(sum_private_ws);
+                self.ram_gb_seconds += accumulate_ram_gb_seconds(sum_private_ws, dt);
                 self.memory_samples = self.memory_samples.saturating_add(1);
             }
         }
 
         fn into_usage(self, wall_seconds: f64) -> ProcessTreeUsage {
+            let observed = u32::try_from(self.seen_pids.len())
+                .unwrap_or(u32::MAX)
+                .max(self.max_processes)
+                .max(1);
             ProcessTreeUsage {
                 cpu: self.cpu,
-                peak_memory_bytes: self.peak_memory_bytes,
+                peak_memory_bytes: self
+                    .peak_job_memory_bytes
+                    .max(self.peak_private_working_set_bytes),
                 ram_gb_seconds: self.ram_gb_seconds,
                 memory_samples: self.memory_samples,
                 memory_breakdown: MemoryBreakdown {
-                    private_working_set_bytes: Some(self.peak_private_ws_bytes),
+                    private_working_set_bytes: Some(self.peak_private_working_set_bytes),
                     ..MemoryBreakdown::default()
                 },
-                processes_observed: self
-                    .max_processes
-                    .max(u32::try_from(self.seen_pids.len()).unwrap_or(1))
-                    .max(1),
+                processes_observed: observed,
                 wall_seconds,
             }
         }
     }
 
     fn create_configured_job(pinned_cores: &[u32]) -> Result<HANDLE, HostError> {
-        // SAFETY: creating an anonymous Job Object with default security attributes.
+        // SAFETY: creating an unnamed Job Object with default security attributes.
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job.is_null() {
             return Err(HostError::Io {
@@ -309,6 +313,7 @@ mod native {
                 source: std::io::Error::last_os_error(),
             });
         }
+
         // SAFETY: an all-zero JOBOBJECT_EXTENDED_LIMIT_INFORMATION is valid.
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -316,9 +321,9 @@ mod native {
             limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
             limits.BasicLimitInformation.Affinity = mask;
         }
-        let size = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
-            .expect("invariant: JOBOBJECT_EXTENDED_LIMIT_INFORMATION fits u32");
-        // SAFETY: `job` is valid and `limits` holds `size` readable bytes.
+
+        let size = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).unwrap_or(0);
+        // SAFETY: `job` is a valid open Job Object handle and `limits` holds `size` valid bytes.
         let ok = unsafe {
             SetInformationJobObject(
                 job,
@@ -329,63 +334,132 @@ mod native {
         };
         if ok == FALSE {
             let source = std::io::Error::last_os_error();
-            // SAFETY: closing the newly created job handle on failure.
+            // SAFETY: closing the handle we just created on error.
             unsafe {
                 CloseHandle(job);
             }
             return Err(HostError::Io {
-                context: "SetInformationJobObject(KILL_ON_JOB_CLOSE)".to_owned(),
+                context: "SetInformationJobObject(kill-on-close + affinity)".to_owned(),
                 source,
             });
         }
         Ok(job)
     }
 
-    fn run_in_job_object(spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
-        let job = create_configured_job(&spec.pinned_cores)?;
+    fn encode_wide_nul(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().chain(std::iter::once(0)).collect()
+    }
 
-        let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args);
-        if let Some(cwd) = &spec.cwd {
-            cmd.current_dir(cwd);
+    fn build_unicode_env_block(extra: &BTreeMap<String, String>) -> Vec<u16> {
+        let mut merged: BTreeMap<String, String> = std::env::vars().collect();
+        for (k, v) in extra {
+            merged.insert(k.clone(), v.clone());
         }
-        cmd.envs(&spec.env);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let mut block = Vec::new();
+        for (k, v) in merged {
+            block.extend(OsStr::new(&k).encode_wide());
+            block.push(u16::from(b'='));
+            block.extend(OsStr::new(&v).encode_wide());
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
 
-        let child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(source) => {
-                // SAFETY: closing job handle on spawn failure.
-                unsafe {
-                    CloseHandle(job);
-                }
-                return Err(HostError::Io {
-                    context: format!("spawning `{}` on Windows", spec.program.display()),
-                    source,
-                });
-            }
+    fn spawn_suspended_in_job(spec: &CommandSpec, job: HANDLE) -> Result<HANDLE, HostError> {
+        let app_wide = encode_wide_nul(spec.program.as_os_str());
+        let cmd_str = build_windows_command_line(&spec.program.to_string_lossy(), &spec.args);
+        let mut cmd_wide = encode_wide_nul(OsStr::new(&cmd_str));
+        let work_dir_wide = spec.cwd.as_deref().map(|p| encode_wide_nul(p.as_os_str()));
+        let env_block = build_unicode_env_block(&spec.env);
+
+        // SAFETY: zero-initialized `STARTUPINFOW` populated below.
+        let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        startup.cb = u32::try_from(size_of::<STARTUPINFOW>()).unwrap_or(0);
+        // SAFETY: zero-initialized `PROCESS_INFORMATION` populated by `CreateProcessW`.
+        let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+        let flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+        // SAFETY: all wide buffers remain alive across `CreateProcessW`.
+        let created = unsafe {
+            CreateProcessW(
+                app_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                FALSE,
+                flags,
+                env_block.as_ptr().cast(),
+                work_dir_wide.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+                &raw const startup,
+                &raw mut proc_info,
+            )
         };
+        if created == FALSE {
+            return Err(HostError::Io {
+                context: format!("spawning `{}` suspended on Windows", spec.program.display()),
+                source: std::io::Error::last_os_error(),
+            });
+        }
 
-        // SAFETY: `job` and `child`'s process handle are both valid open Win32 handles.
-        if unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } == FALSE {
+        // Assign while suspended so no descendant can escape the Job Object or affinity mask.
+        // SAFETY: `job` and `proc_info.hProcess` are valid open Win32 handles.
+        if unsafe { AssignProcessToJobObject(job, proc_info.hProcess) } == FALSE {
             let source = std::io::Error::last_os_error();
-            let mut guard = JobGuard {
-                job,
-                child,
-                reaped: false,
-            };
-            let _ = guard.terminate_job();
+            // SAFETY: kill and close the suspended child so it never leaks or hangs.
+            unsafe {
+                let _ = TerminateProcess(proc_info.hProcess, 1);
+                let _ = WaitForSingleObject(proc_info.hProcess, 5_000);
+                CloseHandle(proc_info.hThread);
+                CloseHandle(proc_info.hProcess);
+            }
             return Err(HostError::Io {
                 context: "AssignProcessToJobObject".to_owned(),
                 source,
             });
         }
 
+        // SAFETY: process is now assigned to the Job Object; resume its primary thread.
+        let resumed = unsafe { ResumeThread(proc_info.hThread) };
+        // SAFETY: primary thread handle is no longer needed after `ResumeThread`.
+        unsafe {
+            CloseHandle(proc_info.hThread);
+        }
+        if resumed == u32::MAX {
+            let source = std::io::Error::last_os_error();
+            // SAFETY: terminate and reap the suspended process before closing its handle on error.
+            unsafe {
+                let _ = TerminateProcess(proc_info.hProcess, 1);
+                let _ = WaitForSingleObject(proc_info.hProcess, 5_000);
+                CloseHandle(proc_info.hProcess);
+            }
+            return Err(HostError::Io {
+                context: "ResumeThread".to_owned(),
+                source,
+            });
+        }
+        Ok(proc_info.hProcess)
+    }
+
+    fn run_in_job_object(spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
+        let job = create_configured_job(&spec.pinned_cores)?;
+        let process = match spawn_suspended_in_job(spec, job) {
+            Ok(handle) => handle,
+            Err(err) => {
+                // SAFETY: closing job handle when suspended spawn or job assignment failed.
+                unsafe {
+                    CloseHandle(job);
+                }
+                return Err(err);
+            }
+        };
+
         let mut guard = JobGuard {
             job,
-            child,
+            process,
             reaped: false,
         };
         let started = Instant::now();
@@ -402,21 +476,9 @@ mod native {
             last_tick = now;
             acc.sample(guard.job, dt);
 
-            match guard.child.try_wait() {
-                Ok(Some(status)) => {
-                    guard.reaped = true;
-                    acc.sample(guard.job, 0.0);
-                    break RunTermination::Exited {
-                        code: status.code(),
-                    };
-                }
-                Ok(None) => {}
-                Err(source) => {
-                    return Err(HostError::Io {
-                        context: "polling workload exit status on Windows".to_owned(),
-                        source,
-                    });
-                }
+            if let Some(term) = guard.try_wait()? {
+                acc.sample(guard.job, 0.0);
+                break term;
             }
 
             if Instant::now() >= deadline {
@@ -475,59 +537,71 @@ mod native {
     }
 
     fn query_job_pids(job: HANDLE) -> Vec<u32> {
-        const MAX_PIDS: usize = 256;
-        #[repr(C)]
-        struct PidListBuf {
-            header: JOBOBJECT_BASIC_PROCESS_ID_LIST,
-            extra: [usize; MAX_PIDS],
-        }
-        // SAFETY: an all-zero PidListBuf is valid.
-        let mut buf: PidListBuf = unsafe { std::mem::zeroed() };
-        let Ok(size) = u32::try_from(size_of::<PidListBuf>()) else {
-            return Vec::new();
-        };
-        // SAFETY: `job` is valid and `buf` holds `size` writable bytes.
-        let ok = unsafe {
-            QueryInformationJobObject(
-                job,
-                JobObjectBasicProcessIdList,
-                (&raw mut buf).cast(),
-                size,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == FALSE {
-            return Vec::new();
-        }
-        let count = usize::try_from(buf.header.NumberOfProcessIdsInList)
-            .unwrap_or(0)
-            .min(MAX_PIDS + 1);
-        let mut pids = Vec::with_capacity(count);
-        // SAFETY: `ProcessIdList` is a flexible array of `count` `usize` PIDs within `buf`.
-        let list_ptr = (&raw const buf.header.ProcessIdList).cast::<usize>();
-        for idx in 0..count {
-            // SAFETY: `idx < count <= MAX_PIDS + 1`, within `PidListBuf`.
-            let raw = unsafe { *list_ptr.add(idx) };
-            if let Ok(pid) = u32::try_from(raw)
-                && pid > 0
-            {
-                pids.push(pid);
+        let header_offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+        let word_size = size_of::<usize>();
+        let header_words = header_offset.div_ceil(word_size);
+        let mut capacity: usize = 256;
+
+        for attempt in 0..2 {
+            let mut words = vec![0usize; header_words.saturating_add(capacity)];
+            let Ok(byte_len) = u32::try_from(words.len().saturating_mul(word_size)) else {
+                return Vec::new();
+            };
+            // SAFETY: `words` is aligned to `usize` (>= alignment of `JOBOBJECT_BASIC_PROCESS_ID_LIST`)
+            // and holds `byte_len` writable bytes.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    job,
+                    JobObjectBasicProcessIdList,
+                    words.as_mut_ptr().cast(),
+                    byte_len,
+                    std::ptr::null_mut(),
+                )
+            };
+            // SAFETY: `words` begins with a populated `JOBOBJECT_BASIC_PROCESS_ID_LIST` header
+            // whenever `QueryInformationJobObject` succeeds or returns `ERROR_MORE_DATA`.
+            let header = unsafe {
+                words
+                    .as_ptr()
+                    .cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+                    .read()
+            };
+            let assigned = usize::try_from(header.NumberOfAssignedProcesses).unwrap_or(0);
+            let listed = usize::try_from(header.NumberOfProcessIdsInList)
+                .unwrap_or(0)
+                .min(capacity);
+
+            if ok == FALSE {
+                // SAFETY: `GetLastError` reads thread-local Win32 error state.
+                let err = unsafe { GetLastError() };
+                if err == ERROR_MORE_DATA && attempt == 0 && assigned > capacity {
+                    capacity = assigned.saturating_add(16);
+                    continue;
+                }
+                if err != ERROR_MORE_DATA {
+                    return Vec::new();
+                }
             }
+
+            return words[header_words..header_words.saturating_add(listed)]
+                .iter()
+                .filter_map(|&raw| u32::try_from(raw).ok().filter(|&pid| pid > 0))
+                .collect();
         }
-        pids
+        Vec::new()
     }
 
-    fn read_pid_private_bytes(pid: u32) -> u64 {
+    fn read_pid_private_working_set(pid: u32) -> u64 {
         // SAFETY: opening process with read-only limited information access.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
         if handle.is_null() {
             return 0;
         }
-        // SAFETY: an all-zero PROCESS_MEMORY_COUNTERS_EX is valid.
-        let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
-        let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>()).unwrap_or(0);
+        // SAFETY: an all-zero `PROCESS_MEMORY_COUNTERS_EX2` is valid.
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX2 = unsafe { std::mem::zeroed() };
+        let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX2>()).unwrap_or(0);
         counters.cb = size;
-        // SAFETY: `handle` is valid and `counters` is writable with `cb` initialized.
+        // SAFETY: `handle` is valid and `counters` is writable with leading `PROCESS_MEMORY_COUNTERS` layout.
         let ok = unsafe {
             GetProcessMemoryInfo(
                 handle,
@@ -542,7 +616,7 @@ mod native {
         if ok == FALSE {
             return 0;
         }
-        u64::try_from(counters.PrivateUsage).unwrap_or(0)
+        u64::try_from(counters.PrivateWorkingSetSize).unwrap_or(0)
     }
 
     fn filetime_to_u64(ft: FILETIME) -> u64 {

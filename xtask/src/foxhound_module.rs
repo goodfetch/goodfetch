@@ -1,6 +1,6 @@
-//! The check that keeps the protocol's `foxhound` module Foxhound's (ADR
-//! 0099): outside `crates/foxhound/`, only `goodfetch-protocol`, which
-//! defines the module, and `xtask` name it. Every Rust file of every other
+//! The check that keeps the protocol's `foxhound` module Foxhound's (ADRs
+//! 0087, 0099): outside `crates/foxhound/`, only `goodfetch-protocol`, which
+//! defines the module, `xtask`, and `goodfetch-bench` name it. Every Rust file of every other
 //! crate is read, its tests, benches and examples included, as tokens, so a
 //! path inside a macro invocation counts and a word in a comment does not.
 //! A name the crate gives the protocol's crate, in its manifest or in any of

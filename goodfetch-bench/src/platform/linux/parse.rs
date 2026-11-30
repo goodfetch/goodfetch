@@ -150,6 +150,32 @@ pub struct ProcStatCpuTicks {
 /// Parses the aggregate `cpu ` line from `/proc/stat`.
 pub fn parse_proc_stat_cpu(raw: &str) -> Option<ProcStatCpuTicks> {
     let line = raw.lines().find(|line| line.starts_with("cpu "))?;
+    parse_cpu_tick_line(line)
+}
+
+/// Parses per-core `cpu<N>` lines from `/proc/stat` into a map keyed by logical core ID.
+pub fn parse_proc_stat_per_cpu(raw: &str) -> std::collections::BTreeMap<u32, ProcStatCpuTicks> {
+    let mut cores = std::collections::BTreeMap::new();
+    for line in raw.lines() {
+        let Some(token) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Some(suffix) = token.strip_prefix("cpu") else {
+            continue;
+        };
+        if suffix.is_empty() {
+            continue;
+        }
+        if let Ok(core_id) = suffix.parse::<u32>()
+            && let Some(ticks) = parse_cpu_tick_line(line)
+        {
+            cores.insert(core_id, ticks);
+        }
+    }
+    cores
+}
+
+fn parse_cpu_tick_line(line: &str) -> Option<ProcStatCpuTicks> {
     let values: Vec<u64> = line
         .split_whitespace()
         .skip(1)
@@ -180,6 +206,103 @@ pub fn compute_cpu_idle_percent(before: ProcStatCpuTicks, after: ProcStatCpuTick
     Some((idle_delta as f64 / total_delta as f64) * 100.0)
 }
 
+/// Computes aggregate CPU idle percentage strictly across `reserved_cores` from
+/// two per-CPU `/proc/stat` snapshots.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "CPU tick deltas over a short sample window fit comfortably inside f64"
+)]
+pub fn compute_reserved_cores_idle_percent(
+    before: &std::collections::BTreeMap<u32, ProcStatCpuTicks>,
+    after: &std::collections::BTreeMap<u32, ProcStatCpuTicks>,
+    reserved_cores: &[u32],
+) -> Option<f64> {
+    let mut idle_delta = 0u64;
+    let mut total_delta = 0u64;
+    for &core in reserved_cores {
+        if let (Some(b), Some(a)) = (before.get(&core), after.get(&core)) {
+            idle_delta = idle_delta.saturating_add(a.idle_ticks.saturating_sub(b.idle_ticks));
+            total_delta = total_delta.saturating_add(a.total_ticks.saturating_sub(b.total_ticks));
+        }
+    }
+    if total_delta == 0 {
+        return None;
+    }
+    Some((idle_delta as f64 / total_delta as f64) * 100.0)
+}
+
+/// Parses per-device cumulative I/O milliseconds from `/proc/diskstats`,
+/// skipping virtual `loop*` and `ram*` devices.
+pub fn parse_diskstats_io_ms(raw: &str) -> std::collections::BTreeMap<String, u64> {
+    let mut devices = std::collections::BTreeMap::new();
+    for line in raw.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 13 {
+            let dev = fields[2];
+            if dev.starts_with("loop") || dev.starts_with("ram") {
+                continue;
+            }
+            if let Ok(io_ms) = fields[12].parse::<u64>() {
+                devices.insert(dev.to_owned(), io_ms);
+            }
+        }
+    }
+    devices
+}
+
+/// Computes peak disk busy percentage across all block devices present in both
+/// `/proc/diskstats` snapshots over `elapsed_ms`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "short-window per-device disk I/O millisecond deltas fit cleanly in f64"
+)]
+pub fn compute_disk_busy_percent(
+    before: &std::collections::BTreeMap<String, u64>,
+    after: &std::collections::BTreeMap<String, u64>,
+    elapsed_ms: f64,
+) -> Option<f64> {
+    if !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
+        return None;
+    }
+    let mut max_delta: Option<u64> = None;
+    for (dev, &after_ms) in after {
+        if let Some(&before_ms) = before.get(dev) {
+            let delta = after_ms.saturating_sub(before_ms);
+            max_delta = Some(max_delta.map_or(delta, |prev| prev.max(delta)));
+        }
+    }
+    max_delta.map(|delta| ((delta as f64 / elapsed_ms) * 100.0).clamp(0.0, 100.0))
+}
+
+/// Parsed `(utime, stime, cutime, cstime)` clock ticks from `/proc/<pid>/stat`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcPidCpuTicks {
+    /// User-mode ticks for this process.
+    pub utime: u64,
+    /// Kernel-mode ticks for this process.
+    pub stime: u64,
+    /// User-mode ticks of waited-for children.
+    pub cutime: u64,
+    /// Kernel-mode ticks of waited-for children.
+    pub cstime: u64,
+}
+
+/// Parses `(utime, stime, cutime, cstime)` ticks from `/proc/<pid>/stat`,
+/// handling process names containing spaces or parentheses.
+pub fn parse_proc_pid_stat_cpu_ticks(raw: &str) -> Option<ProcPidCpuTicks> {
+    let (_, rest) = raw.rsplit_once(')')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    if fields.len() < 15 {
+        return None;
+    }
+    Some(ProcPidCpuTicks {
+        utime: fields[11].parse().ok()?,
+        stime: fields[12].parse().ok()?,
+        cutime: fields[13].parse().ok()?,
+        cstime: fields[14].parse().ok()?,
+    })
+}
+
 /// Maps Linux thermal zone temperature in millidegrees Celsius to [`ThermalState`].
 pub fn classify_thermal_millicelsius(max_millic: Option<i64>) -> ThermalState {
     match max_millic {
@@ -208,24 +331,15 @@ pub fn parse_cgroup_v2_path(raw: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Integrates memory samples into `RAM·GB·s` (decimal gigabyte-seconds, `1e9` bytes/GB).
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "memory bytes in GB-seconds stay well below 2^52 precision threshold"
-)]
-pub fn accumulate_ram_gb_seconds(current_bytes: u64, dt_seconds: f64) -> f64 {
-    if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
-        return 0.0;
-    }
-    (current_bytes as f64 / 1_000_000_000.0) * dt_seconds
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::platform::accumulate_ram_gb_seconds;
     use crate::platform::linux::parse::{
-        CgroupCpuStat, ProcStatCpuTicks, accumulate_ram_gb_seconds, classify_thermal_millicelsius,
-        compute_cpu_idle_percent, format_allowed_cpus, parse_cgroup_v2_path, parse_cpu_stat,
-        parse_meminfo, parse_proc_stat_cpu, parse_psi_some_avg10, parse_smaps_rollup,
+        CgroupCpuStat, ProcPidCpuTicks, ProcStatCpuTicks, classify_thermal_millicelsius,
+        compute_cpu_idle_percent, compute_disk_busy_percent, compute_reserved_cores_idle_percent,
+        format_allowed_cpus, parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms,
+        parse_meminfo, parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
+        parse_psi_some_avg10, parse_smaps_rollup,
     };
     use crate::types::ThermalState;
 
@@ -298,5 +412,54 @@ mod tests {
             Some("/user.slice/app.slice/test.scope".to_owned())
         );
         assert!((accumulate_ram_gb_seconds(500_000_000, 2.0) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn computes_per_core_reserved_idle_independently_of_other_cores() {
+        let before = parse_proc_stat_per_cpu(
+            "cpu  200 0 0 800 0 0 0 0\ncpu0 100 0 0 100 0 0 0 0\ncpu1 100 0 0 100 0 0 0 0\ncpu2 0 0 0 300 0 0 0 0\ncpu3 0 0 0 300 0 0 0 0\n",
+        );
+        // Cores 0-1 are 100% saturated; reserved cores 2-3 are 100% idle.
+        let after = parse_proc_stat_per_cpu(
+            "cpu  400 0 0 1000 0 0 0 0\ncpu0 200 0 0 100 0 0 0 0\ncpu1 200 0 0 100 0 0 0 0\ncpu2 0 0 0 400 0 0 0 0\ncpu3 0 0 0 400 0 0 0 0\n",
+        );
+        let reserved_idle = compute_reserved_cores_idle_percent(&before, &after, &[2, 3])
+            .expect("reserved cores idle");
+        assert!((reserved_idle - 100.0).abs() < 1e-9);
+
+        let busy_idle =
+            compute_reserved_cores_idle_percent(&before, &after, &[0, 1]).expect("busy cores idle");
+        assert!(busy_idle.abs() < 1e-9);
+    }
+
+    #[test]
+    fn computes_per_device_disk_busy_delta_for_secondary_volume() {
+        // Primary disk sda has huge lifetime io_ms (500_000) and is idle.
+        // Secondary volume sdb has lower lifetime io_ms (1_000) and is 100% saturated over 50ms.
+        let before = parse_diskstats_io_ms(
+            "   8       0 sda 1 0 2 3 4 5 6 7 0 500000 500000\n   8      16 sdb 1 0 2 3 4 5 6 7 0 1000 1000\n   7       0 loop0 0 0 0 0 0 0 0 0 0 999999 999999\n",
+        );
+        let after = parse_diskstats_io_ms(
+            "   8       0 sda 1 0 2 3 4 5 6 7 0 500000 500000\n   8      16 sdb 1 0 2 3 4 5 6 7 0 1050 1050\n   7       0 loop0 0 0 0 0 0 0 0 0 0 999999 999999\n",
+        );
+        let busy = compute_disk_busy_percent(&before, &after, 50.0).expect("disk busy");
+        assert!(
+            (busy - 100.0).abs() < 1e-9,
+            "secondary disk saturation must not be masked by idle high-lifetime primary disk, got {busy}"
+        );
+    }
+
+    #[test]
+    fn parses_proc_pid_stat_cpu_ticks_with_parentheses_in_comm() {
+        let stat = "12345 (worker (1) helper) R 100 100 100 0 -1 4194304 10 0 0 0 42 17 5 3 20 0 1 0 999 1024 10\n";
+        assert_eq!(
+            parse_proc_pid_stat_cpu_ticks(stat),
+            Some(ProcPidCpuTicks {
+                utime: 42,
+                stime: 17,
+                cutime: 5,
+                cstime: 3,
+            })
+        );
     }
 }

@@ -1,6 +1,6 @@
 # Which of goodfetch-bench's top-level modules may import which (ADR 0126).
 [modules]
-backend = ["types"]
+backend = ["identity", "types"]
 gate = ["identity", "types"]
 identity = ["types"]
 lock = ["types"]

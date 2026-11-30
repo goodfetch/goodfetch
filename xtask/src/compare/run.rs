@@ -803,7 +803,7 @@ fn cell_names(options: &Options) -> Vec<String> {
         .collect()
 }
 
-fn declared(options: &Options) -> Declared {
+fn declared(options: &Options, profile_folder: &str) -> Declared {
     Declared {
         trials: options.trials,
         statistic: STATISTIC.to_owned(),
@@ -823,19 +823,41 @@ fn declared(options: &Options) -> Declared {
         scenarios: options.scenarios.clone(),
         cells: cell_names(options),
         command: options.command.clone(),
-        build_disclosure: build_disclosure(options),
+        build_disclosure: build_disclosure(profile_folder),
     }
 }
 
-/// Build and host optimization disclosure for this comparison run (#4149).
-fn build_disclosure(options: &Options) -> BuildDisclosure {
-    let release_linux = cfg!(all(target_os = "linux", target_arch = "x86_64"))
-        && options
-            .command
-            .split_whitespace()
-            .nth(2)
-            .is_some_and(|profile| profile == "release");
-    let (pgo, symbol_ordering) = if release_linux {
+/// Resolves PGO and symbol-ordering disclosure matching `ci/musl/cargo`
+/// (`GOODFETCH_PGO` = `off` / `generate=<dir>` / `use=<dir>` / unset).
+pub(super) fn resolve_pgo_disclosure(
+    is_linux_x86_64: bool,
+    profile_folder: &str,
+    goodfetch_pgo: Option<&str>,
+    has_order_file: impl Fn(&Path) -> bool,
+) -> (PgoStatus, OptimizationStatus) {
+    if !is_linux_x86_64 {
+        return (PgoStatus::Disabled, OptimizationStatus::Disabled);
+    }
+    let setting = goodfetch_pgo.unwrap_or("");
+    if setting == "off" || setting.starts_with("generate=") {
+        return (PgoStatus::Disabled, OptimizationStatus::Disabled);
+    }
+    if let Some(dir) = setting.strip_prefix("use=")
+        && !dir.is_empty()
+    {
+        let order = if has_order_file(Path::new(dir)) {
+            OptimizationStatus::Enabled
+        } else {
+            OptimizationStatus::Disabled
+        };
+        return (
+            PgoStatus::Enabled {
+                training_workloads: format!("custom PGO directory `{dir}`"),
+            },
+            order,
+        );
+    }
+    if setting.is_empty() && profile_folder == "release" {
         (
             PgoStatus::Enabled {
                 training_workloads: DEFAULT_PGO_TRAINING_WORKLOADS.to_owned(),
@@ -844,7 +866,18 @@ fn build_disclosure(options: &Options) -> BuildDisclosure {
         )
     } else {
         (PgoStatus::Disabled, OptimizationStatus::Disabled)
-    };
+    }
+}
+
+/// Build and host optimization disclosure for this comparison run (#4149).
+fn build_disclosure(profile_folder: &str) -> BuildDisclosure {
+    let goodfetch_pgo = std::env::var("GOODFETCH_PGO").ok();
+    let (pgo, symbol_ordering) = resolve_pgo_disclosure(
+        cfg!(all(target_os = "linux", target_arch = "x86_64")),
+        profile_folder,
+        goodfetch_pgo.as_deref(),
+        |dir| dir.join("order.txt").is_file(),
+    );
     BuildDisclosure {
         pgo,
         symbol_ordering,
@@ -1200,7 +1233,7 @@ pub(crate) fn run(
     let mut state = order_seed;
     preflown(executables, options)?;
     let mut comparison = Comparison {
-        declared: declared(options),
+        declared: declared(options, executables.profile_folder),
         machine,
         commit,
         order_seed,

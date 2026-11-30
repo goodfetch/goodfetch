@@ -33,8 +33,9 @@
 //!   included (ADR 0081).
 //!
 //! Beside them, a rule the manifests cannot hold: outside `crates/foxhound/`,
-//! only `goodfetch-protocol` and `xtask` name the protocol's `foxhound`
-//! module in their source (ADR 0099, [`crate::foxhound_module`]).
+//! only `goodfetch-protocol`, `xtask`, and `goodfetch-bench` name the
+//! protocol's `foxhound` module in their source (ADRs 0087, 0099,
+//! [`crate::foxhound_module`]).
 //!
 //! `goodfetch-workspace-hack` (build side, in `[dependencies]`) and
 //! `goodfetch-dev-workspace-hack` (code side, in `[dev-dependencies]` only,

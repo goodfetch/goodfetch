@@ -18,7 +18,7 @@ pub use gate::{
     DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,
     evaluate_mid_block_breach, evaluate_probe, plan_disjoint_cores, validate_capabilities,
 };
-pub use identity::HostIdentity;
+pub use identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
 pub use lock::{HostLockGuard, HostLockManager};
 #[cfg(target_os = "linux")]
 pub use platform::linux::LinuxHostBackend;

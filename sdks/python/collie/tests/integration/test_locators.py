@@ -13,6 +13,7 @@
 
 import re
 from collections.abc import Mapping
+from datetime import timedelta
 from typing import Any, cast
 
 import anyio.to_thread
@@ -282,6 +283,21 @@ class TestLocatorsOnProvingGround:
 
         await page.close()
         await run.finish()
+
+        # 7. Waiting action on 2 matches under a short `timeout.action` raises
+        # `target_not_unique` (replacing `deadline_exceeded`), naming
+        # `timeout.action` in `limit` with `elapsed > 0`.
+        short_run = await collie.start(
+            settings={"timeout": {"action": timedelta(milliseconds=400)}}
+        )
+        short_page = await short_run.new_page()
+        await short_page.goto(search_url)
+        ambiguous_deadline = await failure(
+            _wrap(way, short_page.locator("select")).click()
+        )
+        await short_page.close()
+        await short_run.finish()
+
         await collie.close()
 
         answer = await anyio.to_thread.run_sync(
@@ -305,8 +321,30 @@ class TestLocatorsOnProvingGround:
             assert isinstance(ambiguous, TargetNotUniqueError)
             assert ambiguous.typed_details is not None
             assert len(ambiguous.typed_details.matches) == 2
-            assert "nth(0)" in ambiguous.typed_details.matches[0].locator
-            assert "nth(1)" in ambiguous.typed_details.matches[1].locator
+            assert (
+                ambiguous.typed_details.matches[0].locator
+                == 'page.locator("select").nth(0)'
+            )
+            assert (
+                ambiguous.typed_details.matches[1].locator
+                == 'page.locator("select").nth(1)'
+            )
+
+            assert isinstance(ambiguous_deadline, TargetNotUniqueError)
+            assert ambiguous_deadline.typed_details is not None
+            assert len(ambiguous_deadline.typed_details.matches) == 2
+            assert (
+                ambiguous_deadline.typed_details.matches[0].locator
+                == 'page.locator("select").nth(0)'
+            )
+            assert (
+                ambiguous_deadline.typed_details.matches[1].locator
+                == 'page.locator("select").nth(1)'
+            )
+            assert ambiguous_deadline.limit is not None
+            assert ambiguous_deadline.limit.key == "timeout.action"
+            assert ambiguous_deadline.limit.value == 400
+            assert ambiguous_deadline.typed_details.elapsed > 0
         with client_case.check("target_unsupported carries action, accepts, and found"):
             assert isinstance(wrong_kind, TargetUnsupportedError)
             assert wrong_kind.typed_details is not None

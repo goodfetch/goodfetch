@@ -9,6 +9,9 @@
 //!   `force(true)` marks a call unguarded and succeeds on a disabled target,
 //!   and `text=` / `:has-text()` fail `selector_invalid` naming the method.
 
+use std::time::Duration;
+
+use goodfetch_collie::settings::{Settings, timeout};
 use goodfetch_collie::{AriaRole, ByRole, Collie, Error, ErrorCode, TextMatch, blocking};
 use goodfetch_conformance::{ClientCaseRun, RustMode};
 use goodfetch_protocol::page::{
@@ -55,6 +58,7 @@ struct DependentFormOutcome {
     absent_count: u64,
     absent_all_len: usize,
     ambiguous: Error,
+    ambiguous_deadline: Error,
     wrong_kind: Error,
     text_engine: Error,
     has_text_pseudo: Error,
@@ -103,6 +107,21 @@ async fn run_dependent_form_case(env: &TestEnv, search_url: &str) -> DependentFo
 
     page.close().await.unwrap();
     run.finish().await.unwrap();
+
+    // 7. Waiting action on 2 matches under a short `timeout.action` raises
+    // `target_not_unique` (replacing `deadline_exceeded`), naming `timeout.action`
+    // in `limit` with `elapsed > 0`.
+    let short_run = collie
+        .start()
+        .settings(Settings::new().set(timeout::ACTION, Duration::from_millis(400)))
+        .await
+        .unwrap();
+    let short_page = short_run.new_page().await.unwrap();
+    short_page.goto(search_url).await.unwrap();
+    let ambiguous_deadline = failure(short_page.locator("select").click().await);
+    short_page.close().await.unwrap();
+    short_run.finish().await.unwrap();
+
     collie.close().await.unwrap();
 
     DependentFormOutcome {
@@ -113,6 +132,7 @@ async fn run_dependent_form_case(env: &TestEnv, search_url: &str) -> DependentFo
         absent_count,
         absent_all_len: absent_all.len(),
         ambiguous,
+        ambiguous_deadline,
         wrong_kind,
         text_engine,
         has_text_pseudo,
@@ -218,13 +238,42 @@ fn locators_dependent_form_and_actionability_linked() {
         assert_eq!((out.absent_count, out.absent_all_len), (0, 0));
     });
     case.check(
-        "target_not_unique lists both matches in Rust spelling",
+        "target_not_unique lists both matches in Rust spelling (immediate and waiting deadline)",
         || {
             assert_eq!(out.ambiguous.code(), ErrorCode::TARGET_NOT_UNIQUE);
             let details: TargetNotUniqueDetails = out.ambiguous.details().unwrap();
             assert_eq!(details.matches.len(), 2);
-            assert!(details.matches[0].locator.contains("nth(0)"));
-            assert!(details.matches[1].locator.contains("nth(1)"));
+            assert_eq!(
+                details.matches[0].locator,
+                "page.locator(\"select\").nth(0)"
+            );
+            assert_eq!(
+                details.matches[1].locator,
+                "page.locator(\"select\").nth(1)"
+            );
+
+            assert_eq!(out.ambiguous_deadline.code(), ErrorCode::TARGET_NOT_UNIQUE);
+            let deadline: TargetNotUniqueDetails = out.ambiguous_deadline.details().unwrap();
+            assert_eq!(deadline.matches.len(), 2);
+            assert_eq!(
+                deadline.matches[0].locator,
+                "page.locator(\"select\").nth(0)"
+            );
+            assert_eq!(
+                deadline.matches[1].locator,
+                "page.locator(\"select\").nth(1)"
+            );
+            let limit = deadline
+                .limit
+                .as_ref()
+                .expect("waiting action target_not_unique carries timeout.action limit");
+            assert_eq!(limit.key, "timeout.action");
+            assert_eq!(limit.value, serde_json::json!(400));
+            assert!(
+                deadline.elapsed > 0,
+                "waiting action elapsed should be > 0, got {}",
+                deadline.elapsed
+            );
         },
     );
     case.check(

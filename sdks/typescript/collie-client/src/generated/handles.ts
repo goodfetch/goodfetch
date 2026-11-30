@@ -1148,9 +1148,9 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async setChecked(options: { readonly checked: types.SetCheckedParams["checked"]; readonly force?: types.SetCheckedParams["force"] | undefined; readonly signal?: AbortSignal | undefined }): Promise<types.Acted> {
+  async setChecked(checked: boolean, options: { readonly force?: types.SetCheckedParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.set_checked");
-    return this.#host.call("locator.set_checked", defined({ locator: this.#host.id, checked: options.checked, force: options.force }), { signal: options.signal });
+    return this.#host.call("locator.set_checked", defined({ locator: this.#host.id, checked, force: options.force }), { signal: options.signal });
   }
 
   /**

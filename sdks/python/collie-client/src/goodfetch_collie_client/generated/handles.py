@@ -1092,7 +1092,7 @@ class AsyncLocator(AsyncHandle):
             params.force = force
         return result_of(models.Acted, await self._host.call("locator.select_text", params))
 
-    async def set_checked(self, *, checked: bool, force: bool | None | NotGiven = not_given) -> models.Acted:
+    async def set_checked(self, checked: bool, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
@@ -2364,7 +2364,7 @@ class Locator(Handle):
             params.force = force
         return result_of(models.Acted, self._host.call("locator.select_text", params))
 
-    def set_checked(self, *, checked: bool, force: bool | None | NotGiven = not_given) -> models.Acted:
+    def set_checked(self, checked: bool, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).

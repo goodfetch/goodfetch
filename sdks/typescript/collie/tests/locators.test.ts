@@ -256,6 +256,16 @@ describe("Locators dependent form and actionability on Proving ground", () => {
       await page.close();
       await run.finish();
 
+      // 7. Waiting action on 2 matches under a short `timeout.action` raises
+      // `target_not_unique` (replacing `deadline_exceeded`), naming `timeout.action`
+      // in `limit` with `elapsed > 0`.
+      const shortRun = await collie.start({ settings: { timeout: { action: 400 } } });
+      const shortPage = await shortRun.newPage();
+      await shortPage.goto(searchUrl);
+      const ambiguousDeadline = await goodfetchFailure(shortPage.locator("select").click());
+      await shortPage.close();
+      await shortRun.finish();
+
       const answer = await judgeTask(provingGround, { task: "quotes/1", records });
       clientCase.oracleAnswer(answer);
 
@@ -273,15 +283,29 @@ describe("Locators dependent form and actionability on Proving ground", () => {
           0,
         ]);
       });
-      await clientCase.check("target_not_unique lists both matches in TypeScript spelling", () => {
-        if (!(ambiguous instanceof TargetNotUniqueError)) {
-          throw new Error(`expected TargetNotUniqueError, got ${String(ambiguous)}`);
-        }
-        const details = ambiguous.typedDetails;
-        expect(details?.matches).toHaveLength(2);
-        expect(details?.matches[0]?.locator).toContain("nth(0)");
-        expect(details?.matches[1]?.locator).toContain("nth(1)");
-      });
+      await clientCase.check(
+        "target_not_unique lists both matches in TypeScript spelling (immediate and waiting deadline)",
+        () => {
+          if (!(ambiguous instanceof TargetNotUniqueError)) {
+            throw new Error(`expected TargetNotUniqueError, got ${String(ambiguous)}`);
+          }
+          const details = ambiguous.typedDetails;
+          expect(details?.matches).toHaveLength(2);
+          expect(details?.matches[0]?.locator).toBe("page.locator('select').nth(0)");
+          expect(details?.matches[1]?.locator).toBe("page.locator('select').nth(1)");
+
+          if (!(ambiguousDeadline instanceof TargetNotUniqueError)) {
+            throw new Error(`expected TargetNotUniqueError, got ${String(ambiguousDeadline)}`);
+          }
+          const deadline = ambiguousDeadline.typedDetails;
+          expect(deadline?.matches).toHaveLength(2);
+          expect(deadline?.matches[0]?.locator).toBe("page.locator('select').nth(0)");
+          expect(deadline?.matches[1]?.locator).toBe("page.locator('select').nth(1)");
+          expect(ambiguousDeadline.limit?.key).toBe("timeout.action");
+          expect(ambiguousDeadline.limit?.value).toBe(400);
+          expect(deadline?.elapsed).toBeGreaterThan(0);
+        },
+      );
       await clientCase.check("target_unsupported carries action, accepts, and found", () => {
         if (!(wrongKind instanceof TargetUnsupportedError)) {
           throw new Error(`expected TargetUnsupportedError, got ${String(wrongKind)}`);

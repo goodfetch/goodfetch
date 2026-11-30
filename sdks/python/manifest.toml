@@ -4892,6 +4892,15 @@ form = "type"
 
 [[member]]
 package = "goodfetch_collie_client.locator"
+receiver = "SecretPlaceholder"
+member = "name"
+entry = "none"
+reason = "The placeholder's name, matching a `secrets.<name>` binding (ADR 0092)."
+words = ["name"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie_client.locator"
 receiver = "(module)"
 member = "secret"
 entry = "none"

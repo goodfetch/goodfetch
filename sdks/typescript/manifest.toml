@@ -4583,7 +4583,7 @@ receiver = "(module)"
 member = "Permission"
 entry = "none"
 reason = "Browser permissions accepted by `browser.permissions`, derived from generated `Settings` (ADRs 0083, 0085)."
-only = "TypeScript derives `Permission` from generated `Settings`; Python generates `Permission` in `generated/handles.py` and Rust re-exports protocol `BrowserPermission`."
+only = "TypeScript derives `Permission` from generated `Settings`; Python generates `Permission` in `generated/handles.py` and Rust re-exports catalog-generated `Permission`."
 words = ["permission"]
 form = "type"
 
@@ -4612,7 +4612,6 @@ receiver = "SecretPlaceholder"
 member = "name"
 entry = "none"
 reason = "The placeholder's name, matching a `secrets.<name>` binding (ADR 0092)."
-only = "Python exposes `name` as a frozen dataclass field; Rust and TypeScript expose it as a member."
 words = ["name"]
 form = "read"
 
@@ -4624,6 +4623,16 @@ entry = "none"
 reason = "Shows only the placeholder's name, never a Secret value (ADR 0092)."
 only = "TypeScript string conversion method; Python defines `__repr__` and Rust implements `Debug`."
 words = ["to", "string"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "SecretPlaceholder"
+member = "toJSON"
+entry = "none"
+reason = "Refuses JSON serialization so a placeholder cannot cross into arbitrary JSON positions (ADR 0092)."
+only = "TypeScript JSON serialization hook; Rust omits `serde::Serialize` and Python uses a non-dataclass frozen `__slots__` class."
+words = ["to", "json"]
 form = "read"
 
 [[member]]

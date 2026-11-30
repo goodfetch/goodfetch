@@ -61,7 +61,7 @@ pub(super) fn page_members(twin: Twin) -> String {
         ),
         (
             "get_by_test_id",
-            "test_id: impl Into<crate::TextMatch>",
+            "test_id: impl Into<crate::TextPattern>",
             "test_id",
             "Matches elements whose configured `locator.test_id_attribute` (`data-testid` by default) matches `test_id` (ADR 0085). Built without a call (ADR 0099).",
             "crate::locator::page_by(self.host.id().clone(), crate::locator::by_test_id(test_id.into()))",
@@ -147,7 +147,7 @@ pub(super) fn locator_members(twin: Twin, locator_doc: &str) -> String {
         ),
         (
             "get_by_test_id",
-            "test_id: impl Into<crate::TextMatch>",
+            "test_id: impl Into<crate::TextPattern>",
             "test_id",
             "Matches descendant elements whose configured `locator.test_id_attribute` matches `test_id` (ADR 0085). Built without a call (ADR 0099).",
             "crate::locator::child_by(self.host.id(), crate::locator::by_test_id(test_id.into()))",
@@ -268,108 +268,88 @@ fn locator_composition_members(out: &mut String, twin: Twin) {
     let _ = write!(out, "\n{}{all_method}", indent(&comment(all_doc)));
 }
 
-/// Overrides ergonomic parameter types on generated `Locator` operations
-/// (`drag_to`, `fill`, `press_sequentially`, `select_option`) when the
-/// catalog has composed locators.
-pub(super) fn override_member(member: &MemberModel, twin: Twin) -> Option<String> {
+/// Whether a composed-locator override absorbs `param` into the method's own
+/// positional argument, so no builder setter should be emitted on `Call<T, Params>`.
+pub(super) fn skips_setter(operation: &str, param: &str) -> bool {
+    matches!(
+        (operation, param),
+        ("locator.fill" | "locator.press_sequentially", "secret")
+            | ("locator.set_checked", "checked")
+    )
+}
+
+fn emit_override(
+    member: &MemberModel,
+    twin: Twin,
+    signature: &str,
+    async_body: &str,
+    blocking_call: &str,
+) -> String {
     let mut out = String::new();
-    match member.method.as_str() {
-        "locator.drag_to" => {
-            let _ = write!(out, "\n{}", indent(&member.doc));
-            let _ = writeln!(
-                out,
-                "    pub fn drag_to(&self, target: impl Into<::goodfetch_protocol::page::Locator>) -> {} {{",
-                member.returns(twin)
+    let _ = write!(out, "\n{}", indent(&member.doc));
+    if let Some(deprecated) = &member.deprecated {
+        let _ = write!(out, "    {deprecated}");
+        if matches!(twin, Twin::Blocking) {
+            out.push_str(
+                "    #[expect(deprecated, reason = \"the twin of a deprecated member calls it\")]\n",
             );
-            match twin {
-                Twin::Async => {
-                    if let Some(warning) = &member.warning {
-                        let _ = writeln!(out, "        {warning}");
-                    }
-                    out.push_str(
-                        "        self.host.call(\n            \"locator.drag_to\",\n            ::goodfetch_protocol::page::actions::DragToParams {\n                locator: self.host.id().clone(),\n                target: target.into(),\n                force: None,\n            },\n        )\n    }\n",
-                    );
-                }
-                Twin::Blocking => {
-                    out.push_str(
-                        "        crate::blocking::Call::new(self.inner.drag_to(target), self.inner.host.runtime())\n    }\n",
-                    );
-                }
-            }
-            Some(out)
         }
-        "locator.fill" => {
-            let _ = write!(out, "\n{}", indent(&member.doc));
-            let _ = writeln!(
-                out,
-                "    pub fn fill(&self, value: impl Into<crate::TextInput>) -> {} {{",
-                member.returns(twin)
-            );
-            match twin {
-                Twin::Async => {
-                    if let Some(warning) = &member.warning {
-                        let _ = writeln!(out, "        {warning}");
-                    }
-                    out.push_str(
-                        "        let (value, secret) = value.into().into_wire();\n        self.host.call(\n            \"locator.fill\",\n            ::goodfetch_protocol::page::FillParams {\n                locator: self.host.id().clone(),\n                value,\n                secret,\n                force: None,\n            },\n        )\n    }\n",
-                    );
-                }
-                Twin::Blocking => {
-                    out.push_str(
-                        "        crate::blocking::Call::new(self.inner.fill(value), self.inner.host.runtime())\n    }\n",
-                    );
-                }
-            }
-            Some(out)
-        }
-        "locator.press_sequentially" => {
-            let _ = write!(out, "\n{}", indent(&member.doc));
-            let _ = writeln!(
-                out,
-                "    pub fn press_sequentially(&self, text: impl Into<crate::TextInput>) -> {} {{",
-                member.returns(twin)
-            );
-            match twin {
-                Twin::Async => {
-                    if let Some(warning) = &member.warning {
-                        let _ = writeln!(out, "        {warning}");
-                    }
-                    out.push_str(
-                        "        let (text, secret) = text.into().into_wire();\n        self.host.call(\n            \"locator.press_sequentially\",\n            ::goodfetch_protocol::page::actions::PressSequentiallyParams {\n                locator: self.host.id().clone(),\n                text,\n                secret,\n                delay: None,\n                force: None,\n            },\n        )\n    }\n",
-                    );
-                }
-                Twin::Blocking => {
-                    out.push_str(
-                        "        crate::blocking::Call::new(self.inner.press_sequentially(text), self.inner.host.runtime())\n    }\n",
-                    );
-                }
-            }
-            Some(out)
-        }
-        "locator.select_option" => {
-            let _ = write!(out, "\n{}", indent(&member.doc));
-            let _ = writeln!(
-                out,
-                "    pub fn select_option(&self, values: impl Into<crate::SelectOptions>) -> {} {{",
-                member.returns(twin)
-            );
-            match twin {
-                Twin::Async => {
-                    if let Some(warning) = &member.warning {
-                        let _ = writeln!(out, "        {warning}");
-                    }
-                    out.push_str(
-                        "        let call: crate::Call<\n            ::goodfetch_protocol::page::actions::SelectedOptions,\n            ::goodfetch_protocol::page::actions::SelectOptionParams,\n        > = self.host.call(\n            \"locator.select_option\",\n            ::goodfetch_protocol::page::actions::SelectOptionParams {\n                locator: self.host.id().clone(),\n                values: values.into().into_vec(),\n                force: None,\n            },\n        );\n        call.map(|result| result.values)\n    }\n",
-                    );
-                }
-                Twin::Blocking => {
-                    out.push_str(
-                        "        crate::blocking::Call::new(self.inner.select_option(values), self.inner.host.runtime())\n    }\n",
-                    );
-                }
-            }
-            Some(out)
-        }
-        _ => None,
     }
+    let _ = writeln!(out, "    pub fn {signature} -> {} {{", member.returns(twin));
+    match twin {
+        Twin::Async => {
+            if let Some(warning) = &member.warning {
+                let _ = writeln!(out, "        {warning}");
+            }
+            out.push_str(async_body);
+        }
+        Twin::Blocking => {
+            let _ = writeln!(
+                out,
+                "        crate::blocking::Call::new(self.inner.{blocking_call}, self.inner.host.runtime())\n    }}"
+            );
+        }
+    }
+    out
+}
+
+/// Overrides ergonomic parameter types on generated `Locator` operations
+/// (`drag_to`, `fill`, `press_sequentially`, `select_option`, `set_checked`)
+/// when the catalog has composed locators.
+pub(super) fn override_member(member: &MemberModel, twin: Twin) -> Option<String> {
+    let (signature, async_body, blocking_call) = match member.method.as_str() {
+        "locator.drag_to" => (
+            "drag_to(&self, target: impl Into<::goodfetch_protocol::page::Locator>)",
+            "        self.host.call(\n            \"locator.drag_to\",\n            ::goodfetch_protocol::page::actions::DragToParams {\n                locator: self.host.id().clone(),\n                target: target.into(),\n                force: None,\n            },\n        )\n    }\n",
+            "drag_to(target)",
+        ),
+        "locator.fill" => (
+            "fill(&self, value: impl Into<crate::TextInput>)",
+            "        let (value, secret) = value.into().into_wire();\n        self.host.call(\n            \"locator.fill\",\n            ::goodfetch_protocol::page::FillParams {\n                locator: self.host.id().clone(),\n                value,\n                secret,\n                force: None,\n            },\n        )\n    }\n",
+            "fill(value)",
+        ),
+        "locator.press_sequentially" => (
+            "press_sequentially(&self, text: impl Into<crate::TextInput>)",
+            "        let (text, secret) = text.into().into_wire();\n        self.host.call(\n            \"locator.press_sequentially\",\n            ::goodfetch_protocol::page::actions::PressSequentiallyParams {\n                locator: self.host.id().clone(),\n                text,\n                secret,\n                delay: None,\n                force: None,\n            },\n        )\n    }\n",
+            "press_sequentially(text)",
+        ),
+        "locator.select_option" => (
+            "select_option(&self, values: impl Into<crate::SelectOptions>)",
+            "        let call: crate::Call<\n            ::goodfetch_protocol::page::actions::SelectedOptions,\n            ::goodfetch_protocol::page::actions::SelectOptionParams,\n        > = self.host.call(\n            \"locator.select_option\",\n            ::goodfetch_protocol::page::actions::SelectOptionParams {\n                locator: self.host.id().clone(),\n                values: values.into().into_vec(),\n                force: None,\n            },\n        );\n        call.map(|result| result.values)\n    }\n",
+            "select_option(values)",
+        ),
+        "locator.set_checked" => (
+            "set_checked(&self, checked: bool)",
+            "        self.host.call(\n            \"locator.set_checked\",\n            ::goodfetch_protocol::page::actions::SetCheckedParams {\n                locator: self.host.id().clone(),\n                checked,\n                force: None,\n            },\n        )\n    }\n",
+            "set_checked(checked)",
+        ),
+        _ => return None,
+    };
+    Some(emit_override(
+        member,
+        twin,
+        signature,
+        async_body,
+        blocking_call,
+    ))
 }

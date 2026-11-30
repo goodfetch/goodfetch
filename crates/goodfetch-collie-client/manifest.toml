@@ -4216,6 +4216,36 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "(crate)"
+member = "TextPattern"
+entry = "none"
+reason = "Text or engine-evaluated regular expression matched where no `exact` flag exists on the wire (`Filter`, `get_by_test_id`, `ByRole::name`) (ADRs 0081, 0085)."
+only = "Rust splits `TextPattern` from `TextMatch` so positions without an `exact` wire field reject `TextMatch::exact` at compile time; TypeScript and Python pass `exact` as an option."
+words = ["text", "pattern"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "TextPattern"
+member = "regex"
+entry = "none"
+reason = "Matches against a regular expression evaluated in the engine (ADRs 0081, 0085)."
+only = "Rust builds regex `TextPattern` values with constructors; TypeScript and Python accept RegExp / re.Pattern directly."
+words = ["regex"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "TextPattern"
+member = "regex_with_flags"
+entry = "none"
+reason = "Matches against a regular expression with flags evaluated in the engine (ADRs 0081, 0085)."
+only = "Rust builds regex `TextPattern` values with constructors; TypeScript and Python carry flags on RegExp / re.Pattern."
+words = ["regex", "with", "flags"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
 member = "TextMatch"
 entry = "none"
 reason = "Text matched by a locator constructor or declarative filter: substring, exact, or engine-evaluated regular expression (ADRs 0081, 0085)."
@@ -4457,7 +4487,6 @@ receiver = "SecretPlaceholder"
 member = "name"
 entry = "none"
 reason = "The placeholder's name, matching a `secrets.<name>` binding (ADR 0092)."
-only = "Python exposes `name` as a frozen dataclass field; Rust and TypeScript expose it as a member."
 words = ["name"]
 form = "read"
 

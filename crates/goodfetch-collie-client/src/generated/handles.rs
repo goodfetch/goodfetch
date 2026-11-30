@@ -1615,7 +1615,7 @@ impl Page {
 
     /// Matches elements whose configured `locator.test_id_attribute` (`data-testid` by default) matches `test_id` (ADR 0085). Built without a call (ADR 0099).
     #[must_use]
-    pub fn get_by_test_id(&self, test_id: impl Into<crate::TextMatch>) -> Locator {
+    pub fn get_by_test_id(&self, test_id: impl Into<crate::TextPattern>) -> Locator {
         Locator {
             host: self.host.child(crate::locator::page_by(
                 self.host.id().clone(),
@@ -2161,6 +2161,7 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn set_checked(
         &self,
+        checked: bool,
     ) -> crate::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::actions::SetCheckedParams,
@@ -2170,7 +2171,7 @@ impl Locator {
             "locator.set_checked",
             ::goodfetch_protocol::page::actions::SetCheckedParams {
                 locator: self.host.id().clone(),
-                checked: false,
+                checked,
                 force: None,
             },
         )
@@ -2420,7 +2421,7 @@ impl Locator {
 
     /// Matches descendant elements whose configured `locator.test_id_attribute` matches `test_id` (ADR 0085). Built without a call (ADR 0099).
     #[must_use]
-    pub fn get_by_test_id(&self, test_id: impl Into<crate::TextMatch>) -> Locator {
+    pub fn get_by_test_id(&self, test_id: impl Into<crate::TextPattern>) -> Locator {
         Locator {
             host: self.host.child(crate::locator::child_by(
                 self.host.id(),
@@ -2703,12 +2704,6 @@ impl<T> crate::Call<T, ::goodfetch_protocol::page::FillParams> {
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
-    /// A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
-    /// resolved at the moment of use only when the target field's frame is on
-    /// the placeholder's bound domains and no other code may read the browser.
-    pub fn secret(self, secret: impl Into<String>) -> Self {
-        self.edit(move |request| request.secret = Some(secret.into()))
-    }
 }
 
 impl<T> crate::Call<T, ::goodfetch_protocol::page::GotoParams> {
@@ -2796,12 +2791,6 @@ impl<T> crate::Call<T, ::goodfetch_protocol::page::actions::PressSequentiallyPar
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
-    /// A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
-    /// resolved at the moment of use only when the target field's frame is on
-    /// the placeholder's bound domains and no other code may read the browser.
-    pub fn secret(self, secret: impl Into<String>) -> Self {
-        self.edit(move |request| request.secret = Some(secret.into()))
-    }
 }
 
 impl<T> crate::Call<T, ::goodfetch_protocol::page::actions::SelectOptionParams> {
@@ -2814,10 +2803,6 @@ impl<T> crate::Call<T, ::goodfetch_protocol::page::actions::SelectOptionParams> 
 }
 
 impl<T> crate::Call<T, ::goodfetch_protocol::page::actions::SetCheckedParams> {
-    /// Whether the control should end checked (`true`) or unchecked (`false`).
-    pub fn checked(self, checked: bool) -> Self {
-        self.edit(move |request| request.checked = checked)
-    }
     /// Whether to skip actionability checks and interception replay while
     /// keeping uniqueness, marking the action unguarded in Provenance
     /// (ADRs 0023 and 0085); absent falls back to `action.force`.

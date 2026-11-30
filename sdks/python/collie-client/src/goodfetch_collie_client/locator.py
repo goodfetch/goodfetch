@@ -8,7 +8,6 @@ wait runs (ADRs 0081, 0085 and 0092). TypeScript's `locator.ts` is its twin.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from goodfetch_collie_client.generated import models
@@ -39,21 +38,49 @@ SelectOptionValue: TypeAlias = str | models.SelectOption
 """One `<option>` matcher passed to `locator.select_option` (ADR 0085)."""
 
 
-@dataclass(frozen=True)
 class SecretPlaceholder:
     """A named Secret placeholder accepted only by Secret-taking positions (ADR 0092).
 
     Construct with `secret("name")`. Passed to `locator.fill` and
     `locator.press_sequentially`; holds only the placeholder's name, never a
-    Secret value.
+    Secret value. Intentionally a plain frozen `__slots__` class (not a
+    dataclass) so `json.dumps` and Pydantic's `model_dump(mode="json")` refuse
+    to serialize it into arbitrary JSON positions.
     """
 
-    name: str
-    """The placeholder's name, matching a `secrets.<name>` binding."""
+    __slots__ = ("_name",)
+    _name: str
+
+    def __init__(self, name: str) -> None:
+        """Stores the placeholder's name without resolving any Secret value."""
+        object.__setattr__(self, "_name", name)
+
+    @property
+    def name(self) -> str:
+        """The placeholder's name, matching a `secrets.<name>` binding."""
+        return self._name
+
+    def __setattr__(self, attr: str, value: object) -> None:
+        """Refuses attribute assignment so placeholders stay immutable."""
+        raise AttributeError("SecretPlaceholder is immutable")
+
+    def __delattr__(self, attr: str) -> None:
+        """Refuses attribute deletion so placeholders stay immutable."""
+        raise AttributeError("SecretPlaceholder is immutable")
+
+    def __eq__(self, other: object) -> bool:
+        """Compares two placeholders by name."""
+        if not isinstance(other, SecretPlaceholder):
+            return NotImplemented
+        return self._name == other._name
+
+    def __hash__(self) -> int:
+        """Hashes the placeholder by type and name."""
+        return hash((SecretPlaceholder, self._name))
 
     def __repr__(self) -> str:
         """Never shows a Secret value; shows only the placeholder name."""
-        return f"SecretPlaceholder({self.name!r})"
+        return f"SecretPlaceholder({self._name!r})"
 
 
 def secret(name: str) -> SecretPlaceholder:
@@ -73,7 +100,12 @@ either a literal string or a `SecretPlaceholder` (ADRs 0085 and 0092).
 
 
 def _regex_flags(flags: int) -> str | None:
-    """Maps Python `re` flag bits to the wire `LocatorRegex` flags (`i`, `m`, `s`)."""
+    """Maps Python `re` flag bits to wire `LocatorRegex` flags (`i`, `m`, `s`).
+
+    Forwards unsupported flag bits (`re.VERBOSE` -> `x`, `re.ASCII` -> `a`,
+    `re.LOCALE` -> `L`, others -> `?`) so the engine's `validate_regex` fails
+    loudly instead of silently weakening the pattern.
+    """
     mapped: list[str] = []
     if flags & re.IGNORECASE:
         mapped.append("i")
@@ -81,6 +113,15 @@ def _regex_flags(flags: int) -> str | None:
         mapped.append("m")
     if flags & re.DOTALL:
         mapped.append("s")
+    extra = flags & ~(re.IGNORECASE | re.MULTILINE | re.DOTALL | re.UNICODE)
+    if extra & re.VERBOSE:
+        mapped.append("x")
+    if extra & re.ASCII:
+        mapped.append("a")
+    if extra & re.LOCALE:
+        mapped.append("L")
+    if extra & ~(re.VERBOSE | re.ASCII | re.LOCALE):
+        mapped.append("?")
     return "".join(mapped) if mapped else None
 
 
@@ -124,18 +165,18 @@ def _filter_step(
         and visible is None
     ):
         return None
-    step = models.LocatorStep1(kind="filter")
+    payload: dict[str, object] = {"kind": "filter"}
     if has_text is not None:
-        step.has_text = text_match_on_wire(has_text)
+        payload["has_text"] = text_match_on_wire(has_text)
     if has_not_text is not None:
-        step.has_not_text = text_match_on_wire(has_not_text)
+        payload["has_not_text"] = text_match_on_wire(has_not_text)
     if has is not None:
-        step.has = _query_of(wire_of(has))
+        payload["has"] = _query_of(wire_of(has))
     if has_not is not None:
-        step.has_not = _query_of(wire_of(has_not))
+        payload["has_not"] = _query_of(wire_of(has_not))
     if visible is not None:
-        step.visible = visible
-    return models.LocatorStep(step)
+        payload["visible"] = visible
+    return models.LocatorStep.model_validate(payload)
 
 
 def _append_step(parent: models.Locator, step: models.LocatorStep) -> models.Locator:
@@ -194,10 +235,8 @@ def locator_child(
     """Builds a nested CSS/XPath `Locator` scoped under `parent`."""
     nested = _append_step(
         parent,
-        models.LocatorStep(
-            models.LocatorStep7(
-                kind="locator", locator=models.LocatorQuery(selector=selector)
-            )
+        models.LocatorStep.model_validate(
+            {"kind": "locator", "locator": models.LocatorQuery(selector=selector)}
         ),
     )
     step = _filter_step(
@@ -215,8 +254,8 @@ def locator_by_child(parent: models.Locator, by: models.LocatorBy) -> models.Loc
     """Builds a nested semantic `get_by_*` `Locator` scoped under `parent`."""
     return _append_step(
         parent,
-        models.LocatorStep(
-            models.LocatorStep7(kind="locator", locator=models.LocatorQuery(by=by))
+        models.LocatorStep.model_validate(
+            {"kind": "locator", "locator": models.LocatorQuery(by=by)}
         ),
     )
 
@@ -258,27 +297,24 @@ def locator_combine(
 ) -> models.Locator:
     """Appends an `and` or `or` step combining `parent` with `other`."""
     query = _query_of(wire_of(other))
-    if kind == "and":
-        step = models.LocatorStep(models.LocatorStep2(kind="and", locator=query))
-    else:
-        step = models.LocatorStep(models.LocatorStep3(kind="or", locator=query))
+    step = models.LocatorStep.model_validate({"kind": kind, "locator": query})
     return _append_step(parent, step)
 
 
 def locator_first(parent: models.Locator) -> models.Locator:
     """Appends `first` onto `parent`."""
-    return _append_step(parent, models.LocatorStep(models.LocatorStep4(kind="first")))
+    return _append_step(parent, models.LocatorStep.model_validate({"kind": "first"}))
 
 
 def locator_last(parent: models.Locator) -> models.Locator:
     """Appends `last` onto `parent`."""
-    return _append_step(parent, models.LocatorStep(models.LocatorStep5(kind="last")))
+    return _append_step(parent, models.LocatorStep.model_validate({"kind": "last"}))
 
 
 def locator_nth(parent: models.Locator, index: int) -> models.Locator:
     """Appends `nth` onto `parent`."""
     return _append_step(
-        parent, models.LocatorStep(models.LocatorStep6(kind="nth", index=index))
+        parent, models.LocatorStep.model_validate({"kind": "nth", "index": index})
     )
 
 
@@ -296,26 +332,26 @@ def by_role(
     selected: bool | None = None,
 ) -> models.LocatorBy:
     """Builds a `LocatorBy` for `get_by_role`."""
-    item = models.LocatorBy1(kind="role", role=models.AriaRole(role))
+    payload: dict[str, object] = {"kind": "role", "role": models.AriaRole(role)}
     if name is not None:
-        item.name = text_match_on_wire(name)
+        payload["name"] = text_match_on_wire(name)
     if exact is not None:
-        item.exact = exact
+        payload["exact"] = exact
     if checked is not None:
-        item.checked = checked
+        payload["checked"] = checked
     if disabled is not None:
-        item.disabled = disabled
+        payload["disabled"] = disabled
     if expanded is not None:
-        item.expanded = expanded
+        payload["expanded"] = expanded
     if include_hidden is not None:
-        item.include_hidden = include_hidden
+        payload["include_hidden"] = include_hidden
     if level is not None:
-        item.level = level
+        payload["level"] = level
     if pressed is not None:
-        item.pressed = pressed
+        payload["pressed"] = pressed
     if selected is not None:
-        item.selected = selected
-    return models.LocatorBy(item)
+        payload["selected"] = selected
+    return models.LocatorBy.model_validate(payload)
 
 
 def by_text(
@@ -325,37 +361,16 @@ def by_text(
     exact: bool | None = None,
 ) -> models.LocatorBy:
     """Builds a `LocatorBy` for `get_by_text`, `get_by_label`, etc."""
-    wired = text_match_on_wire(text)
-    if kind == "text":
-        item2 = models.LocatorBy2(kind="text", text=wired)
-        if exact is not None:
-            item2.exact = exact
-        return models.LocatorBy(item2)
-    if kind == "label":
-        item3 = models.LocatorBy3(kind="label", text=wired)
-        if exact is not None:
-            item3.exact = exact
-        return models.LocatorBy(item3)
-    if kind == "placeholder":
-        item4 = models.LocatorBy4(kind="placeholder", text=wired)
-        if exact is not None:
-            item4.exact = exact
-        return models.LocatorBy(item4)
-    if kind == "alt_text":
-        item5 = models.LocatorBy5(kind="alt_text", text=wired)
-        if exact is not None:
-            item5.exact = exact
-        return models.LocatorBy(item5)
-    item6 = models.LocatorBy6(kind="title", text=wired)
+    payload: dict[str, object] = {"kind": kind, "text": text_match_on_wire(text)}
     if exact is not None:
-        item6.exact = exact
-    return models.LocatorBy(item6)
+        payload["exact"] = exact
+    return models.LocatorBy.model_validate(payload)
 
 
 def by_test_id(test_id: TextMatch) -> models.LocatorBy:
     """Builds a `LocatorBy` for `get_by_test_id`."""
-    return models.LocatorBy(
-        models.LocatorBy7(kind="test_id", test_id=text_match_on_wire(test_id))
+    return models.LocatorBy.model_validate(
+        {"kind": "test_id", "test_id": text_match_on_wire(test_id)}
     )
 
 

@@ -91,7 +91,6 @@ pub use goodfetch_protocol::checkpoint::CheckpointSaved;
 pub use goodfetch_protocol::error_code::{ErrorCode, ErrorDetails};
 pub use goodfetch_protocol::page::AriaRole;
 pub use goodfetch_protocol::page::actions::SelectOption;
-pub use goodfetch_protocol::page::emulation::BrowserPermission;
 pub use goodfetch_protocol::run::RecordingSaved;
 pub use goodfetch_protocol::run_trace::TraceSaved;
 pub use handler::{HandlerCall, HandlerRequests};
@@ -100,7 +99,9 @@ pub use identities::Identities;
 pub use key_value_store::{KeyValueStore, StoredBytes};
 pub use limits::{Limits, Money, MoneyError, UsageKind};
 pub use listener_queue::ListenerQueue;
-pub use locator::{ByRole, Filter, SecretPlaceholder, SelectOptions, TextInput, TextMatch, secret};
+pub use locator::{
+    ByRole, Filter, SecretPlaceholder, SelectOptions, TextInput, TextMatch, TextPattern, secret,
+};
 pub use raw_call::RawCall;
 pub use response::{Exchange, Response};
 pub use run::Start;
@@ -112,5 +113,6 @@ pub use schema::{Schema, SchemaError, to_json};
 /// so that a program's derive is the SDK's version (ADR 0082).
 pub use schemars;
 pub use secrets::SecretRequest;
+pub use settings::browser::PermissionsItem as Permission;
 pub use trace_context::{TraceContext, TraceContextSource};
 pub use webhook::{VerifyWebhookOptions, verify_webhook, verify_webhook_with};

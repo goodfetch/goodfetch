@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::super::super::handles::Member;
 use super::super::super::layer::{Layer, Stability};
-use super::super::{docstring, warnings};
+use super::super::{deprecated_decorator, docstring, warnings};
 use super::{Imports, Mode};
 
 /// Import statement added to `generated/handles.py` when composed locators exist.
@@ -253,7 +253,8 @@ fn emit_semantic_constructors(out: &mut String, loc: &str, builder_fn: &str) {
 }
 
 /// Overrides ergonomic parameter types on generated `AsyncLocator` and `Locator`
-/// operations (`drag_to`, `fill`, `press_sequentially`, `select_option`).
+/// operations (`drag_to`, `fill`, `press_sequentially`, `select_option`,
+/// `set_checked`).
 pub(super) fn override_member(
     member: &Member<'_>,
     mode: Mode,
@@ -278,13 +279,20 @@ pub(super) fn override_member(
         op.deprecated.as_ref(),
         &mut imports.markers,
     );
+    let dep = op
+        .deprecated
+        .as_ref()
+        .map_or_else(String::new, |deprecated| {
+            imports.deprecated = true;
+            deprecated_decorator(deprecated)
+        });
     match op.name.as_str() {
         "locator.drag_to" => {
             imports.handle.insert("NotGiven");
             imports.handle.insert("not_given");
             imports.models = true;
             Some(format!(
-                "    {asynchronous}def drag_to(self, target: {loc}, *, force: bool | None | NotGiven = not_given) -> models.Acted:\n{doc}{warn}        params = models.DragToParams(locator=self._host.id, target=_locator_wire(target))\n        if not isinstance(force, NotGiven):\n            params.force = force\n        return result_of(models.Acted, {awaits}self._host.call(\"locator.drag_to\", params))\n"
+                "{dep}    {asynchronous}def drag_to(self, target: {loc}, *, force: bool | None | NotGiven = not_given) -> models.Acted:\n{doc}{warn}        params = models.DragToParams(locator=self._host.id, target=_locator_wire(target))\n        if not isinstance(force, NotGiven):\n            params.force = force\n        return result_of(models.Acted, {awaits}self._host.call(\"locator.drag_to\", params))\n"
             ))
         }
         "locator.fill" => {
@@ -292,7 +300,7 @@ pub(super) fn override_member(
             imports.handle.insert("not_given");
             imports.models = true;
             Some(format!(
-                "    {asynchronous}def fill(self, value: TextInput, *, force: bool | None | NotGiven = not_given) -> models.Acted:\n{doc}{warn}        text, secret = text_input_on_wire(value)\n        params = models.FillParams(locator=self._host.id, value=text)\n        if secret is not None:\n            params.secret = secret\n        if not isinstance(force, NotGiven):\n            params.force = force\n        return result_of(models.Acted, {awaits}self._host.call(\"locator.fill\", params))\n"
+                "{dep}    {asynchronous}def fill(self, value: TextInput, *, force: bool | None | NotGiven = not_given) -> models.Acted:\n{doc}{warn}        text, secret = text_input_on_wire(value)\n        params = models.FillParams(locator=self._host.id, value=text)\n        if secret is not None:\n            params.secret = secret\n        if not isinstance(force, NotGiven):\n            params.force = force\n        return result_of(models.Acted, {awaits}self._host.call(\"locator.fill\", params))\n"
             ))
         }
         "locator.press_sequentially" => {
@@ -300,7 +308,7 @@ pub(super) fn override_member(
             imports.handle.insert("not_given");
             imports.models = true;
             Some(format!(
-                "    {asynchronous}def press_sequentially(self, text: TextInput, *, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:\n{doc}{warn}        raw_text, secret = text_input_on_wire(text)\n        params = models.PressSequentiallyParams(locator=self._host.id, text=raw_text)\n        if secret is not None:\n            params.secret = secret\n        if not isinstance(delay, NotGiven):\n            params.delay = delay\n        if not isinstance(force, NotGiven):\n            params.force = force\n        return result_of(models.Acted, {awaits}self._host.call(\"locator.press_sequentially\", params))\n"
+                "{dep}    {asynchronous}def press_sequentially(self, text: TextInput, *, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:\n{doc}{warn}        raw_text, secret = text_input_on_wire(text)\n        params = models.PressSequentiallyParams(locator=self._host.id, text=raw_text)\n        if secret is not None:\n            params.secret = secret\n        if not isinstance(delay, NotGiven):\n            params.delay = delay\n        if not isinstance(force, NotGiven):\n            params.force = force\n        return result_of(models.Acted, {awaits}self._host.call(\"locator.press_sequentially\", params))\n"
             ))
         }
         "locator.select_option" => {
@@ -308,7 +316,15 @@ pub(super) fn override_member(
             imports.handle.insert("not_given");
             imports.models = true;
             Some(format!(
-                "    {asynchronous}def select_option(self, value: SelectOptionValue | Sequence[SelectOptionValue] | None = None, *, index: int | Sequence[int] | None = None, label: str | Sequence[str] | None = None, force: bool | None | NotGiven = not_given) -> list[str]:\n{doc}{warn}        params = models.SelectOptionParams(locator=self._host.id, values=select_options_on_wire(value, index=index, label=label))\n        if not isinstance(force, NotGiven):\n            params.force = force\n        return result_of(models.SelectedOptions, {awaits}self._host.call(\"locator.select_option\", params)).values\n"
+                "{dep}    {asynchronous}def select_option(self, value: SelectOptionValue | Sequence[SelectOptionValue] | None = None, *, index: int | Sequence[int] | None = None, label: str | Sequence[str] | None = None, force: bool | None | NotGiven = not_given) -> list[str]:\n{doc}{warn}        params = models.SelectOptionParams(locator=self._host.id, values=select_options_on_wire(value, index=index, label=label))\n        if not isinstance(force, NotGiven):\n            params.force = force\n        return result_of(models.SelectedOptions, {awaits}self._host.call(\"locator.select_option\", params)).values\n"
+            ))
+        }
+        "locator.set_checked" => {
+            imports.handle.insert("NotGiven");
+            imports.handle.insert("not_given");
+            imports.models = true;
+            Some(format!(
+                "{dep}    {asynchronous}def set_checked(self, checked: bool, *, force: bool | None | NotGiven = not_given) -> models.Acted:\n{doc}{warn}        params = models.SetCheckedParams(locator=self._host.id, checked=checked)\n        if not isinstance(force, NotGiven):\n            params.force = force\n        return result_of(models.Acted, {awaits}self._host.call(\"locator.set_checked\", params))\n"
             ))
         }
         _ => None,

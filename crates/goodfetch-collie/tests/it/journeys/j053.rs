@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use goodfetch_collie::settings::{Settings, browser, secrets, session};
 use goodfetch_collie::{
     Collie, ConnectOptions, EngineChoice, EngineKind, Error, FieldLocator, FieldTransform,
-    PageField, ValueField,
+    PageField, ValueField, secret,
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
@@ -267,8 +267,7 @@ fn sdk_rust() {
                 // Failure point 3: missing secret fails typed with `secret_unavailable`.
                 let missing = page
                     .locator("input[type=password]")
-                    .fill("")
-                    .secret("missing_pw")
+                    .fill(secret("missing_pw"))
                     .await
                     .expect_err("missing secret must fail");
                 missing_secret_code = engine_error_code(&missing);
@@ -279,8 +278,7 @@ fn sdk_rust() {
                     .await
                     .expect("username fills");
                 page.locator("input[type=password]")
-                    .fill("")
-                    .secret("account_pw")
+                    .fill(secret("account_pw"))
                     .await
                     .expect("secret password fills");
                 page.locator("button[type=submit]")

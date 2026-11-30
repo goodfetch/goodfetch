@@ -161,7 +161,7 @@ describe("locator wire builders", () => {
     expect(selectOptionsOnWire([])).toEqual([]);
   });
 
-  test("secret() creates a SecretPlaceholder that never constructs directly", () => {
+  test("secret() creates a SecretPlaceholder that never constructs directly or serializes to JSON", () => {
     const placeholder = secret("account_pw");
     expect(placeholder).toBeInstanceOf(SecretPlaceholder);
     expect(placeholder.name).toBe("account_pw");
@@ -169,5 +169,7 @@ describe("locator wire builders", () => {
     expect(textInputOnWire("plain")).toEqual(["plain", undefined]);
     expect(textInputOnWire(placeholder)).toEqual(["", "account_pw"]);
     expect(() => Reflect.construct(SecretPlaceholder, ["x"])).toThrow(TypeError);
+    expect(() => JSON.stringify(placeholder)).toThrow(TypeError);
+    expect(() => JSON.stringify({ password: placeholder })).toThrow(TypeError);
   });
 });

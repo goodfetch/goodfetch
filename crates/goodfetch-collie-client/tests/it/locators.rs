@@ -9,8 +9,8 @@
 
 use goodfetch_collie_client::transport::{Endpoint, Network};
 use goodfetch_collie_client::{
-    AriaRole, ByRole, ClientConnection, ConnectionRuntime, Error, ErrorCode, Filter, SelectOption,
-    SelectOptions, TextInput, TextMatch, secret,
+    AriaRole, ByRole, ClientConnection, ConnectionRuntime, Error, ErrorCode, Filter, Permission,
+    SelectOption, SelectOptions, TextInput, TextMatch, TextPattern, secret, settings,
 };
 use goodfetch_conformance::{ClientCaseRun, RustMode};
 use goodfetch_protocol::connection::DaemonEndpoint;
@@ -49,7 +49,7 @@ async fn run_scripted_wire_sequence(endpoint: DaemonEndpoint) -> ScriptedWireOut
     let page = run.new_page().await.unwrap();
 
     page.get_by_role(
-        ByRole::new(AriaRole::Button).name(TextMatch::regex_with_flags("Search", "i")),
+        ByRole::new(AriaRole::Button).name(TextPattern::regex_with_flags("Search", "i")),
     )
     .and(&page.get_by_text("Search"))
     .filter(Filter::new().visible(true))
@@ -155,7 +155,8 @@ fn locators_wire_and_errors_over_scripted_daemon() {
     });
 }
 
-/// Unit verification of `TextMatch`, `ByRole`, `SelectOptions`, and `secret()`.
+/// Unit verification of `TextMatch`, `TextPattern`, `ByRole`, `Filter`,
+/// `SelectOptions`, `Permission`, and `secret()`.
 ///
 /// Covers: story:11-78, story:11-80
 #[test]
@@ -167,20 +168,67 @@ fn locator_helper_types_preserve_exact_semantics() {
         "SecretPlaceholder(\"account_pw\")"
     );
 
-    let _from_str: TextInput = "plain".into();
-    let _from_owned: TextInput = String::from("owned").into();
-    let owned = String::from("borrowed");
-    let _from_ref_string: TextInput = (&owned).into();
-    let _from_secret: TextInput = placeholder.into();
+    let from_str: TextInput = "plain".into();
+    let from_owned: TextInput = String::from("plain").into();
+    let owned = String::from("plain");
+    let from_ref_string: TextInput = (&owned).into();
+    let from_secret: TextInput = placeholder.into();
+    assert_eq!(from_str, from_owned);
+    assert_eq!(from_str, from_ref_string);
+    assert_ne!(from_str, from_secret);
+    assert_ne!(TextInput::from("account_pw"), from_secret);
 
-    let _exact = TextMatch::exact("Search");
-    let _regex = TextMatch::regex("^Search$");
-    let _role = ByRole::new(AriaRole::Button)
+    assert_ne!(TextMatch::exact("Search"), TextMatch::from("Search"));
+    assert_ne!(TextMatch::regex("^Search$"), TextMatch::from("^Search$"));
+    assert_eq!(
+        TextMatch::regex_with_flags("Search", ""),
+        TextMatch::regex("Search")
+    );
+    assert_ne!(
+        TextMatch::regex_with_flags("Search", "i"),
+        TextMatch::regex("Search")
+    );
+    assert_eq!(
+        TextMatch::from(TextPattern::regex_with_flags("Search", "i")),
+        TextMatch::regex_with_flags("Search", "i")
+    );
+    assert_eq!(
+        TextPattern::regex_with_flags("Search", ""),
+        TextPattern::regex("Search")
+    );
+
+    let role_exact = ByRole::new(AriaRole::Button)
         .name("Search")
         .exact(true)
         .disabled(false)
         .level(2);
-    let _opts_single: SelectOptions = "inspirational".into();
-    let _opts_label: SelectOptions = SelectOption::label("Cleo Marsh").into();
-    let _opts_multi: SelectOptions = [SelectOption::index(0), SelectOption::value("a")].into();
+    let role_default = ByRole::new(AriaRole::Button)
+        .name("Search")
+        .disabled(false)
+        .level(2);
+    assert_ne!(role_exact, role_default);
+
+    let visible_filter = Filter::new()
+        .has_text("quote")
+        .has_not_text(TextPattern::regex("draft"))
+        .visible(true);
+    let hidden_filter = Filter::new()
+        .has_text("quote")
+        .has_not_text(TextPattern::regex("draft"))
+        .visible(false);
+    assert_ne!(visible_filter, hidden_filter);
+
+    let opts_single: SelectOptions = "inspirational".into();
+    let opts_explicit: SelectOptions = SelectOption::value("inspirational").into();
+    let opts_label: SelectOptions = SelectOption::label("Cleo Marsh").into();
+    let opts_multi: SelectOptions = [SelectOption::index(0), SelectOption::value("a")].into();
+    assert_eq!(opts_single, opts_explicit);
+    assert_ne!(opts_single, opts_label);
+    assert_ne!(opts_multi, opts_single);
+
+    // Catalog-generated `Permission` plugs directly into `settings::browser::PERMISSIONS`.
+    let _browser_settings = settings::Settings::new().set(
+        settings::browser::PERMISSIONS,
+        vec![Permission::Geolocation],
+    );
 }

@@ -50,7 +50,8 @@ export async function validLocatorCalls(page: Page): Promise<void> {
   await btn.selectOption({ label: "Cleo Marsh" });
   await btn.selectOption([{ index: 0 }, "inspirational"]);
   await btn.dragTo(narrowed, { force: true });
-  await btn.setChecked({ checked: true });
+  await btn.setChecked(true);
+  await btn.setChecked(false, { force: true });
 }
 
 // Negative checks: excluded Playwright methods fail the type checker (one
@@ -129,4 +130,6 @@ export async function closedListsAndSecretPlacement(page: Page): Promise<void> {
   // @ts-expect-error `SecretPlaceholder` is constructed only via `secret()`, never directly
   const direct = new SecretPlaceholder("account_pw");
   void direct;
+  // @ts-expect-error `setChecked` takes a positional boolean, not an options bag
+  await page.locator("#box").setChecked({ checked: true });
 }

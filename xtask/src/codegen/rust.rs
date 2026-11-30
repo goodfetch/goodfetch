@@ -141,7 +141,7 @@ pub(super) fn generate(root: &Path, layer: &Layer) -> Result<BTreeMap<String, Ve
     let mut blocking = Module::new(Twin::Blocking, composed_locators, locator_doc);
     let mut listeners = Vec::new();
     for handle in &handles {
-        let model = HandleModel::new(&index, layer, handle)?;
+        let model = HandleModel::new(&index, layer, handle, composed_locators)?;
         asynchronous.handle(&model);
         blocking.handle(&model);
         listeners.extend(model.listener);
@@ -429,7 +429,12 @@ struct HandleModel {
 }
 
 impl HandleModel {
-    fn new(index: &Index, layer: &Layer, handle: &Handle<'_>) -> Result<Self> {
+    fn new(
+        index: &Index,
+        layer: &Layer,
+        handle: &Handle<'_>,
+        composed_locators: bool,
+    ) -> Result<Self> {
         let type_name = type_name(handle.namespace)?;
         let owner = format!("the `{}` handle", handle.namespace);
         let id = index.type_path(&handle.id.type_name)?;
@@ -441,6 +446,7 @@ impl HandleModel {
                 layer,
                 member,
                 &handle.id,
+                composed_locators,
                 &mut setters,
             )?);
         }
@@ -457,6 +463,7 @@ impl HandleModel {
                     layer,
                     member,
                     &handle.id,
+                    composed_locators,
                     &mut setters,
                 )?);
             }
@@ -685,6 +692,7 @@ fn member_model(
     layer: &Layer,
     member: &Member<'_>,
     id: &HandleId,
+    composed_locators: bool,
     setters: &mut BTreeMap<(Builds, String), BTreeMap<String, Setter>>,
 ) -> Result<MemberModel> {
     let operation = member.operation;
@@ -704,6 +712,7 @@ fn member_model(
         .iter()
         .chain(&parameters.optional)
         .filter(|name| *name != TIMEOUT)
+        .filter(|name| !(composed_locators && locators::skips_setter(&operation.name, name)))
     {
         let field = field(&fields, name, &owner)?;
         if BUILDER_NAMES.contains(&field.ident.as_str()) {

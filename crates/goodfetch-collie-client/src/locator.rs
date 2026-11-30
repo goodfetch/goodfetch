@@ -13,8 +13,75 @@ use goodfetch_protocol::page::{
     LocatorText, PageId,
 };
 
-/// Text matched by a locator constructor (`get_by_text`, `get_by_label`, …) or
-/// a [`Filter`] (`has_text`, `has_not_text`) (ADRs 0081 and 0085).
+/// Text or regular expression matched where no `exact` flag exists on the
+/// wire: [`Filter::has_text`], [`Filter::has_not_text`], `get_by_test_id`, and
+/// [`ByRole::name`] (where [`ByRole::exact`] controls exactness) (ADRs 0081 and
+/// 0085).
+///
+/// Accepts `&str`, `String`, `&String`, [`TextPattern::regex`], or
+/// [`TextPattern::regex_with_flags`], and intentionally has no `exact()`
+/// constructor so callers cannot pass an `exact` flag that the wire schema
+/// would silently discard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextPattern {
+    text: LocatorText,
+}
+
+impl TextPattern {
+    /// Matches against a regular expression evaluated in the engine (ADR 0081).
+    #[must_use]
+    pub fn regex(pattern: impl Into<String>) -> Self {
+        Self {
+            text: LocatorText::Regex(LocatorRegex {
+                pattern: pattern.into(),
+                flags: None,
+            }),
+        }
+    }
+
+    /// Matches against a regular expression with flags (`i`, `m`, `s`, `u`)
+    /// evaluated in the engine (ADR 0081).
+    #[must_use]
+    pub fn regex_with_flags(pattern: impl Into<String>, flags: impl Into<String>) -> Self {
+        let flags = flags.into();
+        Self {
+            text: LocatorText::Regex(LocatorRegex {
+                pattern: pattern.into(),
+                flags: (!flags.is_empty()).then_some(flags),
+            }),
+        }
+    }
+
+    pub(crate) fn into_wire(self) -> LocatorText {
+        self.text
+    }
+}
+
+impl From<&str> for TextPattern {
+    fn from(text: &str) -> Self {
+        Self {
+            text: LocatorText::Text(text.to_owned()),
+        }
+    }
+}
+
+impl From<String> for TextPattern {
+    fn from(text: String) -> Self {
+        Self {
+            text: LocatorText::Text(text),
+        }
+    }
+}
+
+impl From<&String> for TextPattern {
+    fn from(text: &String) -> Self {
+        Self::from(text.as_str())
+    }
+}
+
+/// Text matched by a text-matching locator constructor (`get_by_text`,
+/// `get_by_label`, `get_by_placeholder`, `get_by_alt_text`, `get_by_title`)
+/// (ADRs 0081 and 0085).
 ///
 /// A `&str` or `String` matches as a case-insensitive substring after
 /// whitespace normalization; [`TextMatch::exact`] matches the whole normalized
@@ -67,9 +134,14 @@ impl TextMatch {
     pub(crate) fn into_wire(self) -> (LocatorText, Option<bool>) {
         (self.text, self.exact)
     }
+}
 
-    pub(crate) fn into_text(self) -> LocatorText {
-        self.text
+impl From<TextPattern> for TextMatch {
+    fn from(pattern: TextPattern) -> Self {
+        Self {
+            text: pattern.text,
+            exact: None,
+        }
     }
 }
 
@@ -135,15 +207,11 @@ impl ByRole {
         }
     }
 
-    /// Filters by accessible name (substring, exact via [`TextMatch::exact`],
-    /// or regex via [`TextMatch::regex`]).
+    /// Filters by accessible name (substring or regex via
+    /// [`TextPattern::regex`]); pair with [`ByRole::exact`] for exact matching.
     #[must_use]
-    pub fn name(mut self, name: impl Into<TextMatch>) -> Self {
-        let (text, exact) = name.into().into_wire();
-        self.name = Some(text);
-        if exact.is_some() {
-            self.exact = exact;
-        }
+    pub fn name(mut self, name: impl Into<TextPattern>) -> Self {
+        self.name = Some(name.into().into_wire());
         self
     }
 
@@ -245,17 +313,19 @@ impl Filter {
         Self::default()
     }
 
-    /// Keeps only elements whose normalized text matches `text`.
+    /// Keeps only elements whose normalized text matches `text` (substring or
+    /// regex via [`TextPattern`]).
     #[must_use]
-    pub fn has_text(mut self, text: impl Into<TextMatch>) -> Self {
-        self.has_text = Some(text.into().into_text());
+    pub fn has_text(mut self, text: impl Into<TextPattern>) -> Self {
+        self.has_text = Some(text.into().into_wire());
         self
     }
 
-    /// Excludes elements whose normalized text matches `text`.
+    /// Excludes elements whose normalized text matches `text` (substring or
+    /// regex via [`TextPattern`]).
     #[must_use]
-    pub fn has_not_text(mut self, text: impl Into<TextMatch>) -> Self {
-        self.has_not_text = Some(text.into().into_text());
+    pub fn has_not_text(mut self, text: impl Into<TextPattern>) -> Self {
+        self.has_not_text = Some(text.into().into_wire());
         self
     }
 
@@ -482,9 +552,9 @@ pub(crate) fn by_title(text: TextMatch) -> LocatorBy {
     LocatorBy::Title { text, exact }
 }
 
-pub(crate) fn by_test_id(test_id: TextMatch) -> LocatorBy {
+pub(crate) fn by_test_id(test_id: TextPattern) -> LocatorBy {
     LocatorBy::TestId {
-        test_id: test_id.into_text(),
+        test_id: test_id.into_wire(),
     }
 }
 
@@ -548,4 +618,160 @@ fn with_step(parent: &WireLocator, step: LocatorStep) -> WireLocator {
     let mut composed = parent.clone();
     composed.steps.push(step);
     composed
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Wire encoding of `TextInput`, `TextMatch`, `TextPattern`, and `by_test_id`
+    /// matches the protocol schema.
+    ///
+    /// Covers: story:11-78, story:11-80
+    #[test]
+    fn wire_encoding_preserves_text_and_secret_inputs() {
+        let owned = String::from("borrowed");
+        assert_eq!(
+            TextInput::from("plain").into_wire(),
+            ("plain".to_owned(), None)
+        );
+        assert_eq!(
+            TextInput::from(String::from("owned")).into_wire(),
+            ("owned".to_owned(), None)
+        );
+        assert_eq!(
+            TextInput::from(&owned).into_wire(),
+            ("borrowed".to_owned(), None)
+        );
+        let placeholder = secret("account_pw");
+        assert_eq!(
+            TextInput::from(&placeholder).into_wire(),
+            (String::new(), Some("account_pw".to_owned()))
+        );
+        assert_eq!(
+            TextInput::from(placeholder).into_wire(),
+            (String::new(), Some("account_pw".to_owned()))
+        );
+
+        assert_eq!(
+            TextMatch::exact("Search").into_wire(),
+            (LocatorText::Text("Search".to_owned()), Some(true))
+        );
+        assert_eq!(
+            TextMatch::from("Search").into_wire(),
+            (LocatorText::Text("Search".to_owned()), None)
+        );
+        assert_eq!(
+            TextMatch::regex("^Search$").into_wire(),
+            (
+                LocatorText::Regex(LocatorRegex {
+                    pattern: "^Search$".to_owned(),
+                    flags: None,
+                }),
+                None
+            )
+        );
+        assert_eq!(
+            TextMatch::regex_with_flags("Search", "im").into_wire(),
+            (
+                LocatorText::Regex(LocatorRegex {
+                    pattern: "Search".to_owned(),
+                    flags: Some("im".to_owned()),
+                }),
+                None
+            )
+        );
+        assert_eq!(
+            TextMatch::regex_with_flags("Search", "").into_wire(),
+            (
+                LocatorText::Regex(LocatorRegex {
+                    pattern: "Search".to_owned(),
+                    flags: None,
+                }),
+                None
+            )
+        );
+
+        let pattern = TextPattern::regex_with_flags("cleo", "i");
+        assert_eq!(
+            TextMatch::from(pattern.clone()).into_wire(),
+            (
+                LocatorText::Regex(LocatorRegex {
+                    pattern: "cleo".to_owned(),
+                    flags: Some("i".to_owned()),
+                }),
+                None
+            )
+        );
+        assert_eq!(
+            serde_json::to_value(by_test_id(pattern)).unwrap(),
+            json!({
+                "kind": "test_id",
+                "test_id": { "pattern": "cleo", "flags": "i" }
+            })
+        );
+    }
+
+    /// Wire encoding of `ByRole`, `Filter`, and `SelectOptions` matches the
+    /// protocol schema.
+    ///
+    /// Covers: story:11-78, story:11-80
+    #[test]
+    fn wire_encoding_preserves_role_filter_and_select_options() {
+        let role = ByRole::new(AriaRole::Heading)
+            .name(TextPattern::regex_with_flags("^Top$", "i"))
+            .exact(true)
+            .checked(false)
+            .disabled(false)
+            .expanded(true)
+            .include_hidden(true)
+            .level(2)
+            .pressed(false)
+            .selected(true);
+        assert_eq!(
+            serde_json::to_value(role.into_wire()).unwrap(),
+            json!({
+                "kind": "role",
+                "role": "heading",
+                "name": { "pattern": "^Top$", "flags": "i" },
+                "exact": true,
+                "checked": false,
+                "disabled": false,
+                "expanded": true,
+                "include_hidden": true,
+                "level": 2,
+                "pressed": false,
+                "selected": true
+            })
+        );
+
+        let filter = Filter::new()
+            .has_text("quote")
+            .has_not_text(TextPattern::regex("draft"))
+            .visible(true);
+        assert_eq!(
+            serde_json::to_value(filter.into_step()).unwrap(),
+            json!({
+                "kind": "filter",
+                "has_text": "quote",
+                "has_not_text": { "pattern": "draft" },
+                "visible": true
+            })
+        );
+
+        assert_eq!(
+            SelectOptions::from("inspirational").into_vec(),
+            vec![SelectOption::value("inspirational")]
+        );
+        assert_eq!(
+            SelectOptions::from(SelectOption::label("Cleo Marsh")).into_vec(),
+            vec![SelectOption::label("Cleo Marsh")]
+        );
+        assert_eq!(
+            SelectOptions::from([SelectOption::index(0), SelectOption::value("a")]).into_vec(),
+            vec![SelectOption::index(0), SelectOption::value("a")]
+        );
+    }
 }

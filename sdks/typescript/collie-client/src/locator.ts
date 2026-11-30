@@ -98,6 +98,13 @@ export class SecretPlaceholder {
   toString(): string {
     return `SecretPlaceholder(${JSON.stringify(this.#name)})`;
   }
+
+  /** Refuses JSON serialization so a placeholder cannot cross into arbitrary JSON positions (ADR 0092). */
+  toJSON(): never {
+    throw new TypeError(
+      `SecretPlaceholder(${JSON.stringify(this.#name)}) cannot be serialized to JSON; pass it only to Secret-taking fields such as fill() or pressSequentially().`,
+    );
+  }
 }
 
 /**

@@ -233,7 +233,7 @@ fn locator_composition_members(out: &mut String) {
 }
 
 /// Overrides ergonomic parameter types on generated `Locator` operations
-/// (`dragTo`, `fill`, `pressSequentially`, `selectOption`).
+/// (`dragTo`, `fill`, `pressSequentially`, `selectOption`, `setChecked`).
 pub(super) fn override_member(member: &Member<'_>) -> Option<String> {
     let op = member.operation;
     let header = doc("  ", &op.description, op.stability, op.deprecated.as_ref());
@@ -250,6 +250,9 @@ pub(super) fn override_member(member: &Member<'_>) -> Option<String> {
         )),
         "locator.select_option" => Some(format!(
             "{header}  async selectOption(values: SelectOptionValue | readonly SelectOptionValue[], options: {{ readonly force?: types.SelectOptionParams[\"force\"] | undefined; readonly signal?: AbortSignal | undefined }} = {{}}): Promise<types.SelectedOptions[\"values\"]> {{\n{warn}    return (await this.#host.call(\"locator.select_option\", defined({{ locator: this.#host.id, values: selectOptionsOnWire(values), force: options.force }}), {{ signal: options.signal }})).values;\n  }}\n"
+        )),
+        "locator.set_checked" => Some(format!(
+            "{header}  async setChecked(checked: boolean, options: {{ readonly force?: types.SetCheckedParams[\"force\"] | undefined; readonly signal?: AbortSignal | undefined }} = {{}}): Promise<types.Acted> {{\n{warn}    return this.#host.call(\"locator.set_checked\", defined({{ locator: this.#host.id, checked, force: options.force }}), {{ signal: options.signal }});\n  }}\n"
         )),
         _ => None,
     }

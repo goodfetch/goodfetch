@@ -1,6 +1,8 @@
 """Unit tests for Playwright-style locator wire builders and SecretPlaceholder."""
 
+import json
 import re
+from typing import Any
 
 import pytest
 from goodfetch_collie_client.generated import models
@@ -21,7 +23,10 @@ from goodfetch_collie_client.locator import (
     secret,
     select_options_on_wire,
     text_input_on_wire,
+    text_match_on_wire,
 )
+from pydantic import BaseModel, TypeAdapter
+from pydantic_core import PydanticSerializationError
 
 
 def _dump(model: models.Locator) -> dict[str, object]:
@@ -179,5 +184,45 @@ def test_select_options_and_secret_placeholder() -> None:
     assert isinstance(placeholder, SecretPlaceholder)
     assert placeholder.name == "account_pw"
     assert repr(placeholder) == "SecretPlaceholder('account_pw')"
+    assert placeholder == secret("account_pw")
+    assert placeholder != secret("other_pw")
+    assert hash(placeholder) == hash(secret("account_pw"))
     assert text_input_on_wire("plain") == ("plain", None)
     assert text_input_on_wire(placeholder) == ("", "account_pw")
+
+    with pytest.raises(AttributeError):
+        placeholder.name = "mutated"  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        json.dumps(placeholder)
+    with pytest.raises(PydanticSerializationError):
+        TypeAdapter(object).dump_json(placeholder)
+
+    class _Payload(BaseModel):
+        value: Any
+
+    with pytest.raises(PydanticSerializationError):
+        _Payload(value=placeholder).model_dump_json()
+
+
+@pytest.mark.covers("story:11-78")
+def test_regex_flags_forward_unsupported_re_flags() -> None:
+    """Unsupported `re` flags are forwarded so engine validation rejects them."""
+    plain = text_match_on_wire(re.compile("search")).model_dump(
+        mode="json", exclude_none=True
+    )
+    assert plain == {"pattern": "search"}
+
+    verbose = text_match_on_wire(re.compile("search", re.VERBOSE)).model_dump(
+        mode="json", exclude_none=True
+    )
+    assert verbose == {"pattern": "search", "flags": "x"}
+
+    ascii_and_ci = text_match_on_wire(
+        re.compile("search", re.IGNORECASE | re.ASCII)
+    ).model_dump(mode="json", exclude_none=True)
+    assert ascii_and_ci == {"pattern": "search", "flags": "ia"}
+
+    combo = text_match_on_wire(
+        re.compile("search", re.IGNORECASE | re.MULTILINE | re.DOTALL | re.VERBOSE)
+    ).model_dump(mode="json", exclude_none=True)
+    assert combo == {"pattern": "search", "flags": "imsx"}

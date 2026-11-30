@@ -61,9 +61,11 @@ async def valid_locator_calls(page: AsyncPage, sync_page: Page) -> None:
     await btn.select_option(index=0)
     await btn.select_option([SelectOption(value="a"), "b"])
     await btn.drag_to(narrowed, force=True)
-    await btn.set_checked(checked=True)
+    await btn.set_checked(True)
+    await btn.set_checked(False, force=True)
 
     sync_loc: Locator = sync_page.get_by_role("button", name="Search").first.last.nth(0)
+    sync_loc.set_checked(True)
     _sync_items: list[Locator] = sync_loc.all()
     del _sync_items
 

@@ -2803,11 +2803,13 @@ version = "0.0.0"
 dependencies = [
  "goodfetch-dev-workspace-hack",
  "goodfetch-workspace-hack",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -7,11 +7,18 @@
 //! error semantics.
 
 pub mod backend;
+pub mod gate;
 pub mod identity;
+pub mod lock;
 pub mod types;
 
 pub use backend::{HostBackend, IdentityContext};
+pub use gate::{
+    DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,
+    evaluate_mid_block_breach, evaluate_probe, plan_disjoint_cores, validate_capabilities,
+};
 pub use identity::HostIdentity;
+pub use lock::{HostLockGuard, HostLockManager};
 pub use types::{
     CommandSpec, CoreAssignment, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities,
     HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkShaperMode, OptimizationFlag,

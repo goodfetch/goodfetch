@@ -101,7 +101,7 @@ use goodfetch_protocol::setting_scopes;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, RunOrigin, SESSION_SOURCE, SettingLimit,
-    SettingsLayer, TIMEOUT_ACTION, TIMEOUT_WAIT,
+    SettingsLayer, TIMEOUT_ACTION, TIMEOUT_NAVIGATION, TIMEOUT_WAIT,
 };
 use goodfetch_protocol::tls::{
     CERTIFICATE_EXCEPTION_UNSUPPORTED, CertificateExceptionUnsupportedDetails,
@@ -149,7 +149,7 @@ use crate::page_events;
 use crate::page_functions::Injections;
 use crate::page_owner::{PageOwner, PageOwners};
 use crate::page_value::{HandlerPages, HeldPlace, PageOpening, PageValue, PooledSession};
-use crate::pool::{BrowserPlacement, InBrowser, LocalFailure, Placement, Pool, Seat};
+use crate::pool::{BrowserPlacement, InBrowser, LocalFailure, OpenBudget, Placement, Pool, Seat};
 use crate::proxy::{self, Opening, SessionProxy};
 use crate::recovery::{Checking, Declared};
 use crate::trace;
@@ -1859,41 +1859,57 @@ impl Sessions {
                     .await?
             }
         };
+        let open_session = Arc::clone(&open);
+        let clock = run.identity.clock();
+        let mut budget = OpenBudget::new(page_open_deadline(&run.identity), clock);
         let visibility = match role {
             PageRole::Interactive => Visibility::Visible,
             PageRole::Pool { .. } => pool_page_visibility(&open),
         };
+        // The whole non-launch opening of a page — making or moving its
+        // Session's browser context (with recycle carry-over), creating and
+        // preparing its target, and taking it into the Session — is bounded
+        // by `timeout.navigation`, while bringing up a browser stays under
+        // `timeout.launch` (ADR 0080, #2683, #2813).
         // A Session closed while the page waited, or whose browser went
         // under it, raises what its table says now (#697, S8, S9).
-        let (driver, in_browser) = match open.seat.new_page(visibility).await {
+        let (driver, in_browser) = match Box::pin(open.seat.new_page(visibility, &mut budget)).await
+        {
             Ok(opened) => opened,
-            Err(error) => return Err(open.life.settled(error).await),
+            Err(error) => return Err(open_session.life.settled(error).await),
         };
         let driver = driver
-            .with_value(value, run.identity.clock())
-            .with_progress(run.progress.clone(), run.identity.clock())
+            .with_value(value, clock)
+            .with_progress(run.progress.clone(), clock)
             .with_reader(
                 self.handler_pages
                     .reader(run.identity.id(), session, opening),
             );
-        let open_session = Arc::clone(&open);
         // Its set-up is the rest of its opening (ADR 0140's C7).
-        let page = counted_as_opening(
+        let adopting = session_pages::Adopting {
+            observer: self
+                .handler_pages
+                .observer(run.identity.id(), session, opening),
+            settings,
+            open,
+            page: session_pages::Unadopted::new(driver, in_browser, Arc::clone(&run)),
+            admission,
+            events: context.events().clone(),
+            popup_of: None,
+        };
+        let adopted = match Box::pin(budget.within(counted_as_opening(
             run.identity.metrics().counted_work(),
-            self.adopt(session_pages::Adopting {
-                observer: self
-                    .handler_pages
-                    .observer(run.identity.id(), session, opening),
-                settings,
-                open,
-                driver,
-                in_browser,
-                admission,
-                events: context.events().clone(),
-                popup_of: None,
-            }),
-        )
-        .await?;
+            self.take_in(adopting),
+        )))
+        .await
+        {
+            Ok(result) => result?,
+            Err(timeout) => return Err(open_session.life.settled(timeout).await),
+        };
+        // Post-registration popup wiring and `SESSION_PAGE` publication run
+        // outside `budget` so a committed page never returns
+        // `deadline_exceeded`.
+        let page = Box::pin(self.finish_adopt(adopted)).await;
         tracing::Span::current().record("page_id", page.0.as_str());
         mark_egress(&open_session, session).await;
         Ok(PageOpened {
@@ -2103,8 +2119,7 @@ impl Sessions {
                 ),
                 settings,
                 open,
-                driver,
-                in_browser,
+                page: session_pages::Unadopted::new(driver, in_browser, Arc::clone(&run)),
                 admission,
                 events: context.events().clone(),
                 popup_of: None,
@@ -2953,7 +2968,13 @@ impl Sessions {
         }
         open.life.call().await?;
         lease_holds(value)?;
-        let (driver, in_browser) = open.seat.new_engine_page(races).await?;
+        let clock = open.run.identity.clock();
+        let mut budget = OpenBudget::new(page_open_deadline(&open.run.identity), clock);
+        let (driver, in_browser) =
+            match Box::pin(open.seat.new_engine_page(races, &mut budget)).await {
+                Ok(opened) => opened,
+                Err(error) => return Err(open.life.settled(error).await),
+            };
         Ok(EnginePage {
             driver: driver
                 .with_value(value.clone(), open.run.identity.clock())
@@ -5653,6 +5674,16 @@ fn wait_deadline(identity: &RunIdentity) -> Deadline {
     Deadline::of_resolved(
         identity.settings().map(RunSettings::resolved),
         &TIMEOUT_WAIT,
+    )
+}
+
+/// The `timeout.navigation` of the Run `identity` names, bounding the whole
+/// non-launch opening of a page (context creation, recycle carry-over, target
+/// creation/preparation, and adoption; ADR 0080, #2683, #2813).
+fn page_open_deadline(identity: &RunIdentity) -> Deadline {
+    Deadline::of_resolved(
+        identity.settings().map(RunSettings::resolved),
+        &TIMEOUT_NAVIGATION,
     )
 }
 

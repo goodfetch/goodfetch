@@ -32,7 +32,8 @@ use url::Url;
 use crate::charset::{Read, Source, Text};
 use crate::content_types::Accepts;
 use crate::driver::{
-    Body, FetchBounds, Hop, OwnDocument, Reuse, Sending, Sent, Transport, fetch, fetch_accepting,
+    Body, FetchBounds, FetchOptions, Hop, OwnDocument, Reuse, Sending, Sent, Transport, fetch,
+    fetch_with,
 };
 use crate::untouched::{UntouchedDemand, UntouchedReaders};
 
@@ -239,8 +240,17 @@ async fn the_own_document_is_read_as_its_bytes_decode(
         readers: None,
     };
 
-    let fetched =
-        fetch_accepting(&transport, &hop, &bounds(max_body_size), &clock, Some(own)).await;
+    let fetched = fetch_with(
+        &transport,
+        &hop,
+        &bounds(max_body_size),
+        &clock,
+        FetchOptions {
+            own: Some(own),
+            ..FetchOptions::default()
+        },
+    )
+    .await;
 
     let read = fetched
         .map(|fetched| {
@@ -304,9 +314,18 @@ async fn the_untouched_readers_read_the_own_document_as_its_bytes_decode(
     let clock = Clock::paused(UNIX_EPOCH + Duration::from_hours(491_001));
     let hop = Hop::get(Url::parse("http://site.test/page").unwrap());
 
-    let fetched = fetch_accepting(&transport, &hop, &bounds(1 << 30), &clock, Some(own))
-        .await
-        .unwrap_or_else(|_| panic!("the document is fetched"));
+    let fetched = fetch_with(
+        &transport,
+        &hop,
+        &bounds(1 << 30),
+        &clock,
+        FetchOptions {
+            own: Some(own),
+            ..FetchOptions::default()
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the document is fetched"));
 
     let (text, as_handed) = fetched
         .text

@@ -38,6 +38,7 @@ use sha2::Sha256;
 use tokio::sync::watch;
 
 use crate::lowest_minor::{self, Opener};
+use crate::response_cache::{ResponseCache, ResponseCacheError};
 use crate::run_key::KeyError;
 use crate::run_state::RunStateError;
 use crate::sqlite_store::{
@@ -130,6 +131,17 @@ pub enum StoreError {
         name: String,
         /// Parse error message.
         message: String,
+    },
+    /// Clearing the Saved identity's Response cache partition failed.
+    #[error(
+        "could not clear the Response cache partition for Saved identity `{name}`: {source}; retry `identity.delete` or run `cache clear --partition {name}`"
+    )]
+    ResponseCache {
+        /// Saved identity name whose Response cache partition could not be cleared.
+        name: String,
+        /// Underlying Response cache failure.
+        #[source]
+        source: ResponseCacheError,
     },
 }
 
@@ -253,6 +265,7 @@ pub struct SavedIdentityStore {
     locked_out: Arc<watch::Sender<bool>>,
     changed: Arc<watch::Sender<u64>>,
     owner: Arc<TaskOwner>,
+    response_cache: Option<(ResponseCache, String)>,
 }
 
 impl SavedIdentityStore {
@@ -284,7 +297,39 @@ impl SavedIdentityStore {
             locked_out,
             changed,
             owner,
+            response_cache: None,
         }
+    }
+
+    /// Attaches the Response cache of the same major and the owning `person`
+    /// so deleting or expiring a Saved identity clears its cache partition
+    /// (ADR 0046).
+    #[must_use]
+    pub fn with_response_cache(
+        mut self,
+        response_cache: ResponseCache,
+        person: impl Into<String>,
+    ) -> Self {
+        self.response_cache = Some((response_cache, person.into()));
+        self
+    }
+
+    /// Clears the Response cache partition owned by the deleted Saved identity
+    /// `name`, if a Response cache is attached (ADR 0046). Reserved names that
+    /// never own a Saved identity partition (`public`, `session:*`) are
+    /// ignored; a cache of a format version this engine cannot read keeps its
+    /// entries with a warning.
+    async fn clear_cache_partition(&self, name: &str) -> Result<(), StoreError> {
+        let Some((cache, person)) = &self.response_cache else {
+            return Ok(());
+        };
+        cache
+            .forget_saved_identity(name, Some(person))
+            .await
+            .map_err(|source| StoreError::ResponseCache {
+                name: name.to_owned(),
+                source,
+            })
     }
 
     /// Subscribes to store mutations (save, delete, prune) so background
@@ -422,7 +467,9 @@ impl SavedIdentityStore {
     /// # Cancel safety
     ///
     /// Not cancel-safe once the delete transaction is queued: dropping the
-    /// future may still delete expired rows without returning their names.
+    /// future may still delete expired rows without returning their names, and
+    /// dropping it after the delete commits may leave expired identities'
+    /// Response cache partitions un-cleared.
     pub async fn prune_expired(
         &self,
         now: SystemTime,
@@ -465,6 +512,15 @@ impl SavedIdentityStore {
             .await?;
         if !deleted.is_empty() {
             self.notify_changed();
+            for name in &deleted {
+                if let Err(error) = self.clear_cache_partition(name).await {
+                    tracing::warn!(
+                        saved_identity = %name,
+                        %error,
+                        "the expired Saved identity's Response cache partition was not cleared"
+                    );
+                }
+            }
         }
         Ok(deleted)
     }
@@ -593,18 +649,27 @@ impl SavedIdentityStore {
     /// `true` if a row existed and was deleted. If the store does not exist
     /// yet, returns `false` without creating it.
     ///
+    /// Clears the identity's Response cache partition before committing the
+    /// SQLite deletion so a Response cache failure leaves the identity row in
+    /// place and retryable via `identity.delete` (without skipping deletion
+    /// audit logging once the delete succeeds).
+    ///
     /// # Errors
     ///
-    /// [`StoreError`] on SQLite, lock, or format failure.
+    /// [`StoreError`] on SQLite, lock, format, or Response cache failure
+    /// ([`StoreError::ResponseCache`] leaves the identity row intact so
+    /// retrying `identity.delete` retries cache clearing).
     ///
     /// # Cancel safety
     ///
-    /// Not cancel-safe once the delete is queued on the writer: dropping the
-    /// future may still delete the row without returning whether it existed.
+    /// Not cancel-safe once cache clearing or the SQLite delete is queued on
+    /// its writer: dropping the future may clear the cache partition or delete
+    /// the row without returning whether it existed.
     pub async fn delete(&self, name: String) -> Result<bool, StoreError> {
         if !self.exists(&name).await? {
             return Ok(false);
         }
+        self.clear_cache_partition(&name).await?;
         let deleted = self
             .store
             .write(None, move |file, connection| {

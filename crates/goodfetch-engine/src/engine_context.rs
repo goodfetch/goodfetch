@@ -675,30 +675,27 @@ impl Stores {
             })
             .collect();
         let cache_folder = home.response_cache(version);
+        let response_cache = ResponseCache::of(
+            cache_folder.clone(),
+            vfs.clone(),
+            Arc::clone(&connections),
+            work,
+        )
+        .watching(governor.sample(cache_folder), governor.storage());
         Self {
             known_certificates: KnownCertificates::of(home, vfs.clone(), Arc::clone(&connections)),
             attach_leases: AttachLeaseHost::owned(owner.state_owner()),
-            response_cache: ResponseCache::of(
-                cache_folder.clone(),
-                vfs.clone(),
-                Arc::clone(&connections),
-                work,
-            )
-            .watching(governor.sample(cache_folder), governor.storage()),
-            recordings: Recordings::owned(owner.state_owner()),
-            run_index: RunIndex::of(
-                home.run_index(version),
-                version,
-                vfs.clone(),
-                Arc::clone(&connections),
-            ),
             saved_identities: SavedIdentityStore::of(
                 home.saved_identities(version),
                 home.saved_identities_lock(version),
                 version,
                 vfs.clone(),
-                connections,
-            ),
+                Arc::clone(&connections),
+            )
+            .with_response_cache(response_cache.clone(), CALLER),
+            response_cache,
+            recordings: Recordings::owned(owner.state_owner()),
+            run_index: RunIndex::of(home.run_index(version), version, vfs.clone(), connections),
             ledger: Ledger::at(home.usage_ledger(), vfs),
             owner,
             contributed,

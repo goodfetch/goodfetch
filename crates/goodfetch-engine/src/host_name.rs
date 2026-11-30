@@ -31,6 +31,20 @@ pub fn key(host: &str) -> Option<String> {
     (!key.is_empty()).then_some(key)
 }
 
+/// Like [`key`], but only for strings that explicitly name a multi-label
+/// domain, a canonical 4-octet decimal IPv4 address, or an IPv6 address.
+/// Rejects single-label words and WHATWG IPv4 numeric shorthands (`2130706433`,
+/// `127.1`, `1.2`, `10.1.2`, `0x7f000001`, `0177.0.0.1`) so free-text values
+/// such as IDs, versions, or prices are never coerced into IPv4 hosts.
+pub fn explicit_key(text: &str) -> Option<String> {
+    let normalized = key(text)?;
+    match normalized.parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => text.parse::<std::net::Ipv4Addr>().ok().map(|_| normalized),
+        Ok(IpAddr::V6(_)) => Some(normalized),
+        Err(_) => normalized.contains('.').then_some(normalized),
+    }
+}
+
 /// `name` as [`key`] keys it, or, when the URL parser reads no host in it,
 /// in lower case without its trailing dot: the key a lookup of any text
 /// takes, so it matches only a host written the same way.

@@ -19,7 +19,7 @@ use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, HttpMethod
 use goodfetch_protocol::foxhound::progress::CrawlRunProgress;
 use goodfetch_protocol::foxhound::rejections::RejectedRecord;
 use goodfetch_protocol::foxhound::report::{CrawlRunReport, RUN_REPORT_SO_FAR, RunReportSoFar};
-use goodfetch_protocol::run::{RunFinishParams, RunId, RunParams, RunStopParams, Tags};
+use goodfetch_protocol::run::{Recording, RunFinishParams, RunId, RunParams, RunStopParams, Tags};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -538,6 +538,15 @@ impl StartCrawl {
     pub fn limits(self, limits: Limits) -> Self {
         Self {
             start: self.start.limits(limits),
+            ..self
+        }
+    }
+
+    /// Replays or records a Response recording for this crawl Run, as
+    /// [`crate::StartCrawl::recording`] does (ADR 0105).
+    pub fn recording(self, recording: Recording) -> Self {
+        Self {
+            start: self.start.recording(recording),
             ..self
         }
     }

@@ -13,7 +13,7 @@ use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_LABEL, CRAWL_START, CrawlExtraction, CrawlStartParams, CrawlStarted,
 };
 use goodfetch_protocol::foxhound::declaration::CrawlDeclaration;
-use goodfetch_protocol::run::{RunId, Tags};
+use goodfetch_protocol::run::{Recording, RunId, Tags};
 use goodfetch_protocol::settings::SettingInvalidDetails;
 
 use super::{Crawl, CrawlId, CrawlRun, code_free_params};
@@ -191,6 +191,15 @@ impl StartCrawl {
     pub fn limits(mut self, limits: Limits) -> Self {
         if let Ok(params) = &mut self.params {
             params.limits = limits.into();
+        }
+        self
+    }
+
+    /// Replays or records a Response recording for this crawl Run, as
+    /// [`Start::recording`](crate::Start::recording) does (ADR 0105).
+    pub fn recording(mut self, recording: Recording) -> Self {
+        if let Ok(params) = &mut self.params {
+            params.recording = Some(recording);
         }
         self
     }

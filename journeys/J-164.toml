@@ -1,0 +1,43 @@
+#:schema ./journey.schema.json
+id = "J-164"
+title = "Archive a crawl as WARC and replay it as a recording"
+goal = """
+A person runs a crawl over the Proving ground's catalog with `warc.enabled` \
+turned on so Foxhound writes a WARC 1.1 archive of its committed responses, \
+then runs the same crawl again offline with the written WARC file as its \
+`recording` in `replay` mode. The first crawl MUST write a WARC 1.1 file and \
+commit the catalog's Records verified by the oracle; the second crawl MUST \
+commit the exact same Records verified by the oracle, MUST send the Proving \
+ground no request, and MUST list no miss in its Run report (ADRs 0105 and 0122)."""
+area = 6
+product = "foxhound"
+status = "active"
+covers = ["story:6-302"]
+
+[proving_ground]
+seed = 164
+tasks = [
+  { id = "catalog/1", digest = "a4d1d134d3a2c8a7714d3f6eed024b73e9ad4c0f38403c7997f2323ba46311d0" },
+]
+
+[surfaces]
+sdk-rust = "M2"
+sdk-typescript = "M2"
+sdk-python = "M2"
+
+[[steps]]
+text = "Run a crawl of the catalog with `warc.enabled` turned on so Foxhound writes a WARC 1.1 file of its responses"
+
+[[steps]]
+text = "Run the same crawl again offline with the written WARC file as its Response recording in replay mode"
+
+[[expect]]
+text = "The oracle verifies the catalog Records committed by the first crawl"
+task = "catalog/1"
+
+[[expect]]
+text = "The oracle verifies the catalog Records committed by the replayed crawl"
+task = "catalog/1"
+
+[[expect]]
+text = "The replayed crawl commits the exact same Records as the first crawl, sends the Proving ground no request, and lists no miss in its Run report"

@@ -132,6 +132,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import (
         KeyValueStoreAttempt,
         PageId,
+        Recording,
         RunId,
         SessionId,
     )
@@ -1836,6 +1837,7 @@ class CrawlRuns:
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
+        recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
     ) -> AsyncCrawlRun:
@@ -1860,6 +1862,7 @@ class CrawlRuns:
             tags=tags,
             limits=limits,
             settings=settings,
+            recording=recording,
             detached=detached,
             workers=workers,
         )
@@ -1875,6 +1878,7 @@ class CrawlRuns:
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
+        recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
     ) -> CrawlRun:
@@ -1906,6 +1910,7 @@ class CrawlRuns:
             tags=tags,
             limits=limits,
             settings=settings,
+            recording=recording,
             detached=detached,
             workers=workers,
         )
@@ -1922,6 +1927,7 @@ class CrawlRuns:
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
+        recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
     ) -> AsyncCrawlRun:
@@ -1962,6 +1968,8 @@ class CrawlRuns:
             fields["limits"] = run_limits
         if settings is not None:
             fields["settings"] = settings_on_wire(settings)
+        if recording is not None:
+            fields["recording"] = recording
         # The start carries the project file `connect()` read (ADR 0083).
         project = self._connection.project
         if project is not None:

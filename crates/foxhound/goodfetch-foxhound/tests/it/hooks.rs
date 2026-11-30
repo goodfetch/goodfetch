@@ -1142,7 +1142,7 @@ impl RouteOwnFetchUrls {
         }
     }
 
-    fn override_for(&self, req_url: &str, route_id: Value) -> Value {
+    fn override_for(&self, req_url: &str, route_id: &Value) -> Value {
         if req_url == self.cookie {
             json!({ "route_id": route_id, "headers": { "cookie": "injected=1" } })
         } else if req_url == self.method {
@@ -1185,7 +1185,7 @@ fn drive_route_own_fetch_crawl(
     engine: &mut goodfetch_test_client::Attached,
     run_id: &str,
     urls: &RouteOwnFetchUrls,
-    settings: Value,
+    settings: &Value,
 ) -> std::collections::BTreeMap<String, Value> {
     let params = json!({
         "run_id": run_id,
@@ -1213,8 +1213,7 @@ fn drive_route_own_fetch_crawl(
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
-                let override_params =
-                    urls.override_for(&req_url, message["params"]["route_id"].clone());
+                let override_params = urls.override_for(&req_url, &message["params"]["route_id"]);
                 call_seq += 1;
                 let cont = engine.call(
                     &format!("route-cont-{call_seq}"),
@@ -1398,6 +1397,86 @@ fn run_collie_route_positive_control(
 /// `robots.txt`; and the same route on a Collie program's own page keeps its
 /// normal rules (ADR 0104, issue 777).
 ///
+fn assert_route_own_fetch_outcomes(
+    proving_ground: &ProvingGround,
+    urls: &RouteOwnFetchUrls,
+    route_errors: &std::collections::BTreeMap<String, Value>,
+    by_url: &Map<String, Value>,
+    secret_value: &str,
+    stderr: &str,
+) {
+    for (case_url, label) in [
+        (&urls.cookie, "cookie"),
+        (&urls.method, "method"),
+        (&urls.body, "body"),
+        (&urls.literal_auth, "literal_auth"),
+    ] {
+        assert_eq!(
+            route_errors.get(case_url),
+            Some(&json!("page_value_invalid")),
+            "route.continue must fail with page_value_invalid for {label}: {route_errors:?}\n{stderr}"
+        );
+        assert_eq!(by_url[case_url]["kind"], json!("failed"), "{label}");
+        assert_eq!(
+            by_url[case_url]["error"]["code"],
+            json!("page_value_invalid"),
+            "{label}"
+        );
+    }
+    for aborted_path in [
+        "/case/cookie",
+        "/case/method",
+        "/case/body",
+        "/case/literal-auth",
+    ] {
+        assert!(
+            requests_for(proving_ground, ROUTE_EDGE_HOST, aborted_path).is_empty(),
+            "aborted request {aborted_path} must never reach the site"
+        );
+    }
+
+    assert_eq!(by_url[&urls.placeholder_auth]["kind"], json!("succeeded"));
+    let placeholder_reqs = requests_for(proving_ground, ROUTE_EDGE_HOST, "/case/placeholder-auth");
+    assert_eq!(placeholder_reqs.len(), 1);
+    assert_eq!(
+        placeholder_reqs[0].header("authorization"),
+        Some(format!("Bearer {secret_value}").as_str())
+    );
+
+    assert_eq!(by_url[&urls.rewrite_oos]["kind"], json!("skipped"));
+    assert_eq!(by_url[&urls.rewrite_oos]["reason"], json!("out_of_scope"));
+    assert_eq!(
+        requests_for(
+            proving_ground,
+            HOOK_ELSEWHERE_HOST,
+            "/rewritten-out-of-scope"
+        ),
+        [] as [goodfetch_test_support::ObservedRequest; 0]
+    );
+
+    assert_eq!(by_url[&urls.rewrite_robots]["kind"], json!("skipped"));
+    assert_eq!(by_url[&urls.rewrite_robots]["reason"], json!("robots_txt"));
+    assert_eq!(
+        requests_for(proving_ground, ROUTE_EDGE_HOST, "/private/disallowed"),
+        [] as [goodfetch_test_support::ObservedRequest; 0]
+    );
+
+    assert_eq!(by_url[&urls.rewrite_ok]["kind"], json!("succeeded"));
+    assert_eq!(
+        requests_for(proving_ground, ROUTE_EDGE_HOST, "/rewritten-allowed").len(),
+        1
+    );
+
+    let collie_reqs = requests_for(proving_ground, HOOK_ELSEWHERE_HOST, "/collie-rewritten");
+    assert_eq!(collie_reqs.len(), 1);
+    assert_eq!(collie_reqs[0].method, "POST");
+    assert_eq!(collie_reqs[0].header("cookie"), Some("collie=1"));
+    assert_eq!(
+        collie_reqs[0].header("authorization"),
+        Some("Bearer collie-raw")
+    );
+}
+
 /// Covers: story:5-140, error:page_value_invalid
 #[test]
 fn route_overrides_on_crawl_own_fetch_follow_hook_rules_while_collie_page_is_unchanged() {
@@ -1432,7 +1511,7 @@ fn route_overrides_on_crawl_own_fetch_follow_hook_rules_while_collie_page_is_unc
     settings["crawl"]["scope"] = json!({ "strategy": "same_hostname" });
     settings["site_preferences"] = json!({ "respect_robots_txt": true });
 
-    let route_errors = drive_route_own_fetch_crawl(&mut engine, run_id, &urls, settings);
+    let route_errors = drive_route_own_fetch_crawl(&mut engine, run_id, &urls, &settings);
     let read = engine.call(
         "outcomes",
         "run.outcomes",
@@ -1454,71 +1533,12 @@ fn route_overrides_on_crawl_own_fetch_follow_hook_rules_while_collie_page_is_unc
         })
         .collect();
 
-    for (case_url, label) in [
-        (&urls.cookie, "cookie"),
-        (&urls.method, "method"),
-        (&urls.body, "body"),
-        (&urls.literal_auth, "literal_auth"),
-    ] {
-        assert_eq!(
-            route_errors.get(case_url),
-            Some(&json!("page_value_invalid")),
-            "route.continue must fail with page_value_invalid for {label}: {route_errors:?}\n{stderr}"
-        );
-        assert_eq!(by_url[case_url]["kind"], json!("failed"), "{label}");
-        assert_eq!(
-            by_url[case_url]["error"]["code"],
-            json!("page_value_invalid"),
-            "{label}"
-        );
-    }
-    for aborted_path in [
-        "/case/cookie",
-        "/case/method",
-        "/case/body",
-        "/case/literal-auth",
-    ] {
-        assert!(
-            requests_for(&proving_ground, ROUTE_EDGE_HOST, aborted_path).is_empty(),
-            "aborted request {aborted_path} must never reach the site"
-        );
-    }
-
-    assert_eq!(by_url[&urls.placeholder_auth]["kind"], json!("succeeded"));
-    let placeholder_reqs = requests_for(&proving_ground, ROUTE_EDGE_HOST, "/case/placeholder-auth");
-    assert_eq!(placeholder_reqs.len(), 1);
-    assert_eq!(
-        placeholder_reqs[0].header("authorization"),
-        Some(format!("Bearer {secret_value}").as_str())
-    );
-
-    assert_eq!(by_url[&urls.rewrite_oos]["kind"], json!("skipped"));
-    assert_eq!(by_url[&urls.rewrite_oos]["reason"], json!("out_of_scope"));
-    assert!(
-        requests_for(
-            &proving_ground,
-            HOOK_ELSEWHERE_HOST,
-            "/rewritten-out-of-scope"
-        )
-        .is_empty()
-    );
-
-    assert_eq!(by_url[&urls.rewrite_robots]["kind"], json!("skipped"));
-    assert_eq!(by_url[&urls.rewrite_robots]["reason"], json!("robots_txt"));
-    assert!(requests_for(&proving_ground, ROUTE_EDGE_HOST, "/private/disallowed").is_empty());
-
-    assert_eq!(by_url[&urls.rewrite_ok]["kind"], json!("succeeded"));
-    assert_eq!(
-        requests_for(&proving_ground, ROUTE_EDGE_HOST, "/rewritten-allowed").len(),
-        1
-    );
-
-    let collie_reqs = requests_for(&proving_ground, HOOK_ELSEWHERE_HOST, "/collie-rewritten");
-    assert_eq!(collie_reqs.len(), 1);
-    assert_eq!(collie_reqs[0].method, "POST");
-    assert_eq!(collie_reqs[0].header("cookie"), Some("collie=1"));
-    assert_eq!(
-        collie_reqs[0].header("authorization"),
-        Some("Bearer collie-raw")
+    assert_route_own_fetch_outcomes(
+        &proving_ground,
+        &urls,
+        &route_errors,
+        &by_url,
+        &secret_value,
+        &stderr,
     );
 }

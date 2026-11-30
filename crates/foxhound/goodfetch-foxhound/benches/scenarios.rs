@@ -1391,6 +1391,83 @@ async fn serve(
     serve_with(site, None, crawl_start, on).await
 }
 
+/// Drives the in-memory client side of [`serve_with`] through crawl start,
+/// handler calls, finish, and record streaming.
+async fn drive_client(
+    dialer: transport::InMemoryDialer,
+    crawl_start: &Value,
+    run: &str,
+    handler: Option<Handler>,
+    navigation: Navigation,
+    credits: &str,
+    after_start: AfterStart,
+) -> (Vec<Value>, u64, u64, u64) {
+    let (reader, mut writer) = dialer
+        .connect()
+        .await
+        .expect("invariant: the engine listens")
+        .split();
+    let mut lines = BufReader::new(reader).lines();
+    send(&mut writer, &hello()).await;
+    send(&mut writer, &encode(crawl_start)).await;
+    let mut records = Vec::new();
+    let mut unchanged_outcomes = 0u64;
+    let mut changed_outcomes = 0u64;
+    let mut requests = Handled::of(handler, navigation);
+    let mut calls_out = 0;
+    while let Some(line) = next_line(&mut lines).await {
+        let message = decode(&line);
+        if requests.read(&message, &mut writer).await {
+            continue;
+        }
+        if message["id"] == "start" && after_start == AfterStart::BarrierCalls {
+            assert!(message.get("result").is_some(), "{message}");
+            send(&mut writer, &set(run)).await;
+            send(&mut writer, &add_seed(run)).await;
+            calls_out = BARRIER_CALLS;
+        } else if message["id"] == "start" && after_start == AfterStart::Continuous {
+            assert!(message.get("result").is_some(), "{message}");
+            tokio::time::sleep(std::time::Duration::from_millis(CONTINUOUS_SETTLE_MS)).await;
+            send(&mut writer, &finish(run)).await;
+        } else if message["id"] == "start" {
+            assert!(message.get("result").is_some(), "{message}");
+            send(&mut writer, &finish(run)).await;
+        } else if message["id"] == "set" || message["id"] == "add" {
+            assert!(message.get("result").is_some(), "{message}");
+            calls_out -= 1;
+            if calls_out == 0 {
+                send(&mut writer, &finish(run)).await;
+            }
+        } else if message["id"] == "finish" {
+            assert!(message.get("result").is_some(), "{message}");
+            unchanged_outcomes = message["result"]["requests"]["unchanged"]
+                .as_u64()
+                .unwrap_or(0);
+            changed_outcomes = message["result"]["requests"]["succeeded"]
+                .as_u64()
+                .unwrap_or(0);
+            if handler.is_some() {
+                break;
+            }
+            send(&mut writer, &records_of(run)).await;
+            send(&mut writer, credits).await;
+        } else if message["method"] == "$/record" {
+            records.push(message["params"]["record"]["value"].clone());
+        } else if message["id"] == "records" {
+            assert!(message.get("result").is_some(), "{message}");
+            break;
+        }
+    }
+    writer.shutdown().await.expect("invariant: in memory");
+    while let Ok(Some(_)) = lines.next_line().await {}
+    (
+        records,
+        requests.answered(),
+        unchanged_outcomes,
+        changed_outcomes,
+    )
+}
+
 /// [`serve`], with an optional in-memory [`BrowserPages`] stand-in for `auto`
 /// tier choice without a real browser process (issue 2513).
 async fn serve_with(
@@ -1425,72 +1502,15 @@ async fn serve_with(
         .as_str()
         .expect("invariant: a crawl's start names its Run");
     let (network, dialer) = transport::in_memory();
-    let client = async {
-        let (reader, mut writer) = dialer
-            .connect()
-            .await
-            .expect("invariant: the engine listens")
-            .split();
-        let mut lines = BufReader::new(reader).lines();
-        send(&mut writer, &hello()).await;
-        send(&mut writer, &encode(crawl_start)).await;
-        let mut records = Vec::new();
-        let mut unchanged_outcomes = 0u64;
-        let mut changed_outcomes = 0u64;
-        let mut handled = Handled::of(handler, navigation);
-        let mut calls_out = 0;
-        while let Some(line) = next_line(&mut lines).await {
-            let message = decode(&line);
-            if handled.read(&message, &mut writer).await {
-                continue;
-            }
-            if message["id"] == "start" && after_start == AfterStart::BarrierCalls {
-                assert!(message.get("result").is_some(), "{message}");
-                send(&mut writer, &set(run)).await;
-                send(&mut writer, &add_seed(run)).await;
-                calls_out = BARRIER_CALLS;
-            } else if message["id"] == "start" && after_start == AfterStart::Continuous {
-                assert!(message.get("result").is_some(), "{message}");
-                tokio::time::sleep(std::time::Duration::from_millis(CONTINUOUS_SETTLE_MS)).await;
-                send(&mut writer, &finish(run)).await;
-            } else if message["id"] == "start" {
-                assert!(message.get("result").is_some(), "{message}");
-                send(&mut writer, &finish(run)).await;
-            } else if message["id"] == "set" || message["id"] == "add" {
-                assert!(message.get("result").is_some(), "{message}");
-                calls_out -= 1;
-                if calls_out == 0 {
-                    send(&mut writer, &finish(run)).await;
-                }
-            } else if message["id"] == "finish" {
-                assert!(message.get("result").is_some(), "{message}");
-                unchanged_outcomes = message["result"]["requests"]["unchanged"]
-                    .as_u64()
-                    .unwrap_or(0);
-                changed_outcomes = message["result"]["requests"]["succeeded"]
-                    .as_u64()
-                    .unwrap_or(0);
-                if handler.is_some() {
-                    break;
-                }
-                send(&mut writer, &records_of(run)).await;
-                send(&mut writer, &credits).await;
-            } else if message["method"] == "$/record" {
-                records.push(message["params"]["record"]["value"].clone());
-            } else if message["id"] == "records" {
-                assert!(message.get("result").is_some(), "{message}");
-                break;
-            }
-        }
-        writer.shutdown().await.expect("invariant: in memory");
-        while let Ok(Some(_)) = lines.next_line().await {}
-        (
-            records,
-            handled.answered(),
-            unchanged_outcomes,
-            changed_outcomes,
-        )
-    };
+    let client = drive_client(
+        dialer,
+        crawl_start,
+        run,
+        handler,
+        navigation,
+        &credits,
+        after_start,
+    );
     let (served, read) = tokio::join!(
         engine.run_attached(
             Network::InMemory(network),

@@ -766,7 +766,7 @@ fn a_page_whose_blocked_ads_do_not_change_results_keeps_blocking_on() {
 /// invalidates the choice when it stops matching so the very next request
 /// runs as a sample again (ADR 0020; issue 1639).
 ///
-/// Covers: story:5-114, story:5-116, operation:crawl_request.handle
+/// Covers: story:5-114, story:5-116
 #[test]
 fn a_declared_total_mismatch_invalidates_the_learned_tier_and_samples_the_next_request() {
     let env = TestEnv::new();

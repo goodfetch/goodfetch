@@ -649,6 +649,33 @@ impl Pool {
         self.seat_of((placement, egress, emulation), None, carried, tasks)
     }
 
+    /// A seat for a Session on an engine-managed loopback CDP server (such
+    /// as `lightpanda serve`, issue 1653): never enters Chromium's pool,
+    /// creates its own browser context on that server, and closes its
+    /// connection when the Run ends.
+    pub(crate) fn local_cdp_seat(&self, ws_url: String, tasks: TaskStarter) -> Seat {
+        let browser = Arc::new(BorrowedBrowser::new_local(
+            Arc::clone(&self.shared.run),
+            ws_url,
+        ));
+        lock(&self.shared.browsers)
+            .borrowed
+            .push(Arc::clone(&browser));
+        self.seat_of(
+            (
+                (BrowserPlacement::Shared, Window::Headless),
+                SessionEgress::default(),
+                SessionEmulation::borrowed(),
+            ),
+            Some(BorrowedSeat {
+                browser,
+                context: None,
+            }),
+            Carried::default(),
+            tasks,
+        )
+    }
+
     /// A seat for a Session on the Borrowed browser at `cdp_url`, which
     /// never enters the pool: it is neither recycled, nor counted, nor
     /// closed (ADR 0056). Its tasks are `tasks`', as [`Pool::seat`]'s.

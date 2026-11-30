@@ -17,7 +17,7 @@ use goodfetch_protocol::settings::page_check::PageCheck;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Choosing, Forced, HttpFrom, LabelSettings, SetTier, TierChoice, Unserved, undeclared, unserved,
+    Choosing, Forced, HttpFrom, LabelSettings, RunTier, TierChoice, Unserved, undeclared, unserved,
 };
 
 /// The Labels named in `labels`, each declared with its nested settings.
@@ -55,32 +55,32 @@ fn forced(tier: FetchTier, label: Option<&str>) -> TierChoice {
 #[rstest::rstest]
 #[case::label_forces_its_own(
     "list",
-    SetTier::Forced(FetchTier::Browser),
+    RunTier::Forced(FetchTier::Browser),
     forcing(FetchTier::Http, Some("list"))
 )]
 #[case::another_label_takes_the_runs(
     "page",
-    SetTier::Forced(FetchTier::Browser),
+    RunTier::Forced(FetchTier::Browser),
     forcing(FetchTier::Browser, None)
 )]
-#[case::an_auto_the_run_set("page", SetTier::Auto, Choosing::Engine)]
+#[case::an_auto_the_run_set("page", RunTier::Auto, Choosing::Engine)]
 #[case::an_auto_the_label_set_under_a_forced_run(
     "auto",
-    SetTier::Forced(FetchTier::Browser),
+    RunTier::Forced(FetchTier::Browser),
     Choosing::Engine
 )]
-#[case::an_auto_the_label_set_under_the_default("auto", SetTier::Unset, Choosing::Engine)]
-#[case::the_default_is_the_engines_choice("page", SetTier::Unset, Choosing::Engine)]
-#[case::undeclared_under_the_default("other", SetTier::Unset, Choosing::Engine)]
+#[case::an_auto_the_label_set_under_the_default("auto", RunTier::Auto, Choosing::Engine)]
+#[case::the_default_is_the_engines_choice("page", RunTier::Auto, Choosing::Engine)]
+#[case::undeclared_under_the_default("other", RunTier::Auto, Choosing::Engine)]
 #[case::undeclared_under_a_forced_run(
     "other",
-    SetTier::Forced(FetchTier::Http),
+    RunTier::Forced(FetchTier::Http),
     forcing(FetchTier::Http, None)
 )]
-#[case::undeclared_under_an_auto_the_run_set("other", SetTier::Auto, Choosing::Engine)]
+#[case::undeclared_under_an_auto_the_run_set("other", RunTier::Auto, Choosing::Engine)]
 fn a_labels_tier_forces_its_own_requests_over_the_runs(
     #[case] label: &str,
-    #[case] run: SetTier,
+    #[case] run: RunTier,
     #[case] expected: Choosing,
 ) {
     let tiers = LabelSettings::of(&declared(&[
@@ -258,7 +258,7 @@ fn a_requests_http_leaves_from_its_labels_choice_else_the_runs(
     assert_eq!(
         (
             labels.http_from(label, run),
-            labels.choose("api", SetTier::Unset)
+            labels.choose("api", RunTier::Auto)
         ),
         (expected, Choosing::Engine)
     );
@@ -352,7 +352,7 @@ fn a_labels_page_check_is_read_whole() {
             labels.page_check("app"),
             labels.page_check("page"),
             labels.page_check("other"),
-            labels.choose("app", SetTier::Unset),
+            labels.choose("app", RunTier::Auto),
         ),
         (
             Some(&serde_json::from_value::<PageCheck>(check).unwrap()),
@@ -377,7 +377,7 @@ fn a_labels_session_source_is_taken_beside_its_tier(#[case] settings: Value) {
     let tiers = LabelSettings::of(&declared(&[("account", settings)])).unwrap();
 
     assert_eq!(
-        tiers.choose("account", SetTier::Unset),
+        tiers.choose("account", RunTier::Auto),
         forcing(FetchTier::Browser, Some("account"))
     );
 }

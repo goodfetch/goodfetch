@@ -63,6 +63,9 @@ pub(crate) async fn follow(
     (tasks, span): (&TaskStarter, &tracing::Span),
     handlers: Vec<OnChild>,
 ) -> Result<(), CallError> {
+    if !cdp.attaches_children() {
+        return Ok(());
+    }
     let page = cdp.session().clone();
     let told = told_by(page.clone(), cdp.child_events(&page));
     tasks.spawn(

@@ -44,7 +44,7 @@ fn sample(learned: &mut Learned, page: u32) {
     let AttemptPlan::Sample(sampled) = plan(learned, page) else {
         panic!("page {page} is no sample");
     };
-    learned.classify(&sampled, Weighed::Matched, NOW);
+    learned.classify(&sampled, Weighed::Matched, false, NOW);
 }
 
 /// What a crawl whose Label `static` matched its three samples learned.

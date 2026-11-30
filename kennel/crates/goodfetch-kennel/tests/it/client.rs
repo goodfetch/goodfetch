@@ -956,6 +956,7 @@ fn add_seeds_streams_the_seeds_within_the_calls_credits_and_reports_its_counts()
             forefront: false,
             method: HttpMethod::default(),
             headers: std::collections::BTreeMap::new(),
+            secret_headers: std::collections::BTreeMap::new(),
             body: None,
             key: None,
         })

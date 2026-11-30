@@ -326,7 +326,7 @@ impl Stored {
                     drop(answer.send(self.hop_on_reader(hop, asks)));
                     return None;
                 }
-                if let HopAsk::Check = asks {
+                if matches!(asks, HopAsk::Check | HopAsk::Rewrite) {
                     self.work.count(Row::HopTransactions);
                 }
                 self.queue(answer, unsynced, move |connection| {
@@ -537,6 +537,17 @@ impl Stored {
                 &hop.crawl_request,
                 (&hop.url, &hop.method, hop.body.as_deref()),
             ),
+            HopAsk::Rewrite => match self.invariants.frontier().admit_rewrite(
+                connection,
+                &self.egress,
+                &hop.url,
+            )? {
+                Some(goodfetch_protocol::foxhound::outcomes::SkipReason::OutOfScope) => {
+                    Ok(goodfetch_frontier::Hop::OutOfScope)
+                }
+                Some(_) => Ok(goodfetch_frontier::Hop::DomainPolicy),
+                None => Ok(goodfetch_frontier::Hop::Follow),
+            },
             HopAsk::Reached => goodfetch_frontier::admit_reached(
                 connection,
                 self.invariants.frontier().unwritten(),
@@ -558,12 +569,12 @@ impl Stored {
             let hop = Arc::new(hop);
             let unsynced = Syncing::Deferred { charged: 0 };
             match asks {
-                HopAsk::Check => {
+                HopAsk::Check | HopAsk::Rewrite => {
                     let before = this.commits();
                     let (reading, asked) = (this.clone(), Arc::clone(&hop));
                     let answer = this
                         .writer
-                        .read(move |connection| reading.hop(connection, &asked, HopAsk::Check))
+                        .read(move |connection| reading.hop(connection, &asked, asks))
                         .await?;
                     let widened = this
                         .invariants
@@ -579,7 +590,7 @@ impl Stored {
                     let writing = this.clone();
                     Ok(place
                         .write_with(unsynced, move |connection| {
-                            writing.hop(connection, &hop, HopAsk::Check)
+                            writing.hop(connection, &hop, asks)
                         })
                         .await?)
                 }

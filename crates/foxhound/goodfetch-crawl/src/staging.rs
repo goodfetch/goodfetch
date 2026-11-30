@@ -61,11 +61,14 @@ use goodfetch_protocol::foxhound::crawl::{
     ATTEMPT_ENDED, CRAWL_MAX_STAGED_ENQUEUES, EFFECT_STAGING_REFUSED, STAGING_FULL,
     StagingFullDetails,
 };
+use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::outcomes::NotAddedAtCommit;
 use goodfetch_protocol::foxhound::provenance::RobotsTxtMark;
+use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::run::CrawlRequestRef;
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 
 use crate::work_items::{AttemptKey, Changed, Decided, Fetched, FieldsRead, Positions};
 
@@ -96,6 +99,17 @@ struct Admitted {
     positions: BTreeMap<String, u64>,
 }
 
+/// The page an attempt's live handler is currently running on, read by
+/// `crawl_request.kept_response` and `crawl_request.kept_responses` (ADR 0110).
+#[derive(Clone)]
+pub(crate) struct ActivePage {
+    pub(crate) page_id: PageId,
+    pub(crate) tier: FetchTier,
+    pub(crate) label: String,
+    pub(crate) keeps_responses: bool,
+    pub(crate) ended: watch::Receiver<bool>,
+}
+
 /// What one attempt staged so far.
 struct Entry {
     /// The crawl request the attempt serves.
@@ -114,6 +128,8 @@ struct Entry {
     fields: FieldsRead,
     /// How many declared Effects' bodies run in it.
     effects: u32,
+    /// The page this attempt's handler is currently running on, if any.
+    active_page: Option<(ActivePage, watch::Sender<bool>)>,
 }
 
 impl Entry {
@@ -128,6 +144,7 @@ impl Entry {
             fetched: Fetched::default(),
             fields: FieldsRead::default(),
             effects: 0,
+            active_page: None,
         }
     }
 }
@@ -181,6 +198,11 @@ impl SetAside {
     /// The Records the attempt pushed, in order, read where they are.
     pub(crate) fn records(&self) -> &[PushedRecord] {
         self.0.records.records()
+    }
+
+    /// The Frontier identities of the requests the attempt staged.
+    pub(crate) fn enqueues(&self) -> BTreeSet<String> {
+        enqueues_of(&self.0.staged)
     }
 }
 
@@ -341,6 +363,53 @@ impl Staging {
         self.entries().insert(key, Entry::new(request));
     }
 
+    /// Registers the active handler page for the attempt `(work_item, lease_epoch)`.
+    pub(crate) fn set_active_page(
+        &self,
+        work_item: &str,
+        lease_epoch: u64,
+        page_id: PageId,
+        tier: FetchTier,
+        label: String,
+        keeps_responses: bool,
+    ) {
+        let mut entries = self.entries();
+        if let Some(entry) = entries.get_mut(&AttemptKey::of(work_item, lease_epoch)) {
+            if let Some((_, prev)) = entry.active_page.take() {
+                let _ = prev.send(true);
+            }
+            let (tx, rx) = watch::channel(false);
+            entry.active_page = Some((
+                ActivePage {
+                    page_id,
+                    tier,
+                    label,
+                    keeps_responses,
+                    ended: rx,
+                },
+                tx,
+            ));
+        }
+    }
+
+    /// Clears the active handler page for `(work_item, lease_epoch)` and wakes
+    /// any waiting `crawl_request.kept_response` call.
+    pub(crate) fn clear_active_page(&self, work_item: &str, lease_epoch: u64) {
+        let mut entries = self.entries();
+        if let Some(entry) = entries.get_mut(&AttemptKey::of(work_item, lease_epoch))
+            && let Some((_, tx)) = entry.active_page.take()
+        {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Returns the active handler page of `(work_item, lease_epoch)`, if any.
+    pub(crate) fn active_page(&self, work_item: &str, lease_epoch: u64) -> Option<ActivePage> {
+        self.entries()
+            .get(&AttemptKey::of(work_item, lease_epoch))
+            .and_then(|entry| entry.active_page.as_ref().map(|(page, _)| page.clone()))
+    }
+
     /// Discards what the attempt staged, as it ends without committing,
     /// and answers what it had staged; every later staging call of it
     /// fails with `attempt_ended`.
@@ -354,7 +423,8 @@ impl Staging {
             .unwrap_or_default()
     }
 
-    /// What the attempt staged so far, which stays staged.
+    /// What the attempt staged so far, which stays staged (test helper).
+    #[cfg(test)]
     pub(crate) fn pushed(&self, work_item: &str, lease_epoch: u64) -> SoFar {
         self.entries()
             .get(&AttemptKey::of(work_item, lease_epoch))
@@ -368,13 +438,19 @@ impl Staging {
     /// Sets aside what `attempt` staged so far and stages anew, while a run
     /// whose staging is then discarded runs after it: a sample's
     /// `discovered_api` run, which needs the browser's run before it (ADR
-    /// 0103), or the Record stage's Hooks, which read its Records where
-    /// they are (ADR 0104). `None` once the attempt ended.
+    /// 0103), a sample's blocking-off browser run (issue 1637), or the
+    /// Record stage's Hooks, which read its Records where they are (ADR
+    /// 0104). Its robots.txt mark, which holds for its request's URL
+    /// whatever the run, is kept on the fresh staging too. `None` once the
+    /// attempt ended.
     pub(crate) fn set_aside(&self, attempt: AttemptKey<&str>) -> Option<SetAside> {
         let mut entries = self.entries();
         let entry = entries.get_mut(&attempt.owned())?;
         let request = Arc::clone(&entry.request);
-        Some(SetAside(std::mem::replace(entry, Entry::new(request))))
+        let robots_txt = entry.fetched.robots_txt;
+        let mut fresh = Entry::new(request);
+        fresh.fetched.robots_txt = robots_txt;
+        Some(SetAside(std::mem::replace(entry, fresh)))
     }
 
     /// Puts back what [`Staging::set_aside`] set aside, in place of what
@@ -384,6 +460,13 @@ impl Staging {
         if let Some(entry) = self.entries().get_mut(&attempt.owned()) {
             *entry = set_aside.0;
         }
+    }
+
+    /// How many Records `attempt` pushed into staging so far.
+    pub(crate) fn record_count(&self, attempt: AttemptKey<&str>) -> usize {
+        self.entries()
+            .get(&attempt.owned())
+            .map_or(0, |entry| entry.records.records().len())
     }
 
     /// Takes out what the attempt staged, to commit it; every later staging

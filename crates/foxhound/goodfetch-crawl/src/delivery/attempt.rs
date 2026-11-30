@@ -80,6 +80,7 @@
 //! tier one method of [`On`], kept whole so every tier's run hands its
 //! handler the same request, response and Provenance.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -92,6 +93,7 @@ use goodfetch_engine::deadline::Enclosing;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
 use goodfetch_engine::metrics::Counted;
+use goodfetch_engine::response_cache::WallAllowance;
 use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::retry_after::RetryAfter;
 use goodfetch_engine::run_identity::RunIdentity;
@@ -99,10 +101,10 @@ use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_fetch_tier::{
-    Capture, Chosen, FetchFailure, FetchTiers, HandOver, HeldPlace, HopChecks, HttpTier, Judged,
-    PAGE_CHECK_CALL, PageFacts, PooledSession, Redirected, ReplayPlan, Request, Requester,
-    RobotsTxtCopies, RunHandOver, SitePreferences, Stop, TierChoice, Unfollowed, infer_plan,
-    light_browser_unsent, tier_provenance, tier_serves,
+    BrowserSampleFacts, Capture, Chosen, FetchFailure, FetchTiers, HandOver, HeldPlace, HopChecks,
+    HttpTier, Judged, PAGE_CHECK_CALL, PageFacts, PooledSession, Redirected, RemovedFields,
+    ReplayPlan, Request, Requester, RobotsTxtCopies, RunHandOver, SitePreferences, Stop,
+    TierChoice, Unfollowed, infer_plan, light_browser_unsent, tier_provenance, tier_serves,
 };
 use goodfetch_frontier::DomainKeys;
 use goodfetch_protocol::browser_cache::PinnedBy;
@@ -146,7 +148,9 @@ use crate::lease::{CommitError, SoFar, WorkItemLease};
 use crate::progress::SharedInFlight;
 use crate::run_state::{Asking, Escalated};
 use crate::tier_choice::weighing::{self, StagedRun};
-use crate::tier_choice::{AttemptPlan, Between, Replay, Sampled, Weighed};
+use crate::tier_choice::{
+    AttemptPlan, Between, ForcedOutcome, ForcedSample, Replay, Sampled, Weighed,
+};
 use crate::tier_race::Raced;
 use crate::work_items::{Fetched, Leased};
 
@@ -311,6 +315,9 @@ pub(super) struct Tiering {
     plan: AttemptPlan,
     /// Whether a sample also runs on `light_browser`.
     light: bool,
+    /// Whether this request's Label on its domain learned to keep
+    /// Filter-list blocking off (ADR 0047; issue 1637).
+    blocking_off: bool,
     /// The Page check the request's Label declares of its own.
     page_check: Option<PageCheck>,
     second_copies: SecondCopies,
@@ -376,6 +383,7 @@ impl Tiering {
             http: http.cloned(),
             plan,
             light,
+            blocking_off: false,
             page_check,
             second_copies: second_copies.clone(),
             sends_from: SendsFrom::Browser,
@@ -386,6 +394,13 @@ impl Tiering {
             revisit: RevisitPlan::default(),
             warc: None,
         }
+    }
+
+    /// The same, disabling Filter-list blocking on its browser runs when
+    /// `blocking_off` (ADR 0047; issue 1637).
+    pub(super) fn blocking_off(mut self, blocking_off: bool) -> Self {
+        self.blocking_off = blocking_off;
+        self
     }
 
     /// Attaches a per-attempt WARC capture tap to this tiering's HTTP
@@ -447,8 +462,15 @@ impl Tiering {
     pub(super) fn tier(&self) -> Option<FetchTier> {
         match &self.plan {
             AttemptPlan::Sitemap | AttemptPlan::Syndication => None,
-            AttemptPlan::On(choice) => Some(choice.tier.clone()),
-            AttemptPlan::Replayed(_) => Some(FetchTier::DiscoveredApi),
+            AttemptPlan::On(choice)
+            | AttemptPlan::OnNoWallTest(choice)
+            | AttemptPlan::ForcedWalled(choice) => Some(choice.tier.clone()),
+            AttemptPlan::Replayed(_) | AttemptPlan::ForcedReplayed(_, _) => {
+                Some(FetchTier::DiscoveredApi)
+            }
+            AttemptPlan::ForcedProbe(sample) | AttemptPlan::ForcedSample(sample) => {
+                Some(sample.choice.tier.clone())
+            }
             AttemptPlan::Sample(_) | AttemptPlan::Race(_) => Some(FetchTier::Http),
         }
     }
@@ -540,6 +562,7 @@ pub(super) async fn run_hand_over(
         egress: Arc::clone(egress),
         hops,
         addresses: http.map(HttpTier::address_check),
+        following: goodfetch_fetch_tier::Following::of(settings),
     })
 }
 
@@ -612,6 +635,28 @@ impl LeaseCheck for HandlerLease {
         PermitWait::holding(stop)
     }
 
+    fn admission_wait(&self, kind: goodfetch_protocol::governor::WorkKind) -> PermitWait {
+        let (stop, stopped) = oneshot::channel::<()>();
+        let waiting = self.clone();
+        self.run.browser.identity.spawn(self.watch.over(async move {
+            let id = &waiting.request_id;
+            let run = &waiting.run;
+            waiting
+                .in_flight
+                .lock()
+                .await
+                .admission_wait_began(run, id, kind);
+            let _ = stopped.await;
+            let expired = waiting.lease.check().is_err();
+            waiting
+                .in_flight
+                .lock()
+                .await
+                .admission_wait_ended(run, id, kind, expired);
+        }));
+        PermitWait::holding(stop)
+    }
+
     fn enclosing(&self) -> Option<Enclosing> {
         self.lease.enclosing()
     }
@@ -645,9 +690,12 @@ pub(super) struct Attempt {
     pub(super) escalated: Option<ServingSession>,
     pub(super) lease: WorkItemLease,
     pub(super) answer: Answer,
-    /// The sample it was, with how its two runs weighed, once both
-    /// answered.
-    pub(super) sampled: Option<(Sampled, Weighed)>,
+    /// The sample it was, with how its runs weighed and whether it needed
+    /// Filter-list blocking off, once both answered.
+    pub(super) sampled: Option<(Sampled, Weighed, bool)>,
+    /// The forced tier's one-shot browser sample outcome, when this attempt
+    /// ran it (ADRs 0020 and 0048; issue 1638).
+    pub(super) forced: Option<(ForcedSample, ForcedOutcome)>,
     /// The race it was, with its first request's latency, once its
     /// document arrived.
     pub(super) raced: Option<(Raced, Duration)>,
@@ -676,6 +724,9 @@ pub(super) struct Attempt {
     /// RSS/Atom feed URLs discovered via `<link rel="alternate">` during the
     /// untouched Page analysis stage (`crawl.syndication.discover`, ADR 0139).
     pub(super) discovered_feeds: Vec<String>,
+    /// If the attempt's lease expired while waiting for a Resource governor
+    /// admission, the kind of work it waited for (ADR 0040).
+    pub(super) waiting_for_admission: Option<goodfetch_protocol::governor::WorkKind>,
 }
 
 /// The answer of an attempt that needs the crawl's HTTP tier, which could
@@ -770,18 +821,14 @@ pub(super) async fn attempt(
     };
     // Boxed: the attempt's future is large, and the watch holds it only
     // while it runs.
-    let ran = watch
-        .ended(Box::pin(async {
-            let (answer, sampled, raced) = on.dispatch(&tiering).await;
-            (record_stage_once(&on, answer).await, sampled, raced)
-        }))
-        .await;
-    let (answer, sampled, (raced, transport_answered), ran) = match ran {
-        Ok((answer, sampled, raced)) => (answer, sampled, raced, true),
+    let ran = watch.ended(Box::pin(on.run_plan(&tiering))).await;
+    let (answer, sampled, forced, (raced, transport_answered), ran) = match ran {
+        Ok((answer, sampled, forced, raced)) => (answer, sampled, forced, raced, true),
         // What the attempt met before it panicked says nothing of its site:
         // its domain neither backs off nor learns from it.
         Err(panicked) => (
             Answer::failed(AttemptFailure::panicked(&panicked)),
+            None,
             None,
             (None, false),
             false,
@@ -789,6 +836,10 @@ pub(super) async fn attempt(
     };
     let document = document.into_inner().filter(|_| ran);
     note_unparsable_retry_after(&run.browser.identity, &hand_over, document.as_ref()).await;
+    let waiting_for_admission = in_flight
+        .lock()
+        .await
+        .take_admission_wait_loss(&leased.crawl_request.id);
     Attempt {
         document,
         handed_at: sent_at.into_inner().filter(|_| ran),
@@ -811,6 +862,7 @@ pub(super) async fn attempt(
         lease,
         answer,
         sampled,
+        forced,
         raced,
         warc_exchanges: if ran {
             tiering
@@ -821,6 +873,7 @@ pub(super) async fn attempt(
         } else {
             Vec::new()
         },
+        waiting_for_admission,
     }
 }
 
@@ -907,25 +960,72 @@ impl Drop for Served<'_> {
     }
 }
 
+/// A live `light_browser` page held until its attempt closes it
+/// ([`ServedLight::close`]): dropped before, as the future that holds it is
+/// when its attempt is cancelled or aborted, it detaches synchronously from
+/// `light_pages` so Lightpanda's single open-page slot never leaks (issue 1653).
+struct ServedLight<'t> {
+    tiers: &'t FetchTiers,
+    page_id: Option<PageId>,
+}
+
+impl<'t> ServedLight<'t> {
+    fn new(tiers: &'t FetchTiers, page_id: PageId) -> Self {
+        Self {
+            tiers,
+            page_id: Some(page_id),
+        }
+    }
+
+    /// The page's ID.
+    fn page_id(&self) -> &PageId {
+        self.page_id
+            .as_ref()
+            .expect("invariant: a light_browser page is held until it is closed")
+    }
+
+    /// Closes the page on its tiers and releases Lightpanda's open-page slot.
+    async fn close(mut self) {
+        if let Some(page_id) = self.page_id.as_ref() {
+            self.tiers.close_light(page_id).await;
+        }
+        self.page_id = None;
+    }
+}
+
+impl Drop for ServedLight<'_> {
+    fn drop(&mut self) {
+        if let Some(page_id) = self.page_id.take() {
+            self.tiers.release_light(&page_id);
+        }
+    }
+}
+
 /// What a run on the `http` tier gave: the handler's answer, the call
 /// that escalated its page, if one did, whether its page held a document,
-/// the encoding it was read in (ADR 0119) and the URL its document came
-/// from, its redirects followed (ADR 0118).
+/// the encoding it was read in (ADR 0119), the URL its document came
+/// from, its redirects followed (ADR 0118), and the `page.formats` fields
+/// ADR 0047's removal took elements out of (issue 1637).
 struct HttpRun {
     answer: Answer,
     escalated: Option<&'static str>,
     document: bool,
     encoding: Option<String>,
     url: Option<String>,
+    removed_fields: RemovedFields,
+    lesson: Option<goodfetch_frontier::Lesson>,
 }
 
 /// What a run on the `browser` tier gave: the handler's answer, the
-/// encoding its document was read in, `document.characterSet`, and the URL
-/// of the last main-frame document its page reached.
+/// encoding its document was read in, `document.characterSet`, the URL
+/// of the last main-frame document its page reached, its Filter-list and
+/// extraction-removal facts, and the document its response held.
 struct BrowserRun {
     answer: Answer,
     encoding: Option<String>,
     ended_at: Option<String>,
+    sample_facts: BrowserSampleFacts,
+    document: Option<Document>,
 }
 
 /// What one attempt runs its handler with.
@@ -988,6 +1088,108 @@ struct On<'a> {
 }
 
 impl On<'_> {
+    /// Runs `tiering.plan` for this attempt and passes any handled, unskipped
+    /// answer through the Record-stage Hooks.
+    async fn run_plan(
+        &self,
+        tiering: &Tiering,
+    ) -> (
+        Answer,
+        Option<(Sampled, Weighed, bool)>,
+        Option<(ForcedSample, ForcedOutcome)>,
+        (Option<(Raced, Duration)>, bool),
+    ) {
+        let mut sampled = None;
+        let mut forced = None;
+        let mut raced = (None, false);
+        let answer = match (&tiering.plan, &tiering.http) {
+            (AttemptPlan::Sitemap, Some(http)) => self.sitemap(http).await,
+            (AttemptPlan::Sitemap, None) => without_http_tier("sitemap"),
+            (AttemptPlan::Syndication, Some(http)) => self.syndication(http).await,
+            (AttemptPlan::Syndication, None) => without_http_tier("syndication"),
+            (AttemptPlan::On(choice), _) if choice.tier == FetchTier::Browser => {
+                self.browser(
+                    &tiering.tiers,
+                    choice,
+                    Chosen::AsChosen,
+                    tiering.blocking_off,
+                )
+                .await
+            }
+            (AttemptPlan::On(choice), Some(http)) => {
+                self.http(tiering, http, (served_as(choice), None, false))
+                    .await
+            }
+            (AttemptPlan::OnNoWallTest(choice), Some(http)) => {
+                self.http(tiering, http, (served_as(choice), None, true))
+                    .await
+            }
+            (AttemptPlan::Replayed(replay), Some(http)) => {
+                self.http(tiering, http, (&REPLAYED, Some(&replay.plan), false))
+                    .await
+            }
+            (AttemptPlan::ForcedReplayed(choice, replay), Some(http)) => {
+                self.http(
+                    tiering,
+                    http,
+                    (choice, replay.as_ref().map(|replay| &replay.plan), false),
+                )
+                .await
+            }
+            (AttemptPlan::ForcedWalled(_), _) => {
+                record_block(
+                    &self.run.browser.trace,
+                    self.leased,
+                    self.session,
+                    &BlockCause::ConsentRequired,
+                )
+                .await;
+                decoy::consent_walled(&self.leased.crawl_request.url)
+            }
+            (AttemptPlan::ForcedProbe(sample), Some(http)) => {
+                let (answer, outcome, transport_answered) =
+                    Box::pin(self.forced_probe(tiering, http, sample)).await;
+                forced = outcome;
+                raced.1 = transport_answered;
+                answer
+            }
+            (AttemptPlan::ForcedSample(sample), Some(http)) => {
+                let (answer, outcome) = Box::pin(self.forced_sample(tiering, http, sample)).await;
+                forced = outcome;
+                answer
+            }
+            (AttemptPlan::Sample(sample), Some(http)) => {
+                let (answer, weighed) =
+                    Box::pin(self.sample(tiering, http, sample.browser_fetch)).await;
+                sampled =
+                    weighed.map(|(weighed, blocking_off)| (sample.clone(), weighed, blocking_off));
+                answer
+            }
+            (AttemptPlan::Race(race), Some(http)) => {
+                let (answer, ran) = self.race(tiering, http, race).await;
+                raced = ran;
+                answer
+            }
+            (
+                AttemptPlan::On(_)
+                | AttemptPlan::OnNoWallTest(_)
+                | AttemptPlan::Replayed(_)
+                | AttemptPlan::ForcedReplayed(_, _)
+                | AttemptPlan::ForcedProbe(_)
+                | AttemptPlan::ForcedSample(_)
+                | AttemptPlan::Sample(_)
+                | AttemptPlan::Race(_),
+                None,
+            ) => without_http_tier("request"),
+        };
+        (
+            record_stage_once(self, answer).await,
+            sampled,
+            forced,
+            raced,
+        )
+    }
+
     /// Where the run `how` names on `choice` met a block (`escalation`):
     /// from the Session's own transport when it sends from there and the
     /// run is on the tier its Label's comparison chose, not a sample's,
@@ -1051,8 +1253,8 @@ impl On<'_> {
     /// its request's own document answered `response`.
     fn params(
         &self,
-        tier: Option<FetchTier>,
-        page_id: Option<PageId>,
+        tier: FetchTier,
+        page_id: PageId,
         response: Option<PageResponse>,
     ) -> CrawlRequestHandleParams {
         CrawlRequestHandleParams {
@@ -1118,9 +1320,14 @@ impl On<'_> {
     ) {
         let guard = self.before_request.lock().await;
         let Some(changes) = guard.as_ref() else {
+            let hand_over = if self.leased.secret_headers.is_empty() {
+                Arc::clone(hand_over)
+            } else {
+                Arc::new(hand_over.with_secret_headers(self.leased.secret_headers.clone()))
+            };
             return (
                 std::borrow::Cow::Borrowed(&self.leased.crawl_request),
-                Arc::clone(hand_over),
+                hand_over,
             );
         };
         let mut request = self.leased.crawl_request.clone();
@@ -1136,9 +1343,27 @@ impl On<'_> {
     /// The attempt's handler request `params`, once its page-ready Hooks
     /// returned ([`handled`]); else how the first that did not ended it.
     async fn page_ready(&self, params: &CrawlRequestHandleParams) -> Answer {
+        struct ActiveGuard<'a>(&'a WorkItemLease);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.clear_active_page();
+            }
+        }
         if let Some(ended) = self.ended_in(&[CrawlHookStage::PageReady]).await {
             return ended;
         }
+        let keeps_responses = self
+            .hand_over
+            .kept_config
+            .as_ref()
+            .is_some_and(|config| !config.is_empty());
+        self.lease.set_active_page(
+            params.page_id.clone(),
+            params.tier.clone(),
+            params.crawl_request.label.clone(),
+            keeps_responses,
+        );
+        let _active = ActiveGuard(self.lease);
         handled(
             self.run,
             self.context,
@@ -1159,8 +1384,7 @@ impl On<'_> {
         &self,
         tiering: &Tiering,
         http: &HttpTier,
-        choice: &TierChoice,
-        plan: Option<&ReplayPlan>,
+        (choice, plan, no_wall_test): (&TierChoice, Option<&ReplayPlan>, bool),
     ) -> Answer {
         // Lightpanda sends a bodiless `GET` alone: under `auto` any other
         // request goes to the browser before it is sent (issue 2471).
@@ -1171,7 +1395,12 @@ impl On<'_> {
             return self.escalate(tiering, choice, call).await;
         }
         let run = match self
-            .on_http(tiering, http, (choice, plan), Chosen::AsChosen)
+            .on_http(
+                tiering,
+                http,
+                (choice, plan, no_wall_test),
+                Chosen::AsChosen,
+            )
             .await
         {
             Ok(ran) => ran,
@@ -1194,7 +1423,10 @@ impl On<'_> {
                 drop(self.lease.restage());
                 self.escalate(tiering, choice, BLOCKED).await
             }
-            _ => run.answer,
+            _ => {
+                self.lessons.note_if(!run.answer.unanswered(), run.lesson);
+                run.answer
+            }
         }
     }
 
@@ -1208,7 +1440,11 @@ impl On<'_> {
         let how = Chosen::Escalated(call);
         let escalating = match &tiering.escalating {
             Some(escalating) if self.sends_from == SendsFrom::Transport => escalating,
-            _ => return self.browser(&tiering.tiers, choice, how).await,
+            _ => {
+                return self
+                    .browser(&tiering.tiers, choice, how, tiering.blocking_off)
+                    .await;
+            }
         };
         // Its page needs a browser-page place, which it waits for before
         // its Session is drawn, so the draw may open one for it (#2178).
@@ -1260,7 +1496,7 @@ impl On<'_> {
             sends_from: SendsFrom::Browser,
             ..*self
         }
-        .browser(&tiering.tiers, choice, how)
+        .browser(&tiering.tiers, choice, how, tiering.blocking_off)
         .await
     }
 
@@ -1313,6 +1549,152 @@ impl On<'_> {
         ))
     }
 
+    /// One-shot blocking-off browser wall probe for a forced `http`,
+    /// `browser_fetch` or `light_browser` tier (ADR 0048; issue 1638).
+    ///
+    /// Navigates once with Filter-list blocking off so the Consent prompt
+    /// runner sees any consent wall. An unapproved wall outside
+    /// `wall_domains` records `ForcedOutcome::Walled` and fails the attempt
+    /// with `consent_required`; otherwise closes the probe page, records
+    /// `ForcedOutcome::Clear`, and runs the request on the forced tier. If no
+    /// browser can start, falls back to the forced tier with
+    /// `no_wall_test: true` in Provenance.
+    async fn forced_probe(
+        &self,
+        tiering: &Tiering,
+        http: &HttpTier,
+        sample: &ForcedSample,
+    ) -> (Answer, Option<(ForcedSample, ForcedOutcome)>, bool) {
+        // A forced `light_browser` request that Lightpanda cannot send
+        // (non-GET method, body, or custom headers) must fail with
+        // `browser_required` before sending anything to the site (issue 2471).
+        if sample.choice.tier == FetchTier::LightBrowser
+            && light_browser_unsent(&self.leased.crawl_request).is_some()
+        {
+            let (sender, sent_on) = match self.sent_from(tiering, http) {
+                Ok(sender) => sender,
+                Err(answer) => return (answer, None, false),
+            };
+            let answer = sender
+                .http(tiering, sent_on, (served_as(&sample.choice), None, false))
+                .await;
+            return (answer, None, tiering.transport.is_some());
+        }
+        if let Err(answer) = self.check_browser_start().await {
+            return (answer, None, false);
+        }
+        let handed_over = tiering.tiers.hand_over(Arc::clone(self.hand_over));
+        let opened = self
+            .open_browser_page(
+                &tiering.tiers,
+                self.hand_over,
+                &self.leased.crawl_request,
+                true,
+            )
+            .await;
+        drop(handed_over);
+        let (outcome, no_wall_test) = match opened {
+            Ok((page_id, _)) => {
+                tiering.tiers.close_browser(&page_id).await;
+                (
+                    Some((sample.clone(), ForcedOutcome::Clear { replay: None })),
+                    false,
+                )
+            }
+            Err(Unserved { answer, .. }) if is_consent_wall(&answer) => {
+                if self.wall_allowed() {
+                    (
+                        Some((sample.clone(), ForcedOutcome::Clear { replay: None })),
+                        false,
+                    )
+                } else {
+                    return (answer, Some((sample.clone(), ForcedOutcome::Walled)), false);
+                }
+            }
+            Err(Unserved { answer, .. }) if browser_could_not_start(&answer) => (None, true),
+            Err(Unserved { answer, .. }) => return (answer, None, false),
+        };
+        self.lease.renew(self.lease.length());
+        let (sender, sent_on) = match self.sent_from(tiering, http) {
+            Ok(sender) => sender,
+            Err(answer) => return (answer, outcome, false),
+        };
+        let answer = sender
+            .http(
+                tiering,
+                sent_on,
+                (served_as(&sample.choice), None, no_wall_test),
+            )
+            .await;
+        (answer, outcome, tiering.transport.is_some())
+    }
+
+    /// One-shot blocking-off browser sample for a forced `discovered_api`
+    /// tier (ADRs 0020 and 0048; issue 1638): runs the handler on a
+    /// blocking-off browser page capturing JSON calls to infer the replay
+    /// plan while also running the consent wall test when `consent.handling`
+    /// is not `off`.
+    async fn forced_sample(
+        &self,
+        tiering: &Tiering,
+        http: &HttpTier,
+        sample: &ForcedSample,
+    ) -> (Answer, Option<(ForcedSample, ForcedOutcome)>) {
+        let limits = Limits::of_run(self.run.browser.identity.settings());
+        let capture = Capture::under(limits);
+        let browser = self
+            .browser_run(
+                &tiering.tiers,
+                &BROWSER,
+                Chosen::Sample(None),
+                Some(&capture),
+                true,
+            )
+            .await;
+        if is_consent_wall(&browser.answer) {
+            if self.wall_allowed() {
+                self.lease.renew(self.lease.length());
+                drop(self.lease.restage());
+                let answer = self
+                    .http(tiering, http, (&sample.choice, None, false))
+                    .await;
+                return (
+                    answer,
+                    Some((sample.clone(), ForcedOutcome::Clear { replay: None })),
+                );
+            }
+            return (
+                browser.answer,
+                Some((sample.clone(), ForcedOutcome::Walled)),
+            );
+        }
+        if browser.answer.unanswered() {
+            return (browser.answer, None);
+        }
+        let replay = goodfetch_frontier::Url::parse(&self.leased.crawl_request.url)
+            .ok()
+            .and_then(|document| {
+                let calls = capture.calls();
+                let plan = infer_plan(&document, &calls);
+                tracing::debug!(
+                    run_id = %self.run.browser.identity.id(),
+                    work_item = %self.leased.crawl_request.id,
+                    calls = calls.len(),
+                    ?plan,
+                    "a forced discovered_api browser sample's calls were read as a plan"
+                );
+                plan
+            })
+            .map(|plan| Replay {
+                plan,
+                from: crate::tier_choice::sends_from(&sample.choice),
+            });
+        (
+            browser.answer,
+            Some((sample.clone(), ForcedOutcome::Clear { replay })),
+        )
+    }
+
     /// A sample of the crawl's sample comparison: its run on `http`, sent
     /// from the Session drawn for it when its Label sends its HTTP from the
     /// transport (`fetch.http_from`), else from the attempt's, then, unless
@@ -1332,13 +1714,18 @@ impl On<'_> {
         tiering: &Tiering,
         http: &HttpTier,
         browser_fetch: bool,
-    ) -> (Answer, Option<Weighed>) {
+    ) -> (Answer, Option<(Weighed, bool)>) {
         let (sender, sent_on) = match self.sent_from(tiering, http) {
             Ok(sender) => sender,
             Err(answer) => return (answer, None),
         };
         let run = match sender
-            .on_http(tiering, sent_on, (&SAMPLED, None), Chosen::Sample(None))
+            .on_http(
+                tiering,
+                sent_on,
+                (&SAMPLED, None, false),
+                Chosen::Sample(None),
+            )
             .await
         {
             Ok(ran) => ran,
@@ -1358,16 +1745,18 @@ impl On<'_> {
             Ok(light) => light,
             Err(ended) => return (ended, None),
         };
-        let capture = Capture::under(Limits::of_run(self.run.browser.identity.settings()));
-        let browser = self
-            .browser_run(
-                &tiering.tiers,
-                &BROWSER,
-                Chosen::Sample(run.escalated),
-                Some(&capture),
-            )
-            .await;
-        let browser_staged = self.lease.pushed();
+        let (browser, chosen_staged, capture, blocking_off) =
+            match self.browser_sample(tiering, run.escalated).await {
+                Ok(chosen) => chosen,
+                Err(ended) => return (ended, None),
+            };
+        let browser_enqueues = chosen_staged
+            .as_ref()
+            .map(crate::staging::SetAside::enqueues)
+            .unwrap_or_default();
+        let browser_pushed = chosen_staged
+            .as_ref()
+            .map_or(&[][..], crate::staging::SetAside::records);
         let weighed = match &browser.answer {
             Answer::Failed(failure)
                 if failure.block_cause() == Some(&BlockCause::ConsentRequired) =>
@@ -1377,13 +1766,13 @@ impl On<'_> {
             Answer::Handled(CrawlRequestHandled {
                 records,
                 skipped: None,
+                ..
             }) => {
-                let browser_records =
-                    [browser_staged.records.records(), records.as_slice()].concat();
                 let not_compared = self.not_compared();
                 let browser_run = StagedRun {
-                    records: &browser_records,
-                    enqueues: &browser_staged.enqueues,
+                    pushed: browser_pushed,
+                    answered: records,
+                    enqueues: &browser_enqueues,
                     ended_at: browser.ended_at.as_deref(),
                     encoding: browser.encoding.as_deref(),
                 };
@@ -1424,7 +1813,102 @@ impl On<'_> {
             }
             _ => None,
         };
-        (browser.answer, weighed)
+        if let Some(staged) = chosen_staged {
+            self.lease.put_back(staged);
+        }
+        (
+            browser.answer,
+            weighed.map(|weighed| (weighed, blocking_off)),
+        )
+    }
+
+    /// The sample's browser run(s), comparing Filter-list blocking on against
+    /// blocking off whenever the lists touched the blocking-on run (ADRs 0047
+    /// and 0052; issue 1637). Answers the committing browser attempt, its
+    /// set-aside staging (kept without cloning Records), its captured calls,
+    /// and whether the Label keeps blocking off.
+    async fn browser_sample(
+        &self,
+        tiering: &Tiering,
+        escalated: Option<&'static str>,
+    ) -> Result<(BrowserRun, Option<crate::staging::SetAside>, Capture, bool), Answer> {
+        let limits = Limits::of_run(self.run.browser.identity.settings());
+        if tiering.blocking_off {
+            let capture = Capture::under(limits);
+            let browser = self
+                .browser_run(
+                    &tiering.tiers,
+                    &BROWSER,
+                    Chosen::Sample(escalated),
+                    Some(&capture),
+                    true,
+                )
+                .await;
+            let staged = self.lease.set_aside();
+            if browser.answer.unanswered() {
+                return Err(browser.answer);
+            }
+            return Ok((browser, staged, capture, true));
+        }
+        let capture_on = Capture::under(limits);
+        let browser_on = self
+            .browser_run(
+                &tiering.tiers,
+                &BROWSER,
+                Chosen::Sample(escalated),
+                Some(&capture_on),
+                false,
+            )
+            .await;
+        let on_staged = self.lease.set_aside();
+        if browser_on.answer.unanswered() {
+            return Err(browser_on.answer);
+        }
+        let facts = browser_on.sample_facts;
+        let wall_allowed = self.wall_allowed();
+        let all_wall_scripts = wall_allowed
+            && facts.lists_blocked > 0
+            && facts.lists_blocked == facts.lists_blocked_wall;
+        if facts.lists_blocked == 0 || all_wall_scripts {
+            return Ok((browser_on, on_staged, capture_on, false));
+        }
+        self.lease.renew(self.lease.length());
+        let capture_off = Capture::under(limits);
+        let browser_off = self
+            .browser_run(
+                &tiering.tiers,
+                &BROWSER,
+                Chosen::Sample(escalated),
+                Some(&capture_off),
+                true,
+            )
+            .await;
+        let off_staged = self.lease.set_aside();
+        if browser_off.answer.unanswered() {
+            return Err(browser_off.answer);
+        }
+        let differs = blocking_differs(
+            (&browser_on, on_staged.as_ref()),
+            (&browser_off, off_staged.as_ref()),
+            self.not_compared(),
+            wall_allowed,
+        );
+        if differs {
+            Ok((browser_off, off_staged, capture_off, true))
+        } else {
+            *self.document.lock().await = browser_on.document.clone();
+            Ok((browser_on, on_staged, capture_on, false))
+        }
+    }
+
+    /// Whether this request's host is covered by the Run's `wall_domains`
+    /// allowance (and not in `wall_denied_domains`; ADR 0052).
+    fn wall_allowed(&self) -> bool {
+        let Some(settings) = self.run.browser.identity.settings() else {
+            return false;
+        };
+        let host = goodfetch_frontier::host_of(&self.leased.crawl_request.url);
+        WallAllowance::of(settings.resolved()).allows(host, false)
     }
 
     /// A sample's runs on `discovered_api`, after its browser's: the calls
@@ -1488,7 +1972,7 @@ impl On<'_> {
         };
         self.lease.renew(self.lease.length());
         let ran = self
-            .on_http(tiering, http, (choice, plan), Chosen::Sample(None))
+            .on_http(tiering, http, (choice, plan, false), Chosen::Sample(None))
             .await;
         let staged = self.lease.restage();
         self.lease.put_back(browsers);
@@ -1509,7 +1993,12 @@ impl On<'_> {
             return Ok(None);
         }
         match self
-            .on_http(tiering, http, (&LIGHT_SAMPLED, None), Chosen::Sample(None))
+            .on_http(
+                tiering,
+                http,
+                (&LIGHT_SAMPLED, None, false),
+                Chosen::Sample(None),
+            )
             .await
         {
             Ok(light) if light.answer.unanswered() => Err(light.answer),
@@ -1555,9 +2044,14 @@ impl On<'_> {
         &self,
         tiering: &Tiering,
         http: &HttpTier,
-        (choice, plan): (&TierChoice, Option<&ReplayPlan>),
+        (choice, plan, no_wall_test): (&TierChoice, Option<&ReplayPlan>, bool),
         how: Chosen,
     ) -> Result<HttpRun, Answer> {
+        if choice.tier == FetchTier::LightBrowser && !tiering.tiers.serves_in_memory() {
+            return self
+                .on_light(tiering, http, (choice, no_wall_test), how)
+                .await;
+        }
         let (run, leased) = (self.run, self.leased);
         let tiers = &tiering.tiers;
         let hand_over = self.hand_over;
@@ -1573,23 +2067,9 @@ impl On<'_> {
         // fetching.
         if choice.tier == FetchTier::LightBrowser && choice.forced.is_none() {
             let (effective, effective_hand_over) = self.effective_request(hand_over).await;
-            let unsent = light_browser_unsent(&effective).or_else(|| {
-                (!effective_hand_over.secret_headers.is_empty()).then_some("crawl_request.headers")
-            });
-            if let Some(call) = unsent {
-                let message = "Lightpanda cannot send headers added by before_request Hooks.";
-                if matches!(how, Chosen::Sample(_)) {
-                    return Err(Answer::failed(AttemptFailure::named(
-                        goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
-                        false,
-                        message.to_owned(),
-                    )));
-                }
-                return Ok(escalated_unhandled(
-                    goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
-                    message,
-                    call,
-                ));
+            if let Some(outcome) = light_browser_unsent_auto(&effective, &effective_hand_over, how)
+            {
+                return outcome;
             }
         }
         let (served, facts) = self
@@ -1633,8 +2113,9 @@ impl On<'_> {
                 how,
             )
         };
+        let recorded = (&recorded, no_wall_test);
         if let Some(ended) = self
-            .ended_unhandled(tiering, &page_id, &facts, (choice, how), &recorded)
+            .ended_unhandled(tiering, &page_id, &facts, (choice, how), recorded)
             .await
         {
             return ended;
@@ -1647,7 +2128,7 @@ impl On<'_> {
             return Err(ended);
         }
         tiers.commit_cached(&page_id).await;
-        self.learn(tiers, &page_id, how).await;
+        let lesson = self.read_lesson(tiers, &page_id, how).await;
         self.in_flight
             .lock()
             .await
@@ -1659,32 +2140,147 @@ impl On<'_> {
             ..
         } = facts;
         let url = response.as_ref().map(|response| response.url.clone());
-        let params = self.params(Some(choice.tier.clone()), Some(page_id.clone()), response);
+        let params = self.params(choice.tier.clone(), page_id.clone(), response);
         let handed_over = tiers.hand_over(Arc::clone(hand_over));
         let answer = self.page_ready(&params).await;
         drop(handed_over);
-        let escalated = self.escalated(served.close());
+        let closed = served.close();
+        let removed_fields = closed
+            .as_ref()
+            .map_or(RemovedFields::EMPTY, |facts| facts.removed_fields);
+        let escalated = self.escalated(closed);
         Ok(HttpRun {
             answer,
             escalated,
             document: not_document.is_none(),
             encoding: encoding.map(|encoding| encoding.encoding),
             url,
+            removed_fields,
+            lesson,
         })
     }
 
-    /// Notes what the run `how` names, its page `page_id` served and past
-    /// its Page check, teaches the Frontier ([`Lessons::learn`]). Only a
-    /// first visit that may commit teaches: a sample's runs on a cheaper tier
-    /// are discarded for the browser's, whatever they find, so they teach
-    /// nothing (ADR 0020's #768 note), and revisits never teach Learned rules
-    /// or trap paths (ADR 0005, ADR 0139).
-    async fn learn(&self, tiers: &FetchTiers, page_id: &PageId, how: Chosen) {
-        if !matches!(how, Chosen::Sample(_)) && !self.leased.is_revisit {
-            self.lessons
-                .learn(tiers, page_id, &self.leased.crawl_request)
-                .await;
+    /// One run of the attempt on a live Lightpanda CDP page (`lightpanda
+    /// serve`, one process per Session), driven through `goodfetch-cdp` and
+    /// `goodfetch-page`'s driver and interception (issue 1653).
+    async fn on_light(
+        &self,
+        tiering: &Tiering,
+        http: &HttpTier,
+        (choice, no_wall_test): (&TierChoice, bool),
+        how: Chosen,
+    ) -> Result<HttpRun, Answer> {
+        let (run, leased, lease) = (self.run, self.leased, self.lease);
+        let tiers = &tiering.tiers;
+        let http = &self.client(tiers, http);
+        if let Some(ended) = self.ended_in(before_fetch(true)).await {
+            return Err(ended);
         }
+        let (request, hand_over) = self.effective_request(self.hand_over).await;
+        if choice.forced.is_none()
+            && let Some(outcome) = light_browser_unsent_auto(&request, &hand_over, how)
+        {
+            return outcome;
+        }
+        let handed_over = tiers.hand_over(Arc::clone(&hand_over));
+        let (page_id, navigated) = match self
+            .open_light_page(tiers, http, &request, choice, &hand_over)
+            .await
+        {
+            Ok(opened) => opened,
+            Err(Unserved { answer, redirects }) => {
+                self.note_redirects(&redirects, how);
+                return Err(answer);
+            }
+        };
+        let served = ServedLight::new(tiers, page_id);
+        if let Some(answer) = self
+            .check_browser_reached(tiers, &hand_over, served.page_id(), &navigated, how)
+            .await
+        {
+            return Err(answer);
+        }
+        if let Some(refused) =
+            refused_type(tiers, served.page_id(), &run.browser.identity, leased).await
+        {
+            return Err(refused);
+        }
+        let after = after_fetch(navigated.response.is_some(), true);
+        if let Some(ended) = self.ended_in(after).await {
+            served.close().await;
+            return Err(ended);
+        }
+        let encoding = read_by_browser(tiers, served.page_id(), navigated.response.as_ref());
+        let document = navigated.response.clone().map(|response| Document {
+            response,
+            forwarded: false,
+        });
+        *self.document.lock().await = document;
+        let certificate_exception = navigated
+            .response
+            .as_ref()
+            .and_then(|response| tiers.light_exception(served.page_id(), &response.url));
+        let recorded = tier_provenance(choice, how);
+        record_tier(
+            &run.browser.trace,
+            leased,
+            lease,
+            (recorded, no_wall_test),
+            encoding.clone(),
+            certificate_exception,
+            None,
+        )
+        .await;
+        self.in_flight
+            .lock()
+            .await
+            .went_on(run, &leased.crawl_request.id, InFlightPhase::Handling);
+        let url = navigated
+            .response
+            .as_ref()
+            .map(|response| response.url.clone());
+        let params = self.params(
+            FetchTier::LightBrowser,
+            served.page_id().clone(),
+            navigated.response,
+        );
+        let answer = self.page_ready(&params).await;
+        drop(handed_over);
+        let escalated = tiers.light_escalated(served.page_id());
+        let ended_at = tiers.browser_ended_at(served.page_id());
+        let sample_facts = tiers.browser_sample_facts(served.page_id()).await;
+        let lesson = self.light_redirects_lesson(&answer, &hand_over, how);
+        served.close().await;
+        Ok(HttpRun {
+            answer,
+            escalated,
+            document: true,
+            encoding: encoding.map(|encoding| encoding.encoding),
+            url: ended_at.or(url),
+            removed_fields: sample_facts.removed_fields,
+            lesson,
+        })
+    }
+
+    /// Reads what the run `how` names, its page `page_id` served and past
+    /// its Page check, teaches the Frontier ([`Lessons::read`]). Only a
+    /// run that may commit reads a lesson: a sample's runs on a cheaper
+    /// tier are discarded for the browser's, whatever they find, so they
+    /// teach nothing (ADR 0020's #768 note). The caller notes it with
+    /// [`Lessons::note_if`] only when the run is not escalated or moved to
+    /// the browser (issue 1775).
+    async fn read_lesson(
+        &self,
+        tiers: &FetchTiers,
+        page_id: &PageId,
+        how: Chosen,
+    ) -> Option<goodfetch_frontier::Lesson> {
+        if matches!(how, Chosen::Sample(_)) || self.leased.is_revisit {
+            return None;
+        }
+        self.lessons
+            .read(tiers, page_id, &self.leased.crawl_request)
+            .await
     }
 
     /// How the run `how` names on `choice` ends before its handler runs,
@@ -1697,7 +2293,7 @@ impl On<'_> {
         page_id: &PageId,
         facts: &PageFacts,
         (choice, how): (&TierChoice, Chosen),
-        recorded: &TierProvenance,
+        (recorded, no_wall_test): (&TierProvenance, bool),
     ) -> Option<Result<HttpRun, Answer>> {
         let (run, leased, lease) = (self.run, self.leased, self.lease);
         let tiers = &tiering.tiers;
@@ -1708,7 +2304,7 @@ impl On<'_> {
                     &run.browser.trace,
                     leased,
                     lease,
-                    recorded.clone(),
+                    (recorded.clone(), no_wall_test),
                     None,
                     None,
                     facts.origin.clone(),
@@ -1723,7 +2319,7 @@ impl On<'_> {
                     &run.browser.trace,
                     leased,
                     lease,
-                    recorded.clone(),
+                    (recorded.clone(), no_wall_test),
                     None,
                     None,
                     facts.origin.clone(),
@@ -1745,7 +2341,7 @@ impl On<'_> {
             &run.browser.trace,
             leased,
             lease,
-            recorded.clone(),
+            (recorded.clone(), no_wall_test),
             facts.encoding.clone(),
             facts.certificate_exception.clone(),
             facts.origin.clone(),
@@ -1872,22 +2468,9 @@ impl On<'_> {
                         .await?;
                 }
                 let served: Result<PageId, Unfollowed> = if choice.tier == FetchTier::LightBrowser {
-                    let identity = self.context.identity();
-                    let pinned_by = PinnedBy {
-                        product: identity.product,
-                        product_version: identity.product_version.clone(),
-                    };
                     tiers
-                        .light(
-                            http,
-                            &run.browser,
-                            &request,
-                            choice,
-                            &hand_over,
-                            (self.context.engine().home(), &pinned_by),
-                        )
+                        .light_in_memory(http, &run.browser, &request, &requester, choice, &hand_over)
                         .await
-                        .map_err(Unfollowed::from)
                 } else {
                     tiers
                         .serve(http, &run.browser, &request, &requester, choice, &hand_over)
@@ -1965,53 +2548,6 @@ impl On<'_> {
         }
     }
 
-    async fn dispatch(
-        &self,
-        tiering: &Tiering,
-    ) -> (
-        Answer,
-        Option<(Sampled, Weighed)>,
-        (Option<(Raced, Duration)>, bool),
-    ) {
-        let mut sampled = None;
-        let mut raced = (None, false);
-        let answer = match (&tiering.plan, &tiering.http) {
-            (AttemptPlan::Sitemap, Some(http)) => self.sitemap(http).await,
-            (AttemptPlan::Sitemap, None) => without_http_tier("sitemap"),
-            (AttemptPlan::Syndication, Some(http)) => self.syndication(http).await,
-            (AttemptPlan::Syndication, None) => without_http_tier("syndication"),
-            (AttemptPlan::On(choice), _) if choice.tier == FetchTier::Browser => {
-                self.browser(&tiering.tiers, choice, Chosen::AsChosen).await
-            }
-            (AttemptPlan::On(choice), Some(http)) => {
-                self.http(tiering, http, served_as(choice), None).await
-            }
-            (AttemptPlan::Replayed(replay), Some(http)) => {
-                self.http(tiering, http, &REPLAYED, Some(&replay.plan))
-                    .await
-            }
-            (AttemptPlan::Sample(sample), Some(http)) => {
-                let (answer, weighed) =
-                    Box::pin(self.sample(tiering, http, sample.browser_fetch)).await;
-                sampled = weighed.map(|weighed| (sample.clone(), weighed));
-                answer
-            }
-            (AttemptPlan::Race(race), Some(http)) => {
-                let (answer, ran) = self.race(tiering, http, race).await;
-                raced = ran;
-                answer
-            }
-            (
-                AttemptPlan::On(_)
-                | AttemptPlan::Replayed(_)
-                | AttemptPlan::Sample(_)
-                | AttemptPlan::Race(_),
-                None,
-            ) => without_http_tier("request"),
-        };
-        (answer, sampled, raced)
-    }
-
     async fn record_discovered_feeds(&self, facts: &PageFacts) {
         if !facts.discovered_feeds.is_empty() {
             *self.discovered_feeds.lock().await = facts
@@ -2038,7 +2574,7 @@ impl On<'_> {
             &self.leased.crawl_request.id,
             InFlightPhase::Handling,
         );
-        let params = self.params(Some(tier), Some(page_id.clone()), response);
+        let params = self.params(tier, page_id.clone(), response);
         self.page_ready(&params).await
     }
 
@@ -2050,8 +2586,16 @@ impl On<'_> {
     /// a response came, and after navigation once it landed, and page ready
     /// just before the handler. `how` says how the request came here: as
     /// chosen, as a sample's run, or by an escalation from a cheaper tier.
-    async fn browser(&self, tiers: &FetchTiers, choice: &TierChoice, how: Chosen) -> Answer {
-        self.browser_run(tiers, choice, how, None).await.answer
+    async fn browser(
+        &self,
+        tiers: &FetchTiers,
+        choice: &TierChoice,
+        how: Chosen,
+        filter_lists_off: bool,
+    ) -> Answer {
+        self.browser_run(tiers, choice, how, None, filter_lists_off)
+            .await
+            .answer
     }
 
     /// Address and `mark_robots_txt_ignored` checks run before a browser page
@@ -2120,6 +2664,161 @@ impl On<'_> {
         opened
     }
 
+    /// Opens this attempt's `light_browser` page under its lease, running
+    /// pre-flight address and site-preference checks and mapping browser gate
+    /// stops and egress refusals just as [`Self::open_browser_page`] does.
+    async fn open_light_page(
+        &self,
+        tiers: &FetchTiers,
+        http: &HttpTier,
+        request: &goodfetch_protocol::foxhound::crawl::CrawlRequest,
+        choice: &TierChoice,
+        hand_over: &Arc<HandOver>,
+    ) -> Result<(PageId, goodfetch_protocol::page::Navigated), Unserved> {
+        tokio::select! {
+            biased;
+            checked = async {
+                address_check(&self.run.browser.identity, http, self.leased).await?;
+                if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
+                    self.site_preferences_judged(Request::CrawlRequest, &url)
+                        .await?;
+                }
+                Ok::<(), Unserved>(())
+            } => checked?,
+            _ = self.lease.ended() => return Err(Answer::LeaseEnded.into()),
+        }
+        let identity = self.context.identity();
+        let pinned_by = PinnedBy {
+            product: identity.product,
+            product_version: identity.product_version.clone(),
+        };
+        let _ = hand_over.browser_stop.take();
+        tokio::select! {
+            biased;
+            opened = tiers.open_light(
+                http,
+                &self.run.browser,
+                self.in_browser,
+                request,
+                choice,
+                hand_over,
+                (self.context.engine().home(), &pinned_by),
+                self.context,
+            ) => opened.map_err(|error| {
+                self.map_browser_open_error(hand_over, &error, FetchTier::LightBrowser)
+            }),
+            _ = self.lease.ended() => Err(Answer::LeaseEnded.into()),
+        }
+    }
+
+    fn light_redirects_lesson(
+        &self,
+        answer: &Answer,
+        hand_over: &HandOver,
+        how: Chosen,
+    ) -> Option<goodfetch_frontier::Lesson> {
+        if !matches!(answer, Answer::Handled(_))
+            || matches!(how, Chosen::Sample(_))
+            || self.leased.is_revisit
+        {
+            return None;
+        }
+        self.lessons.redirects(&hand_over.browser_chain.redirects())
+    }
+
+    fn note_redirects(&self, redirects: &[goodfetch_fetch_tier::Redirected], how: Chosen) {
+        if matches!(how, Chosen::Sample(_)) || self.leased.is_revisit || redirects.is_empty() {
+            return;
+        }
+        self.lessons.skipped(redirects);
+    }
+
+    fn map_browser_open_error(
+        &self,
+        hand_over: &HandOver,
+        error: &CallError,
+        tier: FetchTier,
+    ) -> Unserved {
+        if let Some(stop) = hand_over.browser_stop.take() {
+            return self.unfollowed_to_unserved(
+                Unfollowed {
+                    stop,
+                    redirects: hand_over.browser_chain.redirects(),
+                },
+                tier,
+            );
+        }
+        if error.code() == goodfetch_protocol::egress::EGRESS_REFUSED.name {
+            return Unserved {
+                answer: Answer::Refused(SkipReason::DomainPolicy),
+                redirects: hand_over.browser_chain.redirects(),
+            };
+        }
+        Unserved::from(failed(error))
+    }
+
+    /// Records the final URL of a redirected browser or `light_browser`
+    /// navigation via [`HopChecks::reached`] (ADR 0120); closes `page_id`,
+    /// teaches the Frontier the followed hops (since the request ends
+    /// `skipped` with `duplicate`), and returns `Some(Answer::Refused(Duplicate))`
+    /// when another request reached the final URL's key first.
+    async fn check_browser_reached(
+        &self,
+        tiers: &FetchTiers,
+        hand_over: &Arc<HandOver>,
+        page_id: &PageId,
+        navigated: &goodfetch_protocol::page::Navigated,
+        how: Chosen,
+    ) -> Option<Answer> {
+        let redirects = hand_over.browser_chain.redirects();
+        if redirects.is_empty() {
+            return None;
+        }
+        if let Some(response) = &navigated.response
+            && let Some(hop) = hand_over
+                .browser_chain
+                .final_hop(&hand_over.crawl_request, &response.url)
+            && let Ok(goodfetch_frontier::Hop::Duplicate) = hand_over.of_run.hops.reached(hop).await
+        {
+            self.note_redirects(&redirects, how);
+            tiers.close_browser(page_id).await;
+            return Some(Answer::Refused(SkipReason::Duplicate));
+        }
+        None
+    }
+
+    /// Opens this attempt's browser page under its lease, with Filter-list
+    /// blocking disabled when `filter_lists_off` (issue 1637).
+    async fn open_browser_page(
+        &self,
+        tiers: &FetchTiers,
+        hand_over: &Arc<HandOver>,
+        request: &goodfetch_protocol::foxhound::crawl::CrawlRequest,
+        filter_lists_off: bool,
+    ) -> Result<(PageId, goodfetch_protocol::page::Navigated), Unserved> {
+        self.ensure_browser_session_open(tiers, hand_over)
+            .await
+            .map_err(Unserved::from)?;
+        let _ = hand_over.browser_stop.take();
+        tokio::select! {
+            biased;
+            opened = async {
+                if filter_lists_off {
+                    tiers
+                        .browser_without_blocking(hand_over, self.in_browser, request, self.context)
+                        .await
+                } else {
+                    tiers
+                        .browser(hand_over, self.in_browser, request, self.context)
+                        .await
+                }
+            } => opened.map_err(|error| {
+                self.map_browser_open_error(hand_over, &error, FetchTier::Browser)
+            }),
+            _ = self.lease.ended() => Err(Answer::LeaseEnded.into()),
+        }
+    }
+
     /// [`On::browser`], answering also the encoding the browser read the
     /// request's own document in, its `document.characterSet`; its page's
     /// JSON calls are captured into `capture`, when given.
@@ -2129,11 +2828,14 @@ impl On<'_> {
         choice: &TierChoice,
         how: Chosen,
         capture: Option<&Capture>,
+        filter_lists_off: bool,
     ) -> BrowserRun {
         let ended = |answer| BrowserRun {
             answer,
             encoding: None,
             ended_at: None,
+            sample_facts: BrowserSampleFacts::default(),
+            document: None,
         };
         let (run, leased, lease) = (self.run, self.leased, self.lease);
         if let Some(answer) = self.ended_in(&[CrawlHookStage::BeforeRequest]).await {
@@ -2160,20 +2862,22 @@ impl On<'_> {
             None => base_hand_over,
         };
         let handed_over = tiers.hand_over(Arc::clone(&hand_over));
-        if let Err(answer) = self.ensure_browser_session_open(tiers, &hand_over).await {
+        let (page_id, navigated) = match self
+            .open_browser_page(tiers, &hand_over, &request, filter_lists_off)
+            .await
+        {
+            Ok(opened) => opened,
+            Err(Unserved { answer, redirects }) => {
+                self.note_redirects(&redirects, how);
+                return ended(answer);
+            }
+        };
+        if let Some(answer) = self
+            .check_browser_reached(tiers, &hand_over, &page_id, &navigated, how)
+            .await
+        {
             return ended(answer);
         }
-        let opened = tokio::select! {
-            biased;
-            opened = tiers.browser(&hand_over, self.in_browser, &request, self.context) => {
-                opened.map_err(|error| failed(&error))
-            }
-            _ = lease.ended() => Err(Answer::LeaseEnded),
-        };
-        let (page_id, navigated) = match opened {
-            Ok(opened) => opened,
-            Err(answer) => return ended(answer),
-        };
         if let Some(refused) = refused_type(tiers, &page_id, &run.browser.identity, leased).await {
             return ended(refused);
         }
@@ -2191,10 +2895,11 @@ impl On<'_> {
             Some(response) => tiers.browser_forwarded(&page_id, response).await,
             None => false,
         };
-        *self.document.lock().await = navigated.response.clone().map(|response| Document {
+        let document = navigated.response.clone().map(|response| Document {
             response,
             forwarded,
         });
+        *self.document.lock().await = document.clone();
         // A document the Session's egress relay reached under an
         // invalid-certificate exception marks its Records (ADR 0042).
         let certificate_exception = match &navigated.response {
@@ -2205,7 +2910,7 @@ impl On<'_> {
             &run.browser.trace,
             leased,
             lease,
-            tier_provenance(&browser, how),
+            (tier_provenance(&browser, how), false),
             encoding.clone(),
             certificate_exception,
             None,
@@ -2214,13 +2919,19 @@ impl On<'_> {
         let answer = self
             .browser_revisit_or_handle(tiers, &page_id, navigated.response, how)
             .await;
+        if matches!(answer, Answer::Handled(_)) {
+            self.note_redirects(&hand_over.browser_chain.redirects(), how);
+        }
         drop(handed_over);
         let ended_at = tiers.browser_ended_at(&page_id);
+        let sample_facts = tiers.browser_sample_facts(&page_id).await;
         tiers.close_browser(&page_id).await;
         BrowserRun {
             answer,
             encoding: encoding.map(|encoding| encoding.encoding),
             ended_at,
+            sample_facts,
+            document,
         }
     }
 
@@ -2296,7 +3007,7 @@ impl On<'_> {
             &self.leased.crawl_request.id,
             InFlightPhase::Handling,
         );
-        let params = self.params(Some(FetchTier::Browser), Some(page_id.clone()), response);
+        let params = self.params(FetchTier::Browser, page_id.clone(), response);
         self.page_ready(&params).await
     }
 
@@ -2448,13 +3159,133 @@ fn after_fetch(responded: bool, navigated: bool) -> &'static [CrawlHookStage] {
     }
 }
 
+/// The fields excluded from weighing: `not_compared` plus any fields ADR
+/// 0047's extraction-side removal took elements out of (issue 1637), borrowing
+/// `not_compared` with zero allocation when removal took nothing out.
+fn removed_set(
+    not_compared: &BTreeSet<String>,
+    removed_fields: RemovedFields,
+) -> Cow<'_, BTreeSet<String>> {
+    if removed_fields.is_empty() {
+        return Cow::Borrowed(not_compared);
+    }
+    let mut combined = not_compared.clone();
+    for name in removed_fields.names() {
+        combined.insert(name.to_owned());
+    }
+    Cow::Owned(combined)
+}
+
+/// Whether `answer` failed with `blocked` for `consent_required` (ADR 0048).
+fn is_consent_wall(answer: &Answer) -> bool {
+    matches!(
+        answer,
+        Answer::Failed(failure) if failure.block_cause() == Some(&BlockCause::ConsentRequired)
+    )
+}
+
+/// Whether `answer` failed because no browser could be started for the forced
+/// wall probe (ADR 0048; issue 1638).
+fn browser_could_not_start(answer: &Answer) -> bool {
+    matches!(
+        answer,
+        Answer::Failed(failure)
+            if matches!(
+                failure.code.as_str(),
+                "browser_not_installed"
+                    | "artifact_unavailable_offline"
+                    | "artifact_download_failed"
+                    | "browser_launch_failed"
+                    | "capability_unavailable"
+            )
+    )
+}
+
+/// Whether `answer` failed with a Wall Block cause (`consent_required` or
+/// `payment_required`).
+fn is_wall_block(answer: &Answer) -> bool {
+    matches!(
+        answer,
+        Answer::Failed(failure)
+            if matches!(
+                failure.block_cause(),
+                Some(BlockCause::ConsentRequired | BlockCause::PaymentRequired)
+            )
+    )
+}
+
+/// Whether the blocking-off browser sample differs from the blocking-on
+/// browser sample beyond what ADR 0047's extraction-side removal took out,
+/// ignoring Wall-only differences on `wall_domains` (ADRs 0047 and 0052;
+/// issue 1637).
+fn blocking_differs(
+    (on, on_staged): (&BrowserRun, Option<&crate::staging::SetAside>),
+    (off, off_staged): (&BrowserRun, Option<&crate::staging::SetAside>),
+    not_compared: &BTreeSet<String>,
+    wall_allowed: bool,
+) -> bool {
+    if wall_allowed && matches!(on.answer, Answer::Handled(_)) && is_wall_block(&off.answer) {
+        return false;
+    }
+    match (&on.answer, &off.answer) {
+        (
+            Answer::Handled(CrawlRequestHandled {
+                records: on_records,
+                skipped: None,
+                ..
+            }),
+            Answer::Handled(CrawlRequestHandled {
+                records: off_records,
+                skipped: None,
+                ..
+            }),
+        ) => {
+            let on_enqueues = on_staged
+                .map(crate::staging::SetAside::enqueues)
+                .unwrap_or_default();
+            let off_enqueues = off_staged
+                .map(crate::staging::SetAside::enqueues)
+                .unwrap_or_default();
+            let removed = removed_set(not_compared, on.sample_facts.removed_fields);
+            !weighing::weigh(
+                &StagedRun {
+                    pushed: on_staged.map_or(&[][..], crate::staging::SetAside::records),
+                    answered: on_records,
+                    enqueues: &on_enqueues,
+                    ended_at: on.ended_at.as_deref(),
+                    encoding: on.encoding.as_deref(),
+                },
+                &StagedRun {
+                    pushed: off_staged.map_or(&[][..], crate::staging::SetAside::records),
+                    answered: off_records,
+                    enqueues: &off_enqueues,
+                    ended_at: off.ended_at.as_deref(),
+                    encoding: off.encoding.as_deref(),
+                },
+                &removed,
+            )
+        }
+        (
+            Answer::Handled(CrawlRequestHandled {
+                skipped: Some(_), ..
+            }),
+            Answer::Handled(CrawlRequestHandled { skipped: None, .. }),
+        )
+        | (Answer::Failed(_), Answer::Handled(_)) => true,
+        (Answer::Handled(_), Answer::Failed(_)) if !wall_allowed && is_wall_block(&off.answer) => {
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Whether the cheaper run `run`, which staged `staged`, staged what the
 /// browser's run `browser` did: it answered and skipped nothing, never
 /// escalated, and the weighing matched what each staged, the Records it
 /// pushed then those of its answer and the requests it enqueued, before
 /// any Hook (ADR 0103), the URL each ended on and the encoding each read
-/// in (ADRs 0118 and 0119), the fields `not_compared` names left out of
-/// every Record.
+/// in (ADRs 0118 and 0119), the fields `not_compared` and the extraction's
+/// removal report name left out of every Record without cloning Records.
 fn matches_browser(
     run: &HttpRun,
     staged: &SoFar,
@@ -2466,31 +3297,56 @@ fn matches_browser(
             Answer::Handled(CrawlRequestHandled {
                 records,
                 skipped: None,
+                ..
             }),
         escalated: None,
+        removed_fields,
         ..
     } = run
     else {
         return false;
     };
-    let records = [staged.records.records(), records.as_slice()].concat();
-    // The extraction's removal reports no field per attempt yet: the
-    // fields left out are those the runs themselves never hold alike.
+    let removed = removed_set(not_compared, *removed_fields);
     weighing::weigh(
         &StagedRun {
-            records: &records,
+            pushed: staged.records.records(),
+            answered: records,
             enqueues: &staged.enqueues,
             ended_at: run.url.as_deref(),
             encoding: run.encoding.as_deref(),
         },
         browser,
-        not_compared,
+        &removed,
     )
 }
 
 /// A run on the `http` tier that escalated at `call` before its handler
 /// ran, its answer failing with `code` and `message`, which the browser's
 /// run replaces.
+/// Under `auto`, escalates (or skips a light sample for) a request that
+/// Lightpanda cannot send (non-GET method, body, or custom/secret headers).
+fn light_browser_unsent_auto(
+    request: &goodfetch_protocol::foxhound::crawl::CrawlRequest,
+    hand_over: &HandOver,
+    how: Chosen,
+) -> Option<Result<HttpRun, Answer>> {
+    let call = light_browser_unsent(request)
+        .or_else(|| (!hand_over.secret_headers.is_empty()).then_some("crawl_request.headers"))?;
+    let message = "Lightpanda cannot send headers added by before_request Hooks.";
+    if matches!(how, Chosen::Sample(_)) {
+        return Some(Err(Answer::failed(AttemptFailure::named(
+            goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
+            false,
+            message.to_owned(),
+        ))));
+    }
+    Some(Ok(escalated_unhandled(
+        goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
+        message,
+        call,
+    )))
+}
+
 fn escalated_unhandled(code: &str, message: &str, call: &'static str) -> HttpRun {
     HttpRun {
         answer: Answer::failed(AttemptFailure::named(code, false, message.to_owned())),
@@ -2498,6 +3354,8 @@ fn escalated_unhandled(code: &str, message: &str, call: &'static str) -> HttpRun
         document: true,
         encoding: None,
         url: None,
+        removed_fields: RemovedFields::EMPTY,
+        lesson: None,
     }
 }
 
@@ -2506,8 +3364,8 @@ fn escalated_unhandled(code: &str, message: &str, call: &'static str) -> HttpRun
 async fn judged(run: &RunIdentity, tiering: &Tiering, page_id: &PageId) -> Option<Judged> {
     let check = tiering.page_check.clone().or_else(|| run_page_check(run));
     match &check {
-        Some(check) => tiering.tiers.judge(page_id, check).await,
-        None => Some(Judged::Passed),
+        Some(check) if !check.off => tiering.tiers.judge(page_id, check).await,
+        _ => Some(Judged::Passed),
     }
 }
 
@@ -2617,7 +3475,7 @@ async fn record_tier(
     trace: &RunTrace,
     leased: &Leased,
     lease: &WorkItemLease,
-    tier: TierProvenance,
+    (tier, no_wall_test): (TierProvenance, bool),
     encoding: Option<EncodingProvenance>,
     certificate_exception: Option<CertificateExceptionMark>,
     origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
@@ -2626,7 +3484,7 @@ async fn record_tier(
         trace,
         &leased.crawl_request.id,
         &leased.crawl_request.label,
-        &tier,
+        (&tier, no_wall_test),
         encoding,
         origin.as_ref(),
     )
@@ -2788,5 +3646,111 @@ pub(super) fn effect(answer: &Answer) -> Effect {
         | Answer::LeaseEnded
         | Answer::ClientGone
         | Answer::Released => Effect::Neutral,
+    }
+}
+
+#[cfg(test)]
+mod blocking_sample_tests {
+    use std::collections::BTreeSet;
+
+    use goodfetch_fetch_tier::{BrowserSampleFacts, RemovedFields};
+    use goodfetch_protocol::foxhound::crawl::{CrawlRequestHandled, PushedRecord};
+    use goodfetch_protocol::foxhound::dataset::RecordData;
+    use goodfetch_protocol::page::FormatsRequest;
+    use serde_json::{Map, Value, json};
+
+    use super::{Answer, AttemptFailure, BrowserRun, blocking_differs};
+
+    fn handled(records: &[Value]) -> Answer {
+        Answer::Handled(CrawlRequestHandled {
+            records: records
+                .iter()
+                .map(|value| PushedRecord {
+                    dataset: "pages".to_owned(),
+                    data: RecordData::of(value).unwrap(),
+                })
+                .collect(),
+            skipped: None,
+            expected_records: None,
+        })
+    }
+
+    fn run(answer: Answer, removed_fields: RemovedFields) -> BrowserRun {
+        BrowserRun {
+            answer,
+            encoding: Some("UTF-8".to_owned()),
+            ended_at: Some("http://clean-up.test/needs-script".to_owned()),
+            sample_facts: BrowserSampleFacts {
+                lists_blocked: 1,
+                lists_blocked_wall: 0,
+                removed_fields,
+            },
+            document: None,
+        }
+    }
+
+    fn wall_failure(cause: &str) -> Answer {
+        let mut details = Map::new();
+        details.insert("cause".to_owned(), json!(cause));
+        Answer::failed(AttemptFailure::entered(
+            "blocked".to_owned(),
+            false,
+            "wall".to_owned(),
+            details,
+        ))
+    }
+
+    #[test]
+    fn differs_when_blocking_off_adds_content_and_ignores_removed_fields() {
+        let none = BTreeSet::new();
+        let on = run(
+            handled(&[json!({ "title": "Article", "text": "" })]),
+            RemovedFields::EMPTY,
+        );
+        let off = run(
+            handled(&[json!({ "title": "Article", "text": "Rendered by script" })]),
+            RemovedFields::EMPTY,
+        );
+        assert!(blocking_differs((&on, None), (&off, None), &none, false));
+
+        // When extraction's removal report lists `text`, a difference confined
+        // to `text` is ignored by weighing (issue 1637).
+        let text_request: FormatsRequest = serde_json::from_value(json!({ "text": true })).unwrap();
+        let on_removed = run(
+            handled(&[json!({ "title": "Article", "text": "Clean" })]),
+            RemovedFields::of_request(&text_request),
+        );
+        let off_removed = run(
+            handled(&[json!({ "title": "Article", "text": "Clean + ad" })]),
+            RemovedFields::EMPTY,
+        );
+        assert!(!blocking_differs(
+            (&on_removed, None),
+            (&off_removed, None),
+            &none,
+            false
+        ));
+    }
+
+    #[test]
+    fn wall_domains_ignores_wall_only_difference_while_outside_keeps_blocking_off() {
+        let none = BTreeSet::new();
+        let on = run(
+            handled(&[json!({ "title": "Article" })]),
+            RemovedFields::EMPTY,
+        );
+        let off_wall = run(wall_failure("consent_required"), RemovedFields::EMPTY);
+        assert!(!blocking_differs(
+            (&on, None),
+            (&off_wall, None),
+            &none,
+            true
+        ));
+        assert!(blocking_differs(
+            (&on, None),
+            (&off_wall, None),
+            &none,
+            false
+        ));
     }
 }

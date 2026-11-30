@@ -51,7 +51,7 @@ struct Answer {
 #[derive(Default)]
 struct Site {
     answers: Mutex<VecDeque<Answer>>,
-    received: Mutex<Vec<Vec<(String, String)>>>,
+    received: Mutex<Vec<crate::headers::Headers>>,
 }
 
 impl Site {
@@ -62,7 +62,7 @@ impl Site {
         })
     }
 
-    fn received(&self) -> Vec<Vec<(String, String)>> {
+    fn received(&self) -> Vec<crate::headers::Headers> {
         self.received.lock().unwrap().clone()
     }
 }
@@ -203,11 +203,8 @@ fn page() -> Hop {
     Hop::get(Url::parse("https://cache.test/page").unwrap())
 }
 
-fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(header, _)| header == name)
-        .map(|(_, value)| value.as_str())
+fn header<'a>(headers: &'a crate::headers::Headers, name: &str) -> Option<&'a str> {
+    headers.get(name)
 }
 
 /// A fresh response is served with no request: the site receives the
@@ -286,7 +283,7 @@ async fn a_response_varying_on_cookie_is_keyed_on_it() {
     let site = Site::answering(vec![varying(b"<p>anyone</p>"), varying(b"<p>ada</p>")]);
     let fetching = Fetching::over(&site);
     let with_cookie = Hop {
-        headers: vec![("cookie".to_owned(), "session=ada".to_owned())],
+        headers: [("cookie", "session=ada")].into_iter().collect(),
         ..page()
     };
 
@@ -315,7 +312,7 @@ async fn a_sessions_logged_in_page_is_its_own_until_it_retires() {
     let (first, second) = (SessionId("s1".to_owned()), SessionId("s2".to_owned()));
     let (ada, bob) = (fetching.of_session(&first), fetching.of_session(&second));
     let logged_in = |who: &str| Hop {
-        headers: vec![("cookie".to_owned(), format!("session={who}"))],
+        headers: [("cookie", format!("session={who}"))].into_iter().collect(),
         ..page()
     };
 
@@ -354,7 +351,7 @@ async fn a_sessions_logged_in_page_is_its_own_until_it_retires() {
 
 /// A body cut before its end is never stored: the next fetch of the page
 /// goes to the site.
-/// Covers: story:6-37
+/// Covers: story:6-37, story:5-126
 #[tokio::test(start_paused = true)]
 async fn a_cut_body_is_not_stored() {
     let site = Site::answering(vec![
@@ -370,6 +367,39 @@ async fn a_cut_body_is_not_stored() {
     let whole = fetching.fetch(&page()).await.unwrap();
 
     assert!(cut.is_err());
+    assert_eq!(site.received().len(), 2);
+    assert_eq!(&whole.body[..], b"<p>whole</p>");
+}
+
+/// A compressed body whose transfer ended whole while its gzip stream broke
+/// off early fails with `response_truncated` and is never stored in the
+/// Response cache: the next fetch reaches the site (ADR 0118; pitfall H15).
+/// Covers: story:5-126
+#[tokio::test(start_paused = true)]
+async fn a_cut_compressed_body_in_a_whole_transfer_is_not_stored() {
+    // Valid gzip header followed by the first bytes of a deflate stream,
+    // truncated before the end-of-block and trailer (like `/cut/gzip`).
+    const CUT_GZIP: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xb3, 0x29, 0xb0, 0xca,
+    ];
+    let site = Site::answering(vec![
+        ok(
+            vec![
+                ("content-type", "text/html"),
+                ("content-encoding", "gzip"),
+                ("cache-control", "max-age=60"),
+                ("etag", "\"v1\""),
+            ],
+            CUT_GZIP,
+        ),
+        minute(b"<p>whole</p>"),
+    ]);
+    let fetching = Fetching::over(&site);
+
+    let cut = fetching.fetch(&page()).await.unwrap_err();
+    let whole = fetching.fetch(&page()).await.unwrap();
+
+    assert_eq!(cut, "response_truncated");
     assert_eq!(site.received().len(), 2);
     assert_eq!(&whole.body[..], b"<p>whole</p>");
 }
@@ -502,7 +532,7 @@ async fn a_replaying_http_tier_answers_recorded_fails_missing_and_truncates_cut(
     assert_eq!(truncated.error().code(), "response_truncated");
 
     // The underlying live transport saw zero requests.
-    assert_eq!(site.received(), [] as [Vec<(String, String)>; 0]);
+    assert_eq!(site.received(), [] as [crate::headers::Headers; 0]);
 
     let report = recordings.take_report_of(&run_id).unwrap();
     assert_eq!(report.mode, "replay");
@@ -823,8 +853,7 @@ async fn an_http_request_carrying_a_resolved_secret_is_never_stored() {
     let site = Site::answering(vec![minute(b"s1"), minute(b"s2")]);
     let transport = over(&caching, Arc::clone(&site) as Arc<dyn Transport>);
     let mut hop = Hop::get(Url::parse("https://cache.test/secret-api").unwrap());
-    hop.headers
-        .push(("x-api-key".to_owned(), secret.to_owned()));
+    hop.headers.push("x-api-key", secret);
 
     let first = fetch(transport.as_ref(), &hop, &bounds, &clock)
         .await

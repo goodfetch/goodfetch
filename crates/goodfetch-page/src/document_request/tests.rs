@@ -57,9 +57,10 @@ fn the_user_agent_is_the_reduced_one_of_the_builds_platform(
     assert_eq!(
         (
             header(&request, "http://example.com/", "user-agent").as_deref(),
-            header(&request, "https://example.com/", "sec-ch-ua-platform").as_deref()
+            header(&request, "https://example.com/", "sec-ch-ua-platform").as_deref(),
+            request.http2_priority(),
         ),
-        (Some(user_agent), Some(hint))
+        (Some(user_agent), Some(hint), "u=0, i")
     );
 }
 
@@ -96,6 +97,58 @@ fn a_build_id_with_no_major_gives_no_request() {
     assert_eq!(
         DocumentRequest::of_build("stable", BuildPlatform::LinuxX64),
         None
+    );
+}
+
+/// Covers: story:5-121, setting:browser.locale
+#[rstest]
+#[case::single_region("fr-FR", "fr-FR")]
+#[case::language_only("de", "de")]
+#[case::explicit_list("fr-FR,fr", "fr-FR,fr;q=0.9")]
+#[case::weighted_list("de-DE;q=1.0, de;q=0.8, en;q=0.5", "de-DE,de;q=0.9,en;q=0.8")]
+#[case::blank_falls_back("   ", "en-US,en;q=0.9")]
+fn accept_language_from_locale_matches_chromium_override(
+    #[case] locale: &str,
+    #[case] expected: &str,
+) {
+    assert_eq!(super::accept_language_from_locale(locale), expected);
+}
+
+/// Covers: story:5-121
+#[rstest]
+#[case::french_utf8(Some("fr_FR.UTF-8"), "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7")]
+#[case::german_modifier(Some("de_DE.UTF-8@euro"), "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7")]
+#[case::english_us(Some("en_US.UTF-8"), "en-US,en;q=0.9")]
+#[case::english_gb(Some("en_GB.UTF-8"), "en-GB,en;q=0.9,en-US;q=0.8")]
+#[case::bare_language(Some("fr.UTF-8"), "fr,en-US;q=0.9,en;q=0.8")]
+#[case::c_locale(Some("C"), "en-US,en;q=0.9")]
+#[case::c_utf8(Some("C.UTF-8"), "en-US,en;q=0.9")]
+#[case::posix(Some("POSIX"), "en-US,en;q=0.9")]
+#[case::unset(None, "en-US,en;q=0.9")]
+fn accept_language_from_host_lang_matches_chromium_default(
+    #[case] lang: Option<&str>,
+    #[case] expected: &str,
+) {
+    assert_eq!(super::accept_language_from_host_lang(lang), expected);
+}
+
+/// Covers: story:5-121, setting:browser.locale
+#[test]
+fn with_accept_language_replaces_only_accept_language_in_both_header_sets() {
+    let base = DocumentRequest::of_build("141.0.7390.54-linux64", BuildPlatform::LinuxX64).unwrap();
+    let french = base.with_accept_language("fr-FR");
+
+    assert_eq!(
+        header(&french, "https://example.com/", "accept-language").as_deref(),
+        Some("fr-FR")
+    );
+    assert_eq!(
+        header(&french, "http://example.com/", "accept-language").as_deref(),
+        Some("fr-FR")
+    );
+    assert_eq!(
+        header(&french, "https://example.com/", "user-agent"),
+        header(&base, "https://example.com/", "user-agent")
     );
 }
 

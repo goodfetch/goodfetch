@@ -2798,6 +2798,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "goodfetch-bench"
+version = "0.0.0"
+dependencies = [
+ "goodfetch-dev-workspace-hack",
+ "goodfetch-workspace-hack",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "goodfetch-cdp"
 version = "0.0.0"
 dependencies = [

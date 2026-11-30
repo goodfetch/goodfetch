@@ -78,7 +78,7 @@ pub(crate) fn check(root: &Path, package: &Package, findings: &mut Vec<Finding>)
                 "names-foxhound-module",
                 relative.to_string_lossy().replace('\\', "/"),
                 format!(
-                    "`{}` names `{PROTOCOL}::{MODULE}`, or globs the root of `{PROTOCOL}`, whose `{MODULE}` module only `goodfetch-protocol`, `xtask` and the crates under `{FOXHOUND_CRATES}/` name (ADR 0099)",
+                    "`{}` names `{PROTOCOL}::{MODULE}`, or globs the root of `{PROTOCOL}`, whose `{MODULE}` module only `goodfetch-protocol`, `xtask`, `goodfetch-bench` and the crates under `{FOXHOUND_CRATES}/` name (ADRs 0087 and 0099)",
                     package.name
                 ),
             ));

@@ -1,0 +1,20 @@
+//! Cross-platform benchmarking harness and fail-closed host metrology core for
+//! Collie and Foxhound (ADRs 0025, 0071, 0087; spec #4140).
+//!
+//! This crate carries zero POSIX or shell assumptions in its core domain model:
+//! every OS-specific isolation, accounting, and probing primitive sits behind
+//! [`backend::HostBackend`] with explicit capability disclosure and fail-closed
+//! error semantics.
+
+pub mod backend;
+pub mod identity;
+pub mod types;
+
+pub use backend::{HostBackend, IdentityContext};
+pub use identity::HostIdentity;
+pub use types::{
+    CommandSpec, CoreAssignment, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities,
+    HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkShaperMode, OptimizationFlag,
+    OptionalCapabilities, OptionalCapabilityState, PageCacheMode, PgoDisclosure, ProcessTreeUsage,
+    RunTermination, ThermalState, TransparentHugePagesState, WorkloadKind, WorkloadRun,
+};

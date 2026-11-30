@@ -38,12 +38,25 @@ pub(crate) struct WorldGeneration(u64);
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PageWorlds(Arc<Mutex<State>>);
 
+/// An active out-of-process iframe target attached under a Page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OopifEntry {
+    /// The child iframe's flat CDP session ID.
+    pub(crate) session: String,
+    /// The parent target's flat CDP session ID (page or enclosing OOPIF).
+    pub(crate) parent: String,
+    /// The child iframe's target ID.
+    pub(crate) target: String,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// Monotonic counter supplying distinct generation tokens per frame entry.
     next_generation: u64,
     /// Kept worlds keyed by `session_id -> frame_id`.
     sessions: BTreeMap<String, BTreeMap<String, FrameWorld>>,
+    /// Active out-of-process iframe targets keyed by their `session_id`.
+    oopifs: BTreeMap<String, OopifEntry>,
 }
 
 #[derive(Debug)]
@@ -402,10 +415,29 @@ impl PageWorlds {
         self.drop_frame(session, frame);
     }
 
+    /// Records an attached out-of-process iframe target on this page.
+    pub(crate) fn register_oopif(&self, session: String, parent: String, target: String) {
+        let mut state = self.0.lock();
+        state.oopifs.insert(
+            session.clone(),
+            OopifEntry {
+                session,
+                parent,
+                target,
+            },
+        );
+    }
+
+    /// Snapshot of currently attached out-of-process iframe targets on this page.
+    pub(crate) fn oopifs(&self) -> Vec<OopifEntry> {
+        self.0.lock().oopifs.values().cloned().collect()
+    }
+
     /// Drops all worlds kept on `session` after `Target.detachedFromTarget`.
     pub(crate) fn session_detached(&self, session: &str) {
         let waiters: Vec<GuardWaitTx> = {
             let mut state = self.0.lock();
+            state.oopifs.remove(session);
             state
                 .sessions
                 .remove(session)

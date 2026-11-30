@@ -97,6 +97,7 @@ pub(crate) mod driver;
 mod failures;
 mod followed;
 mod functions;
+mod guard_frames;
 mod hiding;
 mod hop;
 pub(crate) mod import;

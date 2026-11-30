@@ -229,25 +229,57 @@ async function check(
     if (!hitsTarget(hit)) {
       return waiting("receives_events", `${describe(hit)} would receive the event`);
     }
+    // Find outermost closed shadow host (if any): on `window`, `composedPath()`
+    // hides nodes inside closed shadow roots, stopping at the shadow host.
+    let closedHost = null;
+    let curRoot = root;
+    while (curRoot instanceof ShadowRoot) {
+      if (curRoot.mode === "closed") closedHost = curRoot.host;
+      curRoot = curRoot.host.getRootNode();
+    }
     const state = { intercepted: null, reached: false };
     const listener = (event) => {
       // The page's own synthetic events are not the gesture's: they go on
       // as the page sent them, as Playwright's listener lets them.
       if (!event.isTrusted) return;
-      if (event.composedPath().includes(element)) {
+      const path = event.composedPath();
+      if (path.includes(element)) {
         state.reached = true;
+        return;
+      }
+      if (closedHost && path.includes(closedHost)) {
+        // Let the event proceed into the closed shadow root where `rootListener`
+        // verifies it lands on `element`.
         return;
       }
       event.preventDefault();
       event.stopImmediatePropagation();
       state.intercepted ??= `${describe(event.target)} would have received the ${event.type}`;
     };
-    for (const type of events) window.addEventListener(type, listener, true);
+    const rootListener = closedHost
+      ? (event) => {
+          if (!event.isTrusted) return;
+          if (event.composedPath().includes(element)) {
+            state.reached = true;
+            return;
+          }
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          state.intercepted ??= `${describe(event.target)} would have received the ${event.type}`;
+        }
+      : null;
+    for (const type of events) {
+      window.addEventListener(type, listener, true);
+      if (rootListener) root.addEventListener(type, rootListener, true);
+    }
     const arm = {
       state,
       disarm() {
         clearTimeout(expiry);
-        for (const type of events) window.removeEventListener(type, listener, true);
+        for (const type of events) {
+          window.removeEventListener(type, listener, true);
+          if (rootListener) root.removeEventListener(type, rootListener, true);
+        }
         if (world[ARM] === arm) delete world[ARM];
       },
     };

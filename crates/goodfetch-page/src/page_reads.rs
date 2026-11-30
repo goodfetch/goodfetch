@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::cdp::{CdpPage, NotTaken, SerializedDocument};
+use crate::cdp::{CdpPage, NotTaken, SerializedDocument, TargetSession};
 use crate::errors::{Call, Unanswered};
 use crate::gesture_order::GestureTurn;
 use crate::page_functions::{self, Prepared, Returned};
@@ -346,6 +346,11 @@ pub(crate) struct Turn {
     worlds: PageWorlds,
     granted: GestureTurn,
     call: Call,
+    /// When the guard's target matched inside a child frame or cross-origin
+    /// OOPIF, follow-up calls (`disarm`, `set_value`, `verify_fill`, `settled`,
+    /// `insert_text`) route to that frame's `(session, context)` instead of
+    /// the main frame.
+    target_frame: Option<(TargetSession, i64)>,
 }
 
 impl Turn {
@@ -363,18 +368,36 @@ impl Turn {
             worlds,
             granted,
             call: Call::Action { operation },
+            target_frame: None,
         }
     }
 
+    /// Sets or clears the active child-frame target `(session, context)` for
+    /// follow-up calls on this turn.
+    pub(crate) fn set_target_frame(&mut self, target: Option<(TargetSession, i64)>) {
+        self.target_frame = target;
+    }
+
+    /// Returns the guard isolated world context of the page's main frame.
+    pub(crate) async fn main_guard_world(&self) -> Result<i64, Unanswered> {
+        self.guard_world().await
+    }
+
     /// Calls `function`, a JavaScript function's source, with `argument` in
-    /// the guard's isolated world of the page's main frame, made on first
-    /// use in each document, decoding its result straight into `R` from the
-    /// CDP frame's bytes (ADR 0140's C1).
+    /// the guard's isolated world of the active target frame (or the page's
+    /// main frame), decoding its result straight into `R` from the CDP frame's
+    /// bytes (ADR 0140's C1).
     pub(crate) async fn call_typed<A: Serialize + Sync, R: DeserializeOwned>(
         &mut self,
         function: &str,
         argument: &A,
     ) -> Result<Option<R>, Unanswered> {
+        if let Some((session, context)) = self.target_frame.clone() {
+            return self
+                .cdp
+                .call_in_typed_on(&session, context, function, argument)
+                .await;
+        }
         let context = self.guard_world().await?;
         self.called_typed(function, argument, context, false).await
     }
@@ -386,6 +409,17 @@ impl Turn {
         function: &str,
         argument: &A,
     ) -> Result<Option<R>, Unanswered> {
+        if let Some((session, context)) = self.target_frame.clone() {
+            return match self
+                .cdp
+                .call_in_typed_on(&session, context, function, argument)
+                .await
+            {
+                Ok(value) => Ok(value),
+                Err(Unanswered::WorldGone) => Err(Unanswered::WorldGone),
+                Err(Unanswered::Failed(_)) => Ok(None),
+            };
+        }
         let context = self.guard_world().await?;
         self.called_typed(function, argument, context, true).await
     }
@@ -430,6 +464,9 @@ impl Turn {
     ///
     /// The browser's failure as the Gesture's code.
     pub(crate) async fn insert_text(&mut self, text: &str) -> Result<(), CallError> {
+        if let Some((session, _)) = self.target_frame.clone() {
+            return self.cdp.insert_text_on(&session, text).await;
+        }
         self.cdp.insert_text(text, &self.call).await
     }
 

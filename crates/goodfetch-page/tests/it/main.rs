@@ -18,6 +18,7 @@ mod code_sources;
 mod effect_window;
 mod gesture_input;
 mod gesture_navigation;
+mod guard_isolation;
 mod guard_listener;
 mod handler_page;
 mod human_pause;

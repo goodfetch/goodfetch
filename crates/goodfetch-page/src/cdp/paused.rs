@@ -288,6 +288,14 @@ impl LoadingFailed {
     }
 }
 
+/// Redirect metadata carried on `Network.requestWillBeSent.redirectResponse`.
+#[derive(Debug)]
+pub(crate) struct RedirectHop {
+    pub(crate) url: String,
+    pub(crate) status: u16,
+    pub(crate) location: Option<String>,
+}
+
 /// What the interception follows of a page's events.
 #[derive(Debug)]
 pub(crate) enum InterceptionEvent {
@@ -301,14 +309,25 @@ pub(crate) enum InterceptionEvent {
     },
     /// A frame scheduled, or asked for, a navigation to `url`.
     NavigationScheduled { frame: String, url: String },
+    /// A request is about to be sent (used to check 3xx non-HTTP `Location`
+    /// redirects on clean relayed pages running without `Fetch.enable`).
+    RequestSent {
+        network_id: String,
+        url: String,
+        method: String,
+        frame: Option<String>,
+        document: bool,
+        redirect: Option<RedirectHop>,
+    },
     /// A request failed.
     LoadingFailed(LoadingFailed),
-    /// A response carried `Set-Cookie` headers (which Chromium omits from
-    /// `Fetch.requestPaused.responseHeaders` and delivers only on
-    /// `Network.responseReceivedExtraInfo`).
-    ResponseSetCookie {
+    /// Extra response headers from `Network.responseReceivedExtraInfo`:
+    /// `Set-Cookie` values (omitted from `Fetch.requestPaused.responseHeaders`)
+    /// and any 3xx `Location` header for non-`Fetch` redirect scheme checks.
+    ResponseExtra {
         network_id: String,
-        values: Vec<String>,
+        set_cookie: Vec<String>,
+        redirect: Option<(u16, String)>,
     },
     /// The page opened a WebSocket to `url`.
     WebSocketCreated { url: String },
@@ -358,11 +377,30 @@ impl InterceptionEvents {
             if let Some((frame, url)) = scheduled {
                 return Some(InterceptionEvent::NavigationScheduled { frame, url });
             }
+            if let Some(sent) = event.read::<network::RequestWillBeSentEvent>() {
+                let redirect = sent.redirect_response.map(|response| {
+                    let status = u16::try_from(response.status).unwrap_or(0);
+                    let location = header_first(&response.headers, "location");
+                    RedirectHop {
+                        url: response.url,
+                        status,
+                        location,
+                    }
+                });
+                return Some(InterceptionEvent::RequestSent {
+                    network_id: sent.request_id,
+                    url: sent.request.url,
+                    method: sent.request.method,
+                    frame: sent.frame_id,
+                    document: sent.r#type == Some(network::ResourceType::Document),
+                    redirect,
+                });
+            }
             if let Some(failed) = event.read::<network::LoadingFailedEvent>() {
                 return Some(InterceptionEvent::LoadingFailed(LoadingFailed(failed)));
             }
             if let Some(extra) = event.read::<network::ResponseReceivedExtraInfoEvent>() {
-                let values: Vec<String> = extra
+                let set_cookie: Vec<String> = extra
                     .headers
                     .iter()
                     .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
@@ -372,10 +410,16 @@ impl InterceptionEvents {
                     .filter(|line| !line.is_empty())
                     .map(str::to_owned)
                     .collect();
-                if !values.is_empty() {
-                    return Some(InterceptionEvent::ResponseSetCookie {
+                let status = u16::try_from(extra.status_code).unwrap_or(0);
+                let redirect = cdp_response::redirects(status)
+                    .then(|| header_first(&extra.headers, "location"))
+                    .flatten()
+                    .map(|location| (status, location));
+                if !set_cookie.is_empty() || redirect.is_some() {
+                    return Some(InterceptionEvent::ResponseExtra {
                         network_id: extra.request_id,
-                        values,
+                        set_cookie,
+                        redirect,
                     });
                 }
             }
@@ -391,6 +435,18 @@ impl InterceptionEvents {
         }
         None
     }
+}
+
+/// First non-empty line of header `wanted` (ASCII case-insensitive) in `headers`.
+fn header_first(headers: &network::Headers, wanted: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+        .and_then(|(_, value)| value.as_str())
+        .and_then(|value| value.lines().next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// A command the browser did not take: the request it names went, or the

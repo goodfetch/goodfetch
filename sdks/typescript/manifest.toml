@@ -376,6 +376,22 @@ form = "round_trip"
 
 [[member]]
 package = "@goodfetch/foxhound"
+receiver = "CrawlContext"
+member = "keptResponse"
+entry = "crawl_request.kept_response"
+words = ["kept", "response"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "CrawlContext"
+member = "keptResponses"
+entry = "crawl_request.kept_responses"
+words = ["kept", "responses"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/foxhound"
 receiver = "CrawlRun"
 member = "records"
 entry = "run.records"
@@ -884,6 +900,24 @@ member = "parse"
 entry = "none"
 reason = "A value parsed by a schema's own validation, such as a Product's Payload before it is sent (ADR 0082): the output value, or each issue at its JSON Pointer."
 words = ["parse"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "timeoutOf"
+entry = "none"
+reason = "Turns a call's `timeout` option (milliseconds, `null`, or omitted) into wire milliseconds for Product SDK calls (ADR 0080)."
+words = ["timeout", "of"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "responseOf"
+entry = "none"
+reason = "Wraps a wire `PageResponse` belonging to a page as a `Response` handle whose body is read through that page's session (ADRs 0085 and 0110)."
+words = ["response", "of"]
 form = "runtime"
 
 [[member]]
@@ -4026,10 +4060,6 @@ form = "type"
 [[unreached]]
 entries = ["crawl_request.enqueue_links_by_clicking_elements"]
 reason = "Issue 1087 builds the engine operation; Foxhound's SDK surface adds `enqueueLinksByClickingElements` in area 11."
-
-[[unreached]]
-entries = ["crawl_request.kept_response", "crawl_request.kept_responses"]
-reason = "Issue 778 builds the engine operations; Foxhound's SDK surface adds `keptResponse` and `keptResponses` in area 11 (issue 1476)."
 
 [[unreached]]
 entries = ["dataset.list", "dataset.page", "dataset.query", "dataset.search", "record.search"]

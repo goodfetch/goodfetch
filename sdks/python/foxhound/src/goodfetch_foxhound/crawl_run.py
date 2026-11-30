@@ -135,7 +135,7 @@ if TYPE_CHECKING:
         RunId,
         SessionId,
     )
-    from goodfetch_collie_client.handle import HandleHost
+    from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost
     from goodfetch_collie_client.json_values import JSONObject
     from goodfetch_collie_client.key_value_store import KeyValueStore
     from goodfetch_collie_client.limits import Limits
@@ -997,11 +997,13 @@ class AsyncCrawlRun(AsyncRun):
             crawl_request_id=lease.crawl_request_id, lease_epoch=lease.lease_epoch
         )
         if not isinstance(crawl, Crawl):
-            page = self._page_of(page_id, request.session.id)
+            page_host, page = self._page_of(page_id, request.session.id)
             operations = AsyncFoxhoundOperations(self._host)
             store = self._attempt_key_value_store(lease.key_value_store_attempt())
             run = AsyncAttemptRun(self.id, store, _AttemptReads(self, seed_attempt))
-            context = AsyncCrawlContext(crawl_request, lease, run, operations, page)
+            context = AsyncCrawlContext(
+                crawl_request, lease, run, operations, page, page_host, self._host
+            )
             await cast("Callable[[AsyncCrawlContext[Any]], Awaitable[None]]", handler)(
                 context
             )
@@ -1010,7 +1012,7 @@ class AsyncCrawlRun(AsyncRun):
         if threaded is None:
             message = "invariant: a sync crawl's Run has its `CrawlRun`"
             raise RuntimeError(message)
-        sync_page = threaded.page_of(page_id, request.session.id)
+        sync_page_host, sync_page = threaded.page_of(page_id, request.session.id)
         sync_run = AttemptRun(
             self.id,
             threaded.key_value_store(lease.key_value_store_attempt()),
@@ -1022,6 +1024,8 @@ class AsyncCrawlRun(AsyncRun):
             sync_run,
             FoxhoundOperations(threaded.host),
             sync_page,
+            sync_page_host,
+            threaded.host,
         )
         # The thread's calls run on the loop outside the attempt's scope,
         # which waits for the thread, so closing the Run cancels them apart.
@@ -1031,14 +1035,17 @@ class AsyncCrawlRun(AsyncRun):
                 cast("Callable[[CrawlContext[Any]], None]", handler), sync_context
             )
 
-    def _page_of(self, page_id: PageId, session_id: SessionId) -> AsyncPage:
+    def _page_of(
+        self, page_id: PageId, session_id: SessionId
+    ) -> tuple[AsyncHandleHost[PageId], AsyncPage]:
         """The page of ID `page_id` the engine lends a handler, in its serving Session.
 
         That Session, of ID `session_id`, is the one the Run keeps of that ID,
         which its other pages there share (ADR 0092).
         """
         host, session = self._kept_session(session_id)
-        return AsyncPage(host.child(page_id), session)
+        page_host = host.child(page_id)
+        return page_host, AsyncPage(page_host, session)
 
     def _request_of(
         self, crawl: AsyncCrawl | Crawl, request: CrawlRequestHandleParams
@@ -1789,7 +1796,9 @@ class _Threaded:
     key_value_store: Callable[[KeyValueStoreAttempt], KeyValueStore]
     """Opens the Run's Key-value store bound to one of its handlers' attempts."""
 
-    def page_of(self, page_id: PageId, session_id: SessionId) -> Page:
+    def page_of(
+        self, page_id: PageId, session_id: SessionId
+    ) -> tuple[HandleHost[PageId], Page]:
         """The page of ID `page_id` the engine lends a handler, in its serving Session.
 
         That Session, of ID `session_id`, is the one the `CrawlRun` keeps of
@@ -1801,7 +1810,8 @@ class _Threaded:
             kept = (host, Session(host))
             self.sessions[session_id.root] = kept
         host, session = kept
-        return Page(host.child(page_id), session)
+        page_host = host.child(page_id)
+        return page_host, Page(page_host, session)
 
 
 _threaded: weakref.WeakKeyDictionary[AsyncCrawlRun, _Threaded] = (

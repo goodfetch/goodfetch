@@ -31,7 +31,7 @@ export { parse, type SchemaIssue, wireSchema } from "./schema.ts";
 export { thrownException } from "./thrown.ts";
 export { alsoInNamespace } from "./raw-call.ts";
 export { type EntryMarkers, warnDeprecated, warnEntry, warnExperimental } from "./markers.ts";
-export { attemptStoreOf, ensureRunOpen, pageOf, type RunHost } from "./run.ts";
+export { attemptStoreOf, ensureRunOpen, pageOf, responseOf, type RunHost } from "./run.ts";
 export { ensureRunViewOpen } from "./run-view.ts";
 export { FOLLOWED_VALUE, paged } from "./followed.ts";
 export { resumable } from "./resumed-stream.ts";

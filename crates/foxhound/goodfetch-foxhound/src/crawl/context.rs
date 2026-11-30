@@ -4,14 +4,17 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
-use goodfetch_collie_client::{BoxError, ClientConnection, Error, Locator, Page, Run};
+use goodfetch_collie_client::{BoxError, ClientConnection, Error, Locator, Page, Response, Run};
 use goodfetch_protocol::foxhound::crawl::{
-    ATTEMPT_ENDED, CrawlRequestHandleParams, RETRY_REQUESTED,
+    ATTEMPT_ENDED, CRAWL_REQUEST_KEPT_RESPONSES, CrawlRequestHandleParams,
+    CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, RETRY_REQUESTED,
 };
 use goodfetch_protocol::foxhound::dataset::{
     CRAWL_REQUEST_PUSH, CrawlRequestPushParams, CrawlRequestPushed,
 };
+use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::run::RunId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -22,9 +25,11 @@ use crate::sync::Mutex;
 
 mod attempt_run;
 mod enqueue;
+mod kept_response;
 
 pub use attempt_run::AttemptRun;
 pub use enqueue::{Enqueue, EnqueueLinks, LinkPayload};
+pub use kept_response::KeptResponse;
 
 /// The `retry_requested` of a handler's `ctx.retry(message)` (ADR 0093).
 pub(super) fn retry_requested(message: &str) -> Error {
@@ -149,6 +154,46 @@ impl Attempt {
         self.ensure_running()?;
         self.connection.call::<T>(method, &params).await
     }
+
+    /// As [`Attempt::call`], forwarding the operation's own `timeout` under
+    /// `setting` so the client bounds queue wait behind `calls_in_flight` and
+    /// encodes durations with `wire_millis` (ADR 0080).
+    async fn call_with_wire_timeout<T, C>(
+        self: Arc<Self>,
+        method: &'static str,
+        setting: &'static str,
+        timeout: WireTimeout,
+        params: Result<C, Error>,
+    ) -> Result<T, Error>
+    where
+        T: DeserializeOwned + Send + 'static,
+        C: Serialize + Send + 'static,
+    {
+        let params = params?;
+        self.ensure_running()?;
+        let mut call = self
+            .connection
+            .call::<T>(method, &params)
+            .wire_timeout(setting);
+        call = match timeout {
+            WireTimeout::Default => call,
+            WireTimeout::Off => call.no_timeout(),
+            WireTimeout::After(duration) => call.timeout(duration),
+        };
+        call.await
+    }
+}
+
+/// How an attempt call carrying its own wire `timeout` parameter sets it
+/// (ADR 0080).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WireTimeout {
+    /// Leave `timeout` absent so the engine applies its default setting.
+    Default,
+    /// Send `timeout: null` (enclosing timeouts still apply).
+    Off,
+    /// Send `timeout` in whole milliseconds rounded up via `wire_millis`.
+    After(Duration),
 }
 
 /// What a handler is given for one attempt of a request of its Label
@@ -418,5 +463,86 @@ impl<P> CrawlContext<P> {
         payload: LinkPayload<Q>,
     ) -> EnqueueLinks {
         EnqueueLinks::new(&self.attempt, links, label, payload)
+    }
+
+    /// Returns the first kept response of the crawl request's own page whose
+    /// URL matches `url`, in arrival order, waiting under `timeout.wait` for
+    /// one to arrive from the start of the request's navigation (redirects and
+    /// service workers included) until its attempt ends (ADRs 0110 and 0121).
+    /// The response's body is read with `response.body`, raising
+    /// `body_unavailable` naming `fetch.kept_responses.max_size` when it passed
+    /// the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at
+    /// once with `responses_not_kept`. On `http` or `browser_fetch`, escalates
+    /// under `fetch.tier: auto` and fails with `browser_required` under a
+    /// forced tier. Past `timeout`, raises `deadline_exceeded` naming
+    /// `timeout.wait` and the matcher, with a fix naming
+    /// `fetch.kept_responses.urls`. Fails with `attempt_ended` once the attempt
+    /// ends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Awaiting it fails with `responses_not_kept` on a Label that sets no
+    /// `fetch.kept_responses.urls`, `browser_required` on a forced non-browser
+    /// tier that cannot answer the wait, `deadline_exceeded` once its
+    /// `timeout` runs out (or while queued behind `calls_in_flight`),
+    /// `setting_invalid` for a zero timeout, `pattern_unsupported` for a
+    /// matcher the engine cannot match, and `attempt_ended` once the attempt
+    /// has ended (including escalation under `fetch.tier: auto`).
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: dropping the future cancels the wait with `$/cancel`
+    /// without removing any already-kept response from the attempt's
+    /// collector.
+    pub fn kept_response(&self, url: UrlMatcher) -> KeptResponse {
+        KeptResponse::new(&self.attempt, url)
+    }
+
+    /// Lists the kept responses of the crawl request's own page kept so far,
+    /// optionally filtered by `url`, in arrival order and without waiting
+    /// (ADRs 0110 and 0121). Each response's body is read with `response.body`,
+    /// raising `body_unavailable` naming `fetch.kept_responses.max_size` when
+    /// it passed the cap. On a Label that sets no `fetch.kept_responses.urls`,
+    /// fails at once with `responses_not_kept`. On `http` or `browser_fetch`,
+    /// escalates under `fetch.tier: auto` and fails with `browser_required`
+    /// under a forced tier. Fails with `attempt_ended` once the attempt ends.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Awaiting it fails with `responses_not_kept` on a Label that sets no
+    /// `fetch.kept_responses.urls`, `browser_required` on a forced non-browser
+    /// tier that cannot answer the call, `pattern_unsupported` for a filter
+    /// the engine cannot match, and `attempt_ended` once the attempt has ended
+    /// (including escalation under `fetch.tier: auto`).
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: dropping the future stops reading without removing any
+    /// already-kept response from the attempt's collector.
+    pub fn kept_responses(
+        &self,
+        url: Option<UrlMatcher>,
+    ) -> impl Future<Output = Result<Vec<Response>, Error>> + Send + 'static {
+        let params = CrawlRequestKeptResponsesParams {
+            run_id: self.attempt.params.run_id.clone(),
+            crawl_request_id: self.attempt.params.crawl_request.id.clone(),
+            lease_epoch: self.attempt.params.lease_epoch,
+            url,
+        };
+        let page = self.attempt.page.clone();
+        let call = Arc::clone(&self.attempt)
+            .call::<CrawlRequestKeptResponses, _>(CRAWL_REQUEST_KEPT_RESPONSES.name, Ok(params));
+        async move {
+            let listed = call.await?;
+            Ok(listed
+                .responses
+                .into_iter()
+                .map(|response| page.response_of(response))
+                .collect())
+        }
     }
 }

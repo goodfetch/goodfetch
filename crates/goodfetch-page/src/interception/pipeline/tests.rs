@@ -222,6 +222,13 @@ fn page_context(
         wall_refetch_domain: Mutex::new(None),
         set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
         blocks: Arc::new(crate::blocks::NoBlocks),
+        fetch_wanted: AtomicBool::new(true),
+        fetch_active: tokio::sync::OnceCell::from(()),
+        deferred_driver: Mutex::new(None),
+        deferred_frames: Mutex::new(crate::interception::DeferredFrames {
+            fetch_enabled: true,
+            frames: Vec::new(),
+        }),
     });
     let run = RunPowers::new(
         live.run.identity.clone(),
@@ -735,6 +742,7 @@ fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
             status: 200,
             headers: Vec::new(),
             body: Bytes::from_static(&SHIFT_JIS),
+            body_base64: data_encoding::BASE64.encode(&SHIFT_JIS),
         };
         tokio::join!(
             h.context.send_on_fetched(&held_body, &taken_body),
@@ -1193,4 +1201,286 @@ fn route_fetch_on_gated_navigation_reports_answered_and_clears_sent_at() {
         vec![("https://pacing.test/articles/fetch".to_owned(), latency)]
     );
     assert_eq!(remaining_sent_at, 0);
+}
+
+/// Builds a `PageState` in clean non-`Fetch` mode (uninitialized
+/// `fetch_active`) with `driver` retained in `deferred_driver` and any initial
+/// out-of-process `deferred_frames`.
+fn clean_non_fetch_state(
+    context: &PageContext,
+    driver: &PageDriver,
+    deferred_frames: Vec<PageDriver>,
+) -> Arc<PageState> {
+    Arc::new(PageState {
+        routes: Arc::default(),
+        session: Arc::clone(&context.state.session),
+        own_settings: context.state.own_settings.clone(),
+        failure: LeftFailure::default(),
+        session_failure: Arc::clone(&context.state.session_failure),
+        cosmetic: None,
+        engine_requests: context.state.engine_requests.clone(),
+        pending: Arc::clone(&context.state.pending),
+        navigation: PendingNavigation::default(),
+        navigating: None,
+        files: Mutex::new(None),
+        own: Mutex::new(None),
+        lists_on: false,
+        filter_lists_off: AtomicBool::new(false),
+        lists_version: None,
+        scriptlets: None,
+        retrying: AtomicBool::new(false),
+        navigation_cache_hit: AtomicBool::new(false),
+        lists_blocked: AtomicU64::new(0),
+        lists_blocked_wall: AtomicU64::new(0),
+        removed_fields: std::sync::atomic::AtomicU16::new(0),
+        learned: Arc::new(Learned::default()),
+        hook_blocked: Mutex::new(Vec::new()),
+        has_hook_blocks: AtomicBool::new(false),
+        on_document: None,
+        charset_refetch: None,
+        bodies: crate::page_events::PageBodies::default(),
+        discovery: Mutex::new(None),
+        caching: None,
+        pending_cache: Mutex::new(None),
+        wall_refetch_domain: Mutex::new(None),
+        set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+        blocks: Arc::new(crate::blocks::NoBlocks),
+        fetch_wanted: AtomicBool::new(false),
+        fetch_active: tokio::sync::OnceCell::new(),
+        deferred_driver: Mutex::new(Some(driver.clone())),
+        deferred_frames: Mutex::new(crate::interception::DeferredFrames {
+            fetch_enabled: false,
+            frames: deferred_frames,
+        }),
+    })
+}
+
+fn non_fetch_redirect_events() -> [Value; 2] {
+    [
+        json!({
+            "method": "Network.requestWillBeSent",
+            "sessionId": replay::SESSION,
+            "params": {
+                "requestId": "net-redir-1",
+                "loaderId": "loader-1",
+                "documentURL": "https://example.test/start",
+                "request": {
+                    "url": "https://example.test/start",
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin"
+                },
+                "timestamp": 1.0,
+                "wallTime": 1.0,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": true,
+                "type": "Document",
+                "frameId": replay::FRAME
+            }
+        }),
+        json!({
+            "method": "Network.responseReceivedExtraInfo",
+            "sessionId": replay::SESSION,
+            "params": {
+                "requestId": "net-redir-1",
+                "blockedCookies": [],
+                "headers": { "Location": "file:///etc/passwd" },
+                "resourceIPAddressSpace": "Public",
+                "statusCode": 302
+            }
+        }),
+    ]
+}
+
+/// Regression for M3 + S-1 (#1895): when `pipeline::dispatch` runs on a clean
+/// relayed page without `Fetch.enable` (`fetch_active` uninitialized),
+/// non-`Fetch` handlers still enforce `NavigationScheduled` scheme refusals,
+/// `NavigationStarted`/`Loaded` pending-navigation tracking, and 3xx non-HTTP
+/// `Location` redirect scheme refusals via `Network.requestWillBeSent` and
+/// `Network.responseReceivedExtraInfo`.
+#[test]
+fn clean_non_fetch_dispatch_enforces_scheduled_schemes_pending_navigations_and_3xx_redirects() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-clean".to_owned()));
+        let page_events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+        let events = cdp.paused_events(true);
+
+        let context = page_context(&live, &driver, &page_events, cell.subscribe(), None);
+        let state = clean_non_fetch_state(&context, &driver, Vec::new());
+        state.pending.join(&state);
+        let clean_context = Arc::new(PageContext::new(
+            driver.clone(),
+            Sender::Page(cell.subscribe()),
+            Arc::clone(&state),
+            Answers::default(),
+            context.policy.clone(),
+            context.blocking.clone(),
+            Refusals::default(),
+            context.run.clone(),
+        ));
+        live.run
+            .identity
+            .spawn(super::dispatch(events, Arc::clone(&clean_context)));
+
+        let run_case = async {
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.frameStartedNavigating",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frameId": replay::FRAME,
+                            "url": "https://example.test/",
+                            "loaderId": "loader-1",
+                            "navigationType": "differentDocument"
+                        }
+                    })])
+                    .await
+            );
+            driver.after_events(async {}).await;
+            tokio::task::yield_now().await;
+            assert!(state.pending.any(), "navigation_pending must be true");
+
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.frameScheduledNavigation",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frameId": replay::FRAME,
+                            "delay": 0.0,
+                            "reason": "metaTagRefresh",
+                            "url": "file:///etc/passwd"
+                        }
+                    })])
+                    .await
+            );
+            driver.after_events(async {}).await;
+            tokio::task::yield_now().await;
+            let scheduled_err = lock(&state.failure)
+                .take()
+                .expect("scheduled file:// navigation must leave egress_refused");
+            assert_eq!(scheduled_err.code(), "egress_refused");
+
+            assert!(played.send(&non_fetch_redirect_events()).await);
+            driver.after_events(async {}).await;
+            tokio::task::yield_now().await;
+            let redirect_err = lock(&state.failure)
+                .take()
+                .expect("3xx redirect to file:// must leave egress_refused");
+            assert_eq!(redirect_err.code(), "egress_refused");
+
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.loadEventFired",
+                        "sessionId": replay::SESSION,
+                        "params": { "timestamp": 2.0 }
+                    })])
+                    .await
+            );
+            driver.after_events(async {}).await;
+            tokio::task::yield_now().await;
+            assert!(!state.pending.any(), "Loaded must clear navigation_pending");
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+
+        drop((
+            clean_context,
+            context,
+            page_events,
+            cdp,
+            driver,
+            played,
+            live,
+        ));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Regression for C1 (#1895): if `PageState::ensure_fetch()` fails on its first
+/// `Fetch.enable` CDP call, `fetch_active` stays uninitialized and
+/// `deferred_driver` is preserved so the next `ensure_fetch()` retries
+/// `Fetch.enable` and drains any deferred child frames.
+#[test]
+fn ensure_fetch_retries_after_cdp_error_and_drains_deferred_frames() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-retry".to_owned()));
+        let page_events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let child_driver = driver.on_child(goodfetch_cdp::SessionId("frame-session-1".to_owned()));
+        let context = page_context(&live, &driver, &page_events, cell.subscribe(), None);
+        let state = clean_non_fetch_state(&context, &driver, vec![child_driver]);
+
+        let run_case = async {
+            let first = async { state.ensure_fetch().await };
+            let cdp_fail = async {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Fetch.enable");
+                assert!(
+                    played
+                        .send(&[json!({
+                            "id": cmd["id"],
+                            "error": { "code": -32000, "message": "transient error" }
+                        })])
+                        .await
+                );
+            };
+            let (first_res, ()) = tokio::join!(first, cdp_fail);
+            assert!(
+                first_res.is_err(),
+                "first ensure_fetch must propagate CDP error"
+            );
+            assert!(
+                !state.is_fetch_active(),
+                "fetch_active must remain uninitialized on error"
+            );
+
+            let second = async { state.ensure_fetch().await };
+            let cdp_ok = async {
+                let page_cmd = played.command().await;
+                assert_eq!(page_cmd["method"], "Fetch.enable");
+                assert_eq!(page_cmd["sessionId"], replay::SESSION);
+                assert!(played.send(&[answer(&page_cmd, json!({}))]).await);
+
+                let frame_cmd = played.command().await;
+                assert_eq!(frame_cmd["method"], "Fetch.enable");
+                assert_eq!(frame_cmd["sessionId"], "frame-session-1");
+                assert!(played.send(&[answer(&frame_cmd, json!({}))]).await);
+            };
+            let (second_res, ()) = tokio::join!(second, cdp_ok);
+            assert!(
+                second_res.is_ok(),
+                "second ensure_fetch must succeed: {second_res:?}"
+            );
+            assert!(state.is_fetch_active());
+            assert!(lock(&state.deferred_frames).fetch_enabled);
+            assert!(lock(&state.deferred_frames).frames.is_empty());
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+
+        drop((context, page_events, state, driver, played, live));
+        tokio::join!(engine, connection);
+    });
 }

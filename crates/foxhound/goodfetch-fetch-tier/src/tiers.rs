@@ -221,7 +221,11 @@ impl Served {
         let mut pages = lock(&self.pages);
         pages.links.remove(page_id);
         pages.encodings.remove(page_id);
-        pages.replays.remove(page_id);
+        if let Some(replaying) = pages.replays.remove(page_id)
+            && let Some(kept) = replaying.kept
+        {
+            kept.end();
+        }
         let use_signals = pages.use_signals.remove(page_id).unwrap_or_default();
         let page = Arc::unwrap_or_clone(pages.open.remove(page_id)?);
         Some(PageFacts {
@@ -437,23 +441,19 @@ impl Served {
         true
     }
 
-    /// Starts replaying the plan of `page_id` for `document` when at least one
-    /// wait is armed on it.
-    fn start_replay(
+    /// Reads the stored or capped body of a kept response on a
+    /// `discovered_api` page for `response.body`.
+    fn replayed_kept_body(
         &self,
         page_id: &PageId,
-        document: &Url,
-    ) -> Option<crate::discovered_api::Replay> {
-        lock(&self.pages)
+        request_id: &str,
+        run: &Arc<BrowserRun>,
+    ) -> Option<crate::kept_responses::KeptBodyFuture> {
+        let kept = lock(&self.pages)
             .replays
             .get(page_id)
-            .filter(|replaying| {
-                replaying
-                    .waiters
-                    .iter()
-                    .any(|waiter| !waiter.answer.is_closed())
-            })
-            .map(|replaying| replaying.plan.replay(document))
+            .and_then(|replaying| replaying.kept.clone())?;
+        kept.body(request_id, run)
     }
 
     /// Whether a wait is armed on the served page `page_id`.
@@ -466,6 +466,19 @@ impl Served {
                     .waiters
                     .iter()
                     .any(|waiter| !waiter.answer.is_closed())
+            })
+    }
+
+    /// Whether any live armed waiter on `page_id` matches `url`.
+    fn matches_waiter(&self, page_id: &PageId, url: &str) -> bool {
+        lock(&self.pages)
+            .replays
+            .get(page_id)
+            .is_some_and(|replaying| {
+                replaying
+                    .waiters
+                    .iter()
+                    .any(|waiter| !waiter.answer.is_closed() && waiter.pattern.matches(url))
             })
     }
 
@@ -549,11 +562,14 @@ struct Pages {
     replays: BTreeMap<PageId, Replaying>,
 }
 
-/// The calls a `discovered_api` page replays, and the waits armed for
-/// them.
+/// The calls a `discovered_api` page replays, the waits armed for them, its
+/// kept-responses collector (when `fetch.kept_responses.urls` is set) and its
+/// current document's replay cursor.
 struct Replaying {
     plan: Plan,
     waiters: Vec<Waiter>,
+    kept: Option<crate::kept_responses::KeptResponses>,
+    cursor: Arc<crate::sync::AsyncMutex<calls::replayed::ReplayCursor>>,
 }
 
 /// A `page.wait_for_response` armed on a `discovered_api` page: answered
@@ -2666,18 +2682,39 @@ impl FetchTiers {
 
     /// Has the served page `page_id`, on `discovered_api`, replay the
     /// calls of `plan`, its Label's, for the documents its navigations
-    /// reach (ADR 0020).
+    /// reach (ADRs 0020 and 0110).
     pub fn replay_on(&self, page_id: &PageId, plan: Plan) {
         let mut pages = lock(&self.served.pages);
-        if pages.open.contains_key(page_id) {
-            pages.replays.insert(
-                page_id.clone(),
-                Replaying {
-                    plan,
-                    waiters: Vec::new(),
-                },
+        let Some(page) = pages.open.get(page_id) else {
+            return;
+        };
+        let kept = page.hand_over.kept_config.as_ref().map(|config| {
+            let kept = crate::kept_responses::KeptResponses::new(
+                page.hand_over.crawl_request.clone(),
+                config.clone(),
+                Some(goodfetch_engine::run_trace::RequestLog::new(
+                    &page.hand_over.run().trace,
+                )),
             );
-        }
+            kept.bind_page(page_id);
+            kept
+        });
+        let initial = Url::parse(&page.document.url)
+            .ok()
+            .map(|document| plan.replay(&document));
+        let cursor = Arc::new(crate::sync::AsyncMutex::owned(
+            calls::replayed::ReplayCursor::new(initial),
+            page.hand_over.run().identity.owner().state_owner(),
+        ));
+        pages.replays.insert(
+            page_id.clone(),
+            Replaying {
+                plan,
+                waiters: Vec::new(),
+                kept,
+                cursor,
+            },
+        );
     }
 
     /// Opens Collie's page on the browser tier for a handler of the live
@@ -3108,6 +3145,60 @@ impl FetchTiers {
     /// `auto`) or returns `browser_required` (under a forced tier) for `call`.
     pub fn unserved_call(&self, page_id: &PageId, call: &'static str) -> CallError {
         self.served.unserved(page_id, call, false)
+    }
+
+    /// As [`Self::unserved_call`], for a wait no replayed call answered.
+    pub fn unserved_wait(&self, page_id: &PageId, call: &'static str) -> CallError {
+        self.served.unserved(page_id, call, true)
+    }
+
+    /// Answers `crawl_request.kept_response` on the `discovered_api` page
+    /// `page_id` from its replayed calls (ADRs 0093 and 0110).
+    ///
+    /// # Errors
+    ///
+    /// `egress_refused` when a replayed call violates the Run's egress policy,
+    /// `response_limit_exceeded` when a replayed JSON body nests past
+    /// `network.max_json_depth`, `attempt_ended` (`escalated`) under `auto` or
+    /// `browser_required` under a forced tier when no replayed call matches
+    /// `pattern`, or `closed` once the page closes.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: dropping the future stops waiting; any call already
+    /// replayed remains kept in the page's collector for later reads, and any
+    /// in-flight call is retried on the next read without skipping the rest of
+    /// its series.
+    pub async fn replayed_kept_response(
+        &self,
+        page_id: &PageId,
+        pattern: &goodfetch_page::url_pattern::UrlPattern,
+    ) -> Result<PageResponse, CallError> {
+        calls::replayed::kept_response(&self.served, page_id, pattern).await
+    }
+
+    /// Answers `crawl_request.kept_responses` on the `discovered_api` page
+    /// `page_id` from its replayed calls (ADRs 0093 and 0110).
+    ///
+    /// # Errors
+    ///
+    /// `egress_refused`, `response_limit_exceeded`, `attempt_ended`
+    /// (`escalated`) under `auto` or `browser_required` under a forced tier
+    /// when replay breaks or keeps no matching call, or `closed` once the page
+    /// closes.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: dropping the future stops stepping the replay cursor;
+    /// calls already replayed remain kept in the page's collector, and any
+    /// in-flight call is retried on the next read without skipping the rest of
+    /// its series.
+    pub async fn replayed_kept_responses(
+        &self,
+        page_id: &PageId,
+        filter: Option<&goodfetch_page::url_pattern::UrlPattern>,
+    ) -> Result<Vec<PageResponse>, CallError> {
+        calls::replayed::kept_responses(&self.served, page_id, filter).await
     }
 
     /// The served page `page_id`, while it is open.

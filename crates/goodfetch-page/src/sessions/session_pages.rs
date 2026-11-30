@@ -11,6 +11,10 @@
 //!
 //! A popup waits for the governor's admission of one more browser page, as
 //! a page the program opens does, paused in the browser meanwhile.
+//!
+//! Size: page adoption (`take_in`/`finish_adopt` and `Unadopted`/`TakenIn`
+//! drop cleanup), popup hand-off, target watching, and `session.pages`/
+//! `page.close` share the Session's page-table and admission invariants.
 
 use std::collections::BTreeSet;
 use std::pin::Pin;

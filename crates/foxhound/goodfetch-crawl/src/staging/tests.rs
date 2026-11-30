@@ -281,6 +281,47 @@ fn an_enqueue_or_a_write_inside_an_effects_body_fails_with_effect_staging_refuse
     );
 }
 
+/// If a declared Effect's body opens in an attempt while an admission is
+/// running concurrently for that attempt, the admission is refused with
+/// `effect_staging_refused` instead of staging into the active Effect
+/// (ADR 0106).
+///
+/// Covers: story:6-237, error:effect_staging_refused
+#[test]
+fn an_admission_racing_with_begin_effect_is_refused_with_effect_staging_refused() {
+    let connection = leased();
+    let staging = Staging::default();
+    staging.open(request("1"), 1);
+    let concurrent = staging.clone();
+
+    let refused = staging
+        .admit(&connection, "1", 1, move |connection, positions| {
+            concurrent.begin_effect("1", 1).unwrap();
+            enqueue("https://shop.test/b")(connection, positions)
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    staging.end_effect("1", 1);
+    staging.take("1", 1).admit(&connection, None).unwrap();
+
+    assert_eq!(
+        (
+            refused.code(),
+            refused
+                .details()
+                .and_then(|details| details.get("fix"))
+                .is_some(),
+            work_items_of(&connection),
+        ),
+        (
+            "effect_staging_refused",
+            true,
+            vec![("1".to_owned(), "https://shop.test/".to_owned())],
+        )
+    );
+}
+
 thread_local! {
     /// The statements the traced connection of this thread ran, each with
     /// its parameters' values.

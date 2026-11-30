@@ -99,7 +99,8 @@ use goodfetch_protocol::page::{
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 use goodfetch_protocol::usage::REQUESTS;
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{Map, Value};
 
 use crate::approvals::Approvals;
 use crate::blocks::{Block, BlockClassifier, NoBlocks};
@@ -124,9 +125,9 @@ use crate::page_navigation::{self, Destination};
 use crate::page_owner::PageOwners;
 use crate::page_reads;
 use crate::page_value::{
-    BrowserPages, BrowserSampleFacts, DiscoveredByClicking, EngineFetch, EngineFetched,
-    FetchedBody, HandlerPages, HeldPlace, Opening, OwnFetch, PageValue, PooledSession,
-    ProgramPages, ServedFormatsAhead,
+    BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking, EngineFetch,
+    EngineFetched, FetchedBody, HandlerPages, HeldPlace, Opening, OwnFetch, PageValue,
+    PooledSession, ProgramPages, ServedFormatsAhead,
 };
 use crate::placeholders::{HeaderPlaceholders, Placeholders};
 use crate::proxy;
@@ -436,12 +437,13 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
             move |params: EvaluateParams, context: CallContext| {
                 let pages = evaluating.clone();
                 async move {
-                    let expression =
-                        page_functions::expression(&params.function, params.arg.as_ref());
+                    let world = params.world.unwrap_or_default();
+                    let prepared =
+                        page_functions::prepare(&params.function, params.arg.as_ref(), world);
                     pages
                         .evaluate(
                             &params.page_id,
-                            (&expression, params.world),
+                            &prepared,
                             (Injection::Evaluate, PAGE_EVALUATE.name),
                             &context,
                         )
@@ -454,15 +456,17 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
             move |params: LocatorEvaluateAllParams, context: CallContext| {
                 let pages = evaluating_all.clone();
                 async move {
-                    let expression = page_functions::on_locator(
+                    let world = params.world.unwrap_or_default();
+                    let prepared = page_functions::prepare_on_locator(
                         &params.function,
                         params.arg.as_ref(),
                         (&params.locator.selector, Matches::All),
+                        world,
                     );
                     pages
                         .evaluate(
                             &params.locator.page_id,
-                            (&expression, params.world),
+                            &prepared,
                             (Injection::EvaluateAll, LOCATOR_EVALUATE_ALL.name),
                             &context,
                         )
@@ -1614,24 +1618,52 @@ impl BrowserPages for Opener {
         &'a self,
         page_id: &'a PageId,
         function: &'static str,
-        mut argument: Value,
+        argument: Value,
+        cosmetic: CosmeticSelectors,
         operation: &'static str,
     ) -> Opening<'a, Result<Option<Value>, CallError>> {
+        /// Borrows the read's object fields and the page's applied cosmetic
+        /// selectors directly into CDP serialization with zero selector clones
+        /// (C2-2).
+        #[derive(Serialize)]
+        struct WithCosmetic<'a> {
+            #[serde(flatten)]
+            argument: &'a Map<String, Value>,
+            cosmetic: &'a [String],
+        }
+
         Box::pin(async move {
             let page = self.pages.sessions.page(page_id).await?;
-            let cosmetic = page.owner.hiding().applied().await;
-            if let Some(fields) = argument.as_object_mut() {
-                fields.insert("cosmetic".to_owned(), cosmetic.into());
-            }
-            page.life
-                .call(PageEvent::Read, async {
-                    page.owner
-                        .reads(CdpPage::of(&page.driver))
-                        .await?
-                        .in_page(function, argument, operation)
+            match (cosmetic, argument) {
+                (CosmeticSelectors::Include, Value::Object(mut fields)) => {
+                    fields.remove("cosmetic");
+                    page.life
+                        .call(PageEvent::Read, async {
+                            let applied = page.owner.hiding().applied().await;
+                            let argument = WithCosmetic {
+                                argument: &fields,
+                                cosmetic: &applied,
+                            };
+                            page.owner
+                                .reads(CdpPage::of(&page.driver))
+                                .await?
+                                .in_page(function, &argument, operation)
+                                .await
+                        })
                         .await
-                })
-                .await
+                }
+                (_, argument) => {
+                    page.life
+                        .call(PageEvent::Read, async {
+                            page.owner
+                                .reads(CdpPage::of(&page.driver))
+                                .await?
+                                .in_page(function, argument, operation)
+                                .await
+                        })
+                        .await
+                }
+            }
         })
     }
 
@@ -2321,16 +2353,15 @@ impl Pages {
         )
     }
 
-    /// Runs `expression`, a page function's call as `page_functions` built
-    /// it, on the page `page_id`, in `world`, the main world when absent,
-    /// for the operation `operation`, and answers its JSON; a main-world
-    /// call marks the Session in Provenance as `injection`. Its errors are
-    /// spelled in `form`.
+    /// Runs `prepared`, a page function's call as `page_functions` built
+    /// it, on the page `page_id`, for the operation `operation`,
+    /// and answers its JSON; a main-world call marks the Session in
+    /// Provenance as `injection`. Its errors are spelled in `form`.
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %page_id.0, operation = operation, run_id = tracing::field::Empty))]
     async fn evaluate(
         &self,
         page_id: &PageId,
-        (expression, world): (&str, Option<World>),
+        prepared: &page_functions::Prepared,
         (injection, operation): (Injection, &'static str),
         context: &CallContext,
     ) -> Result<Evaluated, CallError> {
@@ -2343,8 +2374,7 @@ impl Pages {
             )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        let world = world.unwrap_or_default();
-        if world == World::Main {
+        if prepared.world() == World::Main {
             page.injections
                 .mark(&page.run.trace, &page.session, page_id, injection)
                 .await;
@@ -2352,10 +2382,13 @@ impl Pages {
         page.sending(operation).await?;
         let returns = page
             .life
-            .call(
-                PageEvent::read(context.surface().acts_for_model()),
-                page_reads::evaluate(&CdpPage::of(&page.driver), expression, world, operation),
-            )
+            .call(PageEvent::read(context.surface().acts_for_model()), async {
+                page.owner
+                    .reads(CdpPage::of(&page.driver))
+                    .await?
+                    .evaluate(prepared, operation)
+                    .await
+            })
             .await?;
         self.sessions.persist_page_state(&page).await;
         page_functions::answered(returns, (form, operation))

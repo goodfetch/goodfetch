@@ -880,23 +880,28 @@ impl ReferenceStateMachine for PolitenessFaults {
             .filter_map(|(edge, &is_part)| is_part.then_some(edge.clone()))
             .collect();
 
-        let daemon_strat = prop::sample::select(DAEMONS.to_vec());
-        let peer_strat = prop::sample::select(vec![STORE, SITE]);
+        let daemon_strategy = prop::sample::select(DAEMONS.to_vec());
+        let peer_strategy = prop::sample::select(vec![STORE, SITE]);
         let jump_target = prop::sample::select(vec![STORE, DAEMONS[0], DAEMONS[1], DAEMONS[2]]);
 
-        let restart = daemon_strat
+        let restart = daemon_strategy
             .clone()
             .prop_map(|host| (host.to_owned(), FaultPlanAction::Restart));
-        let partition = (daemon_strat.clone(), peer_strat.clone()).prop_map(|(host, peer)| {
-            (
-                host.to_owned(),
-                FaultPlanAction::Partition {
-                    peer: peer.to_owned(),
-                },
-            )
-        });
-        let latency = (daemon_strat.clone(), peer_strat.clone(), 0_u64..35_u64).prop_map(
-            |(host, peer, milliseconds)| {
+        let partition =
+            (daemon_strategy.clone(), peer_strategy.clone()).prop_map(|(host, peer)| {
+                (
+                    host.to_owned(),
+                    FaultPlanAction::Partition {
+                        peer: peer.to_owned(),
+                    },
+                )
+            });
+        let latency = (
+            daemon_strategy.clone(),
+            peer_strategy.clone(),
+            0_u64..35_u64,
+        )
+            .prop_map(|(host, peer, milliseconds)| {
                 (
                     host.to_owned(),
                     FaultPlanAction::Latency {
@@ -904,9 +909,8 @@ impl ReferenceStateMachine for PolitenessFaults {
                         milliseconds,
                     },
                 )
-            },
-        );
-        let drop_from_daemon = (daemon_strat.clone(), peer_strat).prop_map(|(host, peer)| {
+            });
+        let drop_from_daemon = (daemon_strategy.clone(), peer_strategy).prop_map(|(host, peer)| {
             (
                 host.to_owned(),
                 FaultPlanAction::Drop {
@@ -914,7 +918,7 @@ impl ReferenceStateMachine for PolitenessFaults {
                 },
             )
         });
-        let drop_from_store = daemon_strat.prop_map(|peer| {
+        let drop_from_store = daemon_strategy.prop_map(|peer| {
             (
                 STORE.to_owned(),
                 FaultPlanAction::Drop {

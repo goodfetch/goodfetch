@@ -7,7 +7,8 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use super::{
-    B1, CALLGRIND_NAMES_VARIABLE, FAMILIES, NOT_RUN_YET, ROWS, UnderValgrind, build_command,
+    B1, B4, BuildProfile, CALLGRIND_NAMES_VARIABLE, FAMILIES, NOT_RUN_YET, ROWS, UnderValgrind,
+    build_command, is_counter_infra_path, median_u64,
 };
 
 /// The rows whose figure a benchmark reads outside Counted work: Callgrind's
@@ -107,12 +108,17 @@ fn a_family_reads_its_rows_under_valgrind_from_one_place() {
 #[test]
 fn the_optimized_build_gives_the_callgrind_names_to_its_readers_alone() {
     let folder = Path::new("target/goodfetch_callgrind_names");
-    let sets_variable = |optimized_in: Option<&Path>| {
-        build_command(&B1, optimized_in, OsStr::new("cargo"))
+    let sets_variable = |profile: BuildProfile, dir: Option<&Path>| {
+        build_command(&B1, profile, dir, OsStr::new("cargo"))
             .get_envs()
             .any(|(name, value)| name == CALLGRIND_NAMES_VARIABLE && value.is_some())
     };
-    let optimized = build_command(&B1, Some(folder), OsStr::new("cargo"));
+    let optimized = build_command(
+        &B1,
+        BuildProfile::BenchCallgrindNames,
+        Some(folder),
+        OsStr::new("cargo"),
+    );
     let arguments: Vec<&OsStr> = optimized.get_args().collect();
 
     assert!(
@@ -134,10 +140,70 @@ fn the_optimized_build_gives_the_callgrind_names_to_its_readers_alone() {
         "no flags of its own for every crate: {arguments:?}"
     );
     assert!(
-        sets_variable(Some(folder)),
+        sets_variable(BuildProfile::BenchCallgrindNames, Some(folder)),
         "the optimized build sets the variable"
     );
-    assert!(!sets_variable(None), "the dev build does not");
+    assert!(
+        !sets_variable(BuildProfile::Dev, None),
+        "the dev build does not"
+    );
+    assert!(
+        !sets_variable(BuildProfile::Bench, None),
+        "the unified bench build does not set CALLGRIND_NAMES_VARIABLE"
+    );
+}
+
+#[test]
+fn b4_deep_build_uses_unified_bench_profile() {
+    let cmd = build_command(&B4, BuildProfile::Bench, None, OsStr::new("cargo"));
+    let args: Vec<&OsStr> = cmd.get_args().collect();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == [OsStr::new("--profile"), OsStr::new("bench")]),
+        "B4 must compile with --profile bench: {args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == [OsStr::new("--example"), OsStr::new("counts-extraction")]),
+        "B4 must build counts-extraction: {args:?}"
+    );
+    assert!(
+        !cmd.get_envs()
+            .any(|(name, value)| name == CALLGRIND_NAMES_VARIABLE && value.is_some()),
+        "B4 bench build must not set GOODFETCH_CALLGRIND_NAMES"
+    );
+}
+
+#[test]
+fn median_u64_selects_middle_of_three_and_ignores_outliers() {
+    assert_eq!(median_u64(&[]), None);
+    assert_eq!(median_u64(&[42]), Some(42));
+    assert_eq!(median_u64(&[100, 999_999, 102]), Some(102));
+    assert_eq!(median_u64(&[10, 20, 30, 40]), Some(25));
+}
+
+#[test]
+fn counter_infra_path_matches_only_counter_infrastructure() {
+    assert!(is_counter_infra_path(
+        "crates/goodfetch-counted-work/src/lib.rs"
+    ));
+    assert!(is_counter_infra_path(
+        "crates/goodfetch-test-support/src/callgrind.rs"
+    ));
+    assert!(is_counter_infra_path(
+        "crates/goodfetch-test-support/src/counting_vfs.rs"
+    ));
+    assert!(is_counter_infra_path(
+        "crates/foxhound/goodfetch-foxhound/examples/counts-extraction.rs"
+    ));
+    assert!(is_counter_infra_path(
+        "crates/goodfetch-engine/examples/counts.rs"
+    ));
+    assert!(is_counter_infra_path("xtask/src/counts.rs"));
+    assert!(!is_counter_infra_path(
+        "crates/goodfetch-engine/src/audit.rs"
+    ));
+    assert!(!is_counter_infra_path("README.md"));
 }
 
 /// Each family's harness, the example Cargo builds for its target, is one of

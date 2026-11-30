@@ -2322,3 +2322,222 @@ fn dedicated_websocket_ceilings_are_checked_independently_from_stdio() {
         outcome.stdout
     );
 }
+
+/// `xtask counts --fast` runs only `runs_at = "counts_fast"` rows, passes
+/// `--fast` to the benchmark executable, and invokes neither Valgrind nor
+/// `--prove`.
+#[test]
+fn fast_mode_passes_fast_flag_and_skips_valgrind_and_prove() {
+    let workspace = Workspace::from_fixture("empty");
+    let manifest = format!(
+        "version = 1\n\n{}{}",
+        row_toml(
+            "F1.parses",
+            "B1",
+            "{ max = 1 }",
+            "{ value = 1 }",
+            "enforced",
+            "0"
+        ),
+        row_toml(
+            "F2.prepares",
+            "B1",
+            "{ max = 0 }",
+            "{ value = 0 }",
+            "enforced",
+            "0"
+        )
+        .replace("runs_at = \"counts_fast\"", "runs_at = \"counts_deep\""),
+    );
+    workspace.write(MANIFEST, manifest.as_bytes());
+    let log = workspace.path().join("args.log");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\necho '{{\"cell\":\"default\",\"units\":{{\"pages\":10}},\"counts\":{{\"F1.parses\":10}}}}'\n",
+        log.display()
+    );
+    let path = executable_script(&workspace, "b1.sh", &script);
+    let executable = format!("B1={}", path.display());
+
+    let outcome = workspace.xtask(&[
+        "counts",
+        "--fast",
+        "--row",
+        "F1.parses",
+        "--executable",
+        &executable,
+    ]);
+
+    assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("--fast"), "args: {logged}");
+    assert!(!logged.contains("--valgrind"), "args: {logged}");
+    assert!(!logged.contains("--plant"), "args: {logged}");
+    assert!(
+        outcome.stdout.contains("F1.parses [default]:"),
+        "{}",
+        outcome.stdout
+    );
+}
+
+/// `xtask counts --deep --family B4` compiles `counts-extraction` under the
+/// unified `--profile bench` profile and judges `adblock`-seeded rows by the
+/// median of 3 Callgrind samples (rejecting single outliers while failing when
+/// the median exceeds tolerance).
+#[rstest]
+#[case::outlier_ignored_by_median("[1000, 999999, 1004]", 0, &[])]
+#[case::median_over_tolerance_fails("[1000, 1020, 1030]", 1, &["F1.clean_up_instructions"])]
+fn deep_mode_compiles_b4_in_bench_profile_and_judges_median_of_three(
+    #[case] samples_json: &str,
+    #[case] code: i32,
+    #[case] expected: &[&str],
+) {
+    let workspace = Workspace::from_fixture("empty");
+    let manifest = format!(
+        "version = 1\n\n{}",
+        row_toml(
+            "F1.clean_up_instructions",
+            "B4",
+            "{ text = \"1.10 × baseline\" }",
+            "{ value = 100 }",
+            "telemetry",
+            "0.005"
+        )
+        .replace("runs_at = \"counts_fast\"", "runs_at = \"counts_deep\""),
+    );
+    workspace.write(MANIFEST, manifest.as_bytes());
+    let b4_bin = executable_script(
+        &workspace,
+        "fake-b4.sh",
+        &format!(
+            "#!/bin/sh\necho '{{\"cell\":\"default\",\"units\":{{\"callgrind_pages\":10}},\"counts\":{{\"F1.clean_up_instructions\":999999}},\"samples\":{{\"F1.clean_up_instructions\":{samples_json}}}}}'\n"
+        ),
+    );
+    let cargo_log = workspace.path().join("cargo-args.log");
+    let cargo = executable_script(
+        &workspace,
+        "fake-cargo.sh",
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho '{{\"reason\":\"compiler-artifact\",\"executable\":\"{}\"}}'\n",
+            cargo_log.display(),
+            b4_bin.display()
+        ),
+    );
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "counts",
+            "--deep",
+            "--family",
+            "B4",
+            "--row",
+            "F1.clean_up_instructions",
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+
+    assert_eq!(
+        (outcome.code, outcome.findings()),
+        (
+            code,
+            expected
+                .iter()
+                .map(|row| finding("over-limit", row))
+                .collect::<Vec<_>>()
+        ),
+        "{}\n{}",
+        outcome.stdout,
+        outcome.stderr
+    );
+    let logged = std::fs::read_to_string(&cargo_log).unwrap();
+    assert!(
+        logged.contains("--profile bench"),
+        "B4 must compile in bench profile: {logged}"
+    );
+    assert!(
+        logged.contains("--example counts-extraction"),
+        "B4 must build counts-extraction: {logged}"
+    );
+    assert!(
+        outcome.stdout.contains("median of 3 runs:"),
+        "{}",
+        outcome.stdout
+    );
+}
+
+/// `--prove-if-changed` skips `--prove` when only non-counter-infrastructure
+/// files changed, and executes `--prove` when a counter-infrastructure file
+/// changed.
+#[rstest]
+#[case::non_infra_skips("README.md", false)]
+#[case::counter_infra_proves("crates/goodfetch-counted-work/src/lib.rs", true)]
+fn prove_if_changed_runs_only_on_counter_infra_edits(
+    #[case] touched: &str,
+    #[case] expects_prove: bool,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    let manifest = format!(
+        "version = 1\n\n{}",
+        row_toml(
+            "F1.parses",
+            "B1",
+            "{ max = 1 }",
+            "{ value = 1 }",
+            "enforced",
+            "0"
+        )
+    );
+    workspace.write(MANIFEST, manifest.as_bytes());
+    let run_marker = workspace.path().join("ran.marker");
+    let script = format!(
+        "#!/bin/sh\ntouch '{}'\ncase \"$*\" in *\"--plant F1.parses\"*)\n  echo '{{\"cell\":\"default\",\"units\":{{\"pages\":10}},\"counts\":{{\"F1.parses\":20}}}}' ;;\n*)\n  echo '{{\"cell\":\"default\",\"units\":{{\"pages\":10}},\"counts\":{{\"F1.parses\":10}}}}' ;;\nesac\n",
+        run_marker.display()
+    );
+    let path = executable_script(&workspace, "b1.sh", &script);
+    let executable = format!("B1={}", path.display());
+
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(workspace.path())
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    workspace.write(touched, b"changed\n");
+    git(&["add", touched]);
+    git(&["commit", "-q", "-m", "edit"]);
+
+    let outcome = workspace.xtask(&[
+        "counts",
+        "--fast",
+        "--row",
+        "F1.parses",
+        "--executable",
+        &executable,
+        "--prove-if-changed",
+        "HEAD~1",
+    ]);
+
+    assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert_eq!(run_marker.exists(), expects_prove, "{}", outcome.stdout);
+    if expects_prove {
+        assert!(
+            outcome.stdout.contains("F1.parses: one planted unit fails"),
+            "{}",
+            outcome.stdout
+        );
+    } else {
+        assert!(
+            outcome.stdout.contains("skipping --prove"),
+            "{}",
+            outcome.stdout
+        );
+    }
+}

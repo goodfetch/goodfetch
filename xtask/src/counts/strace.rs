@@ -79,7 +79,7 @@ pub(super) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     let at_once = arguments.callgrind_at_once(environment)?;
     let mut findings = Vec::new();
     for family in families {
-        let executable = arguments.executable_for(family, false, environment)?;
+        let executable = arguments.executable_for(family, super::BuildProfile::Dev, environment)?;
         if arguments.prove {
             for bypass in family.bypasses {
                 let caught = !traced(family, &executable, Some(bypass), at_once)?

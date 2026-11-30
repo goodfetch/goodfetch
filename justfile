@@ -1866,8 +1866,12 @@ pgo-validate trials="9":
     cargo run --quiet --bin xtask -- pgo validate --plain target/pgo/plain-tools.json --guided target/pgo/guided-tools.json --proving-ground target/pgo/guided-tools.json --trials {{ trials }}
 
 # The Counted work of each row of the Quality register on its benchmark,
-# against its limit (ADR 0140; TESTING.md, Quality register); `--prove` plants
-# one extra unit of each row's work and fails on a counter that misses it.
+# against its limit (ADR 0140; TESTING.md, Quality register): `--fast` runs
+# deterministic in-memory `CountedWork` + `CountingVfs` invariants natively
+# across OSes with zero Valgrind/`strace`/`--prove`; `--deep` runs Callgrind,
+# DHAT (`bench` profile including B4 median-of-3), `E1.handled_page_wire_share`
+# and Linux `strace`; `--prove` (or `--prove-if-changed <rev>`) plants one
+# extra unit of each row's work and fails on a counter that misses it.
 counts *args:
     cargo run --quiet --bin xtask -- counts {{ args }}
 
@@ -1880,8 +1884,8 @@ perf base="":
     ci/perf.sh {{ base }}
 
 # The Quality register's counted rows alone, as the gate runs them, a step
-# of their own beside perf's: each row against its limit and against a
-# planted unit of its work, the plain rows, then under strace and Callgrind
+# of their own beside perf's: `counts --fast`, then `counts --deep`, and
+# conditional `--prove-if-changed` when counter-infrastructure inputs changed
 # (ADR 0140; ci/perf.sh), where perf runs and is skipped where it is.
 counted-rows:
     ci/perf.sh --counted-rows

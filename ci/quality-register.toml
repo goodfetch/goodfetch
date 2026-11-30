@@ -250,7 +250,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1 (0 streaming)" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.selector_compilations"
@@ -264,7 +264,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0 per added page (marginal slope; startup compile tracked on F1.selector_compilations.startup)" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.selector_compilations.startup"
@@ -278,7 +278,7 @@ scaling = "per_engine"
 contract = { max = 1, text = "≤ 1 per engine (handler/XPath first-use compile)" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.readability_runs"
@@ -292,7 +292,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.file_opens"
@@ -306,7 +306,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.locale_form_builds"
@@ -320,7 +320,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.plugin_serializations"
@@ -334,7 +334,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.plugin_answer_parses"
@@ -348,7 +348,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.tree_copies"
@@ -362,7 +362,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1 (2 in B4's `single_attempt` cell, whose one main-content attempt reads the cleaned tree in place; the owner, 2026-11-16, #2639's option A)" }
 today = { by_family = { B1 = 1, B4 = 1 }, by_cell = { "B4/single_attempt" = 2 } }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.share_readability_runs"
@@ -376,7 +376,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.block_classifications"
@@ -390,7 +390,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.rule_list_builds"
@@ -404,7 +404,7 @@ scaling = "per_run"
 contract = { text = "at most one per host the cache misses: on B4's one-host cells, 1 for the crawl (#2186)" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts --family B4`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.rule_tests"
@@ -418,7 +418,7 @@ scaling = "marginal_slope"
 contract = { text = "the figure of spec #2164's tuned run" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts --family B4`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.analysis_handoffs"
@@ -432,7 +432,7 @@ scaling = "marginal_slope"
 contract = { text = "at most 1, and 0 when no reader needs a tree (#2189)" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.transactions"
@@ -446,7 +446,7 @@ scaling = "marginal_slope"
 contract = { max = 2, text = "≤ 2 per added attempt (marginal slope; fixed Run transactions on F2.transactions.run)" }
 today = { value = 2 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.transactions.run"
@@ -460,7 +460,7 @@ scaling = "per_run"
 contract = { max = 6, text = "≤ 6 per Run" }
 today = { value = 4 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.syncs"
@@ -474,7 +474,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1 per added attempt at full (marginal slope; fixed Run syncs on F2.syncs.run)" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.syncs.run"
@@ -488,7 +488,7 @@ scaling = "per_run"
 contract = { max = 18, text = "≤ 18 per Run" }
 today = { value = 18 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.prepares"
@@ -502,7 +502,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "F2.writer_reads"
@@ -516,7 +516,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.page_waits"
@@ -530,7 +530,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.page_waits.full"
@@ -544,7 +544,7 @@ scaling = "marginal_slope"
 contract = { max = 2, text = "≤ 2" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.batches"
@@ -558,7 +558,7 @@ scaling = "per_run"
 contract = { max = 2, text = "≤ 2" }
 today = { value = 2 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.evidence_reads"
@@ -572,7 +572,7 @@ scaling = "marginal_slope"
 contract = { text = "no cap (ratchet)" }
 today = { value = 0.429 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.admission_evidence"
@@ -586,7 +586,7 @@ scaling = "marginal_slope"
 contract = { text = "no cap (ratchet)" }
 today = { value = 0.924 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.page_learning"
@@ -600,7 +600,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.learning_off_evidence"
@@ -614,7 +614,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.configuration_reads"
@@ -628,7 +628,7 @@ scaling = "per_run"
 contract = { max = 1, text = "1 per Run (engine startup snapshot tracked on F2.configuration_reads.engine)" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.configuration_reads.engine"
@@ -642,7 +642,7 @@ scaling = "per_engine"
 contract = { max = 1, text = "1 per engine" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.prunes"
@@ -656,7 +656,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.invariant_reads"
@@ -670,7 +670,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.invariant_reads.hop"
@@ -684,7 +684,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.invariant_reads.sitemap"
@@ -698,7 +698,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.compilations"
@@ -712,7 +712,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.compilations.hop"
@@ -726,7 +726,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.compilations.sitemap"
@@ -740,7 +740,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.compilations.payload"
@@ -754,7 +754,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.prepares"
@@ -768,7 +768,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "F3.prepares.hop"
@@ -777,12 +777,12 @@ family = "B1"
 unit = "hops"
 metric = "statement preparations per redirect hop"
 tier = "telemetry"
-runs_at = "counts_deep"
+runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.prepares.sitemap"
@@ -791,12 +791,12 @@ family = "B1"
 unit = "sitemaps"
 metric = "statement preparations per sitemap read"
 tier = "telemetry"
-runs_at = "counts_deep"
+runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.transactions"
@@ -810,7 +810,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.transactions.hop"
@@ -824,7 +824,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.transactions.sitemap"
@@ -838,7 +838,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.payload_serializations"
@@ -852,7 +852,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.validations"
@@ -866,7 +866,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.actor_round_trips"
@@ -880,7 +880,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.second_copy_round_trips"
@@ -894,7 +894,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.politeness_read_round_trips"
@@ -908,7 +908,7 @@ scaling = "marginal_slope"
 contract = { max = 2, text = "≤ 2" }
 today = { value = 2 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.hop_round_trips"
@@ -922,7 +922,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.hop_round_trips.end"
@@ -936,7 +936,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.in_flight_serializations"
@@ -950,7 +950,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.lease_reads"
@@ -964,7 +964,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.lease_reads.spilled"
@@ -978,7 +978,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 0.353 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.state_reads"
@@ -992,7 +992,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.revisits_due_window_reads"
@@ -1006,7 +1006,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F3.counted_work_constructions"
@@ -1020,7 +1020,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "F4.declaration_reads"
@@ -1034,7 +1034,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F4.validator_builds"
@@ -1048,7 +1048,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F4.validations"
@@ -1062,7 +1062,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1, and 1 more" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F4.serializations"
@@ -1076,7 +1076,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F4.deep_copies"
@@ -1090,7 +1090,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F4.constant_lookups"
@@ -1104,7 +1104,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F4.transactions"
@@ -1118,7 +1118,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C1.encodes"
@@ -1133,7 +1133,7 @@ contract = { max = 1, text = "1" }
 today = { value = 2 }
 tolerance = 0
 exception = "X21"
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C1.sends"
@@ -1147,7 +1147,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C1.file_opens"
@@ -1161,7 +1161,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C1.log_sends_off"
@@ -1175,7 +1175,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C1.event_visits"
@@ -1189,7 +1189,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C1.pending_orphans"
@@ -1203,7 +1203,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C1.event_decodes"
@@ -1217,7 +1217,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C2.commands"
@@ -1231,7 +1231,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C2.world_creations"
@@ -1245,7 +1245,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C2.document_worlds"
@@ -1259,7 +1259,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C2.serialization_commands"
@@ -1273,7 +1273,7 @@ scaling = "marginal_slope"
 contract = { max = 2, text = "2" }
 today = { value = 2 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C2.read_commands"
@@ -1287,7 +1287,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C2.owner_round_trips"
@@ -1301,7 +1301,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C3.script_sends"
@@ -1316,7 +1316,7 @@ contract = { max = 0, text = "0" }
 today = { value = 1 }
 tolerance = 0
 exception = "X11"
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C3.check_commands"
@@ -1331,7 +1331,7 @@ contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
 exception = "X11"
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C3.commands"
@@ -1345,7 +1345,7 @@ scaling = "marginal_slope"
 contract = { text = "no cap yet (ADR 0140, open question 2)" }
 today = { by_kind = { click = 5, fill = 2, press = 4 }, note = "a scroll collection's scroll, human-like input and typing not run yet (#807, #1018, #1022)" }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C3.owner_round_trips"
@@ -1359,7 +1359,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C4.detection_reads"
@@ -1373,7 +1373,7 @@ scaling = "marginal_slope"
 contract = { max = 2, text = "≤ 2" }
 today = { value = 2 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C4.compilations"
@@ -1388,7 +1388,7 @@ contract = { max = 0, text = "0" }
 today = { value = 1 }
 tolerance = 0
 exception = "X12"
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C4.script_compilations"
@@ -1402,7 +1402,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C4.provenance_entries"
@@ -1417,7 +1417,7 @@ contract = { max = 1, text = "1" }
 today = { value = 1.334 }
 tolerance = 0
 exception = "X12"
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C5.fetch_messages_no_rule"
@@ -1432,7 +1432,7 @@ contract = { max = 0, text = "0" }
 today = { value = 3.5 }
 tolerance = 0
 exception = "X18"
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C5.spawns"
@@ -1446,7 +1446,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C5.file_opens"
@@ -1460,7 +1460,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C5.matches"
@@ -1474,7 +1474,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 0.667 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C5.answers"
@@ -1488,7 +1488,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C5.compilations"
@@ -1502,7 +1502,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C5.entries"
@@ -1516,7 +1516,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C7.pool_walks"
@@ -1531,7 +1531,7 @@ contract = { max = 0, text = "0" }
 today = { value = 0.667 }
 tolerance = 0
 exception = "X17"
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C7.opening_commands"
@@ -1545,7 +1545,7 @@ scaling = "marginal_slope"
 contract = { text = "no cap (ratchet)" }
 today = { value = 13 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C7.contexts_created"
@@ -1559,7 +1559,7 @@ scaling = "per_run"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C7.page_tasks"
@@ -1573,7 +1573,7 @@ scaling = "marginal_slope"
 contract = { text = "no cap (ratchet)" }
 today = { value = 11 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E1.deep_copies"
@@ -1587,7 +1587,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E1.encodes"
@@ -1601,7 +1601,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E1.decodes"
@@ -1615,7 +1615,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E1.store_reads"
@@ -1629,7 +1629,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E1.instructions"
@@ -1644,7 +1644,7 @@ contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
 today = { by_family = { B3 = 14950.05 }, by_cell = { "B3/default" = 15264.2, "B3/log_off" = 15261.74 }, note = "stdio cells; default and log_off parts temporary under X41" }
 tolerance = 0.005
 exception = "X41"
-checked_by = "`just counts --valgrind`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "E1.instructions_large"
@@ -1658,7 +1658,7 @@ scaling = "marginal_slope"
 contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
 today = { value = 1053425.29 }
 tolerance = 0.005
-checked_by = "`just counts --valgrind`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "E1.allocations"
@@ -1672,7 +1672,7 @@ scaling = "marginal_slope"
 contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
 today = { value = 9.47 }
 tolerance = 0.005
-checked_by = "`just counts --valgrind`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "E1.allocations_large"
@@ -1686,7 +1686,7 @@ scaling = "marginal_slope"
 contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
 today = { value = 25.13 }
 tolerance = 0.005
-checked_by = "`just counts --valgrind`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "E1.bytes_allocated"
@@ -1701,7 +1701,7 @@ contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
 today = { by_family = { B3 = 2092.41 }, by_cell = { "B3/default" = 2189.88, "B3/log_off" = 2189.88 }, note = "stdio cells; default and log_off parts temporary under X41" }
 tolerance = 0.005
 exception = "X41"
-checked_by = "`just counts --valgrind`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "E1.bytes_allocated_large"
@@ -1715,7 +1715,7 @@ scaling = "marginal_slope"
 contract = { text = "1.10 × the figure after #1577 (ADR 0134)" }
 today = { value = 449037.13 }
 tolerance = 0.005
-checked_by = "`just counts --valgrind`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "E1.instructions.websocket"
@@ -1813,7 +1813,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E2.opens"
@@ -1827,7 +1827,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E2.prepares"
@@ -1841,7 +1841,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "E2.prunes"
@@ -1855,7 +1855,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E2.transactions"
@@ -1869,7 +1869,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E2.syncs"
@@ -1883,7 +1883,7 @@ scaling = "marginal_slope"
 contract = { text = "no cap (ratchet)" }
 today = { value = 2.1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E2.log_opens"
@@ -1897,7 +1897,7 @@ scaling = "per_run"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E2.log_transactions"
@@ -1911,7 +1911,7 @@ scaling = "per_run"
 contract = { max = 2, text = "≤ 2" }
 today = { value = 2 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E2.log_prepares"
@@ -1925,7 +1925,7 @@ scaling = "per_run"
 contract = { text = "no cap (ratchet)" }
 today = { value = 21 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "E3.statements"
@@ -1939,7 +1939,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E3.slice_transactions"
@@ -1953,7 +1953,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E3.opens"
@@ -1967,7 +1967,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E3.prepares"
@@ -1981,7 +1981,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "E4.configuration_reads"
@@ -1995,7 +1995,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E4.meminfo_opens"
@@ -2009,7 +2009,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E4.static_opens"
@@ -2023,7 +2023,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E4.process_reads"
@@ -2037,7 +2037,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E5.file_opens"
@@ -2051,7 +2051,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E5.spawns"
@@ -2065,7 +2065,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E5.run_file_opens"
@@ -2079,7 +2079,7 @@ scaling = "per_run"
 contract = { max = 4, text = "≤ 4" }
 today = { value = 2 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E5.run_spawns"
@@ -2093,7 +2093,7 @@ scaling = "per_run"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E5.formatting_off"
@@ -2107,7 +2107,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E6.transactions"
@@ -2121,7 +2121,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0 (ADR 0142's contract for a key one Run uses, or Runs of one engine share)" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E6.undelegated_transactions"
@@ -2135,7 +2135,7 @@ scaling = "marginal_slope"
 contract = { max = 3, text = "≤ 3 per attempt beside a Run's own and its origins' transactions (`E6.run_transactions` ≤ 3 per Run, `E6.origin_transactions` ≤ 3 per origin): ADR 0140's cap of 3 transactions on the file per attempt (owner, 2026-11-17 and 2026-11-29)" }
 today = { value = 3 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E6.delegations"
@@ -2149,7 +2149,7 @@ scaling = "per_run"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E6.delegation_transactions"
@@ -2163,7 +2163,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E6.run_transactions"
@@ -2177,7 +2177,7 @@ scaling = "per_run"
 contract = { max = 4, text = "≤ 4, approved by the owner on 2026-11-22 (#1899's pull request): the file's open (2), the stop's withdrawal of the Run's waiters and its idle Delegation given back, 3 at `politeness.delegation: false`, which takes none" }
 today = { value = 4 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E6.origin_transactions"
@@ -2191,7 +2191,7 @@ scaling = "per_origin"
 contract = { max = 3, text = "≤ 3, approved by the owner on 2026-11-22 (#1899's pull request): the copy read and, once fetched, written (2, `two_origins` 4 over its 2 origins), and at `politeness.delegation: false` the Crawl-delay read outside a Delegation, whether or not it changed the row (3)" }
 today = { value = 3 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E6.shared_transactions"
@@ -2205,7 +2205,7 @@ scaling = "marginal_slope"
 contract = { text = "≤ 3: ADR 0140's one cap of 3 transactions on the file per attempt (owner, 2026-11-17), which replaced ADR 0142's at most 2 on a key engines share" }
 today = { value = 2.924 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E6.opens"
@@ -2219,7 +2219,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "E6.script_sends"
@@ -2233,7 +2233,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E6.robots_parses"
@@ -2247,7 +2247,7 @@ scaling = "per_origin"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E6.robots_reads"
@@ -2261,7 +2261,7 @@ scaling = "per_origin"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E6.off_work"
@@ -2275,7 +2275,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E6.private_transactions"
@@ -2289,7 +2289,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.bytes_allocated"
@@ -2319,7 +2319,7 @@ scaling = "marginal_slope"
 contract = { text = "one per read of the kept tree" }
 today = { value = 2 }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.host_cache_entries"
@@ -2333,7 +2333,7 @@ scaling = "per_run"
 contract = { max = 1024, text = "≤ 1,024 (`filter_lists.host_cache`)" }
 today = { value = 1024 }
 tolerance = 0
-checked_by = "`just counts --family B4`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.host_cache_bytes"
@@ -2347,7 +2347,7 @@ scaling = "per_run"
 contract = { text = "reported, then a ceiling from spec #2164's measured figure" }
 today = { value = 705536, note = "(689 KiB at 1,024 hosts, under 16 MiB, so the default bound stays 1,024)" }
 tolerance = 0
-checked_by = "`just counts --family B4`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F1.clean_up_instructions"
@@ -2361,7 +2361,7 @@ scaling = "marginal_slope"
 contract = { text = "at most 40 % of spec #2164's base, which is this row's first figure (#2191)" }
 today = { value = 887064.563 }
 tolerance = 0.005
-checked_by = "`just counts --family B4`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "F1.selector_compilation_instructions"
@@ -2375,7 +2375,7 @@ scaling = "per_run"
 contract = { text = "no cap (ratchet)" }
 today = { value = 118302 }
 tolerance = 0.005
-checked_by = "`just counts --family B4`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "F1.generic_set_instructions"
@@ -2389,7 +2389,7 @@ scaling = "per_run"
 contract = { text = "no cap (ratchet)" }
 today = { value = 11088372 }
 tolerance = 0.005
-checked_by = "`just counts --family B4`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "C2.closed_root_commands"
@@ -2403,7 +2403,7 @@ scaling = "marginal_slope"
 contract = { max = 3, text = "≤ 3" }
 today = { not_run_yet = "#726" }
 tolerance = 0
-checked_by = "`just counts --path C2`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C2.live_view_commands"
@@ -2417,7 +2417,7 @@ scaling = "marginal_slope"
 contract = { text = "no cap (ratchet)" }
 today = { not_run_yet = "#1683" }
 tolerance = 0
-checked_by = "`just counts --path C2`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E1.handled_page_wire_share"
@@ -2431,7 +2431,7 @@ scaling = "marginal_slope"
 contract = { text = "no cap (the owner reads it)" }
 today = { value = 11.524 }
 tolerance = 0.005
-checked_by = "`just counts --valgrind`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "C5.cache_lookups"
@@ -2445,7 +2445,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { not_run_yet = "#796" }
 tolerance = 0
-checked_by = "`just counts --path C5`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C5.cache_file_opens"
@@ -2459,7 +2459,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { not_run_yet = "#796" }
 tolerance = 0
-checked_by = "`just counts --path C5`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C5.cache_body_writes"
@@ -2473,7 +2473,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { not_run_yet = "#796" }
 tolerance = 0
-checked_by = "`just counts --path C5`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C5.body_reads"
@@ -2487,7 +2487,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { not_run_yet = "#1291" }
 tolerance = 0
-checked_by = "`just counts --path C5`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C5.charset_refetches"
@@ -2501,7 +2501,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { not_run_yet = "#1783" }
 tolerance = 0
-checked_by = "`just counts --path C5`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C5.pauses_at_defaults"
@@ -2515,7 +2515,7 @@ scaling = "marginal_slope"
 contract = { text = "no cap: a Filter list is a rule, and this path's contract counts per paused request" }
 today = { not_run_yet = "#1895", note = "read in the code, not run: 1 per request and 1 more per document" }
 tolerance = 0
-checked_by = "`just counts --path C5`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C7.hop_pages_opened"
@@ -2529,7 +2529,7 @@ scaling = "marginal_slope"
 contract = { text = "set by the rule of where `auto` sends its HTTP from" }
 today = { not_run_yet = "#2294", note = "read in the code, not run: 1" }
 tolerance = 0
-checked_by = "`just counts --path C7`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C7.hop_commands"
@@ -2543,7 +2543,7 @@ scaling = "marginal_slope"
 contract = { text = "set by the same rule" }
 today = { not_run_yet = "#2294", note = "read in the code, not run: 17 with a window, 18 headless" }
 tolerance = 0
-checked_by = "`just counts --path C7`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C7.hop_pauses"
@@ -2557,7 +2557,7 @@ scaling = "marginal_slope"
 contract = { text = "set by the same rule" }
 today = { not_run_yet = "#2294", note = "read in the code, not run: 2" }
 tolerance = 0
-checked_by = "`just counts --path C7`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "E4.cpu_stat_opens"
@@ -2571,7 +2571,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "≤ 1" }
 today = { not_run_yet = "#1306" }
 tolerance = 0
-checked_by = "`just counts --path E4`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F2.effect_syncs"
@@ -2585,7 +2585,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { not_run_yet = "#1550" }
 tolerance = 0
-checked_by = "`just counts`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F5.messages_no_hook"
@@ -2599,7 +2599,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { not_run_yet = "#1481" }
 tolerance = 0
-checked_by = "`just counts --path F5`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F5.calls"
@@ -2613,7 +2613,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1 each" }
 today = { not_run_yet = "#1481" }
 tolerance = 0
-checked_by = "`just counts --path F5`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F5.builds"
@@ -2627,7 +2627,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { not_run_yet = "#1481" }
 tolerance = 0
-checked_by = "`just counts --path F5`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F6.opens"
@@ -2641,7 +2641,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { not_run_yet = "#1121" }
 tolerance = 0
-checked_by = "`just counts --path F6`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F6.transactions"
@@ -2655,7 +2655,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { not_run_yet = "#1121" }
 tolerance = 0
-checked_by = "`just counts --path F6`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "F6.writer_reads"
@@ -2669,7 +2669,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { not_run_yet = "#1121" }
 tolerance = 0
-checked_by = "`just counts --path F6`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C6.file_opens"
@@ -2683,7 +2683,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts --path C6`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C6.compilations"
@@ -2697,7 +2697,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts --path C6`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C6.spawns"
@@ -2711,7 +2711,7 @@ scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts --path C6`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C6.acknowledgements"
@@ -2725,7 +2725,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { value = 1 }
 tolerance = 0
-checked_by = "`just counts --path C6`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "C6.seals"
@@ -2739,7 +2739,7 @@ scaling = "marginal_slope"
 contract = { max = 1, text = "1" }
 today = { not_run_yet = "#1646" }
 tolerance = 0
-checked_by = "`just counts --path C6`"
+checked_by = "`just counts --fast`"
 
 [[row]]
 id = "drift.reference"

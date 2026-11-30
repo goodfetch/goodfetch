@@ -407,17 +407,25 @@ fn encodings_read(name: &str, session: &session::Counted) {
     );
 }
 
+fn parse_args<'a>(arguments: &[&'a str]) -> (Option<&'a str>, Option<&'a str>) {
+    match arguments {
+        [] | ["--fast" | "--strace"] => (None, None),
+        ["--plant", row] | ["--fast", "--plant", row] | ["--plant", row, "--fast"] => {
+            (Some(*row), None)
+        }
+        ["--strace", "--bypass", bypass] => (None, Some(*bypass)),
+        other => {
+            panic!(
+                "usage: counts [--fast] [--plant <row>] | --strace [--bypass <work>], not {other:?}"
+            )
+        }
+    }
+}
+
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    let (planted, bypassed) = match arguments.as_slice() {
-        [] | ["--strace"] => (None, None),
-        ["--plant", row] => (Some(*row), None),
-        ["--strace", "--bypass", bypass] => (None, Some(*bypass)),
-        other => {
-            panic!("usage: counts [--plant <row>] | --strace [--bypass <work>], not {other:?}")
-        }
-    };
+    let (planted, bypassed) = parse_args(&arguments);
     let counted: Vec<Counted> = std::thread::scope(|scope| {
         let cells: Vec<_> = cells()
             .into_iter()

@@ -215,8 +215,8 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `F3.compilations.hop` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
 | `F3.compilations.sitemap` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
 | `F3.compilations.payload` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.prepares.hop` | F3 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
-| `F3.prepares.sitemap` | F3 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
+| `F3.prepares.hop` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
+| `F3.prepares.sitemap` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
 | `F3.transactions.hop` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
 | `F3.transactions.sitemap` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
 | `F3.payload_serializations` | F3 | B1 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |

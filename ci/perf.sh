@@ -67,35 +67,37 @@ fi
 
 command -v valgrind >/dev/null 2>&1 || skip "$recipe" "Valgrind is not installed on this host"
 
-# The rows of counted work (ADR 0140), whose statement preparations are
-# Callgrind's call count: each run against its limit, then each counter against
-# a planted unit of its work.
+# The rows of counted work (ADR 0140):
+# 1. `xtask counts --fast`: cross-platform deterministic in-memory CountedWork
+#    and CountingVfs invariants across B1-B4 (zero Valgrind, zero strace, zero
+#    --prove).
+# 2. `xtask counts --deep`: Callgrind/DHAT rows under the unified `bench`
+#    profile (including B4 median-of-3), `E1.handled_page_wire_share`
+#    (`GOODFETCH_CALLGRIND_NAMES`), and Linux `strace` cross-checks.
+# 3. `--prove`: runs ONLY when explicitly requested (`GOODFETCH_COUNTS_PROVE=1`)
+#    or when counter-infrastructure inputs changed since `prove_base`.
 counted_rows() {
-  nice -n 10 cargo run --quiet --bin xtask -- counts
-  nice -n 10 cargo run --quiet --bin xtask -- counts --prove
-  # B1 and B2 under strace: what it sees of the Run trace's opens and folders
-  # and of the counted files' syncs against the counters, then a raw unit of
-  # each beside its counted function, which must fail the cell (ADR 0140).
-  # Without strace on a local host it lists itself as skipped; CI fails.
-  nice -n 10 cargo run --quiet --bin xtask -- counts --strace
-  nice -n 10 cargo run --quiet --bin xtask -- counts --strace --prove
-}
-
-# The rows read under Valgrind (ADR 0140): each against its limit, then each
-# against a planted unit of work.
-valgrind_rows() {
-  nice -n 10 cargo run --quiet --bin xtask -- counts --valgrind
-  nice -n 10 cargo run --quiet --bin xtask -- counts --valgrind --prove
+  local prove_base
+  prove_base=$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse HEAD~1 2>/dev/null || echo HEAD)
+  nice -n 10 cargo run --quiet --bin xtask -- counts --fast
+  nice -n 10 cargo run --quiet --bin xtask -- counts --deep
+  if [[ ${GOODFETCH_COUNTS_PROVE:-0} == 1 ]]; then
+    nice -n 10 cargo run --quiet --bin xtask -- counts --fast --prove
+    nice -n 10 cargo run --quiet --bin xtask -- counts --deep --prove
+    nice -n 10 cargo run --quiet --bin xtask -- counts --strace --prove
+  else
+    nice -n 10 cargo run --quiet --bin xtask -- counts --fast --prove-if-changed "$prove_base"
+    nice -n 10 cargo run --quiet --bin xtask -- counts --deep --prove-if-changed "$prove_base"
+  fi
 }
 
 # `--counted-rows`: the rows alone, at `nice -n 10` (TESTING.md's priority
 # for load beside other work), so they yield the CPU to the gate's other
 # steps and take all of it on an idle host.
 if [[ $counting == yes ]]; then
-  counted_rows
   command -v gungraun-runner >/dev/null 2>&1 ||
     skip "just counted-rows" "the rows read under Valgrind need gungraun-runner, which is not installed on this host"
-  valgrind_rows
+  counted_rows
   exit 0
 fi
 

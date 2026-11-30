@@ -607,11 +607,13 @@ const EFFECTS: u64 = 0;
 /// `--callgrind` run serves a page.
 const CALLGRIND_PAGE: usize = PAGES[0];
 
-/// How a run is watched: counted alone, with its prepares read under Callgrind
-/// beside it, or under `strace` with nothing beside it and a bypass planted.
+/// How a run is watched: counted with Callgrind prepares beside it, fast
+/// in-memory counting alone (`--fast`, zero Valgrind), or under `strace` with
+/// nothing beside it and a bypass planted.
 #[derive(Clone, Copy)]
 enum Watched<'a> {
     Counted,
+    Fast,
     Traced { bypass: Option<&'a str> },
 }
 
@@ -1461,6 +1463,7 @@ fn handled_once(cell: &Cell, crawled: &scenarios::Crawled, pages: usize) {
 fn run(cell: &Cell, planted: Option<&str>, watched: Watched) -> Counted {
     let (counted, bypassed) = match watched {
         Watched::Counted => (true, None),
+        Watched::Fast => (false, None),
         Watched::Traced { bypass } => (false, bypass),
     };
     let (prepare_calls, mut ran) = prepare_calls(cell.name, planted, counted, || {
@@ -1750,6 +1753,10 @@ fn calls_to_prepare(dump: &str) -> u64 {
 fn asked<'a>(arguments: &[&'a str]) -> (Pages, Option<&'a str>, Option<&'a str>, Watched<'a>) {
     match arguments {
         [] => (Pages::Whole, None, None, Watched::Counted),
+        ["--fast"] => (Pages::Whole, None, None, Watched::Fast),
+        ["--fast", "--plant", row] | ["--plant", row, "--fast"] => {
+            (Pages::Whole, None, Some(*row), Watched::Fast)
+        }
         ["--plant", row] => (Pages::Whole, None, Some(*row), Watched::Counted),
         ["--strace"] => (Pages::Whole, None, None, Watched::Traced { bypass: None }),
         ["--strace", "--bypass", bypass] => (

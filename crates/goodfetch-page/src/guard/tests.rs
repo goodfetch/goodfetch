@@ -5,22 +5,34 @@
     reason = "unit tests seed Entropy directly (ADR 0059)"
 )]
 
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use goodfetch_counted_work::Row;
+use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::metrics::Metrics;
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_protocol::connection::{CLOSED, Form};
+use goodfetch_protocol::page::{PageId, SessionId};
+use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
+use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::check::{CHECK, Seen};
-use super::{Action, Landed, human};
+use super::{Acted, Action, Landed, Request, SLICE, SentMark, Window, act, human};
 use crate::cdp::CdpPage;
 use crate::cdp::driver::replay;
+use crate::dialogs::Dialogs;
 use crate::gesture_order::GestureOrder;
 use crate::human_input::{PageHumanInput, Point, Shapes, Viewport};
-use crate::live_run::played_page;
+use crate::interception::tests::{hold_serving, session_side};
+use crate::live_run::{LiveRun, Served, played_page};
+use crate::page_events::tests::started;
+use crate::page_owner::{PageOwner, tests as page_owner_tests};
 use crate::page_reads::Turn;
 use crate::page_worlds::PageWorlds;
 
@@ -199,5 +211,287 @@ fn press_and_hold_dispatches_approach_down_tremors_and_releases_on_error() {
         failed_events.last().map(|(kind, _)| kind.as_str()),
         Some("mouseReleased"),
         "expected best-effort mouseReleased after drag error: {failed_events:?}"
+    );
+}
+
+enum ScriptedCheck {
+    Reply { delay: Duration, value: Value },
+    Hang,
+}
+
+struct ActRun {
+    outcome: Result<Acted, CallError>,
+    slices_ms: Vec<u64>,
+    input_events: usize,
+    elapsed: Duration,
+}
+
+/// Builds a `guard::Request` for `locator.click` on `#target` with `timeout`.
+fn click_request<'a>(
+    timeout: Duration,
+    live: &'a LiveRun,
+    owner: &'a PageOwner,
+    page_id: &'a PageId,
+    session_id: &'a SessionId,
+) -> Request<'a> {
+    Request {
+        operation: "locator.click",
+        selector: "#target",
+        handle: None,
+        action: Action::Click,
+        window: Window {
+            limit: SettingLimit {
+                key: "timeout.action".to_owned(),
+                value: json!(u64::try_from(timeout.as_millis()).expect("timeout fits u64")),
+                layer: SettingsLayer::Run,
+                origin: None,
+            },
+            duration: timeout,
+            spent: Duration::ZERO,
+            progress: Some(live.run.progress.clone()),
+        },
+        form: Form::Catalog,
+        hiding: owner
+            .hiding()
+            .hidden(&live.run.trace, (page_id, session_id)),
+        owner,
+        sent: SentMark {
+            window: &live.run.send_window,
+            lease: None,
+        },
+        human_input: None,
+    }
+}
+
+/// Drives `guard::act` against a scripted CDP page on a paused clock so
+/// deadline slicing, post-deadline refusal, and `last` preservation are
+/// verified deterministically without real wall-clock waits.
+async fn run_act_scripted(timeout: Duration, checks: Vec<ScriptedCheck>) -> ActRun {
+    let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+    let env = TestEnv::new();
+    let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+    let (driver, mut played, mut connection) = played_page();
+    let page_id = PageId("page-1".to_owned());
+    let session_id = SessionId("s-1".to_owned());
+    let cell = Arc::new(watch::Sender::new(page_id.clone()));
+    let parts = page_owner_tests::parts(
+        (&cell, &driver, &live),
+        &Dialogs::default(),
+        (
+            started(cell.subscribe(), &driver, &live),
+            hold_serving(&cell.subscribe(), &session_side()),
+        ),
+    );
+    let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+    let owner = PageOwner::start(
+        (&session_tasks, session_tasks.child()),
+        &tracing::Span::none(),
+        (parts, GestureOrder::new().0),
+        CallError::new(
+            &CLOSED,
+            "the page is closed",
+            &json!({ "page_id": page_id }),
+        ),
+        &Metrics::default(),
+    );
+    let request = click_request(timeout, &live, &owner, &page_id, &session_id);
+
+    let start = clock.now();
+    let mut script = VecDeque::from(checks);
+    let mut slices_ms = Vec::new();
+    let mut input_events = 0usize;
+    let mut pending_reply: Option<(tokio::time::Instant, Value, Value)> = None;
+
+    let outcome = {
+        let action = act(&driver, request, &clock);
+        tokio::pin!(action);
+        loop {
+            let reply_due = async {
+                match &pending_reply {
+                    Some((at, _, _)) => clock.sleep_until(*at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                res = &mut action => break res,
+                () = &mut engine => panic!("engine ended before guard::act finished"),
+                () = &mut connection => panic!("scripted page connection ended early"),
+                () = reply_due => {
+                    let (_, command, value) = pending_reply.take().expect("pending reply");
+                    played
+                        .send(&[replay::answer(
+                            &command,
+                            json!({ "result": { "type": "object", "value": value } }),
+                        )])
+                        .await;
+                }
+                command = played.command() => {
+                    match command["method"].as_str().unwrap_or_default() {
+                        "Page.createIsolatedWorld" => {
+                            played
+                                .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                .await;
+                        }
+                        "Runtime.callFunctionOn" => {
+                            let slice = command["params"]["arguments"][0]["value"]["slice"]
+                                .as_u64()
+                                .expect("check argument carries slice");
+                            slices_ms.push(slice);
+                            if let Some(ScriptedCheck::Reply { delay, value }) = script.pop_front()
+                            {
+                                pending_reply = Some((clock.now() + delay, command, value));
+                            }
+                        }
+                        method => {
+                            if method == "Input.dispatchMouseEvent" {
+                                input_events += 1;
+                            }
+                            played.send(&[replay::answer(&command, json!({}))]).await;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let elapsed = clock.now().saturating_duration_since(start);
+    session_tasks.cancel();
+    session_tasks.stop().await;
+    drop((owner, live, driver, played));
+    tokio::join!(engine, connection);
+    ActRun {
+        outcome,
+        slices_ms,
+        input_events,
+        elapsed,
+    }
+}
+
+/// `guard::act` shrinks each check slice to the remaining budget (`remaining.min(SLICE)`),
+/// never overshoots `timeout.action` by a full `SLICE`, and preserves the final
+/// `receives_events` observation when a check finishes at or just past expiry.
+#[test]
+fn guard_act_caps_each_slice_to_remaining_time_and_preserves_last_step() {
+    let runtime = goodfetch_test_support::runtime();
+    let covered = || {
+        json!({
+            "state": "waiting",
+            "step": "receives_events",
+            "observed": "<div id=\"overlay\"></div> would receive the event",
+        })
+    };
+
+    // 1. `timeout.action > SLICE` (1100 ms): slice 1 gets 1000 ms, slice 2 gets 90 ms (not 1000 ms).
+    let run = runtime.block_on(run_act_scripted(
+        Duration::from_millis(1_100),
+        vec![
+            ScriptedCheck::Reply {
+                delay: Duration::from_millis(1_010),
+                value: covered(),
+            },
+            ScriptedCheck::Reply {
+                delay: Duration::from_millis(95),
+                value: covered(),
+            },
+        ],
+    ));
+    assert_eq!(run.slices_ms, vec![1_000, 90]);
+    assert_eq!(run.elapsed, Duration::from_millis(1_105));
+    let error = run.outcome.expect_err("expected deadline_exceeded");
+    assert_eq!(error.code(), "deadline_exceeded");
+    let details = error.details().expect("deadline details");
+    assert_eq!(
+        details.get("waited_for"),
+        Some(&json!("target_receives_events"))
+    );
+    assert!(
+        error.message().contains("<div id=\"overlay\"></div>"),
+        "expected covering element preserved: {}",
+        error.message()
+    );
+
+    // 2. `timeout.action == SLICE` (1000 ms): check finishing at 1015 ms preserves `receives_events`.
+    let exact = runtime.block_on(run_act_scripted(
+        SLICE,
+        vec![ScriptedCheck::Reply {
+            delay: Duration::from_millis(1_015),
+            value: covered(),
+        }],
+    ));
+    assert_eq!(exact.slices_ms, vec![1_000]);
+    let error = exact.outcome.expect_err("expected deadline_exceeded");
+    assert_eq!(error.code(), "deadline_exceeded");
+    let details = error.details().expect("deadline details");
+    assert_eq!(
+        details.get("waited_for"),
+        Some(&json!("target_receives_events"))
+    );
+    assert!(
+        error.message().contains("<div id=\"overlay\"></div>"),
+        "expected covering element preserved at exact SLICE: {}",
+        error.message()
+    );
+}
+
+/// If `check.js` returns `armed` after `timeout.action` has elapsed, `guard::act`
+/// refuses to dispatch any input and returns `deadline_exceeded`.
+#[test]
+fn guard_act_never_executes_action_after_deadline_expiry() {
+    let runtime = goodfetch_test_support::runtime();
+    let run = runtime.block_on(run_act_scripted(
+        Duration::from_millis(500),
+        vec![ScriptedCheck::Reply {
+            delay: Duration::from_millis(505),
+            value: json!({
+                "state": "armed",
+                "x": 10.0,
+                "y": 20.0,
+                "width": 1280.0,
+                "height": 720.0,
+            }),
+        }],
+    ));
+    assert_eq!(run.slices_ms, vec![500]);
+    assert_eq!(run.input_events, 0, "must not dispatch input past deadline");
+    let error = run.outcome.expect_err("expected deadline_exceeded");
+    assert_eq!(error.code(), "deadline_exceeded");
+}
+
+/// If slice 1 records `receives_events` and slice 2 hangs, `guard::act` beats
+/// `act`'s outer `left + SLICE` timer and preserves `receives_events`.
+#[test]
+fn guard_act_preserves_last_step_when_later_slice_hangs() {
+    let runtime = goodfetch_test_support::runtime();
+    let run = runtime.block_on(run_act_scripted(
+        Duration::from_millis(1_200),
+        vec![
+            ScriptedCheck::Reply {
+                delay: Duration::from_millis(1_000),
+                value: json!({
+                    "state": "waiting",
+                    "step": "receives_events",
+                    "observed": "<div id=\"overlay\"></div> would receive the event",
+                }),
+            },
+            ScriptedCheck::Hang,
+        ],
+    ));
+    assert_eq!(run.slices_ms, vec![1_000, 200]);
+    assert!(
+        run.elapsed < Duration::from_millis(1_200) + SLICE,
+        "expected grace timeout before outer left + SLICE: {:?}",
+        run.elapsed
+    );
+    let error = run.outcome.expect_err("expected deadline_exceeded");
+    assert_eq!(error.code(), "deadline_exceeded");
+    let details = error.details().expect("deadline details");
+    assert_eq!(
+        details.get("waited_for"),
+        Some(&json!("target_receives_events"))
+    );
+    assert!(
+        error.message().contains("<div id=\"overlay\"></div>"),
+        "expected covering element preserved on later hang: {}",
+        error.message()
     );
 }

@@ -100,6 +100,7 @@ async function check({ selector, handle, action, events, slice, min, max, human_
       );
     });
   let previous = null;
+  let scrolledFor = null;
   const waiting = (step, observed) => {
     if (step !== "stable") previous = null;
     return { state: "waiting", step, observed };
@@ -186,6 +187,7 @@ async function check({ selector, handle, action, events, slice, min, max, human_
     });
     let box = firstBox();
     let { x, y } = centreOf(box);
+    let centered = false;
     if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
       if (human_scroll) {
         return {
@@ -197,6 +199,7 @@ async function check({ selector, handle, action, events, slice, min, max, human_
         };
       }
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      centered = true;
       box = firstBox();
       ({ x, y } = centreOf(box));
     }
@@ -212,8 +215,10 @@ async function check({ selector, handle, action, events, slice, min, max, human_
       (typeof root.elementFromPoint === "function" ? root : document).elementFromPoint(px, py);
     const hitsTarget = (hit) => hit !== null && (hit === element || element.contains(hit));
     let hit = hitAt(x, y);
-    if (!hitsTarget(hit)) {
-      for (const align of ["start", "end", "center"]) {
+    if (!hitsTarget(hit) && scrolledFor !== element) {
+      scrolledFor = element;
+      const alignments = centered ? ["start", "end"] : ["start", "end", "center"];
+      for (const align of alignments) {
         element.scrollIntoView({ block: align, inline: align, behavior: "instant" });
         box = firstBox();
         ({ x, y } = centreOf(box));

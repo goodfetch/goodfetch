@@ -48,7 +48,7 @@ use goodfetch_clean_up_rules::rules::{
     ListTexts, LoadError,
 };
 use goodfetch_engine::CallError;
-use goodfetch_engine::browser_cache::{BrowserCache, CacheLocation, HeldArtifact};
+use goodfetch_engine::browser_cache::{BrowserCache, CacheLocation, HeldArtifact, VerifyMode};
 use goodfetch_engine::clock::{self, Clock};
 use goodfetch_engine::home::Home;
 use goodfetch_engine::pinned_download::{Digest, Fetching};
@@ -286,13 +286,15 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
-    /// The versions kept in the Browser cache of `home`.
-    fn in_home(home: &Home, owner: TaskOwner) -> Self {
+    /// The versions kept in the Browser cache of `home`, verified according to
+    /// `verify` (`browser_cache.verify`).
+    fn in_home(home: &Home, owner: TaskOwner, verify: VerifyMode) -> Self {
         Self {
             cache: BrowserCache::new(
                 &CacheLocation::new(home.root(), home.browsers_path().map(Path::to_path_buf)),
                 owner.blocking_threads(),
-            ),
+            )
+            .with_verify(verify),
             owner,
         }
     }
@@ -419,9 +421,12 @@ impl Sources {
             Some(settings) => Fetching::of(settings, context.clock, &owner).await,
             None => Fetching::new(context.clock),
         };
+        let verify = settings.map_or(VerifyMode::Changed, |resolved| {
+            VerifyMode::of(resolved.get(&goodfetch_protocol::browser_cache::VERIFY))
+        });
         Self {
             fetching,
-            kept: Kept::in_home(context.home, owner),
+            kept: Kept::in_home(context.home, owner, verify),
             state: context
                 .home
                 .per_major(context.product_version)
@@ -1131,10 +1136,22 @@ impl Versions {
     ) -> Result<FilterLists, Unobtained> {
         let found = match (artifact, self.home.get()) {
             (Some(artifact), _) => Some(artifact.files()),
-            (None, Some(home)) => Kept::in_home(home, owner.child())
-                .cached(digest, now_of(run.identity.clock()))
-                .await
-                .map(|(_, held)| held.files()),
+            (None, Some(home)) => {
+                let verify = run
+                    .identity
+                    .settings()
+                    .map_or(VerifyMode::Changed, |settings| {
+                        VerifyMode::of(
+                            settings
+                                .resolved()
+                                .get(&goodfetch_protocol::browser_cache::VERIFY),
+                        )
+                    });
+                Kept::in_home(home, owner.child(), verify)
+                    .cached(digest, now_of(run.identity.clock()))
+                    .await
+                    .map(|(_, held)| held.files())
+            }
             (None, None) => None,
         };
         let files = found.ok_or(Unobtained::NotLoaded("it is gone".to_owned()))?;
@@ -1260,7 +1277,14 @@ async fn known(
     if digest == EMBEDDED_DIGEST {
         return Some((Version::embedded(), None));
     }
-    Kept::in_home(context.home, context.owner.child())
+    let verify = context.settings.map_or(VerifyMode::Changed, |settings| {
+        VerifyMode::of(
+            settings
+                .resolved()
+                .get(&goodfetch_protocol::browser_cache::VERIFY),
+        )
+    });
+    Kept::in_home(context.home, context.owner.child(), verify)
         .cached(digest, now)
         .await
         .map(|(version, held)| (version, Some(held)))

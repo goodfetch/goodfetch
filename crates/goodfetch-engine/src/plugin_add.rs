@@ -46,7 +46,7 @@ use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
 use serde_json::{Map, Value, json};
 
-use crate::browser_cache::{BrowserCache, CacheLocation};
+use crate::browser_cache::{BrowserCache, CacheLocation, VerifyMode};
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Handler};
 use crate::config;
@@ -128,7 +128,11 @@ pub(crate) async fn open_install_context(
         engine.home().root(),
         engine.home().browsers_path().map(Path::to_path_buf),
     );
-    let cache = BrowserCache::new(&location, blocking.clone());
+    let cache = BrowserCache::new(&location, blocking.clone()).with_verify(VerifyMode::of(
+        settings
+            .resolved()
+            .get(&goodfetch_protocol::browser_cache::VERIFY),
+    ));
     let catalog = RuntimeCatalog::built_in();
     let now = engine.clock().timestamp();
     let index_folder = engine.home().plugin_index();

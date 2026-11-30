@@ -124,3 +124,178 @@ fn a_discard_whose_wal_a_reader_holds_keeps_the_run_file_and_fails_as_held() {
         "{discarded:?}"
     );
 }
+
+/// A run folder whose `run.sqlite` carries the crash-at-`off` unclean mark.
+fn unclean_run(env: &TestEnv, name: &str) -> PathBuf {
+    let folder = env.folder().join("runs").join(name);
+    drop(take_lock(&folder).ok().unwrap());
+    let run_file = Connection::open(folder.join(RUN_FILE)).unwrap();
+    run_file
+        .execute_batch(
+            "CREATE TABLE unclean (id INTEGER PRIMARY KEY); INSERT INTO unclean VALUES (1);",
+        )
+        .unwrap();
+    folder
+}
+
+/// Discarding an unclean Run clears its Response cache entries (and leaves no
+/// canary behind) while keeping entries from other Runs intact (ADR 0001).
+#[test]
+fn an_unclean_discard_clears_the_runs_response_cache_entries_and_leaves_other_runs() {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_test_support::{Canaries, Output, SecretKind};
+
+    use crate::response_cache::{CacheRequest, Lookup, Partition, ResponseCache, ResponseHead};
+    use crate::run_state::Durability;
+
+    let env = TestEnv::new();
+    let folder = unclean_run(&env, "crashed-run");
+    let cache_dir = env.home().join("0.1").join("response-cache");
+    let run_crashed = RunId::parse("crashed-run").unwrap();
+    let run_other = RunId::parse("other-run").unwrap();
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let cache = ResponseCache::of(
+            cache_dir.clone(),
+            None,
+            Arc::clone(&owner),
+            CountedWork::default(),
+        );
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let head = ResponseHead {
+            status: 200,
+            headers: vec![("cache-control".to_owned(), "max-age=3600".to_owned())],
+        };
+        let part = Partition {
+            person: "ada".to_owned(),
+            ..Partition::default()
+        };
+        let crashed_req = CacheRequest::new(
+            "GET",
+            &"https://crashed.test/page".parse().unwrap(),
+            &[],
+            Bytes::new(),
+        );
+        let other_req = CacheRequest::new(
+            "GET",
+            &"https://other.test/page".parse().unwrap(),
+            &[],
+            Bytes::new(),
+        );
+        let mut canaries = Canaries::new(0x3889);
+        let secret = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+        assert!(
+            cache
+                .store(
+                    &part,
+                    &crashed_req,
+                    &head,
+                    Bytes::from(format!("<html>{secret}</html>")),
+                    Some(&run_crashed),
+                    now,
+                )
+                .await
+        );
+        assert!(
+            cache
+                .store(
+                    &part,
+                    &other_req,
+                    &head,
+                    Bytes::from_static(b"<html>other-kept</html>"),
+                    Some(&run_other),
+                    now,
+                )
+                .await
+        );
+
+        let clock = Clock::paused(UNIX_EPOCH);
+        let mut entropy = Entropy::seeded(env.seed());
+        let discarding = Discarding {
+            owner: &owner,
+            clock: &clock,
+            entropy: &mut entropy,
+        };
+        let discarded = super::discard_unclean(
+            discarding,
+            &run_crashed,
+            &folder,
+            None,
+            None,
+            Durability::OFF,
+            &cache,
+        )
+        .await
+        .unwrap();
+
+        assert!(discarded);
+        assert!(!folder.join(RUN_FILE).exists());
+        assert!(matches!(
+            cache.lookup(&part, &crashed_req, now).await,
+            Lookup::Miss
+        ));
+        assert!(matches!(
+            cache.lookup(&part, &other_req, now).await,
+            Lookup::Fresh(_)
+        ));
+        let remaining = canaries.search(&[Output::Path(&cache_dir)]).unwrap();
+        assert!(remaining.is_empty(), "canary remained: {remaining:?}");
+    });
+}
+
+/// If clearing the Response cache fails during an unclean discard, `run.sqlite`
+/// stays intact and marked unclean so the next start retries cache clearing
+/// instead of stranding the crashed Run's cached entries.
+#[test]
+fn a_failed_response_cache_clear_during_unclean_discard_keeps_the_run_file_for_retry() {
+    use std::sync::Arc;
+
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_protocol::run::RunId;
+
+    use crate::response_cache::ResponseCache;
+    use crate::run_state::Durability;
+
+    let env = TestEnv::new();
+    let folder = unclean_run(&env, "retry-run");
+    let cache_dir = env.home().join("0.1").join("response-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    // Corrupt the cache index so `forget_run` fails with a storage error.
+    std::fs::write(cache_dir.join("index.sqlite"), b"not a sqlite database").unwrap();
+    let run_id = RunId::parse("retry-run").unwrap();
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let cache = ResponseCache::of(
+            cache_dir.clone(),
+            None,
+            Arc::clone(&owner),
+            CountedWork::default(),
+        );
+        let clock = Clock::paused(UNIX_EPOCH);
+        let mut entropy = Entropy::seeded(env.seed());
+        let discarding = Discarding {
+            owner: &owner,
+            clock: &clock,
+            entropy: &mut entropy,
+        };
+        let err = super::discard_unclean(
+            discarding,
+            &run_id,
+            &folder,
+            None,
+            None,
+            Durability::OFF,
+            &cache,
+        )
+        .await;
+        assert!(matches!(err, Err(DiscardError::Io(_))), "{err:?}");
+        assert!(folder.join(RUN_FILE).exists());
+        assert!(crate::run_state::unclean(&folder.join(RUN_FILE), None, Durability::OFF).unwrap());
+    });
+}

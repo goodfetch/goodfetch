@@ -368,8 +368,8 @@ fn planted_break_for_step(step: &str) -> (&'static str, &'static str, &'static [
         | "proofs"
         | "journeys-tasks"
         | "features-tests" => ("all", "docs/planted-break.md", b"# Planted break\n"),
-        "perf" | "counts" | "linux" | "msrv" | "miri" | "loom" | "simulation" | "windows"
-        | "pre-merge" | "stress" => (
+        "cross-compile" | "perf" | "counts" | "linux" | "msrv" | "miri" | "loom" | "simulation"
+        | "windows" | "pre-merge" | "stress" => (
             "all",
             "crates/goodfetch-engine/src/lib.rs",
             b"//! Planted break in engine.\n",

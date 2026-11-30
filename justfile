@@ -194,7 +194,7 @@ lint:
     step zizmor 'ci/tool.sh zizmor zizmor --config zizmor.yml --persona=regular .github/workflows .github/actions'
     step actionlint 'ci/tool.sh actionlint actionlint'
     step gitleaks 'ci/tool.sh gitleaks ci/canary-rule.sh'
-    step shellcheck 'ci/tool.sh shellcheck shellcheck ci/*.sh ci/compiler-cache/sccache ci/deny/*.sh ci/egress/*.sh ci/host/*.sh ci/hosted/*.sh ci/musl/*.sh ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache ci/release/*.sh ci/release/deploy-smoke/*.sh ci/results/*.sh ci/runner/*.sh ci/source-build/*.sh ci/test-health/*.sh ci/vm/*.sh ci/visual/*.sh ci/proofs/run.sh ci/proofs/live.sh install/*.sh kennel/scripts/*.sh proving-ground/deploy/*.sh scripts/seccomp-profile.sh .githooks/pre-commit .githooks/pre-push'
+    step shellcheck 'ci/tool.sh shellcheck shellcheck ci/*.sh ci/compiler-cache/sccache ci/deny/*.sh ci/egress/*.sh ci/host/*.sh ci/hosted/*.sh ci/musl/*.sh ci/musl/cargo ci/musl/link-cc ci/musl/stable-metadata/sccache ci/release/*.sh ci/release/deploy-smoke/*.sh ci/results/*.sh ci/runner/*.sh ci/source-build/*.sh ci/test-health/*.sh ci/vm/*.sh ci/visual/*.sh ci/windows/*.sh ci/proofs/run.sh ci/proofs/live.sh install/*.sh kennel/scripts/*.sh proving-ground/deploy/*.sh scripts/seccomp-profile.sh .githooks/pre-commit .githooks/pre-push'
     step cargo-deny 'ci/tool.sh cargo-deny cargo deny check -A unused-wrapper -A license-not-encountered bans licenses sources'
     step cargo-deny-products 'ci/tool.sh cargo-deny ci/deny/products.sh'
     # The Collie client crate, which takes no OpenTelemetry crate: the
@@ -732,9 +732,13 @@ test suite *packages:
     # `--shuffled-all` (the incremental gate, ADR 0135): Vitest, Playwright
     # and pytest run every test, as over the whole workspace, so their order
     # is the full run's; the crates given narrow nextest alone.
+    # `--non-rust-only` (spec #4186, #4202): runs only Vitest, Playwright and
+    # pytest once after chunked Rust crate batches finish.
     shuffled_all=false
+    non_rust_only=false
     for package in {{ packages }}; do
       if [[ "$package" == --shuffled-all ]]; then shuffled_all=true
+      elif [[ "$package" == --non-rust-only ]]; then non_rust_only=true
       elif [[ -f "$package/package.json" ]]; then vitest+=("$package/")
       elif [[ -f "$package/pyproject.toml" ]]; then pytest+=("$package")
       # A test file that no package owns, as the incremental gate passes
@@ -757,6 +761,9 @@ test suite *packages:
     if $shuffled_all; then
       vitest=() pytest=() vitest_files=() playwright_files=()
       typescript=true python=true vitest_given=true playwright_given=true
+    fi
+    if $non_rust_only; then
+      rust=false
     fi
     # Vitest takes the package folders and its own files; Playwright the
     # folders and its own files.
@@ -1172,6 +1179,41 @@ repeat count *selection:
     {{ just_executable() }} _test-tools
     {{ just_executable() }} _repeat "$@"
 
+# Fast diagnostic 5x isolated replay of one failing test across nextest,
+# vitest, playwright, or pytest under locked `retries = 0` (ADR 0064;
+# spec #4186, #4204): reports pass/fail split and exact seeds without ever
+# altering a gate verdict or gate record.
+[positional-arguments]
+flake-check runner test_id *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runner=$1
+    test_id=$2
+    shift 2
+    {{ just_executable() }} _test-tools
+    export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    exec cargo run --quiet --bin xtask -- flake-check \
+      --runner "$runner" \
+      --test "$test_id" \
+      --cargo-profile "{{ test_profile }}" \
+      "$@"
+
+# Produces (or appends with `--write`) a validated `quarantine.toml` entry
+# linked to an open `flaky-test` issue using captured flake evidence (#4204).
+[positional-arguments]
+quarantine-triage runner test_id issue *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runner=$1
+    test_id=$2
+    issue=$3
+    shift 3
+    exec cargo run --quiet --bin xtask -- quarantine triage \
+      --runner "$runner" \
+      --id "$test_id" \
+      --issue "$issue" \
+      "$@"
+
 # `just repeat` once the test tool manifest is built: the stress run builds
 # it once for all its counts.
 [positional-arguments]
@@ -1257,9 +1299,10 @@ _repeat count *selection:
     done
     exit "$status"
 
-# The stress run before merge (ADR 0064): each test the change since `base`
-# (the merge base with `origin/main` by default) adds or changes runs 20
-# times, and each test it takes off the quarantine list 200 times, through
+# The stress run before merge (ADR 0064): each lightweight test the change since
+# `base` (the merge base with `origin/main` by default) adds or changes runs 20
+# times in `T2` (heavy tests deferred to `T3`), and each test it takes off the
+# quarantine list runs 200 times (lightweight) or 50 times (heavy), through
 # `just repeat`, in the order the tree under test seeds. `xtask stress select`
 # chooses them; the base's listings are those the cache-warming job saved,
 # else listed from a checkout of the base. Each count's JUnit files go to
@@ -1277,12 +1320,12 @@ _repeat count *selection:
 # passes `merged`: every commit since `base` is on `main` already, each judged
 # by its own gate, so a test or member gone since is noted, not refused.
 #
-# `just merge`'s full gate passes as `base` the head of the last full gate
-# whose stress run passed, when a test reads what `main` gained since (the
-# plan's `stress.base`, `xtask gate plan`): the tests the quick merges since
-# then added or changed run here too, and the deleted tests, with the trailers
-# that accept them, are read from that head (ADR 0135's amendment of
-# 2026-11-10).
+# Tiered PR-scoped lightweight stress testing (ADR 0064, amended 2026-11-30;
+# spec #4186, #4205): defaults to `--tier t2` (lightweight hermetic tests of
+# the current PR diff against `git merge-base origin/main HEAD`, 20x
+# `--until-red`), deferring heavy browser/container/E2E tests to asynchronous
+# `T3` (`GOODFETCH_STRESS_TIER=t3`). Cumulative `stress.base` walkback is
+# retired.
 # Stresses new and changed tests: `just stress [base] [since] [earned] [merged] [within…]`.
 [positional-arguments]
 stress base="" since="" earned="" merged="" *within:
@@ -1291,6 +1334,7 @@ stress base="" since="" earned="" merged="" *within:
     shift 4
     base="{{ base }}"
     [[ -n "$base" ]] || base=$(git merge-base origin/main HEAD)
+    tier="${GOODFETCH_STRESS_TIER:-t2}"
     narrowing=()
     for member in "$@"; do narrowing+=(--within "$member"); done
     [[ -z "{{ since }}" ]] || narrowing+=(--since "{{ since }}")
@@ -1303,7 +1347,7 @@ stress base="" since="" earned="" merged="" *within:
     {{ just_executable() }} _test-tools
     export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     selection=$(cargo run --quiet --bin xtask -- stress select --base "$base" \
-      --saved "$target/stress-listings" --cargo-profile {{ test_profile }} \
+      --tier "$tier" --saved "$target/stress-listings" --cargo-profile {{ test_profile }} \
       ${narrowing[@]+"${narrowing[@]}"})
     echo "Stressed tests (<count>, <runner>, <test ID>):"
     echo "$selection"
@@ -1894,6 +1938,13 @@ counted-rows:
 linux:
     ci/linux.sh
 
+# Early cross-compile guard (ADR 0135; spec #4185, issue 4195): compiles every
+# workspace test binary (including all `tests/it/` binaries) without running
+# tests, checks benchmark targets, and runs `cargo check` for Linux musl and
+# Windows targets.
+cross-compile:
+    ci/cross-compile.sh
+
 # The workspace built for Windows x64 (x86_64-pc-windows-msvc) with
 # cargo-xwin, clippy over it, and the Pre-merge suite's Rust tests under
 # Wine but those ci/windows/skips.toml lists, in the pinned image of
@@ -2405,9 +2456,8 @@ compiler-cache:
 # The full gate's units that only the gate host runs, on this worktree's HEAD
 # before `just merge` of a pull request that will take it (the 2026-11-13
 # retro: six of nine full gates failed on defects the branch could show
-# without the gate's lock): the counted rows and the stress run, planned and
-# recorded as the full gate's are, its stress run against the head of the
-# last full gate whose stress run passed (`xtask gate plan`'s `stress.base`).
+# without the gate's lock): the counted rows and the PR-scoped stress run,
+# planned and recorded as the full gate's are.
 # Each result goes into the record every worktree shares
 # (ci/gate-records.sh), by the layer `preflight`, so `just merge`'s full gate
 # on the same tree reuses it; a red step ends no step after it, and the end
@@ -2464,7 +2514,7 @@ hooks:
 # (ADR 0135's note of 2026-11-26). It refuses once 10 merges have landed on
 # `main` since the backstop's last green run (ci/merge-cap.sh) unless the
 # owner passes `--past-cap`: `just merge <number> --past-cap`. It refuses to start a gate
-# under GOODFETCH_GATE_MIN_FREE_GB (30) free on the file system of the gate's
+# under GOODFETCH_GATE_MIN_FREE_GB (65) free on the file system of the gate's
 # `target/` or, on Linux, a full gate unless GOODFETCH_LAZYFS names the LazyFS
 # build `just stress` needs, keeps a failing gate's log and test results in the common Git
 # folder's `goodfetch-gate-failures/` for 30 days, and sweeps the gate's
@@ -2608,6 +2658,18 @@ _gate-plan form="all" layer="merge":
 _gate-record by head step status *evidence:
     cargo run --quiet --bin xtask -- gate record --records "$(ci/gate-records.sh)" --by {{ by }} --head {{ head }} \
       --now "$(date +%s)" --step {{ step }} --status {{ status }} {{ evidence }}
+
+# Evaluates the `t2-integration` bounded circuit breaker (`#4202`): exits 0
+# to continue or 1 when tripped (> 15 new failing tests excluding
+# `ci/known-failures.toml`, >= 3 failing packages, or an infrastructure fault).
+_gate-circuit-breaker *args:
+    cargo run --quiet --bin xtask -- gate circuit-breaker {{ args }}
+
+# Automatically ingests passing and failing JUnit XML outputs from a local T1
+# or T2 gate run into the persistent local history store (`GOODFETCH_RESULTS_DIR`,
+# defaulting to `<git-common-dir>/goodfetch-test-results`; spec #4186, #4203).
+_gate-ingest-results form status:
+    cargo run --quiet --bin xtask -- results ingest --local --store "$(ci/results/store-dir.sh)" --form {{ form }} --status {{ status }}
 
 # Checks a gate run's signed verdict before `just merge` merges it (ADR 0135):
 # every unit of every required step of `form` holds a signed green result on

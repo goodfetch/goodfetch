@@ -1358,7 +1358,10 @@ impl Sessions {
     ) -> Result<SessionOpened, CallError> {
         self.owner.bind(context.engine().owner().state_owner());
         let run = live(&params.run_id, context).await?;
-        let own_source = params.source.clone();
+        let own_source = params
+            .source
+            .as_ref()
+            .map(|inner| inner.as_ref().map(SessionSource::redacted));
         let named = checked_new_source(&run, &mut params, context)?;
         let settings = self
             .session_settings_for(&run, &params.settings, context)
@@ -1737,6 +1740,7 @@ impl Sessions {
         opener: Opener,
         context: &CallContext,
     ) -> Result<u32, CallError> {
+        let own_source = own_source.map(|inner| inner.map(|source| source.redacted()));
         let source = &resolved.opened;
         let borrowed = source.borrowed();
         let carried = source.carried();
@@ -3868,19 +3872,34 @@ pub(crate) fn mark_session_closed(
 /// `session.source`, which the call's own `source` sets, first; any other,
 /// since no other setting takes effect on one Session apart from the Run's
 /// yet, so none is ignored.
+/// Reads a Session's or page's own `settings` map at the run layer with
+/// `origin: settings`, keeping `for_model` even when the map is empty so a
+/// Session's own `source` argument carries its caller's model flag.
+fn read_scope_settings(
+    settings: &Map<String, Value>,
+    context: &CallContext,
+) -> Result<Values, CallError> {
+    let mut values = if settings.is_empty() {
+        Values::default()
+    } else {
+        Values::read(SettingsLayer::Run, settings, context.identity().product)
+            .map_err(|error| settings_error(&error, context))?
+            .from_origin(RunOrigin::Settings)
+    };
+    if context.surface().acts_for_model() {
+        values = values.from_model();
+    }
+    Ok(values)
+}
+
 fn own_settings(
     settings: &Map<String, Value>,
     run: &Arc<BrowserRun>,
     context: &CallContext,
 ) -> Result<Values, CallError> {
+    let values = read_scope_settings(settings, context)?;
     if settings.is_empty() {
-        return Ok(Values::default());
-    }
-    let mut values = Values::read(SettingsLayer::Run, settings, context.identity().product)
-        .map_err(|error| settings_error(&error, context))?
-        .from_origin(RunOrigin::Settings);
-    if context.surface().acts_for_model() {
-        values = values.from_model();
+        return Ok(values);
     }
     let refused = if values.get(SESSION_SOURCE.name).is_some() {
         Some((
@@ -3962,14 +3981,9 @@ fn page_settings(
     run: &Arc<BrowserRun>,
     context: &CallContext,
 ) -> Result<Values, CallError> {
+    let values = read_scope_settings(settings, context)?;
     if settings.is_empty() {
-        return Ok(Values::default());
-    }
-    let mut values = Values::read(SettingsLayer::Run, settings, context.identity().product)
-        .map_err(|error| settings_error(&error, context))?
-        .from_origin(RunOrigin::Settings);
-    if context.surface().acts_for_model() {
-        values = values.from_model();
+        return Ok(values);
     }
     if let Some(key) = values
         .keys()
@@ -4230,7 +4244,9 @@ fn recorded_source(
         machine_binding: recorded.machine_binding,
         presented_browser,
         saved_identity_name: recorded.saved_identity_name,
-        own_source: recorded.own_source,
+        own_source: recorded
+            .own_source
+            .map(|inner| inner.map(|source| source.redacted())),
     })
 }
 

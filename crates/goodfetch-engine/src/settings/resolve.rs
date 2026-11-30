@@ -395,10 +395,6 @@ impl Resolved {
                 value,
                 Some(own.given()),
             )?;
-            state.effective.weakens = key
-                .setting
-                .weakens
-                .is_some_and(|weakens| weakens(&state.effective.value));
             beneath.settings.insert(name, state.effective);
             beneath.session_keys.insert(name);
         }
@@ -421,48 +417,37 @@ impl Resolved {
             else {
                 continue;
             };
-            if !(by_entry(key.setting) && effective.value.is_object()) {
-                effective.entries.clear();
-                effective.entries_for_model.clear();
-            }
-            if by_entry(key.setting)
-                && let Value::Object(nearer) = value
-            {
-                for entry in nearer.keys() {
-                    effective.entries.insert(entry.clone(), SettingsLayer::Run);
-                    if given.for_model {
-                        effective.entries_for_model.insert(entry.clone());
-                    } else {
-                        effective.entries_for_model.remove(entry);
-                    }
-                }
-            }
-            effective.value = over(key.setting, &effective.value, value);
-            effective.layer = SettingsLayer::Run;
-            effective.origin = given.origin;
-            effective.preset = None;
-            effective.for_model = given.for_model;
-            effective.weakens = key
-                .setting
-                .weakens
-                .is_some_and(|weakens| weakens(&effective.value));
+            let next = over(key.setting, &effective.value, value);
+            apply_effective(
+                effective,
+                key.setting,
+                SettingsLayer::Run,
+                value,
+                next,
+                given,
+            );
             beneath.session_keys.insert(name);
         }
         if let Some(source) = own_source
             && let Some(effective) = beneath.settings.get_mut(SESSION_SOURCE.name)
         {
-            effective.entries.clear();
-            effective.entries_for_model.clear();
-            effective.value = match source {
-                Some(source) => serde_json::to_value(source).unwrap_or(Value::Null),
+            let value = match source {
+                Some(source) => serde_json::to_value(source.redacted())
+                    .expect("invariant: SessionSource serializes to JSON"),
                 None => Value::Null,
             };
-            effective.layer = SettingsLayer::Run;
-            effective.origin = Some(RunOrigin::Argument);
-            effective.preset = None;
-            effective.weakens = SESSION_SOURCE
-                .weakens
-                .is_some_and(|weakens| weakens(&effective.value));
+            let source_given = Given {
+                origin: Some(RunOrigin::Argument),
+                ..given
+            };
+            apply_effective(
+                effective,
+                &SESSION_SOURCE,
+                SettingsLayer::Run,
+                &value,
+                value.clone(),
+                source_given,
+            );
             beneath.session_keys.insert(SESSION_SOURCE.name);
         }
         beneath
@@ -545,7 +530,7 @@ impl Resolved {
             .filter(|(_, effective)| effective.weakens)
             .map(|(key, effective)| WeakenedSetting {
                 key: (*key).to_owned(),
-                value: effective.value.clone(),
+                value: explain_value(key, &effective.value),
                 layer: effective.layer,
                 origin: effective.origin,
                 preset: effective.preset.clone(),
@@ -572,7 +557,7 @@ impl Resolved {
                 key: (*key).to_owned(),
                 products: honouring(effective.product),
                 applied: true,
-                value: effective.value.clone(),
+                value: explain_value(key, &effective.value),
                 layer: effective.layer,
                 origin: effective.origin,
                 preset: effective.preset.clone(),
@@ -592,7 +577,7 @@ impl Resolved {
                         key: (*key).to_owned(),
                         products: honouring(unapplied.product),
                         applied: false,
-                        value: unapplied.value.clone(),
+                        value: explain_value(key, &unapplied.value),
                         layer: unapplied.layer,
                         origin: None,
                         preset: None,
@@ -660,11 +645,22 @@ impl Resolved {
                 });
                 (!overruled).then(|| SettingLimit {
                     key: rule.to.name.to_owned(),
-                    value: to.value.clone(),
+                    value: explain_value(rule.to.name, &to.value),
                     layer: to.layer,
                     origin: to.origin,
                 })
             })
+    }
+}
+
+/// Redacts raw secret material (currently `session.source`'s `cookie_header`
+/// `header`) before exposing a setting's value in `config.explain`,
+/// `yields_to`, or `weakened` (STYLE.md; ADR 0092).
+fn explain_value(key: &str, value: &Value) -> Value {
+    if key == SESSION_SOURCE.name {
+        SessionSource::redact_json_value(value)
+    } else {
+        value.clone()
     }
 }
 
@@ -1346,12 +1342,29 @@ fn take(
             format!("give `{name}` a value within the Recipe's bounds"),
         ));
     }
-    let effective = &mut state.effective;
-    if !(by_entry(key.setting) && effective.value.is_object()) {
+    let next = over(key.setting, &state.effective.value, value);
+    if name == HOOKS.name {
+        check_duplicate_hooks(&next)?;
+    }
+    apply_effective(&mut state.effective, key.setting, layer, value, next, given);
+    Ok(())
+}
+
+/// Applies `value` (producing `next`) from `layer` and `given` onto `effective`,
+/// keeping per-entry provenance, origin, preset, `for_model`, and `weakens` in sync.
+fn apply_effective(
+    effective: &mut Effective,
+    setting: &Setting,
+    layer: SettingsLayer,
+    value: &Value,
+    next: Value,
+    given: Given,
+) {
+    if !(by_entry(setting) && effective.value.is_object()) {
         effective.entries.clear();
         effective.entries_for_model.clear();
     }
-    if by_entry(key.setting)
+    if by_entry(setting)
         && let Value::Object(nearer) = value
     {
         for entry in nearer.keys() {
@@ -1363,16 +1376,14 @@ fn take(
             }
         }
     }
-    let next = over(key.setting, &state.effective.value, value);
-    if name == HOOKS.name {
-        check_duplicate_hooks(&next)?;
-    }
-    state.effective.value = next;
-    state.effective.layer = layer;
-    state.effective.origin = given.origin;
-    state.effective.preset = None;
-    state.effective.for_model = given.for_model;
-    Ok(())
+    effective.value = next;
+    effective.layer = layer;
+    effective.origin = given.origin;
+    effective.preset = None;
+    effective.for_model = given.for_model;
+    effective.weakens = setting
+        .weakens
+        .is_some_and(|weakens| weakens(&effective.value));
 }
 
 /// Refuses a `hooks` list containing two entries with the same `name`

@@ -309,7 +309,7 @@ export class Session extends Handle implements AsyncDisposable {
   }
 
   /**
-   * Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, or a live Run's as it opened when `run_id` names one; and lists the keys only the other Product honours as that Product's.
+   * Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when `run_id` names one, or an open Session's over its Run's and Connection's when `session_id` names one; and lists the keys only the other Product honours as that Product's.
    */
   async explainSettings(keys?: readonly string[]): Promise<types.SettingsExplanation> {
     return this.#host.call("config.explain", defined({ sessionId: this.#host.id, keys: keys === undefined ? undefined : [...keys] }), {});

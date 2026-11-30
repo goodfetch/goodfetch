@@ -409,72 +409,6 @@ async fn session_panicked(params: Value, context: CallContext) -> Result<Value, 
 /// Longer than a browser treated as crashed takes to say so.
 const CRASH_KNOWN_WITHIN: Duration = Duration::from_secs(10);
 
-/// Plays a browser with a window on `pipe`, as [`played_browser_counting`]
-/// does, counting nothing.
-async fn played_browser(pipe: DuplexStream) {
-    played_browser_counting(pipe, &watch::channel(0).0).await;
-}
-
-/// Plays a browser with a window on `pipe`, whose commands and answers
-/// are JSON texts each ended by a NUL: it answers its version, a browser
-/// context's creation, a page's target, its attach, its frame tree, its
-/// worlds and its scripts, and every other command with an empty result,
-/// until the engine asks it to close or lets go of the pipe. Each command
-/// it reads counts on `commands`.
-async fn played_browser_counting(pipe: DuplexStream, commands: &watch::Sender<usize>) {
-    let (reader, mut writer) = tokio::io::split(pipe);
-    let mut reader = BufReader::new(reader);
-    let mut text = Vec::new();
-    while reader.read_until(0, &mut text).await.unwrap() > 0 {
-        if text.last() == Some(&0) {
-            text.pop();
-        }
-        let command: Value = serde_json::from_slice(&text).unwrap();
-        text.clear();
-        commands.send_modify(|read| *read += 1);
-        let method = command["method"].as_str().unwrap();
-        let result = match method {
-            "Browser.getVersion" => json!({
-                "protocolVersion": "1.3",
-                "product": "Scripted/1.0",
-                "revision": "0",
-                "userAgent": "Scripted",
-                "jsVersion": "0",
-            }),
-            "Target.createBrowserContext" => json!({ "browserContextId": "context" }),
-            "Target.createTarget" => json!({ "targetId": "page-target" }),
-            "Target.attachToTarget" => json!({ "sessionId": "page-session" }),
-            "Page.getFrameTree" => json!({ "frameTree": { "frame": {
-                "id": "page-target",
-                "loaderId": "loader",
-                "url": "about:blank",
-                "domainAndRegistry": "",
-                "securityOrigin": "null",
-                "mimeType": "text/html",
-                "secureContextType": "InsecureScheme",
-                "crossOriginIsolatedContextType": "NotIsolated",
-                "gatedAPIFeatures": [],
-            } } }),
-            "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
-            "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script" }),
-            "Page.navigate" => json!({ "frameId": "page-target" }),
-            "Runtime.evaluate" | "Runtime.callFunctionOn" => {
-                json!({ "result": { "type": "undefined" } })
-            }
-            _ => json!({}),
-        };
-        let mut answer = json!({ "id": command["id"], "result": result });
-        if let Some(session) = command.get("sessionId") {
-            answer["sessionId"] = session.clone();
-        }
-        let mut written = serde_json::to_vec(&answer).unwrap();
-        written.push(0);
-        if writer.write_all(&written).await.is_err() || method == "Browser.close" {
-            return;
-        }
-    }
-}
-
 /// `test.browser_panicked`: starts the Run `run_id` with its browsers
 /// shown in a window, reaches it in a Sessions table of its own backed by
 /// [`CertifiedFakeCdp`], and seats its default Session in the Run's first
@@ -754,6 +688,52 @@ fn call_live(env: &TestEnv, method: &str, params: Value) -> Value {
     answer
 }
 
+/// Connects over `dialer`, completes `hello` (with optional Connection
+/// `settings`), sends each call of `sent` in turn, and returns their replies
+/// in the same order.
+async fn send_calls<const N: usize>(
+    dialer: transport::InMemoryDialer,
+    version: &str,
+    hello_settings: Option<&Value>,
+    sent: [(&str, Value); N],
+) -> [Value; N] {
+    let (reader, mut writer) = dialer.connect().await.unwrap().split();
+    let mut lines = BufReader::new(reader).lines();
+    let mut reply = async |id: i64, method: &str, params: Value| {
+        let mut line = serde_json::to_vec(
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        )
+        .unwrap();
+        line.push(b'\n');
+        writer.write_all(&line).await.unwrap();
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == json!(id) {
+                return message;
+            }
+        }
+    };
+    let mut hello_params = json!({
+        "protocol_version": "0.1",
+        "surface": "rust",
+        "needs": "collie",
+        "product_version": version,
+    });
+    if let Some(settings) = hello_settings {
+        hello_params["settings"] = settings.clone();
+    }
+    let hello = reply(0, "hello", hello_params).await;
+    assert_eq!(hello["result"]["product"], "collie");
+    let mut answers = Vec::with_capacity(N);
+    for (id, (method, params)) in (1_i64..).zip(sent) {
+        answers.push(reply(id, method, params).await);
+    }
+    drop(reply);
+    writer.shutdown().await.unwrap();
+    <[Value; N]>::try_from(answers).unwrap()
+}
+
 /// Runs the engine while a Client says `hello`, then makes each call of
 /// `sent` in turn, and answers their replies in the same order.
 fn calls<const N: usize>(env: &TestEnv, sent: [(&str, Value); N]) -> [Value; N] {
@@ -773,50 +753,12 @@ fn calls_on<const N: usize>(env: &TestEnv, sent: [(&str, Value); N], paused: boo
     rt.block_on(async {
         let deps = dependencies(env, paused);
         let (network, dialer) = transport::in_memory();
-        let client = async {
-            let (reader, mut writer) = dialer.connect().await.unwrap().split();
-            let mut lines = BufReader::new(reader).lines();
-            let mut reply = async |id: i64, method: &str, params: Value| {
-                let mut line = serde_json::to_vec(
-                    &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
-                )
-                .unwrap();
-                line.push(b'\n');
-                writer.write_all(&line).await.unwrap();
-                loop {
-                    let line = lines.next_line().await.unwrap().unwrap();
-                    let message: Value = serde_json::from_str(&line).unwrap();
-                    if message["id"] == json!(id) {
-                        return message;
-                    }
-                }
-            };
-            let hello = reply(
-                0,
-                "hello",
-                json!({
-                    "protocol_version": "0.1",
-                    "surface": "rust",
-                    "needs": "collie",
-                    "product_version": "1.4.0",
-                }),
-            )
-            .await;
-            assert_eq!(hello["result"]["product"], "collie");
-            let mut answers = Vec::with_capacity(N);
-            for (id, (method, params)) in (1_i64..).zip(sent) {
-                answers.push(reply(id, method, params).await);
-            }
-            drop(reply);
-            writer.shutdown().await.unwrap();
-            answers
-        };
         let (served, answers) = tokio::join!(
             engine.run_attached(Network::InMemory(network), deps),
-            client
+            send_calls(dialer, "1.4.0", None, sent)
         );
         served.unwrap();
-        <[Value; N]>::try_from(answers).unwrap()
+        answers
     })
 }
 
@@ -1249,7 +1191,7 @@ async fn unsupported_page_check_open(
             &browser,
             &borrowed_source,
             (&STANDARD, &super::SessionEmulation::default()),
-            &bad_regex_own,
+            (&bad_regex_own, None),
             Opener::Default,
             &context,
         )
@@ -1265,7 +1207,7 @@ async fn unsupported_page_check_open(
             &browser,
             &borrowed_source,
             (&STANDARD, &super::SessionEmulation::default()),
-            &valid_glob_own,
+            (&valid_glob_own, None),
             Opener::Default,
             &context,
         )
@@ -1930,100 +1872,79 @@ fn scripted_calls_with_settings<const N: usize>(
     hello_settings: &Value,
     sent: [(&str, Value); N],
 ) -> [Value; N] {
-    let (launcher, mut browsers) = Launcher::scripted(None);
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let identity = Identity {
         product: Product::Collie,
         product_version: version.clone(),
         channel: Channel::CratesIo,
     };
-    let composition = Composition::default()
-        .with(goodfetch_engine::contribution())
-        .with(crate::contribution_with(
-            (Vec::new(), launcher),
-            ProgramPages,
-            Arc::new(crate::blocks::NoBlocks),
-        ));
-    let engine = Engine::new(identity, &composition).unwrap();
-    goodfetch_test_support::runtime().block_on(async {
+    let engine = {
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(crate::contribution_with(
+                (Vec::new(), launcher),
+                ProgramPages,
+                Arc::new(crate::blocks::NoBlocks),
+            ));
+        Engine::new(identity, &composition).unwrap()
+    };
+    let version_text = version.to_string();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+    let answers = rt.block_on(async {
         let (network, dialer) = transport::in_memory();
-        let client = async {
-            let (reader, mut writer) = dialer.connect().await.unwrap().split();
-            let mut lines = BufReader::new(reader).lines();
-            let mut reply = async |id: i64, method: &str, params: Value| {
-                let mut line = serde_json::to_vec(
-                    &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
-                )
-                .unwrap();
-                line.push(b'\n');
-                writer.write_all(&line).await.unwrap();
-                loop {
-                    let line = lines.next_line().await.unwrap().unwrap();
-                    let message: Value = serde_json::from_str(&line).unwrap();
-                    if message["id"] == json!(id) {
-                        return message;
-                    }
-                }
-            };
-            let hello = reply(
-                0,
-                "hello",
-                json!({
-                    "protocol_version": "0.1",
-                    "surface": "rust",
-                    "needs": "collie",
-                    "product_version": version.to_string(),
-                    "settings": hello_settings,
-                }),
-            )
-            .await;
-            assert_eq!(hello["result"]["product"], "collie");
-            let mut answers = Vec::with_capacity(N);
-            for (id, (method, params)) in (1_i64..).zip(sent) {
-                answers.push(reply(id, method, params).await);
-            }
-            drop(reply);
-            writer.shutdown().await.unwrap();
-            answers
+        let served_task = async move {
+            let result = engine
+                .run_attached(Network::InMemory(network), dependencies(env, false))
+                .await;
+            drop(engine);
+            result
         };
-        let played = async {
-            if let Some(pipe) = browsers.next().await {
-                played_browser(pipe).await;
-            }
-        };
-        let (served, answers, ()) = tokio::join!(
-            engine.run_attached(Network::InMemory(network), dependencies(env)),
-            client,
-            played
+        let (served, answers) = tokio::join!(
+            served_task,
+            send_calls(dialer, &version_text, Some(hello_settings), sent),
         );
         served.unwrap();
-        <[Value; N]>::try_from(answers).unwrap()
-    })
+        answers
+    });
+    drop(fake);
+    answers
 }
 
-fn assert_session_explain_result(explained: &Value, state_path: &str) {
+fn find_explained_setting<'a>(explained: &'a Value, key: &str) -> &'a Value {
     let settings = explained["result"]["settings"]
         .as_array()
         .unwrap_or_else(|| panic!("expected settings array: {explained}"));
-    let find = |key: &str| {
-        settings
-            .iter()
-            .find(|s| s["key"] == key)
-            .unwrap_or_else(|| panic!("missing {key} in {explained}"))
-    };
+    settings
+        .iter()
+        .find(|s| s["key"] == key)
+        .unwrap_or_else(|| panic!("missing {key} in {explained}"))
+}
 
-    let color = find("browser.color_scheme");
+fn write_empty_state_file(env: &TestEnv, name: &str) -> String {
+    let state_file = env.home().join(name);
+    std::fs::write(&state_file, r#"{"cookies":[],"origins":[]}"#).unwrap();
+    state_file.to_string_lossy().into_owned()
+}
+
+fn assert_session_explain_result(explained: &Value, state_path: &str) {
+    let color = find_explained_setting(explained, "browser.color_scheme");
     assert_eq!(color["value"], json!("dark"));
     assert_eq!(color["layer"], json!("run"));
     assert_eq!(color["origin"], json!("settings"));
 
-    let headless = find("browser.headless");
+    let headless = find_explained_setting(explained, "browser.headless");
     assert_eq!(headless["value"], json!(false));
     assert_eq!(headless["layer"], json!("operator_policy"));
     assert_eq!(headless["locked_by"], json!("operator_policy"));
     assert!(headless.get("yields_to").is_none());
 
     let expected_source = json!({ "kind": "state_file", "path": state_path });
-    let source = find("session.source");
+    let source = find_explained_setting(explained, "session.source");
     assert_eq!(source["value"], expected_source);
     assert_eq!(source["layer"], json!("run"));
     assert_eq!(source["origin"], json!("argument"));
@@ -2032,7 +1953,7 @@ fn assert_session_explain_result(explained: &Value, state_path: &str) {
         ("browser.locale", "fr-FR"),
         ("browser.timezone_id", "Europe/Paris"),
     ] {
-        let entry = find(key);
+        let entry = find_explained_setting(explained, key);
         assert_eq!(entry["value"], json!(value));
         assert_eq!(entry["layer"], json!("run"));
         assert_eq!(entry["origin"], json!("settings"));
@@ -2048,7 +1969,7 @@ fn assert_session_explain_result(explained: &Value, state_path: &str) {
         );
     }
 
-    let wait = find("timeout.wait");
+    let wait = find_explained_setting(explained, "timeout.wait");
     assert_eq!(wait["value"], json!(3000));
     assert_eq!(wait["layer"], json!("run"));
     assert_eq!(wait["origin"], json!("settings"));
@@ -2057,9 +1978,7 @@ fn assert_session_explain_result(explained: &Value, state_path: &str) {
 /// `config.explain` with `session_id` explains the Session's own settings over
 /// its Run's and Connection's, with value, layer, origin, `locked_by`, and
 /// `yields_to` naming the identity-fixing setting when an inherited
-/// `browser.*` setting yielded to it; rejects `session_id` alongside `run_id`
-/// or `settings`; and raises `closed` once the Session closes (ADR 0083;
-/// issue #3082).
+/// `browser.*` setting yielded to it (ADR 0083).
 /// Covers: story:11-74, operation:config.explain
 #[test]
 fn config_explain_for_a_session_names_its_settings_locks_and_identity_fixing_source() {
@@ -2073,20 +1992,9 @@ fn config_explain_for_a_session_names_its_settings_locks_and_identity_fixing_sou
         "version = \"0.1\"\n\n[lock.browser]\nheadless = false\n",
     )
     .unwrap();
-    let state_file = env.home().join("session-state.json");
-    std::fs::write(&state_file, r#"{"cookies":[],"origins":[]}"#).unwrap();
-    let state_path = state_file.to_string_lossy().into_owned();
+    let state_path = write_empty_state_file(&env, "session-state.json");
 
-    let [
-        started,
-        opened,
-        explained,
-        both_ids,
-        with_settings,
-        closed,
-        after_close,
-        finished,
-    ] = scripted_calls_with_settings(
+    let [started, opened, explained, finished] = scripted_calls_with_settings(
         &env,
         &version,
         &json!({ "timeout": { "wait": 3000 } }),
@@ -2113,22 +2021,6 @@ fn config_explain_for_a_session_names_its_settings_locks_and_identity_fixing_sou
                     "keys": ["browser.color_scheme", "browser.headless", "browser.locale", "browser.timezone_id", "session.source", "timeout.wait"]
                 }),
             ),
-            (
-                "config.explain",
-                json!({ "run_id": "session-explain", "session_id": "session-explain.session-1" }),
-            ),
-            (
-                "config.explain",
-                json!({ "session_id": "session-explain.session-1", "settings": { "browser": { "color_scheme": "light" } } }),
-            ),
-            (
-                "session.close",
-                json!({ "session_id": "session-explain.session-1" }),
-            ),
-            (
-                "config.explain",
-                json!({ "session_id": "session-explain.session-1" }),
-            ),
             ("run.finish", json!({ "run_id": "session-explain" })),
         ],
     );
@@ -2140,17 +2032,355 @@ fn config_explain_for_a_session_names_its_settings_locks_and_identity_fixing_sou
         "{opened}"
     );
     assert_session_explain_result(&explained, &state_path);
-    assert_eq!(both_ids["error"]["code"], json!(-32602), "{both_ids}");
-    assert_eq!(
-        with_settings["error"]["code"],
-        json!(-32602),
-        "{with_settings}"
+    assert!(finished["result"].is_object(), "{finished}");
+}
+
+/// `config.explain` rejects `session_id` alongside `run_id` or `settings`
+/// with `invalid_params` (ADR 0083).
+/// Covers: story:11-74, operation:config.explain
+#[rstest::rstest]
+#[case::with_run_id(json!({ "run_id": "session-explain-invalid", "session_id": "session-explain-invalid.session-1" }))]
+#[case::with_settings(json!({ "session_id": "session-explain-invalid.session-1", "settings": { "browser": { "color_scheme": "light" } } }))]
+fn config_explain_rejects_session_id_with_incompatible_params(#[case] params: Value) {
+    let env = TestEnv::new();
+    let version = ProductVersion::parse("1.4.0").unwrap();
+
+    let [started, opened, rejected, finished] = scripted_calls_with_settings(
+        &env,
+        &version,
+        &json!({ "browser": { "headless": false } }),
+        [
+            ("run.start", json!({ "run_id": "session-explain-invalid" })),
+            (
+                "run.new_session",
+                json!({ "run_id": "session-explain-invalid" }),
+            ),
+            ("config.explain", params),
+            ("run.finish", json!({ "run_id": "session-explain-invalid" })),
+        ],
     );
+
+    assert!(started["result"].is_object(), "{started}");
+    assert_eq!(
+        opened["result"]["session_id"],
+        json!("session-explain-invalid.session-1"),
+        "{opened}"
+    );
+    assert_eq!(rejected["error"]["code"], json!(-32602), "{rejected}");
+    assert!(finished["result"].is_object(), "{finished}");
+}
+
+/// `config.explain` for a closed Session fails with `closed` (ADR 0083).
+/// Covers: story:11-74, operation:config.explain
+#[test]
+fn config_explain_for_a_closed_session_fails_with_closed() {
+    let env = TestEnv::new();
+    let version = ProductVersion::parse("1.4.0").unwrap();
+
+    let [started, opened, closed, after_close, finished] = scripted_calls_with_settings(
+        &env,
+        &version,
+        &json!({ "browser": { "headless": false } }),
+        [
+            ("run.start", json!({ "run_id": "session-explain-closed" })),
+            (
+                "run.new_session",
+                json!({ "run_id": "session-explain-closed" }),
+            ),
+            (
+                "session.close",
+                json!({ "session_id": "session-explain-closed.session-1" }),
+            ),
+            (
+                "config.explain",
+                json!({ "session_id": "session-explain-closed.session-1" }),
+            ),
+            ("run.finish", json!({ "run_id": "session-explain-closed" })),
+        ],
+    );
+
+    assert!(started["result"].is_object(), "{started}");
+    assert!(opened["result"].is_object(), "{opened}");
     assert!(closed["result"].is_object(), "{closed}");
     assert_eq!(
         after_close["error"]["data"]["code"],
         json!("closed"),
         "{after_close}"
+    );
+    assert!(finished["result"].is_object(), "{finished}");
+}
+
+const SESSION_COOKIE_CANARY: &str = "goodfetch-test-session-cookie-canary";
+
+/// `config.explain` for a Session opened from a `cookie_header` source never
+/// exposes the raw cookie header in `session.source` or `yields_to`
+/// (STYLE.md; ADR 0092).
+/// Covers: story:11-74, operation:config.explain
+#[test]
+fn config_explain_for_a_cookie_header_session_never_exposes_raw_header() {
+    let env = TestEnv::new();
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let raw_header = format!("sid={SESSION_COOKIE_CANARY}");
+
+    let [started, opened, explained, finished] = scripted_calls_with_settings(
+        &env,
+        &version,
+        &json!({ "browser": { "headless": false } }),
+        [
+            (
+                "run.start",
+                json!({
+                    "run_id": "session-explain-cookie",
+                    "settings": { "browser": { "locale": "fr-FR", "timezone_id": "Europe/Paris" } }
+                }),
+            ),
+            (
+                "run.new_session",
+                json!({
+                    "run_id": "session-explain-cookie",
+                    "source": {
+                        "kind": "cookie_header",
+                        "header": raw_header,
+                        "domain": "example.com"
+                    }
+                }),
+            ),
+            (
+                "config.explain",
+                json!({
+                    "session_id": "session-explain-cookie.session-1",
+                    "keys": ["browser.locale", "browser.timezone_id", "session.source"]
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "session-explain-cookie" })),
+        ],
+    );
+
+    assert!(started["result"].is_object(), "{started}");
+    assert!(opened["result"].is_object(), "{opened}");
+    let body = explained.to_string();
+    assert!(!body.contains(SESSION_COOKIE_CANARY), "{body}");
+    let expected = json!({
+        "kind": "cookie_header",
+        "header": "[REDACTED]",
+        "domain": "example.com"
+    });
+    assert_eq!(
+        find_explained_setting(&explained, "session.source")["value"],
+        expected
+    );
+    assert_eq!(
+        find_explained_setting(&explained, "browser.locale")["yields_to"]["value"],
+        expected
+    );
+    assert!(finished["result"].is_object(), "{finished}");
+}
+
+/// A Session opened with its own `source` keeps that source and its
+/// `yields_to` in `config.explain` after `run.resume` (ADR 0083).
+/// Covers: story:11-74, operation:config.explain
+#[test]
+fn resumed_session_retains_own_source_in_config_explain() {
+    let env = TestEnv::new();
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let state_path = write_empty_state_file(&env, "resume-own-source.json");
+    let windowed = json!({ "browser": { "headless": false } });
+
+    let run_settings = json!({ "browser": { "locale": "fr-FR" } });
+
+    let [started, opened, aborted] = scripted_calls_with_settings(
+        &env,
+        &version,
+        &windowed,
+        [
+            (
+                "run.start",
+                json!({ "run_id": "resume-own", "settings": run_settings }),
+            ),
+            (
+                "run.new_session",
+                json!({
+                    "run_id": "resume-own",
+                    "source": { "kind": "state_file", "path": state_path }
+                }),
+            ),
+            ("run.abort", json!({ "run_id": "resume-own" })),
+        ],
+    );
+    assert!(started["result"].is_object(), "{started}");
+    assert!(opened["result"].is_object(), "{opened}");
+    assert!(aborted["result"].is_object(), "{aborted}");
+
+    let [resumed, explained, finished] = scripted_calls_with_settings(
+        &env,
+        &version,
+        &windowed,
+        [
+            (
+                "run.resume",
+                json!({ "run_id": "resume-own", "settings": run_settings }),
+            ),
+            (
+                "config.explain",
+                json!({
+                    "session_id": "resume-own.session-1",
+                    "keys": ["browser.locale", "session.source"]
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "resume-own" })),
+        ],
+    );
+    assert!(resumed["result"].is_object(), "{resumed}");
+    let expected = json!({ "kind": "state_file", "path": state_path });
+    let source = find_explained_setting(&explained, "session.source");
+    assert_eq!(source["value"], expected);
+    assert_eq!(source["origin"], json!("argument"));
+    assert_eq!(
+        find_explained_setting(&explained, "browser.locale")["yields_to"],
+        json!({
+            "key": "session.source",
+            "value": expected,
+            "layer": "run",
+            "origin": "argument"
+        })
+    );
+    assert!(finished["result"].is_object(), "{finished}");
+}
+
+/// A Session opened with explicit `source: null` over a Run's `session.source`
+/// keeps clearing that inherited source across `run.resume` (ADR 0083).
+/// Covers: story:11-74, operation:config.explain
+#[test]
+fn resumed_session_retains_cleared_null_source_over_run_source() {
+    let env = TestEnv::new();
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let run_state_path = write_empty_state_file(&env, "resume-run-source.json");
+    let windowed = json!({ "browser": { "headless": false } });
+
+    let run_settings = json!({
+        "browser": { "locale": "fr-FR" },
+        "session": { "source": { "kind": "state_file", "path": run_state_path } }
+    });
+
+    let [started, opened, aborted] = scripted_calls_with_settings(
+        &env,
+        &version,
+        &windowed,
+        [
+            (
+                "run.start",
+                json!({ "run_id": "resume-null", "settings": run_settings }),
+            ),
+            (
+                "run.new_session",
+                json!({
+                    "run_id": "resume-null",
+                    "source": null
+                }),
+            ),
+            ("run.abort", json!({ "run_id": "resume-null" })),
+        ],
+    );
+    assert!(started["result"].is_object(), "{started}");
+    assert!(opened["result"].is_object(), "{opened}");
+    assert!(aborted["result"].is_object(), "{aborted}");
+
+    let [resumed, explained, finished] = scripted_calls_with_settings(
+        &env,
+        &version,
+        &windowed,
+        [
+            (
+                "run.resume",
+                json!({ "run_id": "resume-null", "settings": run_settings }),
+            ),
+            (
+                "config.explain",
+                json!({
+                    "session_id": "resume-null.session-1",
+                    "keys": ["browser.locale", "session.source"]
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "resume-null" })),
+        ],
+    );
+    assert!(resumed["result"].is_object(), "{resumed}");
+    let source = find_explained_setting(&explained, "session.source");
+    assert_eq!(source["value"], Value::Null);
+    assert_eq!(source["origin"], json!("argument"));
+    assert!(
+        find_explained_setting(&explained, "browser.locale")
+            .get("yields_to")
+            .is_none(),
+        "{explained}"
+    );
+    assert!(finished["result"].is_object(), "{finished}");
+}
+
+/// A Session opened without `source` still inherits its Run's `session.source`
+/// across `run.resume` (ADR 0083).
+/// Covers: story:11-74, operation:config.explain
+#[test]
+fn resumed_session_keeps_inheriting_run_source_when_own_source_omitted() {
+    let env = TestEnv::new();
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let run_state_path = write_empty_state_file(&env, "resume-inherited-source.json");
+    let windowed = json!({ "browser": { "headless": false } });
+
+    let run_settings = json!({
+        "browser": { "locale": "fr-FR" },
+        "session": { "source": { "kind": "state_file", "path": run_state_path } }
+    });
+
+    let [started, opened, aborted] = scripted_calls_with_settings(
+        &env,
+        &version,
+        &windowed,
+        [
+            (
+                "run.start",
+                json!({ "run_id": "resume-inherit", "settings": run_settings }),
+            ),
+            ("run.new_session", json!({ "run_id": "resume-inherit" })),
+            ("run.abort", json!({ "run_id": "resume-inherit" })),
+        ],
+    );
+    assert!(started["result"].is_object(), "{started}");
+    assert!(opened["result"].is_object(), "{opened}");
+    assert!(aborted["result"].is_object(), "{aborted}");
+
+    let [resumed, explained, finished] = scripted_calls_with_settings(
+        &env,
+        &version,
+        &windowed,
+        [
+            (
+                "run.resume",
+                json!({ "run_id": "resume-inherit", "settings": run_settings }),
+            ),
+            (
+                "config.explain",
+                json!({
+                    "session_id": "resume-inherit.session-1",
+                    "keys": ["browser.locale", "session.source"]
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "resume-inherit" })),
+        ],
+    );
+    assert!(resumed["result"].is_object(), "{resumed}");
+    let expected = json!({ "kind": "state_file", "path": run_state_path });
+    let source = find_explained_setting(&explained, "session.source");
+    assert_eq!(source["value"], expected);
+    assert_eq!(source["origin"], json!("settings"));
+    assert_eq!(
+        find_explained_setting(&explained, "browser.locale")["yields_to"],
+        json!({
+            "key": "session.source",
+            "value": expected,
+            "layer": "run",
+            "origin": "settings"
+        })
     );
     assert!(finished["result"].is_object(), "{finished}");
 }

@@ -921,12 +921,13 @@ class AsyncRun(AsyncRunMembers):
     ) -> SettingsExplanation:
         """What the Run runs with (ADR 0083), as `config explain` shows it.
 
-        Shows each setting's effective value, the layer that set it and the layer
-        that locked it, from the built-in defaults, the Operator policy, user
-        configuration, the project configuration given and the run layer: the
-        Connection's own settings with the run values given over them, or a live
-        Run's as it opened when `run_id` names one; and lists the keys only the
-        other Product honours as that Product's.
+        Shows each setting's effective value, the layer that set it and the
+        layer that locked it, from the built-in defaults, the Operator policy,
+        user configuration, the project configuration given and the run layer:
+        the Connection's own settings with the run values given over them, a
+        live Run's as it opened when `run_id` names one, or an open Session's
+        over its Run's and Connection's when `session_id` names one; and lists
+        the keys only the other Product honours as that Product's.
 
         It names this Run's ID, so it explains each setting under `keys`, each
         a key or a prefix of keys such as `timeout`, every one when left out,
@@ -1206,12 +1207,13 @@ class Run(RunMembers):
     ) -> SettingsExplanation:
         """What the Run runs with, as `AsyncRun.explain_settings` says.
 
-        Shows each setting's effective value, the layer that set it and the layer
-        that locked it, from the built-in defaults, the Operator policy, user
-        configuration, the project configuration given and the run layer: the
-        Connection's own settings with the run values given over them, or a live
-        Run's as it opened when `run_id` names one; and lists the keys only the
-        other Product honours as that Product's.
+        Shows each setting's effective value, the layer that set it and the
+        layer that locked it, from the built-in defaults, the Operator policy,
+        user configuration, the project configuration given and the run layer:
+        the Connection's own settings with the run values given over them, a
+        live Run's as it opened when `run_id` names one, or an open Session's
+        over its Run's and Connection's when `session_id` names one; and lists
+        the keys only the other Product honours as that Product's.
         """
         params = explain_params(keys, run_id=self.id)
         return result_of(SettingsExplanation, self._host.call("config.explain", params))

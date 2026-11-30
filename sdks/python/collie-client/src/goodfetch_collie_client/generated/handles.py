@@ -267,7 +267,7 @@ class AsyncSession(AsyncHandle):
         return result_of(models.IdentitySaved, await self._host.call("session.save_identity", models.SaveIdentityParams(session_id=self._host.id, name=name))).name
 
     async def explain_settings(self, keys: Iterable[str] | None = None) -> models.SettingsExplanation:
-        """Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, or a live Run's as it opened when `run_id` names one; and lists the keys only the other Product honours as that Product's."""
+        """Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when `run_id` names one, or an open Session's over its Run's and Connection's when `session_id` names one; and lists the keys only the other Product honours as that Product's."""
         params = models.ConfigExplainParams(session_id=self._host.id.root)
         if keys is not None:
             params.keys = list(keys)
@@ -1250,7 +1250,7 @@ class Session(Handle):
         return result_of(models.IdentitySaved, self._host.call("session.save_identity", models.SaveIdentityParams(session_id=self._host.id, name=name))).name
 
     def explain_settings(self, keys: Iterable[str] | None = None) -> models.SettingsExplanation:
-        """Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, or a live Run's as it opened when `run_id` names one; and lists the keys only the other Product honours as that Product's."""
+        """Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when `run_id` names one, or an open Session's over its Run's and Connection's when `session_id` names one; and lists the keys only the other Product honours as that Product's."""
         params = models.ConfigExplainParams(session_id=self._host.id.root)
         if keys is not None:
             params.keys = list(keys)

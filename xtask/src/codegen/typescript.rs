@@ -916,9 +916,8 @@ fn handles_imports(handles: &[Handle<'_>], operation_types: &str, events: &str) 
     ))
 }
 
-/// `read`, a sync method that answers its value of the answer that opened
-/// its handle, `opened`, which the handle holds: it sends nothing (issue
-/// 2798).
+/// `explainSettings`, an async method that calls `config.explain` for this
+/// handle's ID (`session_id` on `Session`, ADR 0083).
 fn explain_member(operation: &super::layer::Operation, id: &handles::HandleId) -> String {
     let id_field = camel(&id.param);
     let result = &operation.result.0;
@@ -935,6 +934,9 @@ fn explain_member(operation: &super::layer::Operation, id: &handles::HandleId) -
     )
 }
 
+/// `read`, a sync method that answers its value of the answer that opened
+/// its handle, `opened`, which the handle holds: it sends nothing (issue
+/// 2798).
 fn read_member(read: &handles::Read<'_>, opened: &str) -> String {
     let operation = read.operation;
     let property = camel(&read.property);

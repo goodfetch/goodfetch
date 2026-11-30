@@ -1476,12 +1476,12 @@ fn session_explain_overlays_own_settings_and_source_with_locks_and_yielding() {
     );
 }
 
-/// Covers: story:11-74, setting:session.source, setting:browser.headless, setting:browser.viewport, setting:browser.locale, setting:stealth.human_input, setting:stealth.fingerprint_method
+/// Covers: story:11-74, setting:session.source, setting:browser.headless, setting:browser.viewport, setting:browser.locale, setting:stealth.human_input
 #[test]
-fn session_explain_handles_borrowed_stealth_overrule_and_cleared_source() {
+fn session_explain_marks_inherited_browser_settings_yielding_to_borrowed_source() {
     use goodfetch_protocol::settings::session_source::SessionSource;
 
-    let layers = Layers {
+    let run = resolved(&Layers {
         operator_policy: policy(
             json!({}),
             json!({ "browser": { "headless": true } }),
@@ -1503,25 +1503,24 @@ fn session_explain_handles_borrowed_stealth_overrule_and_cleared_source() {
         )
         .from_origin(RunOrigin::Settings),
         ..Layers::default()
-    };
-    let run = resolved(&layers);
-
-    // 1. Session with a borrowed cdp_url source: inherited headless, viewport,
-    //    locale, and stealth.human_input all yield to session.source.
+    });
     let cdp: SessionSource =
         serde_json::from_value(json!({ "kind": "cdp_url", "url": "http://127.0.0.1:9222" }))
             .unwrap();
-    let borrowed = run.for_session(&Values::default(), Some(&Some(cdp)));
-    let borrowed_explained = borrowed.explain(
-        &[
-            "browser.headless".to_owned(),
-            "browser.viewport".to_owned(),
-            "browser.locale".to_owned(),
-            "stealth.human_input".to_owned(),
-        ],
-        Vec::new(),
-    );
-    for setting in &borrowed_explained.settings {
+
+    let explained = run
+        .for_session(&Values::default(), Some(&Some(cdp)))
+        .explain(
+            &[
+                "browser.headless".to_owned(),
+                "browser.viewport".to_owned(),
+                "browser.locale".to_owned(),
+                "stealth.human_input".to_owned(),
+            ],
+            Vec::new(),
+        );
+
+    for setting in &explained.settings {
         let yields = setting
             .yields_to
             .as_ref()
@@ -1530,23 +1529,40 @@ fn session_explain_handles_borrowed_stealth_overrule_and_cleared_source() {
         assert_eq!(yields.layer, SettingsLayer::Run);
         assert_eq!(yields.origin, Some(RunOrigin::Argument));
     }
+}
 
-    // 3. Session setting stealth.fingerprint_method: "basic" over the Run's
-    //    browser.access_mode: "standard" overrules the access mode so
-    //    stealth.human_input no longer yields.
-    let stealth_own = values(
+/// Covers: story:11-74, setting:browser.access_mode, setting:stealth.human_input, setting:stealth.fingerprint_method
+#[test]
+fn session_explain_lets_session_fingerprint_method_overrule_run_access_mode() {
+    let run = resolved(&Layers {
+        user_configuration: values(
+            SettingsLayer::UserConfiguration,
+            json!({ "stealth": { "human_input": true } }),
+        ),
+        run: values(
+            SettingsLayer::Run,
+            json!({ "browser": { "access_mode": "standard" } }),
+        )
+        .from_origin(RunOrigin::Settings),
+        ..Layers::default()
+    });
+    let own = values(
         SettingsLayer::Run,
         json!({ "stealth": { "fingerprint_method": "basic" } }),
     )
     .from_origin(RunOrigin::Settings);
-    let stealth_session = run.for_session(&stealth_own, None);
-    let stealth_explained =
-        stealth_session.explain(&["stealth.human_input".to_owned()], Vec::new());
-    assert_eq!(stealth_explained.settings[0].yields_to, None);
 
-    // 4. Session passing source: null clears an inherited Run session.source
-    //    so browser.locale no longer yields.
-    let run_with_source = resolved(&Layers {
+    let explained = run
+        .for_session(&own, None)
+        .explain(&["stealth.human_input".to_owned()], Vec::new());
+
+    assert_eq!(explained.settings[0].yields_to, None);
+}
+
+/// Covers: story:11-74, setting:session.source, setting:browser.locale
+#[test]
+fn session_explain_clears_inherited_run_source_when_session_passes_null() {
+    let run = resolved(&Layers {
         run: values(
             SettingsLayer::Run,
             json!({
@@ -1557,25 +1573,178 @@ fn session_explain_handles_borrowed_stealth_overrule_and_cleared_source() {
         .from_origin(RunOrigin::Settings),
         ..Layers::default()
     });
-    let cleared = run_with_source.for_session(&Values::default(), Some(&None));
-    let cleared_explained = cleared.explain(
+
+    let explained = run.for_session(&Values::default(), Some(&None)).explain(
         &["browser.locale".to_owned(), "session.source".to_owned()],
         Vec::new(),
     );
-    let cleared_locale = cleared_explained
+
+    let locale = explained
         .settings
         .iter()
         .find(|s| s.key == "browser.locale")
         .unwrap();
-    assert_eq!(cleared_locale.yields_to, None);
-    let cleared_source = cleared_explained
+    assert_eq!(locale.yields_to, None);
+    let source = explained
         .settings
         .iter()
         .find(|s| s.key == "session.source")
         .unwrap();
-    assert_eq!(cleared_source.value, Value::Null);
-    assert_eq!(cleared_source.layer, SettingsLayer::Run);
-    assert_eq!(cleared_source.origin, Some(RunOrigin::Argument));
+    assert_eq!(source.value, Value::Null);
+    assert_eq!(source.layer, SettingsLayer::Run);
+    assert_eq!(source.origin, Some(RunOrigin::Argument));
+}
+
+const COOKIE_HEADER_CANARY: &str = "goodfetch-test-cookie-header-canary";
+
+/// Covers: story:11-74, setting:session.source, setting:browser.locale, setting:browser.timezone_id
+#[test]
+fn session_explain_redacts_cookie_header_in_source_and_yields_to() {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let run = resolved(&Layers {
+        run: values(
+            SettingsLayer::Run,
+            json!({
+                "browser": {
+                    "locale": "fr-FR",
+                    "timezone_id": "Europe/Paris",
+                },
+            }),
+        )
+        .from_origin(RunOrigin::Settings),
+        ..Layers::default()
+    });
+    let cookie_source = SessionSource::CookieHeader {
+        header: format!("sid={COOKIE_HEADER_CANARY}"),
+        domain: "example.com".to_owned(),
+    };
+
+    let explained = run
+        .for_session(&Values::default(), Some(&Some(cookie_source)))
+        .explain(
+            &[
+                "browser.locale".to_owned(),
+                "browser.timezone_id".to_owned(),
+                "session.source".to_owned(),
+            ],
+            Vec::new(),
+        );
+
+    let serialized = serde_json::to_string(&explained).unwrap();
+    assert!(!serialized.contains(COOKIE_HEADER_CANARY), "{serialized}");
+    let expected = json!({
+        "kind": "cookie_header",
+        "header": "[REDACTED]",
+        "domain": "example.com",
+    });
+    let by_key = |key: &str| {
+        explained
+            .settings
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by_key("session.source").value, expected);
+    for key in ["browser.locale", "browser.timezone_id"] {
+        let yields = by_key(key).yields_to.expect("must yield to cookie_header");
+        assert_eq!(yields.key, "session.source");
+        assert_eq!(yields.value, expected);
+    }
+}
+
+/// Covers: setting:session.source, setting:browser.locale, setting:browser.timezone_id
+#[test]
+fn run_explain_redacts_cookie_header_in_source_and_yields_to() {
+    let header = format!("sid={COOKIE_HEADER_CANARY}");
+    let run = resolved(&Layers {
+        run: values(
+            SettingsLayer::Run,
+            json!({
+                "browser": {
+                    "locale": "fr-FR",
+                    "timezone_id": "Europe/Paris",
+                },
+                "session": {
+                    "source": {
+                        "kind": "cookie_header",
+                        "header": header,
+                        "domain": "example.com",
+                    },
+                },
+            }),
+        )
+        .from_origin(RunOrigin::Settings),
+        ..Layers::default()
+    });
+
+    let explained = run.explain(
+        &[
+            "browser.locale".to_owned(),
+            "browser.timezone_id".to_owned(),
+            "session.source".to_owned(),
+        ],
+        Vec::new(),
+    );
+
+    let serialized = serde_json::to_string(&explained).unwrap();
+    assert!(!serialized.contains(COOKIE_HEADER_CANARY), "{serialized}");
+    let expected = json!({
+        "kind": "cookie_header",
+        "header": "[REDACTED]",
+        "domain": "example.com",
+    });
+    let by_key = |key: &str| {
+        explained
+            .settings
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by_key("session.source").value, expected);
+    for key in ["browser.locale", "browser.timezone_id"] {
+        let yields = by_key(key).yields_to.expect("must yield to cookie_header");
+        assert_eq!(yields.key, "session.source");
+        assert_eq!(yields.value, expected);
+    }
+}
+
+#[rstest]
+#[case::non_model_session_clears_model_run_flag(true, false)]
+#[case::model_session_sets_for_model_over_non_model_run(false, true)]
+fn session_for_session_keeps_source_for_model_in_sync(
+    #[case] run_for_model: bool,
+    #[case] session_for_model: bool,
+) {
+    use goodfetch_protocol::settings::SESSION_SOURCE;
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let mut run_values = values(
+        SettingsLayer::Run,
+        json!({ "session": { "source": { "kind": "saved_identity", "name": "run-id" } } }),
+    )
+    .from_origin(RunOrigin::Settings);
+    if run_for_model {
+        run_values = run_values.from_model();
+    }
+    let run = resolved(&Layers {
+        run: run_values,
+        ..Layers::default()
+    });
+    let mut own = Values::default();
+    if session_for_model {
+        own = own.from_model();
+    }
+    let own_source = SessionSource::SavedIdentity {
+        name: "session-id".to_owned(),
+    };
+
+    let session = run.for_session(&own, Some(&Some(own_source)));
+
+    let effective = session.effective(&SESSION_SOURCE).unwrap();
+    assert_eq!(effective.for_model, session_for_model);
 }
 
 /// Covers: story:3-88, setting:crawl.handler.concurrency

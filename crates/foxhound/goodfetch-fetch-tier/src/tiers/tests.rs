@@ -244,3 +244,94 @@ async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept
             .is_some_and(|ua| ua.contains("Chrome/141."))
     );
 }
+
+/// `BrowserChain` tracks the post-redirect method and body for `final_hop`
+/// (302 turns POST into bodiless GET; 307 keeps POST and body; refresh turns
+/// into bodiless GET) and keeps staged hops out of `redirects()` until
+/// committed on admission or `Duplicate` (ADR 0118, ADR 0120; issue 1604).
+///
+/// Covers: story:5-124, story:5-125
+#[test]
+fn browser_chain_tracks_post_redirect_method_body_and_commits_hops_only_on_admission() {
+    use bytes::Bytes;
+    use goodfetch_protocol::foxhound::frontier::HttpMethod;
+    use url::Url;
+
+    use crate::chain::Redirected;
+    use crate::gate::BrowserChain;
+
+    let chain = BrowserChain::default();
+    let post = HttpMethod::parse("POST").unwrap();
+    let body = Bytes::from_static(b"q=1");
+
+    // 1. POST -> 302 -> GET drops body and updates final_hop method to GET.
+    chain.start("https://site.test/start", &post, Some(body.clone()));
+    chain.stage_hop(
+        Redirected {
+            from: Url::parse("https://site.test/start").unwrap(),
+            to: Url::parse("https://site.test/target").unwrap(),
+            method: http::Method::POST,
+            body: Some(body.clone()),
+        },
+        http::Method::GET,
+        None,
+    );
+    // Staged hop is not visible in `redirects()` until admitted/committed.
+    assert!(chain.redirects().is_empty());
+    let pending = chain.take_pending().expect("staged hop present");
+    chain.commit_pending(pending);
+    assert_eq!(chain.redirects().len(), 1);
+    let final_302 = chain
+        .final_hop("req-1", "https://site.test/target")
+        .expect("valid URL");
+    assert_eq!(final_302.method.as_str(), "GET");
+    assert_eq!(final_302.body, None);
+
+    // 2. Discarding a staged hop (e.g., OutOfScope / RobotsTxt / Retry-After)
+    // leaves `redirects()` unchanged and preserves the prior method/body.
+    chain.stage_hop(
+        Redirected {
+            from: Url::parse("https://site.test/target").unwrap(),
+            to: Url::parse("https://other.test/blocked").unwrap(),
+            method: http::Method::GET,
+            body: None,
+        },
+        http::Method::GET,
+        None,
+    );
+    drop(chain.take_pending());
+    assert_eq!(chain.redirects().len(), 1);
+
+    // 3. POST -> 307 -> POST preserves method and body in `final_hop`.
+    chain.start("https://site.test/start", &post, Some(body.clone()));
+    chain.stage_hop(
+        Redirected {
+            from: Url::parse("https://site.test/start").unwrap(),
+            to: Url::parse("https://site.test/kept").unwrap(),
+            method: http::Method::POST,
+            body: Some(body.clone()),
+        },
+        http::Method::POST,
+        Some(body.clone()),
+    );
+    let pending = chain.take_pending().expect("staged 307 hop");
+    chain.commit_pending(pending);
+    let final_307 = chain
+        .final_hop("req-2", "https://site.test/kept")
+        .expect("valid URL");
+    assert_eq!(final_307.method.as_str(), "POST");
+    assert_eq!(final_307.body, Some(body));
+
+    // 4. Refresh stub transitions to bodiless GET upon admission.
+    chain.stage_refresh(
+        Url::parse("https://site.test/kept").unwrap(),
+        Url::parse("https://site.test/refreshed").unwrap(),
+    );
+    let pending = chain.take_pending().expect("staged refresh hop");
+    chain.commit_pending(pending);
+    let final_refresh = chain
+        .final_hop("req-2", "https://site.test/refreshed")
+        .expect("valid URL");
+    assert_eq!(final_refresh.method.as_str(), "GET");
+    assert_eq!(final_refresh.body, None);
+}

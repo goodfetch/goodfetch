@@ -401,3 +401,89 @@ fn browser_tier_follows_refresh_stubs_within_max_delay_at_once(
         );
     }
 }
+
+/// A `POST` that 302-redirects to `GET /target` records `(GET, /target)` via
+/// `HopChecks::reached`, so a subsequent `GET /target` is skipped as
+/// `duplicate` (matching the `http` tier, ADR 0118 and ADR 0120).
+///
+/// Covers: story:5-124
+#[test]
+fn browser_post_302_records_get_key_so_following_get_is_duplicate() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let post_seed = json!({
+        "url": proving_ground.url(HOST, "/redirect/302"),
+        "label": "page",
+        "method": "POST",
+        "headers": { "content-type": "application/x-www-form-urlencoded" },
+        "body": "cT0x",
+    });
+    let get_target = proving_ground.url(HOST, "/target");
+
+    let mut engine = engine(&env);
+    let mut handled = Vec::new();
+    crawl_declaring(
+        &mut engine,
+        "browser-post-302-dedup",
+        &[post_seed],
+        &json!({ "page": {} }),
+        &browser_settings(&proving_ground, &json!({})),
+        &mut |inside: &mut Inside<'_>, handle: &Value| {
+            let final_url = handle["response"]["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            handled.push(final_url);
+            // Enqueue `GET /target` after the POST->302->GET reached it: the
+            // Frontier must already hold `(GET, /target, None)` as visited.
+            let enqueued = inside.enqueue(handle, &get_target, "page", None);
+            assert_eq!(
+                enqueued["kind"],
+                json!("not_added"),
+                "GET /target must be deduplicated against POST->302->GET reached key: {enqueued}"
+            );
+            assert_eq!(
+                enqueued["reason"],
+                json!("duplicate"),
+                "GET /target must be deduplicated against POST->302->GET reached key: {enqueued}"
+            );
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert!(engine.finished());
+    assert_eq!(handled.len(), 1, "{handled:?}");
+    assert!(handled[0].ends_with("/target"), "{handled:?}");
+}
+
+/// On the browser tier, a response whose `Content-Type` is refused by
+/// `crawl.content_types` ends `skipped` (`content_type`) without following its
+/// `Refresh` response header, matching the `http` tier (ADRs 0118 and 0119).
+///
+/// Covers: story:5-125, setting:crawl.content_types
+#[test]
+fn browser_refuses_disallowed_content_type_before_following_refresh_header() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let seed = json!({
+        "url": proving_ground.url(HOST, "/refresh/header"),
+        "label": "page",
+    });
+
+    let (outcomes, handled) = run_browser_crawl(
+        &proving_ground,
+        &env,
+        "browser-refresh-refused-type",
+        &[seed],
+        &json!({ "crawl": { "content_types": ["application/json"] } }),
+    );
+
+    assert!(handled.is_empty(), "{handled:?}");
+    let outcome = &outcomes["/refresh/header"];
+    assert_eq!(outcome["kind"], json!("skipped"), "{outcome}");
+    assert_eq!(outcome["reason"], json!("content_type"), "{outcome}");
+    assert_eq!(
+        requests_at(&proving_ground, HOST, "/target"),
+        vec![],
+        "Refresh header must not be followed when Content-Type is refused"
+    );
+}

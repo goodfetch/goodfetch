@@ -97,13 +97,13 @@ impl BrowserReader {
         if !chain::follows(refresh, following.refresh_max_delay, url) {
             return None;
         }
-        match self.hand_over.browser_chain.push_or_limit(
-            url.clone(),
-            refresh.url.clone(),
-            http::Method::GET,
-            following.max,
-        ) {
-            Ok(()) => Some(Reading::Redirect(refresh.url.to_string())),
+        match self.hand_over.browser_chain.check_limit(url, following.max) {
+            Ok(()) => {
+                self.hand_over
+                    .browser_chain
+                    .stage_refresh(url.clone(), refresh.url.clone());
+                Some(Reading::Redirect(refresh.url.to_string()))
+            }
             Err(error) => {
                 let message = error.message().to_owned();
                 self.hand_over.browser_stop.record(Stop::failed(error));
@@ -122,28 +122,17 @@ impl DocumentReader for BrowserReader {
         let parsed_url = Url::parse(document.url).ok();
         let refresh_allowed =
             document.own && following.refresh && !following.handled.contains(&document.status);
-        if refresh_allowed
-            && body.is_none()
-            && let Some(url) = &parsed_url
-            && let Some(refresh) = document
-                .headers
-                .iter()
-                .filter(|(name, _)| name == "refresh")
-                .find_map(|(_, value)| refresh::parse(value, url))
-            && let Some(action) = self.follow_refresh(url, &refresh)
-        {
-            return action;
-        }
         let header = document
             .headers
             .iter()
             .find(|(name, _)| name == "content-type")
             .map(|(_, value)| value.as_str());
+        let declared_type = declared(header);
         let path = parsed_url
             .as_ref()
             .map(|url| url.path().to_owned())
             .unwrap_or_default();
-        let (essence, charset) = match (declared(header), body) {
+        let (essence, charset) = match (declared_type, body) {
             (Some(header), _) => typed(Some(header), &[], &path),
             (None, None) => return Reading::Body,
             (None, Some(body)) => typed(None, body, &path),
@@ -160,6 +149,20 @@ impl DocumentReader for BrowserReader {
                 self.learn(document, |read| read.refused = Some(refused));
                 return Reading::Stop;
             }
+        }
+        // Check `Refresh` headers only after `crawl.content_types` accepts the
+        // response, matching HTTP's `chain.rs` order (ADRs 0118 and 0119).
+        if refresh_allowed
+            && (body.is_none() || declared_type.is_none())
+            && let Some(url) = &parsed_url
+            && let Some(refresh) = document
+                .headers
+                .iter()
+                .filter(|(name, _)| name == "refresh")
+                .find_map(|(_, value)| refresh::parse(value, url))
+            && let Some(action) = self.follow_refresh(url, &refresh)
+        {
+            return action;
         }
         let Some(body) = body else {
             return Reading::Body;

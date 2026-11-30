@@ -603,11 +603,21 @@ impl PendingBody {
     /// `navigation_failed` when the browser fails to decode the body or loses
     /// the page, or `response_limit_exceeded` when the body passes the Run's
     /// limits.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe: dropping the future mid-await leaves the paused
+    /// response unread and its engine page open until the driver or Run drops.
     pub async fn read(self) -> Result<FetchedBody, CallError> {
         self.0.read().await
     }
 
     /// Fails the paused response unread and closes its page.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe: dropping the future mid-await may leave the paused
+    /// response or engine page open until the driver or Run drops.
     pub async fn abort(self) {
         self.0.abort().await;
     }

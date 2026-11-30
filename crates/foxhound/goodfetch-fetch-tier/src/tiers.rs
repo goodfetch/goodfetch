@@ -1152,6 +1152,10 @@ impl FetchTiers {
 
     /// Whether a browser can be started for `run` without downloading a
     /// missing build into the Browser cache (ADR 0048; issue 1638).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops checking and changes no engine state.
     pub async fn browser_available(&self, run: &BrowserRun, context: &CallContext) -> bool {
         match self.served.browser.get() {
             Some(pages) => pages.browser_available(run, context).await,
@@ -1804,9 +1808,45 @@ impl FetchTiers {
 
     /// Closes the live `light_browser` page `page_id` in Lightpanda and
     /// releases its Session's single open-page slot.
+    ///
+    /// # Cancel safety
+    ///
+    /// `page_id` is removed from `light_pages` before the first `.await`, so
+    /// dropping the future still releases the Session's single open-page slot
+    /// and never leaks the `LightPage` entry, though Lightpanda's CDP target
+    /// may stay open until the Session or Run ends.
     pub async fn close_light(&self, page_id: &PageId) {
         let held = lock(&self.served.light_pages).remove(page_id);
         self.close_browser(page_id).await;
+        drop(held);
+    }
+
+    /// Synchronously detaches the live `light_browser` page `page_id` when its
+    /// owning attempt is cancelled or dropped before [`Self::close_light`]
+    /// runs, ensuring `light_pages` never leaks and Lightpanda's single
+    /// open-page slot is always released (issue 1653).
+    pub fn release_light(&self, page_id: &PageId) {
+        if let Some(read) = lock(&self.served.pages).browser.remove(page_id)
+            && let Some((kept, _)) = read.kept_responses
+        {
+            kept.end();
+        }
+        let Some(held) = lock(&self.served.light_pages).remove(page_id) else {
+            return;
+        };
+        if let Some(pages) = self.served.browser.get()
+            && !held.hand_over.run().identity.owner().is_cancelled()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let pages = Arc::clone(pages);
+            let page_id = page_id.clone();
+            let run = Arc::clone(held.hand_over.run());
+            run.identity.spawn(async move {
+                pages.close(&page_id).await;
+                drop(held);
+            });
+            return;
+        }
         drop(held);
     }
 
@@ -2537,6 +2577,10 @@ impl FetchTiers {
 
     /// Filter-list blocking counts and extraction removal fields recorded on
     /// the browser page `page_id` so far (ADRs 0047 and 0052; issue 1637).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops reading and changes no page state.
     pub async fn browser_sample_facts(&self, page_id: &PageId) -> BrowserSampleFacts {
         let Some(pages) = self.served.browser.get() else {
             return BrowserSampleFacts::default();
@@ -2564,7 +2608,14 @@ impl FetchTiers {
         } else {
             Arc::clone(hand_over)
         };
-        hand_over.browser_chain.start(&request.url);
+        hand_over.browser_chain.start(
+            &request.url,
+            &request.method,
+            request
+                .body
+                .as_ref()
+                .map(|body| Bytes::copy_from_slice(body.bytes())),
+        );
         let run_id = hand_over.run().identity.id();
         let own = OwnFetch {
             url: &request.url,

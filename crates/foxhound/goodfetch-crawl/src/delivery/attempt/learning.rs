@@ -79,6 +79,16 @@ impl Lessons {
             invariants.note(lesson_of(redirects));
         }
     }
+
+    /// Builds a Frontier lesson from `redirects` when the Run learns and
+    /// `redirects` is non-empty, to be noted with [`Self::note_if`] once its
+    /// run commits.
+    pub(super) fn redirects(&self, redirects: &[Redirected]) -> Option<goodfetch_frontier::Lesson> {
+        if self.0.is_none() || redirects.is_empty() {
+            return None;
+        }
+        Some(lesson_of(redirects))
+    }
 }
 
 /// The lesson of the redirect hops `redirects`, in order.

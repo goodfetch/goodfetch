@@ -1148,3 +1148,116 @@ fn a_forced_light_browser_serves_evaluate_wait_for_function_and_reload_on_one_pr
         )
     );
 }
+
+/// On forced `light_browser`, `on_light` enforces the browser navigation gate
+/// (`browser_stop` -> `skipped` with `out_of_scope`, never generic
+/// `navigation_failed`) and detaches its `LightPage` via its drop guard when
+/// an attempt's lease expires mid-handler, so Lightpanda's single open-page
+/// slot never leaks and the retry on the same Session succeeds (issues 1604
+/// and 1653).
+///
+/// Covers: story:5-120, story:5-124
+#[test]
+fn light_browser_gates_redirects_and_recovers_its_page_slot_after_lease_cancellation() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let out_of_scope_url = proving_ground.url("fetch-edge.test", "/redirect/cross-origin");
+    let target_url = proving_ground.url("fetch-edge.test", "/target");
+
+    engine.send(&json!({
+        "jsonrpc": "2.0", "id": "start", "method": "crawl.start",
+        "params": {
+            "run_id": "light-gate-and-cancel",
+            "seeds": [
+                { "url": out_of_scope_url, "label": "page" },
+                { "url": target_url, "label": "page" },
+            ],
+            "labels": { "page": {} },
+            "settings": settings(&proving_ground, &json!({
+                "fetch": { "tier": "light_browser", "light_browser": true },
+                "crawl": {
+                    "scope": { "strategy": "same_hostname" },
+                    "handler": { "concurrency": 1 },
+                    "retry": { "max": 1 },
+                },
+                "politeness": { "domain": { "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+                "timeout": { "handler": 500 },
+            })),
+        },
+    }));
+
+    let mut target_attempts = 0_u32;
+    let mut handled_sessions = Vec::new();
+    loop {
+        let message = engine.next().expect("engine closed before crawl finished");
+        if message["id"] == "start" {
+            assert!(message.get("result").is_some(), "{message}");
+            engine.send(&json!({
+                "jsonrpc": "2.0", "id": "finish", "method": "run.finish",
+                "params": { "run_id": "light-gate-and-cancel" },
+            }));
+        } else if message["id"] == "finish" {
+            assert!(message.get("result").is_some(), "{message}");
+            break;
+        } else if message["method"] == "crawl_request.handle" {
+            target_attempts += 1;
+            handled_sessions.push(
+                message["params"]["session_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+            if target_attempts == 1 {
+                // Leave attempt 1 unanswered until `timeout.handler` cancels
+                // `on_light` mid-await; the drop guard releases the 1-permit slot.
+                continue;
+            }
+            engine.send(&json!({
+                "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+            }));
+        }
+    }
+
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": "light-gate-and-cancel" }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    let by_path: std::collections::BTreeMap<String, Value> = outcomes["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no outcomes: {outcomes}"))
+        .iter()
+        .map(|outcome| {
+            let url = outcome["request"]["url"].as_str().unwrap_or_default();
+            (path_of(url), outcome.clone())
+        })
+        .collect();
+
+    assert_eq!(
+        (
+            &by_path["/redirect/cross-origin"]["kind"],
+            &by_path["/redirect/cross-origin"]["reason"],
+            &by_path["/target"]["kind"],
+            target_attempts,
+            handled_sessions.len(),
+        ),
+        (
+            &json!("skipped"),
+            &json!("out_of_scope"),
+            &json!("succeeded"),
+            2,
+            2
+        ),
+        "{by_path:?}"
+    );
+    assert_eq!(
+        handled_sessions[0], handled_sessions[1],
+        "retry must reuse the same Lightpanda Session without deadlocking its 1-permit slot"
+    );
+}

@@ -366,9 +366,20 @@ impl LightBrowser {
             let stop = run.owner().child_token();
             run.spawn(async move {
                 stop.cancelled().await;
-                let mut map = sessions.lock();
-                map.watched_runs.remove(&run_id);
-                map.by_session.retain(|(id, _), _| id != &run_id);
+                let removed: Vec<_> = {
+                    let mut map = sessions.lock();
+                    map.watched_runs.remove(&run_id);
+                    let keys: Vec<_> = map
+                        .by_session
+                        .keys()
+                        .filter(|(id, _)| id == &run_id)
+                        .cloned()
+                        .collect();
+                    keys.into_iter()
+                        .filter_map(|key| map.by_session.remove(&key))
+                        .collect()
+                };
+                drop(removed);
             });
         }
         let session = cell
@@ -479,7 +490,7 @@ async fn spawn_serve(
                 STARTUP_WAIT.as_secs()
             )));
         }
-        tokio::time::sleep(STARTUP_POLL).await;
+        run.clock().sleep(STARTUP_POLL).await;
     }
     Ok(LightSession {
         ws_url: format!("ws://127.0.0.1:{port}/"),

@@ -713,10 +713,33 @@ pub(super) async fn admit_browser_page(
     if let Some(permit) = run.governor.share().try_admit(WorkKind::BrowserPage) {
         return Ok(permit);
     }
-    // Wait out the governor's initial startup sample (`target == 0`) before
-    // announcing a pressure wait.
-    while run.governor.share().usage(WorkKind::BrowserPage).1 == 0 {
-        run.governor.share().turn(WorkKind::BrowserPage).await;
+    let cancel = run.identity.owner().child_token();
+    let stopped = || {
+        CallError::new(
+            &RUN_NOT_FOUND,
+            format!(
+                "The Run `{}` stopped while waiting for Resource governor admission.",
+                run.identity.id()
+            ),
+            &RunDetails {
+                run_id: run.identity.id().clone(),
+                path: None,
+            },
+        )
+    };
+    // Wait out the governor's initial startup sample (`system_info().is_none()`
+    // and `target == 0`) before announcing a pressure wait. Once the first
+    // sample arrives, a `target == 0` under `floor = 0` memory pressure still
+    // announces `waiting_for_admission`.
+    if run.governor.system_info().is_none()
+        && run.governor.share().usage(WorkKind::BrowserPage).1 == 0
+    {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(stopped()),
+            () = run.governor.share().turn(WorkKind::BrowserPage) => {}
+            () = run.governor.wait_for_first_sample() => {}
+        }
         if let Some(permit) = run.governor.share().try_admit(WorkKind::BrowserPage) {
             return Ok(permit);
         }
@@ -740,7 +763,11 @@ pub(super) async fn admit_browser_page(
             &info,
         )
         .await;
-    let permit = run.governor.share().admit(WorkKind::BrowserPage).await;
+    let permit = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(stopped()),
+        permit = run.governor.share().admit(WorkKind::BrowserPage) => permit,
+    };
     lease_holds(value)?;
     Ok(permit)
 }
@@ -3725,26 +3752,21 @@ async fn fingerprint_of(
     Ok(FingerprintPlan::of(plan, identity))
 }
 
-/// The signer of a Session of `run` that opens `identified` with the
-/// signing `plan`, none for one that does not sign: its key resolved now,
-/// once for the Session, from its Secret reference, so a rotated key is
-/// the next Session's, and its nonces drawn from the Run's `Entropy` (ADR
-/// 0045; #1551).
-///
-/// # Errors
-///
-/// The Secret's error when its reference gives no value, and
-/// `setting_invalid` naming the setting, never its value, when the key
-/// cannot sign.
 /// Builds a [`RequestSigner`] for `run` from `plan`, resolving its Secret
-/// reference and validating its Ed25519 JWK and `identified.signature_agent`
-/// (ADR 0045; issues 1551 and 2497).
+/// reference once for the Session (so a rotated key is the next Session's),
+/// validating its Ed25519 JWK and `identified.signature_agent`, and drawing
+/// nonces from the Run's `Entropy` (ADR 0045; issues 1551 and 2497).
 ///
 /// # Errors
 ///
 /// The Secret provider's own error when the reference cannot be resolved, and
 /// `setting_invalid` naming the setting (never its value) when the key or
 /// agent cannot sign.
+///
+/// # Cancel safety
+///
+/// Dropping the future stops resolving the secret and leaves no Session state
+/// mutated.
 pub async fn open_signing_plan(
     run: &Arc<BrowserRun>,
     plan: &SigningPlan,

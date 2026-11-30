@@ -487,12 +487,8 @@ impl Sessions {
         // A page with a document reader verifies chunked or coded documents on
         // the charset path with a single second GET (ADR 0118, D13, #1783).
         let refetch = driver.reader().is_some().then(|| {
-            Arc::new(charset_refetch::Refetcher::of(
-                self,
-                session,
-                &driver.value(),
-                run,
-            )) as Arc<dyn CharsetRefetch>
+            Arc::new(charset_refetch::Refetcher::of(self, session, driver, run))
+                as Arc<dyn CharsetRefetch>
         });
         let bodies = taken_in
             .events

@@ -960,6 +960,47 @@ impl Drop for Served<'_> {
     }
 }
 
+/// A live `light_browser` page held until its attempt closes it
+/// ([`ServedLight::close`]): dropped before, as the future that holds it is
+/// when its attempt is cancelled or aborted, it detaches synchronously from
+/// `light_pages` so Lightpanda's single open-page slot never leaks (issue 1653).
+struct ServedLight<'t> {
+    tiers: &'t FetchTiers,
+    page_id: Option<PageId>,
+}
+
+impl<'t> ServedLight<'t> {
+    fn new(tiers: &'t FetchTiers, page_id: PageId) -> Self {
+        Self {
+            tiers,
+            page_id: Some(page_id),
+        }
+    }
+
+    /// The page's ID.
+    fn page_id(&self) -> &PageId {
+        self.page_id
+            .as_ref()
+            .expect("invariant: a light_browser page is held until it is closed")
+    }
+
+    /// Closes the page on its tiers and releases Lightpanda's open-page slot.
+    async fn close(mut self) {
+        if let Some(page_id) = self.page_id.as_ref() {
+            self.tiers.close_light(page_id).await;
+        }
+        self.page_id = None;
+    }
+}
+
+impl Drop for ServedLight<'_> {
+    fn drop(&mut self) {
+        if let Some(page_id) = self.page_id.take() {
+            self.tiers.release_light(&page_id);
+        }
+    }
+}
+
 /// What a run on the `http` tier gave: the handler's answer, the call
 /// that escalated its page, if one did, whether its page held a document,
 /// the encoding it was read in (ADR 0119), the URL its document came
@@ -1560,7 +1601,7 @@ impl On<'_> {
                     false,
                 )
             }
-            Err(answer) if is_consent_wall(&answer) => {
+            Err(Unserved { answer, .. }) if is_consent_wall(&answer) => {
                 if self.wall_allowed() {
                     (
                         Some((sample.clone(), ForcedOutcome::Clear { replay: None })),
@@ -1570,8 +1611,8 @@ impl On<'_> {
                     return (answer, Some((sample.clone(), ForcedOutcome::Walled)), false);
                 }
             }
-            Err(answer) if browser_could_not_start(&answer) => (None, true),
-            Err(answer) => return (answer, None, false),
+            Err(Unserved { answer, .. }) if browser_could_not_start(&answer) => (None, true),
+            Err(Unserved { answer, .. }) => return (answer, None, false),
         };
         self.lease.renew(self.lease.length());
         let (sender, sent_on) = match self.sent_from(tiering, http) {
@@ -2141,47 +2182,35 @@ impl On<'_> {
         {
             return outcome;
         }
-        tokio::select! {
-            biased;
-            checked = async {
-                address_check(&run.browser.identity, http, leased).await?;
-                if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
-                    self.site_preferences_judged(Request::CrawlRequest, &url)
-                        .await?;
-                }
-                Ok::<(), Unserved>(())
-            } => checked.map_err(|unserved| unserved.answer)?,
-            _ = lease.ended() => return Err(Answer::LeaseEnded),
-        }
-        let identity = self.context.identity();
-        let pinned_by = PinnedBy {
-            product: identity.product,
-            product_version: identity.product_version.clone(),
-        };
         let handed_over = tiers.hand_over(Arc::clone(&hand_over));
-        let (page_id, navigated) = tokio::select! {
-            biased;
-            opened = tiers.open_light(
-                http,
-                &run.browser,
-                self.in_browser,
-                &request,
-                choice,
-                &hand_over,
-                (self.context.engine().home(), &pinned_by),
-                self.context,
-            ) => opened.map_err(|error| failed(&error))?,
-            _ = lease.ended() => return Err(Answer::LeaseEnded),
+        let (page_id, navigated) = match self
+            .open_light_page(tiers, http, &request, choice, &hand_over)
+            .await
+        {
+            Ok(opened) => opened,
+            Err(Unserved { answer, redirects }) => {
+                self.note_redirects(&redirects, how);
+                return Err(answer);
+            }
         };
-        if let Some(refused) = refused_type(tiers, &page_id, &run.browser.identity, leased).await {
+        let served = ServedLight::new(tiers, page_id);
+        if let Some(answer) = self
+            .check_browser_reached(tiers, &hand_over, served.page_id(), &navigated, how)
+            .await
+        {
+            return Err(answer);
+        }
+        if let Some(refused) =
+            refused_type(tiers, served.page_id(), &run.browser.identity, leased).await
+        {
             return Err(refused);
         }
         let after = after_fetch(navigated.response.is_some(), true);
         if let Some(ended) = self.ended_in(after).await {
-            tiers.close_light(&page_id).await;
+            served.close().await;
             return Err(ended);
         }
-        let encoding = read_by_browser(tiers, &page_id, navigated.response.as_ref());
+        let encoding = read_by_browser(tiers, served.page_id(), navigated.response.as_ref());
         let document = navigated.response.clone().map(|response| Document {
             response,
             forwarded: false,
@@ -2190,7 +2219,7 @@ impl On<'_> {
         let certificate_exception = navigated
             .response
             .as_ref()
-            .and_then(|response| tiers.light_exception(&page_id, &response.url));
+            .and_then(|response| tiers.light_exception(served.page_id(), &response.url));
         let recorded = tier_provenance(choice, how);
         record_tier(
             &run.browser.trace,
@@ -2210,13 +2239,18 @@ impl On<'_> {
             .response
             .as_ref()
             .map(|response| response.url.clone());
-        let params = self.params(FetchTier::LightBrowser, page_id.clone(), navigated.response);
+        let params = self.params(
+            FetchTier::LightBrowser,
+            served.page_id().clone(),
+            navigated.response,
+        );
         let answer = self.page_ready(&params).await;
         drop(handed_over);
-        let escalated = tiers.light_escalated(&page_id);
-        let ended_at = tiers.browser_ended_at(&page_id);
-        let sample_facts = tiers.browser_sample_facts(&page_id).await;
-        tiers.close_light(&page_id).await;
+        let escalated = tiers.light_escalated(served.page_id());
+        let ended_at = tiers.browser_ended_at(served.page_id());
+        let sample_facts = tiers.browser_sample_facts(served.page_id()).await;
+        let lesson = self.light_redirects_lesson(&answer, &hand_over, how);
+        served.close().await;
         Ok(HttpRun {
             answer,
             escalated,
@@ -2224,7 +2258,7 @@ impl On<'_> {
             encoding: encoding.map(|encoding| encoding.encoding),
             url: ended_at.or(url),
             removed_fields: sample_facts.removed_fields,
-            lesson: None,
+            lesson,
         })
     }
 
@@ -2630,26 +2664,109 @@ impl On<'_> {
         opened
     }
 
-    fn note_browser_redirects(&self, hand_over: &HandOver, how: Chosen) {
-        if matches!(how, Chosen::Sample(_)) || self.leased.is_revisit {
-            return;
+    /// Opens this attempt's `light_browser` page under its lease, running
+    /// pre-flight address and site-preference checks and mapping browser gate
+    /// stops and egress refusals just as [`Self::open_browser_page`] does.
+    async fn open_light_page(
+        &self,
+        tiers: &FetchTiers,
+        http: &HttpTier,
+        request: &goodfetch_protocol::foxhound::crawl::CrawlRequest,
+        choice: &TierChoice,
+        hand_over: &Arc<HandOver>,
+    ) -> Result<(PageId, goodfetch_protocol::page::Navigated), Unserved> {
+        tokio::select! {
+            biased;
+            checked = async {
+                address_check(&self.run.browser.identity, http, self.leased).await?;
+                if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
+                    self.site_preferences_judged(Request::CrawlRequest, &url)
+                        .await?;
+                }
+                Ok::<(), Unserved>(())
+            } => checked?,
+            _ = self.lease.ended() => return Err(Answer::LeaseEnded.into()),
         }
-        let redirects = hand_over.browser_chain.redirects();
-        if !redirects.is_empty() {
-            self.lessons.skipped(&redirects);
+        let identity = self.context.identity();
+        let pinned_by = PinnedBy {
+            product: identity.product,
+            product_version: identity.product_version.clone(),
+        };
+        let _ = hand_over.browser_stop.take();
+        tokio::select! {
+            biased;
+            opened = tiers.open_light(
+                http,
+                &self.run.browser,
+                self.in_browser,
+                request,
+                choice,
+                hand_over,
+                (self.context.engine().home(), &pinned_by),
+                self.context,
+            ) => opened.map_err(|error| {
+                self.map_browser_open_error(hand_over, &error, FetchTier::LightBrowser)
+            }),
+            _ = self.lease.ended() => Err(Answer::LeaseEnded.into()),
         }
     }
 
-    /// Records the final URL of a redirected browser navigation via
-    /// [`HopChecks::reached`] (ADR 0120) and teaches the Frontier any followed
-    /// redirect hops; closes `page_id` and returns `Some(Answer::Refused(Duplicate))`
+    fn light_redirects_lesson(
+        &self,
+        answer: &Answer,
+        hand_over: &HandOver,
+        how: Chosen,
+    ) -> Option<goodfetch_frontier::Lesson> {
+        if !matches!(answer, Answer::Handled(_))
+            || matches!(how, Chosen::Sample(_))
+            || self.leased.is_revisit
+        {
+            return None;
+        }
+        self.lessons.redirects(&hand_over.browser_chain.redirects())
+    }
+
+    fn note_redirects(&self, redirects: &[goodfetch_fetch_tier::Redirected], how: Chosen) {
+        if matches!(how, Chosen::Sample(_)) || self.leased.is_revisit || redirects.is_empty() {
+            return;
+        }
+        self.lessons.skipped(redirects);
+    }
+
+    fn map_browser_open_error(
+        &self,
+        hand_over: &HandOver,
+        error: &CallError,
+        tier: FetchTier,
+    ) -> Unserved {
+        if let Some(stop) = hand_over.browser_stop.take() {
+            return self.unfollowed_to_unserved(
+                Unfollowed {
+                    stop,
+                    redirects: hand_over.browser_chain.redirects(),
+                },
+                tier,
+            );
+        }
+        if error.code() == goodfetch_protocol::egress::EGRESS_REFUSED.name {
+            return Unserved {
+                answer: Answer::Refused(SkipReason::DomainPolicy),
+                redirects: hand_over.browser_chain.redirects(),
+            };
+        }
+        Unserved::from(failed(error))
+    }
+
+    /// Records the final URL of a redirected browser or `light_browser`
+    /// navigation via [`HopChecks::reached`] (ADR 0120); closes `page_id`,
+    /// teaches the Frontier the followed hops (since the request ends
+    /// `skipped` with `duplicate`), and returns `Some(Answer::Refused(Duplicate))`
     /// when another request reached the final URL's key first.
-    async fn record_browser_redirects(
+    async fn check_browser_reached(
         &self,
         tiers: &FetchTiers,
         hand_over: &Arc<HandOver>,
         page_id: &PageId,
-        request: &goodfetch_protocol::foxhound::crawl::CrawlRequest,
         navigated: &goodfetch_protocol::page::Navigated,
         how: Chosen,
     ) -> Option<Answer> {
@@ -2657,15 +2774,13 @@ impl On<'_> {
         if redirects.is_empty() {
             return None;
         }
-        self.note_browser_redirects(hand_over, how);
         if let Some(response) = &navigated.response
-            && let Some(hop) = goodfetch_fetch_tier::BrowserChain::final_hop(
-                &hand_over.crawl_request,
-                &response.url,
-                request.method.clone(),
-            )
+            && let Some(hop) = hand_over
+                .browser_chain
+                .final_hop(&hand_over.crawl_request, &response.url)
             && let Ok(goodfetch_frontier::Hop::Duplicate) = hand_over.of_run.hops.reached(hop).await
         {
+            self.note_redirects(&redirects, how);
             tiers.close_browser(page_id).await;
             return Some(Answer::Refused(SkipReason::Duplicate));
         }
@@ -2680,8 +2795,10 @@ impl On<'_> {
         hand_over: &Arc<HandOver>,
         request: &goodfetch_protocol::foxhound::crawl::CrawlRequest,
         filter_lists_off: bool,
-    ) -> Result<(PageId, goodfetch_protocol::page::Navigated), Answer> {
-        self.ensure_browser_session_open(tiers, hand_over).await?;
+    ) -> Result<(PageId, goodfetch_protocol::page::Navigated), Unserved> {
+        self.ensure_browser_session_open(tiers, hand_over)
+            .await
+            .map_err(Unserved::from)?;
         let _ = hand_over.browser_stop.take();
         tokio::select! {
             biased;
@@ -2696,23 +2813,9 @@ impl On<'_> {
                         .await
                 }
             } => opened.map_err(|error| {
-                if let Some(stop) = hand_over.browser_stop.take() {
-                    return self
-                        .unfollowed_to_unserved(
-                            Unfollowed {
-                                stop,
-                                redirects: hand_over.browser_chain.redirects(),
-                            },
-                            FetchTier::Browser,
-                        )
-                        .answer;
-                }
-                if error.code() == goodfetch_protocol::egress::EGRESS_REFUSED.name {
-                    return Answer::Refused(SkipReason::DomainPolicy);
-                }
-                failed(&error)
+                self.map_browser_open_error(hand_over, &error, FetchTier::Browser)
             }),
-            _ = self.lease.ended() => Err(Answer::LeaseEnded),
+            _ = self.lease.ended() => Err(Answer::LeaseEnded.into()),
         }
     }
 
@@ -2764,13 +2867,13 @@ impl On<'_> {
             .await
         {
             Ok(opened) => opened,
-            Err(answer) => {
-                self.note_browser_redirects(&hand_over, how);
+            Err(Unserved { answer, redirects }) => {
+                self.note_redirects(&redirects, how);
                 return ended(answer);
             }
         };
         if let Some(answer) = self
-            .record_browser_redirects(tiers, &hand_over, &page_id, &request, &navigated, how)
+            .check_browser_reached(tiers, &hand_over, &page_id, &navigated, how)
             .await
         {
             return ended(answer);
@@ -2816,6 +2919,9 @@ impl On<'_> {
         let answer = self
             .browser_revisit_or_handle(tiers, &page_id, navigated.response, how)
             .await;
+        if matches!(answer, Answer::Handled(_)) {
+            self.note_redirects(&hand_over.browser_chain.redirects(), how);
+        }
         drop(handed_over);
         let ended_at = tiers.browser_ended_at(&page_id);
         let sample_facts = tiers.browser_sample_facts(&page_id).await;

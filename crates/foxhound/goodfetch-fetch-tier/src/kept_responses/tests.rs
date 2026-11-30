@@ -185,71 +185,73 @@ fn cumulative_max_size_keeps_response_metadata_and_marks_over_cap_body_unavailab
     assert_eq!(all[1].request_id, "r-2");
 }
 
-#[test]
-fn wait_returns_already_kept_wakes_on_arrival_and_names_settings_on_timeout() {
-    goodfetch_test_support::runtime().block_on(async {
-        let config =
-            KeptResponsesConfig::compile(&[KeptResponseUrl::Glob("**/api/*".to_owned())], 1024)
-                .expect("glob compiles");
-        let kept = KeptResponses::new("req-1".to_owned(), config, None);
-        let page = PageId("page-own".to_owned());
-        kept.bind_page(&page);
-        let clock = Clock::system();
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test runs on Tokio's paused clock (ADR 0059)"
+)]
+#[tokio::test(start_paused = true)]
+async fn wait_returns_already_kept_wakes_on_arrival_and_names_settings_on_timeout() {
+    let config =
+        KeptResponsesConfig::compile(&[KeptResponseUrl::Glob("**/api/*".to_owned())], 1024)
+            .expect("glob compiles");
+    let kept = KeptResponses::new("req-1".to_owned(), config, None);
+    let page = PageId("page-own".to_owned());
+    kept.bind_page(&page);
+    let clock = Clock::paused(std::time::SystemTime::UNIX_EPOCH);
 
-        // Arrives after wait starts.
-        let pattern = UrlPattern::glob("**/api/late.json").unwrap();
-        let limit = Deadline::given(&TIMEOUT_WAIT, 1_000, SettingsLayer::Run);
-        let (got, ()) = tokio::join!(
-            kept.wait(
-                &pattern,
-                "glob `**/api/late.json`",
-                Some(&limit),
-                &clock,
-                std::future::pending(),
-            ),
-            async {
-                tokio::time::sleep(Duration::from_millis(15)).await;
-                let headers = [("content-type".to_owned(), "application/json".to_owned())];
-                kept.on_response(
-                    &observed(
-                        &page,
-                        "r-late",
-                        "https://site.test/api/late.json",
-                        &headers,
-                        2,
-                        false,
-                    ),
-                    Some(b"{}"),
-                );
-            }
-        );
-        let got = got.expect("arrived before deadline");
-        assert_eq!(got.request_id, "r-late");
+    // Arrives after wait starts.
+    let pattern = UrlPattern::glob("**/api/late.json").unwrap();
+    let limit = Deadline::given(&TIMEOUT_WAIT, 1_000, SettingsLayer::Run);
+    let (got, ()) = tokio::join!(
+        kept.wait(
+            &pattern,
+            "glob `**/api/late.json`",
+            Some(&limit),
+            &clock,
+            std::future::pending(),
+        ),
+        async {
+            clock.sleep(Duration::from_millis(15)).await;
+            let headers = [("content-type".to_owned(), "application/json".to_owned())];
+            kept.on_response(
+                &observed(
+                    &page,
+                    "r-late",
+                    "https://site.test/api/late.json",
+                    &headers,
+                    2,
+                    false,
+                ),
+                Some(b"{}"),
+            );
+        }
+    );
+    let got = got.expect("arrived before deadline");
+    assert_eq!(got.request_id, "r-late");
 
-        // Timeout names timeout.wait, matcher, and fetch.kept_responses.urls.
-        let missing = UrlPattern::glob("**/api/never.json").unwrap();
-        let short = Deadline::given(&TIMEOUT_WAIT, 20, SettingsLayer::Run);
-        let err = kept
-            .wait(
-                &missing,
-                "glob `**/api/never.json`",
-                Some(&short),
-                &clock,
-                std::future::pending(),
-            )
-            .await
-            .expect_err("must time out");
-        assert_eq!(err.code(), "deadline_exceeded");
-        assert!(err.message().contains("timeout.wait"), "{}", err.message());
-        assert!(
-            err.message().contains("**/api/never.json"),
-            "{}",
-            err.message()
-        );
-        assert!(
-            err.message().contains("fetch.kept_responses.urls"),
-            "{}",
-            err.message()
-        );
-    });
+    // Timeout names timeout.wait, matcher, and fetch.kept_responses.urls.
+    let missing = UrlPattern::glob("**/api/never.json").unwrap();
+    let short = Deadline::given(&TIMEOUT_WAIT, 20, SettingsLayer::Run);
+    let err = kept
+        .wait(
+            &missing,
+            "glob `**/api/never.json`",
+            Some(&short),
+            &clock,
+            std::future::pending(),
+        )
+        .await
+        .expect_err("must time out");
+    assert_eq!(err.code(), "deadline_exceeded");
+    assert!(err.message().contains("timeout.wait"), "{}", err.message());
+    assert!(
+        err.message().contains("**/api/never.json"),
+        "{}",
+        err.message()
+    );
+    assert!(
+        err.message().contains("fetch.kept_responses.urls"),
+        "{}",
+        err.message()
+    );
 }

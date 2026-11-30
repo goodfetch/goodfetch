@@ -24,8 +24,8 @@ use goodfetch_protocol::usage::REQUESTS;
 use super::{EngineWork, Sessions};
 use crate::browser_fetch::{self, Body};
 use crate::browser_run::BrowserRun;
+use crate::cdp::driver::PageDriver;
 use crate::interception::{CharsetRefetch, CharsetVerification, EngineRequests};
-use crate::page_value::PageValue;
 
 /// Maximum redirects the verification GET follows (the intercepted URL is
 /// already the final hop, so this only bounds a site that redirects on retry).
@@ -37,22 +37,24 @@ const REDIRECTS: u32 = 5;
 pub(super) struct Refetcher {
     sessions: Sessions,
     session: SessionId,
-    value: PageValue,
+    driver: PageDriver,
     run: Arc<BrowserRun>,
 }
 
 impl Refetcher {
-    /// Builds a refetcher for a page of `session` carrying `value` in `run`.
+    /// Builds a refetcher for the page of `session` driven by `driver` in
+    /// `run`, reading the live [`PageValue`](crate::page_value::PageValue) on
+    /// each verification so reused pages always check their current lease.
     pub(super) fn of(
         sessions: &Sessions,
         session: &SessionId,
-        value: &PageValue,
+        driver: &PageDriver,
         run: &Arc<BrowserRun>,
     ) -> Self {
         Self {
             sessions: sessions.clone(),
             session: session.clone(),
-            value: value.without_gate(),
+            driver: driver.clone(),
             run: Arc::clone(run),
         }
     }
@@ -79,9 +81,10 @@ impl Refetcher {
                 ));
             }
         };
+        let value = self.driver.value().without_gate();
         let mut engine_page = match self
             .sessions
-            .engine_page(&self.session, &self.value, EngineWork::ArrivingDocument)
+            .engine_page(&self.session, &value, EngineWork::ArrivingDocument)
             .await
         {
             Ok(page) => page,

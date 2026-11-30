@@ -217,6 +217,11 @@ impl KeptResponses {
     ///
     /// `attempt_ended` when the attempt ends first, or `deadline_exceeded`
     /// naming `timeout.wait`, `matcher_text`, and `fetch.kept_responses.urls`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: dropping the future stops waiting and leaves all kept
+    /// responses intact for subsequent reads or waits.
     pub async fn wait(
         &self,
         pattern: &UrlPattern,

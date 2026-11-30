@@ -354,9 +354,22 @@ impl BrowserStop {
     }
 }
 
+/// One redirect or refresh hop proposed by [`Gate::judge_redirect`] or
+/// `BrowserReader::follow_refresh`, held until [`Gate::admit`] accepts it
+/// (or refuses it as [`SkipReason::Duplicate`], ADR 0120).
+#[derive(Debug)]
+pub(crate) struct PendingHop {
+    redirected: Redirected,
+    next_method: http::Method,
+    next_body: Option<Bytes>,
+}
+
 #[derive(Debug, Default)]
 struct BrowserChainState {
     first_url: String,
+    current_method: http::Method,
+    current_body: Option<Bytes>,
+    pending: Option<PendingHop>,
     redirects: Vec<Redirected>,
 }
 
@@ -366,28 +379,27 @@ struct BrowserChainState {
 pub struct BrowserChain(Arc<crate::sync::Mutex<BrowserChainState>>);
 
 impl BrowserChain {
-    /// Resets the chain for a new browser navigation starting at `first_url`.
-    pub fn start(&self, first_url: &str) {
+    /// Resets the chain for a new browser navigation starting at `first_url`
+    /// with `method` and `body`.
+    pub fn start(&self, first_url: &str, method: &HttpMethod, body: Option<Bytes>) {
         let mut state = self.0.lock();
         first_url.clone_into(&mut state.first_url);
+        state.current_method =
+            http::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(http::Method::GET);
+        state.current_body = body;
+        state.pending = None;
         state.redirects.clear();
     }
 
-    /// Records a redirect hop from `from` to `to`, or returns
-    /// `too_many_redirects` if `max` hops have already been followed.
+    /// Checks whether `max` redirects have already been followed, without
+    /// recording a new hop yet.
     ///
     /// # Errors
     ///
     /// `too_many_redirects` carrying `RedirectLimit::Setting` for
     /// `fetch.redirect.max` when `max` redirects were already followed.
-    pub(crate) fn push_or_limit(
-        &self,
-        from: Url,
-        to: Url,
-        method: http::Method,
-        max: u32,
-    ) -> Result<(), CallError> {
-        let mut state = self.0.lock();
+    pub(crate) fn check_limit(&self, from: &Url, max: u32) -> Result<(), CallError> {
+        let state = self.0.lock();
         if state.redirects.len() >= usize::try_from(max).unwrap_or(usize::MAX) {
             let hops: Vec<String> = state
                 .redirects
@@ -401,13 +413,58 @@ impl BrowserChain {
             };
             return Err(chain::too_many_redirects(first, hops, max));
         }
-        state.redirects.push(Redirected {
+        Ok(())
+    }
+
+    /// The request body currently carried by the chain's active hop, if any.
+    pub(crate) fn current_body(&self) -> Option<Bytes> {
+        self.0.lock().current_body.clone()
+    }
+
+    /// Stages a redirect hop whose `Retry-After` and limit checks passed,
+    /// awaiting [`Gate::admit`] before it enters [`Self::redirects`].
+    pub(crate) fn stage_hop(
+        &self,
+        redirected: Redirected,
+        next_method: http::Method,
+        next_body: Option<Bytes>,
+    ) {
+        self.0.lock().pending = Some(PendingHop {
+            redirected,
+            next_method,
+            next_body,
+        });
+    }
+
+    /// Stages a refresh-stub hop from `from` to `to`, turning the next hop
+    /// into a body-less `GET` (ADR 0118).
+    pub(crate) fn stage_refresh(&self, from: Url, to: Url) {
+        let mut state = self.0.lock();
+        let redirected = Redirected {
             from,
             to,
-            method,
-            body: None,
+            method: state.current_method.clone(),
+            body: state.current_body.clone(),
+        };
+        state.pending = Some(PendingHop {
+            redirected,
+            next_method: http::Method::GET,
+            next_body: None,
         });
-        Ok(())
+    }
+
+    /// Takes the staged hop awaiting gate admission, if any.
+    pub(crate) fn take_pending(&self) -> Option<PendingHop> {
+        self.0.lock().pending.take()
+    }
+
+    /// Commits a staged hop after gate admission (or `Duplicate` refusal,
+    /// ADR 0120), advancing the chain's current method and body.
+    pub(crate) fn commit_pending(&self, pending: PendingHop) {
+        let mut state = self.0.lock();
+        state.redirects.push(pending.redirected);
+        state.current_method = pending.next_method;
+        state.current_body = pending.next_body;
     }
 
     /// Snapshots the redirect hops followed during this navigation.
@@ -416,16 +473,19 @@ impl BrowserChain {
         Arc::from(self.0.lock().redirects.as_slice())
     }
 
-    /// Builds the final [`ChainHop`] for [`HopChecks::reached`] when `final_url`
-    /// parses as a URL.
+    /// Builds the final [`ChainHop`] for [`HopChecks::reached`] using the
+    /// chain's post-redirect method and body when `final_url` parses as a URL.
     #[must_use]
-    pub fn final_hop(crawl_request: &str, final_url: &str, method: HttpMethod) -> Option<ChainHop> {
+    pub fn final_hop(&self, crawl_request: &str, final_url: &str) -> Option<ChainHop> {
         let url = Url::parse(final_url).ok()?;
+        let state = self.0.lock();
+        let method =
+            HttpMethod::parse(state.current_method.as_str()).unwrap_or_else(|_| HttpMethod::get());
         Some(ChainHop {
             crawl_request: crawl_request.to_owned(),
             url,
             method,
-            body: None,
+            body: state.current_body.clone(),
         })
     }
 }
@@ -816,12 +876,27 @@ impl LeaseCheck for Lease {
 impl NavigationGate for Gate {
     fn admit<'a>(&'a self, navigation: &'a Navigation) -> Admission<'a> {
         Box::pin(async move {
+            let pending = (navigation.kind == NavigationKind::OwnRedirect)
+                .then(|| self.0.browser_chain.take_pending())
+                .flatten();
             match Url::parse(&navigation.url) {
                 Ok(url) if matches!(url.scheme(), "http" | "https") => {
                     if navigation.kind == NavigationKind::RouteRewrite {
-                        self.check_hop(&url, &navigation.method, true).await?;
+                        self.check_hop(&url, &navigation.method, None, true)
+                            .await
+                            .map_err(|(refusal, _)| refusal)?;
                     } else if navigation.kind == NavigationKind::OwnRedirect {
-                        self.check_hop(&url, &navigation.method, false).await?;
+                        let body = pending.as_ref().and_then(|hop| hop.next_body.clone());
+                        if let Err((refusal, duplicate)) =
+                            self.check_hop(&url, &navigation.method, body, false).await
+                        {
+                            // A redirect that reaches a key already admitted for
+                            // another request still counts as evidence (ADR 0120).
+                            if duplicate && let Some(hop) = pending {
+                                self.0.browser_chain.commit_pending(hop);
+                            }
+                            return Err(refusal);
+                        }
                     }
                     if let Err(refused) = self.0.of_run.address_check(&url).await {
                         self.0.browser_stop.record(Stop::Skipped(Skip {
@@ -833,7 +908,12 @@ impl NavigationGate for Gate {
                         return Err(Refusal::Egress(refused));
                     }
                     match self.admitted(&url).await {
-                        Ok(permit) => Ok(permit),
+                        Ok(permit) => {
+                            if let Some(hop) = pending {
+                                self.0.browser_chain.commit_pending(hop);
+                            }
+                            Ok(permit)
+                        }
                         Err(not_allowed) => {
                             self.record_site_preference_stop(&url, &not_allowed);
                             Err(refusal(not_allowed))
@@ -936,7 +1016,7 @@ impl NavigationGate for Gate {
                 url: url.clone(),
                 method: method.clone(),
                 headers: Headers::new(),
-                body: None,
+                body: self.0.browser_chain.current_body(),
                 read: true,
             };
             let next = match chain::next_redirect(&hop, response.status, location) {
@@ -949,11 +1029,7 @@ impl NavigationGate for Gate {
                     return RedirectAction::Abort(message);
                 }
             };
-            if let Err(error) =
-                self.0
-                    .browser_chain
-                    .push_or_limit(url, next.url.clone(), method, following.max)
-            {
+            if let Err(error) = self.0.browser_chain.check_limit(&url, following.max) {
                 let message = error.message().to_owned();
                 self.0.browser_stop.record(Stop::failed(error));
                 return RedirectAction::Abort(message);
@@ -995,6 +1071,16 @@ impl NavigationGate for Gate {
                     return RedirectAction::Abort(message);
                 }
             }
+            self.0.browser_chain.stage_hop(
+                Redirected {
+                    from: url,
+                    to: next.url,
+                    method: hop.method,
+                    body: hop.body,
+                },
+                next.method,
+                next.body,
+            );
             RedirectAction::Follow
         })
     }
@@ -1004,13 +1090,19 @@ impl Gate {
     /// Checks a redirect hop or route rewrite of a crawl request's own browser
     /// navigation against scope, domain policy, and (for redirects) duplicate
     /// visits via [`HopChecks`] (ADRs 0104, 0118, 0120 and 0142;
-    /// `F3.hop_round_trips` <= 1 per hop).
-    async fn check_hop(&self, url: &Url, method: &str, rewrite: bool) -> Result<(), Refusal> {
+    /// `F3.hop_round_trips` <= 1 per hop). Returns `Err((refusal, is_duplicate))`.
+    async fn check_hop(
+        &self,
+        url: &Url,
+        method: &str,
+        body: Option<Bytes>,
+        rewrite: bool,
+    ) -> Result<(), (Refusal, bool)> {
         let hop = ChainHop {
             crawl_request: self.0.crawl_request.clone(),
             url: url.clone(),
             method: HttpMethod::parse(method).unwrap_or_else(|_| HttpMethod::get()),
-            body: None,
+            body,
         };
         let run = &self.0.run().identity;
         let judged = if rewrite {
@@ -1039,11 +1131,12 @@ impl Gate {
             goodfetch_frontier::Hop::Follow | goodfetch_frontier::Hop::Duplicate => None,
         };
         if let Some((reason, message)) = skipped {
+            let duplicate = reason == SkipReason::Duplicate;
             self.0.browser_stop.record(Stop::Skipped(Skip {
                 reason,
                 message: message.clone(),
             }));
-            return Err(Refusal::Aborted { message });
+            return Err((Refusal::Aborted { message }, duplicate));
         }
         Ok(())
     }

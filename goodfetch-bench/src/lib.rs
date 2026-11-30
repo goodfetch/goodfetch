@@ -10,6 +10,7 @@ pub mod backend;
 pub mod gate;
 pub mod identity;
 pub mod lock;
+pub mod platform;
 pub mod types;
 
 pub use backend::{HostBackend, IdentityContext};
@@ -19,6 +20,8 @@ pub use gate::{
 };
 pub use identity::HostIdentity;
 pub use lock::{HostLockGuard, HostLockManager};
+#[cfg(target_os = "linux")]
+pub use platform::linux::LinuxHostBackend;
 pub use types::{
     CommandSpec, CoreAssignment, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities,
     HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkShaperMode, OptimizationFlag,

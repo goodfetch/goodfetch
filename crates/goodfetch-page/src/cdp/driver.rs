@@ -1008,6 +1008,10 @@ pub(crate) struct LocalBrowser {
     /// every task started for it, so its stop closes the browser and ends
     /// them all.
     owner: TaskOwner,
+    /// Cancelled when [`LocalBrowser::close`] shuts down this browser, after
+    /// the Run's Sessions have waited for any in-flight detached page closes
+    /// (#2181), rather than racing them on the Run's token.
+    close_browser: CancellationToken,
     /// The browser's own state, which its owner holds.
     state: Arc<BrowserState>,
     launched: OnceCell<Browser>,
@@ -1044,6 +1048,7 @@ impl LocalBrowser {
             number,
             window,
             owner,
+            close_browser: CancellationToken::new(),
             state: Arc::default(),
             launched: OnceCell::new(),
             released: Mutex::new(None),
@@ -1061,6 +1066,7 @@ impl LocalBrowser {
     ///
     /// Dropping the future stops waiting: the browser still closes.
     pub(crate) async fn close(&self) {
+        self.close_browser.cancel();
         self.owner.stop().await;
     }
 
@@ -1121,6 +1127,12 @@ impl Attempt {
     }
 }
 
+impl Drop for LocalBrowser {
+    fn drop(&mut self) {
+        self.close_browser.cancel();
+    }
+}
+
 impl Connect for LocalBrowser {
     fn uses_default_context(&self) -> bool {
         self.profile.is_some()
@@ -1137,7 +1149,7 @@ impl Connect for LocalBrowser {
                     released.cancelled().await;
                 }
                 let tasks = self.run.identity.starting_on(&self.owner);
-                let attempt = self.owner.child_token();
+                let attempt = self.close_browser.child_token();
                 let launched = launch(
                     (&self.run, &tasks),
                     (&self.launcher, &self.home, &self.pins),

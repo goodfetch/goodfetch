@@ -32,6 +32,7 @@ use goodfetch_protocol::page::session_pages::{
 use goodfetch_protocol::page::{PageId, PageOpened, SessionId};
 use goodfetch_protocol::settings::page_check::PageCheck;
 use tokio::sync::watch;
+use tracing::Instrument as _;
 
 use super::charset_refetch;
 use super::life::{Ending, PageLife};
@@ -740,6 +741,57 @@ impl Sessions {
             effect => self.page_ended(&page.run, &page.life, effect).await,
         }
         Ok(())
+    }
+
+    /// Closes the page `page_id` off the caller's path, on a task of its
+    /// Session's owner (ADR 0143, ADR 0146; #2181). Calls in flight end and
+    /// later calls raise `closed` before this returns, while `Target.closeTarget`
+    /// and the unified teardown finish on the Session's owner, which the
+    /// Session's retirement and its Run's end wait for.
+    pub(crate) fn close_page_detached(&self, page_id: &PageId) {
+        let Some(page) = self.index.page(page_id) else {
+            return;
+        };
+        let Some(open) = self.index.session(&page.session) else {
+            return;
+        };
+        let effect = match page.life.end(&Ending::Closed(ClosedValue::Page)) {
+            Ok(effect) => effect,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    page_id = %page_id.0,
+                    "a handler's browser page was closed already"
+                );
+                return;
+            }
+        };
+        let sessions = self.clone();
+        let span = page.run.identity.span().clone();
+        let page_id_owned = page_id.clone();
+        open.owner.spawn(
+            async move {
+                match effect {
+                    PageEffect::Close => {
+                        page.driver.close().await;
+                        match page.life.end(&Ending::Destroyed) {
+                            Ok(destroyed) => {
+                                sessions.page_ended(&page.run, &page.life, destroyed).await;
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    %error,
+                                    page_id = %page_id_owned.0,
+                                    "detached page close confirmation skipped"
+                                );
+                            }
+                        }
+                    }
+                    other => sessions.page_ended(&page.run, &page.life, other).await,
+                }
+            }
+            .instrument(span),
+        );
     }
 
     /// Marks a borrowed page closed without sending `Target.closeTarget`,

@@ -1233,11 +1233,10 @@ enum Navigating {
 }
 
 /// A page [`Opener`] opened whose navigation has not answered yet: dropped
-/// so, as when its opening is cancelled, it closes on a task of its Run,
-/// its navigation with it.
+/// so, as when its opening is cancelled, it closes on a task of its Session's
+/// owner (ADR 0143, ADR 0146), its navigation with it.
 struct ClosingOnDrop {
     sessions: Sessions,
-    run: Arc<BrowserRun>,
     page_id: Option<PageId>,
 }
 
@@ -1253,12 +1252,7 @@ impl Drop for ClosingOnDrop {
         let Some(page_id) = self.page_id.take() else {
             return;
         };
-        let sessions = self.sessions.clone();
-        self.run.identity.spawn(async move {
-            if let Err(error) = sessions.close_page(&page_id, false).await {
-                tracing::debug!(%error, page_id = %page_id.0, "a cancelled handler's browser page was closed already");
-            }
-        });
+        self.sessions.close_page_detached(&page_id);
     }
 }
 
@@ -1343,7 +1337,6 @@ impl BrowserPages for Opener {
             // page closes and releases its governor permit.
             let closing = ClosingOnDrop {
                 sessions: self.pages.sessions.clone(),
-                run: Arc::clone(&page.run),
                 page_id: Some(page_id.clone()),
             };
             // The document its navigation reaches is its crawl request's
@@ -1431,11 +1424,8 @@ impl BrowserPages for Opener {
     }
 
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()> {
-        Box::pin(async move {
-            if let Err(error) = self.pages.sessions.close_page(page_id, false).await {
-                tracing::debug!(%error, page_id = %page_id.0, "a handler's browser page was closed already");
-            }
-        })
+        self.pages.sessions.close_page_detached(page_id);
+        Box::pin(std::future::ready(()))
     }
 
     fn document_request<'a>(

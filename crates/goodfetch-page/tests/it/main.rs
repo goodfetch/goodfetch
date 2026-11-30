@@ -27,6 +27,7 @@ mod lending;
 mod listener_arming;
 mod locator_fill;
 mod navigation_gate;
+mod page_close;
 mod page_events_lost;
 mod page_navigation;
 mod page_request;

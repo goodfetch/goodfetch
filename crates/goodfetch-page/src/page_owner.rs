@@ -528,15 +528,16 @@ impl PageOwners {
         self.held().get(page_id)?.events().arming()
     }
 
-    /// Takes the Pages `pages` out, as each ends: each one's events close,
-    /// their calls answering, then its dialogs, then its side of the
-    /// interception.
+    /// Takes the Pages `pages` out, as each ends: each one's Consent walls
+    /// clear, then its events close (their calls answering), then its dialogs,
+    /// then its side of the interception.
     pub(crate) fn close(&self, pages: &[PageId]) {
         let ended: Vec<PageOwner> = {
             let mut held = self.held();
             pages.iter().filter_map(|page| held.remove(page)).collect()
         };
         for owner in &ended {
+            owner.consent_walls().new_document();
             owner.events().close();
             owner.dialogs().close();
             owner.interception().close();

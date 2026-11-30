@@ -359,7 +359,9 @@ pub trait BrowserPages: Send + Sync {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    /// Closes the page `page_id`, unless it is closed already.
+    /// Closes the page `page_id`, unless it is closed already. The target's
+    /// close runs off the caller's path on a task of the Session's owner,
+    /// which the Session's retirement and the Run's end wait for (ADR 0143).
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()>;
 
     /// The request a Session's browser sends for a document (ADR 0021),

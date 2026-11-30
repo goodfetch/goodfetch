@@ -7,7 +7,7 @@
 //! A Run holds at most its share of a kind's target, at least one.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use crate::sync::{AtomicBool, Mutex, MutexGuard, Ordering};
@@ -57,8 +57,8 @@ struct Member {
     reserved: [u32; 3],
     /// How many of its `browser_page` admissions are held by Spare pages.
     spare_browser_pages: u32,
-    /// How many `browser_page` places this Run owes now.
-    owed_browser_pages: u32,
+    /// Waiting Runs this Run owes a `browser_page` place to, in turn order.
+    owed_browser_pages: VecDeque<u64>,
     /// Woken when an admission of each kind is set aside for it.
     turns: [Arc<Notify>; 3],
 }
@@ -73,6 +73,10 @@ impl Member {
 
     fn below_cap(&self, index: usize, target: u32) -> bool {
         self.in_use[index] + self.reserved[index] < self.cap(target)
+    }
+
+    fn owed_browser_pages(&self) -> u32 {
+        u32::try_from(self.owed_browser_pages.len()).unwrap_or(u32::MAX)
     }
 }
 
@@ -176,7 +180,7 @@ impl Shares {
                 in_use: [0; 3],
                 reserved: [0; 3],
                 spare_browser_pages: 0,
-                owed_browser_pages: 0,
+                owed_browser_pages: VecDeque::new(),
                 turns: [(); 3].map(|()| Arc::new(Notify::new())),
             },
         );
@@ -237,15 +241,21 @@ impl State {
             else {
                 return;
             };
-            let kind = &mut self.kinds[index];
-            kind.waiting.remove(&next);
-            kind.reserved += 1;
-            kind.last = Some(next);
-            if let Some(member) = self.runs.get_mut(&next) {
-                member.reserved[index] += 1;
-                member.turns[index].notify_one();
-            }
+            self.reserve(index, next);
         }
+    }
+
+    /// Sets one admission of kind `index` aside for `run`, waking it.
+    fn reserve(&mut self, index: usize, run: u64) {
+        let Some(member) = self.runs.get_mut(&run) else {
+            return;
+        };
+        let kind = &mut self.kinds[index];
+        kind.waiting.remove(&run);
+        kind.reserved += 1;
+        kind.last = Some(run);
+        member.reserved[index] += 1;
+        member.turns[index].notify_one();
     }
 
     /// An admission of kind `index` for `run`, when its turn allows.
@@ -297,10 +307,27 @@ impl State {
     /// `run` gave an admission of kind `index` back.
     fn give_back(&mut self, run: u64, index: usize, spare: bool) {
         self.kinds[index].in_use -= 1;
-        if let Some(member) = self.runs.get_mut(&run) {
+        let owed_to = self.runs.get_mut(&run).and_then(|member| {
             member.in_use[index] -= 1;
-            if spare && index == BROWSER_PAGE {
-                member.spare_browser_pages = member.spare_browser_pages.saturating_sub(1);
+            if index == BROWSER_PAGE {
+                if spare {
+                    member.spare_browser_pages = member.spare_browser_pages.saturating_sub(1);
+                }
+                member.owed_browser_pages.pop_front()
+            } else {
+                None
+            }
+        });
+        if let Some(recipient) = owed_to {
+            let kind = &self.kinds[BROWSER_PAGE];
+            if kind.in_use + kind.reserved < kind.target
+                && kind.waiting.contains(&recipient)
+                && self
+                    .runs
+                    .get(&recipient)
+                    .is_some_and(|member| member.below_cap(BROWSER_PAGE, kind.target))
+            {
+                self.reserve(BROWSER_PAGE, recipient);
             }
         }
         self.distribute(index);
@@ -359,7 +386,7 @@ impl State {
     /// the one holding the most remaining places, with ties broken by turn.
     fn recompute_owed(&mut self) {
         for member in self.runs.values_mut() {
-            member.owed_browser_pages = 0;
+            member.owed_browser_pages.clear();
         }
         let kind = &self.kinds[BROWSER_PAGE];
         if kind.waiting.is_empty() {
@@ -387,15 +414,12 @@ impl State {
                     if run == waiter {
                         return None;
                     }
-                    let remaining_in_use =
-                        member.in_use[BROWSER_PAGE].saturating_sub(member.owed_browser_pages);
+                    let owed = member.owed_browser_pages();
+                    let remaining_in_use = member.in_use[BROWSER_PAGE].saturating_sub(owed);
                     if !may_owe(remaining_in_use, waiter_in_use) {
                         return None;
                     }
-                    let has_spare = member
-                        .spare_browser_pages
-                        .saturating_sub(member.owed_browser_pages)
-                        > 0;
+                    let has_spare = member.spare_browser_pages.saturating_sub(owed) > 0;
                     Some((
                         (has_spare, remaining_in_use, Reverse(turn_key(run, after))),
                         run,
@@ -406,7 +430,7 @@ impl State {
             if let Some(debtor) = debtor
                 && let Some(member) = self.runs.get_mut(&debtor)
             {
-                member.owed_browser_pages += 1;
+                member.owed_browser_pages.push_back(waiter);
             }
         }
     }
@@ -454,7 +478,7 @@ impl RunShare {
             .state()
             .runs
             .get(&self.run)
-            .map_or(0, |member| member.owed_browser_pages)
+            .map_or(0, Member::owed_browser_pages)
     }
 
     /// Answers once an admission of `kind` was set aside for the Run, after

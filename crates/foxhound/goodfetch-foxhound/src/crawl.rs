@@ -709,6 +709,7 @@ fn delivered(
 fn sent(answered: Result<(), Error>) {
     if let Err(error) = answered {
         tracing::debug!(
+            target: goodfetch_collie_client::logging::CLIENT,
             %error,
             "A Crawl request's answer did not reach the engine: its connection has ended."
         );

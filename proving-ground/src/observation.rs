@@ -25,8 +25,10 @@
 //!   those of its host. A connection's host is the server name its TLS
 //!   handshake asked for, else the host of its first request.
 //!
-//! Only the host names the Proving ground serves are observed; its own
-//! address (the task list, the oracle, this record) is not. At most
+//! Only the host names the Proving ground serves are observed, plus the
+//! loopback URL-identity conformance targets (`/url-identity/` and
+//! `/api/url-identity/`); its own address's control routes (the task list,
+//! the oracle, this record) are not. At most
 //! [`RECORDED_REQUEST_LIMIT`] requests are kept in detail; later ones are counted in
 //! `unrecorded_requests` and in their host's bytes, and at most
 //! [`FINDING_LIMIT`] findings, later ones counted in `unrecorded_findings`.
@@ -793,6 +795,25 @@ impl Observations {
     }
 }
 
+/// Path prefix for static and list pages of the URL-identity conformance
+/// cases, also observed on literal loopback addresses.
+pub(crate) const URL_IDENTITY_PREFIX: &str = "/url-identity/";
+
+/// Path prefix for the URL-identity JSON API, also observed on literal
+/// loopback addresses.
+pub(crate) const URL_IDENTITY_API_PREFIX: &str = "/api/url-identity/";
+
+/// Whether a request to a non-named host is a loopback URL-identity conformance
+/// target (`/url-identity/...` or `/api/url-identity/...`), which is observed
+/// while control routes (`/tasks`, `/observations`, `/oracle`, etc.) stay
+/// unobserved.
+fn is_observed_loopback_target(authority: &str, target: &str) -> bool {
+    host_name(authority)
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+        && (target.starts_with(URL_IDENTITY_PREFIX) || target.starts_with(URL_IDENTITY_API_PREFIX))
+}
+
 /// A host name without its port or a trailing dot, in lowercase.
 pub(crate) fn host_name(authority: &str) -> String {
     let name = if let Some(rest) = authority.strip_prefix('[') {
@@ -899,7 +920,15 @@ impl Connection {
             self.decide_host(&mut state, &head.authority);
             state.tls.clone()
         };
-        let (host, task) = self.observations.served(&head.authority)?;
+        let owned_loopback;
+        let (host, task) = match self.observations.served(&head.authority) {
+            Some(served) => served,
+            None if is_observed_loopback_target(&head.authority, &head.target) => {
+                owned_loopback = host_name(&head.authority);
+                (owned_loopback.as_str(), &None)
+            }
+            None => return None,
+        };
         let stream = head.http2.as_ref().map_or(0, |http2| http2.stream);
         let arrived = self.observations.stopwatch.microseconds();
         let mut state = self.observations.state();

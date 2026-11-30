@@ -12,6 +12,7 @@
 //! browser holding a page under a person or a raw CDP attach is recycled only
 //! once that page is released.
 
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use goodfetch_engine::settings::{Resolved, get_or_default};
@@ -28,17 +29,17 @@ pub(crate) struct Limits {
     /// `governor.browser.contexts_per_process`.
     pub(crate) contexts_per_process: u64,
     /// `governor.browser.recycle_pages`, when set.
-    pub(crate) pages: Option<u64>,
+    pub(crate) pages: Option<NonZeroU64>,
     /// `governor.browser.recycle_idle`.
     pub(crate) idle: Duration,
     /// `governor.browser.memory_cap`, when set.
     pub(crate) memory_cap: Option<u64>,
     /// `governor.browser.warm_up_pages`.
-    pub(crate) warm_up_pages: u64,
+    pub(crate) warm_up_pages: NonZeroU64,
     /// `governor.browser.memory_growth` (percent of warm-up size), when set.
     pub(crate) memory_growth: Option<u64>,
     /// `governor.browser.recycle_at_once`, when set.
-    pub(crate) recycle_at_once: Option<u64>,
+    pub(crate) recycle_at_once: Option<NonZeroU64>,
 }
 
 impl Limits {
@@ -57,32 +58,41 @@ impl Limits {
     }
 }
 
-/// What the pool knows of one browser when it decides.
+/// What the pool knows of one browser's request and memory history.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Use {
     /// How many requests it served.
-    pub(crate) served: u64,
-    /// How many pages are open in it now.
-    pub(crate) open_pages: usize,
+    served: u64,
     /// The highest number of open pages it has held at once.
-    pub(crate) high_water: usize,
+    high_water: usize,
     /// Requests served since `high_water` last rose.
-    pub(crate) since_high_water: u64,
+    since_high_water: u64,
     /// The memory it and its processes last used, when measured.
-    pub(crate) footprint: Option<u64>,
+    footprint: Option<u64>,
     /// The highest memory read during warm-up, when measured.
-    pub(crate) warm_up: Option<u64>,
-    /// Whether it holds a page in a Human pause, under a person in the
-    /// Live view or under a raw CDP attach bound to its lease.
-    pub(crate) held: bool,
+    warm_up: Option<u64>,
 }
 
 impl Use {
+    /// How many requests the browser has served.
+    pub(crate) fn served(&self) -> u64 {
+        self.served
+    }
+
+    /// The memory it and its processes last used, when measured.
+    pub(crate) fn footprint(&self) -> Option<u64> {
+        self.footprint
+    }
+
+    /// The highest memory read during warm-up, when measured.
+    pub(crate) fn warm_up(&self) -> Option<u64> {
+        self.warm_up
+    }
+
     /// Records one request served while `open_pages` pages are open in the
     /// browser; a new high of open pages resets the warm-up window.
     pub(crate) fn record_request(&mut self, open_pages: usize) {
         self.served = self.served.saturating_add(1);
-        self.open_pages = open_pages;
         if open_pages > self.high_water {
             self.high_water = open_pages;
             self.since_high_water = 0;
@@ -91,16 +101,11 @@ impl Use {
         }
     }
 
-    /// Updates the browser's current open page count.
-    pub(crate) fn set_open_pages(&mut self, open_pages: usize) {
-        self.open_pages = open_pages;
-    }
-
     /// Records a measured footprint, raising the warm-up size while the
     /// browser is still warming up.
     pub(crate) fn record_footprint(&mut self, footprint: u64, limits: &Limits) {
         self.footprint = Some(footprint);
-        if self.since_high_water < limits.warm_up_pages {
+        if self.since_high_water < limits.warm_up_pages.get() {
             self.warm_up = Some(self.warm_up.map_or(footprint, |prev| prev.max(footprint)));
         }
     }
@@ -119,10 +124,6 @@ pub(crate) enum Recycle {
 }
 
 impl Recycle {
-    /// Every reason the recycle rule returns.
-    #[cfg(test)]
-    pub(crate) const ALL: [Self; 3] = [Self::Pages, Self::MemoryGrowth, Self::MemoryCap];
-
     /// Its value of `goodfetch.browser.recycled`'s `reason` label.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -133,28 +134,38 @@ impl Recycle {
     }
 }
 
+fn may_recycle(draining: u64, limits: &Limits) -> bool {
+    limits
+        .recycle_at_once
+        .is_none_or(|at_once| draining < at_once.get())
+}
+
 /// Whether `browser` is recycled for `recycle_pages` alone, with no memory
 /// read, while `draining` browsers of its Run are already draining.
-pub(crate) fn recycle_pages(browser: &Use, draining: u64, limits: &Limits) -> Option<Recycle> {
-    if browser.held {
-        return None;
-    }
-    let may_recycle = limits
-        .recycle_at_once
-        .is_none_or(|at_once| draining < at_once);
-    if !may_recycle {
+pub(crate) fn recycle_pages(
+    browser: &Use,
+    held: bool,
+    draining: u64,
+    limits: &Limits,
+) -> Option<Recycle> {
+    if held || !may_recycle(draining, limits) {
         return None;
     }
     limits
         .pages
-        .filter(|pages| browser.served >= *pages)
+        .filter(|pages| browser.served >= pages.get())
         .map(|_| Recycle::Pages)
 }
 
 /// Whether `browser` is recycled under `limits` while `draining` browsers of
 /// its Run are already draining, and why.
-pub(crate) fn recycle(browser: &Use, draining: u64, limits: &Limits) -> Option<Recycle> {
-    if browser.held {
+pub(crate) fn recycle(
+    browser: &Use,
+    held: bool,
+    draining: u64,
+    limits: &Limits,
+) -> Option<Recycle> {
+    if held {
         return None;
     }
     if let (Some(cap), Some(footprint)) = (limits.memory_cap, browser.footprint)
@@ -162,18 +173,13 @@ pub(crate) fn recycle(browser: &Use, draining: u64, limits: &Limits) -> Option<R
     {
         return Some(Recycle::MemoryCap);
     }
-    let may_recycle = limits
-        .recycle_at_once
-        .is_none_or(|at_once| draining < at_once);
-    if !may_recycle {
+    if let Some(why) = recycle_pages(browser, held, draining, limits) {
+        return Some(why);
+    }
+    if !may_recycle(draining, limits) {
         return None;
     }
-    if let Some(pages) = limits.pages
-        && browser.served >= pages
-    {
-        return Some(Recycle::Pages);
-    }
-    if browser.since_high_water >= limits.warm_up_pages
+    if browser.since_high_water >= limits.warm_up_pages.get()
         && let (Some(growth), Some(warm_up), Some(footprint)) =
             (limits.memory_growth, browser.warm_up, browser.footprint)
         && u128::from(footprint) * 100 > u128::from(warm_up) * u128::from(growth)

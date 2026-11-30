@@ -456,8 +456,8 @@ pub const BROWSER_CONTEXTS_PER_PROCESS: Setting = Setting {
 /// `governor.browser.recycle_pages` (ADRs 0040, 0143).
 pub const BROWSER_RECYCLE_PAGES: Setting = Setting {
     name: "governor.browser.recycle_pages",
-    description: "How many requests a browser serves before it is recycled; unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
-    kind: ValueKind::Count,
+    description: "How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
+    kind: ValueKind::CountFromOne,
     default: unset,
     clearable: true,
     authority: Authority::Every,
@@ -501,8 +501,8 @@ pub const BROWSER_MEMORY_CAP: Setting = Setting {
 /// `governor.browser.warm_up_pages` (ADR 0143).
 pub const BROWSER_WARM_UP_PAGES: Setting = Setting {
     name: "governor.browser.warm_up_pages",
-    description: "How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32.",
-    kind: ValueKind::Count,
+    description: "How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).",
+    kind: ValueKind::CountFromOne,
     default: thirty_two,
     clearable: false,
     authority: Authority::Every,
@@ -531,8 +531,8 @@ pub const BROWSER_MEMORY_GROWTH: Setting = Setting {
 /// `governor.browser.recycle_at_once` (ADR 0143).
 pub const BROWSER_RECYCLE_AT_ONCE: Setting = Setting {
     name: "governor.browser.recycle_at_once",
-    description: "How many browsers of a Run may drain for memory growth or request count at once: 1; unset means no limit. `memory_cap`, idleness and critical shedding never wait.",
-    kind: ValueKind::Count,
+    description: "How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.",
+    kind: ValueKind::CountFromOne,
     default: one,
     clearable: true,
     authority: Authority::Every,

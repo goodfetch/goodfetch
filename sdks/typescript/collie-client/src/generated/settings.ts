@@ -473,7 +473,7 @@ export interface Settings {
        */
       readonly pageMemoryCap?: number;
       /**
-       * How many browsers of a Run may drain for memory growth or request count at once: 1; unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+       * How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
        *
        * `governor.browser.recycle_at_once`.
        */
@@ -485,13 +485,13 @@ export interface Settings {
        */
       readonly recycleIdle?: number;
       /**
-       * How many requests a browser serves before it is recycled; unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+       * How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
        *
        * `governor.browser.recycle_pages`.
        */
       readonly recyclePages?: number | null;
       /**
-       * How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32.
+       * How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
        *
        * `governor.browser.warm_up_pages`.
        */
@@ -1537,7 +1537,7 @@ export interface RunSettings {
        */
       readonly pageMemoryCap?: number;
       /**
-       * How many browsers of a Run may drain for memory growth or request count at once: 1; unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+       * How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
        *
        * `governor.browser.recycle_at_once`.
        */
@@ -1549,13 +1549,13 @@ export interface RunSettings {
        */
       readonly recycleIdle?: number;
       /**
-       * How many requests a browser serves before it is recycled; unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+       * How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
        *
        * `governor.browser.recycle_pages`.
        */
       readonly recyclePages?: number | null;
       /**
-       * How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32.
+       * How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
        *
        * `governor.browser.warm_up_pages`.
        */

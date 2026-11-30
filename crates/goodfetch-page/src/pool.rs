@@ -893,26 +893,16 @@ impl Pool {
         .unwrap_or(u64::MAX)
     }
 
-    /// Judges `recycle_pages` alone for browser `number`, with no memory read,
-    /// returning `true` if the browser moved to [`Stage::Retiring`].
-    fn judge_pages(&self, browsers: &mut Browsers, number: u64) -> bool {
-        let draining = Self::draining(browsers);
+    /// Retires browser `number` for `why`, records its metric and settles it.
+    fn retire(&self, browsers: &mut Browsers, number: u64, why: rules::Recycle) {
         let Some(pooled) = browsers.list.get_mut(&number) else {
-            return false;
-        };
-        if pooled.stage != Stage::Serving {
-            return false;
-        }
-        let mut usage = pooled.usage.clone();
-        usage.held = pooled.held > 0;
-        let Some(why) = rules::recycle_pages(&usage, draining, &self.shared.limits) else {
-            return false;
+            return;
         };
         tracing::info!(
             browser = number,
             ?why,
-            footprint = ?pooled.usage.footprint,
-            warm_up = ?pooled.usage.warm_up,
+            footprint = ?pooled.usage.footprint(),
+            warm_up = ?pooled.usage.warm_up(),
             "a browser of the Run is recycled"
         );
         self.shared
@@ -922,6 +912,27 @@ impl Pool {
             .browser_recycled(why.as_str());
         pooled.stage = Stage::Retiring;
         self.settle(browsers, number);
+    }
+
+    /// Judges `recycle_pages` alone for browser `number`, with no memory read,
+    /// returning `true` if the browser moved to [`Stage::Retiring`].
+    fn judge_pages(&self, browsers: &mut Browsers, number: u64) -> bool {
+        let draining = Self::draining(browsers);
+        let Some(pooled) = browsers.list.get(&number) else {
+            return false;
+        };
+        if pooled.stage != Stage::Serving {
+            return false;
+        }
+        let Some(why) = rules::recycle_pages(
+            &pooled.usage,
+            pooled.held > 0,
+            draining,
+            &self.shared.limits,
+        ) else {
+            return false;
+        };
+        self.retire(browsers, number, why);
         true
     }
 
@@ -944,7 +955,7 @@ impl Pool {
                 .list
                 .get(&number)
                 .expect("invariant: the browser was just checked");
-            (pooled.browser.process(), pooled.usage.served)
+            (pooled.browser.process(), pooled.usage.served())
         };
         let footprint = match process {
             Some(process) if served > 0 => {
@@ -978,26 +989,16 @@ impl Pool {
                 .usage
                 .record_footprint(footprint, &self.shared.limits);
         }
-        let mut usage = pooled.usage.clone();
-        usage.held = pooled.held > 0;
-        let Some(why) = rules::recycle(&usage, draining, &self.shared.limits) else {
+        let Some(why) = rules::recycle(
+            &pooled.usage,
+            pooled.held > 0,
+            draining,
+            &self.shared.limits,
+        ) else {
             return pooled.stage;
         };
-        tracing::info!(
-            browser = number,
-            ?why,
-            footprint = ?pooled.usage.footprint,
-            warm_up = ?pooled.usage.warm_up,
-            "a browser of the Run is recycled"
-        );
-        self.shared
-            .run
-            .identity
-            .metrics()
-            .browser_recycled(why.as_str());
-        pooled.stage = Stage::Retiring;
         // The asker's `Opening` keeps it from closing here.
-        self.settle(&mut browsers, number);
+        self.retire(&mut browsers, number, why);
         Stage::Retiring
     }
 
@@ -1033,8 +1034,6 @@ impl Pool {
             if *open == 0 {
                 pooled.open.remove(&seat);
             }
-            let open_pages = pooled.open_pages();
-            pooled.usage.set_open_pages(open_pages);
         }
         self.settle(&mut browsers, number);
     }

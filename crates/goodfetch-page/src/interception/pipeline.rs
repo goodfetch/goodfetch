@@ -181,6 +181,10 @@ pub(super) struct PageContext {
     /// Shared Human pause approval registry for model/Recipe unlisted-domain
     /// navigation prompts (ADR 0056; ticket #745).
     approvals: Option<(Approvals, Arc<BrowserRun>, String)>,
+    /// Monotonic send instants of gated navigation requests in flight, keyed
+    /// by interception ID, so [`Self::responded`] measures send-to-response
+    /// latency for `NavigationGate::answered` (#1621). Bounded to 64 entries.
+    sent_at: Mutex<BTreeMap<PausedId, (Option<NetworkId>, tokio::time::Instant)>>,
     /// The Run trace's request log, where a refusal no page's event
     /// reports is recorded.
     log: Arc<RequestLog>,
@@ -270,10 +274,11 @@ impl PageContext {
             authenticated: Mutex::owned(Authenticated::default(), owner.clone()),
             secret_headers: Mutex::owned(BTreeMap::new(), owner.clone()),
             permit: Mutex::owned(None, owner.clone()),
-            proxy_permit: Mutex::owned(None, owner),
+            proxy_permit: Mutex::owned(None, owner.clone()),
             lookups: None,
             source_domains: None,
             approvals: None,
+            sent_at: Mutex::owned(BTreeMap::new(), owner),
             log: Arc::new(RequestLog::new(&run.lists.trace)),
             run,
         }
@@ -374,6 +379,7 @@ pub(super) async fn dispatch(mut events: InterceptionEvents, context: Arc<PageCo
     // the reader answers itself ends as the browser fails its answers.
     lock(&context.responses).clear();
     lock(&context.storing).clear();
+    lock(&context.sent_at).clear();
     context.clear_recorded_responses();
     while answering.answers.next().await.is_some() {}
 }
@@ -605,6 +611,9 @@ impl PageContext {
             }
         }
         let credentials_given = challenged.credentials_given;
+        if credentials_given && navigation && self.driver.value().gate().is_some() {
+            self.record_sent_at(required.id(), None);
+        }
         let answered = self
             .cdp
             .continue_with_auth(required.id(), challenged.response)
@@ -689,8 +698,12 @@ impl PageContext {
         if document && self.driver.proxy().is_some() {
             return true;
         }
-        let responded = paused.responded() && !cdp_response::redirects(paused.status());
-        if document && responded && self.driver.reader().is_some() {
+        let responded = paused.responded();
+        if document
+            && responded
+            && !cdp_response::redirects(paused.status())
+            && self.driver.reader().is_some()
+        {
             return true;
         }
         let judged = responded && self.driver.value().gate().is_some();
@@ -1531,6 +1544,26 @@ impl PageContext {
         }
     }
 
+    /// Records the monotonic send instant of a gated navigation request,
+    /// bounded to 64 in-flight entries (STYLE.md: every buffer is bounded).
+    fn record_sent_at(&self, id: &PausedId, network_id: Option<NetworkId>) {
+        let mut sent = lock(&self.sent_at);
+        let existing_net = sent.get(id).and_then(|(net, _)| net.clone());
+        if !sent.contains_key(id)
+            && sent.len() >= 64
+            && let Some(oldest) = sent.keys().next().cloned()
+        {
+            sent.remove(&oldest);
+        }
+        sent.insert(
+            id.clone(),
+            (
+                network_id.or(existing_net),
+                self.run.identity().clock().now(),
+            ),
+        );
+    }
+
     /// Sends `held` on with `command`, a main-frame navigation's URL
     /// becoming the page's document, then tells the gate that admitted it
     /// that the browser took the command, so a delay counts from its send
@@ -1554,7 +1587,25 @@ impl PageContext {
                 .prepare_page_scriptlets(&self.cdp, held.url())
                 .await;
         }
+        let track_latency = if held.navigation {
+            self.driver.value().gate().is_some()
+        } else {
+            carried.is_some_and(|page| {
+                page.navigating
+                    .as_ref()
+                    .map_or(&self.driver, |navigating| &navigating.driver)
+                    .value()
+                    .gate()
+                    .is_some()
+            })
+        };
+        if track_latency {
+            self.record_sent_at(held.paused.id(), held.paused.network_id().cloned());
+        }
         if let Err(failure) = self.cdp.continue_request(command).await {
+            if track_latency {
+                lock(&self.sent_at).remove(held.paused.id());
+            }
             tracing::debug!(?failure, "a paused request went before it was sent on");
             // A `fetch` whose request was never sent on gets no response.
             if fetch {
@@ -1725,6 +1776,7 @@ impl PageContext {
             fetching.network_id.as_ref().map(NetworkId::as_str) != network_id
         });
         lock(&self.storing).retain(|_, storing| !storing.sent_as(failed.network_id()));
+        lock(&self.sent_at).retain(|_, (id, _)| id.as_ref().map(NetworkId::as_str) != network_id);
         if let Some(sequence) = lock(&self.recorded_responses).remove(failed.network_id())
             && crate::cdp::driver::cdp_response::cut_after_sent_on(&failed.error())
             && let Some(caching) = self.state.caching.as_ref()
@@ -1827,6 +1879,8 @@ impl PageContext {
                 NavigationKind::RouteRewrite
             } else if held.own_fetch && redirect {
                 NavigationKind::OwnRedirect
+            } else if held.own_fetch && self.state.take_own_lead(held.url()) {
+                NavigationKind::OwnDocument
             } else if redirect {
                 NavigationKind::Redirect
             } else {
@@ -1994,7 +2048,23 @@ impl PageContext {
             .remove(paused.id())
             .and_then(|page| page.upgrade());
         let storing = lock(&self.storing).remove(paused.id());
+        let sent_at = lock(&self.sent_at).remove(paused.id()).map(|(_, at)| at);
         let status = paused.status();
+        if paused.responded()
+            && let Some(sent) = sent_at
+        {
+            let latency = self.run.identity().clock().now().duration_since(sent);
+            if document {
+                self.driver.answered(paused.url(), latency).await;
+            } else if let Some(carried) = carried.as_deref() {
+                carried
+                    .navigating
+                    .as_ref()
+                    .map_or(&self.driver, |navigating| &navigating.driver)
+                    .answered(paused.url(), latency)
+                    .await;
+            }
+        }
         if document {
             self.proxy_answered(paused, status).await;
         }

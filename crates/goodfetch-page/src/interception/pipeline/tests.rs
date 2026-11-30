@@ -833,3 +833,204 @@ fn answered_from_store_short_body_stages_cut_and_raises_response_truncated() {
 
     assert_eq!(code, "response_truncated");
 }
+
+#[derive(Debug, Default)]
+struct RecordingLatencyGate {
+    admitted: Mutex<Vec<(String, crate::page_value::NavigationKind)>>,
+    answered: Mutex<Vec<(String, std::time::Duration)>>,
+}
+
+impl NavigationGate for RecordingLatencyGate {
+    fn admit<'a>(&'a self, navigation: &'a Navigation) -> Admission<'a> {
+        self.admitted
+            .lock()
+            .push((navigation.url.clone(), navigation.kind));
+        Box::pin(async { Ok(Permit::unlimited()) })
+    }
+
+    fn sending<'a>(&'a self, _url: &'a str) -> crate::page_value::Sending<'a> {
+        Box::pin(async {})
+    }
+
+    fn answered<'a>(
+        &'a self,
+        url: &'a str,
+        latency: std::time::Duration,
+    ) -> crate::page_value::Answered<'a> {
+        self.answered.lock().push((url.to_owned(), latency));
+        Box::pin(async {})
+    }
+
+    fn judge_document<'a>(&'a self, _response: &'a DocumentResponse<'a>) -> DocumentJudgment<'a> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reads_document_body(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug)]
+struct SharedLatencyGate(Arc<RecordingLatencyGate>);
+
+impl NavigationGate for SharedLatencyGate {
+    fn admit<'a>(&'a self, navigation: &'a Navigation) -> Admission<'a> {
+        self.0.admit(navigation)
+    }
+
+    fn sending<'a>(&'a self, url: &'a str) -> crate::page_value::Sending<'a> {
+        self.0.sending(url)
+    }
+
+    fn answered<'a>(
+        &'a self,
+        url: &'a str,
+        latency: std::time::Duration,
+    ) -> crate::page_value::Answered<'a> {
+        NavigationGate::answered(&*self.0, url, latency)
+    }
+
+    fn judge_document<'a>(&'a self, response: &'a DocumentResponse<'a>) -> DocumentJudgment<'a> {
+        self.0.judge_document(response)
+    }
+
+    fn reads_document_body(&self) -> bool {
+        self.0.reads_document_body()
+    }
+}
+
+async fn send_paused(cdp: &CdpPage, played: &mut Played, params: Value) -> PausedRequest {
+    let mut stream = cdp.paused_events(false);
+    assert!(played.send(&[event("Fetch.requestPaused", params)]).await);
+    let Some(InterceptionEvent::Paused(paused)) = stream.next().await else {
+        panic!("expected requestPaused");
+    };
+    paused
+}
+
+fn paused_request_params(req_id: &str, net_id: &str, target: &str) -> Value {
+    json!({
+        "requestId": req_id,
+        "networkId": net_id,
+        "frameId": replay::FRAME,
+        "resourceType": "Document",
+        "request": {
+            "url": target,
+            "method": "GET",
+            "headers": {},
+            "initialPriority": "VeryHigh",
+            "referrerPolicy": "strict-origin-when-cross-origin",
+        },
+    })
+}
+
+/// The pipeline records send-to-response latency through
+/// `NavigationGate::answered` for main-frame navigations, and marks only the
+/// first request of a crawl request's own fetch as `NavigationKind::OwnDocument`
+/// (#1621).
+#[test]
+fn navigation_gate_receives_answered_latency_and_own_document_once() {
+    use crate::page_value::NavigationKind;
+
+    let (admitted, answered) = runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let gate = Arc::new(RecordingLatencyGate::default());
+        let value = PageValue::new(SharedLatencyGate(Arc::clone(&gate)), AlwaysHoldLease);
+        let (driver, mut played, mut connection) = played_page();
+        let driver = driver.with_value(value, live.run.identity.clock());
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let context = page_context(&live, &driver, &events, cell.subscribe(), None);
+        let cdp = CdpPage::of(&driver);
+        let url = "https://pacing.test/articles/1";
+        assert!(context.state.set_own(
+            crate::page_value::OwnFetch {
+                url,
+                method: "GET",
+                headers: None,
+                body: None,
+                bypass_cache: false,
+                filter_lists_off: false,
+            },
+            None,
+        ));
+
+        let run_case = async {
+            let first_req = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("req-1", "net-1", url),
+            )
+            .await;
+            tokio::join!(
+                context.intercept(first_req),
+                ack_command(&mut played, "Fetch.continueRequest"),
+            );
+
+            let first_resp = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "req-1",
+                    "net-1",
+                    replay::FRAME,
+                    url,
+                    200,
+                    &[("Content-Type", "text/html")],
+                ),
+            )
+            .await;
+            tokio::join!(
+                context.responded(&first_resp),
+                reply_body_and_next(
+                    &mut played,
+                    "Fetch.continueResponse",
+                    Some(b"<html></html>")
+                ),
+            );
+
+            // A second non-redirect navigation while `own` is still set (e.g. a
+            // script navigation) must NOT reuse `OwnDocument`.
+            let second_req = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("req-2", "net-2", "https://pacing.test/articles/2"),
+            )
+            .await;
+            tokio::join!(
+                context.intercept(second_req),
+                ack_command(&mut played, "Fetch.continueRequest"),
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+
+        let admitted = gate.admitted.lock().clone();
+        let answered = gate.answered.lock().clone();
+        drop((context, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+        (admitted, answered)
+    });
+
+    assert_eq!(
+        admitted,
+        vec![
+            (
+                "https://pacing.test/articles/1".to_owned(),
+                NavigationKind::OwnDocument
+            ),
+            (
+                "https://pacing.test/articles/2".to_owned(),
+                NavigationKind::Document
+            ),
+        ]
+    );
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0].0, "https://pacing.test/articles/1");
+}

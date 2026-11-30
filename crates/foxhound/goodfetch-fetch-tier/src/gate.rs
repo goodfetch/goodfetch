@@ -99,8 +99,8 @@ use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_frontier::DomainKeys;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{
-    Admission, DocumentJudgment, DocumentResponse, Navigation, NavigationGate, NavigationKind,
-    Permit, RedirectAction, RedirectJudgment, RedirectResponse, Refusal, Sending,
+    Admission, Answered, DocumentJudgment, DocumentResponse, Navigation, NavigationGate,
+    NavigationKind, Permit, RedirectAction, RedirectJudgment, RedirectResponse, Refusal, Sending,
 };
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::crawl::{
@@ -701,23 +701,50 @@ impl HandOver {
         };
         let run = &of_run.run.identity;
         let key = of_run.keys.key(url);
-        if let Some(send_at) = lead.then(|| self.reserved_send.take()).flatten() {
+        let late_reserved = if let Some(send_at) = lead.then(|| self.reserved_send.take()).flatten()
+        {
             if let Ok(wait) = send_at.duration_since(run.clock().wall())
                 && !wait.is_zero()
             {
                 let _waiting = self.lease.permit_wait(url);
                 run.clock().sleep(wait).await;
             }
-            return goodfetch_frontier::settled_at_send(politeness, &key, run.clock(), send_at)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, run_id = %run.id(), "a request's start at its send was not recorded: it is not sent");
-                    unrecorded(url, &error)
-                });
-        }
+            if run
+                .clock()
+                .wall()
+                .duration_since(send_at)
+                .is_ok_and(|late| !late.is_zero())
+            {
+                Some(send_at)
+            } else {
+                return goodfetch_frontier::settled_at_send(politeness, &key, run.clock(), send_at)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, run_id = %run.id(), "a request's start at its send was not recorded: it is not sent");
+                        unrecorded(url, &error)
+                    });
+            }
+        } else {
+            None
+        };
         let pace = lead.then_some(of_run.pace);
         loop {
-            match goodfetch_frontier::started_at_send(politeness, &key, run.clock(), pace).await {
+            let attempt = match late_reserved {
+                Some(send_at) => {
+                    goodfetch_frontier::settle_late_send(
+                        politeness,
+                        &key,
+                        run.clock(),
+                        send_at,
+                        of_run.pace,
+                    )
+                    .await
+                }
+                None => {
+                    goodfetch_frontier::started_at_send(politeness, &key, run.clock(), pace).await
+                }
+            };
+            match attempt {
                 Ok(Some(until)) => {
                     let _waiting = self.lease.permit_wait(url);
                     if let Ok(wait) = until.duration_since(run.clock().wall()) {
@@ -778,10 +805,16 @@ impl RunHandOver {
     /// Records `hop`'s `latency` for its domain key, for every run sharing
     /// it, while the Run's adaptive delay is on.
     pub(crate) async fn answered(&self, hop: &Hop, latency: Duration) {
+        self.answered_url(hop.url.as_str(), latency).await;
+    }
+
+    /// Records the `latency` of a response from `url` for its domain key, for
+    /// every run sharing it, while the Run's adaptive delay is on (#1621).
+    pub(crate) async fn answered_url(&self, url: &str, latency: Duration) {
         let Some(politeness) = self.politeness.as_ref().filter(|_| self.adaptive_delay) else {
             return;
         };
-        let key = self.keys.key(hop.url.as_str());
+        let key = self.keys.key(url);
         if let Err(error) = goodfetch_frontier::latency_measured(politeness, &key, latency).await {
             tracing::warn!(%error, run_id = %self.run.identity.id(), "a response's latency was not recorded for its domain");
         }
@@ -907,8 +940,17 @@ impl NavigationGate for Gate {
                         }));
                         return Err(Refusal::Egress(refused));
                     }
-                    match self.admitted(&url).await {
+                    let own_document = navigation.kind == NavigationKind::OwnDocument;
+                    match self.admitted_for(&url, own_document).await {
                         Ok(permit) => {
+                            if own_document
+                                && self.0.of_run.keys.key(url.as_str()) == self.0.domain_key
+                                && let Err(error) = self.0.sent(url.as_str(), true).await
+                            {
+                                let message = error.message().to_owned();
+                                self.0.browser_stop.record(Stop::failed(error));
+                                return Err(Refusal::Aborted { message });
+                            }
                             if let Some(hop) = pending {
                                 self.0.browser_chain.commit_pending(hop);
                             }
@@ -940,6 +982,17 @@ impl NavigationGate for Gate {
             if Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
                 // Warned of where it failed.
                 let _ = self.0.sent(url, false).await;
+            }
+        })
+    }
+
+    /// Records the response's send-to-answer `latency` for its domain key, for
+    /// every run sharing it, while `politeness.domain.adaptive_delay` is on
+    /// (#1621).
+    fn answered<'a>(&'a self, url: &'a str, latency: Duration) -> Answered<'a> {
+        Box::pin(async move {
+            if Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+                self.0.of_run.answered_url(url, latency).await;
             }
         })
     }
@@ -1181,6 +1234,17 @@ impl Gate {
     /// Admits a request to `url`, or refuses it by the site's preferences
     /// ([`SitePreferences::judged`]).
     pub(crate) async fn admitted(&self, url: &Url) -> Result<Permit, site_preferences::NotAllowed> {
+        self.admitted_for(url, false).await
+    }
+
+    /// Admits a request to `url`, skipping a fresh own-key start/token when
+    /// `own_document` is `true` because Frontier admission already took the
+    /// crawl request's Permit and reserved its start (#1621).
+    async fn admitted_for(
+        &self,
+        url: &Url,
+        own_document: bool,
+    ) -> Result<Permit, site_preferences::NotAllowed> {
         let hand_over = &self.0.of_run;
         let run = &hand_over.run.identity;
         let preferences = &hand_over.site_preferences;
@@ -1209,9 +1273,22 @@ impl Gate {
             })
             .await?;
         let crawl_delay = allowed.crawl_delay.unwrap_or_default();
-        let start = self
-            .start(&key, own, before, reading.as_ref(), crawl_delay)
-            .await;
+        let start = if own_document && own {
+            let spacing = hand_over.domain_delay.max(crawl_delay);
+            match reading.as_ref() {
+                Some(read) => match read
+                    .start_after(hand_over.politeness.as_ref(), run, &key, spacing)
+                    .await
+                {
+                    AfterRobotsTxt::At(start) => Some(start),
+                    AfterRobotsTxt::Kept => None,
+                },
+                None => None,
+            }
+        } else {
+            self.start(&key, own, before, reading.as_ref(), crawl_delay)
+                .await
+        };
         if let Some(wait) = start.and_then(|start| start.duration_since(run.clock().wall()).ok()) {
             run.clock().sleep(wait).await;
         }
@@ -1229,10 +1306,11 @@ impl Gate {
     /// robots.txt it `read`, while the fetch of it is less than the delay
     /// before, the delay between starts and the Crawl-delay after that
     /// fetch's response arrived and after the last start
-    /// ([`Reading::start_after`]); else, on the attempt's own key, the
-    /// same after the last start; on another key, whose Permit its
-    /// domain's rule already spaced, the Crawl-delay after the start
-    /// `before` it.
+    /// ([`Reading::start_after`]), plus its rate token when rated (#1621);
+    /// else, on the attempt's own key, paced by delay, Crawl-delay, adaptive
+    /// delay and rate in one Politeness step (`start_paced`); on another key,
+    /// whose Permit its domain's rule already spaced, the Crawl-delay after
+    /// the start `before` it and its send bucket advanced when rated.
     async fn start(
         &self,
         key: &str,
@@ -1249,16 +1327,35 @@ impl Gate {
                 .start_after(hand_over.politeness.as_ref(), run, key, spacing)
                 .await
         {
+            if hand_over.pace.is_rated()
+                && let Some(politeness) = hand_over.politeness.as_ref()
+            {
+                if own {
+                    let rated =
+                        goodfetch_frontier::take_rate_at(politeness, key, start, hand_over.pace)
+                            .await
+                            .inspect_err(|error| {
+                                tracing::warn!(%error, run_id = %run.id(), "a handler's rate token after robots.txt was not taken");
+                            })
+                            .unwrap_or(start);
+                    return Some(rated);
+                }
+                if let Err(error) =
+                    goodfetch_frontier::started_again(politeness, key, start, Some(hand_over.pace))
+                        .await
+                {
+                    tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start after robots.txt was not recorded");
+                }
+            }
             return Some(start);
         }
         // No run shares the domain, and no last start is known: the request
         // goes once its robots.txt's spacing passed.
         let politeness = hand_over.politeness.as_ref()?;
         let wall = run.clock().wall();
-        // The start its spacing runs from, when it takes its start at once.
-        let after = own.then(|| wall.checked_sub(spacing).unwrap_or(wall));
-        if let Some(after) = after {
-            return goodfetch_frontier::start_after(politeness, key, after, spacing)
+        if own {
+            let crawl = (!crawl_delay.is_zero()).then_some(crawl_delay);
+            return goodfetch_frontier::start_paced(politeness, key, wall, crawl, hand_over.pace)
                 .await
                 .inspect_err(|error| {
                     tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start was not taken");
@@ -1268,8 +1365,9 @@ impl Gate {
         let start = before
             .map(|before| before + crawl_delay)
             .filter(|start| *start > wall);
+        let pace = hand_over.pace.is_rated().then_some(hand_over.pace);
         if let Err(error) =
-            goodfetch_frontier::started_again(politeness, key, start.unwrap_or(wall)).await
+            goodfetch_frontier::started_again(politeness, key, start.unwrap_or(wall), pace).await
         {
             tracing::warn!(%error, run_id = %run.id(), "a handler's navigation start was not recorded");
         }
@@ -1320,7 +1418,7 @@ impl Gate {
             })
             .await?;
         if let (Some(at), Some(politeness)) = (reading.fetched(), &hand_over.politeness)
-            && let Err(error) = goodfetch_frontier::started_again(politeness, key, at).await
+            && let Err(error) = goodfetch_frontier::started_again(politeness, key, at, None).await
         {
             tracing::warn!(%error, run_id = %run.id(), "a robots.txt fetch's start was not recorded");
         }

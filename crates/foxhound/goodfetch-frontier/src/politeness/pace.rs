@@ -60,6 +60,11 @@ impl Pace {
             || self.rate.is_some()
     }
 
+    /// Whether a per-domain rate (`politeness.domain.rate`) is set.
+    pub fn is_rated(&self) -> bool {
+        self.rate.is_some()
+    }
+
     /// The delay between starts on a domain key whose hosts ask for
     /// `crawl_delays` (ADR 0086) and whose responses' latency averages
     /// `latency` milliseconds: the longest of `politeness.domain.delay`,

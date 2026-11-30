@@ -71,8 +71,8 @@ pub use learn::{
 };
 pub use politeness::{
     CrawlDelays, Pace, crawl_delay_read, last_start, latency_measured, longest_wait, paces,
-    refuse_second_copies, settled_at_send, start_after, start_after_robots_txt, started_again,
-    started_at_send,
+    refuse_second_copies, settle_late_send, settled_at_send, start_after_robots_txt, start_paced,
+    started_again, started_at_send, take_rate_at,
 };
 pub use queues::{DomainQueues, LANE_FIRST_VISIT, LANE_REVISIT, LANE_SOURCE};
 pub use robots_txt::{SharedRobotsTxt, TABLES as ROBOTS_TXT_TABLES};

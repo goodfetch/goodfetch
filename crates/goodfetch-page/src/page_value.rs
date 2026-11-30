@@ -756,6 +756,11 @@ pub enum NavigationKind {
     /// (ADR 0104): judged as a Hook's rewrite against scope, domain policy,
     /// robots.txt and Site preferences.
     RouteRewrite,
+    /// The first main-frame request of a crawl request's own document fetch
+    /// (ADRs 0086 and 0093): its Frontier admission already took its Permit
+    /// and reserved its start, so the gate checks site preferences and paces
+    /// its send without double-taking a start (#1621).
+    OwnDocument,
     /// A redirect or refresh-stub hop of a crawl request's own document fetch
     /// (ADR 0118): judged against scope, domain policy, duplicate visits,
     /// robots.txt, Site preferences, and Politeness.
@@ -851,6 +856,9 @@ pub type Admission<'a> = Pin<Box<dyn Future<Output = Result<Permit, Refusal>> + 
 /// The boxed future [`NavigationGate::sending`] answers.
 pub type Sending<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
+/// The boxed future [`NavigationGate::answered`] answers.
+pub type Answered<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
 /// A 3xx response on a crawl request's own main-frame navigation, paused
 /// before the browser follows it (ADR 0118).
 #[derive(Clone, Copy, Debug)]
@@ -905,6 +913,12 @@ pub trait NavigationGate: Debug + Send + Sync {
     /// send, never from its admission). The page waits for it before it
     /// acts on the request's next event.
     fn sending<'a>(&'a self, url: &'a str) -> Sending<'a>;
+
+    /// Hears that a request to `url` it admitted answered `latency` after it
+    /// was sent, for `politeness.domain.adaptive_delay` (#1621).
+    fn answered<'a>(&'a self, _url: &'a str, _latency: std::time::Duration) -> Answered<'a> {
+        Box::pin(std::future::ready(()))
+    }
 
     /// Judges the document a main-frame navigation's response carries, for
     /// a signal the response itself sends (aipref's `Content-Usage` header,

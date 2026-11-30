@@ -1053,30 +1053,28 @@ fn a_change_to_a_crates_tests_folder_reaches_its_tests_alone() {
     "crates/goodfetch-collie/tests/it/log.rs",
     true
 )]
-// Known limit, ADR 0135's note of 2026-11-22: the crate is named only in
-// the file the value comes from, which the search does not follow.
+// Without the imported module naming the crate, an unresolved import stays narrow.
 #[case::a_value_naming_the_crate_in_another_file(
     "test-support/python/src/goodfetch_test_support/cases.py",
     "from .crates import COLLIE\n\n\ndef cases():\n    return COLLIE / \"tests\" / \"it\"\n",
     "crates/goodfetch-collie/tests/it/log.rs",
     false
 )]
-// Known limit, ADR 0135's note of 2026-11-22: a glob names no crate, and
-// the search matches no glob against paths.
+// Blind spot 3 (spec #4191, #4233): a crate-rooted glob matching the changed
+// `tests/` path keeps the crate's wide reach.
 #[case::a_glob_naming_no_crate(
     "crates/goodfetch-conformance/web/cases.ts",
     r#"const cases = globSync("crates/*/tests/it/*.rs");"#,
     "crates/goodfetch-collie/tests/it/log.rs",
-    false
+    true
 )]
-// Known limit, ADR 0135's note of 2026-11-22: Markdown names a file only
-// through the crate's folder or name just before `tests`, so a table that
-// splits them across two columns names none.
+// Blind spot 4 (spec #4191, #4233): a Markdown table row pairing the crate and
+// the `tests/` path across columns keeps the crate's wide reach.
 #[case::a_markdown_table_splitting_the_crate_and_the_path(
     "test-support/fixtures/ssrf/README.md",
     "| goodfetch-collie | tests/it/navigation_egress.rs |\n",
     "crates/goodfetch-collie/tests/it/navigation_egress.rs",
-    false
+    true
 )]
 fn a_tests_file_named_outside_its_folder_keeps_its_crates_reach(
     #[case] reader: &str,
@@ -1317,5 +1315,197 @@ fn t2_affected_selection_path_triggers_miri_and_loom(
         selection.selects(Job::Loom),
         expects_loom,
         "loom mismatch for {path}:\n{selection}"
+    );
+}
+
+/// Multi-file helper for Zeng et al. (MSR '24) regression-triad fixtures
+/// (#4233): writes all `files` and `changed` into a temporary tree and returns
+/// the selection plus whether the witness crate (`goodfetch-conformance`) was
+/// selected.
+fn selection_with_readers(files: &[(&str, &str)], changed: &str) -> (Selection, bool) {
+    let root = tempfile::tempdir().unwrap();
+    for (path, text) in files {
+        write(root.path(), path, text);
+    }
+    write(root.path(), changed, "// witness test fixture\n");
+    let members = WorkspaceMembers {
+        workspace: fixture(),
+    };
+    let selection = select_with_readers(
+        root.path(),
+        &members,
+        &[RepoPath::new(changed)],
+        &ChangedParts::default(),
+    )
+    .unwrap();
+    let conformance = value(&selection, "crates")
+        .split(' ')
+        .any(|krate| krate == "goodfetch-conformance");
+    (selection, conformance)
+}
+
+/// Zeng et al. (MSR '24) regression triad (#4233): proves all 4 audited
+/// `xtask::affected::readers` blind spots now select their witness tests
+/// (`goodfetch-conformance`) when the target `tests/` file changes, while
+/// negative controls prove no over-selection regressions.
+#[rstest]
+// Blind spot 1: folder walk in a file naming neither the crate's folder nor name.
+#[case::blind_spot_1_rust_folder_walk(
+    &[(
+        "crates/goodfetch-conformance/src/lib.rs",
+        "fn check() {\n    for entry in std::fs::read_dir(\"crates\").unwrap() {\n        let tests = entry.unwrap().path().join(\"tests/it\");\n        let _ = std::fs::read_to_string(tests.join(\"log.rs\"));\n    }\n}\n",
+    )],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::blind_spot_1_python_folder_walk(
+    &[(
+        "test-support/python/src/goodfetch_test_support/walk.py",
+        "from pathlib import Path\ndef check(root: Path):\n    for crate in (root / \"crates\").iterdir():\n        yield crate / \"tests\" / \"it\"\n",
+    )],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::blind_spot_1_foxhound_walk_does_not_overselect_collie(
+    &[(
+        "crates/goodfetch-conformance/src/lib.rs",
+        "fn check() {\n    for entry in std::fs::read_dir(\"crates/foxhound\").unwrap() {\n        let _ = entry.unwrap().path().join(\"tests/it\");\n    }\n}\n",
+    )],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    false
+)]
+#[case::blind_spot_1_conftest_project_tests_does_not_overselect(
+    &[(
+        "test-support/python/tests/integration/conftest.py",
+        "def make_project(project):\n    (project / \"tests\").mkdir(parents=True)\n",
+    )],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    false
+)]
+// Blind spot 2: computed value whose crate only another file names.
+#[case::blind_spot_2_python_cross_file_import(
+    &[
+        (
+            "test-support/python/src/goodfetch_test_support/crates.py",
+            "COLLIE = ROOT / \"crates\" / \"goodfetch-collie\"\n",
+        ),
+        (
+            "test-support/python/src/goodfetch_test_support/cases.py",
+            "from .crates import COLLIE\n\ndef cases():\n    return COLLIE / \"tests\" / \"it\"\n",
+        ),
+    ],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::blind_spot_2_rust_cross_file_use(
+    &[
+        (
+            "crates/goodfetch-conformance/src/paths.rs",
+            "pub const COLLIE: &str = \"crates/goodfetch-collie\";\n",
+        ),
+        (
+            "crates/goodfetch-conformance/src/lib.rs",
+            "mod paths;\nuse crate::paths::COLLIE;\nfn cases() -> std::path::PathBuf { std::path::Path::new(COLLIE).join(\"tests/it\") }\n",
+        ),
+    ],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::blind_spot_2_ts_cross_file_import(
+    &[
+        (
+            "crates/goodfetch-conformance/web/paths.ts",
+            "export const COLLIE = \"crates/goodfetch-collie\";\n",
+        ),
+        (
+            "crates/goodfetch-conformance/web/cases.ts",
+            "import { COLLIE } from \"./paths\";\nexport const dir = path.join(COLLIE, \"tests\", \"it\");\n",
+        ),
+    ],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::blind_spot_2_cross_file_naming_other_crate_does_not_overselect(
+    &[
+        (
+            "test-support/python/src/goodfetch_test_support/crates.py",
+            "ENGINE = ROOT / \"crates\" / \"goodfetch-engine\"\n",
+        ),
+        (
+            "test-support/python/src/goodfetch_test_support/cases.py",
+            "from .crates import ENGINE\n\ndef cases():\n    return ENGINE / \"tests\" / \"it\"\n",
+        ),
+    ],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    false
+)]
+// Blind spot 3: glob that names no crate (`crates/*/tests/...`).
+#[case::blind_spot_3_double_star_glob(
+    &[(
+        "crates/goodfetch-conformance/web/cases.ts",
+        r#"const cases = globSync("crates/**/tests/it/*.rs");"#,
+    )],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::blind_spot_3_vitest_unrooted_glob_does_not_overselect(
+    &[(
+        "vitest.config.ts",
+        r#"export default { test: { include: ["**/tests/**/*.test.ts"] } };"#,
+    )],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    false
+)]
+#[case::blind_spot_3_git_exclude_pathspec_does_not_overselect(
+    &[(
+        ".githooks/pre-push",
+        "copies_paths=(':(exclude,glob)crates/**/tests/**')\n",
+    )],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    false
+)]
+#[case::blind_spot_3_non_matching_extension_glob_does_not_overselect(
+    &[(
+        "crates/goodfetch-conformance/web/cases.ts",
+        r#"const cases = globSync("crates/*/tests/it/*.toml");"#,
+    )],
+    "crates/goodfetch-collie/tests/it/log.rs",
+    false
+)]
+// Blind spot 4: Markdown table splitting crate and tests path across columns.
+#[case::blind_spot_4_markdown_table_backtick_cells(
+    &[(
+        "test-support/fixtures/ssrf/README.md",
+        "| Crate | Runner |\n|---|---|\n| `goodfetch-collie` | `tests/it/navigation_egress.rs` |\n",
+    )],
+    "crates/goodfetch-collie/tests/it/navigation_egress.rs",
+    true
+)]
+#[case::blind_spot_4_markdown_table_other_crate_does_not_overselect(
+    &[(
+        "test-support/fixtures/ssrf/README.md",
+        "| goodfetch-engine | tests/it/navigation_egress.rs |\n",
+    )],
+    "crates/goodfetch-collie/tests/it/navigation_egress.rs",
+    false
+)]
+#[case::blind_spot_4_markdown_table_other_file_does_not_overselect(
+    &[(
+        "test-support/fixtures/ssrf/README.md",
+        "| goodfetch-collie | tests/it/other.rs |\n",
+    )],
+    "crates/goodfetch-collie/tests/it/navigation_egress.rs",
+    false
+)]
+fn zeng_triad_regression_fixtures_close_all_four_readers_blind_spots(
+    #[case] files: &[(&str, &str)],
+    #[case] changed: &str,
+    #[case] expected_wide: bool,
+) {
+    let (selection, conformance) = selection_with_readers(files, changed);
+
+    assert_eq!(
+        conformance, expected_wide,
+        "expected wide={expected_wide} for changed={changed}:\n{selection}"
     );
 }

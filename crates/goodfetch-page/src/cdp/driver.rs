@@ -101,6 +101,7 @@ use crate::egress_relay::authority::Authority;
 use crate::emulation::SessionEmulation;
 use crate::errors::Call;
 use crate::page_value::{self, PageValue};
+use crate::page_worlds::PageWorlds;
 use crate::proxy::{ProxyPermit, SessionProxy};
 use identity::Identity;
 
@@ -2246,10 +2247,17 @@ impl PageDriver {
         self.page_reader.after_events(command).await
     }
 
+    /// The isolated worlds registry shared across this page and its
+    /// out-of-process frames.
+    pub(crate) fn worlds(&self) -> &PageWorlds {
+        self.page_reader.worlds()
+    }
+
     /// The driver of the page's child target on `session`: its commands go
     /// there, and it shares everything else with the page's, so its page's
     /// main frame is never one of its own frames.
     pub(crate) fn on_child(&self, session: TargetSession) -> Self {
+        self.page_reader.watch_session(&session);
         Self {
             session,
             ..self.clone()

@@ -205,15 +205,17 @@ fn release_options(run: &RunIdentity, healthy: bool) -> ReleaseOptions {
             ..ReleaseOptions::default()
         };
     };
-    let resolved = settings.resolved();
+    release_options_from_resolved(settings.resolved(), healthy)
+}
+
+/// Computes [`ReleaseOptions`] from a resolved settings snapshot (ADR 0143).
+fn release_options_from_resolved(resolved: &Resolved, healthy: bool) -> ReleaseOptions {
     let reuse = resolved.get::<bool>(&CRAWL_BROWSER_PAGE_REUSE);
     let spare_page = match resolved.get::<&str>(&CRAWL_BROWSER_SPARE_PAGE) {
         "blank" => SparePageMode::Blank,
         _ => SparePageMode::Live,
     };
-    let idle_timeout = resolved
-        .get::<Option<u64>>(&CRAWL_BROWSER_SPARE_PAGE_IDLE)
-        .map(std::time::Duration::from_millis);
+    let idle_timeout = resolved.get::<Option<Duration>>(&CRAWL_BROWSER_SPARE_PAGE_IDLE);
     ReleaseOptions {
         reuse,
         healthy,

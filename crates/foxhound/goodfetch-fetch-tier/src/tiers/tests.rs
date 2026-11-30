@@ -596,3 +596,97 @@ async fn robots_txt_distinguishes_redirect_limit_from_3xx_without_valid_location
 
     live.finish().await;
 }
+
+/// [`super::release_options`] reads `crawl.browser.page_reuse`,
+/// `crawl.browser.spare_page`, and `crawl.browser.spare_page_idle` from a live
+/// Run's resolved settings with their catalog types (ADR 0143).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives LiveRun's in-memory engine"
+)]
+#[tokio::test]
+async fn release_options_reads_crawl_browser_settings_from_resolved_run() {
+    use std::time::Duration;
+
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_page::page_value::{ReleaseOptions, SparePageMode};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    let default_run = LiveRun::start().await;
+    assert_eq!(
+        super::release_options(&default_run.parts.identity, true),
+        ReleaseOptions {
+            reuse: true,
+            healthy: true,
+            spare_page: SparePageMode::Live,
+            idle_timeout: Some(Duration::from_secs(30)),
+        }
+    );
+    default_run.finish().await;
+
+    let cleared_map = json!({
+        "crawl": {
+            "browser": {
+                "page_reuse": false,
+                "spare_page": "blank",
+                "spare_page_idle": null,
+            }
+        }
+    });
+    let cleared = resolve(
+        &Layers {
+            run: Values::read(
+                SettingsLayer::Run,
+                cleared_map.as_object().unwrap(),
+                Product::Foxhound,
+            )
+            .unwrap(),
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    assert_eq!(
+        super::release_options_from_resolved(&cleared, false),
+        ReleaseOptions {
+            reuse: false,
+            healthy: false,
+            spare_page: SparePageMode::Blank,
+            idle_timeout: None,
+        }
+    );
+
+    let custom_idle_map = json!({
+        "crawl": {
+            "browser": {
+                "spare_page_idle": 5_000,
+            }
+        }
+    });
+    let custom_idle = resolve(
+        &Layers {
+            run: Values::read(
+                SettingsLayer::Run,
+                custom_idle_map.as_object().unwrap(),
+                Product::Foxhound,
+            )
+            .unwrap(),
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    assert_eq!(
+        super::release_options_from_resolved(&custom_idle, true),
+        ReleaseOptions {
+            reuse: true,
+            healthy: true,
+            spare_page: SparePageMode::Live,
+            idle_timeout: Some(Duration::from_secs(5)),
+        }
+    );
+}

@@ -159,7 +159,7 @@ pub use cargo_consumer::{
     CargoRun, Consumer, ConsumerError, cargo_command, cargo_consumer, cargo_install,
 };
 pub use certified_fake_cdp::{
-    CdpExchange, CdpPipeAction, CdpPipeControl, CdpPipeHook, CertifiedFakeCdp, CertifiedFakeCdpWs,
+    CdpExchange, CdpPipeAction, CdpPipeHook, CertifiedFakeCdp, CertifiedFakeCdpWs,
     RecordedCdpCommand,
 };
 pub use claude_code::{ClaudeCodeError, PluginValidation, claude_code_copy, validate_plugin};

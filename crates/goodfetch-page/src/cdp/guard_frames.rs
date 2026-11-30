@@ -12,9 +12,9 @@ use std::collections::BTreeMap;
 
 use goodfetch_cdp::generated::{dom, input, page, runtime};
 use goodfetch_engine::CallError;
-use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
 use super::{CdpPage, TargetSession};
+use crate::errors::Call;
 
 /// Registers a resolved closed shadow root on its host element inside the
 /// guard's isolated world `WeakMap`.
@@ -154,27 +154,35 @@ impl CdpPage {
     pub(crate) async fn child_frames(&self) -> Vec<ChildFrameTarget> {
         let main_session = self.page.session().clone();
         let oopifs = self.page.worlds().oopifs();
-        let mut oopif_map: BTreeMap<String, (TargetSession, TargetSession, String)> =
-            BTreeMap::new();
+        let mut oopif_map: BTreeMap<String, OopifInfo> = BTreeMap::new();
         for entry in &oopifs {
             let child_session = TargetSession(entry.session.clone());
             let parent_session = TargetSession(entry.parent.clone());
-            // Query the OOPIF's root frame ID; fall back to its target ID.
-            let frame_id = self
+            // Query the OOPIF's frame tree once (root frame ID + nested child
+            // frames); fall back to its target ID when the query fails.
+            let (frame_id, child_frames) = self
                 .page
                 .command_on(&child_session, &page::GetFrameTreeParams {})
                 .await
-                .map_or_else(|_| entry.target.clone(), |tree| tree.frame_tree.frame.id);
+                .map_or_else(
+                    |_| (entry.target.clone(), None),
+                    |tree| (tree.frame_tree.frame.id, tree.frame_tree.child_frames),
+                );
             oopif_map.insert(
                 entry.session.clone(),
-                (child_session, parent_session, frame_id),
+                OopifInfo {
+                    child_session,
+                    parent_session,
+                    frame_id,
+                    child_frames,
+                },
             );
         }
 
         let mut targets = Vec::new();
         let oopif_frame_ids: std::collections::BTreeSet<&str> = oopif_map
             .values()
-            .map(|(_, _, frame_id)| frame_id.as_str())
+            .map(|info| info.frame_id.as_str())
             .collect();
 
         // 1. Same-origin child frames in the main session's frame tree.
@@ -196,22 +204,17 @@ impl CdpPage {
         }
 
         // 2. Cross-origin OOPIFs (and any nested same-origin frames inside them).
-        for (session_key, (child_session, _, root_frame_id)) in &oopif_map {
+        for (session_key, info) in &oopif_map {
             let owner_chain = build_oopif_owner_chain(session_key, &oopif_map);
             targets.push(ChildFrameTarget {
-                session: child_session.clone(),
-                frame_id: root_frame_id.clone(),
+                session: info.child_session.clone(),
+                frame_id: info.frame_id.clone(),
                 owner_chain: owner_chain.clone(),
             });
-            if let Ok(tree) = self
-                .page
-                .command_on(child_session, &page::GetFrameTreeParams {})
-                .await
-                && let Some(children) = &tree.frame_tree.child_frames
-            {
+            if let Some(children) = &info.child_frames {
                 for child in children {
                     collect_same_origin_children(
-                        child_session,
+                        &info.child_session,
                         child,
                         &owner_chain,
                         &oopif_frame_ids,
@@ -245,44 +248,23 @@ impl CdpPage {
     }
 
     /// Sends `Input.insertText` on `session` (the main page session or an OOPIF
-    /// session).
+    /// session), within `call`'s deadline and raising `call`'s codes (ADR 0127).
     pub(crate) async fn insert_text_on(
         &self,
         session: &TargetSession,
         text: &str,
+        call: &Call,
     ) -> Result<(), CallError> {
         self.page
-            .command_on(
+            .command_for_on(
                 session,
                 &input::InsertTextParams {
                     text: text.to_owned(),
                 },
+                call,
             )
             .await
             .map(drop)
-            .map_err(|failure| {
-                CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!("inserting text into frame failed: {failure}"),
-                )
-            })
-    }
-
-    /// Calls `function` with `argument` in the isolated world `context` on
-    /// `session`, decoding `result.value` into `R`.
-    pub(crate) async fn call_in_typed_on<
-        A: serde::Serialize + Sync,
-        R: serde::de::DeserializeOwned,
-    >(
-        &self,
-        session: &TargetSession,
-        context: i64,
-        function: &str,
-        argument: &A,
-    ) -> Result<Option<R>, crate::errors::Unanswered> {
-        self.page
-            .call_in_typed(session, context, function, argument)
-            .await
     }
 }
 
@@ -333,20 +315,27 @@ fn collect_same_origin_children(
     }
 }
 
+struct OopifInfo {
+    child_session: TargetSession,
+    parent_session: TargetSession,
+    frame_id: String,
+    child_frames: Option<Vec<page::FrameTree>>,
+}
+
 fn build_oopif_owner_chain(
     session_key: &str,
-    oopifs: &BTreeMap<String, (TargetSession, TargetSession, String)>,
+    oopifs: &BTreeMap<String, OopifInfo>,
 ) -> Vec<(TargetSession, String)> {
     let mut chain = Vec::new();
     let mut current = session_key;
     let mut guard = 0;
-    while let Some((_, parent_session, frame_id)) = oopifs.get(current) {
-        chain.push((parent_session.clone(), frame_id.clone()));
+    while let Some(info) = oopifs.get(current) {
+        chain.push((info.parent_session.clone(), info.frame_id.clone()));
         guard += 1;
-        if guard > 16 || !oopifs.contains_key(&parent_session.0) {
+        if guard > 16 || !oopifs.contains_key(&info.parent_session.0) {
             break;
         }
-        current = parent_session.0.as_str();
+        current = info.parent_session.0.as_str();
     }
     chain.reverse();
     chain

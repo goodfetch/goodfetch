@@ -47,7 +47,7 @@ use goodfetch_protocol::settings::{
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use super::launch::{self, Launcher, Process};
+use super::launch::{self, Launcher};
 use crate::profile_directory;
 use crate::state_import::{ImportedCookie, ImportedOrigin, ImportedState, filter_domains};
 
@@ -141,12 +141,12 @@ pub(crate) fn running_browser_family(
 }
 
 /// Returns the major version of the browser that would launch for `browser`
-/// (from pinned Chrome for Testing for `Chromium` or scripted launches, or by
-/// running `<exe> --version` on the installed browser for `Chrome`/`Edge`/`Brave`,
+/// (from pinned Chrome for Testing for `Chromium`, or by running
+/// `<exe> --version` on the installed browser for `Chrome`/`Edge`/`Brave`,
 /// ADR 0056; ticket #737). Runs on a blocking thread.
 pub(crate) fn profile_browser_major(
     pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
-    launcher: &Launcher,
+    _launcher: &Launcher,
     browser: BrowserName,
 ) -> Option<u32> {
     use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
@@ -154,8 +154,7 @@ pub(crate) fn profile_browser_major(
     if matches!(
         browser,
         BrowserName::Chrome | BrowserName::Edge | BrowserName::Brave
-    ) && !matches!(launcher, Launcher::CdpEndpoint(_))
-    {
+    ) {
         let exe = launch::resolve_installed_executable(browser).ok()?;
         return read_executable_major_version(&exe);
     }
@@ -234,7 +233,7 @@ pub(crate) fn family_mismatch_warning(
 /// closes the browser cleanly.
 pub(crate) async fn read_chromium_browser(
     request: ChromiumImportRequest,
-    launcher: &Launcher,
+    _launcher: &Launcher,
     owner: &TaskStarter,
     work: CountedWork,
     host_zone: &str,
@@ -258,66 +257,36 @@ pub(crate) async fn read_chromium_browser(
         ));
     }
 
-    let prepared = prepare_source(&request, launcher, owner).await?;
+    let prepared = prepare_source(&request, owner).await?;
     let reader_owner = owner.child();
 
-    let (connection, process): (Connection, Option<Process>) =
-        match (launcher, &prepared.executable) {
-            (Launcher::CdpEndpoint(endpoint), None) => {
-                let socket = super::borrowed::open_local_ws(endpoint.url()).await?;
-                let (connection, driver, bridge) = super::borrowed::bridge_local_ws(
-                    socket,
-                    work,
-                    None,
-                    std::sync::Arc::new(|| {}),
-                    reader_owner.child_token(),
-                );
-                reader_owner.spawn(async move {
-                    let _ = driver.await;
-                });
-                reader_owner.spawn(bridge);
-                (connection, None)
-            }
-            (_, Some(executable)) => {
-                let command = build_reader_command(
-                    executable,
-                    &prepared.data_dir,
-                    request.chromium_profile.as_deref(),
-                );
-                let (connection, driver, process) =
-                    launch::start_pipe(command, work).await.map_err(|error| {
-                        CallError::new(
-                            &BROWSER_LAUNCH_FAILED,
-                            format!(
-                                "could not launch `{}` to read profile `{}` over a pipe: {error}",
-                                executable.display(),
-                                prepared.data_dir.display()
-                            ),
-                            &BrowserLaunchFailedDetails {
-                                executable: executable.display().to_string(),
-                                exit: None,
-                            },
-                        )
-                    })?;
-                reader_owner.spawn(async move {
-                    let _ = driver.await;
-                });
-                (connection, Some(process))
-            }
-            (Launcher::Executable, None) => {
-                return Err(launch::missing_browser_error(request.browser, &[]));
-            }
-        };
+    let command = build_reader_command(
+        &prepared.executable,
+        &prepared.data_dir,
+        request.chromium_profile.as_deref(),
+    );
+    let (connection, driver, process) =
+        launch::start_pipe(command, work).await.map_err(|error| {
+            CallError::new(
+                &BROWSER_LAUNCH_FAILED,
+                format!(
+                    "could not launch `{}` to read profile `{}` over a pipe: {error}",
+                    prepared.executable.display(),
+                    prepared.data_dir.display()
+                ),
+                &BrowserLaunchFailedDetails {
+                    executable: prepared.executable.display().to_string(),
+                    exit: None,
+                },
+            )
+        })?;
+    reader_owner.spawn(async move {
+        let _ = driver.await;
+    });
 
     let read_result = read_over_cdp(&connection, &request.domains).await;
 
-    if let Some(process) = process {
-        process.close_gracefully(&connection, CLOSE_TIMEOUT).await;
-    } else {
-        let _ = connection
-            .send_raw("Browser.close", None, json!({}), CLOSE_TIMEOUT)
-            .await;
-    }
+    process.close_gracefully(&connection, CLOSE_TIMEOUT).await;
     drop(connection);
     reader_owner.stop().await;
 
@@ -335,13 +304,12 @@ pub(crate) async fn read_chromium_browser(
 
 struct PreparedSource {
     data_dir: PathBuf,
-    executable: Option<PathBuf>,
+    executable: PathBuf,
     locale: Option<String>,
 }
 
 async fn prepare_source(
     request: &ChromiumImportRequest,
-    launcher: &Launcher,
     owner: &TaskStarter,
 ) -> Result<PreparedSource, CallError> {
     let browser = request.browser;
@@ -349,7 +317,6 @@ async fn prepare_source(
     let chromium_profile = request.chromium_profile.clone();
     let explicit_exe = request.executable.clone();
     let layer = request.layer;
-    let is_cdp_endpoint = matches!(launcher, Launcher::CdpEndpoint(_));
 
     owner
         .blocking(move || {
@@ -382,22 +349,18 @@ async fn prepare_source(
             let locale =
                 profile_directory::read_profile_locale(&data_dir, chromium_profile.as_deref());
 
-            let executable = match explicit_exe {
-                Some(path) => {
-                    if !path.is_file() {
-                        return Err(launch::missing_browser_error(browser, &[path]));
-                    }
-                    Some(path)
+            let executable = if let Some(path) = explicit_exe {
+                if !path.is_file() {
+                    return Err(launch::missing_browser_error(browser, &[path]));
                 }
-                None if is_cdp_endpoint => None,
-                None => {
-                    let candidates = launch::candidate_executables(browser);
-                    let found = candidates.iter().find(|path| path.is_file()).cloned();
-                    match found {
-                        Some(path) => Some(path),
-                        None => return Err(launch::missing_browser_error(browser, &candidates)),
-                    }
-                }
+                path
+            } else {
+                let candidates = launch::candidate_executables(browser);
+                candidates
+                    .iter()
+                    .find(|path| path.is_file())
+                    .cloned()
+                    .ok_or_else(|| launch::missing_browser_error(browser, &candidates))?
             };
 
             Ok(PreparedSource {

@@ -552,26 +552,48 @@ struct RawCdpVisitor<'a> {
 
 impl<'ast> Visit<'ast> for RawCdpVisitor<'_> {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        if call.method == "send_raw" {
+        if call.method == "send_raw" || call.method == "send_raw_cdp" {
             self.record_send_raw(call);
         }
         visit::visit_expr_method_call(self, call);
     }
 
     fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
-        let value = lit.value();
-        if looks_like_cdp_name(&value) {
-            self.raw_refs
-                .entry(value)
-                .or_default()
-                .files
-                .insert(self.file.to_owned());
-        }
+        self.record_raw_ref(&lit.value());
         visit::visit_lit_str(self, lit);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.record_macro_refs(mac.tokens.clone());
+        visit::visit_macro(self, mac);
     }
 }
 
 impl RawCdpVisitor<'_> {
+    fn record_raw_ref(&mut self, value: &str) {
+        if looks_like_cdp_name(value) {
+            self.raw_refs
+                .entry(value.to_owned())
+                .or_default()
+                .files
+                .insert(self.file.to_owned());
+        }
+    }
+
+    fn record_macro_refs(&mut self, tokens: proc_macro2::TokenStream) {
+        for tree in tokens {
+            match tree {
+                proc_macro2::TokenTree::Group(group) => self.record_macro_refs(group.stream()),
+                proc_macro2::TokenTree::Literal(literal) => {
+                    if let syn::Lit::Str(text) = syn::Lit::new(literal) {
+                        self.record_raw_ref(&text.value());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn record_send_raw(&mut self, call: &syn::ExprMethodCall) {
         let args: Vec<&syn::Expr> = call.args.iter().collect();
         let Some((method_name, params_expr)) = extract_send_raw_args(&args, self.consts) else {

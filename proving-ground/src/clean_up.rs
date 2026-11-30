@@ -529,11 +529,11 @@ pub(crate) fn respond(name: &str, request: &Request<'_>) -> Option<Reply> {
         });
     }
     if name == FRAME_HOST {
-        return Some(match path {
-            "/framed" => Reply::html(FRAMED.to_owned()),
-            "/guard-oopif-frame" => Reply::html(GUARD_OOPIF_FRAME.to_owned()),
-            _ => Reply::not_found(),
-        });
+        match path {
+            "/framed" => return Some(Reply::html(FRAMED.to_owned())),
+            "/guard-oopif-frame" => return Some(Reply::html(GUARD_OOPIF_FRAME.to_owned())),
+            _ => {}
+        }
     }
     Some(match path {
         "/cross-site" => Reply::html(CROSS_SITE.to_owned()),

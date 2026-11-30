@@ -112,9 +112,30 @@ impl CdpPage {
         function: &str,
         argument: &A,
     ) -> Result<Result<Option<R>, Thrown>, NotTaken> {
+        self.call_in_world_on(self.page.session(), context, function, argument)
+            .await
+    }
+
+    /// As [`Self::call_in_world`], targeting `session` (the page's main target
+    /// or an attached child-frame OOPIF target).
+    ///
+    /// # Errors
+    ///
+    /// When the world's document went, `session`'s target went, or the answer
+    /// does not decode as `R`.
+    pub(crate) async fn call_in_world_on<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        session: &super::TargetSession,
+        context: i64,
+        function: &str,
+        argument: &A,
+    ) -> Result<Result<Option<R>, Thrown>, NotTaken> {
         let called = self
             .page
-            .command(&world::call_typed::<_, R>(function, argument, context))
+            .command_on(
+                session,
+                &world::call_typed::<_, R>(function, argument, context),
+            )
             .await?;
         Ok(match called.exception_details {
             Some(thrown) => Err(Thrown(thrown.text)),

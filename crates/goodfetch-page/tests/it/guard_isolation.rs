@@ -184,3 +184,52 @@ fn guard_reaches_targets_and_closed_shadow_roots_inside_cross_origin_oopifs() {
         );
     });
 }
+
+/// `locator.wait_for` with `state: "hidden"` or `state: "detached"` must not
+/// falsely report ready when a visible target still exists inside a closed
+/// shadow root or cross-origin OOPIF (`F4`).
+#[test]
+fn guard_wait_for_hidden_and_detached_do_not_false_ready_on_isolated_targets() {
+    let gate = RecordingGate::new();
+    with_handler_page(&gate, Map::new(), async |program| {
+        program.goto(CLEAN_UP_HOST, "/guard-closed-shadow").await;
+        let page = program.page.clone();
+
+        for state in ["hidden", "detached"] {
+            let reply = program
+                .call(
+                    "locator.wait_for",
+                    &json!({
+                        "locator": { "page_id": page, "selector": "#closed-btn" },
+                        "state": state,
+                        "timeout": 250
+                    }),
+                )
+                .await;
+            assert_eq!(
+                reply["error"]["data"]["code"].as_str(),
+                Some("deadline_exceeded"),
+                "wait_for({state}) on visible closed-shadow #closed-btn should time out, got: {reply}"
+            );
+        }
+
+        program.goto(CLEAN_UP_HOST, "/guard-oopif").await;
+        for state in ["hidden", "detached"] {
+            let reply = program
+                .call(
+                    "locator.wait_for",
+                    &json!({
+                        "locator": { "page_id": page, "selector": "#oopif-btn" },
+                        "state": state,
+                        "timeout": 250
+                    }),
+                )
+                .await;
+            assert_eq!(
+                reply["error"]["data"]["code"].as_str(),
+                Some("deadline_exceeded"),
+                "wait_for({state}) on visible OOPIF #oopif-btn should time out, got: {reply}"
+            );
+        }
+    });
+}

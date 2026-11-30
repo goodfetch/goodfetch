@@ -1,23 +1,16 @@
 //! A Certified stand-in for Chromium's `DevTools` Protocol (`CertifiedFakeCdp`,
-//! spec `#4190`, `D5`): models CDP JSON-RPC wire framing (both NUL-delimited
-//! `--remote-debugging-pipe` and WebSocket frames), flat session multiplexing,
-//! target & browser-context lifecycle (`Target.*`), standard JSON-RPC error
-//! codes, and transport disconnects without inventing fake JavaScript
-//! evaluation.
+//! spec `#4190`, `D5`): models CDP JSON-RPC wire framing over loopback
+//! WebSocket transport, flat session multiplexing, target & browser-context lifecycle
+//! (`Target.*`), standard JSON-RPC error codes, and transport disconnects
+//! without inventing fake JavaScript evaluation.
 //!
 //! Its protocol semantics are certified by running one parameterized CDP
 //! conformance suite identically against both `CertifiedFakeCdp` (`hermetic`)
 //! and pinned real Chrome for Testing (`browser`) in `goodfetch-conformance`.
-//!
-//! Size: cohesive single-protocol CDP state machine and wire-framing dispatcher
-//! (browser-level and flat-session command routing, Target/Page/Fetch/Network/Emulation
-//! stubs, and NUL-delimited pipe framing).
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
-use tokio::sync::mpsc;
 
 use crate::facts::CHROME_FOR_TESTING_BUILD;
 
@@ -236,120 +229,6 @@ impl CertifiedFakeCdp {
         F: FnMut(usize) -> (Self, Option<CdpPipeHook>) + Send + 'static,
     {
         CertifiedFakeCdpWs::start_factory(factory)
-    }
-
-    /// Serves NUL-delimited CDP frames over `stream` until EOF, transport
-    /// close, or `Browser.close`.
-    pub async fn serve_pipe(self, stream: DuplexStream) -> Self {
-        self.serve_pipe_with(stream, None, None).await
-    }
-
-    /// Serves NUL-delimited CDP frames over `stream` with an optional
-    /// transport-level hook and control channel for pushing unsolicited events
-    /// or forcing a disconnect.
-    pub async fn serve_pipe_with(
-        mut self,
-        mut stream: DuplexStream,
-        mut hook: Option<CdpPipeHook>,
-        mut control: Option<mpsc::Receiver<PipeControlMessage>>,
-    ) -> Self {
-        let mut buffer = Vec::new();
-        let mut chunk = [0_u8; 8192];
-        loop {
-            while let Some(pos) = buffer.iter().position(|byte| *byte == 0) {
-                let raw = buffer.drain(..=pos).collect::<Vec<u8>>();
-                let frame = &raw[..raw.len() - 1];
-                let Ok(text) = std::str::from_utf8(frame) else {
-                    let reply = error_message(None, None, CODE_PARSE_ERROR, "Invalid UTF-8");
-                    if write_pipe_message(&mut stream, &reply).await.is_err() {
-                        return self;
-                    }
-                    continue;
-                };
-                if let Some(action) = self.maybe_hook(text, &mut hook) {
-                    match action {
-                        CdpPipeAction::Forward => {}
-                        CdpPipeAction::Respond {
-                            messages,
-                            close_transport,
-                        } => {
-                            for message in &messages {
-                                if write_pipe_message(&mut stream, message).await.is_err() {
-                                    return self;
-                                }
-                            }
-                            if close_transport {
-                                let _ = stream.shutdown().await;
-                                return self;
-                            }
-                            continue;
-                        }
-                        CdpPipeAction::Disconnect => {
-                            let _ = stream.shutdown().await;
-                            return self;
-                        }
-                        CdpPipeAction::Withhold => {
-                            continue;
-                        }
-                    }
-                }
-                let exchange = self.handle_raw(text);
-                for message in &exchange.messages {
-                    if write_pipe_message(&mut stream, message).await.is_err() {
-                        return self;
-                    }
-                }
-                if exchange.close_transport {
-                    let _ = stream.shutdown().await;
-                    return self;
-                }
-            }
-
-            if let Some(rx) = control.as_mut() {
-                tokio::select! {
-                    read = stream.read(&mut chunk) => {
-                        match read {
-                            Ok(0) | Err(_) => return self,
-                            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
-                        }
-                    }
-                    msg = rx.recv() => {
-                        match msg {
-                            Some(PipeControlMessage::Push(value)) => {
-                                if write_pipe_message(&mut stream, &value).await.is_err() {
-                                    return self;
-                                }
-                            }
-                            Some(PipeControlMessage::PushRawBytes(bytes)) => {
-                                if stream.write_all(&bytes).await.is_err() {
-                                    return self;
-                                }
-                            }
-                            Some(PipeControlMessage::Disconnect) => {
-                                let _ = stream.shutdown().await;
-                                return self;
-                            }
-                            None => {
-                                control = None;
-                            }
-                        }
-                    }
-                }
-            } else {
-                match stream.read(&mut chunk).await {
-                    Ok(0) | Err(_) => return self,
-                    Ok(count) => buffer.extend_from_slice(&chunk[..count]),
-                }
-            }
-        }
-    }
-
-    /// Creates a [`CdpPipeControl`] handle paired with its receiver for
-    /// [`Self::serve_pipe_with`].
-    #[must_use]
-    pub fn pipe_control() -> (CdpPipeControl, mpsc::Receiver<PipeControlMessage>) {
-        let (tx, rx) = mpsc::channel(64);
-        (CdpPipeControl { tx }, rx)
     }
 
     pub(super) fn maybe_hook(
@@ -968,54 +847,6 @@ impl CertifiedFakeCdp {
         }
         ok_exchange(id, None, json!({}))
     }
-}
-
-/// Control message for pushing unsolicited frames or closing a pipe-backed
-/// [`CertifiedFakeCdp`].
-#[derive(Clone, Debug)]
-pub enum PipeControlMessage {
-    /// Push a JSON event/message terminated by a NUL byte.
-    Push(Value),
-    /// Push raw NUL-delimited bytes directly onto the pipe.
-    PushRawBytes(Vec<u8>),
-    /// Close the server end of the pipe immediately.
-    Disconnect,
-}
-
-/// Handle to push unsolicited events or trigger transport disconnects on a
-/// pipe-backed [`CertifiedFakeCdp`].
-#[derive(Clone, Debug)]
-pub struct CdpPipeControl {
-    tx: mpsc::Sender<PipeControlMessage>,
-}
-
-impl CdpPipeControl {
-    /// Pushes one JSON message onto the pipe.
-    pub async fn push(&self, message: Value) -> bool {
-        self.tx
-            .send(PipeControlMessage::Push(message))
-            .await
-            .is_ok()
-    }
-
-    /// Pushes raw bytes (which should end with `\0`) onto the pipe.
-    pub async fn push_raw_bytes(&self, bytes: Vec<u8>) -> bool {
-        self.tx
-            .send(PipeControlMessage::PushRawBytes(bytes))
-            .await
-            .is_ok()
-    }
-
-    /// Closes the pipe transport cleanly from the browser side.
-    pub async fn disconnect(&self) -> bool {
-        self.tx.send(PipeControlMessage::Disconnect).await.is_ok()
-    }
-}
-
-async fn write_pipe_message(stream: &mut DuplexStream, message: &Value) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(message).expect("invariant: JSON Value serializes");
-    bytes.push(0);
-    stream.write_all(&bytes).await
 }
 
 fn required_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {

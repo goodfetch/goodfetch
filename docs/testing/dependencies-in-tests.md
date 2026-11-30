@@ -18,5 +18,6 @@ Every permitted test-only seam in production crates and every shared Certified s
 | Seam | File | Kind | Rationale |
 |---|---|---|---|
 | `CertifiedFakeCdp` | `crates/goodfetch-test-support/src/certified_fake_cdp.rs` | Certified stand-in | Dual-target CDP conformance-proved stand-in for pure CDP framing, transport disconnects, and `B2` microbenchmarks (`D5`). |
+| `Launcher::CdpEndpoint` | `crates/goodfetch-page/src/cdp/launch.rs` | Test/bench-only production seam | Loopback-only (`ip.is_loopback()`) WebSocket launcher connecting pooled sessions to `CertifiedFakeCdp` or a local Chrome relay in `B2` and transport tests (spec `#4190`). |
 | `write_for_test` | `crates/goodfetch-engine/src/mask.rs` | `#[cfg(test)]` production seam | Holds the `Mask` write lock in panic-interruption tests (ADR 0148). |
 | `lock_for_test` | `crates/goodfetch-engine/src/ledger/charging/live.rs` | `#[cfg(test)]` production seam | Holds the charging lock in panic-interruption tests (ADR 0148). |

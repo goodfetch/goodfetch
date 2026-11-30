@@ -213,7 +213,23 @@ fn live_turn_watch_activates_on_shared_pages_and_detects_cross_document_navigati
                 )
                 .await;
             assert!(same_doc.get("result").is_some(), "{same_doc}");
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // Synchronize on the same CDP session so any frame-navigation event
+            // emitted by the hash update has been ordered ahead of this reply.
+            let sync_hash = rpc
+                .call(
+                    "cdp_session.send",
+                    json!({
+                        "cdp_session_id": cdp_session_id,
+                        "method": "Runtime.evaluate",
+                        "params": { "expression": "location.hash" }
+                    }),
+                )
+                .await;
+            assert_eq!(
+                sync_hash["result"]["result"]["result"]["value"].as_str(),
+                Some("#same"),
+                "{sync_hash}"
+            );
             assert!(
                 watch_cdp.take_navigation().is_none(),
                 "same-document navigation must not trigger TurnWatch"

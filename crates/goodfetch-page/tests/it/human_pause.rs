@@ -728,6 +728,85 @@ fn human_pause_stops_enclosing_clocks_holds_gestures_allows_reads_and_queues_sec
         );
         ended.expect("the engine got its Connection");
     });
+
+    // Part B: prove `timeout.run` (400ms) stops during a pause by sleeping
+    // 650ms (> 400ms) while paused on a fast `CertifiedFakeCdp` session.
+    let env_run = TestEnv::new();
+    let cache_run = browser_cache(&env_run).expect("Chrome for Testing is installed");
+    let fake_cdp = CertifiedFakeCdp::new()
+        .start_ws()
+        .expect("CertifiedFakeCdp starts");
+    let cdp_url = fake_cdp.url().to_owned();
+    let engine_run = real_collie_engine(RecordingGate::new());
+
+    real_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client =
+                RpcClient::connect(&dialer, "cli", json!({ "timeout": { "run": 400 } })).await;
+            client
+                .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                .await;
+            let session = client
+                .call(
+                    "run.new_session",
+                    &json!({
+                        "run_id": RUN,
+                        "source": { "kind": "cdp_url", "url": cdp_url }
+                    }),
+                )
+                .await;
+            let opened = client
+                .call(
+                    "session.new_page",
+                    &json!({ "session_id": session["session_id"] }),
+                )
+                .await;
+            let page_id = opened["page_id"].clone();
+
+            let before = client.call("run.progress", &json!({ "run_id": RUN })).await;
+            let pause_id = client
+                .start(
+                    "page.pause",
+                    &json!({ "page_id": page_id, "timeout": null }),
+                )
+                .await;
+            let _ = client
+                .call(
+                    "run.progress",
+                    &json!({ "run_id": RUN, "after": before["position"] }),
+                )
+                .await;
+
+            // Sleep 650ms (> timeout.run 400ms) while paused.
+            tokio::time::sleep(Duration::from_millis(650)).await;
+
+            let _ = client
+                .call(
+                    "page.pause_answer",
+                    &json!({ "page_id": page_id, "answer": "done" }),
+                )
+                .await;
+            let pause_reply = client.answer(pause_id).await;
+            assert_eq!(pause_reply["result"]["resolved_by"], json!("person"));
+
+            let report = client.call("run.finish", &json!({ "run_id": RUN })).await;
+            assert_eq!(
+                report["lifecycle"],
+                json!("finished"),
+                "timeout.run must stay suspended during Human pause: {report}"
+            );
+            client.close().await;
+        };
+
+        let deps = dependencies(env_run.home(), &cache_run, Clock::system());
+        let (ended, ()) = tokio::join!(
+            engine_run.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        ended.expect("the engine got its Connection");
+    });
+    fake_cdp.shutdown();
 }
 
 /// Closing a paused page's window (`Target.closeTarget` externally on real

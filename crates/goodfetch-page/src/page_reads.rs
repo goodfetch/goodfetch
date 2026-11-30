@@ -348,9 +348,9 @@ pub(crate) struct Turn {
     call: Call,
     /// When the guard's target matched inside a child frame or cross-origin
     /// OOPIF, follow-up calls (`disarm`, `set_value`, `verify_fill`, `settled`,
-    /// `insert_text`) route to that frame's `(session, context)` instead of
-    /// the main frame.
-    target_frame: Option<(TargetSession, i64)>,
+    /// `insert_text`) route to that frame's `(session, frame_id, context)`
+    /// instead of the main frame.
+    target_frame: Option<(TargetSession, String, i64)>,
 }
 
 impl Turn {
@@ -372,9 +372,9 @@ impl Turn {
         }
     }
 
-    /// Sets or clears the active child-frame target `(session, context)` for
-    /// follow-up calls on this turn.
-    pub(crate) fn set_target_frame(&mut self, target: Option<(TargetSession, i64)>) {
+    /// Sets or clears the active child-frame target `(session, frame_id, context)`
+    /// for follow-up calls on this turn.
+    pub(crate) fn set_target_frame(&mut self, target: Option<(TargetSession, String, i64)>) {
         self.target_frame = target;
     }
 
@@ -392,10 +392,9 @@ impl Turn {
         function: &str,
         argument: &A,
     ) -> Result<Option<R>, Unanswered> {
-        if let Some((session, context)) = self.target_frame.clone() {
+        if let Some((session, frame_id, context)) = self.target_frame.clone() {
             return self
-                .cdp
-                .call_in_typed_on(&session, context, function, argument)
+                .called_typed_on(&session, &frame_id, context, function, argument, false)
                 .await;
         }
         let context = self.guard_world().await?;
@@ -409,16 +408,10 @@ impl Turn {
         function: &str,
         argument: &A,
     ) -> Result<Option<R>, Unanswered> {
-        if let Some((session, context)) = self.target_frame.clone() {
-            return match self
-                .cdp
-                .call_in_typed_on(&session, context, function, argument)
-                .await
-            {
-                Ok(value) => Ok(value),
-                Err(Unanswered::WorldGone) => Err(Unanswered::WorldGone),
-                Err(Unanswered::Failed(_)) => Ok(None),
-            };
+        if let Some((session, frame_id, context)) = self.target_frame.clone() {
+            return self
+                .called_typed_on(&session, &frame_id, context, function, argument, true)
+                .await;
         }
         let context = self.guard_world().await?;
         self.called_typed(function, argument, context, true).await
@@ -464,8 +457,8 @@ impl Turn {
     ///
     /// The browser's failure as the Gesture's code.
     pub(crate) async fn insert_text(&mut self, text: &str) -> Result<(), CallError> {
-        if let Some((session, _)) = self.target_frame.clone() {
-            return self.cdp.insert_text_on(&session, text).await;
+        if let Some((session, _, _)) = self.target_frame.clone() {
+            return self.cdp.insert_text_on(&session, text, &self.call).await;
         }
         self.cdp.insert_text(text, &self.call).await
     }
@@ -485,10 +478,10 @@ impl Turn {
         }
     }
 
-    /// Calls `function` with `argument` in the guard's world, whose context
-    /// is `context`, decoding its answer straight into `R` from the CDP
-    /// frame's bytes; a lost document is [`Unanswered::WorldGone`], its world
-    /// no longer kept.
+    /// Calls `function` with `argument` in the guard's world of the main frame,
+    /// whose context is `context`, decoding its answer straight into `R` from
+    /// the CDP frame's bytes; a lost document is [`Unanswered::WorldGone`], its
+    /// world no longer kept.
     async fn called_typed<A: Serialize + Sync, R: DeserializeOwned>(
         &self,
         function: &str,
@@ -496,9 +489,30 @@ impl Turn {
         context: i64,
         allow_unreadable: bool,
     ) -> Result<Option<R>, Unanswered> {
+        self.called_typed_on(
+            self.cdp.session(),
+            self.cdp.main_frame(),
+            context,
+            function,
+            argument,
+            allow_unreadable,
+        )
+        .await
+    }
+
+    /// As [`called_typed`](Self::called_typed), targeting `(session, frame)`.
+    async fn called_typed_on<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        session: &TargetSession,
+        frame: &str,
+        context: i64,
+        function: &str,
+        argument: &A,
+        allow_unreadable: bool,
+    ) -> Result<Option<R>, Unanswered> {
         match self
             .cdp
-            .call_in_world::<A, R>(context, function, argument)
+            .call_in_world_on::<A, R>(session, context, function, argument)
             .await
         {
             Ok(Ok(value)) => Ok(value),
@@ -511,11 +525,7 @@ impl Turn {
                 let unanswered = self.unanswered(&not_taken).await;
                 if matches!(unanswered, Unanswered::WorldGone) {
                     // Another command may have made the next document's.
-                    self.worlds.forget_guard(
-                        self.cdp.session().0.as_str(),
-                        self.cdp.main_frame(),
-                        context,
-                    );
+                    self.worlds.forget_guard(&session.0, frame, context);
                 }
                 Err(unanswered)
             }

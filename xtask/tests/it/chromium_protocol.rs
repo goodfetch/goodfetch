@@ -165,3 +165,42 @@ fn raw_unknown_cdp_event_reference_fails() {
         [finding("event-missing", "Page.nonExistentEvent")]
     );
 }
+
+#[test]
+fn send_raw_cdp_unknown_param_and_event_as_command_fail() {
+    let workspace = Workspace::from_fixture("chromium-protocol");
+    workspace.edit(
+        "crates/goodfetch-page/src/driver.rs",
+        "connection.subscribe::<Navigated>();",
+        "connection.subscribe::<Navigated>();\n    page.send_raw_cdp(None, \"Page.navigate\", json!({ \"url\": \"https://a.test\", \"bogusParam\": 1 }), &call);\n    page.send_raw_cdp(None, \"Page.frameNavigated\", json!({}), &call);",
+    );
+
+    let outcome = check(&workspace);
+
+    assert_eq!(outcome.code, 1, "{}{}", outcome.stdout, outcome.stderr);
+    assert_eq!(
+        outcome.findings(),
+        [
+            finding("method-missing", "Page.frameNavigated"),
+            finding("parameter-missing", "Page.navigate bogusParam"),
+        ]
+    );
+}
+
+#[test]
+fn raw_unknown_cdp_event_inside_json_macro_fails() {
+    let workspace = Workspace::from_fixture("chromium-protocol");
+    workspace.edit(
+        "crates/goodfetch-page/src/driver.rs",
+        "connection.subscribe::<Navigated>();",
+        "connection.subscribe::<Navigated>();\n    let _msg = json!({ \"method\": \"Page.bogusMacroEvent\", \"params\": {} });",
+    );
+
+    let outcome = check(&workspace);
+
+    assert_eq!(outcome.code, 1, "{}{}", outcome.stdout, outcome.stderr);
+    assert_eq!(
+        outcome.findings(),
+        [finding("event-missing", "Page.bogusMacroEvent")]
+    );
+}

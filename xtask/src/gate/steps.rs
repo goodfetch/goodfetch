@@ -37,6 +37,12 @@ pub(crate) enum Step {
     /// 359).
     Simulation,
     Windows,
+    /// Early cross-compile guard (ADR 0135; spec #4185, issue 4195): compiles
+    /// every workspace test binary (`tests/it/` included) without running
+    /// tests, checks benchmark targets, and runs `cargo check` for Windows and
+    /// Linux musl targets so cross-platform and integration-test compile
+    /// errors can never merge silently on the quick gate.
+    CrossCompile,
     Lint,
     FeatureCombinations,
     /// cargo-semver-checks on the Rust crates under semver against the
@@ -89,7 +95,7 @@ pub(crate) enum Reach {
 
 impl Step {
     /// Every step, in the order `ci/pre-merge.sh` starts them.
-    pub(crate) const ALL: [Self; 29] = [
+    pub(crate) const ALL: [Self; 30] = [
         Self::Dco,
         Self::CommitMessages,
         Self::FloorGuard,
@@ -104,6 +110,7 @@ impl Step {
         Self::Miri,
         Self::Loom,
         Self::Simulation,
+        Self::CrossCompile,
         Self::Lint,
         Self::FeatureCombinations,
         Self::SemverChecks,
@@ -127,6 +134,7 @@ impl Step {
             Self::Dco => "dco",
             Self::CommitMessages => "commit-messages",
             Self::FloorGuard => "floor-guard",
+            Self::CrossCompile => "cross-compile",
             Self::Lint => "lint",
             Self::FeatureCombinations => "feature-combinations",
             Self::SemverChecks => "semver-checks",
@@ -189,9 +197,12 @@ impl Step {
             Self::Visual => Reach::Job(Job::Visual),
             Self::Tlc => Reach::Job(Job::Tlc),
             Self::Kennel => Reach::Job(Job::Kennel),
-            Self::Msrv | Self::Miri | Self::Loom | Self::Simulation | Self::Windows => {
-                Reach::Crates
-            }
+            Self::CrossCompile
+            | Self::Msrv
+            | Self::Miri
+            | Self::Loom
+            | Self::Simulation
+            | Self::Windows => Reach::Crates,
             Self::Quick | Self::PreMerge | Self::Stress => Reach::Members,
         }
     }
@@ -390,7 +401,8 @@ impl Owner {
         if step.judges_the_whole_change()
             || matches!(
                 step,
-                Step::Linux
+                Step::CrossCompile
+                    | Step::Linux
                     | Step::Windows
                     | Step::Tlc
                     | Step::FuzzCheck
@@ -476,7 +488,11 @@ const fn in_the_quick_form(step: Step) -> bool {
     step.judges_the_whole_change()
         || matches!(
             step,
-            Step::Lint | Step::Quick | Step::JourneysTasks | Step::CodegenTests
+            Step::CrossCompile
+                | Step::Lint
+                | Step::Quick
+                | Step::JourneysTasks
+                | Step::CodegenTests
         )
 }
 

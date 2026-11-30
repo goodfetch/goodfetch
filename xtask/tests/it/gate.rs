@@ -1163,13 +1163,14 @@ const HOSTED_OWNED: [&str; 4] = ["lint", "quick", "journeys-tasks", "codegen-tes
 
 /// The quick form's steps (`xtask gate steps --form quick`): the plan lists
 /// every step, and `ci/pre-merge.sh quick` runs these.
-const QUICK_FORM: [&str; 10] = [
+const QUICK_FORM: [&str; 11] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
+    "cross-compile",
     "lint",
     "quick",
     "journeys-tasks",
@@ -1445,13 +1446,14 @@ const HOSTED_OWNED_FULL: [&str; 8] = [
 /// Linux runner and `ci/linux.sh` skips on the Linux gate host, and the
 /// steps no 4-vCPU hosted job finishes within ADR 0061's 30-minute cap
 /// (#3382), and the Simulation, built under a cfg of its own (issue 359).
-const RUN_BY_THE_FULL_GATE: [&str; 17] = [
+const RUN_BY_THE_FULL_GATE: [&str; 18] = [
     "dco",
     "commit-messages",
     "floor-guard",
     "commit-leaks",
     "audit",
     "notices",
+    "cross-compile",
     "perf",
     "linux",
     "tlc",

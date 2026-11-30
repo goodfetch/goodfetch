@@ -1894,6 +1894,13 @@ counted-rows:
 linux:
     ci/linux.sh
 
+# Early cross-compile guard (ADR 0135; spec #4185, issue 4195): compiles every
+# workspace test binary (including all `tests/it/` binaries) without running
+# tests, checks benchmark targets, and runs `cargo check` for Linux musl and
+# Windows targets.
+cross-compile:
+    ci/cross-compile.sh
+
 # The workspace built for Windows x64 (x86_64-pc-windows-msvc) with
 # cargo-xwin, clippy over it, and the Pre-merge suite's Rust tests under
 # Wine but those ci/windows/skips.toml lists, in the pinned image of

@@ -5510,6 +5510,44 @@
     {
       "arrived_in": "0.1",
       "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+      "events": [],
+      "kind": "query",
+      "name": "locator.is_hidden",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/LocatorBool"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+      "events": [],
+      "kind": "query",
+      "name": "locator.is_visible",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/LocatorBool"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",

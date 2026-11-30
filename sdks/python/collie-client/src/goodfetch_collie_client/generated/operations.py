@@ -13,7 +13,7 @@ from typing_extensions import deprecated
 from goodfetch_collie_client.caller import AsyncCaller, Caller, result_of
 from goodfetch_collie_client.markers import warn_deprecated, warn_deprecated_settings, warn_experimental
 
-from .models import Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorEvaluateAllParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams
+from .models import Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorBool, LocatorEvaluateAllParams, LocatorQueryParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams
 from .settings import DEPRECATED_SETTINGS
 
 
@@ -361,6 +361,22 @@ class AsyncCollieOperations:
         """
         warn_experimental("locator.fill")
         return result_of(Acted, await self._caller.call("locator.fill", params))
+
+    async def locator_is_hidden(self, params: LocatorQueryParams) -> LocatorBool:
+        """Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_hidden")
+        return result_of(LocatorBool, await self._caller.call("locator.is_hidden", params))
+
+    async def locator_is_visible(self, params: LocatorQueryParams) -> LocatorBool:
+        """Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_visible")
+        return result_of(LocatorBool, await self._caller.call("locator.is_visible", params))
 
     async def locator_press(self, params: PressParams) -> Acted:
         """Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
@@ -1486,6 +1502,22 @@ class CollieOperations:
         warn_experimental("locator.fill")
         return result_of(Acted, self._caller.call("locator.fill", params))
 
+    def locator_is_hidden(self, params: LocatorQueryParams) -> LocatorBool:
+        """Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_hidden")
+        return result_of(LocatorBool, self._caller.call("locator.is_hidden", params))
+
+    def locator_is_visible(self, params: LocatorQueryParams) -> LocatorBool:
+        """Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_visible")
+        return result_of(LocatorBool, self._caller.call("locator.is_visible", params))
+
     def locator_press(self, params: PressParams) -> Acted:
         """Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
 
@@ -2304,6 +2336,8 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "locator.click",
     "locator.evaluate_all",
     "locator.fill",
+    "locator.is_hidden",
+    "locator.is_visible",
     "locator.press",
     "locator.scroll_collect",
     "locator.wait_for",
@@ -2454,6 +2488,8 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "locator.click": "effect",
     "locator.evaluate_all": "effect",
     "locator.fill": "effect",
+    "locator.is_hidden": "read",
+    "locator.is_visible": "read",
     "locator.press": "effect",
     "locator.scroll_collect": "effect",
     "locator.wait_for": "read",

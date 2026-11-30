@@ -3059,6 +3059,19 @@ class LocalAddressUnavailableDetails(BaseModel):
     """The setting it comes from: `egress.local_addresses`."""
 
 
+class LocatorBool(BaseModel):
+    """
+    What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)
+    answers.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    value: bool
+    """The boolean answer."""
+
+
 class LocatorRegex(BaseModel):
     """A regular expression used in a locator text filter (ADR 0085)."""
 
@@ -8089,7 +8102,7 @@ class TargetNotUniqueDetails(BaseModel):
         extra="allow",
     )
     elapsed: Annotated[int, Field(ge=0)]
-    """How long the action waited, in milliseconds."""
+    """How long the call waited, in milliseconds (`0` for non-waiting questions)."""
     matches: list[TargetMatch]
     """Every element it matched at the last observation."""
 
@@ -14821,6 +14834,16 @@ class LocatorQuery(BaseModel):
     """A CSS selector or XPath expression; empty when `by` is set."""
     steps: list[LocatorStep] | None = None
     """Ordered composition steps applied after matching the root."""
+
+
+class LocatorQueryParams(BaseModel):
+    """What a non-waiting locator question takes: the locator to check once."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    locator: Locator
+    """The locator."""
 
 
 class LocatorScrollCollectParams(BaseModel):

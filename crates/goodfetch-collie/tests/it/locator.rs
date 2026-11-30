@@ -350,9 +350,9 @@ fn a_target_still_ambiguous_at_the_deadline_raises_target_not_unique_listing_eve
                 .map(|found| (found.element.as_str(), found.locator.as_str()))
                 .collect::<Vec<_>>(),
             (
-                details.limit.key.as_str(),
-                &details.limit.value,
-                details.limit.layer.as_str()
+                details.limit.as_ref().expect("limit").key.as_str(),
+                &details.limit.as_ref().expect("limit").value,
+                details.limit.as_ref().expect("limit").layer.as_str(),
             ),
             details.elapsed >= 1_000,
             &verdict["outcome"],

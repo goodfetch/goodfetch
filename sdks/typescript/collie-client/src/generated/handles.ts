@@ -931,6 +931,26 @@ export class Locator extends Handle {
   }
 
   /**
+   * Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+   *
+   * @experimental
+   */
+  async isHidden(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorBool["value"]> {
+    warnExperimental("locator.is_hidden");
+    return (await this.#host.call("locator.is_hidden", { locator: this.#host.id }, { signal: options.signal })).value;
+  }
+
+  /**
+   * Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+   *
+   * @experimental
+   */
+  async isVisible(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorBool["value"]> {
+    warnExperimental("locator.is_visible");
+    return (await this.#host.call("locator.is_visible", { locator: this.#host.id }, { signal: options.signal })).value;
+  }
+
+  /**
    * Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
    *
    * @experimental

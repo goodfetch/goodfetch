@@ -847,6 +847,24 @@ pub struct TargetMatch {
     pub locator: String,
 }
 
+/// What a non-waiting locator question takes: the locator to check once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LocatorQueryParams {
+    /// The locator.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub locator: Locator,
+}
+
+/// What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)
+/// answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LocatorBool {
+    /// The boolean answer.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub value: bool,
+}
+
 /// What `target_not_unique` details.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TargetNotUniqueDetails {
@@ -857,10 +875,12 @@ pub struct TargetNotUniqueDetails {
     #[schemars(extend("arrived_in" = "0.1"))]
     pub matches: Vec<TargetMatch>,
     /// The timeout's setting, its value in milliseconds and the layer that
-    /// set it.
+    /// set it; absent for non-waiting questions such as `isVisible()` and
+    /// `isHidden()`, which raise `target_not_unique` at once without waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub limit: SettingLimit,
-    /// How long the action waited, in milliseconds.
+    pub limit: Option<SettingLimit>,
+    /// How long the call waited, in milliseconds (`0` for non-waiting questions).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub elapsed: u64,
 }
@@ -952,6 +972,42 @@ pub const PAGE_DOWNLOAD: Event = Event {
     description: "A navigation of the page reached a file the browser downloads instead of showing, such as a PDF: the navigation answers no response and the page keeps its document. Names the page, the file's URL and the name the browser suggests.",
     class: EventClass::Lossless,
     payload: schema_of::<PageDownload>,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `locator.is_visible`.
+pub const LOCATOR_IS_VISIBLE: Operation = Operation {
+    name: "locator.is_visible",
+    description: "Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+    class: OperationClass::Read,
+    kind: OperationKind::Query,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<LocatorQueryParams>,
+    result: schema_of::<LocatorBool>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `locator.is_hidden`.
+pub const LOCATOR_IS_HIDDEN: Operation = Operation {
+    name: "locator.is_hidden",
+    description: "Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+    class: OperationClass::Read,
+    kind: OperationKind::Query,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<LocatorQueryParams>,
+    result: schema_of::<LocatorBool>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
     stability: Stability::Experimental,
     deprecated: None,
     arrived_in: ARRIVED_IN,
@@ -2081,6 +2137,8 @@ pub const ENTRIES: Entries = Entries {
         LOCATOR_CLICK,
         LOCATOR_FILL,
         LOCATOR_PRESS,
+        LOCATOR_IS_VISIBLE,
+        LOCATOR_IS_HIDDEN,
         input::PAGE_KEYBOARD_DOWN,
         input::PAGE_KEYBOARD_UP,
         input::PAGE_KEYBOARD_PRESS,

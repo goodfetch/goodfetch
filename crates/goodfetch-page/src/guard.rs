@@ -636,7 +636,9 @@ async fn attempt(
             Seen::Scrolled if matches!(request.action, Action::Scroll) => {
                 return Ok(Acted::default());
             }
-            Seen::Ready { .. } | Seen::Scrolled => return Err(mismatched(&seen)),
+            Seen::Ready { .. } | Seen::Answer { .. } | Seen::Scrolled => {
+                return Err(mismatched(&seen));
+            }
             Seen::Invalid { selector, message } => {
                 return Err(locator::unparsed(selector.as_deref(), &message));
             }
@@ -1149,7 +1151,11 @@ pub(crate) async fn wait(
                     )),
                 };
             }
-            Seen::Armed { .. } | Seen::Scroll { .. } | Seen::Focused { .. } | Seen::Scrolled => {
+            Seen::Armed { .. }
+            | Seen::Scroll { .. }
+            | Seen::Focused { .. }
+            | Seen::Scrolled
+            | Seen::Answer { .. } => {
                 return Err(mismatched(&value));
             }
             Seen::Invalid { selector, message } => {
@@ -1158,6 +1164,106 @@ pub(crate) async fn wait(
             waiting @ Seen::Waiting { .. } => last = waiting,
         }
     }
+}
+
+/// A non-waiting boolean question on a locator (ADR 0085): answers at once
+/// without waiting and raises `target_not_unique` immediately when more than
+/// one element matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Question {
+    /// `locator.is_visible`.
+    IsVisible,
+    /// `locator.is_hidden`.
+    IsHidden,
+}
+
+impl Question {
+    const fn action_name(self) -> &'static str {
+        match self {
+            Self::IsVisible => "is_visible",
+            Self::IsHidden => "is_hidden",
+        }
+    }
+
+    const fn when_missing(self) -> bool {
+        match self {
+            Self::IsVisible => false,
+            Self::IsHidden => true,
+        }
+    }
+}
+
+/// Evaluates a non-waiting strict question (`isVisible`, `isHidden`) in one
+/// page read through `page_reads::Reads`, never waiting and raising
+/// `target_not_unique` at once on more than one match (ADRs 0085 and 0140).
+///
+/// # Errors
+///
+/// `target_not_unique` when more than one element matches; `selector_invalid`,
+/// `pattern_unsupported` or `invalid_params` when the locator is invalid.
+pub(crate) async fn ask(
+    page: &PageDriver,
+    owner: &PageOwner,
+    operation: &'static str,
+    locator: LocatorRef<'_>,
+    test_id_attribute: &str,
+    form: Form,
+    question: Question,
+) -> Result<bool, CallError> {
+    locator::validate(locator)?;
+    let argument = check::wait_argument(
+        locator,
+        question.action_name(),
+        (None, None),
+        Duration::ZERO,
+        test_id_attribute,
+    );
+    let reads = owner.reads(CdpPage::of(page)).await?;
+    let Some(value) = reads.in_page(&CHECK_SCRIPT, argument, operation).await? else {
+        return Ok(question.when_missing());
+    };
+    match Seen::read(&value).map_err(|error| unreadable(&value, &error))? {
+        Seen::Answer { value } => Ok(value),
+        Seen::Waiting {
+            step: Step::Unique,
+            matches,
+            ..
+        } => Err(target_not_unique_now(form, locator, matches)),
+        Seen::Invalid { selector, message } => {
+            Err(locator::unparsed(selector.as_deref(), &message))
+        }
+        other => Err(mismatched(&other)),
+    }
+}
+
+fn target_not_unique_now(form: Form, locator: LocatorRef<'_>, matches: Vec<String>) -> CallError {
+    let target = locator::render(form, locator, None);
+    let matches: Vec<TargetMatch> = matches
+        .into_iter()
+        .enumerate()
+        .map(|(index, element)| TargetMatch {
+            element,
+            locator: locator::render(form, locator, Some(index)),
+        })
+        .collect();
+    let listed = matches
+        .iter()
+        .map(|found| format!("{} ({})", found.element, found.locator))
+        .collect::<Vec<_>>()
+        .join(", ");
+    CallError::new(
+        &TARGET_NOT_UNIQUE,
+        format!(
+            "{target} matched {} elements: {listed}. Make the locator match one element, or narrow it with `first()`, `last()`, or `nth()`.",
+            matches.len(),
+        ),
+        &TargetNotUniqueDetails {
+            target,
+            matches,
+            limit: None,
+            elapsed: 0,
+        },
+    )
 }
 
 /// How long a locator wait leaves a document that is not there yet before
@@ -1190,6 +1296,7 @@ fn at_deadline(asked: Asked<'_>, last: Seen, elapsed: Duration) -> CallError {
         | Seen::Focused { .. }
         | Seen::Scrolled
         | Seen::Ready { .. }
+        | Seen::Answer { .. }
         | Seen::Invalid { .. } => (
             Step::ReceivesEvents,
             "the target was ready".to_owned(),
@@ -1222,7 +1329,7 @@ fn at_deadline(asked: Asked<'_>, last: Seen, elapsed: Duration) -> CallError {
             &TargetNotUniqueDetails {
                 target,
                 matches,
-                limit,
+                limit: Some(limit),
                 elapsed,
             },
         );

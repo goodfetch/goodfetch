@@ -275,8 +275,9 @@ fn still_ambiguous(
             "its details list both matches, and `limit` names `timeout.action` at the run layer",
             details.is_some_and(|details| {
                 details.matches.len() == 2
-                    && details.limit.key == TIMEOUT_ACTION.name
-                    && details.limit.layer.as_str() == "run"
+                    && details.limit.as_ref().is_some_and(|limit| {
+                        limit.key == TIMEOUT_ACTION.name && limit.layer.as_str() == "run"
+                    })
             }),
         );
         checks.check(

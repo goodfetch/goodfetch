@@ -2,13 +2,14 @@
 //! `locator.test_id_attribute` scoping, and open shadow roots (ADR 0085;
 //! spec #576, ticket #3275).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::page::functions::LOCATOR_EVALUATE_ALL;
 use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_NEW_PAGE};
 use goodfetch_protocol::page::{
-    LOCATOR_CLICK, PAGE_GOTO, RUN_NEW_PAGE, SELECTOR_INVALID, SelectorInvalidDetails,
+    LOCATOR_CLICK, LOCATOR_IS_HIDDEN, LOCATOR_IS_VISIBLE, PAGE_GOTO, RUN_NEW_PAGE,
+    SELECTOR_INVALID, SelectorInvalidDetails, TARGET_NOT_UNIQUE, TargetNotUniqueDetails,
 };
 use goodfetch_protocol::result_document::OracleOutcome;
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ pub(crate) enum Case {
     TestIdAttributeScopedToRunSessionAndPage,
     OpenShadowRootsAndXpath,
     SelectorRulesRejectPlaywrightEngines,
+    StrictQuestionsAndNarrowing,
 }
 
 impl Case {
@@ -40,6 +42,9 @@ impl Case {
             }
             "playwright-selector-engines-and-extensions-fail-with-selector-invalid" => {
                 Self::SelectorRulesRejectPlaywrightEngines
+            }
+            "non-waiting-questions-raise-target-not-unique-at-once-and-narrowing-answers" => {
+                Self::StrictQuestionsAndNarrowing
             }
             _ => return None,
         })
@@ -61,6 +66,9 @@ impl Case {
             Self::OpenShadowRootsAndXpath => open_shadow_roots_and_xpath(connection, site, checks),
             Self::SelectorRulesRejectPlaywrightEngines => {
                 selector_rules_reject_playwright_engines(connection, site, checks)
+            }
+            Self::StrictQuestionsAndNarrowing => {
+                strict_questions_and_narrowing(connection, site, checks)
             }
         }
     }
@@ -536,6 +544,100 @@ fn selector_rules_reject_playwright_engines(
                 "standard CSS `:has()` is accepted",
                 has_accepted == vec!["text-wrap"],
             );
+        }
+    }
+    finish_run(connection, run_id)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous conformance harness measures wall-clock latency to assert immediate refusal"
+)]
+fn strict_questions_and_narrowing(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let (task, run_id) = ("actionability/34", "conformance-strict-questions");
+    let Some(url) = site.start_url(task).map(str::to_owned) else {
+        checks.check(format!("the Proving ground serves `{task}`"), false);
+        return Ok(());
+    };
+    start_run(
+        connection,
+        site,
+        run_id,
+        &json!({ "timeout": { "action": 10_000 } }),
+        checks,
+    )?;
+    if let Some(page) = new_page(connection, run_id, checks)? {
+        let page_id = json!(page.page_id);
+        if goto_locators(connection, &page_id, &url, checks)? {
+            for method in [LOCATOR_IS_VISIBLE.name, LOCATOR_IS_HIDDEN.name] {
+                let started = Instant::now();
+                let reply = connection.call(
+                    method,
+                    &json!({ "locator": { "page_id": page_id, "selector": "#items li" } }),
+                )?;
+                let elapsed = started.elapsed();
+                let data = &reply["error"]["data"];
+                let details = serde_json::from_value::<TargetNotUniqueDetails>(data.clone()).ok();
+                checks.check(
+                    format!(
+                        "`{method}` on ambiguous locator raises `{}` immediately",
+                        TARGET_NOT_UNIQUE.name
+                    ),
+                    data["code"] == TARGET_NOT_UNIQUE.name
+                        && elapsed < Duration::from_secs(3)
+                        && details.as_ref().is_some_and(|d| {
+                            d.matches.len() == 4 && d.elapsed == 0 && d.limit.is_none()
+                        }),
+                );
+            }
+
+            let narrowed: &[(&str, Value, bool, bool)] = &[
+                (
+                    "first() answers visible=true, hidden=false",
+                    json!({ "page_id": page_id, "selector": "#items li", "steps": [{ "kind": "first" }] }),
+                    true,
+                    false,
+                ),
+                (
+                    "last() (#hidden-second) answers visible=false, hidden=true",
+                    json!({ "page_id": page_id, "selector": "#items li", "steps": [{ "kind": "last" }] }),
+                    false,
+                    true,
+                ),
+                (
+                    "nth(1) (#second-a) answers visible=true, hidden=false",
+                    json!({ "page_id": page_id, "selector": "#items li", "steps": [{ "kind": "nth", "index": 1 }] }),
+                    true,
+                    false,
+                ),
+                (
+                    "nth(-1) (#hidden-second) answers visible=false, hidden=true",
+                    json!({ "page_id": page_id, "selector": "#items li", "steps": [{ "kind": "nth", "index": -1 }] }),
+                    false,
+                    true,
+                ),
+                (
+                    "absent locator answers visible=false, hidden=true immediately",
+                    json!({ "page_id": page_id, "selector": "#does-not-exist" }),
+                    false,
+                    true,
+                ),
+            ];
+            for (label, locator, want_visible, want_hidden) in narrowed {
+                let vis =
+                    connection.call(LOCATOR_IS_VISIBLE.name, &json!({ "locator": locator }))?;
+                let hid =
+                    connection.call(LOCATOR_IS_HIDDEN.name, &json!({ "locator": locator }))?;
+                checks.check(
+                    format!("{label} (vis={vis}, hid={hid})"),
+                    vis["result"]["value"] == json!(want_visible)
+                        && hid["result"]["value"] == json!(want_hidden),
+                );
+            }
         }
     }
     finish_run(connection, run_id)

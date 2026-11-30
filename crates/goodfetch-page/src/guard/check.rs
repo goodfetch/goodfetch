@@ -162,6 +162,12 @@ pub(crate) enum Seen {
         /// For `count`, how many elements matched.
         count: Option<u64>,
     },
+    /// A non-waiting boolean question's immediate answer (`is_visible`,
+    /// `is_hidden`).
+    Answer {
+        /// The boolean answer.
+        value: bool,
+    },
     /// It is not, at the step `step`.
     Waiting {
         /// The condition that did not hold, such as `visible` or `unique`.

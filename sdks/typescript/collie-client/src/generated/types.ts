@@ -8360,6 +8360,19 @@ export interface LocalAddressUnavailableDetails {
   setting: string;
 }
 /**
+ * What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)
+ * answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorBool".
+ */
+export interface LocatorBool {
+  /**
+   * The boolean answer.
+   */
+  value: boolean;
+}
+/**
  * What `locator.evaluate_all` takes: the locator, the function's source,
  * its argument and its world.
  *
@@ -8386,6 +8399,18 @@ export interface LocatorEvaluateAllParams {
    * Where it runs; the main world when absent.
    */
   world?: World | null;
+}
+/**
+ * What a non-waiting locator question takes: the locator to check once.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorQueryParams".
+ */
+export interface LocatorQueryParams {
+  /**
+   * The locator.
+   */
+  locator: Locator;
 }
 /**
  * What `locator.scroll_collect` takes (#807): the locator, the page
@@ -15389,7 +15414,7 @@ export interface TargetMatch {
  */
 export interface TargetNotUniqueDetails {
   /**
-   * How long the action waited, in milliseconds.
+   * How long the call waited, in milliseconds (`0` for non-waiting questions).
    */
   elapsed: number;
   /**

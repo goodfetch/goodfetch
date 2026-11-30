@@ -92,9 +92,10 @@ use goodfetch_protocol::page::session_pages::{
 };
 use goodfetch_protocol::page::{
     Acted, ClickParams, FillParams, FormatsParams, FormatsRequest, GotoParams, LOCATOR_CLICK,
-    LOCATOR_FILL, LOCATOR_PRESS, Locator, Navigated, NewPageParams, PAGE_FORMATS, PAGE_GO_BACK,
-    PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageFormats, PageId, PageOpened, PageParams,
-    PageResponse, PressParams, RUN_NEW_PAGE, SessionId, WaitUntil,
+    LOCATOR_FILL, LOCATOR_IS_HIDDEN, LOCATOR_IS_VISIBLE, LOCATOR_PRESS, Locator, LocatorBool,
+    LocatorQueryParams, Navigated, NewPageParams, PAGE_FORMATS, PAGE_GO_BACK, PAGE_GO_FORWARD,
+    PAGE_GOTO, PAGE_RELOAD, PageFormats, PageId, PageOpened, PageParams, PageResponse, PressParams,
+    RUN_NEW_PAGE, SessionId, WaitUntil,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
@@ -1173,9 +1174,15 @@ async fn in_call<T>(
     call.await.map_err(|error| error.in_call(operation, form))
 }
 
-/// Adds the handlers of the locator actions.
+/// Adds the handlers of the locator actions and non-waiting questions.
 fn with_locator_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let (clicking, filling, pressing) = (pages.clone(), pages.clone(), pages.clone());
+    let (clicking, filling, pressing, visible, hidden) = (
+        pages.clone(),
+        pages.clone(),
+        pages.clone(),
+        pages.clone(),
+        pages.clone(),
+    );
     contribution
         .with_handler(Handler::new(
             &LOCATOR_CLICK,
@@ -1210,6 +1217,38 @@ fn with_locator_handlers(contribution: Contribution, pages: &Pages) -> Contribut
                     let action = Action::press(&params.key);
                     pages
                         .act(LOCATOR_PRESS.name, params.locator, action, &context)
+                        .await
+                })
+            },
+        ))
+        .with_handler(Handler::new(
+            &LOCATOR_IS_VISIBLE,
+            move |params: LocatorQueryParams, context: CallContext| {
+                let pages = visible.clone();
+                in_call((LOCATOR_IS_VISIBLE.name, context.form()), async move {
+                    pages
+                        .ask(
+                            LOCATOR_IS_VISIBLE.name,
+                            params.locator,
+                            guard::Question::IsVisible,
+                            &context,
+                        )
+                        .await
+                })
+            },
+        ))
+        .with_handler(Handler::new(
+            &LOCATOR_IS_HIDDEN,
+            move |params: LocatorQueryParams, context: CallContext| {
+                let pages = hidden.clone();
+                in_call((LOCATOR_IS_HIDDEN.name, context.form()), async move {
+                    pages
+                        .ask(
+                            LOCATOR_IS_HIDDEN.name,
+                            params.locator,
+                            guard::Question::IsHidden,
+                            &context,
+                        )
                         .await
                 })
             },
@@ -2125,6 +2164,39 @@ impl Pages {
     /// lookup per call; ADR 0140).
     pub(super) fn test_id_attribute(&self, page_id: &PageId) -> Arc<str> {
         self.sessions.test_id_attribute(page_id)
+    }
+
+    /// Answers a non-waiting strict question (`locator.is_visible`,
+    /// `locator.is_hidden`) in one page read, never taking a Gesture turn and
+    /// raising `target_not_unique` immediately on more than one match (ADR 0085).
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %locator.page_id.0, operation = operation, run_id = tracing::field::Empty))]
+    async fn ask(
+        &self,
+        operation: &'static str,
+        locator: Locator,
+        question: guard::Question,
+        context: &CallContext,
+    ) -> Result<LocatorBool, CallError> {
+        let (page, _) = self
+            .open(&locator.page_id, |_| Ok(None), Some(context))
+            .await?;
+        tracing::Span::current().record("run_id", page.run.identity.id().as_str());
+        let value = page
+            .life
+            .call(
+                PageEvent::read(context.surface().acts_for_model()),
+                guard::ask(
+                    &page.driver,
+                    &page.owner,
+                    operation,
+                    crate::locator::LocatorRef::of(&locator),
+                    &page.test_id_attribute,
+                    context.form(),
+                    question,
+                ),
+            )
+            .await?;
+        Ok(LocatorBool { value })
     }
 
     /// Fills `params.locator` with either a literal `value` or a bound

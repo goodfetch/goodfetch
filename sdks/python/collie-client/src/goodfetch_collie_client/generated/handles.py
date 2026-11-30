@@ -860,6 +860,22 @@ class AsyncLocator(AsyncHandle):
             params.secret = secret
         return result_of(models.Acted, await self._host.call("locator.fill", params))
 
+    async def is_hidden(self) -> bool:
+        """Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_hidden")
+        return result_of(models.LocatorBool, await self._host.call("locator.is_hidden", models.LocatorQueryParams(locator=self._host.id))).value
+
+    async def is_visible(self) -> bool:
+        """Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_visible")
+        return result_of(models.LocatorBool, await self._host.call("locator.is_visible", models.LocatorQueryParams(locator=self._host.id))).value
+
     async def press(self, key: str) -> models.Acted:
         """Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
 
@@ -1821,6 +1837,22 @@ class Locator(Handle):
         if not isinstance(secret, NotGiven):
             params.secret = secret
         return result_of(models.Acted, self._host.call("locator.fill", params))
+
+    def is_hidden(self) -> bool:
+        """Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_hidden")
+        return result_of(models.LocatorBool, self._host.call("locator.is_hidden", models.LocatorQueryParams(locator=self._host.id))).value
+
+    def is_visible(self) -> bool:
+        """Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_visible")
+        return result_of(models.LocatorBool, self._host.call("locator.is_visible", models.LocatorQueryParams(locator=self._host.id))).value
 
     def press(self, key: str) -> models.Acted:
         """Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).

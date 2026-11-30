@@ -728,6 +728,28 @@
       ]
     },
     {
+      "id": "command:locator.is-hidden",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "command:locator.is-visible",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:locator.press",
       "kind": "command",
       "area": 11,
@@ -6165,6 +6187,28 @@
     },
     {
       "id": "operation:locator.fill",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:locator.is_hidden",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:locator.is_visible",
       "kind": "operation",
       "area": 5,
       "milestone": null,

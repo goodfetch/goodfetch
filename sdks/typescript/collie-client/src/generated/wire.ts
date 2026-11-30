@@ -137,6 +137,7 @@ export type CollieWireType =
   | "LocatorBy"
   | "LocatorEvaluateAllParams"
   | "LocatorQuery"
+  | "LocatorQueryParams"
   | "LocatorScrollCollectParams"
   | "LocatorStep"
   | "LocatorWaitForFunctionParams"
@@ -484,6 +485,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LocatorBy": { fields: { "include_hidden": "includeHidden", "test_id": "testId" } },
     "LocatorEvaluateAllParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "LocatorQuery": { fields: { "by": ["by", { type: "LocatorBy" }], "steps": ["steps", { items: { type: "LocatorStep" } }] } },
+    "LocatorQueryParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "LocatorScrollCollectParams": { fields: { "idle_steps": "idleSteps", "locator": ["locator", { type: "Locator" }], "max_rows": "maxRows", "step_wait": "stepWait" } },
     "LocatorStep": { fields: { "has": ["has", { type: "LocatorQuery" }], "has_not": ["hasNot", { type: "LocatorQuery" }], "has_not_text": "hasNotText", "has_text": "hasText", "locator": ["locator", { type: "LocatorQuery" }] } },
     "LocatorWaitForFunctionParams": { fields: { "locator": ["locator", { type: "Locator" }], "polling_interval": "pollingInterval" } },
@@ -727,6 +729,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "locator.click": { type: "ClickParams" },
     "locator.evaluate_all": { type: "LocatorEvaluateAllParams" },
     "locator.fill": { type: "FillParams" },
+    "locator.is_hidden": { type: "LocatorQueryParams" },
+    "locator.is_visible": { type: "LocatorQueryParams" },
     "locator.press": { type: "PressParams" },
     "locator.scroll_collect": { type: "LocatorScrollCollectParams" },
     "locator.wait_for": { type: "LocatorWaitForParams" },

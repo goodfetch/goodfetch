@@ -1685,6 +1685,48 @@ impl Locator {
         )
     }
 
+    /// Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn is_hidden(&self) -> crate::Query<bool, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.is_hidden", true, None);
+        let query: crate::Query<
+            ::goodfetch_protocol::page::LocatorBool,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.query(
+            "locator.is_hidden",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        query.map(|result| result.value)
+    }
+
+    /// Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn is_visible(&self) -> crate::Query<bool, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.is_visible", true, None);
+        let query: crate::Query<
+            ::goodfetch_protocol::page::LocatorBool,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.query(
+            "locator.is_visible",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        query.map(|result| result.value)
+    }
+
     /// Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).

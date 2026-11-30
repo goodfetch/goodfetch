@@ -13328,6 +13328,20 @@
       ],
       "type": "object"
     },
+    "LocatorBool": {
+      "description": "What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)\nanswers.",
+      "properties": {
+        "value": {
+          "arrived_in": "0.1",
+          "description": "The boolean answer.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
+    },
     "LocatorBy": {
       "description": "A Playwright semantic locator constructor (ADR 0085): `getByRole`,\n`getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`, `getByTitle`\nor `getByTestId`. All pierce open shadow roots, matching whitespace-\nnormalized case-insensitive substrings by default unless `exact` is `true`\n(except `test_id`, which matches the configured `locator.test_id_attribute`\nvalue exactly unless given a regex).",
       "oneOf": [
@@ -13662,6 +13676,25 @@
           "type": "array"
         }
       },
+      "type": "object"
+    },
+    "LocatorQueryParams": {
+      "additionalProperties": false,
+      "description": "What a non-waiting locator question takes: the locator to check once.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator."
+        }
+      },
+      "required": [
+        "locator"
+      ],
       "type": "object"
     },
     "LocatorRegex": {
@@ -31536,15 +31569,22 @@
       "properties": {
         "elapsed": {
           "arrived_in": "0.1",
-          "description": "How long the action waited, in milliseconds.",
+          "description": "How long the call waited, in milliseconds (`0` for non-waiting questions).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "limit": {
-          "$ref": "#/$defs/SettingLimit",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SettingLimit"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "arrived_in": "0.1",
-          "description": "The timeout's setting, its value in milliseconds and the layer that\nset it."
+          "description": "The timeout's setting, its value in milliseconds and the layer that\nset it; absent for non-waiting questions such as `isVisible()` and\n`isHidden()`, which raise `target_not_unique` at once without waiting."
         },
         "matches": {
           "arrived_in": "0.1",
@@ -31563,7 +31603,6 @@
       "required": [
         "target",
         "matches",
-        "limit",
         "elapsed"
       ],
       "type": "object"
@@ -38997,6 +39036,44 @@
         "reach": "all_surfaces",
         "result": {
           "$ref": "#/$defs/Acted"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+        "events": [],
+        "kind": "query",
+        "name": "locator.is_hidden",
+        "params": {
+          "$ref": "#/$defs/LocatorQueryParams"
+        },
+        "product": "collie",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/LocatorBool"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+        "events": [],
+        "kind": "query",
+        "name": "locator.is_visible",
+        "params": {
+          "$ref": "#/$defs/LocatorQueryParams"
+        },
+        "product": "collie",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/LocatorBool"
         },
         "stability": "experimental"
       },

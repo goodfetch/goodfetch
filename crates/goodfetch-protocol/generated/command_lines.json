@@ -494,6 +494,14 @@
           {
             "commands": [],
             "name": "press"
+          },
+          {
+            "commands": [],
+            "name": "is-visible"
+          },
+          {
+            "commands": [],
+            "name": "is-hidden"
           }
         ],
         "name": "locator"
@@ -1171,6 +1179,14 @@
           {
             "commands": [],
             "name": "press"
+          },
+          {
+            "commands": [],
+            "name": "is-visible"
+          },
+          {
+            "commands": [],
+            "name": "is-hidden"
           }
         ],
         "name": "locator"

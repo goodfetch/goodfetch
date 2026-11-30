@@ -22,11 +22,12 @@ async function check(
   const world = globalThis;
   // The arm's key, in the guard's world's own registry, which no page sees.
   const ARM = Symbol.for("goodfetch.guard.arm");
-  // The locator waits' states, whose checks arm nothing and leave a
-  // gesture's arm in place.
+  // The locator waits' states and non-waiting questions, whose checks arm
+  // nothing and leave a gesture's arm in place.
   const WAITS = ["attached", "detached", "visible", "hidden", "count"];
+  const QUESTIONS = ["is_visible", "is_hidden"];
   // An arm a cancelled call left behind never outlives the next check.
-  if (!WAITS.includes(action)) world[ARM]?.disarm();
+  if (!WAITS.includes(action) && !QUESTIONS.includes(action)) world[ARM]?.disarm();
   const end = performance.now() + slice;
   const VOID = [
     "area",
@@ -136,6 +137,16 @@ async function check(
       };
     }
     if (WAITS.includes(action)) return reached(found);
+    if (QUESTIONS.includes(action)) {
+      if (found.length > 1) {
+        return {
+          ...waiting("unique", `${found.length} elements match`),
+          matches: found,
+        };
+      }
+      const visible = found.length === 1 && shown(found[0]);
+      return { state: "answer", value: action === "is_visible" ? visible : !visible };
+    }
     if (found.length === 0) return waiting("attached", "no element matches");
     if (action === "scroll") {
       const last = found.at(-1);

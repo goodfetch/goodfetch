@@ -24,6 +24,8 @@ pub use lock::{HostLockGuard, HostLockManager};
 pub use platform::linux::LinuxHostBackend;
 #[cfg(target_os = "macos")]
 pub use platform::macos::MacOsHostBackend;
+#[cfg(target_os = "windows")]
+pub use platform::windows::WindowsHostBackend;
 pub use types::{
     CommandSpec, CoreAssignment, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities,
     HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkShaperMode, OptimizationFlag,

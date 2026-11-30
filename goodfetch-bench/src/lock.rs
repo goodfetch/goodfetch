@@ -217,10 +217,10 @@ fn unlock_file(file: &File) -> std::io::Result<()> {
             &raw mut overlapped,
         )
     };
-    if ok != FALSE {
-        Ok(())
-    } else {
+    if ok == FALSE {
         Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 

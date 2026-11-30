@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import anyio
-from goodfetch_collie_client.markers import ExperimentalWarning
+from goodfetch_foxhound import ExperimentalWarning
 
 warnings.filterwarnings("ignore", category=ExperimentalWarning)
 
@@ -65,6 +65,7 @@ def _site_settings() -> tuple[FoxhoundSettings, CrawlSettings, str, str]:
         "egress": {"private_ranges": list(resolve)},
     }
     pressed: CrawlSettings = {
+        "crawl": {"handler": {"concurrency": 1}},
         "politeness": {"domain": {"concurrency": 2}},
         "site_preferences": {"respect_robots_txt": False},
     }
@@ -99,7 +100,7 @@ async def _run_async() -> None:
 
         @crawl1.handle(second1)
         async def _handle_second1(_ctx: AsyncCrawlContext[None]) -> None:
-            return None
+            await anyio.sleep_forever()
 
         run1 = await foxhound.start_crawl(
             crawl1,
@@ -109,16 +110,19 @@ async def _run_async() -> None:
         )
         await entered.wait()
 
-        async def _release_soon() -> None:
-            release.set()
+        stopped_box: list[str] = []
 
-        stopped_lifecycle: str | None = None
-        async with anyio.create_task_group() as group:
-            group.start_soon(_release_soon)
+        async def _do_stop() -> None:
             stopped = await run1.stop()
-            stopped_lifecycle = str(stopped.lifecycle)
-        if stopped_lifecycle != "stopped":
-            msg = f"expected stopped lifecycle, got {stopped_lifecycle}"
+            stopped_box.append(str(stopped.lifecycle))
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(_do_stop)
+            await anyio.lowlevel.checkpoint()
+            await run1.key_value_store.get("__stop_barrier")
+            release.set()
+        if stopped_box != ["stopped"]:
+            msg = f"expected stopped lifecycle, got {stopped_box}"
             raise RuntimeError(msg)
         await run1.close()
 
@@ -165,35 +169,32 @@ def _run_sync() -> None:
     from goodfetch_foxhound import Crawl, Foxhound, seed
 
     env = _clean_env()
-    base, pressed, url1, url2 = _site_settings()
+    base, pressed, url1, _url2 = _site_settings()
     run_id = "py-logs-crawl"
+    keep_alive_pressed: CrawlSettings = {
+        **pressed,
+        "crawl": {"handler": {"concurrency": 1}, "keep_alive": True},
+    }
 
     with Foxhound.connect(env=env, settings=base) as foxhound:
         entered = threading.Event()
-        release = threading.Event()
 
         crawl1 = Crawl()
         first1 = crawl1.label("first")
-        second1 = crawl1.label("second")
 
         @crawl1.handle(first1)
-        def _handle_first1(ctx: CrawlContext[None]) -> None:
-            ctx.enqueue(url2, second1)
+        def _handle_first1(_ctx: CrawlContext[None]) -> None:
             entered.set()
-            release.wait(timeout=10.0)
-
-        @crawl1.handle(second1)
-        def _handle_second1(_ctx: CrawlContext[None]) -> None:
-            return None
 
         run1 = foxhound.start_crawl(
             crawl1,
             seeds=[seed(url1, first1)],
             run_id=run_id,
-            settings=pressed,
+            settings=keep_alive_pressed,
         )
-        entered.wait(timeout=10.0)
-        release.set()
+        if not entered.wait(timeout=10.0):
+            msg = "timed out waiting for sync crawl handler to enter"
+            raise TimeoutError(msg)
         stopped = run1.stop()
         if stopped.lifecycle != "stopped":
             msg = f"expected stopped lifecycle, got {stopped.lifecycle}"
@@ -202,14 +203,9 @@ def _run_sync() -> None:
 
         crawl2 = Crawl()
         first2 = crawl2.label("first")
-        second2 = crawl2.label("second")
 
         @crawl2.handle(first2)
         def _handle_first2(_ctx: CrawlContext[None]) -> None:
-            return None
-
-        @crawl2.handle(second2)
-        def _handle_second2(_ctx: CrawlContext[None]) -> None:
             return None
 
         run2 = foxhound.start_crawl(

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import anyio
-from goodfetch_collie_client.markers import ExperimentalWarning
+from goodfetch_foxhound import ExperimentalWarning
 
 warnings.filterwarnings("ignore", category=ExperimentalWarning)
 

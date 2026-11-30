@@ -61,6 +61,7 @@ const siteSettings: CrawlSettings = {
 };
 const pressedSettings: CrawlSettings = {
   ...siteSettings,
+  crawl: { handler: { concurrency: 1 } },
   politeness: { domain: { concurrency: 2 } },
   sitePreferences: { respectRobotsTxt: false },
 };
@@ -91,6 +92,7 @@ try {
   });
   await entered;
   const stopping = run1.stop();
+  await run1.keyValueStore.get("__stop_barrier");
   letFinish();
   const stopped = await stopping;
   if (stopped.lifecycle !== "stopped") {

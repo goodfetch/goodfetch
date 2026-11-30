@@ -5,15 +5,11 @@
 //! with no subscriber nothing is installed or written; and on a Daemon the
 //! per-connection level read at `connect()` filters the engine's `$/log`
 //! events.
-#![expect(
-    clippy::disallowed_types,
-    reason = "integration tests coordinate crawl stops with standard synchronization primitives"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Cursor, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,11 +28,11 @@ use goodfetch_protocol::connection::{HelloParams, ProductVersion, Surface};
 use goodfetch_protocol::log::LogLevel;
 use goodfetch_protocol::run::{Lifecycle, StartedAs};
 use goodfetch_test_support::{
-    CapturedLog, ProvingGround, StrictStdout, TestEnv, capturing, cli, real_time_runtime,
-    run_host_test,
+    CapturedLog, DAEMON_DEADLINE, Daemon, ProvingGround, StrictStdout, TestEnv, capturing,
+    real_time_runtime, run_host_test,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 use tracing::Level;
 use tracing::subscriber::with_default;
 
@@ -48,23 +44,12 @@ const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
 /// Environment variable passing the Proving ground host map JSON to a host test.
 const HOST_RESOLVE: &str = "GF_TEST_1505_RESOLVE";
-/// Environment variable passing the first crawl URL to a host test.
+/// Environment variable passing the crawl URL to a host test.
 const HOST_URL_1: &str = "GF_TEST_1505_URL_1";
-/// Environment variable passing the second crawl URL to a host test.
-const HOST_URL_2: &str = "GF_TEST_1505_URL_2";
 /// Environment variable passing the Foxhound executable path to a host test.
 const HOST_FOXHOUND_BIN: &str = "GF_TEST_1505_FOXHOUND_BIN";
 /// Environment variable passing the output file where a host test writes its captured logs.
 const HOST_LOG_OUT: &str = "GF_TEST_1505_LOG_OUT";
-
-/// Stops the test home's Daemon when the test ends.
-struct StopsTheDaemon<'env>(&'env TestEnv);
-
-impl Drop for StopsTheDaemon<'_> {
-    fn drop(&mut self) {
-        let _ = cli(self.0, FOXHOUND).args(["daemon", "stop"]).run();
-    }
-}
 
 /// Builds HTTP-tier Proving ground settings from a serialized host->address map.
 fn settings_from_resolve(resolve_json: &str) -> Settings {
@@ -121,7 +106,6 @@ fn crawl_delivers_library_records_resume_ended_weakened_and_engine_stderr_with_s
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();
     let url1 = site.url("sitemap-seed.test", "/books/1");
-    let url2 = site.url("sitemap-seed.test", "/books/2");
     let resolve_json = serde_json::to_string(&site.description().resolve).unwrap();
     let log_out = env.folder().join("captured-goodfetch.log");
 
@@ -131,7 +115,6 @@ fn crawl_delivers_library_records_resume_ended_weakened_and_engine_stderr_with_s
         &[
             (HOST_RESOLVE, resolve_json.as_ref()),
             (HOST_URL_1, url1.as_ref()),
-            (HOST_URL_2, url2.as_ref()),
             (HOST_FOXHOUND_BIN, FOXHOUND.as_ref()),
             (HOST_LOG_OUT, log_out.as_os_str()),
         ],
@@ -149,28 +132,40 @@ fn crawl_delivers_library_records_resume_ended_weakened_and_engine_stderr_with_s
 
     let captured = std::fs::read_to_string(&log_out).unwrap();
     assert!(
-        captured.contains("INFO goodfetch::client: connect() reached its engine"),
+        captured
+            .lines()
+            .any(|line| line.contains("INFO goodfetch::client:") && line.contains("kind=linked")),
         "expected connect info under goodfetch::client:\n{captured}"
     );
     assert!(
-        captured.contains("INFO goodfetch::client::run:")
-            && captured.contains(r#"started_as="resumed""#),
+        captured.lines().any(|line| {
+            line.contains("INFO goodfetch::client::run:")
+                && line.contains(r#"started_as="resumed""#)
+        }),
         "expected resumed info under goodfetch::client::run:\n{captured}"
     );
     assert!(
-        captured.contains("WARN goodfetch::client::run:")
-            && captured.contains(r#"started_as="ended""#),
+        captured.lines().any(|line| {
+            line.contains("WARN goodfetch::client::run:") && line.contains(r#"started_as="ended""#)
+        }),
         "expected ended warning under goodfetch::client::run:\n{captured}"
     );
+    for key in [
+        "politeness.domain.concurrency",
+        "site_preferences.respect_robots_txt",
+    ] {
+        let setting = format!("setting={key}");
+        assert!(
+            captured.lines().any(|line| {
+                line.contains("WARN goodfetch::controls:") && line.contains(&setting)
+            }),
+            "expected pressed-harder weakened warning for {key} under goodfetch::controls:\n{captured}"
+        );
+    }
     assert!(
-        captured.contains("WARN goodfetch::controls:")
-            && captured.contains("politeness.domain.concurrency")
-            && captured.contains("site_preferences.respect_robots_txt"),
-        "expected pressed-harder weakened warnings under goodfetch::controls:\n{captured}"
-    );
-    assert!(
-        captured.contains("WARN goodfetch::client:")
-            && captured.contains("the Attached engine wrote to its stderr"),
+        captured
+            .lines()
+            .any(|line| line.contains("WARN goodfetch::client:") && line.contains("line=")),
         "expected re-emitted engine stderr warning under goodfetch::client:\n{captured}"
     );
 }
@@ -180,74 +175,50 @@ async fn run_stop_resume_ended_crawl(
     foxhound: &Foxhound,
     run_id: &RunId,
     url1: &str,
-    url2: &str,
     pressed: &Settings,
 ) {
-    // 1. Start with pressed-harder settings, stop mid-crawl so we can resume.
+    // 1. Start with pressed-harder settings, park the handler and stop mid-crawl so we can resume.
     let entered = Arc::new(Notify::new());
     let entered_h = Arc::clone(&entered);
-    let (release_tx, release_rx) = oneshot::channel::<()>();
-    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
-    let release_h = Arc::clone(&release_rx);
-    let url2_enqueue = url2.to_owned();
 
     let mut crawl1 = Crawl::new();
-    let first1 = crawl1.label::<()>("first").unwrap();
-    let second1 = crawl1.label::<()>("second").unwrap();
-    let second1_h = second1.clone();
+    let page1 = crawl1.label::<()>("page").unwrap();
     crawl1
-        .handle(&first1, move |ctx: CrawlContext<()>| {
+        .handle(&page1, move |_ctx: CrawlContext<()>| {
             let entered = Arc::clone(&entered_h);
-            let release_rx = Arc::clone(&release_h);
-            let url2 = url2_enqueue.clone();
-            let second = second1_h.clone();
             async move {
-                ctx.enqueue(&url2, &second, ()).await.unwrap();
                 entered.notify_one();
-                if let Some(rx) = release_rx.lock().await.take() {
-                    let _ = rx.await;
-                }
+                std::future::pending::<()>().await;
                 Ok(())
             }
         })
         .unwrap();
-    crawl1
-        .handle(&second1, |_ctx: CrawlContext<()>| async { Ok(()) })
-        .unwrap();
 
     let run1 = foxhound
-        .start_crawl(&crawl1, [Seed::new(url1, &first1, ())])
+        .start_crawl(&crawl1, [Seed::new(url1, &page1, ())])
         .run_id(run_id)
         .settings(pressed.clone())
         .await
         .unwrap();
     assert_eq!(run1.started_as(), StartedAs::New);
 
-    let serve_fut = crawl1.serve(&run1);
-    let stop_fut = async {
-        entered.notified().await;
-        let stop_call = run1.stop();
-        let _ = release_tx.send(());
-        stop_call.await.unwrap()
-    };
-    let (serve_report, stop_report) = tokio::join!(serve_fut, stop_fut);
-    assert_eq!(serve_report.unwrap().report.lifecycle, Lifecycle::Stopped);
+    tokio::select! {
+        served = crawl1.serve(&run1) => panic!("crawl ended unexpectedly before stop: {served:?}"),
+        () = entered.notified() => {}
+    }
+    let stop_report = run1.stop().await.unwrap().into_inner();
     assert_eq!(stop_report.report.lifecycle, Lifecycle::Stopped);
     run1.run().close().await.unwrap();
 
     // 2. Resume the stopped crawl -> logs `started_as="resumed"` at INFO.
     let mut crawl2 = Crawl::new();
-    let first2 = crawl2.label::<()>("first").unwrap();
-    let second2 = crawl2.label::<()>("second").unwrap();
+    let page2 = crawl2.label::<()>("page").unwrap();
     crawl2
-        .handle(&first2, |_ctx: CrawlContext<()>| async { Ok(()) })
-        .unwrap();
-    crawl2
-        .handle(&second2, |_ctx: CrawlContext<()>| async { Ok(()) })
+        .handle(&page2, |_ctx: CrawlContext<()>| async { Ok(()) })
         .unwrap();
 
     let run2 = foxhound
-        .start_crawl(&crawl2, [Seed::new(url1, &first2, ())])
+        .start_crawl(&crawl2, [Seed::new(url1, &page2, ())])
         .run_id(run_id)
         .settings(pressed.clone())
         .await
@@ -259,7 +230,7 @@ async fn run_stop_resume_ended_crawl(
 
     // 3. Start the ended crawl again -> logs `started_as="ended"` at WARN.
     let run3 = foxhound
-        .start_crawl(&crawl2, [Seed::new(url1, &first2, ())])
+        .start_crawl(&crawl2, [Seed::new(url1, &page2, ())])
         .run_id(run_id)
         .settings(pressed.clone())
         .await
@@ -282,7 +253,6 @@ fn custom_logger_crawl_host() {
     let environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     let resolve_json = std::env::var(HOST_RESOLVE).unwrap();
     let url1 = std::env::var(HOST_URL_1).unwrap();
-    let url2 = std::env::var(HOST_URL_2).unwrap();
     let foxhound_bin = PathBuf::from(std::env::var(HOST_FOXHOUND_BIN).unwrap());
     let log_out = PathBuf::from(std::env::var(HOST_LOG_OUT).unwrap());
 
@@ -299,7 +269,7 @@ fn custom_logger_crawl_host() {
         )
         .await
         .unwrap();
-        run_stop_resume_ended_crawl(&foxhound, &run_id, &url1, &url2, &pressed).await;
+        run_stop_resume_ended_crawl(&foxhound, &run_id, &url1, &pressed).await;
         foxhound.close().await.unwrap();
 
         // Open an Attached `goodfetch-foxhound` engine so its stderr lines
@@ -461,13 +431,10 @@ fn attached_foxhound_engine_stdout_passes_strict_stdout_at_trace_during_crawl() 
 #[test]
 fn daemon_connection_level_set_at_connect_filters_engines_logs_under_goodfetch_targets() {
     let env = TestEnv::new();
-    env.user_configuration("daemon.idle_timeout = 60000\n");
     let site = ProvingGround::start(&env, SEED).unwrap();
     let url = site.url("sitemap-seed.test", "/books/1");
 
-    let started = cli(&env, FOXHOUND).args(["daemon", "start"]).run().unwrap();
-    assert_eq!(started.exit, Some(0), "{}", started.stderr);
-    let _stop = StopsTheDaemon(&env);
+    let daemon = Daemon::start_program(&env, Path::new(FOXHOUND), DAEMON_DEADLINE).unwrap();
 
     let runtime = real_time_runtime();
     let host_addr = site.description().resolve["sitemap-seed.test"].clone();
@@ -563,6 +530,7 @@ fn daemon_connection_level_set_at_connect_filters_engines_logs_under_goodfetch_t
 
     // 3. Verify `logging::ENGINE` constant matches the relayed target prefix.
     assert!(control_warns[0].contains(logging::ENGINE));
+    daemon.stop(&env).unwrap();
 }
 
 /// A Foxhound crawl with no `tracing` subscriber installs none and writes

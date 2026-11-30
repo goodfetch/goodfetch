@@ -5,34 +5,40 @@
 // the engine's logs.
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Crawl, Foxhound, seed, type CrawlSettings, type Logger } from "@goodfetch/foxhound";
-import { provingGroundUrl, test } from "@goodfetch/test-support";
+import { Crawl, Foxhound, seed, type CrawlSettings } from "@goodfetch/foxhound";
+import { capturingLogger, provingGroundUrl, test, type Logged } from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
 
-interface Logged {
-  readonly method: "debug" | "info" | "warn" | "error";
-  readonly message: string;
-  readonly fields: Readonly<Record<string, unknown>> | undefined;
+function isLogMethod(value: unknown): value is Logged["method"] {
+  return value === "debug" || value === "info" || value === "warn" || value === "error";
 }
 
-function recordingLogger(level: string): {
-  readonly logger: Logger & { level: string };
-  readonly logged: Logged[];
-} {
-  const logged: Logged[] = [];
-  const record =
-    (method: Logged["method"]) =>
-    (message: string, fields?: Readonly<Record<string, unknown>>): void => {
-      logged.push({ method, message, fields });
-    };
-  const logger = {
-    level,
-    debug: record("debug"),
-    info: record("info"),
-    warn: record("warn"),
-    error: record("error"),
-  };
-  return { logger, logged };
+function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseLoggedEntries(raw: unknown): Logged[] {
+  if (!Array.isArray(raw)) {
+    throw new Error("expected logged output to be a JSON array");
+  }
+  const entries: Logged[] = [];
+  for (const [index, item] of raw.entries()) {
+    if (!isPlainRecord(item)) {
+      throw new Error(`logged entry at index ${index} must be an object`);
+    }
+    const { method, message, fields } = item;
+    if (!isLogMethod(method)) {
+      throw new Error(`logged entry at index ${index} has invalid method`);
+    }
+    if (typeof message !== "string") {
+      throw new Error(`logged entry at index ${index} has non-string message`);
+    }
+    if (fields !== undefined && !isPlainRecord(fields)) {
+      throw new Error(`logged entry at index ${index} has non-object fields`);
+    }
+    entries.push({ method, message, fields });
+  }
+  return entries;
 }
 
 function siteSettings(provingGround: {
@@ -90,8 +96,7 @@ describe("Foxhound library logging and stdout silence (Attached engine)", () => 
         stderr: Buffer.concat(stderr).toString(),
       }).toEqual({ exit: { code: 0, signal: null }, stdout: "", stderr: "" });
 
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- fixture writes a JSON array of `Logged` entries.
-      const logged = JSON.parse(await readFile(logOut, "utf8")) as Logged[];
+      const logged = parseLoggedEntries(JSON.parse(await readFile(logOut, "utf8")));
 
       // Library connect record at info.
       expect(
@@ -181,7 +186,7 @@ describe("Foxhound library logging and stdout silence (Attached engine)", () => 
       crawl.handle(page, () => undefined);
 
       // 1. At `error`, engine WARN (`weakened`) and INFO logs are filtered out.
-      const atError = recordingLogger("error");
+      const atError = capturingLogger("error");
       // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
       const errorConn = await Foxhound.connect({
         env,
@@ -208,7 +213,7 @@ describe("Foxhound library logging and stdout silence (Attached engine)", () => 
       ).toEqual([]);
 
       // 2. At `warn`, engine WARN (`weakened`) arrives while INFO and DEBUG stay filtered out.
-      const atWarn = recordingLogger("warn");
+      const atWarn = capturingLogger("warn");
       // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
       const warnConn = await Foxhound.connect({
         env,

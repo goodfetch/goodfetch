@@ -122,26 +122,26 @@ impl CrashVfs {
     /// are not. One workload runs the same operations in the same order
     /// each time, so an index found once names the same operation again.
     pub fn operations(&self) -> u64 {
-        lock(&self.disk).operations
+        lock(&self.disk).operation_count()
     }
 
     /// How many syncs the VFS has run, as a counted benchmark reads them
     /// (ADR 0140).
     pub fn syncs(&self) -> u64 {
-        lock(&self.disk).syncs
+        lock(&self.disk).sync_count()
     }
 
     /// Injects `fault` at the I/O operation numbered `index`, from 0 at
     /// registration (see [`CrashVfs::operations`]). A later call for the
     /// same index replaces the fault.
     pub fn fail_at(&self, index: u64, fault: IoFault) {
-        lock(&self.disk).faults.insert(index, fault);
+        lock(&self.disk).fail_at(index, fault);
     }
 
     /// Frees the disk an [`IoFault::Full`] filled, as a person freeing space
     /// does: writes that grow a file succeed again.
     pub fn free_space(&self) {
-        lock(&self.disk).full = false;
+        lock(&self.disk).free_space();
     }
 
     /// Crashes the instance: every file the code under test opened before
@@ -185,9 +185,7 @@ impl CrashVfs {
     /// Syncs parent directory `dir`, making all pending `create`, `rename`,
     /// and `unlink` mutations in `dir` durable across a power cut.
     pub fn sync_dir(&self, dir: &str) {
-        let mut disk = lock(&self.disk);
-        disk.syncs += 1;
-        disk.sync_dir_inner(dir);
+        lock(&self.disk).sync_dir(dir);
     }
 
     /// Whether a file currently exists at `path`.
@@ -197,9 +195,7 @@ impl CrashVfs {
 
     /// The current bytes of `path`, if it exists.
     pub fn read_file(&self, path: &str) -> Option<Vec<u8>> {
-        let disk = lock(&self.disk);
-        let inode = disk.lookup_inode(path)?;
-        disk.inodes.get(&inode).map(|file| file.current.clone())
+        lock(&self.disk).read_file(path)
     }
 }
 
@@ -455,6 +451,32 @@ impl Disk {
             faults: BTreeMap::new(),
             full: false,
         }
+    }
+
+    fn operation_count(&self) -> u64 {
+        self.operations
+    }
+
+    fn sync_count(&self) -> u64 {
+        self.syncs
+    }
+
+    fn fail_at(&mut self, index: u64, fault: IoFault) {
+        self.faults.insert(index, fault);
+    }
+
+    fn free_space(&mut self) {
+        self.full = false;
+    }
+
+    fn sync_dir(&mut self, dir: &str) {
+        self.syncs += 1;
+        self.sync_dir_inner(dir);
+    }
+
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        let inode = self.lookup_inode(path)?;
+        self.inodes.get(&inode).map(|file| file.current.clone())
     }
 
     fn alloc_inode(&mut self) -> InodeId {

@@ -46,4 +46,25 @@ describe("open FetchTier (#3968)", () => {
     expect(valid.fetch?.tier).toBe("http");
     expect(invalid.fetch?.tier).toBe("future_tier");
   });
+
+  it("marks tier and pageId required on CrawlRequestHandleParams (#2511)", () => {
+    const requiredFields: Pick<CrawlRequestHandleParams, "tier" | "pageId"> = {
+      tier: "http",
+      pageId: "page-1",
+    };
+    const missingTier: Pick<CrawlRequestHandleParams, "tier" | "pageId"> = {
+      // @ts-expect-error tier is required on CrawlRequestHandleParams (#2511)
+      tier: undefined,
+      pageId: "page-1",
+    };
+    const missingPageId: Pick<CrawlRequestHandleParams, "tier" | "pageId"> = {
+      tier: "http",
+      // @ts-expect-error pageId is required on CrawlRequestHandleParams (#2511)
+      pageId: undefined,
+    };
+    expect(requiredFields.tier).toBe("http");
+    expect(requiredFields.pageId).toBe("page-1");
+    expect(missingTier.pageId).toBe("page-1");
+    expect(missingPageId.tier).toBe("http");
+  });
 });

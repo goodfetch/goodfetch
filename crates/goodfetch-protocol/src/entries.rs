@@ -118,7 +118,7 @@ pub const KIND_PARTS: [&KindPart; 1] = [&foxhound::progress::CRAWL_RUN_PROGRESS]
 
 /// Every setting value that yields to another setting, which
 /// `config explain` names in its `yields_to` (#2418).
-pub const YIELDING: [&Yielding; 45] = [
+pub const YIELDING: [&Yielding; 46] = [
     &foxhound::continuous::SINK_REPROBE_INTERVAL_YIELDS_TO_BATCH,
     &foxhound::continuous::SINK_FILES_ROTATE_SIZE_YIELDS_TO_BATCH,
     &foxhound::continuous::SINK_FILES_ROTATE_AFTER_YIELDS_TO_BATCH,
@@ -162,6 +162,7 @@ pub const YIELDING: [&Yielding; 45] = [
     &page::access_mode::ITEMS_YIELD_TO_THE_ACCESS_MODE[7],
     &page::access_mode::SIGNING_YIELDS_TO_THE_ACCESS_MODE[0],
     &page::access_mode::SIGNING_YIELDS_TO_THE_ACCESS_MODE[1],
+    &foxhound::fetch::CONTACT_YIELDS_TO_THE_ACCESS_MODE,
     &page::emulation::LOCALE_YIELDS_TO_AN_IMPORT,
     &page::emulation::TIMEZONE_YIELDS_TO_AN_IMPORT,
 ];
@@ -702,6 +703,8 @@ mod tests {
                     "sample.crawl",
                     "crawl.start",
                     "crawl.serve",
+                    "crawl_request.kept_response",
+                    "crawl_request.kept_responses",
                     "run.seeds",
                     "run.add_seed",
                     "run.add_seeds",

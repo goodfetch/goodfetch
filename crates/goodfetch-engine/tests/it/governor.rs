@@ -782,3 +782,64 @@ fn a_registered_plugin_process_is_measured_once_per_sample_and_unregistered_on_d
     // Engine alone after Plugin stops and unregisters = 1 process read.
     assert_eq!(reads_after_drop, 1);
 }
+
+/// Each governed browser exposes its last sampled footprint on its handle
+/// (`GovernedBrowser::footprint`), updated before `RunShare::samples` fires,
+/// with no extra process read on B3's governor sample (ADR 0143, issue 3243).
+#[test]
+fn a_governed_browser_exposes_its_last_sampled_footprint_without_extra_process_reads() {
+    const BROWSER_PID: u32 = 5151;
+    let env = TestEnv::new();
+    env.user_configuration(SAMPLED);
+    let proc = Proc::new();
+    proc.file(&format!("{BROWSER_PID}/smaps_rollup"), &rollup(48 * MIB));
+
+    let work = CountedWork::default();
+    let files = SettingsFiles::of(
+        &Home::new(env.home().to_path_buf()),
+        &ProductVersion::parse("0.0.0").unwrap(),
+    );
+    let (before_sample, first_measure, second_measure, reads_per_sample) =
+        goodfetch_test_support::runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let settings = Settings::new(files, Product::Collie, owner.child());
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let governor = Governor::start(
+                System::linux_files(proc.proc()),
+                settings,
+                clock,
+                &owner,
+                work.clone(),
+            );
+            let share = governor.join(100);
+            let mut samples = share.samples();
+            let browser = share.browser(BROWSER_PID);
+            let before_sample = browser.footprint();
+
+            samples.changed().await.unwrap();
+            let _ = *samples.borrow_and_update();
+            let first_measure = browser.footprint();
+
+            let before_second = work.read(goodfetch_counted_work::Row::GovernorProcessReads);
+            proc.file(&format!("{BROWSER_PID}/smaps_rollup"), &rollup(128 * MIB));
+            samples.changed().await.unwrap();
+            let _ = *samples.borrow_and_update();
+            let second_measure = browser.footprint();
+            let reads_per_sample =
+                work.read(goodfetch_counted_work::Row::GovernorProcessReads) - before_second;
+
+            owner.stop().await;
+            (
+                before_sample,
+                first_measure,
+                second_measure,
+                reads_per_sample,
+            )
+        });
+
+    assert_eq!(before_sample, None);
+    assert_eq!(first_measure, Some(48 * MIB));
+    assert_eq!(second_measure, Some(128 * MIB));
+    // Engine + governed browser = 2 process reads per sample (1 per process).
+    assert_eq!(reads_per_sample, 2);
+}

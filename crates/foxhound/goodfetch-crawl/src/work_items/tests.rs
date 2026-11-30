@@ -229,6 +229,7 @@ impl Subject {
                             method: &get,
                             body: None,
                             headers: None,
+                            secret_headers: None,
                             label: "page",
                             payload: None,
                             priority,
@@ -609,6 +610,7 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
         Adding {
             method: &HttpMethod::get(),
             headers: None,
+            secret_headers: None,
             body: None,
             label: "page",
             payload: None,
@@ -645,6 +647,7 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
         Adding {
             method: &HttpMethod::get(),
             headers: None,
+            secret_headers: None,
             body: None,
             label: "page",
             payload: None,
@@ -681,6 +684,7 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
         Adding {
             method: &HttpMethod::get(),
             headers: None,
+            secret_headers: None,
             body: None,
             label: "page",
             payload: None,
@@ -718,6 +722,7 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
         Adding {
             method: &post_method,
             headers: None,
+            secret_headers: None,
             body: Some(&post_body),
             label: "page",
             payload: None,
@@ -756,6 +761,7 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
         Adding {
             method: &HttpMethod::get(),
             headers: None,
+            secret_headers: None,
             body: None,
             label: "page",
             payload: None,

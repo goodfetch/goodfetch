@@ -2,7 +2,7 @@
 //! request and response and its error codes, as it documents them
 //! (docs.hypersolutions.co).
 
-use hyper::StatusCode;
+use hyper::{StatusCode, Uri};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -35,12 +35,12 @@ pub(super) const HOST: &str = "hyper-solutions.test";
 /// The body of a sensor call.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Sensor {
-    pub(super) abck: String,
-    pub(super) bmsz: String,
-    pub(super) version: String,
-    pub(super) page_url: String,
-    pub(super) user_agent: String,
+struct Sensor {
+    abck: String,
+    bmsz: String,
+    version: String,
+    page_url: String,
+    user_agent: String,
     /// Where the script is served, the client's address and its languages:
     /// asked of every call, read by none.
     #[serde(rename = "scriptUrl")]
@@ -54,6 +54,16 @@ pub(super) struct Sensor {
     context: Option<String>,
 }
 
+/// A validated sensor call's fields.
+pub(super) struct ValidatedSensor {
+    pub(super) abck: String,
+    pub(super) bmsz: String,
+    pub(super) host: String,
+    pub(super) path: String,
+    pub(super) user_agent: String,
+    pub(super) script_hash: String,
+}
+
 /// How a sensor call names its page's script.
 pub(super) enum Named {
     /// By its text.
@@ -64,9 +74,47 @@ pub(super) enum Named {
     Context(String),
 }
 
+/// Parses and validates a `/v2/sensor` request body, resolving the script name
+/// through `resolve_script` before validating `pageUrl`.
+pub(super) fn parse(
+    body: &[u8],
+    resolve_script: impl FnOnce(Named) -> Result<String, Failed>,
+) -> Result<ValidatedSensor, Failed> {
+    let Ok(call) = serde_json::from_slice::<Sensor>(body) else {
+        return Err(invalid("The body misses a field."));
+    };
+    call.validate(resolve_script)
+}
+
 impl Sensor {
+    /// Validates the call's fields in wire order.
+    fn validate(
+        mut self,
+        resolve_script: impl FnOnce(Named) -> Result<String, Failed>,
+    ) -> Result<ValidatedSensor, Failed> {
+        if !matches!(self.version.as_str(), "2" | "3") {
+            return Err(invalid("version is neither 2 nor 3"));
+        }
+        let script_hash = resolve_script(self.named()?)?;
+        let page = self.page_url.parse::<Uri>().ok();
+        let Some((host, path)) = page
+            .as_ref()
+            .and_then(|url| Some((url.host()?, url.path())))
+        else {
+            return Err(invalid("pageUrl is not a URL"));
+        };
+        Ok(ValidatedSensor {
+            abck: self.abck,
+            bmsz: self.bmsz,
+            host: host.to_owned(),
+            path: path.to_owned(),
+            user_agent: self.user_agent,
+            script_hash,
+        })
+    }
+
     /// How the call names its page's script, or why it does not.
-    pub(super) fn named(&mut self) -> Result<Named, Failed> {
+    fn named(&mut self) -> Result<Named, Failed> {
         match (
             self.script.take(),
             self.script_hash.take(),

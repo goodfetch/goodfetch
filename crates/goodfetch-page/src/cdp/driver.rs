@@ -206,6 +206,11 @@ pub(crate) struct Browser {
     /// from a crash; a Borrowed browser's ended connection is its quit
     /// (spec #594's decision 11).
     launched: bool,
+    /// Whether this connection is to an engine-managed local CDP WebSocket
+    /// server (Lightpanda, issue 1653), which does not host out-of-process
+    /// child targets or service workers and treats `Target.setAutoAttach`
+    /// globally without target filtering.
+    local_cdp: bool,
     /// Its own state, its owner's: its service workers, its popups, its
     /// hidden pages.
     state: Arc<BrowserState>,
@@ -270,6 +275,12 @@ impl Browser {
     /// A browser no Run holds, over `connection`, under the timeouts'
     /// declared defaults, as a test plays one in process.
     fn played(connection: Connection) -> Self {
+        Self::played_on(connection, CountedWork::default())
+    }
+
+    /// As [`Self::played`], sharing `work` with the played connection so
+    /// `PageDriver::work` sees CDP-layer counts alongside page-layer counts.
+    fn played_on(connection: Connection, work: CountedWork) -> Self {
         Self {
             connection,
             exit: watch::channel(None).1,
@@ -279,6 +290,7 @@ impl Browser {
             process: None,
             closing: CancellationToken::new(),
             launched: true,
+            local_cdp: false,
             state: Arc::default(),
             root_fell_behind: CancellationToken::new(),
             request: None,
@@ -289,7 +301,7 @@ impl Browser {
                 action: Deadline::declared(&TIMEOUT_ACTION),
                 close: Deadline::declared(&TIMEOUT_CLOSE),
             }),
-            work: CountedWork::default(),
+            work,
         }
     }
 }
@@ -301,7 +313,12 @@ impl PageDriver {
     /// `connection`, as a test plays one in process: its reader is read
     /// once the test runs [`PageDriver::reading`].
     pub(crate) fn played(connection: Connection) -> Self {
-        let browser = Browser::played(connection);
+        Self::played_on(connection, CountedWork::default())
+    }
+
+    /// As [`Self::played`], sharing `work` with the played connection.
+    pub(crate) fn played_on(connection: Connection, work: CountedWork) -> Self {
+        let browser = Browser::played_on(connection, work);
         let session = TargetSession(replay::SESSION.to_owned());
         Self {
             page_reader: PageReader::new(&browser.connection, &session),
@@ -721,7 +738,10 @@ impl Connect for Behind {
     }
 
     fn borrowed(&self) -> bool {
-        matches!(self, Self::Borrowed(_))
+        match self {
+            Self::Launched(_) => false,
+            Self::Borrowed(browser) => browser.is_borrowed(),
+        }
     }
 
     fn uses_default_context(&self) -> bool {
@@ -749,6 +769,9 @@ pub(crate) enum BorrowedSource {
         connection: Connection,
         label: String,
     },
+    /// An engine-managed local WebSocket CDP server such as `lightpanda serve`
+    /// (own context, issue 1653).
+    Local(String),
 }
 
 enum BorrowedOrigin {
@@ -757,12 +780,13 @@ enum BorrowedOrigin {
         connection: Connection,
         label: String,
     },
+    Local(String),
 }
 
-/// A Borrowed browser reached through its `cdp_url` (ADRs 0056 and 0115) or
-/// relayed through `run.borrow()` (ADRs 0056 and 0089): the engine holds its
-/// own connection, which ends with the Run or borrow, and never closes the
-/// browser.
+/// A Borrowed browser reached through its `cdp_url` (ADRs 0056 and 0115),
+/// relayed through `run.borrow()` (ADRs 0056 and 0089), or an engine-managed
+/// loopback CDP WebSocket server (`lightpanda serve`, issue 1653): the engine
+/// holds its own connection, which ends with the Run or borrow.
 pub(crate) struct BorrowedBrowser {
     run: Arc<BrowserRun>,
     source: BorrowedOrigin,
@@ -791,6 +815,9 @@ impl BorrowedBrowser {
                 connection,
                 label,
             } => (owner, BorrowedOrigin::Relayed { connection, label }),
+            BorrowedSource::Local(ws_url) => {
+                (run.identity.owner().child(), BorrowedOrigin::Local(ws_url))
+            }
         };
         Self {
             run,
@@ -800,6 +827,16 @@ impl BorrowedBrowser {
             exit: watch::channel(None).1,
             connected: OnceCell::new(),
         }
+    }
+
+    /// Connects to an engine-managed loopback CDP WebSocket server (such as
+    /// `lightpanda serve`, issue 1653).
+    pub(crate) fn new_local(run: Arc<BrowserRun>, ws_url: String) -> Self {
+        Self::new(run, BorrowedSource::Local(ws_url))
+    }
+
+    fn is_borrowed(&self) -> bool {
+        !matches!(self.source, BorrowedOrigin::Local(_))
     }
 
     /// Resolves the browser context ID for `target_id` (via `Target.getTargetInfo`)
@@ -894,6 +931,10 @@ impl Connect for BorrowedBrowser {
                     BorrowedOrigin::Relayed { connection, label } => {
                         (connection.clone(), label.clone())
                     }
+                    BorrowedOrigin::Local(ws_url) => (
+                        borrowed::connect_local((&self.run, &tasks), ws_url).await?,
+                        ws_url.clone(),
+                    ),
                 };
                 let mut browser = Browser {
                     connection,
@@ -904,6 +945,7 @@ impl Connect for BorrowedBrowser {
                     process: None,
                     closing: self.owner.child_token(),
                     launched: false,
+                    local_cdp: !self.is_borrowed(),
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
                     request: None,
@@ -917,9 +959,15 @@ impl Connect for BorrowedBrowser {
                     .await
                     .map_err(|error| self.map_open_failure(error))?;
                 browser.product = Some(Arc::from(version.product));
-                service_workers::start(&browser, &tasks)
-                    .await
-                    .map_err(|error| self.map_open_failure(error))?;
+                // Local WebSocket endpoints (Lightpanda, issue 1653) do not
+                // host service workers and ignore `Target.setAutoAttach`'s
+                // target filter, which would auto-attach an extra session to
+                // every page target and siphon `Page.*`/`Network.*` events.
+                if self.is_borrowed() {
+                    service_workers::start(&browser, &tasks)
+                        .await
+                        .map_err(|error| self.map_open_failure(error))?;
+                }
                 Ok(browser)
             })
             .await
@@ -927,7 +975,7 @@ impl Connect for BorrowedBrowser {
     }
 
     fn borrowed(&self) -> bool {
-        true
+        self.is_borrowed()
     }
 
     fn map_open_failure(&self, error: CallError) -> CallError {
@@ -1125,6 +1173,7 @@ impl Connect for LocalBrowser {
                     process: launched.process,
                     closing: attempt,
                     launched: true,
+                    local_cdp: false,
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
                     request: None,
@@ -1639,8 +1688,13 @@ pub(crate) struct PageDriver {
 pub(crate) struct RequestValue(Arc<watch::Sender<Arc<PageValue>>>);
 
 impl RequestValue {
-    fn new(value: PageValue) -> Self {
+    pub(crate) fn new(value: PageValue) -> Self {
         Self(Arc::new(watch::Sender::new(Arc::new(value))))
+    }
+
+    /// Replaces the carried value with `value`.
+    pub(crate) fn replace(&self, value: PageValue) {
+        self.0.send_replace(Arc::new(value));
     }
 
     /// The value now.
@@ -1891,12 +1945,6 @@ impl PageDriver {
         self.value.now()
     }
 
-    /// Its value, which a page that follows it carries
-    /// ([`Self::carrying`]).
-    pub(crate) fn carried(&self) -> RequestValue {
-        self.value.clone()
-    }
-
     /// Replaces its value with `value`, its next request's, as its request
     /// part is replaced (ADR 0146): every handle of the page carries it,
     /// its commands from now on asking `value`'s lease check. Its permit
@@ -1949,6 +1997,21 @@ impl PageDriver {
         if let Some(gate) = self.value().gate() {
             gate.sending(url).await;
         }
+    }
+
+    /// Tells the page's navigation gate that a request to `url` it
+    /// admitted answered `latency` after it was sent
+    /// ([`page_value::NavigationGate::answered`]); nothing on a page with no
+    /// gate.
+    pub(crate) async fn answered(&self, url: &str, latency: Duration) {
+        if let Some(gate) = self.value().gate() {
+            gate.answered(url, latency).await;
+        }
+    }
+
+    /// The Run's clock attached to this page when carrying a value.
+    pub(crate) fn clock(&self) -> Option<Clock> {
+        self.waits.as_ref().map(|waits| waits.clock())
     }
 
     /// A Permit for one hop of a navigation through its Session's proxy,
@@ -2220,6 +2283,12 @@ impl PageDriver {
     /// The Counted work of the page's Run.
     pub(crate) fn work(&self) -> &CountedWork {
         &self.browser.work
+    }
+
+    /// Whether this page runs on an engine-managed local CDP WebSocket server
+    /// (Lightpanda, issue 1653) rather than Chromium.
+    pub(crate) fn is_local_cdp(&self) -> bool {
+        self.browser.local_cdp
     }
 
     /// Marks the start of a navigation the engine sends on the page, and

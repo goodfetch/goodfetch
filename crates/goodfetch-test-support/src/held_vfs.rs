@@ -145,8 +145,7 @@ impl HeldAccess {
     /// answers meanwhile did not wait on it.
     #[must_use]
     pub fn holding(&self) -> bool {
-        let marks = self.0.marks.lock().unwrap_or_else(PoisonError::into_inner);
-        marks.reached && !marks.left
+        self.0.holding()
     }
 
     /// Lets the held read or write go on.
@@ -162,6 +161,11 @@ impl Drop for HeldAccess {
 }
 
 impl HeldState {
+    fn holding(&self) -> bool {
+        let marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        marks.reached && !marks.left
+    }
+
     fn let_go(&self) {
         self.marks
             .lock()

@@ -79,6 +79,7 @@ impl ForwardedLink {
             forefront: self.forefront,
             method: self.method,
             headers: BTreeMap::default(),
+            secret_headers: BTreeMap::default(),
             body: self.body,
             key: self.key,
         })

@@ -706,8 +706,18 @@ async fn test_run_hand_over(
     Arc<crate::gate::RunHandOver>,
     goodfetch_engine::admission::SecondCopies,
 ) {
+    test_run_hand_over_with(live, &goodfetch_engine::settings::Layers::default()).await
+}
+
+async fn test_run_hand_over_with(
+    live: &LiveRun,
+    layers: &goodfetch_engine::settings::Layers,
+) -> (
+    Arc<crate::gate::RunHandOver>,
+    goodfetch_engine::admission::SecondCopies,
+) {
     use goodfetch_engine::egress::Policy;
-    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_engine::settings::resolve;
     use goodfetch_protocol::catalog::Product;
 
     use crate::gate::{ChainHop, HopAnswer, HopChecks, RunHandOver};
@@ -726,7 +736,7 @@ async fn test_run_hand_over(
         }
     }
 
-    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let resolved = resolve(layers, Product::Foxhound, Product::Foxhound).unwrap();
     let admission = goodfetch_engine::admission::of_run(
         live.gates.as_ref(),
         (&live.parts.state, live.parts.identity.clock()),
@@ -1054,5 +1064,181 @@ async fn page_opening_matches_exact_attempt_and_program_page_is_ungated() {
     drop(guard_b);
     assert!(tiers.table_counts().is_empty());
 
+    live.finish().await;
+}
+
+/// Proof for #3246 (ADR 0138): an attempt gives its HTTP admission back once
+/// each hop's fetch finishes, BEFORE its document's markup read waits for the
+/// CPU pool (including refresh-stub detection), and takes a fresh HTTP
+/// admission again before sending a follow-up refresh hop.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test builds a test runtime for the in-memory fetch chain proof"
+)]
+#[tokio::test]
+async fn http_admission_is_given_back_before_analysis_and_reacquired_on_refresh_hop() {
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_engine::governor::RunGovernor;
+    use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
+    use goodfetch_protocol::governor::WorkKind;
+
+    use crate::chain::{Following, HopRead, Reading, follow_reading};
+    use crate::driver::{FetchFailure, Fetched, Hop};
+    use crate::gate::{ChainGate, FetchAdmission};
+    use crate::headers::Headers;
+    use crate::refresh::{self, Refresh};
+
+    #[derive(Debug)]
+    struct AlwaysLiveLease;
+    impl LeaseCheck for AlwaysLiveLease {
+        fn check(&self) -> Result<(), LeaseEnded> {
+            Ok(())
+        }
+        fn withheld(&self, _ended: LeaseEnded, _method: &str) -> goodfetch_engine::CallError {
+            unreachable!("lease never ends in this test")
+        }
+        fn permit_wait(&self, _url: &str) -> goodfetch_engine::lease::PermitWait {
+            goodfetch_engine::lease::PermitWait::none()
+        }
+    }
+
+    struct CheckingReading {
+        governor: RunGovernor,
+        work: CountedWork,
+        usage_during_read: crate::sync::Mutex<Vec<u32>>,
+    }
+
+    impl Reading for CheckingReading {
+        type Read = ();
+        type Decoded = Fetched;
+
+        fn decode(&self, fetched: Fetched) -> Fetched {
+            fetched
+        }
+
+        fn on_pool(&self, _: &Fetched) -> bool {
+            true
+        }
+
+        fn read(&self, fetched: Fetched, follows: &dyn Fn(&Refresh) -> bool) -> HopRead<()> {
+            self.usage_during_read
+                .lock()
+                .push(self.governor.share().usage(WorkKind::Http).0);
+            match refresh::in_markup(&fetched.url, &fetched.body, &self.work) {
+                Some(refresh) if follows(&refresh) => HopRead::Refresh(refresh),
+                Some(_) | None => HopRead::Document(()),
+            }
+        }
+
+        fn work(&self) -> &CountedWork {
+            &self.work
+        }
+    }
+
+    let live = LiveRun::start().await;
+    let mut layers = goodfetch_engine::settings::Layers::default();
+    layers.run = goodfetch_engine::settings::Values::read(
+        goodfetch_protocol::settings::SettingsLayer::Run,
+        serde_json::json!({
+            "site_preferences": {
+                "respect_robots_txt": false,
+                "respect_use_signals": false,
+            }
+        })
+        .as_object()
+        .unwrap(),
+        goodfetch_protocol::catalog::Product::Foxhound,
+    )
+    .unwrap();
+    let (of_run, second_copies) = test_run_hand_over_with(&live, &layers).await;
+    let governor = live.browser.governor.clone();
+
+    let permit = governor
+        .share()
+        .try_admit(WorkKind::Http)
+        .expect("governor admits initial HTTP permit");
+    assert_eq!(governor.share().usage(WorkKind::Http).0, 1);
+
+    let mut hand_over = (*test_hand_over(
+        &of_run,
+        &second_copies,
+        "req-refresh",
+        1,
+        Arc::new(AlwaysLiveLease),
+    ))
+    .clone();
+    hand_over.fetch_admission = FetchAdmission::holding(permit);
+    let hand_over = Arc::new(hand_over);
+
+    let gate = ChainGate {
+        hand_over: Arc::clone(&hand_over),
+    };
+    let reading = Arc::new(CheckingReading {
+        governor: governor.clone(),
+        work: CountedWork::default(),
+        usage_during_read: crate::sync::Mutex::new(Vec::new()),
+    });
+    let following = Following {
+        max: 5,
+        refresh: true,
+        refresh_max_delay: Some(std::time::Duration::from_secs(5)),
+        handled: std::collections::BTreeSet::new(),
+        retry_after_max: None,
+        conditional_revisit: false,
+    };
+    let first = Hop::get(url::Url::parse("https://shop.test/stub").unwrap());
+    let usage_during_fetch = Arc::new(crate::sync::Mutex::new(Vec::new()));
+    let usage_fetch_ref = Arc::clone(&usage_during_fetch);
+    let governor_ref = governor.clone();
+    let clock = live.parts.identity.clock();
+    let owner = live.parts.identity.owner();
+
+    let followed = follow_reading(first, &following, &gate, (&clock, owner, &reading), |hop| {
+        let usage_fetch_ref = Arc::clone(&usage_fetch_ref);
+        let governor_ref = governor_ref.clone();
+        async move {
+            usage_fetch_ref
+                .lock()
+                .push(governor_ref.share().usage(WorkKind::Http).0);
+            let body = if hop.url.path() == "/stub" {
+                r#"<!doctype html><html><head><meta http-equiv="refresh" content="0;url=/final"></head><body>redirecting</body></html>"#
+            } else {
+                "<!doctype html><html><body><h1>Final</h1></body></html>"
+            };
+            Ok::<Fetched, FetchFailure>(Fetched {
+                url: hop.url,
+                status: 200,
+                headers: Headers::from_pairs(vec![(
+                    "content-type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                )]),
+                body: bytes::Bytes::from_static(body.as_bytes()),
+                unaccepted: None,
+                text: None,
+                pass: None,
+                certificate_exception: None,
+                origin: None,
+                forwarded: false,
+            })
+        }
+    })
+    .await
+    .expect("refresh chain must succeed");
+
+    assert_eq!(followed.fetched.url.path(), "/final");
+    assert_eq!(
+        *usage_during_fetch.lock(),
+        vec![1, 1],
+        "HTTP admission must be held during hop 1 fetch AND re-acquired for refresh hop 2 fetch"
+    );
+    assert_eq!(
+        *reading.usage_during_read.lock(),
+        vec![0, 0],
+        "HTTP admission must be given back BEFORE markup/CPU-pool read on BOTH hop 1 and hop 2"
+    );
+    assert_eq!(governor.share().usage(WorkKind::Http).0, 0);
+
+    drop(followed);
+    assert_eq!(of_run.pending_bytes.read(), 0);
     live.finish().await;
 }

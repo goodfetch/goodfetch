@@ -56,6 +56,7 @@ impl On<'_> {
                     Err(refused) => return refused,
                 };
                 if sitemap::is_robots_txt(&url) {
+                    hand_over.fetch_admission.give_back();
                     return match read.as_ref().map(Reading::copy) {
                         Some(Fetched::File(file)) => Answer::SourceRead(Box::new(
                             crate::attempt_outcome::SourceDocument::Sitemap(
@@ -80,7 +81,9 @@ impl On<'_> {
                     };
                 }
                 let limits = Limits::of_run(run.browser.identity.settings());
-                match http.sitemap(&url, hand_over).await {
+                let fetched = http.sitemap(&url, hand_over).await;
+                hand_over.fetch_admission.give_back();
+                match fetched {
                     Ok(body) => match sitemap::read_file(url.as_str(), &body, limits) {
                         Ok(document) => Answer::SourceRead(Box::new(
                             crate::attempt_outcome::SourceDocument::Sitemap(document),
@@ -126,7 +129,9 @@ impl On<'_> {
                         }
                     })
                 });
-                match http.syndication(&url, self.hand_over, conditional.as_ref()).await {
+                let fetched = http.syndication(&url, self.hand_over, conditional.as_ref()).await;
+                self.hand_over.fetch_admission.give_back();
+                match fetched {
                     Ok(SyndicationFetched::Modified { body, headers }) => {
                         match syndication::read_file(url.as_str(), &body, limits) {
                             Ok(document) => Answer::SourceRead(Box::new(

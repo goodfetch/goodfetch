@@ -2191,10 +2191,12 @@ impl On<'_> {
         {
             Ok(opened) => opened,
             Err(Unserved { answer, redirects }) => {
+                hand_over.fetch_admission.give_back();
                 self.note_redirects(&redirects, how);
                 return Err(answer);
             }
         };
+        hand_over.fetch_admission.give_back();
         let served = ServedLight::new(tiers, page_id);
         if let Some(answer) = self
             .check_browser_reached(tiers, &hand_over, served.page_id(), &navigated, how)
@@ -2876,10 +2878,12 @@ impl On<'_> {
         {
             Ok(opened) => opened,
             Err(Unserved { answer, redirects }) => {
+                hand_over.fetch_admission.give_back();
                 self.note_redirects(&redirects, how);
                 return ended(answer);
             }
         };
+        hand_over.fetch_admission.give_back();
         if let Some(answer) = self
             .check_browser_reached(tiers, &hand_over, &page_id, &navigated, how)
             .await

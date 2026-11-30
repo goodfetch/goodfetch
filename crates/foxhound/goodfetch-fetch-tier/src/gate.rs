@@ -109,6 +109,7 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
+use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::PageAttempt;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use serde_json::json;
@@ -525,6 +526,14 @@ impl FetchAdmission {
     pub fn give_back(&self) {
         let admission = self.0.lock().take();
         drop(admission);
+    }
+
+    /// Holds `admission` in place of any prior one, as when a redirect or
+    /// refresh hop takes a fresh HTTP admission after the previous hop gave
+    /// its own back before analysis (#3246).
+    pub fn replace(&self, admission: HttpAdmission) {
+        let previous = self.0.lock().replace(admission);
+        drop(previous);
     }
 }
 
@@ -1687,5 +1696,23 @@ impl HopGate for ChainGate {
 
     fn body_fetched(&self, bytes: u64) -> Option<PendingBytesGuard> {
         Some(self.hand_over.attempt_bytes.hold(bytes))
+    }
+
+    fn release_fetch_admission(&self) {
+        self.hand_over.fetch_admission.give_back();
+    }
+
+    fn acquire_fetch_admission<'a>(&'a self, hop: &'a Hop) -> Gating<'a, ()> {
+        Box::pin(async move {
+            let _waiting = self.hand_over.lease.permit_wait(hop.url.as_str());
+            let permit = self
+                .hand_over
+                .run()
+                .governor
+                .share()
+                .admit(WorkKind::Http)
+                .await;
+            self.hand_over.fetch_admission.replace(permit);
+        })
     }
 }

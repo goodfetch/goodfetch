@@ -225,6 +225,17 @@ pub trait HopGate: Send + Sync {
     fn body_fetched(&self, _bytes: u64) -> Option<PendingBytesGuard> {
         None
     }
+
+    /// Gives the attempt's HTTP admission back once a hop's fetch finished,
+    /// before its document's markup read waits for the CPU pool (ADR 0138;
+    /// #3246).
+    fn release_fetch_admission(&self) {}
+
+    /// Takes a fresh HTTP admission before sending a follow-up redirect or
+    /// refresh-stub hop (#3246).
+    fn acquire_fetch_admission<'a>(&'a self, _hop: &'a Hop) -> Gating<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// Follows the chain from `first` under `following`, each hop fetched with
@@ -406,6 +417,9 @@ where
         let mut permit: Option<Permit> = None;
         loop {
             gate.sending(&hop, redirects.is_empty()).await?;
+            if !redirects.is_empty() {
+                gate.acquire_fetch_admission(&hop).await;
+            }
             let sent = clock.now();
             let mut fetched = fetch(hop.clone()).await.map_err(|failure| {
                 let failure: FetchFailure = failure.into();
@@ -428,8 +442,11 @@ where
                 })
             })?;
             gate.answered(&hop, clock.now().duration_since(sent)).await;
-            // The hop's answer arrived: its permit is released (ADR 0118).
+            // The hop's answer arrived: its permit and HTTP admission are
+            // released before any markup read waits for the CPU pool (ADRs
+            // 0118 and 0138; #3246).
             drop(permit.take());
+            gate.release_fetch_admission();
             let body_guard =
                 gate.body_fetched(u64::try_from(fetched.body.len()).unwrap_or(u64::MAX));
             let next = match next_hop(&hop, &mut fetched, following, (owner, reading)).await? {

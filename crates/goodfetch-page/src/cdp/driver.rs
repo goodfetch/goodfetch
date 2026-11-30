@@ -1988,9 +1988,15 @@ impl PageDriver {
                         )
                         .await?;
                     let target_id = created.target_id;
+                    if !browser.default_context {
+                        browser.state.hidden.opened(&self.context, &target_id);
+                    }
                     let primed = self
                         .run_relay_auth_probe(&target_id, &username, &password, &opening)
                         .await;
+                    if !browser.default_context {
+                        browser.state.hidden.closed(&self.context, &target_id);
+                    }
                     let _ = browser
                         .send_unleased(None, &target::CloseTargetParams { target_id })
                         .await;
@@ -2031,7 +2037,7 @@ impl PageDriver {
                 opening,
             )
             .await?;
-        let _ = browser
+        let navigated = browser
             .send(
                 Some(&session),
                 &page::NavigateParams {
@@ -2044,12 +2050,19 @@ impl PageDriver {
                 opening,
             )
             .await?;
+        if let Some(error_text) = navigated.error_text {
+            return Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("relay auth priming navigation failed: {error_text}"),
+            ));
+        }
         let deadline = browser.deadlines.navigation.duration();
-        let _ = tokio::time::timeout(deadline, async {
+        let probe = async {
+            let mut auth_answered = false;
             while let Some(event) = events.next().await {
                 if let Some(paused) = event.read::<fetch::RequestPausedEvent>() {
-                    let _ = browser
-                        .try_send(
+                    browser
+                        .send(
                             Some(&session),
                             &fetch::ContinueRequestParams {
                                 request_id: paused.request_id,
@@ -2059,11 +2072,12 @@ impl PageDriver {
                                 headers: None,
                                 intercept_response: None,
                             },
+                            opening,
                         )
-                        .await;
+                        .await?;
                 } else if let Some(required) = event.read::<fetch::AuthRequiredEvent>() {
-                    let _ = browser
-                        .try_send(
+                    browser
+                        .send(
                             Some(&session),
                             &fetch::ContinueWithAuthParams {
                                 request_id: required.request_id,
@@ -2074,17 +2088,28 @@ impl PageDriver {
                                     password: Some(password.to_owned()),
                                 },
                             },
+                            opening,
                         )
-                        .await;
-                } else if event.read::<page::LoadEventFiredEvent>().is_some()
-                    || event.read::<page::FrameStoppedLoadingEvent>().is_some()
+                        .await?;
+                    auth_answered = true;
+                } else if auth_answered
+                    && (event.read::<page::LoadEventFiredEvent>().is_some()
+                        || event.read::<page::FrameStoppedLoadingEvent>().is_some())
                 {
-                    break;
+                    return Ok(());
                 }
             }
-        })
-        .await;
-        Ok(())
+            Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                "relay auth priming event stream ended before authentication completed",
+            ))
+        };
+        tokio::time::timeout(deadline, probe).await.map_err(|_| {
+            CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                "relay auth priming timed out waiting for authentication",
+            )
+        })?
     }
 
     /// The credentials the engine answers the browser's proxy's 407 with:

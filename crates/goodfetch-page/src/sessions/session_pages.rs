@@ -632,7 +632,11 @@ impl Sessions {
                     discovery.popup_opened(popup.clone());
                     if let Some(popup_owner) = self.page_owners.get(&popup) {
                         popup_owner.interception().set_popup_discovery(discovery);
-                        let _ = popup_owner.interception().ensure_fetch().await;
+                        if let Err(error) = popup_owner.interception().ensure_fetch().await {
+                            tracing::warn!(%error, "popup discovery could not enable Fetch; closing popup");
+                            let _ = self.close_page(&popup, false).await;
+                            return false;
+                        }
                     }
                     return true;
                 }

@@ -651,52 +651,29 @@ pub(super) struct PageState {
     /// entry is tagged `EntryScope::wall_refetch(&domain)` (ADR 0052:123).
     wall_refetch_domain: Mutex<Option<String>>,
     /// Whether CDP `Fetch` is wanted on this page (set at start for any page
-    /// with rules, or lazily when a route, hook block, discovery capture, or
-    /// non-plain own fetch is armed on a clean relayed page; #1895).
+    /// with rules, or lazily when a route, hook block, discovery capture,
+    /// response listener/waiter, or non-plain own fetch is armed on a clean
+    /// relayed page; #1895).
     fetch_wanted: AtomicBool,
-    /// Initialized once CDP `Fetch.enable` has been sent and
-    /// `pipeline::dispatch` is running for this page (#1895).
+    /// Initialized once CDP `Fetch.enable` has succeeded on this page (#1895).
     fetch_active: tokio::sync::OnceCell<()>,
-    /// Ingredients to lazily enable `Fetch` and spawn `pipeline::dispatch`
-    /// for a clean relayed page if a rule is armed later (#1895). Holds no
-    /// `Arc<PageState>` to avoid reference cycles, and is cleared on close.
-    deferred_fetch: Mutex<Option<DeferredFetch>>,
+    /// The page's driver kept while CDP `Fetch.enable` is deferred on a clean
+    /// relayed page (#1895). Cloned (never consumed) on `ensure_fetch()` so
+    /// CDP failures and cancellation remain retryable; cleared once `Fetch` is
+    /// enabled or on page close.
+    deferred_driver: Mutex<Option<PageDriver>>,
     /// Out-of-process child frames attached while `Fetch` was deferred on a
-    /// clean relayed page, enabled if `Fetch` is activated later (#1895).
-    deferred_frames: Mutex<Vec<(PageDriver, String)>>,
+    /// clean relayed page, paired with `fetch_enabled` under one lock so
+    /// `children_of` and `ensure_fetch` hand off atomically without dropping
+    /// any concurrent child frame (#1895).
+    deferred_frames: Mutex<DeferredFrames>,
 }
 
-/// Deferred `Fetch` activation context held only while a clean relayed page
-/// runs without `Fetch.enable` (#1895).
-struct DeferredFetch {
-    driver: PageDriver,
-    page_id: watch::Receiver<PageId>,
-    answers: Answers,
-    policy: Policy,
-    blocking: steps::Blocking,
-    refusals: Refusals,
-    run: RunPowers,
-    lookups: Option<Arc<Lookups>>,
-    session_id: SessionId,
-    source_domains: Option<Arc<SourceDomains>>,
-    approvals: Option<(Approvals, Arc<BrowserRun>, String)>,
-}
-
-impl DeferredFetch {
-    fn into_context(self, state: Arc<PageState>) -> PageContext {
-        PageContext::new(
-            self.driver,
-            Sender::Page(self.page_id),
-            state,
-            self.answers,
-            self.policy,
-            self.blocking,
-            self.refusals,
-            self.run,
-        )
-        .with_lookups(self.lookups)
-        .with_source_domains(self.session_id, self.source_domains, self.approvals)
-    }
+/// Synchronizes lazy `Fetch.enable` between `PageState::ensure_fetch` and
+/// concurrent out-of-process child frame attachments in `children_of` (#1895).
+struct DeferredFrames {
+    fetch_enabled: bool,
+    frames: Vec<PageDriver>,
 }
 
 /// Whether a page needs CDP `Fetch.enable` upfront or can skip it on a clean
@@ -724,6 +701,7 @@ fn page_needs_fetch(
         || driver.egress_handle().http_credentials.is_some()
         || hooks.on_document.is_some()
         || hooks.charset_refetch.is_some()
+        || hooks.bodies.has_response_observers()
 }
 
 fn scriptlets_state(
@@ -798,9 +776,15 @@ fn worker_page_state(
         blocks: shared.blocks(),
         navigation_cache_hit: AtomicBool::new(false),
         fetch_wanted: AtomicBool::new(true),
-        fetch_active: tokio::sync::OnceCell::new(),
-        deferred_fetch: Mutex::owned(None, owner.clone()),
-        deferred_frames: Mutex::owned(Vec::new(), owner),
+        fetch_active: tokio::sync::OnceCell::from(()),
+        deferred_driver: Mutex::owned(None, owner.clone()),
+        deferred_frames: Mutex::owned(
+            DeferredFrames {
+                fetch_enabled: true,
+                frames: Vec::new(),
+            },
+            owner,
+        ),
     })
 }
 
@@ -1321,9 +1305,15 @@ impl PageState {
         self.fetch_wanted.store(true, Ordering::Release);
     }
 
-    /// Lazily enables CDP `Fetch` and spawns `pipeline::dispatch` on this page
-    /// (and any already-attached out-of-process child frames) if it started as
-    /// a clean relayed page without `Fetch` (#1895).
+    /// Whether CDP `Fetch.enable` is active on this page.
+    pub(super) fn is_fetch_active(&self) -> bool {
+        self.fetch_active.initialized()
+    }
+
+    /// Lazily enables CDP `Fetch` on this page (and any already-attached
+    /// out-of-process child frames) if it started as a clean relayed page
+    /// without `Fetch` (#1895). `pipeline::dispatch` is already running on the
+    /// page and its child frames. Cancel-safe and retryable on CDP failure.
     pub(super) async fn ensure_fetch(self: &Arc<Self>) -> Result<(), CallError> {
         self.want_fetch();
         if self.fetch_active.initialized() {
@@ -1331,60 +1321,22 @@ impl PageState {
         }
         self.fetch_active
             .get_or_try_init(|| async {
-                let Some(deferred) = lock(&self.deferred_fetch).take() else {
+                let Some(driver) = lock(&self.deferred_driver).clone() else {
                     return Ok(());
                 };
-                let cdp = CdpPage::of(&deferred.driver);
-                let events = cdp.paused_events(true);
+                let cdp = CdpPage::of(&driver);
                 cdp.pause_requests_opening().await?;
-                let context = Arc::new(
-                    PageContext::new(
-                        deferred.driver,
-                        Sender::Page(deferred.page_id.clone()),
-                        Arc::clone(self),
-                        deferred.answers.clone(),
-                        deferred.policy.clone(),
-                        deferred.blocking.clone(),
-                        deferred.refusals,
-                        deferred.run.clone(),
-                    )
-                    .with_lookups(deferred.lookups.clone())
-                    .with_source_domains(
-                        deferred.session_id,
-                        deferred.source_domains,
-                        deferred.approvals,
-                    ),
-                );
-                deferred
-                    .run
-                    .identity()
-                    .spawn(pipeline::dispatch(events, context));
-                let frames = std::mem::take(&mut *lock(&self.deferred_frames));
-                for (frame, url) in frames {
+                let frames = {
+                    let mut deferred = lock(&self.deferred_frames);
+                    deferred.fetch_enabled = true;
+                    std::mem::take(&mut deferred.frames)
+                };
+                lock(&self.deferred_driver).take();
+                for frame in frames {
                     let frame_cdp = CdpPage::of(&frame);
-                    let frame_events = frame_cdp.paused_events(false);
                     if let Err(failure) = frame_cdp.pause_requests().await {
                         tracing::debug!(%failure, "a deferred child frame went before Fetch was enabled");
-                        continue;
                     }
-                    let frame_context = Arc::new(
-                        PageContext::new(
-                            frame,
-                            Sender::Frame(deferred.page_id.clone()),
-                            Arc::clone(self),
-                            deferred.answers.clone(),
-                            deferred.policy.clone(),
-                            deferred.blocking.clone(),
-                            Refusals::default(),
-                            deferred.run.clone(),
-                        )
-                        .with_lookups(deferred.lookups.clone())
-                        .with_document(&url),
-                    );
-                    deferred
-                        .run
-                        .identity()
-                        .spawn(pipeline::dispatch(frame_events, frame_context));
                 }
                 Ok(())
             })
@@ -1754,21 +1706,21 @@ impl Interception {
             hooks,
             needs_fetch,
         );
-        let (page, cdp) = (
-            PageInterception::joined(page_id, &state),
-            CdpPage::of(driver),
-        );
-        let events = if needs_fetch {
-            let events = cdp.paused_events(true);
+        let cdp = CdpPage::of(driver);
+        // Subscribe before enabling Fetch or priming relay auth so no
+        // non-Fetch event (NavigationScheduled, LoadingFailed,
+        // NavigationStarted, WebSocketCreated, 3xx redirect) or paused event
+        // is missed on clean relayed pages (#1895).
+        let events = cdp.paused_events(true);
+        if needs_fetch {
             cdp.pause_requests_opening().await?;
-            Some(events)
+            let _ = state.fetch_active.set(());
         } else {
             // A clean relayed page pauses nothing: prime the Session's browser
             // context with the relay's credentials once so requests go straight
             // through the relay with zero CDP Fetch messages (#1895, #2337).
             driver.prime_relay_auth().await?;
-            None
-        };
+        }
         self.configure_workers(
             resolved,
             own,
@@ -1783,32 +1735,40 @@ impl Interception {
         let answers = self.shared.answers.counting(Arc::clone(&routed));
         let run = &run.of_page(page_tasks);
         let children = Self::children_of(
-            &page.page_id,
+            page_id,
             (&state, answers.clone()),
             driver,
             run,
             (policy.clone(), lookups.clone()),
             blocking.clone(),
         );
-        let deferred = DeferredFetch {
-            driver: driver.clone(),
-            page_id: page.page_id.clone(),
-            answers,
-            policy,
-            blocking,
-            refusals,
-            run: run.clone(),
-            lookups,
-            session_id: session.id.clone(),
-            source_domains: session.source_domains.clone(),
-            approvals: session.approvals.clone(),
-        };
-        if let Some(events) = events {
-            let _ = state.fetch_active.set(());
-            let context = Arc::new(deferred.into_context(state));
-            run.identity().spawn(pipeline::dispatch(events, context));
-        } else {
-            *lock(&state.deferred_fetch) = Some(deferred);
+        let context = Arc::new(
+            PageContext::new(
+                driver.clone(),
+                Sender::Page(page_id.clone()),
+                Arc::clone(&state),
+                answers,
+                policy,
+                blocking,
+                refusals,
+                run.clone(),
+            )
+            .with_lookups(lookups)
+            .with_source_domains(
+                session.id.clone(),
+                session.source_domains.clone(),
+                session.approvals.clone(),
+            ),
+        );
+        run.identity().spawn(pipeline::dispatch(events, context));
+        // Join `session.pending` only once `deferred_driver` and
+        // `pipeline::dispatch` are live, then recheck `session.routes` in case
+        // a concurrent `session.route` arrived while priming auth.
+        let page = PageInterception::joined(page_id, &state);
+        if !needs_fetch
+            && (!session.routes.is_empty() || state.fetch_wanted.load(Ordering::Acquire))
+        {
+            state.ensure_fetch().await?;
         }
         Ok(HeldPage {
             page,
@@ -1885,6 +1845,7 @@ impl Interception {
             charset_refetch,
         } = hooks;
         let owner = run.identity().owner().state_owner();
+        let deferred_driver = (!needs_fetch).then(|| navigating.driver.clone());
         let state = Arc::new(PageState {
             routes: Arc::new(RouteTable::owned(owner.clone())),
             session: Arc::clone(&session.routes),
@@ -1928,8 +1889,14 @@ impl Interception {
             navigation_cache_hit: AtomicBool::new(false),
             fetch_wanted: AtomicBool::new(needs_fetch),
             fetch_active: tokio::sync::OnceCell::new(),
-            deferred_fetch: Mutex::owned(None, owner.clone()),
-            deferred_frames: Mutex::owned(Vec::new(), owner),
+            deferred_driver: Mutex::owned(deferred_driver, owner.clone()),
+            deferred_frames: Mutex::owned(
+                DeferredFrames {
+                    fetch_enabled: needs_fetch,
+                    frames: Vec::new(),
+                },
+                owner,
+            ),
         });
         (state, session.lookups.clone())
     }
@@ -1972,22 +1939,24 @@ impl Interception {
                     return true;
                 };
                 let cdp = CdpPage::of(&frame);
-                if !state.fetch_wanted.load(Ordering::Acquire) {
-                    if let Err(failure) = cdp.follow_web_sockets().await {
-                        tracing::debug!(%failure, "an out-of-process frame went before its WebSockets were followed");
-                    }
-                    lock(&state.deferred_frames).push((frame, url));
-                    return true;
-                }
                 let events = cdp.paused_events(false);
-                if let Err(failure) = cdp.pause_requests().await {
-                    tracing::warn!(%failure, "an out-of-process frame's requests could not be paused, so it does not run");
-                    return false;
-                }
                 // Its WebSockets, which no interception sees, are judged as
                 // they open.
                 if let Err(failure) = cdp.follow_web_sockets().await {
                     tracing::debug!(%failure, "an out-of-process frame went before its WebSockets were followed");
+                }
+                let needs_pause = {
+                    let mut deferred = lock(&state.deferred_frames);
+                    if deferred.fetch_enabled {
+                        true
+                    } else {
+                        deferred.frames.push(frame.clone());
+                        false
+                    }
+                };
+                if needs_pause && let Err(failure) = cdp.pause_requests().await {
+                    tracing::warn!(%failure, "an out-of-process frame's requests could not be paused, so it does not run");
+                    return false;
                 }
                 let context = Arc::new(
                     PageContext::new(
@@ -2601,8 +2570,8 @@ impl PageInterception {
         if self.held().is_some() {
             self.state.routes.close();
             self.state.navigation.ended();
-            lock(&self.state.deferred_fetch).take();
-            lock(&self.state.deferred_frames).clear();
+            lock(&self.state.deferred_driver).take();
+            lock(&self.state.deferred_frames).frames.clear();
         }
     }
 

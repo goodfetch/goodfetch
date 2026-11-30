@@ -10,11 +10,11 @@ totals: sent_requests=2 received_answers=2 received_events=0 sent_bytes=341 rece
 
 drive a page
 1 x sent request hello, 256 bytes
-7 x received response, 148203 bytes
+7 x received response, 152126 bytes
 1 x sent request run.start, 57 bytes
 1 x sent request run.new_session, 80 bytes
 1 x sent request session.new_page, 95 bytes
 1 x sent request page.goto, 128 bytes
 1 x sent request page.formats, 102 bytes
 1 x sent request run.finish, 75 bytes
-totals: sent_requests=7 received_answers=7 received_events=0 sent_bytes=793 received_bytes=148203
+totals: sent_requests=7 received_answers=7 received_events=0 sent_bytes=793 received_bytes=152126

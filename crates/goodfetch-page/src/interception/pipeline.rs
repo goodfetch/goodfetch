@@ -65,7 +65,7 @@ use crate::browser_run::BrowserRun;
 use crate::cdp::driver::{PageDriver, cdp_response};
 use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Fulfill, Header, InterceptionEvent,
-    InterceptionEvents, LoadingFailed, NetworkId, PausedId, PausedRequest,
+    InterceptionEvents, LoadingFailed, NetworkId, PausedId, PausedRequest, RedirectHop,
 };
 use crate::errors::{gate_failure, gate_refused};
 use crate::page_events::{Refusals, StagedBody};
@@ -191,7 +191,23 @@ pub(super) struct PageContext {
     /// The Run's response-size limits, read once on page open instead of per
     /// fetched or staged response (C5-7, #1895).
     response_limits: Limits,
+    /// Bounded map of in-flight requests tracked only while CDP `Fetch` is off
+    /// on a clean relayed page so `Network.responseReceivedExtraInfo` 3xx
+    /// redirects to disallowed schemes can be checked against `hops::redirect`
+    /// (ADRs 0017 and 0120, #1895).
+    in_flight_requests: Mutex<BTreeMap<String, InFlightRequest>>,
 }
+
+/// Request metadata held while a non-`Fetch` clean relayed page's request is
+/// in flight so 3xx `Location` redirects to non-HTTP schemes are refused.
+struct InFlightRequest {
+    url: String,
+    method: String,
+    main_document: bool,
+}
+
+/// Maximum number of non-`Fetch` in-flight requests tracked per page.
+const IN_FLIGHT_LIMIT: usize = 512;
 
 /// `(header_name, bound_domains)` pairs tracked per `NetworkId` for redirect
 /// stripping (ADR 0092, ticket #733).
@@ -282,9 +298,10 @@ impl PageContext {
             lookups: None,
             source_domains: None,
             approvals: None,
-            sent_at: Mutex::owned(BTreeMap::new(), owner),
+            sent_at: Mutex::owned(BTreeMap::new(), owner.clone()),
             log: Arc::new(RequestLog::new(&run.lists.trace)),
             response_limits,
+            in_flight_requests: Mutex::owned(BTreeMap::new(), owner),
             run,
         }
     }
@@ -347,6 +364,7 @@ pub(super) async fn dispatch(mut events: InterceptionEvents, context: Arc<PageCo
                     drop(lock(&context.permit).take());
                     drop(lock(&context.proxy_permit).take());
                     context.clear_recorded_responses();
+                    lock(&context.in_flight_requests).clear();
                     context.state.navigation.ended();
                 }
             }
@@ -367,9 +385,40 @@ pub(super) async fn dispatch(mut events: InterceptionEvents, context: Arc<PageCo
             InterceptionEvent::NavigationScheduled { frame, url } => {
                 context.scheduled(&frame, &url);
             }
-            InterceptionEvent::LoadingFailed(failed) => context.loading_failed(&failed),
-            InterceptionEvent::ResponseSetCookie { network_id, values } => {
-                context.state.note_set_cookie(network_id, values);
+            InterceptionEvent::RequestSent {
+                network_id,
+                url,
+                method,
+                frame,
+                document,
+                redirect,
+            } => {
+                context.request_sent(
+                    network_id,
+                    url,
+                    method,
+                    frame.as_deref(),
+                    document,
+                    redirect,
+                );
+            }
+            InterceptionEvent::LoadingFailed(failed) => {
+                context.loading_failed(&failed);
+                lock(&context.in_flight_requests).remove(failed.network_id());
+            }
+            InterceptionEvent::ResponseExtra {
+                network_id,
+                set_cookie,
+                redirect,
+            } => {
+                if !set_cookie.is_empty() {
+                    context
+                        .state
+                        .note_set_cookie(network_id.clone(), set_cookie);
+                }
+                if let Some((status, location)) = redirect {
+                    context.response_redirect(&network_id, status, &location);
+                }
             }
             InterceptionEvent::WebSocketCreated { url } => context.web_socket(&url),
             InterceptionEvent::AuthRequired(required) => {
@@ -385,6 +434,7 @@ pub(super) async fn dispatch(mut events: InterceptionEvents, context: Arc<PageCo
     lock(&context.responses).clear();
     lock(&context.storing).clear();
     lock(&context.sent_at).clear();
+    lock(&context.in_flight_requests).clear();
     context.clear_recorded_responses();
     while answering.answers.next().await.is_some() {}
 }
@@ -2093,6 +2143,98 @@ impl PageContext {
         }
     }
 
+    /// Tracks in-flight requests and checks `redirectResponse` hops when CDP
+    /// `Fetch` is off on a clean relayed page so 3xx redirects to disallowed
+    /// schemes still raise `egress_refused` (`rule: "scheme"`; ADRs 0017, 0120).
+    fn request_sent(
+        &self,
+        network_id: String,
+        url: String,
+        method: String,
+        frame: Option<&str>,
+        document: bool,
+        redirect: Option<RedirectHop>,
+    ) {
+        if self.state.is_fetch_active() {
+            return;
+        }
+        let main_document =
+            self.sender.is_pages() && document && frame == Some(self.driver.main_frame().as_str());
+        if let Some(hop) = redirect
+            && let Some(refused) =
+                hops::redirect(&hop.url, hop.status, hop.location.as_deref(), &self.policy)
+        {
+            self.record_non_fetch_redirect_refusal(
+                &network_id,
+                &hop.url,
+                &method,
+                main_document,
+                &refused,
+            );
+        }
+        let mut in_flight = lock(&self.in_flight_requests);
+        if in_flight.len() >= IN_FLIGHT_LIMIT
+            && !in_flight.contains_key(&network_id)
+            && let Some(oldest) = in_flight.keys().next().cloned()
+        {
+            in_flight.remove(&oldest);
+        }
+        in_flight.insert(
+            network_id,
+            InFlightRequest {
+                url,
+                method,
+                main_document,
+            },
+        );
+    }
+
+    /// Checks a 3xx `Location` reported on `Network.responseReceivedExtraInfo`
+    /// while CDP `Fetch` is off on a clean relayed page, catching redirects
+    /// such as `http(s): -> file:` that Chromium rejects before sending a
+    /// follow-up `Network.requestWillBeSent` (ADRs 0017 and 0120).
+    fn response_redirect(&self, network_id: &str, status: u16, location: &str) {
+        if self.state.is_fetch_active() {
+            return;
+        }
+        let Some((url, method, main_document)) = lock(&self.in_flight_requests)
+            .get(network_id)
+            .map(|req| (req.url.clone(), req.method.clone(), req.main_document))
+        else {
+            return;
+        };
+        if let Some(refused) = hops::redirect(&url, status, Some(location), &self.policy) {
+            self.record_non_fetch_redirect_refusal(
+                network_id,
+                &url,
+                &method,
+                main_document,
+                &refused,
+            );
+        }
+    }
+
+    /// Records a 3xx non-HTTP redirect refusal discovered via `Network` events
+    /// on a clean relayed page running without `Fetch`.
+    fn record_non_fetch_redirect_refusal(
+        &self,
+        network_id: &str,
+        url: &str,
+        method: &str,
+        main_document: bool,
+        refused: &Refused,
+    ) {
+        if self.sender.records_at_once() {
+            self.record_refusal(url, method, refused.failure());
+        } else {
+            self.refusals
+                .leave(network_id, refused.failure(), !main_document);
+        }
+        if main_document {
+            self.state.leave(refused.error());
+        }
+    }
+
     /// Refuses the redirect paused at `paused`, whose `Location` names a
     /// scheme no request may use, as step 3 refuses a request: it fails
     /// carrying the refusal, which the navigation waiting on it raises, or
@@ -2591,7 +2733,7 @@ impl PageContext {
         let Some(network_id) = paused.network_id() else {
             return;
         };
-        let limits = Limits::of_run(self.run.identity().settings());
+        let limits = self.response_limits;
         let staged = match read {
             ReadBody::Whole(bytes) => {
                 if cdp_response::short_of_declared(
@@ -2644,7 +2786,7 @@ impl PageContext {
         let Some(network_id) = network_id else {
             return;
         };
-        let limits = Limits::of_run(self.run.identity().settings());
+        let limits = self.response_limits;
         let decoded = u64::try_from(body.len()).unwrap_or(u64::MAX);
         let staged = match limits.judge_decoded(url, decoded, None) {
             Ok(()) => StagedBody::Whole(body.clone()),

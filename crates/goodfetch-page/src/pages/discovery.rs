@@ -179,7 +179,10 @@ async fn click_one(
         .owner
         .interception()
         .arm_discovery(Arc::clone(&capture));
-    let _ = page.owner.interception().ensure_fetch().await;
+    if let Err(error) = page.owner.interception().ensure_fetch().await {
+        drop(armed);
+        return ClickOutcome::Refused(error);
+    }
     let (limit, duration) = page.action_timeout.clone();
     let request = Request {
         operation: OPERATION,

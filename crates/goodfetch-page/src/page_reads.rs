@@ -171,89 +171,12 @@ impl Reads {
         let worlds = self.cdp.worlds();
 
         for attempt in 0..2 {
-            let (kept_context, mut kept_bundle, mut generation) =
-                worlds.guard_bundle(session, frame);
-            let context = if let Some(context) = kept_context {
-                context
-            } else {
-                match worlds
-                    .get_or_create_guard(session, frame, || {
-                        work.count(Row::PageReadCommands);
-                        work.count(Row::PageReadDocumentWorlds);
-                        self.cdp.guard_world(frame)
-                    })
-                    .await
-                {
-                    Ok((made, already_created)) => {
-                        if already_created {
-                            work.count(Row::PageReadWorldCreations);
-                        }
-                        let (_, bundle, next_generation) = worlds.guard_bundle(session, frame);
-                        kept_bundle = bundle;
-                        generation = next_generation;
-                        made
-                    }
-                    Err(not_taken) if not_taken.context_gone() => {
-                        if attempt == 0 {
-                            continue;
-                        }
-                        return Ok(None);
-                    }
-                    Err(not_taken) => {
-                        return Err(self
-                            .cdp
-                            .raised(&Call::Action { operation }, &not_taken)
-                            .await);
-                    }
+            let Some((context, bundle)) = self.ensure_guard_bundle(installer, operation).await?
+            else {
+                if attempt == 0 {
+                    continue;
                 }
-            };
-            let bundle = if let Some(bundle) = kept_bundle {
-                bundle
-            } else {
-                work.count(Row::PageReadCommands);
-                match self.cdp.install_guard_bundle(context, installer).await {
-                    Ok(Ok(Some(object_id))) => {
-                        let handle: Arc<str> = Arc::from(object_id);
-                        if worlds.keep_guard_bundle(
-                            session,
-                            frame,
-                            context,
-                            Arc::clone(&handle),
-                            generation,
-                        ) {
-                            work.count(Row::ActionScriptSends);
-                        }
-                        handle
-                    }
-                    Ok(Ok(None)) => {
-                        return Err(CallError::protocol(
-                            ProtocolFailure::InternalError,
-                            "the browser returned no remote-object handle for the guard bundle",
-                        ));
-                    }
-                    Ok(Err(thrown)) => {
-                        return Err(CallError::protocol(
-                            ProtocolFailure::InternalError,
-                            format!(
-                                "installing the guard bundle threw in the page: {}",
-                                thrown.0
-                            ),
-                        ));
-                    }
-                    Err(not_taken) if not_taken.context_gone() => {
-                        worlds.forget_guard(session, frame, context);
-                        if attempt == 0 {
-                            continue;
-                        }
-                        return Ok(None);
-                    }
-                    Err(not_taken) => {
-                        return Err(self
-                            .cdp
-                            .raised(&Call::Action { operation }, &not_taken)
-                            .await);
-                    }
-                }
+                return Ok(None);
             };
             work.count(Row::PageReadCommands);
             match self
@@ -278,6 +201,88 @@ impl Reads {
             }
         }
         Ok(None)
+    }
+
+    /// Returns the guard isolated world context and installed helper bundle
+    /// handle for the main frame, creating and installing them once per
+    /// document, or `Ok(None)` when the document went away.
+    async fn ensure_guard_bundle(
+        &self,
+        installer: &str,
+        operation: &'static str,
+    ) -> Result<Option<(i64, Arc<str>)>, CallError> {
+        let work = self.cdp.work();
+        let session = self.cdp.session().0.as_str();
+        let frame = self.cdp.main_frame();
+        let worlds = self.cdp.worlds();
+        let (kept_context, mut kept_bundle, mut generation) = worlds.guard_bundle(session, frame);
+        let context = if let Some(context) = kept_context {
+            context
+        } else {
+            match worlds
+                .get_or_create_guard(session, frame, || {
+                    work.count(Row::PageReadCommands);
+                    work.count(Row::PageReadDocumentWorlds);
+                    self.cdp.guard_world(frame)
+                })
+                .await
+            {
+                Ok((made, already_created)) => {
+                    if already_created {
+                        work.count(Row::PageReadWorldCreations);
+                    }
+                    let (_, bundle, next_generation) = worlds.guard_bundle(session, frame);
+                    kept_bundle = bundle;
+                    generation = next_generation;
+                    made
+                }
+                Err(not_taken) if not_taken.context_gone() => return Ok(None),
+                Err(not_taken) => {
+                    return Err(self
+                        .cdp
+                        .raised(&Call::Action { operation }, &not_taken)
+                        .await);
+                }
+            }
+        };
+        if let Some(bundle) = kept_bundle {
+            return Ok(Some((context, bundle)));
+        }
+        work.count(Row::PageReadCommands);
+        match self.cdp.install_guard_bundle(context, installer).await {
+            Ok(Ok(Some(object_id))) => {
+                let handle: Arc<str> = Arc::from(object_id);
+                if worlds.keep_guard_bundle(
+                    session,
+                    frame,
+                    context,
+                    Arc::clone(&handle),
+                    generation,
+                ) {
+                    work.count(Row::ActionScriptSends);
+                }
+                Ok(Some((context, handle)))
+            }
+            Ok(Ok(None)) => Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                "the browser returned no remote-object handle for the guard bundle",
+            )),
+            Ok(Err(thrown)) => Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "installing the guard bundle threw in the page: {}",
+                    thrown.0
+                ),
+            )),
+            Err(not_taken) if not_taken.context_gone() => {
+                worlds.forget_guard(session, frame, context);
+                Ok(None)
+            }
+            Err(not_taken) => Err(self
+                .cdp
+                .raised(&Call::Action { operation }, &not_taken)
+                .await),
+        }
     }
 
     /// As [`in_page_typed`](Self::in_page_typed), answering `Ok(None)` when
@@ -503,17 +508,7 @@ impl Turn {
     /// Calls `function`, a JavaScript function's source, with `argument` in
     /// the guard's isolated world of the page's main frame, made on first
     /// use in each document, decoding its result straight into `R` from the
-    /// CDP frame's bytes (ADR 0140's C1).
-    pub(crate) async fn call_typed<A: Serialize + Sync, R: DeserializeOwned>(
-        &mut self,
-        function: &str,
-        argument: &A,
-    ) -> Result<Option<R>, Unanswered> {
-        let context = self.guard_world().await?;
-        self.called_typed(function, argument, context, false).await
-    }
-
-    /// As [`call_typed`](Self::call_typed), answering `Ok(None)` when the
+    /// CDP frame's bytes (ADR 0140's C1), and answering `Ok(None)` when the
     /// document answered a shape that does not decode as `R`.
     pub(crate) async fn call_if_readable<A: Serialize + Sync, R: DeserializeOwned>(
         &mut self,

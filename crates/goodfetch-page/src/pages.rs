@@ -547,11 +547,23 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                 &PAGE_ON,
                 move |params: PageOnParams, context: CallContext| {
                     let for_model = context.surface().acts_for_model();
+                    let needs_fetch = matches!(
+                        params.event,
+                        goodfetch_protocol::page::events::PageEventName::Response
+                            | goodfetch_protocol::page::events::PageEventName::RequestFinished
+                    );
+                    let owner = needs_fetch
+                        .then(|| listening.get(&params.page_id))
+                        .flatten();
                     let listened = listening
                         .events(&params.page_id)
                         .map(|events| events.listen(params.event, for_model));
                     async move {
-                        listened?.serve(context.stream()).await?;
+                        let listened = listened?;
+                        if let Some(owner) = owner {
+                            owner.interception().ensure_fetch().await?;
+                        }
+                        listened.serve(context.stream()).await?;
                         Ok::<PageOnEnded, CallError>(PageOnEnded {})
                     }
                 },
@@ -562,6 +574,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_REQUEST_FINISHED,
             move |params: WaitForRequestFinishedParams, context: CallContext| {
                 let for_model = context.surface().acts_for_model();
+                let owner = waiting.get(&params.page_id);
                 let armed = waiting.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
@@ -575,7 +588,13 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                 let pages = finishing.clone();
                 in_call(
                     (PAGE_WAIT_FOR_REQUEST_FINISHED.name, context.form()),
-                    async move { pages.waited(&params.page_id, armed?, &context).await },
+                    async move {
+                        let armed = armed?;
+                        if let Some(owner) = owner {
+                            owner.interception().ensure_fetch().await?;
+                        }
+                        pages.waited(&params.page_id, armed, &context).await
+                    },
                 )
             },
         ))

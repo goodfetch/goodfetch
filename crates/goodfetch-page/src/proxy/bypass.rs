@@ -159,13 +159,6 @@ impl CompiledRule {
     }
 }
 
-/// Whether a request to `url` skips the proxy under `bypass`, the
-/// Session's `proxy.bypass`.
-#[cfg(test)]
-pub(crate) fn bypassed(bypass: Option<&str>, url: &str) -> bool {
-    BypassRules::parse(bypass).matches(url)
-}
-
 /// The rules of `bypass`, the Session's `proxy.bypass`, each trimmed: the
 /// list split on commas, as Playwright splits it, and on semicolons, as
 /// Chromium splits the list it is then handed, so the browser and the

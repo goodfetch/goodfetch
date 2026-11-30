@@ -281,6 +281,7 @@ fn bypass(bypass: &str, home: &Path, work: &CountedWork) -> session::Plant {
 /// What one cell counted.
 struct Counted {
     name: &'static str,
+    browsers: session::Browsers,
     viewer: session::Viewer,
     session: session::Counted,
     removes: &'static [Row],
@@ -312,6 +313,7 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
     };
     Counted {
         name: cell.name,
+        browsers: cell.browsers,
         viewer: cell.viewer,
         session: session::counted(
             (cell.browsers, armed, cell.viewer),
@@ -567,12 +569,21 @@ fn main() {
             .collect()
     });
     let default = &counted[0].session;
+    let pool = &counted
+        .iter()
+        .find(|cell| cell.name == "pool")
+        .map_or(default, |cell| &cell.session);
     for cell in &counted {
-        check_and_print_cell(cell, default, planted);
+        let baseline = if cell.browsers == session::Browsers::Pool {
+            pool
+        } else {
+            default
+        };
+        check_and_print_cell(cell, baseline, planted);
     }
 }
 
-fn check_and_print_cell(cell: &Counted, default: &session::Counted, planted: Option<&str>) {
+fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Option<&str>) {
     let session = &cell.session;
     assert!(
         session.commands > 0,
@@ -603,7 +614,7 @@ fn check_and_print_cell(cell: &Counted, default: &session::Counted, planted: Opt
         "the cell {} opened no page",
         cell.name
     );
-    requests_sent(cell, default.refused);
+    requests_sent(cell, baseline.refused);
     assert!(
         session.navigations > 0,
         "the cell {} navigated nowhere",
@@ -620,10 +631,12 @@ fn check_and_print_cell(cell: &Counted, default: &session::Counted, planted: Opt
     );
     for row in cell.removes {
         assert!(
-            session.count(*row) < default.count(*row),
-            "the cell {} leaves {} as it is",
+            session.count(*row) < baseline.count(*row),
+            "the cell {} leaves {} as it is ({} vs baseline {})",
             cell.name,
-            row.name()
+            row.name(),
+            session.count(*row),
+            baseline.count(*row),
         );
     }
     // A planted row is counted in every cell, by its plant.

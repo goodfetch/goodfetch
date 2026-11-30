@@ -12,7 +12,7 @@
     reason = "the digest record walks and writes cache files on the tasks module's blocking policy, never on an async worker"
 )]
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;
 
@@ -141,7 +141,9 @@ pub(super) fn read(folder: &Path) -> Option<DigestRecord> {
     (record.format_version == RECORD_FORMAT_VERSION).then_some(record)
 }
 
-/// Writes `digest-record.json` into `folder` atomically via rename.
+/// Writes `digest-record.json` into `folder` atomically via a unique temporary
+/// file and rename so concurrent shared-lock launches never race on the staging
+/// path.
 pub(super) fn write(folder: &Path, digest: &str, entries: Vec<FileStat>) -> io::Result<()> {
     let record = DigestRecord {
         format_version: RECORD_FORMAT_VERSION,
@@ -150,13 +152,16 @@ pub(super) fn write(folder: &Path, digest: &str, entries: Vec<FileStat>) -> io::
     };
     let mut bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
     bytes.push(b'\n');
-    let staged = folder.join(".digest-record.json.new");
-    {
-        let mut file = File::create(&staged)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    fs::rename(staged, folder.join(DIGEST_RECORD))
+    let mut staged = tempfile::Builder::new()
+        .prefix(".digest-record-")
+        .suffix(".new")
+        .tempfile_in(folder)?;
+    staged.write_all(&bytes)?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist(folder.join(DIGEST_RECORD))
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn stat_entry(path: &Path, relative: String, is_symlink: bool) -> io::Result<FileStat> {

@@ -1340,11 +1340,16 @@ fn typed_reads_preserve_thrown_exceptions_for_primitives_and_rejected_promises()
         let err = drive(
             &mut played,
             &mut connection,
-            turn.call_typed::<_, i64>("function(){throw 'boom';}", &()),
+            turn.call_guard::<_, i64>(
+                "(() => ({ check() { throw 'boom'; } }))()",
+                "function(arg){return this.check(arg)}",
+                &(),
+                false,
+            ),
             &mut browser,
         )
         .await
-        .expect_err("call_typed preserves thrown primitive text");
+        .expect_err("call_guard preserves thrown primitive text");
         assert_failed_with(err, "Uncaught boom");
 
         browser.next_call_result = Some(rejected_promise());

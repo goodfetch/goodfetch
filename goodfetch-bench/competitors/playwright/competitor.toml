@@ -1,0 +1,45 @@
+name = "playwright"
+display_name = "Playwright"
+ecosystem = "node"
+tier = "core"
+version = "1.64.1"
+lockfile = "pnpm-lock.yaml"
+license = "Apache-2.0"
+homepage = "https://playwright.dev"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["pnpm", "install", "--frozen-lockfile", "--dir", "{dir}"]
+
+[run_cmd]
+default = ["node", "{dir}/adapter.mjs"]
+
+[profiles.base_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Playwright 1.64.1 Chromium headless against local Proving ground."
+
+[profiles.peak_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Playwright 1.64.1 Chromium headless matched profile."
+
+[scenarios.rendered]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.browser]
+supported = true
+guarantees = []
+
+[scenarios.raw]
+supported = false
+not_supported_reason = "Playwright is a browser automation library, not a static HTTP crawler."
+
+[scenarios.polite]
+supported = false
+not_supported_reason = "Playwright has no built-in multi-domain crawler frontier or robots.txt engine."

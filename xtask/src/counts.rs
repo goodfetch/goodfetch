@@ -217,7 +217,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-const ROWS: [Row; 153] = [
+const ROWS: [Row; 155] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -535,6 +535,23 @@ const ROWS: [Row; 153] = [
         family: "B2",
         unit: "events",
         happens: true,
+        valgrind: None,
+    },
+    Row {
+        name: "C1.decodes",
+        family: "B2",
+        unit: "commands",
+        happens: true,
+        valgrind: None,
+    },
+    // Page events built and encoded per page with no `page.on` listener armed
+    // (ADR 0140, #2374): 0 on every cell with no listener, and its unit is 0
+    // on `route_and_listener` where a listener is armed.
+    Row {
+        name: "C1.page_events_no_listener",
+        family: "B2",
+        unit: "no_listener_pages",
+        happens: false,
         valgrind: None,
     },
     // C6, a Live view frame's work: B2's default cell has a viewer watch
@@ -2029,6 +2046,7 @@ fn one_of(unit: &str) -> &str {
         "later_audit_entries" => "later_audit_entry",
         "entries" => "entry",
         "batched_pages" | "full_pages" | CALLGRIND_PAGES => "page",
+        "no_listener_pages" => "page with no listener",
         ADDED_PAGES => "page added",
         ATTEMPTS_ENDED => "attempt",
         BATCHED_LEASES | SPILLED_LEASES => "lease",

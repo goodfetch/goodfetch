@@ -81,6 +81,9 @@ fn selector_of(rule: &str) -> &str {
 pub(super) struct Write {
     /// The document.
     pub(super) key: Key,
+    /// The document's loader when this write was planned, so an in-flight
+    /// write from a prior navigation never marks a newer document as written.
+    pub(super) loader: Option<String>,
     /// Whether its target's `DOM` and `CSS` domains are to be enabled first.
     pub(super) enable: bool,
     /// Its sheet, once made; none to make it first.
@@ -221,6 +224,7 @@ impl Documents {
         }
         Some(Write {
             key: key.clone(),
+            loader: document.loader.clone(),
             enable: !self.styled.contains(&key.0),
             sheet: document.sheet.clone(),
             text,
@@ -228,10 +232,13 @@ impl Documents {
     }
 
     /// `write` went through: `sheet` is its document's sheet, holding its
-    /// text.
+    /// text, unless a newer navigation replaced that document while the write
+    /// was in flight.
     pub(super) fn written(&mut self, write: &Write, sheet: StyleSheetId) {
         self.styled.insert(write.key.0.clone());
-        if let Some(document) = self.by_key.get_mut(&write.key) {
+        if let Some(document) = self.by_key.get_mut(&write.key)
+            && document.loader == write.loader
+        {
             document.sheet = Some(sheet);
             document.written.clone_from(&write.text);
         }
@@ -240,7 +247,9 @@ impl Documents {
     /// `write` failed: its document's sheet is made again on the next one,
     /// as the browser no longer knows it.
     pub(super) fn failed(&mut self, write: &Write) {
-        if let Some(document) = self.by_key.get_mut(&write.key) {
+        if let Some(document) = self.by_key.get_mut(&write.key)
+            && document.loader == write.loader
+        {
             document.sheet = None;
             document.written.clear();
         }
@@ -260,6 +269,7 @@ impl Documents {
             .filter_map(|(other, document)| {
                 Some(Write {
                     key: other.clone(),
+                    loader: document.loader.clone(),
                     enable: false,
                     sheet: Some(document.sheet.clone()?),
                     text: String::new(),

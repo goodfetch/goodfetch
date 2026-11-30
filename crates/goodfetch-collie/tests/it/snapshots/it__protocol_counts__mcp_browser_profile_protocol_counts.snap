@@ -11,7 +11,7 @@ totals: sent_requests=3 received_answers=2 received_events=0 sent_bytes=272 rece
 
 drive a page
 1 x sent request initialize, 160 bytes
-7 x received response, 320192 bytes
+7 x received response, 320658 bytes
 1 x sent notification notifications/initialized, 54 bytes
 6 x sent request tools/call, 741 bytes
-totals: sent_requests=8 received_answers=7 received_events=0 sent_bytes=955 received_bytes=320192
+totals: sent_requests=8 received_answers=7 received_events=0 sent_bytes=955 received_bytes=320658

@@ -92,7 +92,7 @@ pub(crate) mod terminate;
 #[path = "../src/cdp/driver/world.rs"]
 #[expect(
     dead_code,
-    reason = "the scenario uses call_typed as the guard does, never the untyped call"
+    reason = "the scenario uses call_typed as the guard does, never the untyped call or guard-bundle handle helpers"
 )]
 mod world;
 

@@ -55,6 +55,39 @@ pub(crate) fn runner(file_name: &str) -> &str {
     stem.split(['-', '.']).next().unwrap_or(stem)
 }
 
+/// Infers the canonical test runner (`nextest`, `vitest`, `playwright`, or
+/// `pytest`) from a JUnit XML file's filename or path, falling back to
+/// `"nextest"` for chunk/default nextest paths.
+pub(crate) fn infer_runner(path: &std::path::Path) -> &'static str {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    match runner(file_name) {
+        "nextest" => "nextest",
+        "vitest" => "vitest",
+        "playwright" => "playwright",
+        "pytest" => "pytest",
+        _ => {
+            let full = path.to_string_lossy();
+            if full.contains("nextest")
+                || full.contains("t2-junit")
+                || file_name.starts_with("chunk-")
+            {
+                "nextest"
+            } else if full.contains("vitest") {
+                "vitest"
+            } else if full.contains("playwright") {
+                "playwright"
+            } else if full.contains("pytest") {
+                "pytest"
+            } else {
+                "nextest"
+            }
+        }
+    }
+}
+
 /// The runtime a JUnit file's name adds after its runner (`vitest-node24.xml`,
 /// `pytest-3.14t.xml`); none for nextest, whose suffix names a profile or a
 /// cell, never a runtime.

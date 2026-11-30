@@ -1,7 +1,8 @@
 //! The Browser cache's contracts (ADRs 0024, 0043, 0098 and 0115): the
 //! Pinned artifacts a Product version names, the entry each one keeps in the
 //! cache, the Error codes of a missing build, the download's progress event,
-//! `browser_cache.max_unused_age`, `browser_cache.read_only`, `browser.mirror`, and what `browser install` and `browsers
+//! `browser_cache.max_unused_age`, `browser_cache.read_only`,
+//! `browser_cache.verify`, `browser.mirror`, and what `browser install` and `browsers
 //! clean` print under `--json` (ADR 0069). Collie carries them, since Collie
 //! launches browsers (ADR 0088).
 //!
@@ -376,6 +377,29 @@ pub const READ_ONLY: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `browser_cache.verify`'s allowed values.
+pub const VERIFY_VALUES: &[&str] = &["changed", "every_launch"];
+
+fn verify_changed() -> serde_json::Value {
+    serde_json::json!("changed")
+}
+
+/// `browser_cache.verify` (#2180): when a launch digests a held build's files
+/// in the Browser cache.
+pub const VERIFY: Setting = Setting {
+    name: "browser_cache.verify",
+    description: "When a launch digests a held build's files in the Browser cache: `changed` by default, which walks the build's files and digests again only when a file's size, modification time, change time or identity differs from the last verified digest, a file was added or removed, or the digest record is missing or unreadable; `every_launch` digests every file at every launch. Set in user configuration or an Operator policy only.",
+    kind: ValueKind::Choice(VERIFY_VALUES),
+    default: verify_changed,
+    clearable: false,
+    authority: Authority::Machine,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// Where Chrome for Testing publishes its builds: a pinned build's URL is
 /// `<storage>/<build>/<platform>/<archive>-<platform>.zip` below it.
 pub const CHROME_FOR_TESTING_STORAGE: &str =
@@ -556,6 +580,7 @@ pub const ENTRIES: Entries = Entries {
     settings: &[
         MAX_UNUSED_AGE,
         READ_ONLY,
+        VERIFY,
         BROWSER_MIRROR,
         BROWSER_EXECUTABLE_PATH,
     ],

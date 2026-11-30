@@ -67,18 +67,40 @@ use crate::page_owner::PageOwner;
 use crate::page_reads::Turn;
 use crate::placeholders::{BoundSecret, PendingCodePause, ResolvedSecret};
 
-/// The check and arm script with the canonical composed-locator resolver bound.
-static CHECK_SCRIPT: LazyLock<String> = LazyLock::new(|| locator::wrap_call_function(CHECK));
-
 /// The disarm, which says where the gesture landed.
 const DISARM: &str = include_str!("guard/disarm.js");
 
 /// The fill of an input whose value a person picks rather than types.
 const SET_VALUE: &str = include_str!("guard/set_value.js");
 
-/// A function that does nothing, called in the guard's world once a key
-/// press's input was sent.
-const SETTLED: &str = "function settled() {}";
+/// One-time installer expression evaluated once per guard world context
+/// (`Runtime.evaluate`, `returnByValue: false`), returning a remote-object
+/// bundle holding `check`, `disarm`, `setValue`, and `settled` so no action
+/// check, disarm, picked fill, or press resends script source (ADR 0140's
+/// C3, #1893, cases C3-1..C3-5).
+static GUARD_BUNDLE: LazyLock<String> = LazyLock::new(|| {
+    let resolve = locator::RESOLVE_JS;
+    format!(
+        "(() => {{\n\
+         {resolve}\n\
+         {CHECK}\n\
+         {DISARM}\n\
+         {SET_VALUE}\n\
+         return {{\n\
+           check(arg) {{ return check(arg, resolveLocator); }},\n\
+           disarm() {{ return disarm(); }},\n\
+           setValue(value) {{ return setValue(value); }},\n\
+           settled() {{}},\n\
+         }};\n\
+         }})()"
+    )
+});
+
+/// Short invocation stubs called on the kept guard bundle handle (`objectId`).
+const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
+const CALL_DISARM: &str = "function(){return this.disarm()}";
+const CALL_SET_VALUE: &str = "function(value){return this.setValue(value)}";
+const CALL_SETTLED: &str = "function(){return this.settled()}";
 
 /// The longest one check waits in the page before it answers, so that a
 /// navigation that replaced the document, or the call's cancellation, is
@@ -875,13 +897,13 @@ pub(super) async fn check_once(
         let grace = remaining.saturating_add(CHECK_GRACE);
         tokio::select! {
             biased;
-            res = budget.track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, argument)) => Some(res),
+            res = budget.track(turn.check::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, argument)) => Some(res),
             () = sleep_window(clock, progress, grace) => None,
         }
     } else {
         Some(
             budget
-                .track(turn.check_typed::<_, Seen>(&CHECK_SCRIPT, argument))
+                .track(turn.check::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, argument))
                 .await,
         )
     };
@@ -1297,6 +1319,8 @@ async fn dispatch_click(
 pub(crate) struct Element<'a> {
     /// The session of the frame's target.
     pub(crate) session: &'a TargetSession,
+    /// The frame's ID on `session`.
+    pub(crate) frame: &'a str,
     /// The context of the guard's world in the frame's document.
     pub(crate) context: ExecutionContextId,
     /// Its handle.
@@ -1319,6 +1343,32 @@ pub(crate) enum Readiness {
     Gone,
 }
 
+/// Returns the kept guard bundle handle for `element`'s guard world context,
+/// installing it once via `Runtime.evaluate` (`returnByValue: false`) if not
+/// yet kept in [`crate::page_worlds::PageWorlds`].
+async fn element_bundle(page: &PageDriver, element: &Element<'_>) -> Result<Arc<str>, Unanswered> {
+    let worlds = page.worlds();
+    let (kept, generation) =
+        worlds.guard_bundle_for_context(&element.session.0, element.frame, element.context);
+    if let Some(bundle) = kept {
+        return Ok(bundle);
+    }
+    let object_id = page
+        .evaluate_handle_in(element.session, element.context, &GUARD_BUNDLE)
+        .await?;
+    let handle: Arc<str> = Arc::from(object_id);
+    if worlds.keep_guard_bundle_for_context(
+        &element.session.0,
+        element.frame,
+        element.context,
+        Arc::clone(&handle),
+        generation,
+    ) {
+        page.work().count(Row::ActionScriptSends);
+    }
+    Ok(handle)
+}
+
 /// Checks `element` for a click, waiting in the page for at most `slice`;
 /// a ready element has the guard's listener armed. The caller holds the
 /// page's lent pointer from this check to [`landed_on`].
@@ -1335,12 +1385,16 @@ pub(crate) async fn check_element(
         goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
         CheckExtras::default(),
     );
-    page.work().count(Row::ActionScriptSends);
+    let Ok(bundle) = element_bundle(page, element).await else {
+        return Readiness::Gone;
+    };
     let Ok(Some(seen)) = page
         .counting(Row::ActionCheckCommands)
-        .call_in_typed::<_, Seen>(element.session, element.context, &CHECK_SCRIPT, &argument)
+        .call_handle_in_typed::<_, Seen>(element.session, &bundle, CALL_CHECK, &argument, true)
         .await
     else {
+        page.worlds()
+            .forget_guard(&element.session.0, element.frame, element.context);
         return Readiness::Gone;
     };
     match seen {
@@ -1354,11 +1408,21 @@ pub(crate) async fn check_element(
 /// guard's listener disarmed; a document gone with the click means it
 /// landed, since nothing was left to cancel it.
 pub(crate) async fn landed_on(page: &PageDriver, element: &Element<'_>) -> bool {
+    let bundle = match element_bundle(page, element).await {
+        Ok(bundle) => bundle,
+        Err(Unanswered::WorldGone) => return true,
+        Err(Unanswered::Failed(_)) => return false,
+    };
     match page
-        .call_in_typed::<_, Landed>(element.session, element.context, DISARM, &())
+        .call_handle_no_args_in_typed::<Landed>(element.session, &bundle, CALL_DISARM, false)
         .await
     {
-        Ok(Some(Landed::Landed)) | Err(Unanswered::WorldGone) => true,
+        Ok(Some(Landed::Landed)) => true,
+        Err(Unanswered::WorldGone) => {
+            page.worlds()
+                .forget_guard(&element.session.0, element.frame, element.context);
+            true
+        }
         Ok(_) | Err(Unanswered::Failed(_)) => false,
     }
 }
@@ -1370,7 +1434,7 @@ pub(crate) async fn landed_on(page: &PageDriver, element: &Element<'_>) -> bool 
 /// input epilogue). A document gone with the input sent them already.
 async fn settled(turn: &mut Turn) -> Result<(), CallError> {
     match turn
-        .call_typed::<_, serde::de::IgnoredAny>(SETTLED, &())
+        .call_guard_no_args::<serde::de::IgnoredAny>(&GUARD_BUNDLE, CALL_SETTLED, false)
         .await
     {
         Ok(_) | Err(Unanswered::WorldGone) => Ok(()),
@@ -1381,7 +1445,10 @@ async fn settled(turn: &mut Turn) -> Result<(), CallError> {
 /// Where the gesture just sent landed; a document gone with it means it
 /// landed, since nothing was left to cancel it.
 async fn landed(turn: &mut Turn) -> Result<Landed, CallError> {
-    match turn.call_typed::<_, Landed>(DISARM, &()).await {
+    match turn
+        .call_guard_no_args::<Landed>(&GUARD_BUNDLE, CALL_DISARM, false)
+        .await
+    {
         Ok(Some(landed)) => Ok(landed),
         Ok(None) => Err(no_value()),
         Err(Unanswered::WorldGone) => Ok(Landed::Landed),
@@ -1420,7 +1487,10 @@ struct ValueSet {
 /// `invalid_params` for a value the input does not take, which keeps its
 /// own.
 async fn set_picked(turn: &mut Turn, value: &str) -> Result<bool, CallError> {
-    let answer = match turn.call_typed::<_, ValueSet>(SET_VALUE, &value).await {
+    let answer = match turn
+        .call_guard::<_, ValueSet>(&GUARD_BUNDLE, CALL_SET_VALUE, &value, false)
+        .await
+    {
         Ok(Some(answer)) => answer,
         Ok(None) => return Err(no_value()),
         Err(Unanswered::WorldGone) => return Ok(false),
@@ -1505,10 +1575,6 @@ pub(crate) struct Wait<'a> {
 /// # Cancel safety
 ///
 /// Dropping the future leaves nothing behind in the page.
-#[expect(
-    clippy::too_many_lines,
-    reason = "polling wait loop handling deadline expiry, gone documents, and every Seen variant"
-)]
 pub(crate) async fn wait(
     page: &PageDriver,
     wait: Wait<'_>,
@@ -1557,12 +1623,12 @@ pub(crate) async fn wait(
             slice,
             wait.test_id_attribute,
         );
-        // Each of a wait's checks makes the guard's world again, a command of
-        // its own (X11).
-        page.work().count(Row::ActionScriptSends);
+        // Each wait check invokes the guard bundle kept once per document in
+        // the guard's isolated world, sending no script source (ADR 0140's C3,
+        // #1893, C3-2).
         let checked = tokio::select! {
             biased;
-            res = checking.in_page_typed::<_, Seen>(&CHECK_SCRIPT, argument, wait.operation) => res?,
+            res = checking.call_guard::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument, wait.operation) => res?,
             () = &mut expired => {
                 let window = wait.window.expect("invariant: expired fires only with a window");
                 let asked = Asked {
@@ -1673,7 +1739,7 @@ pub(crate) async fn ask(
     );
     let reads = owner.reads(CdpPage::of(page)).await?;
     let Some(seen) = reads
-        .in_page_typed::<_, Seen>(&CHECK_SCRIPT, argument, operation)
+        .call_guard::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument, operation)
         .await?
     else {
         return Ok(question.when_missing());

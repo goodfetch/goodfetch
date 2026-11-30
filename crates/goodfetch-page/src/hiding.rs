@@ -655,6 +655,36 @@ pub(crate) struct Hidden<'a> {
     session_id: &'a SessionId,
 }
 
+/// Streams both live-hiding and consent-runner selectors directly into CDP
+/// JSON serialization with zero `Vec` or `String` clones (case C3-3).
+struct RuleSelectors<'a> {
+    live: &'a [CssRule],
+    runner: &'a [String],
+}
+
+impl Serialize for RuleSelectors<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.live
+                .iter()
+                .map(|rule| rule.selector.as_str())
+                .chain(self.runner.iter().map(String::as_str)),
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct HiddenByArg<'a> {
+    selector: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<&'a goodfetch_protocol::page::LocatorBy>,
+    #[serde(skip_serializing_if = "<[LocatorStep]>::is_empty")]
+    steps: &'a [LocatorStep],
+    rules: RuleSelectors<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_id_attribute: Option<&'a str>,
+}
+
 impl Hidden<'_> {
     /// When a rule hid the target `selector` matches on the page's main
     /// frame, lifts it: a live-hiding rule for the page's Session, every
@@ -670,17 +700,6 @@ impl Hidden<'_> {
         form: Form,
         operation: &str,
     ) -> Result<bool, Unanswered> {
-        #[derive(Serialize)]
-        struct HiddenBy<'a> {
-            selector: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            by: Option<&'a goodfetch_protocol::page::LocatorBy>,
-            rules: &'a [&'a str],
-            #[serde(skip_serializing_if = "<[_]>::is_empty")]
-            steps: &'a [LocatorStep],
-            #[serde(skip_serializing_if = "Option::is_none")]
-            test_id_attribute: Option<&'a str>,
-        }
         let live = match self.live {
             Some(page) => page.applied_rules().await,
             None => Arc::from([]),
@@ -689,25 +708,26 @@ impl Hidden<'_> {
         if live.is_empty() && runner.is_empty() {
             return Ok(false);
         }
-        let rules: Vec<&str> = live
-            .iter()
-            .map(|rule| rule.selector.as_str())
-            .chain(runner.iter().map(String::as_str))
-            .collect();
+        // Only the frame's currently applied cosmetic/consent selectors are
+        // tested (because inspector stylesheets created via
+        // `CSS.createStyleSheet` are invisible to `document.styleSheets`), and
+        // they are streamed directly from the cached `Arc` slices with zero
+        // copies (case C3-3).
         let test_id_attribute = (test_id_attribute
             != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE)
             .then_some(test_id_attribute);
+        let arg = HiddenByArg {
+            selector: locator.selector,
+            by: locator.by,
+            steps: locator.steps,
+            rules: RuleSelectors {
+                live: &live,
+                runner: &runner,
+            },
+            test_id_attribute,
+        };
         let hiding: Vec<String> = turn
-            .call_if_readable(
-                &HIDDEN_BY_SCRIPT,
-                &HiddenBy {
-                    selector: locator.selector,
-                    by: locator.by,
-                    rules: &rules,
-                    steps: locator.steps,
-                    test_id_attribute,
-                },
-            )
+            .call_if_readable(&HIDDEN_BY_SCRIPT, &arg)
             .await?
             .unwrap_or_default();
         if hiding.is_empty() {

@@ -4141,6 +4141,7 @@ const SPELLING: Spelling = {
   browserCache: ["browser_cache", {
     maxUnusedAge: "max_unused_age",
     readOnly: "read_only",
+    verify: "verify",
   }],
   cache: ["cache", {
     maxAgeCeiling: "max_age_ceiling",

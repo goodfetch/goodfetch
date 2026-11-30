@@ -1006,6 +1006,27 @@ fn browser_cache_max_unused_age_is_set_only_by_the_machines_own_layers(
     assert_eq!(outcome.err().map(|error| error.code()), refused);
 }
 
+/// `browser_cache.verify` has `Authority::Machine` so a project file, Recipe,
+/// or run cannot weaken or override the machine's verification policy (#2180).
+///
+/// Covers: setting:browser_cache.verify
+#[rstest]
+#[case::the_operator_policy(SettingsLayer::OperatorPolicy, None)]
+#[case::user_configuration(SettingsLayer::UserConfiguration, None)]
+#[case::project_configuration(SettingsLayer::ProjectConfiguration, Some("setting_not_applicable"))]
+#[case::the_recipe(SettingsLayer::Recipe, Some("setting_not_applicable"))]
+#[case::the_run(SettingsLayer::Run, Some("setting_not_applicable"))]
+fn browser_cache_verify_is_set_only_by_the_machines_own_layers(
+    #[case] layer: SettingsLayer,
+    #[case] refused: Option<&str>,
+) {
+    let layers = only(layer, "browser_cache.verify", &json!("every_launch"));
+
+    let outcome = resolve(&layers, Product::Foxhound, Product::Foxhound);
+
+    assert_eq!(outcome.err().map(|error| error.code()), refused);
+}
+
 /// `usage.thresholds` is set only in user configuration or an Operator policy
 /// so a program or Recipe cannot suppress a user's Limit threshold
 /// Notifications (ADR 0041).

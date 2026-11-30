@@ -16,18 +16,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_cdp::SessionId as TargetSession;
 use goodfetch_cdp::generated::{browser, runtime, target};
-use tokio::sync::watch;
 
 use super::{Browser, PageDriver, prepare};
 use crate::cdp::TargetId;
 use crate::errors::Call;
-use crate::page_value::PageValue;
 
 /// The target type of a page.
 pub(super) const PAGE: &str = "page";
@@ -248,27 +245,20 @@ impl PageDriver {
             crate::emulation::SessionEmulation::borrowed()
         };
         prepare(&browser, &session, &emulation).await?;
-        Ok(Self {
-            page_reader: super::PageReader::new(&browser.connection, &session),
+        Ok(Self::new(
             browser,
             session,
-            egress: super::SessionEgress::default(),
+            super::SessionEgress::default(),
             context,
-            frame: popup,
-            started: Arc::new(watch::Sender::new(0)),
-            navigating: Arc::new(watch::Sender::new(0)),
-            other_code: Arc::new(watch::Sender::new(0)),
-            spent: Duration::ZERO,
-            value: super::RequestValue::new(PageValue::empty()),
-            waits: None,
-            reader: None,
-        })
+            popup,
+        ))
     }
 
     /// This driver with its Session's `egress`, whose challenges it
     /// answers.
-    pub(crate) fn for_session(self, egress: super::SessionEgress) -> Self {
-        Self { egress, ..self }
+    pub(crate) fn for_session(mut self, egress: super::SessionEgress) -> Self {
+        Arc::make_mut(&mut self.shared).egress = egress;
+        self
     }
 }
 

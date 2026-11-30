@@ -89,8 +89,13 @@ const BLOCK_RESOURCES: &str = "block_resources";
 /// is matched or answered with a stand-in.
 const FILTER_LISTS_OFF: &str = "filter_lists_off";
 
-fn cells() -> [Cell; 11] {
-    [
+/// The clean relayed pool cell: every Filter list and `browser.block_resources`
+/// off on a launched pool browser whose egress relay enforces egress, so
+/// clean pages skip `Fetch.enable` and pause nothing (#1895).
+const CLEAN_POOL: &str = "clean_pool";
+
+fn cells() -> Vec<Cell> {
+    let mut cells = vec![
         // The cell with a viewer: a person watches its Session through a
         // Live view channel (C6).
         Cell {
@@ -190,6 +195,13 @@ fn cells() -> [Cell; 11] {
             removes: &[],
             counts_none_of: &[],
         },
+    ];
+    cells.extend(pool_cells());
+    cells
+}
+
+fn pool_cells() -> [Cell; 3] {
+    [
         // The same documents on pages of a browser pool (C7), as Foxhound's
         // crawl opens them for its handlers.
         Cell {
@@ -198,7 +210,31 @@ fn cells() -> [Cell; 11] {
             viewer: session::Viewer::Off,
             settings: json!({}),
             removes: &[],
-            counts_none_of: &[],
+            counts_none_of: &[Row::CacheDigests],
+        },
+        // A clean relayed pool Session: all Filter lists and
+        // `browser.block_resources` off, no route, placeholder, or gate, with
+        // the egress relay enforcing egress (#1895).
+        Cell {
+            name: CLEAN_POOL,
+            browsers: session::Browsers::Pool,
+            viewer: session::Viewer::Off,
+            settings: json!({
+                "filter_lists": {
+                    "ads": false, "trackers": false, "annoyances": false, "first_party_scripts": false,
+                },
+                "browser": { "block_resources": [] },
+            }),
+            removes: &[
+                Row::CdpSends,
+                Row::InterceptedMatches,
+                Row::InterceptedFetchMessages,
+            ],
+            counts_none_of: &[
+                Row::InterceptedMatches,
+                Row::InterceptedCompilations,
+                Row::InterceptedFetchMessages,
+            ],
         },
         // The pool's pages again, of an `identified` Session: its key was
         // resolved as it opened, so each request it signs is held to C5's
@@ -245,6 +281,7 @@ fn bypass(bypass: &str, home: &Path, work: &CountedWork) -> session::Plant {
 /// What one cell counted.
 struct Counted {
     name: &'static str,
+    browsers: session::Browsers,
     viewer: session::Viewer,
     session: session::Counted,
     removes: &'static [Row],
@@ -276,6 +313,7 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
     };
     Counted {
         name: cell.name,
+        browsers: cell.browsers,
         viewer: cell.viewer,
         session: session::counted(
             (cell.browsers, armed, cell.viewer),
@@ -290,8 +328,10 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
 }
 
 /// The units the browser and the program counted of `session`, by name.
-fn units(session: &session::Counted, cell_name: &str) -> Map<String, Value> {
-    let no_listener_pages = if cell_name == ROUTED {
+fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
+    let is_clean_pool = name == CLEAN_POOL;
+    let is_defaults = name == "default" || name == "pool";
+    let no_listener_pages = if name == ROUTED {
         0
     } else {
         session.pages_opened
@@ -306,7 +346,16 @@ fn units(session: &session::Counted, cell_name: &str) -> Map<String, Value> {
         ("pages_opened".to_owned(), json!(session.pages_opened)),
         ("no_listener_pages".to_owned(), json!(no_listener_pages)),
         ("sessions_opened".to_owned(), json!(session.sessions_opened)),
+        ("launches".to_owned(), json!(session.launches)),
         ("requests".to_owned(), json!(session.requests)),
+        (
+            "no_rule_requests".to_owned(),
+            json!(if is_clean_pool { session.requests } else { 0 }),
+        ),
+        (
+            "default_requests".to_owned(),
+            json!(if is_defaults { session.requests } else { 0 }),
+        ),
         ("pauses".to_owned(), json!(session.paused)),
         ("refusals".to_owned(), json!(session.refused)),
         ("checks".to_owned(), json!(session.checks)),
@@ -366,6 +415,21 @@ fn fields_read(cell: &Counted, planted: Option<&str>) {
 /// request only in the `identified` cell.
 fn requests_sent(cell: &Counted, default_refused: u64) {
     let session = &cell.session;
+    if cell.name == CLEAN_POOL {
+        assert!(
+            session.requests > 0
+                && session.paused == 0
+                && session.refused == 0
+                && session.fulfilled == 0,
+            "the cell {} sent {} requests with {} pauses, {} refusals, {} fulfilled",
+            cell.name,
+            session.requests,
+            session.paused,
+            session.refused,
+            session.fulfilled
+        );
+        return;
+    }
     assert!(
         session.requests > 0 && session.refused > 0,
         "the cell {} paused {} requests and refused {}",
@@ -420,18 +484,25 @@ fn encodings_read(name: &str, session: &session::Counted) {
 
 /// Isolated-world `page.evaluate` calls create one isolated world per
 /// document, install the walker once per context, and never resend `walk.js`
-/// on subsequent handle calls (C2-4, #3238).
+/// on subsequent handle calls (C2-4, #3238). Likewise, the guard bundle is
+/// evaluated once per document via `Runtime.evaluate` and invoked by handle
+/// on every wait check and action without resending `check.js`, `disarm.js`,
+/// or `set_value.js` (C3, #1893).
 fn isolated_evaluated(name: &str, session: &session::Counted) {
     assert!(
         session.isolated_evaluates > session.documents
             && session.isolated_world_creations == session.documents
             && session.walker_installs == session.documents
-            && session.walker_source_sends == session.walker_installs,
-        "the cell {name} ran {} isolated evaluates with {} world creations, {} walker installs and {} walker source sends over {} documents",
+            && session.walker_source_sends == session.walker_installs
+            && session.guard_installs == session.documents
+            && session.guard_source_sends == session.guard_installs,
+        "the cell {name} ran {} isolated evaluates with {} world creations, {} walker installs, {} walker source sends, {} guard installs and {} guard source sends over {} documents",
         session.isolated_evaluates,
         session.isolated_world_creations,
         session.walker_installs,
         session.walker_source_sends,
+        session.guard_installs,
+        session.guard_source_sends,
         session.documents
     );
 }
@@ -498,79 +569,106 @@ fn main() {
             .collect()
     });
     let default = &counted[0].session;
+    let pool = &counted
+        .iter()
+        .find(|cell| cell.name == "pool")
+        .map_or(default, |cell| &cell.session);
     for cell in &counted {
-        let session = &cell.session;
+        let baseline = if cell.browsers == session::Browsers::Pool {
+            pool
+        } else {
+            default
+        };
+        check_and_print_cell(cell, baseline, planted);
+    }
+}
+
+fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Option<&str>) {
+    let session = &cell.session;
+    assert!(
+        session.commands > 0,
+        "the cell {} sent no command",
+        cell.name
+    );
+    assert!(
+        session.reads > 0 && session.documents > 0,
+        "the cell {} read no document",
+        cell.name
+    );
+    assert!(
+        session.read_commands >= session.reads,
+        "the cell {} read without a command",
+        cell.name
+    );
+    isolated_evaluated(cell.name, session);
+    assert!(
+        session.serializations > 0 && session.serialization_commands >= session.serializations,
+        "the cell {} serialized {} pages with {} commands",
+        cell.name,
+        session.serializations,
+        session.serialization_commands
+    );
+    fields_read(cell, planted);
+    assert!(
+        session.pages_opened > 0,
+        "the cell {} opened no page",
+        cell.name
+    );
+    requests_sent(cell, baseline.refused);
+    assert!(
+        session.navigations > 0,
+        "the cell {} navigated nowhere",
+        cell.name
+    );
+    encodings_read(cell.name, session);
+    page_events_counted(cell, planted);
+    assert_eq!(
+        session.frames > 0,
+        cell.viewer == session::Viewer::On,
+        "the cell {} sent its viewer {} frames",
+        cell.name,
+        session.frames
+    );
+    for row in cell.removes {
         assert!(
-            session.commands > 0,
-            "the cell {} sent no command",
-            cell.name
-        );
-        assert!(
-            session.reads > 0 && session.documents > 0,
-            "the cell {} read no document",
-            cell.name
-        );
-        assert!(
-            session.read_commands >= session.reads,
-            "the cell {} read without a command",
-            cell.name
-        );
-        isolated_evaluated(cell.name, session);
-        assert!(
-            session.serializations > 0 && session.serialization_commands >= session.serializations,
-            "the cell {} serialized {} pages with {} commands",
+            session.count(*row) < baseline.count(*row),
+            "the cell {} leaves {} as it is ({} vs baseline {})",
             cell.name,
-            session.serializations,
-            session.serialization_commands
-        );
-        fields_read(cell, planted);
-        assert!(
-            session.pages_opened > 0,
-            "the cell {} opened no page",
-            cell.name
-        );
-        requests_sent(cell, default.refused);
-        assert!(
-            session.navigations > 0,
-            "the cell {} navigated nowhere",
-            cell.name
-        );
-        encodings_read(cell.name, session);
-        page_events_counted(cell, planted);
-        assert_eq!(
-            session.frames > 0,
-            cell.viewer == session::Viewer::On,
-            "the cell {} sent its viewer {} frames",
-            cell.name,
-            session.frames
-        );
-        for row in cell.removes {
-            assert!(
-                session.count(*row) < default.count(*row),
-                "the cell {} leaves {} as it is",
-                cell.name,
-                row.name()
-            );
-        }
-        // A planted row is counted in every cell, by its plant.
-        for row in cell
-            .counts_none_of
-            .iter()
-            .filter(|row| Some(row.name()) != planted)
-        {
-            assert_eq!(
-                session.work.read(*row),
-                0,
-                "the cell {} counts {}",
-                cell.name,
-                row.name()
-            );
-        }
-        let counts = cell_counts(cell);
-        let units = units(session, cell.name);
-        println!(
-            "{}",
-            json!({ "cell": cell.name, "units": units, "counts": counts })
+            row.name(),
+            session.count(*row),
+            baseline.count(*row),
         );
     }
+    // A planted row is counted in every cell, by its plant.
+    for row in cell
+        .counts_none_of
+        .iter()
+        .filter(|row| Some(row.name()) != planted)
+    {
+        assert_eq!(
+            session.work.read(*row),
+            0,
+            "the cell {} counts {}",
+            cell.name,
+            row.name()
+        );
+    }
+    let mut counts = cell_counts(cell);
+    // `C5.fetch_messages_no_rule` applies to the clean relayed cell alone;
+    // `C5.pauses_at_defaults` applies to the default-settings cells alone
+    // (#1895). A planted run still reports the planted count in every cell.
+    if cell.name != CLEAN_POOL && planted != Some(Row::InterceptedFetchMessages.name()) {
+        counts.insert(Row::InterceptedFetchMessages.name().to_owned(), json!(0));
+    }
+    if cell.name != "default"
+        && cell.name != "pool"
+        && planted != Some(Row::InterceptedPausesAtDefaults.name())
+    {
+        counts.insert(Row::InterceptedPausesAtDefaults.name().to_owned(), json!(0));
+    }
+    let units = units(cell.name, session);
+    println!(
+        "{}",
+        json!({ "cell": cell.name, "units": units, "counts": counts })
+    );
 }

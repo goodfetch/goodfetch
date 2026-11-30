@@ -156,7 +156,7 @@ pub(crate) use self::masking::{Emulated, Geolocation, ScreenSize, UserAgentOverr
 pub(crate) use self::navigation::Going;
 pub(crate) use self::paused::{
     AuthAnswer, AuthChallenge, InterceptionEvent, InterceptionEvents, LoadingFailed, NetworkId,
-    NotTaken, PausedRequest,
+    NotTaken, PausedRequest, RedirectHop,
 };
 pub(crate) use self::reads::SerializedDocument;
 pub(crate) use self::requests::{ContinueRequest, Fulfill, Header, PausedId, RequestHeaders};

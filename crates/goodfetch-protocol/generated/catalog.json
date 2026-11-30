@@ -3798,6 +3798,7 @@
             "block_classifications",
             "builds",
             "cache_body_writes",
+            "cache_digests",
             "cache_file_opens",
             "cache_lookups",
             "calls",
@@ -3851,6 +3852,7 @@
             "page_tasks",
             "page_waits",
             "parses",
+            "pauses_at_defaults",
             "pending_orphans",
             "plugin_answer_parses",
             "plugin_serializations",
@@ -3863,6 +3865,7 @@
             "read_commands",
             "readability_runs",
             "reads",
+            "relay_auth_pages",
             "robots_parses",
             "robots_reads",
             "round_trips",
@@ -9523,6 +9526,30 @@
       ],
       "value": {
         "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
+      "default": "changed",
+      "deprecated": null,
+      "description": "When a launch digests a held build's files in the Browser cache: `changed` by default, which walks the build's files and digests again only when a file's size, modification time, change time or identity differs from the last verified digest, a file was added or removed, or the digest record is missing or unreadable; `every_launch` digests every file at every launch. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "browser_cache.verify",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "enum": [
+          "changed",
+          "every_launch"
+        ]
       },
       "weakening": null,
       "weakens": false

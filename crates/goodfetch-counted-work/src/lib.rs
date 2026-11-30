@@ -491,6 +491,9 @@ rows! {
     /// `C7.relay_auth_pages`: a hidden page opened once per Session to answer
     /// its egress relay's 407 challenge so clean pages pause nothing (#1895).
     RelayAuthPages => "C7.relay_auth_pages", "page_opening", "relay_auth_pages";
+    /// `C7.cache_digests`: a full content digest of a held build's files in
+    /// the Browser cache at a browser launch (#2180).
+    CacheDigests => "C7.cache_digests", "page_opening", "cache_digests";
     /// `C5.fetch_messages_no_rule`: a message of CDP's `Fetch` domain, a
     /// command sent or an event read, for a page's requests.
     InterceptedFetchMessages => "C5.fetch_messages_no_rule", "intercepted_request", "fetch_messages_no_rule";

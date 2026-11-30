@@ -35,15 +35,17 @@ use crate::sync::Mutex;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{
-    BrowserCache, BuildPlatform, CacheLocation, HeldArtifact, PinnedArtifact, Platform,
+    BrowserCache, BuildPlatform, CacheLocation, CacheMode, HeldArtifact, PinnedArtifact, Platform,
+    VerifyMode,
 };
 use goodfetch_engine::children::Children;
 use goodfetch_engine::executables;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::pinned_download::Fetching;
 use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::tls::ExceptionUsed;
-use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, PinnedBy};
+use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, PinnedBy, READ_ONLY};
 use goodfetch_protocol::foxhound::crawl::CrawlRequest;
 use goodfetch_protocol::page::{NAVIGATION_FAILED, NavigationFailedDetails, SessionId};
 use goodfetch_protocol::run::RunId;
@@ -311,13 +313,18 @@ impl LightBrowser {
                         &serde_json::json!({}),
                     )
                 })?;
+                let settings = run.settings().map(RunSettings::resolved);
+                let read_only = settings.is_some_and(|resolved| resolved.get(&READ_ONLY));
                 let cache = BrowserCache::new(
                     &CacheLocation::new(
                         home.root(),
                         home.browsers_path().map(std::path::Path::to_path_buf),
                     ),
                     run.owner().blocking_threads(),
-                );
+                )
+                .in_mode(CacheMode::of(read_only))
+                .with_verify(VerifyMode::from_settings(settings))
+                .with_work(run.metrics().counted_work().clone());
                 let fetching = match run.settings() {
                     Some(settings) => {
                         Fetching::of(settings.resolved(), run.clock(), run.owner()).await

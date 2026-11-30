@@ -624,6 +624,7 @@ fn an_identified_session_signs_each_request_with_one_answer_and_nothing_compiled
 #[case::fetch_messages(Row::InterceptedFetchMessages)]
 #[case::pauses_at_defaults(Row::InterceptedPausesAtDefaults)]
 #[case::relay_auth_pages(Row::RelayAuthPages)]
+#[case::cache_digests(Row::CacheDigests)]
 #[case::spawns(Row::InterceptedSpawns)]
 #[case::file_opens(Row::InterceptedFileOpens)]
 #[case::matches(Row::InterceptedMatches)]
@@ -782,6 +783,37 @@ fn a_session_makes_its_browser_context_once(#[case] browsers: Browsers, #[case] 
         (sessions_opened, work.read(Row::ContextsCreated)),
         (1, made)
     );
+}
+
+/// A pool browser launch with a matching digest record skips content digesting
+/// (`C7.cache_digests == 0`), and `browser_cache.verify = "every_launch"` in
+/// user configuration digests once per launch (`C7.cache_digests == 1`)
+/// (#2180).
+///
+/// Covers: setting:browser_cache.verify
+#[test]
+fn pool_launch_counts_zero_cache_digests_with_matching_record_and_one_under_every_launch() {
+    let Counted { launches, work, .. } = run_in(Browsers::Pool, Map::new(), None);
+    assert_eq!((launches, work.read(Row::CacheDigests)), (1, 0));
+
+    // With `browser_cache.verify = "every_launch"` in user configuration, the
+    // pool launch digests the seeded fixture build once.
+    let home = tempfile::tempdir().expect("invariant: temp folder");
+    let config_dir = home.path().join("0.0");
+    std::fs::create_dir_all(&config_dir).expect("invariant: config dir");
+    std::fs::write(
+        config_dir.join("configuration.toml"),
+        "version = \"0.1\"\n\n[settings]\nbrowser_cache.verify = \"every_launch\"\n",
+    )
+    .expect("invariant: config file");
+    let Counted { launches, work, .. } = session::counted(
+        (Browsers::Pool, Armed::Nothing, Viewer::Off),
+        home.path(),
+        Metrics::none(),
+        Map::new(),
+        None,
+    );
+    assert_eq!((launches, work.read(Row::CacheDigests)), (1, 1));
 }
 
 /// A plant adds one browser context per command the browser reads.

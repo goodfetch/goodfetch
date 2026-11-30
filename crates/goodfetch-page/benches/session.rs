@@ -78,6 +78,7 @@ use std::time::Duration;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_engine::browser_cache::{BrowserCache, CacheLocation, PinnedArtifact};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, LiveViewAt, Succession};
 use goodfetch_engine::entropy::Entropy;
@@ -85,7 +86,7 @@ use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::ops::Ops;
 use goodfetch_engine::run_state::RunStateOptions;
-use goodfetch_engine::tasks::BlockingPolicy;
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::transport::{self, DaemonListener, InMemoryDialer, Network};
 use goodfetch_engine::{
     CallContext, CallError, Channel, Composition, Contribution, Dependencies, Engine, Handler,
@@ -96,6 +97,7 @@ use goodfetch_page::page_value::{
     BrowserPages, HandlerPages, HeldPlace, Observer, OwnFetch, PageValue, PooledSession,
 };
 use goodfetch_page::{Launcher, Party};
+use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind};
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
     schema_of,
@@ -387,6 +389,8 @@ pub(crate) struct Counted {
     pub(crate) pages_opened: u64,
     /// The Sessions the program opened its pages in, each once.
     pub(crate) sessions_opened: u64,
+    /// The browser launches the pool started, each once (0 on Borrowed cells).
+    pub(crate) launches: u64,
     /// The requests the browser paused, each once.
     pub(crate) requests: u64,
     /// The browser's `Fetch.requestPaused` events: a request's, and a
@@ -1319,6 +1323,8 @@ struct Heard {
     units: Arc<Units>,
     /// The pages it opened, each once.
     pages: Arc<AtomicU64>,
+    /// The pool browsers launched, each once.
+    launches: Arc<AtomicU64>,
     /// The navigations it was asked for, each once.
     navigations: Arc<AtomicU64>,
     /// Each call of the guard's check, by its command's ID.
@@ -2401,7 +2407,18 @@ fn alive_tasks() -> usize {
 /// The Collie engine the scenario drives, counting on `metrics`, its pages
 /// judged by [`ReadsMarkers`], its Runs' browsers started by `launcher`, and
 /// the program's operations on the pool's pages beside its own.
+#[cfg(test)]
 pub(crate) fn engine(metrics: Metrics, launcher: Launcher) -> Engine {
+    engine_with_pins(metrics, launcher, Vec::new())
+}
+
+/// Like [`engine`], pinning `pins` in the Browser cache so a scripted pool
+/// launch exercises [`BrowserCache::prepare`] against a held build (#2180).
+pub(crate) fn engine_with_pins(
+    metrics: Metrics,
+    launcher: Launcher,
+    pins: Vec<PinnedArtifact>,
+) -> Engine {
     let identity = Identity {
         product: Product::Collie,
         product_version: ProductVersion::parse("0.0.0").expect("invariant: a literal version"),
@@ -2411,7 +2428,7 @@ pub(crate) fn engine(metrics: Metrics, launcher: Launcher) -> Engine {
     let composition = Composition::default()
         .with(goodfetch_engine::contribution())
         .with(goodfetch_page::contribution_with(
-            (Vec::new(), launcher),
+            (pins, launcher),
             pages.clone(),
             Arc::new(ReadsMarkers),
         ))
@@ -2419,6 +2436,38 @@ pub(crate) fn engine(metrics: Metrics, launcher: Launcher) -> Engine {
     Engine::new(identity, &composition)
         .expect("invariant: one handler each")
         .with_metrics(metrics)
+}
+
+/// Installs a tiny fixture browser build into `home`'s Browser cache with its
+/// matching digest record so B2's pool cells launch through
+/// [`BrowserCache::prepare`] with zero content digests (`C7.cache_digests`,
+/// #2180).
+pub(crate) fn seed_browser_cache(home: &Path) -> PinnedArtifact {
+    let cache = BrowserCache::new(
+        &CacheLocation::new(home, None),
+        TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+    );
+    let (digest, held) = cache
+        .keep(
+            ArtifactKind::Browser,
+            "b2-scripted",
+            &[("chrome".to_owned(), b"#!/bin/sh\n".to_vec())],
+            jiff::Timestamp::UNIX_EPOCH,
+        )
+        .expect("invariant: the fixture build installs into the temp cache");
+    drop(held);
+    PinnedArtifact {
+        id: ArtifactId {
+            kind: ArtifactKind::Browser,
+            name: "b2-scripted".to_owned(),
+            build: digest.hex(),
+        },
+        platform: None,
+        url: "https://builds.goodfetch.test/b2-scripted.zip".to_owned(),
+        archive_digest: None,
+        digest,
+        application_settings: BTreeMap::new(),
+    }
 }
 
 /// An in-memory listener at `path` the engine serves at as a Daemon, and
@@ -2466,9 +2515,15 @@ pub(crate) fn counted(
         json!({ "resolve": { STAND_IN_HOST: ["192.0.2.1"] } }),
     );
     let work = metrics.counted_work().clone();
-    // The pool reads its scripted browser's memory from this process's.
+    // The pool reads its scripted browser's memory from this process's and
+    // checks its seeded fixture build in the Browser cache (#2180).
     let (launcher, started) = Launcher::scripted(Some(std::process::id()));
-    let engine = engine(metrics, launcher);
+    let pins = if browsers == Browsers::Pool {
+        vec![seed_browser_cache(home)]
+    } else {
+        Vec::new()
+    };
+    let engine = engine_with_pins(metrics, launcher, pins);
     let heard = Heard::default();
     let (mut during_reads, mut by_fields) = (BTreeMap::new(), ByFields::new());
     let runtime = goodfetch_runtime::current_thread()
@@ -2547,6 +2602,7 @@ pub(crate) fn counted(
         field_rows: by_fields.into_iter().map(|(c, (r, _))| (c, r)).collect(),
         pages_opened: heard.pages.load(Ordering::Relaxed),
         sessions_opened,
+        launches: heard.launches.load(Ordering::Relaxed),
         requests,
         paused,
         refused,
@@ -2829,7 +2885,10 @@ async fn launched_ends(
     loop {
         tokio::select! {
             pipe = launched.next() => match pipe {
-                Some(pipe) => browsers.push(browser(Wire::pipe(pipe), heard.clone(), plant.clone())),
+                Some(pipe) => {
+                    heard.launches.fetch_add(1, Ordering::Relaxed);
+                    browsers.push(browser(Wire::pipe(pipe), heard.clone(), plant.clone()));
+                }
                 None => break,
             },
             Some(()) = browsers.next(), if !browsers.is_empty() => {}

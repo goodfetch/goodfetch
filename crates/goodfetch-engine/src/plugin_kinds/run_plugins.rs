@@ -46,7 +46,7 @@ use super::hook::{ProcessHook, hook_failed};
 use super::notification::{ProcessNotificationChannel, unavailable as notification_unavailable};
 use super::secret::ProcessSecretProvider;
 use crate::audit::{AuditLog, Origin as AuditOrigin};
-use crate::browser_cache::{BrowserCache, CacheLocation, HeldArtifact};
+use crate::browser_cache::{BrowserCache, CacheLocation, HeldArtifact, VerifyMode};
 use crate::call_error::CallError;
 use crate::client::Client;
 use crate::clock::Clock;
@@ -1364,7 +1364,8 @@ impl RunPlugins {
         if let Some(helper) = self.sandbox_helper_for(probe, network_level).await {
             return Ok((helper, true));
         }
-        let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads());
+        let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads())
+            .with_verify(VerifyMode::from_settings(Some(resolved)));
         let fetching = if self.shim.needs_cache() {
             Some(Fetching::of(resolved, self.clock, &self.owner).await)
         } else {
@@ -1785,7 +1786,8 @@ impl RunPlugins {
             .effective(&EGRESS_OFFLINE)
             .filter(|effective| effective.value == Value::Bool(true))
             .map(|effective| effective.layer);
-        let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads());
+        let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads())
+            .with_verify(VerifyMode::from_settings(Some(resolved)));
         let catalog = RuntimeCatalog::built_in();
         let resolved_rt = plugin_runtime::resolve_for_start(
             runtime,

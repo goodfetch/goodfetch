@@ -354,6 +354,12 @@ fn config_explain_naming_a_run_fails_on_anything_but_a_live_run_alone(
     "browser_cache.max_unused_age",
     json!(1_000)
 )]
+/// Covers: setting:browser_cache.verify
+#[case::browser_cache_verify(
+    json!({ "browser_cache": { "verify": "every_launch" } }),
+    "browser_cache.verify",
+    json!("every_launch")
+)]
 /// Covers: setting:governor.huge_pages
 #[case::huge_pages(json!({ "governor": { "huge_pages": true } }), "governor.huge_pages", json!(true))]
 /// Covers: setting:governor.worker_threads

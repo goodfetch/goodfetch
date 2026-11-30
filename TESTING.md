@@ -229,6 +229,7 @@ The rows of counted work, and those read under Valgrind, promoted from the Measu
 | `C7.contexts_created` | browser contexts created per Session opened in the browser pool (ADR 0143); a Borrowed browser's Session makes none | ≤ 1 | 1 | B2 | must not grow | `just counts` | implementer done, merge gate |
 | `C7.page_tasks` | tasks and actors a page's opening starts itself per page opened, its Page's owner among them (ADR 0146); those they start in turn are theirs; its figure follows the settings (9 with the Filter lists off, 8 with Consent handling off) | no cap (ratchet) | 11 | B2 | must not grow | `just counts` | implementer done, merge gate |
 | `C7.relay_auth_pages` | relay-authentication priming pages opened per Session opened (1 when a clean relayed Session skips `Fetch.enable`, 0 elsewhere; #1895) | ≤ 1 | 1 | B2 | must not grow | `just counts` | implementer done, merge gate |
+| `C7.cache_digests` | Browser cache full content digests per browser launch (0 with a matching digest record under `browser_cache.verify: changed`; #2180) | 0 | 0 | B2 | must not grow | `just counts` | implementer done, merge gate |
 | `E1.deep_copies` | deep copies per incoming message | 0 | 0 | B3 | must not grow | `just counts` | implementer done, merge gate |
 | `E1.encodes` | encodes per answer or event | 1 | 1 | B3 | must not grow | `just counts` | implementer done, merge gate |
 | `E1.decodes` | decodes of its params per request, straight into typed params | 1 | 1 | B3 | must not grow | `just counts` | implementer done, merge gate |

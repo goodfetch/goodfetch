@@ -203,7 +203,7 @@ fn cells() -> [Cell; 12] {
             viewer: session::Viewer::Off,
             settings: json!({}),
             removes: &[],
-            counts_none_of: &[],
+            counts_none_of: &[Row::CacheDigests],
         },
         // A clean relayed pool Session: all Filter lists and
         // `browser.block_resources` off, no route, placeholder, or gate, with
@@ -331,6 +331,7 @@ fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
         ("field_reads".to_owned(), json!(session.field_reads)),
         ("pages_opened".to_owned(), json!(session.pages_opened)),
         ("sessions_opened".to_owned(), json!(session.sessions_opened)),
+        ("launches".to_owned(), json!(session.launches)),
         ("requests".to_owned(), json!(session.requests)),
         (
             "no_rule_requests".to_owned(),

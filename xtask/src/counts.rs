@@ -217,7 +217,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-const ROWS: [Row; 155] = [
+const ROWS: [Row; 156] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -611,6 +611,15 @@ const ROWS: [Row; 155] = [
         name: "C7.relay_auth_pages",
         family: "B2",
         unit: "sessions_opened",
+        happens: false,
+        valgrind: None,
+    },
+    // Full content digests of a held build's files in the Browser cache per
+    // browser launch (#2180): 0 on B2's pool cell with a matching record.
+    Row {
+        name: "C7.cache_digests",
+        family: "B2",
+        unit: "launches",
         happens: false,
         valgrind: None,
     },

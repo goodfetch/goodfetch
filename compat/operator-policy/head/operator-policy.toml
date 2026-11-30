@@ -497,6 +497,11 @@ engine_panicked = true
 [settings.crawl.handler]
 concurrency = 4
 
+[settings.crawl.browser]
+page_reuse = true
+spare_page = "live"
+spare_page_idle = 30000
+
 [settings.crawl.scope]
 strategy = "same_hostname"
 include = ["example"]
@@ -1118,6 +1123,11 @@ engine_panicked = true
 [lock.crawl.handler]
 concurrency = 4
 
+[lock.crawl.browser]
+page_reuse = true
+spare_page = "live"
+spare_page_idle = 30000
+
 [lock.crawl.scope]
 strategy = "same_hostname"
 include = ["example"]
@@ -1424,6 +1434,9 @@ max = 4
 
 [cap.crawl.handler]
 concurrency = 4
+
+[cap.crawl.browser]
+spare_page_idle = 30000
 
 [cap.crawl.payload]
 max_size = 4

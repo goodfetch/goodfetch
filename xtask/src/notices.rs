@@ -236,6 +236,29 @@ fn subject(entry: &Entry) -> String {
     format!("{} {}@{}", entry.ecosystem, entry.name, entry.version)
 }
 
+/// Discovers competitor directories under `competitors_dir` that declare a
+/// `competitor.toml` and ship a `pnpm-lock.yaml` or `uv.lock` side lockfile.
+fn discover_competitor_sides(competitors_dir: &Path) -> Result<Vec<PathBuf>> {
+    if !competitors_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut sides = Vec::new();
+    for entry in std::fs::read_dir(competitors_dir)
+        .with_context(|| format!("reading {}", competitors_dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("reading {}", competitors_dir.display()))?;
+        let dir = entry.path();
+        if dir.is_dir()
+            && dir.join("competitor.toml").is_file()
+            && (dir.join("pnpm-lock.yaml").is_file() || dir.join("uv.lock").is_file())
+        {
+            sides.push(dir);
+        }
+    }
+    sides.sort();
+    Ok(sides)
+}
+
 /// `xtask notices`'s arguments.
 #[derive(clap::Args)]
 pub(crate) struct Arguments {
@@ -247,19 +270,27 @@ pub(crate) struct Arguments {
     #[arg(long)]
     out: Option<PathBuf>,
     /// Checks only this folder's npm and Python packages, from its own
-    /// lockfiles and install, instead of the workspace's: a side of `just
-    /// compare` (Crawlee's, Scrapy's), no workspace member.
+    /// lockfiles and install, instead of the workspace's: an external
+    /// competitor adapter directory outside the workspace.
     #[arg(long, conflicts_with_all = ["inputs", "out"])]
     side: Vec<PathBuf>,
+    /// Declaratively discovers external competitor sides from a registry
+    /// directory (e.g. `goodfetch-bench/competitors`) containing
+    /// `competitor.toml` manifests with npm/Python lockfiles.
+    #[arg(long, conflicts_with_all = ["inputs", "out"])]
+    competitors_dir: Option<PathBuf>,
 }
 
 pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
-    if !arguments.side.is_empty() {
-        let sides: Vec<PathBuf> = arguments
-            .side
-            .iter()
-            .map(|path| environment.path(path))
-            .collect();
+    let mut sides: Vec<PathBuf> = arguments
+        .side
+        .iter()
+        .map(|path| environment.path(path))
+        .collect();
+    if let Some(dir) = &arguments.competitors_dir {
+        sides.extend(discover_competitor_sides(&environment.path(dir))?);
+    }
+    if !sides.is_empty() {
         return Ok(crate::check::report(&check_sides(
             &environment.root,
             &sides,

@@ -138,6 +138,9 @@ pub struct TargetsSummary {
     /// Spider peak resident memory in bytes (`memory.peak`) across matched crawl cells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spider_peak_memory_bytes: Option<u64>,
+    /// Spider peak resident memory in bytes keyed by site page count (`100`, `1000`, `10000`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub spider_peak_bytes_by_pages: BTreeMap<u64, u64>,
     /// Foxhound peak resident memory in bytes (`memory.peak`) across matched crawl cells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foxhound_peak_memory_bytes: Option<u64>,

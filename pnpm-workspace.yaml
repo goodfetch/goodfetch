@@ -6,23 +6,9 @@ packages:
   - adapters/*/*/tests/lowest-version
   - integrations/*/*
   - evals
-  - bench
-  - bench/adapters/agent-browser
-  - bench/adapters/colly
-  - bench/adapters/crawlee-js
-  - bench/adapters/firecrawl
-  - bench/adapters/playwright
-  - bench/adapters/spider
-  - bench/adapters/stagehand
   - website
   - conformance/*
   - test-support/typescript
-  # The Collie scenario's sides of `just compare` (issue 2282): Collie's SDK and
-  # Playwright, the workspace's own packages, so it needs no lock of its own.
-  - xtask/compare-collie
-  # The handled scenario's Foxhound program (issue 2317), on Foxhound's own
-  # SDK.
-  - xtask/compare-foxhound
   # The library Foxhound's tests use (story 11-180), a package of its own so
   # that pnpm reads its peer dependency on the Collie client package.
   - sdks/typescript/foxhound/tests/libraries/*

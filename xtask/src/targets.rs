@@ -54,8 +54,8 @@ pub(crate) struct ReportArguments {
     /// `startup-<product>.json` exports and the scenarios' peaks, `peaks.jsonl`.
     #[arg(long)]
     measured: PathBuf,
-    /// The latest `just compare` report, its `report.json`.
-    #[arg(long, default_value = "target/compare/report.json")]
+    /// The latest `goodfetch-bench compare` report JSON.
+    #[arg(long, default_value = "target/bench/compare-report.json")]
     spider: PathBuf,
     /// The optimization pass's write-ups, keyed by target and Product.
     #[arg(long, default_value = GAPS_FILE)]

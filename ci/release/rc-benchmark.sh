@@ -65,8 +65,14 @@ set +e
 if [[ -n "$BENCH_CLI_BIN" ]]; then
   "$BENCH_CLI_BIN" release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
   gate_status=$?
+elif [[ -x "${repo_root}/target/release/goodfetch-bench" ]]; then
+  "${repo_root}/target/release/goodfetch-bench" release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
+  gate_status=$?
+elif [[ -x "${repo_root}/target/debug/goodfetch-bench" ]]; then
+  "${repo_root}/target/debug/goodfetch-bench" release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
+  gate_status=$?
 else
-  node "${repo_root}/bench/src/cli.ts" release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
+  cargo run --quiet --manifest-path "${repo_root}/Cargo.toml" -p goodfetch-bench --bin goodfetch-bench -- release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
   gate_status=$?
 fi
 set -e
@@ -115,7 +121,7 @@ else
   printf '{"files":[]}\n' >"${out_dir}/raw-digests.json"
 fi
 
-# Render summary.md using `bench/src/release-gate.ts`'s exact `ReleaseGateDecision`
+# Render summary.md using `goodfetch-bench`'s exact `ReleaseGateDecision`
 # schema (`decision`, `blocking_reasons`, `behind_competitors`).
 decision=$(jq -r '.decision // "unknown"' "$gate_json")
 {

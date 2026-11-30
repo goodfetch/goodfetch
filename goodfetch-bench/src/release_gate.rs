@@ -50,16 +50,18 @@ pub enum ReleaseGateDecisionKind {
     InsufficientData,
     /// Correctness failure, oracle failure, regression beyond delta, or unpropagated invalidation (exit 1).
     Failed,
+    /// Release blocked by summary-row correctness or regression gate (`ci/release/rc-benchmark.sh`, exit 1).
+    Block,
 }
 
 impl ReleaseGateDecisionKind {
-    /// Exit code matching `ci/release/rc-benchmark.sh` (`0` pass, `75` `insufficient_data`, `1` failed).
+    /// Exit code matching `ci/release/rc-benchmark.sh` (`0` pass, `75` `insufficient_data`, `1` failed/block).
     #[must_use]
     pub const fn exit_code(self) -> u8 {
         match self {
             Self::Pass => 0,
             Self::InsufficientData => 75,
-            Self::Failed => 1,
+            Self::Failed | Self::Block => 1,
         }
     }
 }
@@ -210,6 +212,13 @@ pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> Release
             );
         }
     };
+
+    // Summary-row release-gate input format (`ci/release/rc-benchmark.sh` & ADR 0025).
+    if let Ok(raw_value) = serde_json::from_str::<serde_json::Value>(&raw)
+        && raw_value.get("candidate_rows").is_some()
+    {
+        return evaluate_summary_gate_value(&raw_value, &input_file, mode);
+    }
 
     let mut input: ReleaseGateInput = match serde_json::from_str(&raw) {
         Ok(parsed) => parsed,
@@ -603,5 +612,194 @@ fn fail_closed_insufficient(
         invalidated_cells: Vec::new(),
         views: Vec::new(),
         standings: Vec::new(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SummaryClaim {
+    family: String,
+    product: String,
+    primary_metric: String,
+    delta: f64,
+    #[serde(default)]
+    delta_approved_by_owner: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SummaryRow {
+    family: String,
+    product: String,
+    #[serde(default)]
+    is_competitor: bool,
+    #[serde(default = "default_true")]
+    gate_passed: bool,
+    #[serde(default)]
+    verified: u64,
+    #[serde(default)]
+    false_success: u64,
+    #[serde(default)]
+    failed: u64,
+    #[serde(default)]
+    primary_metric_value: Option<f64>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct SummaryHost {
+    #[serde(default)]
+    refused_by_host_gates: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SummaryGateInput {
+    #[serde(default)]
+    claims: Vec<SummaryClaim>,
+    candidate_rows: Vec<SummaryRow>,
+    #[serde(default)]
+    previous_release_rows: Vec<SummaryRow>,
+    #[serde(default)]
+    behind_competitors: Vec<BehindCompetitorRow>,
+    #[serde(default)]
+    host: Option<SummaryHost>,
+}
+
+fn evaluate_summary_gate_value(
+    raw: &serde_json::Value,
+    input_file: &Path,
+    mode: ReleaseGateMode,
+) -> ReleaseGateDecision {
+    let parsed: SummaryGateInput = match serde_json::from_value(raw.clone()) {
+        Ok(val) => val,
+        Err(err) => {
+            return ReleaseGateDecision {
+                schema_version: RELEASE_GATE_SCHEMA_VERSION.to_owned(),
+                decision: ReleaseGateDecisionKind::Block,
+                mode,
+                blocking_reasons: vec![BlockingReason {
+                    product: "all".to_owned(),
+                    family_or_capability: "schema".to_owned(),
+                    kind: "invalid_gate_input".to_owned(),
+                    message: format!("failed parsing `{}`: {err}", input_file.display()),
+                }],
+                behind_competitors: Vec::new(),
+                invalidated_cells: Vec::new(),
+                views: Vec::new(),
+                standings: Vec::new(),
+            };
+        }
+    };
+
+    if parsed
+        .host
+        .as_ref()
+        .is_some_and(|h| h.refused_by_host_gates)
+    {
+        return fail_closed_insufficient(
+            mode,
+            "host_gate_refused",
+            "host gates refused the benchmark run".to_owned(),
+        );
+    }
+
+    let first_party_rows: Vec<&SummaryRow> = parsed
+        .candidate_rows
+        .iter()
+        .filter(|r| !r.is_competitor)
+        .collect();
+    if first_party_rows.is_empty() {
+        return fail_closed_insufficient(
+            mode,
+            "empty_candidate_rows",
+            "candidate_rows holds no first-party rows; release-gate fails closed".to_owned(),
+        );
+    }
+
+    let mut blocking = Vec::new();
+    for row in &first_party_rows {
+        if row.false_success > 0 || row.failed > 0 || !row.gate_passed {
+            blocking.push(BlockingReason {
+                product: row.product.clone(),
+                family_or_capability: row.family.clone(),
+                kind: "correctness_failure".to_owned(),
+                message: format!(
+                    "row failed correctness gate (verified={}, false_success={}, failed={}, gate_passed={})",
+                    row.verified, row.false_success, row.failed, row.gate_passed
+                ),
+            });
+        } else if row.verified == 0 {
+            blocking.push(BlockingReason {
+                product: row.product.clone(),
+                family_or_capability: row.family.clone(),
+                kind: "zero_verified_attempts".to_owned(),
+                message: "row reported 0 verified attempts".to_owned(),
+            });
+        }
+    }
+
+    if mode == ReleaseGateMode::Release {
+        check_summary_regressions(&parsed, &first_party_rows, &mut blocking);
+    }
+
+    let decision = if blocking.is_empty() {
+        ReleaseGateDecisionKind::Pass
+    } else {
+        ReleaseGateDecisionKind::Block
+    };
+    ReleaseGateDecision {
+        schema_version: RELEASE_GATE_SCHEMA_VERSION.to_owned(),
+        decision,
+        mode,
+        blocking_reasons: blocking,
+        behind_competitors: parsed.behind_competitors,
+        invalidated_cells: Vec::new(),
+        views: Vec::new(),
+        standings: Vec::new(),
+    }
+}
+
+fn check_summary_regressions(
+    parsed: &SummaryGateInput,
+    first_party_rows: &[&SummaryRow],
+    blocking: &mut Vec<BlockingReason>,
+) {
+    for claim in &parsed.claims {
+        if !claim.delta_approved_by_owner {
+            continue;
+        }
+        let cand = first_party_rows
+            .iter()
+            .find(|r| r.product == claim.product && r.family == claim.family)
+            .and_then(|r| r.primary_metric_value);
+        let prev = parsed
+            .previous_release_rows
+            .iter()
+            .find(|r| !r.is_competitor && r.product == claim.product && r.family == claim.family)
+            .and_then(|r| r.primary_metric_value);
+        if let (Some(c), Some(p)) = (cand, prev)
+            && p > 0.0
+        {
+            let higher_is_better = claim.primary_metric.contains("per_second")
+                || claim.primary_metric.contains("throughput");
+            let regressed = if higher_is_better {
+                (p - c) / p > claim.delta
+            } else {
+                (c - p) / p > claim.delta
+            };
+            if regressed {
+                blocking.push(BlockingReason {
+                    product: claim.product.clone(),
+                    family_or_capability: claim.family.clone(),
+                    kind: "performance_regression".to_owned(),
+                    message: format!(
+                        "{} regressed from {p} to {c} beyond delta {:.1}%",
+                        claim.primary_metric,
+                        claim.delta * 100.0
+                    ),
+                });
+            }
+        }
     }
 }

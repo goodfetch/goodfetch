@@ -42,6 +42,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::locator::{self, LocatorRef};
 use crate::trace;
 
 /// The walker, a function expression the engine calls with the thunk of
@@ -49,8 +50,8 @@ use crate::trace;
 const WALK: &str = include_str!("page_functions/walk.js");
 
 /// The finder of a locator's matches, a function the engine calls with the
-/// selector and whether the page function takes one match, which answers
-/// the thunk the walker calls.
+/// selector, composed steps, whether the page function takes one match, and
+/// `resolveLocator`, which answers the thunk the walker calls.
 const TARGETS: &str = include_str!("page_functions/targets.js");
 
 /// A scroll collection's step, a function the engine calls with the
@@ -84,12 +85,14 @@ impl Prepared {
 }
 
 /// The one-time `Runtime.callFunctionOn` installer that builds and returns
-/// the walker helper object (`{ walk, targets, collect }`) in an isolated
-/// page-functions context so every subsequent call invokes it by handle.
+/// the walker helper object (`{ walk, targets, collect, resolveLocator }`) in
+/// an isolated page-functions context so every subsequent call invokes it by
+/// handle.
 pub(crate) fn walker_installer() -> &'static str {
     static INSTALLER: LazyLock<String> = LazyLock::new(|| {
+        let resolve = locator::RESOLVE_JS;
         format!(
-            "function() {{ return {{ walk: ({WALK}), targets: ({TARGETS}), collect: ({COLLECT}) }}; }}"
+            "function() {{ return {{ walk: ({WALK}), targets: ({TARGETS}), collect: ({COLLECT}), resolveLocator: ({resolve}) }}; }}"
         )
     });
     &INSTALLER
@@ -116,57 +119,81 @@ pub(crate) enum Matches {
     One,
 }
 
-/// Prepares `function` for a locator whose CSS selector is `selector`, with
-/// `arg`, in `world`: the locator's `matches` are found in the same world
-/// and handed to the function before its argument.
+/// Prepares `function` for `locator`, with `arg`, in `world`: the locator's
+/// `matches` are found in the same world and handed to the function before its
+/// argument.
+///
+/// # Errors
+///
+/// `invalid_params` when `locator` violates nesting, step-count, or regex-flag
+/// bounds; `pattern_unsupported` when a regex uses unsupported syntax.
 pub(crate) fn prepare_on_locator(
     function: &str,
     arg: Option<&Value>,
-    (selector, matches): (&str, Matches),
+    (locator, matches): (LocatorRef<'_>, Matches),
     world: World,
-) -> Prepared {
-    let selector = Value::String(selector.to_owned()).to_string();
+) -> Result<Prepared, CallError> {
+    locator::validate(locator)?;
+    let selector = Value::String(locator.selector.to_owned()).to_string();
+    let steps_json =
+        serde_json::to_string(locator.steps).expect("invariant: LocatorStep serializes to JSON");
+    let steps_literal = Value::String(steps_json).to_string();
     let one = matches == Matches::One;
-    match world {
-        World::Main => Prepared::Main(called(
-            function,
-            arg,
-            &format!("({TARGETS})({selector}, {one})"),
-        )),
+    Ok(match world {
+        World::Main => {
+            let resolve = locator::RESOLVE_JS;
+            Prepared::Main(called(
+                function,
+                arg,
+                &format!("({TARGETS})({selector}, JSON.parse({steps_literal}), {one}, {resolve})"),
+            ))
+        }
         World::Isolated => Prepared::Isolated(on_handle(
             function,
             arg,
-            &format!("this.targets({selector}, {one})"),
+            &format!(
+                "this.targets({selector}, JSON.parse({steps_literal}), {one}, this.resolveLocator)"
+            ),
             "undefined",
         )),
-    }
+    })
 }
 
-/// Prepares one step of a scroll collection whose locator's CSS selector is
-/// `selector` in `world`: the program's page function `function`, called
-/// with each match and `arg`, wrapped by `collect.js`, whose rows
-/// [`collected`] reads.
+/// Prepares one step of a scroll collection whose locator is `locator` in
+/// `world`: the program's page function `function`, called with each match and
+/// `arg`, wrapped by `collect.js`, whose rows [`collected`] reads.
+///
+/// # Errors
+///
+/// `invalid_params` when `locator` violates nesting, step-count, or regex-flag
+/// bounds; `pattern_unsupported` when a regex uses unsupported syntax.
 pub(crate) fn prepare_scroll_collect(
     function: &str,
     arg: Option<&Value>,
-    selector: &str,
+    locator: LocatorRef<'_>,
     world: World,
-) -> Prepared {
+) -> Result<Prepared, CallError> {
     match world {
         World::Main => prepare_on_locator(
             &format!("({COLLECT})(\n{function}\n)"),
             arg,
-            (selector, Matches::All),
+            (locator, Matches::All),
             World::Main,
         ),
         World::Isolated => {
-            let selector = Value::String(selector.to_owned()).to_string();
-            Prepared::Isolated(on_handle(
+            locator::validate(locator)?;
+            let selector = Value::String(locator.selector.to_owned()).to_string();
+            let steps_json = serde_json::to_string(locator.steps)
+                .expect("invariant: LocatorStep serializes to JSON");
+            let steps_literal = Value::String(steps_json).to_string();
+            Ok(Prepared::Isolated(on_handle(
                 function,
                 arg,
-                &format!("this.targets({selector}, false)"),
+                &format!(
+                    "this.targets({selector}, JSON.parse({steps_literal}), false, this.resolveLocator)"
+                ),
                 "this.collect",
-            ))
+            )))
         }
     }
 }
@@ -251,10 +278,11 @@ struct Walked {
     missing: Option<u64>,
 }
 
-/// A locator's selector the page does not parse, and what it said.
+/// A locator's selector or regex pattern the page does not parse, and what it said.
 #[derive(Deserialize)]
 struct Unparsed {
-    selector: String,
+    #[serde(default)]
+    selector: Option<String>,
     message: String,
 }
 
@@ -361,10 +389,7 @@ pub(crate) fn answered(
         )
     })?;
     if let Some(Unparsed { selector, message }) = walked.unparsed {
-        return Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!("`{selector}` is no CSS selector the page parses: {message}"),
-        ));
+        return Err(locator::unparsed(selector.as_deref(), &message));
     }
     if walked.missing.is_some() {
         return Ok(Evaluated { value: None });

@@ -72,7 +72,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::stream::FuturesUnordered;
@@ -310,6 +310,8 @@ const CACHED_SUBRESOURCE: &str = "http://192.0.2.1/js/cached.js";
 /// The guard's check and its disarm, as the engine sends them: the browser
 /// answers each by its source.
 const CHECK: &str = include_str!("../src/guard/check.js");
+static CHECK_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| goodfetch_page::locator::wrap_call_function(CHECK));
 const DISARM: &str = include_str!("../src/guard/disarm.js");
 
 /// The element each action of the program acts on, which the browser's
@@ -938,7 +940,7 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     let function = params["functionDeclaration"].as_str().unwrap_or_default();
     let argument = &params["arguments"][0]["value"];
     let value = |value: Value| json!({ "result": { "type": "object", "value": value } });
-    if function == CHECK {
+    if function == CHECK_SCRIPT.as_str() {
         let state = match argument["action"].as_str() {
             Some("pointer") => json!({ "state": "armed", "x": 10.0, "y": 10.0 }),
             Some("fill" | "text") => json!({ "state": "focused" }),
@@ -1327,7 +1329,7 @@ fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
         } else if params["objectId"].is_string() {
             reading.isolated_evaluates.fetch_add(1, Ordering::Relaxed);
         }
-        if function == CHECK && !reading.now.load(Ordering::Relaxed) {
+        if function == CHECK_SCRIPT.as_str() && !reading.now.load(Ordering::Relaxed) {
             counts.checks.fetch_add(1, Ordering::Relaxed);
         }
     }

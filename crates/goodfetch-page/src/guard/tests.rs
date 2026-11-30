@@ -235,7 +235,7 @@ fn click_request<'a>(
 ) -> Request<'a> {
     Request {
         operation: "locator.click",
-        selector: "#target",
+        locator: crate::locator::LocatorRef::plain("#target"),
         handle: None,
         action: Action::Click,
         window: Window {

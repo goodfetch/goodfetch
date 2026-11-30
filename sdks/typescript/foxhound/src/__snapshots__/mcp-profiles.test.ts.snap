@@ -98,7 +98,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 86316,
+    "wireBytes": 100455,
   },
   "browser": {
     "count": 33,
@@ -137,7 +137,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 86316,
+    "wireBytes": 100455,
   },
   "code": {
     "count": 0,
@@ -189,7 +189,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 158693,
+    "wireBytes": 172832,
   },
   "data": {
     "count": 10,
@@ -317,7 +317,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 318316,
+    "wireBytes": 332455,
   },
   "run": {
     "count": 22,

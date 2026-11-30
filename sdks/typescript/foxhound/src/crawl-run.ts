@@ -21,7 +21,9 @@ import {
   ensureRunOpen,
   idOfLocator,
   pageOf,
+  responseOf,
   resumable,
+  timeoutOf,
   FOLLOWED_VALUE,
   paged,
   Sequence,
@@ -916,6 +918,43 @@ export class CrawlRun extends Run {
           );
         }
         if (refused.length > 0) throw recordsRefused(dataset.name, refused);
+      },
+      keptResponse: async (url, callOptions = {}) => {
+        warnEntry(foxhoundOperations, "crawl_request.kept_response");
+        signal.throwIfAborted();
+        const timeout = timeoutOf(callOptions.timeout, "timeout.wait");
+        const merged = mergeSignals(signal, callOptions.signal);
+        const callOpts: CallOptions = {
+          ...(merged === undefined ? {} : { signal: merged }),
+          deadline: { key: "timeout.wait", value: callOptions.timeout },
+        };
+        const response = await calls.call(
+          "crawl_request.kept_response",
+          {
+            ...attempt,
+            url,
+            ...(timeout === undefined ? {} : { timeout }),
+          },
+          callOpts,
+        );
+        return responseOf(this, pageId, request.session.id, signal, response);
+      },
+      keptResponses: async (url, callOptions = {}) => {
+        warnEntry(foxhoundOperations, "crawl_request.kept_responses");
+        signal.throwIfAborted();
+        const merged = mergeSignals(signal, callOptions.signal);
+        const callOpts: CallOptions = merged === undefined ? {} : { signal: merged };
+        const listed = await calls.call(
+          "crawl_request.kept_responses",
+          {
+            ...attempt,
+            ...(url === undefined ? {} : { url }),
+          },
+          callOpts,
+        );
+        return listed.responses.map((response) =>
+          responseOf(this, pageId, request.session.id, signal, response),
+        );
       },
     };
   }

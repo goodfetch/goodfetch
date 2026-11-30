@@ -12,9 +12,11 @@ import { crawl, listing, products } from "../tests/programs/two-page-types.ts";
 import {
   ClosedError,
   Crawl,
+  DeadlineExceededError,
   LabelDuplicateError,
   LabelUnknownError,
   RecordInvalidError,
+  SettingInvalidError,
   SettingNotApplicableError,
   seed,
   sitemap,
@@ -1002,6 +1004,102 @@ describe("a Crawl's wiring mistakes", () => {
       expect(played.done()).toEqual({ kind: "finished" });
     },
   );
+
+  test(
+    "keptResponse and keptResponses encode timeout variants, refuse 0/fractional ms, list filtered responses, and bound queue wait under timeout.wait",
+    { tags: ["operation:crawl_request.kept_response", "operation:crawl_request.kept_responses"] },
+    async () => {
+      const engine = keptResponseEngine({ holdFirstKept: false });
+      const foxhound = await connectOver(engine.transport);
+      const c = new Crawl();
+      const page = c.label("page");
+      let zeroError: unknown;
+      let fractionalError: unknown;
+      let allUrls: string[] = [];
+      let filteredUrls: string[] = [];
+      let defaultUrl = "";
+
+      c.handle(page, async (ctx) => {
+        const defaultResp = await ctx.keptResponse({ kind: "glob", pattern: "**/api/default" });
+        defaultUrl = defaultResp.url();
+        await ctx.keptResponse({ kind: "glob", pattern: "**/api/timed" }, { timeout: 250 });
+        await ctx.keptResponse({ kind: "glob", pattern: "**/api/null" }, { timeout: null });
+        zeroError = await goodfetchFailure(
+          ctx.keptResponse({ kind: "glob", pattern: "**/api/zero" }, { timeout: 0 }),
+        );
+        fractionalError = await goodfetchFailure(
+          ctx.keptResponse({ kind: "glob", pattern: "**/api/frac" }, { timeout: 1.5 }),
+        );
+        const all = await ctx.keptResponses();
+        allUrls = all.map((r) => r.url());
+        const filtered = await ctx.keptResponses({ kind: "glob", pattern: "**/api/*" });
+        filteredUrls = filtered.map((r) => r.url());
+      });
+
+      const run = await foxhound.startCrawl(c, { seeds: [seed("https://shop.test/", page)] });
+      await run.finish();
+      await foxhound.close();
+
+      expect(defaultUrl).toBe("https://shop.test/api/items");
+      expect(allUrls).toEqual(["https://shop.test/api/a", "https://shop.test/api/b"]);
+      expect(filteredUrls).toEqual(["https://shop.test/api/a", "https://shop.test/api/b"]);
+      expect(zeroError).toBeInstanceOf(SettingInvalidError);
+      expect(zeroError).toMatchObject({ limit: { key: "timeout.wait" } });
+      expect(fractionalError).toBeInstanceOf(SettingInvalidError);
+      expect(fractionalError).toMatchObject({ limit: { key: "timeout.wait" } });
+
+      const calls = engine.keptCalls;
+      expect(calls).toHaveLength(5);
+      expect(calls[0]).toMatchObject({ method: "crawl_request.kept_response" });
+      expect(calls[0]?.params["timeout"]).toBeUndefined();
+      expect(calls[1]?.params["timeout"]).toBe(250);
+      expect(calls[2]?.params["timeout"]).toBeNull();
+      expect(calls[3]).toMatchObject({ method: "crawl_request.kept_responses" });
+      expect(calls[3]?.params["url"]).toBeUndefined();
+      expect(calls[4]).toMatchObject({
+        method: "crawl_request.kept_responses",
+        params: { url: { kind: "glob", pattern: "**/api/*" } },
+      });
+    },
+  );
+
+  test(
+    "keptResponse bounds queue wait behind max_calls_in_flight under timeout.wait",
+    { tags: ["operation:crawl_request.kept_response"] },
+    async () => {
+      const engine = keptResponseEngine({ maxCallsInFlight: 1, holdFirstKept: true });
+      const foxhound = await connectOver(engine.transport);
+      const c = new Crawl();
+      const page = c.label("page");
+      let queuedError: unknown;
+
+      c.handle(page, async (ctx) => {
+        const firstController = new AbortController();
+        const first = ctx
+          .keptResponse(
+            { kind: "glob", pattern: "**/api/first" },
+            { timeout: null, signal: firstController.signal },
+          )
+          .catch(() => undefined);
+        queuedError = await goodfetchFailure(
+          ctx.keptResponse({ kind: "glob", pattern: "**/api/queued" }, { timeout: 25 }),
+        );
+        firstController.abort();
+        await first;
+      });
+
+      const run = await foxhound.startCrawl(c, { seeds: [seed("https://shop.test/", page)] });
+      await run.finish();
+      await foxhound.close();
+
+      expect(queuedError).toBeInstanceOf(DeadlineExceededError);
+      expect(queuedError).toMatchObject({
+        code: "deadline_exceeded",
+        limit: { key: "timeout.wait" },
+        details: { waited_for: "calls_in_flight" },
+      });
+    },
+  );
 });
 
 /** Type guard for a JSON object parsed from a wire line. */
@@ -1251,5 +1349,207 @@ function seedEngine(recordMessages: boolean) {
     },
     messages,
     getMaxInFlight: () => maxInFlight,
+  };
+}
+
+function sampleKeptResponse(requestId: string, url: string) {
+  return {
+    request_id: requestId,
+    url,
+    status: 200,
+    status_text: "OK",
+    headers: { "content-type": "application/json" },
+    from_service_worker: false,
+  };
+}
+
+/**
+ * Minimal in-memory engine serving one `crawl_request.handle` lease and
+ * answering `crawl_request.kept_response` / `crawl_request.kept_responses`.
+ */
+function keptResponseEngine(options: {
+  readonly maxCallsInFlight?: number;
+  readonly holdFirstKept: boolean;
+}) {
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const keptCalls: { readonly method: string; readonly params: Record<string, unknown> }[] = [];
+  let buffered = "";
+  let engineController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let heldId: unknown;
+  let pendingFinishId: unknown;
+  let handleAnswered = false;
+
+  const emit = (message: Record<string, unknown>): void => {
+    engineController?.enqueue(encoder.encode(`${JSON.stringify(message)}\n`));
+  };
+
+  const finishResult = {
+    run_id: "kept-run",
+    lifecycle: "finished",
+    started_at: "2026-11-30T00:00:00Z",
+    ended_at: "2026-11-30T00:00:01Z",
+    needs: "foxhound",
+    completeness: "complete",
+  };
+
+  const maybeFinish = (): void => {
+    if (handleAnswered && pendingFinishId !== undefined) {
+      const id = pendingFinishId;
+      pendingFinishId = undefined;
+      emit({ jsonrpc: "2.0", id, result: finishResult });
+    }
+  };
+
+  const readable = new ReadableStream<Uint8Array>({
+    start(controller) {
+      engineController = controller;
+    },
+  });
+
+  const handleLine = (line: string): void => {
+    if (line.trim() === "") return;
+    const parsed: unknown = JSON.parse(line);
+    if (!isObjectRecord(parsed)) return;
+    const method = parsed["method"];
+    const id = parsed["id"];
+    const rawParams = parsed["params"];
+    const params = isObjectRecord(rawParams) ? rawParams : {};
+
+    if (typeof method !== "string" && id === "h-1") {
+      handleAnswered = true;
+      maybeFinish();
+      return;
+    }
+    if (method === "hello") {
+      emit({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocol_version: "0.1",
+          product: "foxhound",
+          product_version: "0.1.0",
+          engine_instance: "test-engine",
+          ...(options.maxCallsInFlight === undefined
+            ? {}
+            : { max_calls_in_flight: options.maxCallsInFlight }),
+        },
+      });
+      return;
+    }
+    if (method === "crawl.start") {
+      emit({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          run_id: "kept-run",
+          lifecycle: "running",
+          started_as: "new",
+          needs: "foxhound",
+          seeds: [{ kind: "added", crawl_request_id: "cr-1", url: "https://shop.test/" }],
+        },
+      });
+      emit({
+        jsonrpc: "2.0",
+        id: "h-1",
+        method: "crawl_request.handle",
+        params: {
+          run_id: "kept-run",
+          crawl_request: { id: "cr-1", url: "https://shop.test/", label: "page" },
+          attempt: 1,
+          lease_epoch: 1,
+          page_id: "page-1",
+          session: { id: "session-1" },
+          tier: "discovered_api",
+        },
+      });
+      return;
+    }
+    if (method === "$/cancel") {
+      if (heldId !== undefined) {
+        const pending = heldId;
+        heldId = undefined;
+        emit({
+          jsonrpc: "2.0",
+          id: pending,
+          error: {
+            code: -32000,
+            message: "cancelled",
+            data: { code: "call_cancelled", group: "engine", retryable: false },
+          },
+        });
+      }
+      return;
+    }
+    if (method === "crawl_request.kept_response") {
+      keptCalls.push({ method, params });
+      if (options.holdFirstKept && heldId === undefined) {
+        heldId = id;
+        return;
+      }
+      emit({
+        jsonrpc: "2.0",
+        id,
+        result: sampleKeptResponse("req-1", "https://shop.test/api/items"),
+      });
+      return;
+    }
+    if (method === "crawl_request.kept_responses") {
+      keptCalls.push({ method, params });
+      emit({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          responses: [
+            sampleKeptResponse("req-1", "https://shop.test/api/a"),
+            sampleKeptResponse("req-2", "https://shop.test/api/b"),
+          ],
+        },
+      });
+      return;
+    }
+    if (method === "run.finish") {
+      pendingFinishId = id;
+      maybeFinish();
+      return;
+    }
+    if (method === "shutdown" || method === "close") {
+      emit({ jsonrpc: "2.0", id, result: {} });
+    }
+  };
+
+  const writable = new WritableStream<Uint8Array>({
+    write(chunk) {
+      buffered += decoder.decode(chunk, { stream: true });
+      let newline = buffered.indexOf("\n");
+      while (newline !== -1) {
+        const line = buffered.slice(0, newline);
+        buffered = buffered.slice(newline + 1);
+        handleLine(line);
+        newline = buffered.indexOf("\n");
+      }
+    },
+    close() {
+      try {
+        engineController?.close();
+      } catch {
+        // Already closed.
+      }
+    },
+  });
+
+  return {
+    transport: {
+      readable,
+      writable,
+      async close() {
+        try {
+          engineController?.close();
+        } catch {
+          // Already closed.
+        }
+      },
+    },
+    keptCalls,
   };
 }

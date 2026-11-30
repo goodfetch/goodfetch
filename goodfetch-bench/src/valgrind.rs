@@ -142,7 +142,7 @@ pub fn resolve_transport(
 ///
 /// Returns [`MicroError::Host`] (`UnsupportedOnOs`) if `--require-valgrind` is
 /// set without an available transport, or [`MicroError::WorkerFailed`] if
-/// Valgrind exits non-zero or produces unparseable output.
+/// Valgrind exits non-zero or produces unparsable output.
 #[expect(
     clippy::cast_precision_loss,
     reason = "allocation bytes per unit are floating-point ratios for reporting"

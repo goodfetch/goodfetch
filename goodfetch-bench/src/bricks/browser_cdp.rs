@@ -238,7 +238,7 @@ fn run_c2_isolated_world(options: &BrickRunOptions) -> Result<WorkerOutput, Micr
                 params: serde_json::json!({
                     "frameId": format!("frame-{doc_id}"),
                     "worldName": "goodfetch-l1-isolated",
-                    "grantUniveralAccess": false
+                    "grantUniversalAccess": false
                 }),
             };
             let wire = serde_json::to_vec(&cmd).map_err(|source| MicroError::Json {

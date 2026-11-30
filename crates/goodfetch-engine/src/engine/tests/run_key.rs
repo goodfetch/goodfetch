@@ -944,3 +944,338 @@ fn wrapped_key(path: &Path) -> Option<Vec<u8>> {
         .query_row("SELECT wrapped FROM run_key", [], |row| row.get(0))
         .ok()
 }
+
+/// Sends JSON-RPC request `id` on `client`, forwarding every engine-to-Client
+/// request received meanwhile to `on_request`, and returns the final reply.
+async fn call_with_requests(
+    client: &mut Client,
+    id: i64,
+    method: &str,
+    params: Value,
+    mut on_request: impl AsyncFnMut(&mut Client, &Value),
+) -> Value {
+    client
+        .send(&[json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })])
+        .await;
+    loop {
+        let message = super::owed(client)
+            .await
+            .expect("the engine closed before replying");
+        if message.get("method").is_none() && message["id"] == json!(id) {
+            return message;
+        }
+        if message.get("method").is_some() && message.get("id").is_some() {
+            on_request(client, &message).await;
+        }
+    }
+}
+
+/// Starts `moved` with `caller:run-key`, seals `cookie`, migrates it, and
+/// returns its raw data key and Checkpoint path.
+fn seal_and_migrate_with_caller_kek(env: &TestEnv, kek: &str, cookie: &str) -> (Vec<u8>, PathBuf) {
+    let project = json!({
+        "path": env.folder().join("goodfetch.toml").display().to_string(),
+        "settings": { "run_state": { "key_reference": "caller:run-key" } },
+    });
+    let kek = kek.to_owned();
+    let cookie = cookie.to_owned();
+    let (data_key_hex, checkpoint) = attached_with(
+        &engine(),
+        || dependencies(env),
+        |mut client: Client| async move {
+            super::opened(&mut client).await;
+            let answer_kek = async |client: &mut Client, request: &Value, value: &str| {
+                if request["method"] == json!("secrets.resolve") {
+                    client
+                        .send(&[json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "result": { "value": value },
+                        })])
+                        .await;
+                }
+            };
+            let started = call_with_requests(
+                &mut client,
+                2,
+                "run.start",
+                json!({ "run_id": "moved", "project": project }),
+                async |client: &mut Client, req: &Value| answer_kek(client, req, &kek).await,
+            )
+            .await;
+            assert!(
+                started.get("result").is_some(),
+                "run.start failed: {started}"
+            );
+            let sealed = call_with_requests(
+                &mut client,
+                3,
+                "test.seal",
+                json!({ "run_id": "moved", "row": 1, "value": cookie }),
+                async |client: &mut Client, req: &Value| answer_kek(client, req, &kek).await,
+            )
+            .await;
+            assert!(sealed.get("result").is_some(), "test.seal failed: {sealed}");
+            let migrated = call_with_requests(
+                &mut client,
+                4,
+                "run.migrate",
+                json!({ "run_id": "moved" }),
+                async |_, _| {},
+            )
+            .await;
+            assert!(
+                migrated.get("result").is_some(),
+                "run.migrate failed: {migrated}"
+            );
+            client.close().await;
+            (
+                sealed["result"]["data_key"].as_str().unwrap().to_owned(),
+                PathBuf::from(
+                    migrated["result"]["checkpoint"]["location"]
+                        .as_str()
+                        .unwrap(),
+                ),
+            )
+        },
+    );
+    (
+        data_encoding::HEXLOWER
+            .decode(data_key_hex.as_bytes())
+            .unwrap(),
+        checkpoint,
+    )
+}
+
+/// Runs the four `caller:run-key` resume attempts on `second` (no resolver,
+/// failing resolver, wrong key, right key + `test.open` + `run.finish`).
+struct CallerResumeOutcomes {
+    without_resolver: Value,
+    failing_resolver: Value,
+    wrong_key: Value,
+    with_key: Value,
+    opened: Value,
+    asked_on_resume: Vec<Value>,
+}
+
+fn resolver_error_reply(id: &Value, code: i64, err_code: &str, msg: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": msg,
+            "data": { "code": err_code, "retryable": false, "details": {} },
+        },
+    })
+}
+
+fn resume_attempts_with_caller_kek(
+    second: &TestEnv,
+    copied: &Path,
+    kek: &str,
+) -> CallerResumeOutcomes {
+    let project = json!({
+        "path": second.folder().join("goodfetch.toml").display().to_string(),
+        "settings": { "run_state": { "key_reference": "caller:run-key" } },
+    });
+    let request = resume_from(copied, Some(&project));
+    let kek = kek.to_owned();
+    attached_with(
+        &engine(),
+        || another_machine(second, &[]),
+        |mut client: Client| async move {
+            super::opened(&mut client).await;
+            let without_resolver = call_with_requests(
+                &mut client,
+                2,
+                "run.resume",
+                request.clone(),
+                async |client: &mut Client, req: &Value| {
+                    let err = resolver_error_reply(
+                        &req["id"],
+                        -32601,
+                        "method_not_found",
+                        "method not found",
+                    );
+                    client.send(&[err]).await;
+                },
+            )
+            .await;
+            let failing_resolver = call_with_requests(
+                &mut client,
+                3,
+                "run.resume",
+                request.clone(),
+                async |client: &mut Client, req: &Value| {
+                    let err =
+                        resolver_error_reply(&req["id"], -32000, "internal_error", "vault threw");
+                    client.send(&[err]).await;
+                },
+            )
+            .await;
+            let wrong_key = call_with_requests(
+                &mut client,
+                4,
+                "run.resume",
+                request.clone(),
+                async |client: &mut Client, req: &Value| {
+                    client
+                        .send(&[json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "value": "another-caller-key-value" } })])
+                        .await;
+                },
+            )
+            .await;
+            let mut asked_on_resume = Vec::new();
+            let with_key = call_with_requests(
+                &mut client,
+                5,
+                "run.resume",
+                request,
+                async |client: &mut Client, req: &Value| {
+                    if req["method"] == json!("secrets.resolve") {
+                        asked_on_resume.push(req["params"].clone());
+                        client
+                            .send(&[json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "value": kek } })])
+                            .await;
+                    }
+                },
+            )
+            .await;
+            let opened = call_with_requests(
+                &mut client,
+                6,
+                "test.open",
+                json!({ "run_id": "moved", "row": 1 }),
+                async |_, _| {},
+            )
+            .await;
+            let finished = call_with_requests(
+                &mut client,
+                7,
+                "run.finish",
+                json!({ "run_id": "moved" }),
+                async |_, _| {},
+            )
+            .await;
+            assert!(
+                finished.get("result").is_some(),
+                "run.finish failed: {finished}"
+            );
+            client.close().await;
+            CallerResumeOutcomes {
+                without_resolver,
+                failing_resolver,
+                wrong_key,
+                with_key,
+                opened,
+                asked_on_resume,
+            }
+        },
+    )
+}
+
+/// A Run whose `run_state.key_reference` is `caller:run-key` seals a value,
+/// migrates, and resumes from the copied Checkpoint on a second engine whose
+/// Client answers `secrets.resolve` for `run-key`: without a resolver or with
+/// one that fails, resume fails with `secret_unavailable` naming
+/// `run_state.key_reference` and a fix naming `resolveSecret`; with another
+/// key, it fails with `run_key_mismatch`; with the right key, the sealed value
+/// opens. The key-encryption key appears in neither engine's home, the
+/// Checkpoint, logs or Run trace (ADRs 0015 and 0092, issue 2364).
+///
+/// Covers: story:4-66, operation:run.resume, error:secret_unavailable, error:run_key_mismatch, setting:run_state.key_reference
+#[test]
+fn a_checkpoint_resumes_on_another_machine_with_a_caller_key_encryption_key() {
+    let (first, second) = (TestEnv::new(), TestEnv::new());
+    let mut canaries = Canaries::new(first.seed());
+    let kek = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    let cookie = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+
+    let (subscriber, captured_logs) =
+        goodfetch_test_support::capturing(&[("goodfetch_engine", tracing::Level::DEBUG)]);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (data_key, checkpoint) = seal_and_migrate_with_caller_kek(&first, &kek, &cookie);
+    let copied = second.folder().join("moved.sqlite");
+    std::fs::copy(&checkpoint, &copied).unwrap();
+
+    let outcomes = resume_attempts_with_caller_kek(&second, &copied, &kek);
+    let fix_mentions_resolve_secret = |reply: &Value| {
+        reply["error"]["data"]["fix"]
+            .as_str()
+            .is_some_and(|fix| fix.contains("resolveSecret"))
+    };
+    let expected_unavailable = json!({
+        "code": "secret_unavailable",
+        "placeholder": "run_state.key_reference",
+        "reference": "caller:run-key",
+        "provider": "caller",
+        "failure": "resolver_failed",
+        "retryable": false,
+    });
+    let logs = captured_logs.written();
+    let canary_leaks: Vec<String> = canaries
+        .leaks(&[
+            Output::Path(first.home()),
+            Output::Path(second.home()),
+            Output::Path(&checkpoint),
+            Output::Path(&copied),
+            Output::Bytes {
+                name: "logs",
+                bytes: &logs,
+            },
+        ])
+        .unwrap()
+        .into_iter()
+        .map(|hit| format!("{:?} in {}", hit.encoding, hit.output))
+        .collect();
+
+    assert_eq!(
+        (
+            refusal(&outcomes.without_resolver),
+            fix_mentions_resolve_secret(&outcomes.without_resolver),
+            refusal(&outcomes.failing_resolver),
+            fix_mentions_resolve_secret(&outcomes.failing_resolver),
+            refusal(&outcomes.wrong_key),
+            outcomes.with_key["result"]["started_as"].clone(),
+            outcomes.opened["result"].clone(),
+            outcomes.asked_on_resume,
+            found_in(
+                &[&checkpoint, &copied],
+                &[
+                    ("data key", &data_key),
+                    ("key-encryption key", kek.as_bytes()),
+                ],
+            ),
+            canary_leaks,
+        ),
+        (
+            (expected_unavailable.clone(), true),
+            true,
+            (expected_unavailable, true),
+            true,
+            (
+                json!({
+                    "code": "run_key_mismatch",
+                    "run_id": "moved",
+                    "setting": "run_state.key_reference",
+                    "reference": "caller:run-key",
+                    "wrapped_by": "caller:run-key",
+                    "retryable": false,
+                }),
+                true
+            ),
+            json!("resumed"),
+            json!({ "value": cookie }),
+            vec![json!({ "name": "run-key", "run_id": "moved" })],
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+        ),
+        "without_resolver={}\nfailing_resolver={}\nwrong_key={}\nwith_key={}",
+        outcomes.without_resolver,
+        outcomes.failing_resolver,
+        outcomes.wrong_key,
+        outcomes.with_key,
+    );
+}

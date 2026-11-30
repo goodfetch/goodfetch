@@ -47,6 +47,29 @@ pub const SAVED_IDENTITY_MAX_UNUSED_AGE: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// Default warning window before a Saved identity's earliest persistent cookie
+/// expiry: 3 days in milliseconds (ADR 0056).
+pub const DEFAULT_COOKIE_EXPIRY_WINDOW_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+
+fn default_cookie_expiry_window() -> Value {
+    Value::from(DEFAULT_COOKIE_EXPIRY_WINDOW_MS)
+}
+
+/// `saved_identity.cookie_expiry_window` (ADR 0056).
+pub const SAVED_IDENTITY_COOKIE_EXPIRY_WINDOW: Setting = Setting {
+    name: "saved_identity.cookie_expiry_window",
+    description: "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only.",
+    kind: ValueKind::Duration,
+    default: default_cookie_expiry_window,
+    clearable: true,
+    authority: Authority::Machine,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// Earliest persistent cookie expiry recorded for one domain of a Saved identity
 /// (ADR 0056, ADR 0092).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -462,7 +485,10 @@ pub const ENTRIES: Entries = Entries {
     error_codes: &[SAVED_IDENTITY_NOT_FOUND, SAVED_IDENTITY_MISMATCH],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[SAVED_IDENTITY_MAX_UNUSED_AGE],
+    settings: &[
+        SAVED_IDENTITY_MAX_UNUSED_AGE,
+        SAVED_IDENTITY_COOKIE_EXPIRY_WINDOW,
+    ],
     hook_stages: &[],
     shared_type_values: &[
         SAVED_IDENTITY_SAVED,

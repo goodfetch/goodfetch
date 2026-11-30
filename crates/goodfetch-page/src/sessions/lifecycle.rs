@@ -179,6 +179,22 @@ impl Source {
             Self::Borrowed | Self::PersonsBrowserHost | Self::HostedBrowserHost => false,
         }
     }
+
+    /// Whether the Session's browser can honour a per-domain certificate
+    /// exception (`tls.accept_invalid_certs` or `tls.trusted_cas`) through an
+    /// engine-owned TLS relay (ADRs 0042 and 0056). A Borrowed browser
+    /// (`cdp_url`, `running_browser`, `client_browser`) cannot be made to
+    /// trust the relay; browsers launched here or on a Browser host can.
+    pub(crate) fn supports_certificate_exception(self) -> bool {
+        match self {
+            Self::Launched
+            | Self::ProfileDirectory
+            | Self::InPlaceProfileDirectory
+            | Self::PersonsBrowserHost
+            | Self::HostedBrowserHost => true,
+            Self::Borrowed => false,
+        }
+    }
 }
 
 /// Who opened a Session, a fixed attribute.
@@ -456,8 +472,12 @@ pub(crate) enum PageState {
 pub(crate) enum PageEvent {
     /// A call that sends input.
     Gesture,
-    /// A read, a wait, `evaluate`, or an answer to a route or dialog.
+    /// A read, a wait, `evaluate`, or an answer to a route or dialog from the
+    /// program's own code.
     Read,
+    /// A read, wait, snapshot, screenshot, or evaluation from a Client acting
+    /// for a model; waits while a Human pause holds the page (ADR 0092).
+    ModelRead,
     /// `goto`, `reload`, `goBack` or `goForward`.
     Goto,
     /// A main-frame navigation no Collie call started commits.
@@ -493,6 +513,19 @@ pub(crate) enum PageEvent {
     /// Its reader fell 4,096 events behind, so the engine closes it (ADR
     /// 0146).
     EventsLost,
+}
+
+impl PageEvent {
+    /// `ModelRead` for a Client acting for a model (whose reads, snapshots,
+    /// screenshots and waits hold until any Human pause ends, ADR 0092), else
+    /// `Read`.
+    pub(crate) const fn read(for_model: bool) -> Self {
+        if for_model {
+            Self::ModelRead
+        } else {
+            Self::Read
+        }
+    }
 }
 
 /// What a page does on an allowed event, besides changing state.
@@ -568,7 +601,9 @@ pub(crate) fn page(
     let late = Ok((state, PageEffect::Nothing));
     match state {
         PageState::Open => match event {
-            PageEvent::Gesture | PageEvent::Read => Ok((PageState::Open, PageEffect::Serve)),
+            PageEvent::Gesture | PageEvent::Read | PageEvent::ModelRead => {
+                Ok((PageState::Open, PageEffect::Serve))
+            }
             PageEvent::Goto => Ok((PageState::Navigating, PageEffect::Serve)),
             PageEvent::ExternalNav | PageEvent::TargetEvent => {
                 Ok((PageState::Open, PageEffect::Nothing))
@@ -590,7 +625,9 @@ pub(crate) fn page(
         PageState::Navigating => match event {
             PageEvent::Gesture | PageEvent::Pause => Ok((PageState::Navigating, PageEffect::Wait)),
             PageEvent::Goto => Ok((PageState::Navigating, PageEffect::Interrupt)),
-            PageEvent::Read => Ok((PageState::Navigating, PageEffect::Serve)),
+            PageEvent::Read | PageEvent::ModelRead => {
+                Ok((PageState::Navigating, PageEffect::Serve))
+            }
             PageEvent::ExternalNav => Ok((PageState::Open, PageEffect::Interrupt)),
             PageEvent::Committed => Ok((PageState::Open, PageEffect::Commit)),
             PageEvent::NavFailed => Ok((PageState::Open, PageEffect::FailNavigation)),
@@ -606,7 +643,7 @@ pub(crate) fn page(
             PageEvent::Judged | PageEvent::PauseEnded => refused(Refusal::Internal),
         },
         PageState::Paused => match event {
-            PageEvent::Gesture | PageEvent::Goto | PageEvent::Pause => {
+            PageEvent::Gesture | PageEvent::ModelRead | PageEvent::Goto | PageEvent::Pause => {
                 Ok((PageState::Paused, PageEffect::Wait))
             }
             PageEvent::Read => Ok((PageState::Paused, PageEffect::Serve)),
@@ -626,9 +663,11 @@ pub(crate) fn page(
             PageEvent::Committed | PageEvent::NavFailed => refused(Refusal::Internal),
         },
         PageState::Crashed => match event {
-            PageEvent::Gesture | PageEvent::Read | PageEvent::Goto | PageEvent::Pause => {
-                refused(Refusal::Program(PAGE_CRASHED.name))
-            }
+            PageEvent::Gesture
+            | PageEvent::Read
+            | PageEvent::ModelRead
+            | PageEvent::Goto
+            | PageEvent::Pause => refused(Refusal::Program(PAGE_CRASHED.name)),
             PageEvent::Close
             | PageEvent::LeaseEnded
             | PageEvent::MemoryExceeded
@@ -645,9 +684,11 @@ pub(crate) fn page(
             | PageEvent::TargetEvent => late,
         },
         PageState::Closing => match event {
-            PageEvent::Gesture | PageEvent::Read | PageEvent::Goto | PageEvent::Pause => {
-                refused(Refusal::Program(CLOSED.name))
-            }
+            PageEvent::Gesture
+            | PageEvent::Read
+            | PageEvent::ModelRead
+            | PageEvent::Goto
+            | PageEvent::Pause => refused(Refusal::Program(CLOSED.name)),
             PageEvent::TargetDestroyed => Ok((PageState::Closed, PageEffect::Confirm)),
             PageEvent::BrowserQuit | PageEvent::BrowserCrash => {
                 Ok((PageState::Closed, PageEffect::CloseOvertaken))
@@ -665,9 +706,11 @@ pub(crate) fn page(
             | PageEvent::EventsLost => late,
         },
         PageState::Closed => match event {
-            PageEvent::Gesture | PageEvent::Read | PageEvent::Goto | PageEvent::Pause => {
-                refused(Refusal::Program(CLOSED.name))
-            }
+            PageEvent::Gesture
+            | PageEvent::Read
+            | PageEvent::ModelRead
+            | PageEvent::Goto
+            | PageEvent::Pause => refused(Refusal::Program(CLOSED.name)),
             PageEvent::ExternalNav
             | PageEvent::Committed
             | PageEvent::NavFailed

@@ -2495,3 +2495,270 @@ fn carried_by_every_relay(proving_ground: &ProvingGround) -> u64 {
         })
         .sum()
 }
+
+/// Rust SDK (`goodfetch_collie::Collie`, linked engine) verifies one proxy per
+/// Session with bypass, domain-bound `session.http_credentials` against the
+/// Proving ground's HTTP 401 Basic challenge, empty `domains` refusal, model
+/// client `setting_locked` on `proxy.server` and `session.http_credentials`,
+/// and zero Secret password canary leaks (ADRs 0088 and 0092; issue 1322).
+///
+/// Covers: story:11-103, setting:proxy.server, setting:proxy.bypass, setting:proxy.username, setting:proxy.password, setting:session.http_credentials, error:setting_locked, error:setting_invalid
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single Proving ground test exercises proxy routing, bypass, Basic auth for listed vs unlisted domains, empty-domains refusal, model setting_locked, and canary scan"
+)]
+fn sdk_session_proxy_bypass_http_credentials_and_canary_check() {
+    use goodfetch_collie::{Collie, ConnectOptions, ErrorCode};
+    use goodfetch_collie_client::settings::{Settings, proxy as proxy_key, session as session_key};
+    use goodfetch_protocol::settings::http_credentials::HttpCredential;
+    use goodfetch_test_support::{browser_cache_in_home, real_time_runtime};
+
+    const PROXY_PASS_ENV: &str = "GF_RS_1322_PROXY_PASS";
+    const BASIC_PASS_ENV: &str = "GF_RS_1322_BASIC_PASS";
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 1322).unwrap();
+    browser_cache_in_home(&env).unwrap();
+    env.user_configuration(&proving_ground.description().reaching());
+
+    let proxy_addr = proving_ground.description().fixtures.proxies["residential"].clone();
+    let proxy_user = proving_ground
+        .description()
+        .fixtures
+        .proxy_credentials
+        .username
+        .clone();
+    let proxy_pass = proving_ground
+        .description()
+        .fixtures
+        .proxy_credentials
+        .password
+        .clone();
+
+    let mut canaries = Canaries::new(env.seed());
+    let basic_pass = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+
+    let mut env_os = env.env_os();
+    env_os.insert(
+        std::ffi::OsString::from(PROXY_PASS_ENV),
+        std::ffi::OsString::from(&proxy_pass),
+    );
+    env_os.insert(
+        std::ffi::OsString::from(BASIC_PASS_ENV),
+        std::ffi::OsString::from(&basic_pass),
+    );
+
+    let proxied_url = proving_ground.url("catalog.test", "/");
+    let bypassed_url = proving_ground.url("scope.test", "/storage?mark=rs1322-bypass");
+    let auth_listed_url = proving_ground.url("statuses.test", "/errors/401?case=listed");
+    let auth_unlisted_url = proving_ground.url("statuses.test", "/errors/401?case=unlisted");
+
+    let runtime = real_time_runtime();
+    let rendered_errors = runtime.block_on(async {
+        let collie = Collie::connect(ConnectOptions::default().environment(env_os))
+            .await
+            .unwrap();
+        let run = collie.start().await.unwrap();
+
+        // 1. Proxied Session with bypass: catalog.test goes through `residential`,
+        //    scope.test bypasses the proxy.
+        let proxied_session = run
+            .new_session()
+            .settings(
+                Settings::new()
+                    .set(proxy_key::SERVER, Some(format!("http://{proxy_addr}")))
+                    .set(proxy_key::BYPASS, Some("scope.test".to_owned()))
+                    .set(proxy_key::USERNAME, Some(proxy_user.clone()))
+                    .set(proxy_key::PASSWORD, Some(format!("env:{PROXY_PASS_ENV}"))),
+            )
+            .await
+            .unwrap();
+        let proxied_page = proxied_session.new_page().await.unwrap();
+        proxied_page.goto(&proxied_url).await.unwrap();
+        proxied_page.goto(&bypassed_url).await.unwrap();
+        proxied_session.close().await.unwrap();
+
+        // 2. HTTP Basic credentials for listed domain (`statuses.test`).
+        let auth_listed = run
+            .new_session()
+            .settings(Settings::new().set(
+                session_key::HTTP_CREDENTIALS,
+                vec![HttpCredential {
+                    username: "alice".to_owned(),
+                    password: format!("env:{BASIC_PASS_ENV}"),
+                    domains: vec!["statuses.test".to_owned()],
+                }],
+            ))
+            .await
+            .unwrap();
+        let auth_listed_page = auth_listed.new_page().await.unwrap();
+        let _ = auth_listed_page.goto(&auth_listed_url).await;
+        auth_listed.close().await.unwrap();
+
+        // 3. HTTP Basic credentials bound to another domain (`other.test`) do
+        //    NOT answer `statuses.test`'s 401 challenge.
+        let auth_unlisted = run
+            .new_session()
+            .settings(Settings::new().set(
+                session_key::HTTP_CREDENTIALS,
+                vec![HttpCredential {
+                    username: "alice".to_owned(),
+                    password: format!("env:{BASIC_PASS_ENV}"),
+                    domains: vec!["other.test".to_owned()],
+                }],
+            ))
+            .await
+            .unwrap();
+        let auth_unlisted_page = auth_unlisted.new_page().await.unwrap();
+        let _ = auth_unlisted_page.goto(&auth_unlisted_url).await;
+        auth_unlisted.close().await.unwrap();
+
+        // 4. Empty `domains` fails engine validation with `setting_invalid`.
+        let invalid = run
+            .new_session()
+            .settings(Settings::new().set(
+                session_key::HTTP_CREDENTIALS,
+                vec![HttpCredential {
+                    username: "alice".to_owned(),
+                    password: format!("env:{BASIC_PASS_ENV}"),
+                    domains: vec![],
+                }],
+            ))
+            .await
+            .expect_err("empty domains must fail setting_invalid");
+        assert_eq!(invalid.code(), ErrorCode::SETTING_INVALID);
+
+        run.finish().await.unwrap();
+        collie.close().await.unwrap();
+        format!("{invalid:?}")
+    });
+
+    // Verify forward proxy relayed catalog.test and skipped scope.test.
+    let observations = proving_ground.observations().unwrap();
+    let relays = observations["relays"].as_array().unwrap();
+    assert!(
+        relays.iter().any(|relay| {
+            relay["proxy"].as_str() == Some("residential")
+                && relay["target"]
+                    .as_str()
+                    .is_some_and(|target| target.contains("catalog.test"))
+        }),
+        "expected catalog.test to be relayed through `residential`: {relays:?}"
+    );
+    assert!(
+        !relays.iter().any(|relay| {
+            relay["target"]
+                .as_str()
+                .is_some_and(|target| target.contains("scope.test"))
+        }),
+        "expected bypassed scope.test to skip the forward proxy: {relays:?}"
+    );
+
+    // Verify Basic auth header sent for listed domain only.
+    let requests = ReceivedRequests::of(&observations);
+    let has_basic_auth = |target: &str| {
+        requests
+            .every()
+            .filter(|req| req.host == "statuses.test" && req.target == target)
+            .any(|req| {
+                req.headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("authorization") && value.starts_with("Basic ")
+                })
+            })
+    };
+    assert!(
+        has_basic_auth("/errors/401?case=listed"),
+        "expected Basic auth header on listed domain"
+    );
+    assert!(
+        !has_basic_auth("/errors/401?case=unlisted"),
+        "expected NO Basic auth header on unlisted domain"
+    );
+
+    // Verify model client (`Surface::Mcp`) cannot set `proxy.server` or `session.http_credentials`.
+    let mut model_engine = Attached::start(&env, COLLIE);
+    model_engine.send(&hello_for_a_model());
+    let _ = model_engine.next();
+    let _ = model_engine.ask(1, "run.start", &json!({ "run_id": "model-1322" }));
+    let locked_proxy = model_engine.ask(
+        2,
+        "run.new_session",
+        &json!({
+            "run_id": "model-1322",
+            "settings": { "proxy": { "server": format!("http://{proxy_addr}") } },
+        }),
+    );
+    let locked_creds = model_engine.ask(
+        3,
+        "run.new_session",
+        &json!({
+            "run_id": "model-1322",
+            "settings": {
+                "session": {
+                    "http_credentials": [{
+                        "username": "alice",
+                        "password": format!("env:{BASIC_PASS_ENV}"),
+                        "domains": ["statuses.test"],
+                    }]
+                }
+            },
+        }),
+    );
+    let _ = model_engine.ask(4, "run.finish", &json!({ "run_id": "model-1322" }));
+    let _ = model_engine.finish();
+    assert_eq!(
+        refusal_of(&locked_proxy),
+        (json!("setting_locked"), json!("proxy.server"), json!("run"))
+    );
+    assert_eq!(
+        refusal_of(&locked_creds),
+        (
+            json!("setting_locked"),
+            json!("session.http_credentials"),
+            json!("run")
+        )
+    );
+
+    // Canary scan: neither password appears in errors or Goodfetch home files (excluding browsers/).
+    assert!(!rendered_errors.contains(&basic_pass));
+    assert!(!rendered_errors.contains(&proxy_pass));
+    let browsers_dir = env.home().join("browsers");
+    let mut files = Vec::new();
+    let mut stack = vec![env.home().to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if dir == browsers_dir {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if meta.is_dir() {
+                        stack.push(path);
+                    } else if meta.is_file() {
+                        files.push(path);
+                    }
+                }
+            }
+        }
+    }
+    let outputs: Vec<Output<'_>> = files.iter().map(|p| Output::Path(p)).collect();
+    let leaks = canaries.leaks(&outputs).expect("canary scan succeeds");
+    assert!(
+        leaks.is_empty(),
+        "password canary leaked on disk: {leaks:?}"
+    );
+    for file in &files {
+        if let Ok(bytes) = std::fs::read(file) {
+            assert!(
+                !bytes
+                    .windows(proxy_pass.len())
+                    .any(|w| w == proxy_pass.as_bytes()),
+                "proxy password leaked into {}",
+                file.display()
+            );
+        }
+    }
+}

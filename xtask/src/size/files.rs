@@ -61,6 +61,65 @@ impl Entry {
                 .into_owned()),
         }
     }
+
+    fn is_executable(&self) -> bool {
+        self.kind == Kind::Executable
+    }
+
+    fn into_executable(self, root: &Path) -> Result<Executable> {
+        let name = self.name()?;
+        let target = self
+            .target
+            .with_context(|| format!("{}: the file needs a target", self.path.display()))?;
+        Ok(Executable {
+            id: identifier(self.product, Some(&target), &name),
+            product: self.product,
+            target,
+            path: root.join(&self.path),
+        })
+    }
+
+    fn measure(self, root: &Path) -> Result<Measured> {
+        match (self.kind, &self.target) {
+            (Kind::Crate, Some(_)) => {
+                bail!("{}: a crate tarball has no target", self.path.display())
+            }
+            (Kind::Crate, None) | (_, Some(_)) => {}
+            (_, None) => bail!("{}: the file needs a target", self.path.display()),
+        }
+        let path = root.join(&self.path);
+        let bytes = match self.kind {
+            Kind::OciImage => {
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                let image: ImageManifest = serde_json::from_str(&text).with_context(|| {
+                    format!("parsing the OCI image manifest {}", path.display())
+                })?;
+                image.config.size + image.layers.iter().map(|layer| layer.size).sum::<u64>()
+            }
+            Kind::NpmPackage
+            | Kind::Wheel
+            | Kind::ReleaseArchive
+            | Kind::Executable
+            | Kind::Crate
+            | Kind::BrowserArchive => {
+                let metadata = std::fs::metadata(&path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                if !metadata.is_file() {
+                    bail!("{} is not a file", path.display());
+                }
+                metadata.len()
+            }
+        };
+        let name = self.name()?;
+        Ok(Measured {
+            product: self.product,
+            target: self.target,
+            kind: self.kind,
+            name,
+            bytes: Bytes(bytes),
+        })
+    }
 }
 
 /// One measured file. Its identifier, `<product>/<target>/<name>` (or
@@ -127,7 +186,7 @@ pub(crate) fn measure(root: &Path, path: &Path) -> Result<(Profile, Vec<Measured
     let measured = manifest
         .files
         .into_iter()
-        .map(|entry| measure_entry(root, entry))
+        .map(|entry| entry.measure(root))
         .collect::<Result<Vec<_>>>()?;
     Ok((manifest.profile, measured))
 }
@@ -138,57 +197,7 @@ pub(crate) fn executables(root: &Path, path: &Path) -> Result<Vec<Executable>> {
     read_manifest(root, path)?
         .files
         .into_iter()
-        .filter(|entry| entry.kind == Kind::Executable)
-        .map(|entry| {
-            let name = entry.name()?;
-            let target = entry
-                .target
-                .with_context(|| format!("{}: the file needs a target", entry.path.display()))?;
-            Ok(Executable {
-                id: identifier(entry.product, Some(&target), &name),
-                product: entry.product,
-                target,
-                path: root.join(&entry.path),
-            })
-        })
+        .filter(Entry::is_executable)
+        .map(|entry| entry.into_executable(root))
         .collect()
-}
-
-fn measure_entry(root: &Path, entry: Entry) -> Result<Measured> {
-    match (entry.kind, &entry.target) {
-        (Kind::Crate, Some(_)) => bail!("{}: a crate tarball has no target", entry.path.display()),
-        (Kind::Crate, None) | (_, Some(_)) => {}
-        (_, None) => bail!("{}: the file needs a target", entry.path.display()),
-    }
-    let path = root.join(&entry.path);
-    let bytes = match entry.kind {
-        Kind::OciImage => {
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            let image: ImageManifest = serde_json::from_str(&text)
-                .with_context(|| format!("parsing the OCI image manifest {}", path.display()))?;
-            image.config.size + image.layers.iter().map(|layer| layer.size).sum::<u64>()
-        }
-        Kind::NpmPackage
-        | Kind::Wheel
-        | Kind::ReleaseArchive
-        | Kind::Executable
-        | Kind::Crate
-        | Kind::BrowserArchive => {
-            let metadata =
-                std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
-            if !metadata.is_file() {
-                bail!("{} is not a file", path.display());
-            }
-            metadata.len()
-        }
-    };
-    let name = entry.name()?;
-    Ok(Measured {
-        product: entry.product,
-        target: entry.target,
-        kind: entry.kind,
-        name,
-        bytes: Bytes(bytes),
-    })
 }

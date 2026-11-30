@@ -733,9 +733,15 @@ async fn sent_with(
         run.send_window
             .sending(Some(hand_over.lease.as_ref()), PAGE_REQUEST.name)
             .await?;
-        // An Effect a handler sends through `page.request` inside a
-        // declaration never goes through a Fetch backend (ADR 0106).
-        let transport = if run.send_window.in_effect() {
+        // An Effect or Secret-bearing request a handler sends through
+        // `page.request` never goes through a Fetch backend (ADRs 0092, 0104
+        // and 0106).
+        let has_secrets = params
+            .secret_headers
+            .as_ref()
+            .is_some_and(|m| !m.is_empty())
+            || params.json_secrets.as_ref().is_some_and(|m| !m.is_empty());
+        let transport = if run.send_window.in_effect() || has_secrets {
             http.engine_transport()
         } else {
             Arc::clone(&http.transport)

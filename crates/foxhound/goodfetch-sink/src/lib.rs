@@ -11,6 +11,7 @@
 //! against its `crawl.min_sink_guarantee`, to deliver to them while it goes
 //! and to finish them at its end; [`contribution`] answers `sink.probe`.
 
+pub mod bridge;
 mod contract;
 pub mod dead_letters;
 mod driver;
@@ -20,6 +21,7 @@ pub mod ftp;
 mod guarantee;
 pub mod mysql;
 pub mod object_store_sink;
+pub mod plugin_sink;
 pub mod postgres;
 pub mod report;
 mod run;
@@ -32,6 +34,11 @@ mod sync;
 pub mod throughput;
 pub mod webhook;
 
+pub use bridge::{
+    BridgeProtocol, BridgeSink, BridgeSinkConfig, BridgeSinkError, ContainerRuntime, HostOs,
+    ImageRef, PartyText, RuntimeFailure, RuntimeKind, admit_bridge_sink, fuzz_bridge_messages,
+    parse_bridge_image, release_bridge_config,
+};
 pub use contract::{
     Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
     Written,
@@ -47,6 +54,7 @@ pub use ftp::{FtpDestination, FtpSinkError, map_ftp_error};
 pub use guarantee::{meets, require};
 pub use mysql::{DEFAULT_MYSQL_TARGET, MySqlError, MySqlSink, map_mysql_error};
 pub use object_store_sink::{ObjectStoreBackend, ObjectStoreDestination, ObjectStoreError};
+pub use plugin_sink::{PluginSink, PluginSinkError, SinkAccounts};
 pub use postgres::{DEFAULT_POSTGRES_TARGET, PostgresError, PostgresSink, map_postgres_error};
 pub use report::{SinkReportPart, SinkStateRow};
 pub use run::{Delivery, DeliveryHost, Sinks, contribution};

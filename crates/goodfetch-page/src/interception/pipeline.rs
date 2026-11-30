@@ -194,22 +194,33 @@ struct Fetching {
     response: oneshot::Sender<PausedRequest>,
 }
 
-/// The latest requests the Session's proxy credentials were given for, so a
-/// second 407 for one of them is a refusal (STYLE.md: every buffer is
-/// bounded).
-#[derive(Default)]
-struct Authenticated {
-    requests: BTreeSet<PausedId>,
-    order: VecDeque<PausedId>,
+/// Which side issued an HTTP authentication challenge for a paused request:
+/// the Session's proxy/egress relay (`407`) and the origin site (`401`) share
+/// the same CDP `requestId` on one navigation, so each is answered once
+/// independently (ADRs 0053 and 0092).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AuthScope {
+    Proxy,
+    Server,
 }
 
-/// The most requests [`Authenticated`] keeps.
+/// The latest requests credentials were given for, keyed by `(request, scope)`,
+/// so a second 407 or second 401 for the same request is a refusal while a
+/// relay 407 never suppresses a site's 401 (STYLE.md: every buffer is bounded).
+#[derive(Default)]
+struct Authenticated {
+    requests: BTreeSet<(PausedId, AuthScope)>,
+    order: VecDeque<(PausedId, AuthScope)>,
+}
+
+/// The most `(request, scope)` entries [`Authenticated`] keeps.
 const AUTHENTICATED_LIMIT: usize = 1024;
 
 impl Authenticated {
-    /// Records `request`; whether it was recorded already.
-    fn seen(&mut self, request: &PausedId) -> bool {
-        if self.requests.contains(request) {
+    /// Records `(request, scope)`; whether it was recorded already.
+    fn seen(&mut self, request: &PausedId, scope: AuthScope) -> bool {
+        let key = (request.clone(), scope);
+        if self.requests.contains(&key) {
             return true;
         }
         if self.order.len() == AUTHENTICATED_LIMIT
@@ -217,8 +228,8 @@ impl Authenticated {
         {
             self.requests.remove(&oldest);
         }
-        self.requests.insert(request.clone());
-        self.order.push_back(request.clone());
+        self.requests.insert(key.clone());
+        self.order.push_back(key);
         false
     }
 }
@@ -542,8 +553,13 @@ impl PageContext {
     async fn authenticate(&self, required: AuthChallenge) {
         let navigation =
             required.loads_document() && required.frame() == self.driver.main_frame().as_str();
+        let scope = if required.by_proxy() {
+            AuthScope::Proxy
+        } else {
+            AuthScope::Server
+        };
         let challenged = authentication::answer(&self.driver, &required, || {
-            lock(&self.authenticated).seen(required.id())
+            lock(&self.authenticated).seen(required.id(), scope)
         })
         .await;
         let cancel_navigation = navigation

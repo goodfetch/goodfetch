@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::catalog::{
-    Authority, Entries, ErrorCodeDefinition, ErrorGroup, Event, EventClass, Instrument, Metric,
-    MetricLabel, ProtocolVersion, Setting, Stability, ValueKind, ValueShape, schema_of,
+    Authority, Entries, ErrorCodeDefinition, ErrorGroup, Event, EventClass, Instrument,
+    LabelValues, Metric, MetricLabel, ProtocolVersion, Setting, Stability, ValueKind, ValueShape,
+    schema_of,
 };
 use crate::page::PageId;
 use crate::settings::SettingLimit;
@@ -763,14 +764,14 @@ pub const SATURATION: Metric = Metric {
 /// The `kind` label of `goodfetch.governor.target`: every [`WorkKind`].
 pub const KIND_LABEL: MetricLabel = MetricLabel {
     name: "kind",
-    values: || crate::wire_name::all(&WorkKind::ALL),
+    values: LabelValues::Static(|| crate::wire_name::all(&WorkKind::ALL)),
 };
 
 /// The `source` label of `goodfetch.governor.pressure_source`: every
 /// [`PressureSource`].
 pub const SOURCE_LABEL: MetricLabel = MetricLabel {
     name: "source",
-    values: || crate::wire_name::all(&PressureSource::ALL),
+    values: LabelValues::Static(|| crate::wire_name::all(&PressureSource::ALL)),
 };
 
 /// `goodfetch.governor.target`: each kind's concurrency target.

@@ -57,6 +57,10 @@ pub const GROUP_STORE: &str = "group-store.sqlite";
 /// policy (ADR 0149).
 pub const ACCOUNTS_STORE: &str = "accounts-store.sqlite";
 
+/// The Exposed Daemon's completed-setup marker in the per-major folder
+/// (ADR 0049; ticket #668).
+pub const DAEMON_SETUP: &str = "daemon-setup.json";
+
 /// The Saved identity store's file in the per-major folder, shared by both
 /// Products (ADRs 0035 and 0098).
 pub const SAVED_IDENTITIES: &str = "saved-identities.sqlite";

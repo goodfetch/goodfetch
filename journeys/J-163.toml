@@ -1,0 +1,48 @@
+#:schema ./journey.schema.json
+id = "J-163"
+title = "Re-run only a crawl's failed requests"
+goal = """
+A person runs a crawl against Proving ground HTTP-incident pages that ends with \
+failed requests, lists those failures with `failedRequests()`, calls `retryFailed()` \
+once the incident has cleared, and reads the re-admitted count and new endings. \
+`retryFailed()` MUST re-admit exactly the requests `failedRequests()` listed in the \
+same Run and Datasets, returning the ended Run to `running` and finishing with every \
+Record once, and a second `retryFailed()` call when nothing remains to re-admit MUST \
+return 0 so a no-op is visible (ADRs 0102, 0117)."""
+area = 11
+product = "foxhound"
+status = "active"
+covers = ["story:11-1079"]
+
+[proving_ground]
+seed = 163
+tasks = [
+  { id = "incidents/2", digest = "c17935240a434ee7a17cb1b17b7ccc6d79cd0c53069502e02e5d8395b38d8025" },
+]
+
+[surfaces]
+sdk-rust = "M2"
+sdk-typescript = "M2"
+sdk-python = "M2"
+
+[[steps]]
+text = "Run a crawl over the HTTP-incident shelf with retries disabled so the incident page fails and the Run ends with failed requests"
+
+[[steps]]
+text = "List the Run's failed requests with `failedRequests()`"
+
+[[steps]]
+text = "Call `retryFailed()` once the incident has cleared and read the re-admitted count, the new outcomes and the Dataset's Records as the Run returns to `running` and finishes"
+
+[[steps]]
+text = "Call `retryFailed()` a second time once no failed requests remain"
+
+[[expect]]
+text = "The first `retryFailed()` returns the exact count `failedRequests()` listed, returns the ended Run to `running`, and finishes the same Run and Dataset with no Record twice"
+
+[[expect]]
+text = "The second `retryFailed()` returns 0, making the no-op visible"
+
+[[expect]]
+text = "The oracle verifies the shelf's Records"
+task = "incidents/2"

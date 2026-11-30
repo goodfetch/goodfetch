@@ -10,9 +10,9 @@
 //!   and `{/* end products */}`, each alone on its line;
 //! - a part marked as naming a Product sits between `{/* names: foxhound */}`
 //!   and `{/* end names */}`, and is left as written;
-//! - elsewhere, `{{executable}}`, `{{npm}}`, `{{import}}`, `{{connection}}`,
-//!   `{{engine_path_variable}}`, `{{installer}}` and `{{image}}` write the
-//!   rendering's Product's names (ADR 0090).
+//! - elsewhere, `{{product}}`, `{{product_full}}`, `{{executable}}`, `{{npm}}`,
+//!   `{{import}}`, `{{connection}}`, `{{engine_path_variable}}`, `{{installer}}`
+//!   and `{{image}}` write the rendering's Product's names (ADR 0090).
 //!
 //! A rendered line keeps its line in the source, so every finding and
 //! manifest entry names the line a writer edits.

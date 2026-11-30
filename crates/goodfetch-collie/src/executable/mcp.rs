@@ -153,6 +153,7 @@ fn render_doc_for_product(raw: &str, product: Product) -> Option<String> {
 
     let executable = product.executable_name();
     let product_name = product.name();
+    let product_full = format!("Goodfetch {product_name}");
     let mut rendered = out.join("\n");
     if raw.ends_with('\n') {
         rendered.push('\n');
@@ -160,6 +161,7 @@ fn render_doc_for_product(raw: &str, product: Product) -> Option<String> {
     Some(
         rendered
             .replace("{{executable}}", executable)
+            .replace("{{product_full}}", &product_full)
             .replace("{{product}}", product_name),
     )
 }

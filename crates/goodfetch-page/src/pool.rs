@@ -57,10 +57,10 @@ use goodfetch_engine::local_addresses::{self, BlockSizes, LocalAddresses, Rotati
 use goodfetch_engine::runs::outcome::record_panicked;
 use goodfetch_engine::settings::{RunSettings, Values};
 use goodfetch_engine::tasks::TaskStarter;
-use goodfetch_engine::tls::{CertificateExceptions, PinBook, Trust};
+use goodfetch_engine::tls::{CertificateExceptions, ClientCertificates, PinBook, Trust};
 use goodfetch_protocol::connection::PanicEnded;
 use goodfetch_protocol::egress::EGRESS_LOCAL_ADDRESSES;
-use goodfetch_protocol::tls::{TLS_ACCEPT_INVALID_CERTS, TLS_TRUSTED_CAS};
+use goodfetch_protocol::tls::{TLS_ACCEPT_INVALID_CERTS, TLS_CLIENT_CERTIFICATES, TLS_TRUSTED_CAS};
 use tokio::sync::{OnceCell, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
@@ -178,6 +178,10 @@ struct Shared {
     /// The Run's exceptions, which every Session's relay shares, so a host
     /// stopped as a changed key stays stopped for the whole Run.
     exceptions: CertificateExceptions,
+    /// The Run's client certificates (`tls.client_certificates`), which every
+    /// Session's relay shares so each listed domain's key is resolved at most
+    /// once per Run.
+    client_certificates: ClientCertificates,
     /// The authorities the Run's `tls.trusted_cas` trusts, read once.
     trust: OnceCell<Trust>,
     /// The Run's `egress.local_addresses`, which each Session draws its
@@ -305,6 +309,7 @@ impl Pool {
         let (losses, lost) = mpsc::channel(LOSSES);
         let limits = Limits::of(run.identity.settings().map(RunSettings::resolved));
         let exceptions = exceptions_of(&run);
+        let client_certificates = client_certificates_of(&run);
         let authority = authority_of(&run, &exceptions);
         let rotation = run
             .identity
@@ -321,6 +326,7 @@ impl Pool {
                 limits,
                 authority,
                 exceptions,
+                client_certificates,
                 trust: OnceCell::new(),
                 rotation,
                 dns: OnceCell::new(),
@@ -508,6 +514,7 @@ impl Pool {
             authority: shared.authority.clone(),
             exceptions: shared.exceptions.clone(),
             trust,
+            client_certificates: shared.client_certificates.clone(),
             application_settings: Arc::new(application_settings_of(&shared.pins)),
         }
     }
@@ -1859,24 +1866,26 @@ impl SeatShared {
 }
 
 /// The egress relay's certificate authority of `run`, made in memory now,
-/// constrained to the domains its `tls.accept_invalid_certs` and
-/// `tls.trusted_cas` list, its key's
+/// constrained to the domains its `tls.accept_invalid_certs`,
+/// `tls.trusted_cas` and `tls.client_certificates` list, its key's
 /// hash and its domains recorded in the Run's Provenance: none when it
 /// lists none. A Run whose authority cannot be made has none: its
 /// listed hosts are tunnelled, and the browser refuses their certificates.
 fn authority_of(run: &BrowserRun, exceptions: &CertificateExceptions) -> Option<Arc<Authority>> {
     let mut domains = exceptions.domains();
-    let trusted = run
-        .identity
-        .settings()
-        .map(|settings| settings.resolved().value(&TLS_TRUSTED_CAS))
-        .and_then(serde_json::Value::as_object);
-    for domain in trusted.into_iter().flat_map(serde_json::Map::keys) {
-        let Some(domain) = host_name::key(domain) else {
-            continue;
-        };
-        if !domains.contains(&domain) {
-            domains.push(domain);
+    for setting in [&TLS_TRUSTED_CAS, &TLS_CLIENT_CERTIFICATES] {
+        let listed = run
+            .identity
+            .settings()
+            .map(|settings| settings.resolved().value(setting))
+            .and_then(serde_json::Value::as_object);
+        for domain in listed.into_iter().flat_map(serde_json::Map::keys) {
+            let Some(domain) = host_name::key(domain) else {
+                continue;
+            };
+            if !domains.contains(&domain) {
+                domains.push(domain);
+            }
         }
     }
     if domains.is_empty() {
@@ -1924,4 +1933,27 @@ fn exceptions_of(run: &BrowserRun) -> CertificateExceptions {
             tracing::warn!(%error, "`tls.accept_invalid_certs` names no host, so it makes no exception");
             CertificateExceptions::default()
         })
+}
+
+/// The client certificates of `run`'s `tls.client_certificates`, whose
+/// private keys are resolved only when a handshake with a listed host opens
+/// (ADR 0042).
+fn client_certificates_of(run: &BrowserRun) -> ClientCertificates {
+    let Some(settings) = run.identity.settings() else {
+        return ClientCertificates::default();
+    };
+    let resolved = settings.resolved();
+    let layer = resolved
+        .effective(&TLS_CLIENT_CERTIFICATES)
+        .map(|effective| effective.layer);
+    ClientCertificates::listed(
+        resolved.value(&TLS_CLIENT_CERTIFICATES),
+        run.keys.secrets().clone(),
+        layer,
+        Some(run.identity.id().clone()),
+    )
+    .unwrap_or_else(|failure| {
+        tracing::warn!(%failure, "`tls.client_certificates` cannot be read, so no client certificate is presented");
+        ClientCertificates::default()
+    })
 }

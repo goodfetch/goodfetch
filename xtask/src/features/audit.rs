@@ -148,6 +148,24 @@ impl Reached {
     fn lost_dispatch_records(&self) -> bool {
         self.engine_served && !self.dispatched
     }
+
+    /// Whether the record shows the test reached `rpc` or was served by an
+    /// Attached engine, so every declaration it carries is judged (ADR 0072).
+    fn reached_rpc(&self) -> bool {
+        self.dispatched || self.engine_served
+    }
+
+    /// Appends one `command-unmatched` finding for each CLI command this test
+    /// ran whose arguments matched no `command:` Feature.
+    fn push_unmatched_findings(&self, test: &str, findings: &mut Vec<Finding>) {
+        for arguments in &self.unmatched {
+            findings.push(Finding::new(
+                "command-unmatched",
+                format!("`{arguments}` in {test}"),
+                "the CLI helper ran a command whose arguments name no `command:` Feature of the inventory",
+            ));
+        }
+    }
 }
 
 /// Whether a record's dispatch records are what show `kind`.
@@ -168,13 +186,7 @@ pub(crate) fn audit(
     let reached = read_records(root, records, &mut findings)?;
     let exit_codes = exit_codes(root)?;
     for (test, record) in &reached {
-        for arguments in &record.unmatched {
-            findings.push(Finding::new(
-                "command-unmatched",
-                format!("`{arguments}` in {test}"),
-                "the CLI helper ran a command whose arguments name no `command:` Feature of the inventory",
-            ));
-        }
+        record.push_unmatched_findings(test, &mut findings);
     }
     let mut by_test: BTreeMap<&str, Vec<(&Declaration, Kind, &str)>> = BTreeMap::new();
     let mut unmatched = BTreeSet::new();
@@ -215,7 +227,7 @@ pub(crate) fn audit(
         // Attached engine served, is judged at every level.
         let own = matches!(kind, Kind::Error | Kind::Event)
             && record.map_or(declaration.level == Level::Unit, |record| {
-                !record.dispatched && !record.engine_served
+                !record.reached_rpc()
             });
         if !own {
             by_test

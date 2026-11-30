@@ -32,6 +32,18 @@ export interface Settings {
      */
     readonly accessMode?: "standard" | "identified" | "stealth";
     /**
+     * The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+     *
+     * `browser.backend`.
+     */
+    readonly backend?: string | null;
+    /**
+     * Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+     *
+     * `browser.block_classification`.
+     */
+    readonly blockClassification?: boolean;
+    /**
      * The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
      *
      * `browser.block_resources`.
@@ -143,6 +155,14 @@ export interface Settings {
      * `cache.mode`.
      */
     readonly mode?: "off" | "revalidate" | "replay";
+  };
+  readonly challenge?: {
+    /**
+     * The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `challenge.solver`.
+     */
+    readonly solver?: string | null;
   };
   readonly checkpoint?: {
     /**
@@ -531,7 +551,7 @@ export interface Settings {
    *
    * `plugins`.
    */
-  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
+  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly bridgeSinks?: readonly string[]; readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
   readonly politeness?: {
     /**
      * Whether a Run sharing Politeness takes each key's Delegation: while no other engine of the user uses a key, its engine keeps the key's Permits and state in memory, each Permit with no transaction on the Politeness file, and writes to the file at once what a site asked (a 429, a `Retry-After`, a backoff, a halved ceiling, a new Crawl-delay). Another engine that needs the key recalls it, and one whose holder is gone reclaims it, its delay counted from the reclaim. `false` takes and gives back each Permit in transactions of the file, unless the Run's engine already holds the key's Delegation for another Run: the Permit then comes from memory too, so the key's limits hold across both Runs. Ignored at `politeness.sharing: run`.
@@ -753,6 +773,14 @@ export interface Settings {
        */
       readonly watchRuns?: number;
     };
+  };
+  readonly search?: {
+    /**
+     * The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `search.provider`.
+     */
+    readonly provider?: string | null;
   };
   readonly secrets?: {
     /**
@@ -1070,6 +1098,18 @@ export interface RunSettings {
      */
     readonly accessMode?: "standard" | "identified" | "stealth";
     /**
+     * The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+     *
+     * `browser.backend`.
+     */
+    readonly backend?: string | null;
+    /**
+     * Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+     *
+     * `browser.block_classification`.
+     */
+    readonly blockClassification?: boolean;
+    /**
      * The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
      *
      * `browser.block_resources`.
@@ -1181,6 +1221,14 @@ export interface RunSettings {
      * `cache.mode`.
      */
     readonly mode?: "off" | "revalidate" | "replay";
+  };
+  readonly challenge?: {
+    /**
+     * The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `challenge.solver`.
+     */
+    readonly solver?: string | null;
   };
   readonly checkpoint?: {
     /**
@@ -1549,7 +1597,7 @@ export interface RunSettings {
    *
    * `plugins`.
    */
-  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
+  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly bridgeSinks?: readonly string[]; readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
   readonly politeness?: {
     /**
      * Whether a Run sharing Politeness takes each key's Delegation: while no other engine of the user uses a key, its engine keeps the key's Permits and state in memory, each Permit with no transaction on the Politeness file, and writes to the file at once what a site asked (a 429, a `Retry-After`, a backoff, a halved ceiling, a new Crawl-delay). Another engine that needs the key recalls it, and one whose holder is gone reclaims it, its delay counted from the reclaim. `false` takes and gives back each Permit in transactions of the file, unless the Run's engine already holds the key's Delegation for another Run: the Permit then comes from memory too, so the key's limits hold across both Runs. Ignored at `politeness.sharing: run`.
@@ -1771,6 +1819,14 @@ export interface RunSettings {
        */
       readonly watchRuns?: number;
     };
+  };
+  readonly search?: {
+    /**
+     * The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `search.provider`.
+     */
+    readonly provider?: string | null;
   };
   readonly secrets?: {
     /**
@@ -2420,6 +2476,8 @@ const SPELLING: Spelling = {
   }],
   browser: ["browser", {
     accessMode: "access_mode",
+    backend: "backend",
+    blockClassification: "block_classification",
     blockResources: "block_resources",
     cdpCommandLog: "cdp_command_log",
     colorScheme: "color_scheme",
@@ -2447,6 +2505,9 @@ const SPELLING: Spelling = {
     maxAgeCeiling: "max_age_ceiling",
     maxSize: "max_size",
     mode: "mode",
+  }],
+  challenge: ["challenge", {
+    solver: "solver",
   }],
   checkpoint: ["checkpoint", {
     interval: "interval",
@@ -2498,6 +2559,8 @@ const SPELLING: Spelling = {
     advertiseURL: "advertise_url",
     drainGrace: "drain_grace",
     idleTimeout: "idle_timeout",
+    programTokens: "program_tokens",
+    setupToken: "setup_token",
     tls: ["tls", {
       certFile: "cert_file",
       keyFile: "key_file",
@@ -2625,7 +2688,7 @@ const SPELLING: Spelling = {
       url: "url",
     }],
   }],
-  plugins: { setting: "plugins", value: { values: { fields: { "approved": ["approved", { fields: { "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } }], "reduced_confinement": "reducedConfinement" } } } },
+  plugins: { setting: "plugins", value: { values: { fields: { "approved": ["approved", { fields: { "bridge_sinks": "bridgeSinks", "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } }], "reduced_confinement": "reducedConfinement" } } } },
   politeness: ["politeness", {
     degradedMax: "degraded_max",
     delegation: "delegation",
@@ -2672,6 +2735,7 @@ const SPELLING: Spelling = {
     echoRepeats: "echo_repeats",
   }],
   savedIdentity: ["saved_identity", {
+    cookieExpiryWindow: "cookie_expiry_window",
     maxUnusedAge: "max_unused_age",
   }],
   schedule: ["schedule", {
@@ -2693,6 +2757,9 @@ const SPELLING: Spelling = {
     }],
     tick: "tick",
     wakeThreshold: "wake_threshold",
+  }],
+  search: ["search", {
+    provider: "provider",
   }],
   secretProviders: ["secret_providers", {
     awsSm: ["aws_sm", {

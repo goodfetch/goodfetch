@@ -526,14 +526,14 @@ pub(super) async fn run_hand_over(
         .browser
         .engine
         .recordings()
-        .is_replaying(run.identity.id());
+        .is_replaying(run.browser.identity.id());
     // The Run reads robots.txt from the copy its user's runs share in the
     // Politeness file (ADR 0086); a crawl whose Politeness paces nothing
     // records no start, send or latency in it (ADR 0138). A replaying Run
     // takes no Politeness permit/delay/backoff and neither reads nor writes
     // the shared robots.txt copy (ADR 0105).
     let paces = !replaying && goodfetch_frontier::paces(settings);
-    let robots_txt = RobotsTxtCopies::of(&run.identity, &run.own_robots_txt);
+    let robots_txt = RobotsTxtCopies::of(&run.browser.identity, &run.browser.own_robots_txt);
     let shared = if !replaying
         && (paces
             || site_preferences.reads_robots_txt(Request::CrawlRequest)
@@ -606,7 +606,7 @@ impl std::fmt::Debug for HandlerLease {
             .debug_struct("HandlerLease")
             .field("lease", &self.lease)
             .field("watch", &self.watch)
-            .field("run", self.run.identity.id())
+            .field("run", self.run.browser.identity.id())
             .field("request_id", &self.request_id)
             .field("in_flight", &self.in_flight)
             .finish()
@@ -625,7 +625,7 @@ impl LeaseCheck for HandlerLease {
     fn permit_wait(&self, _url: &str) -> PermitWait {
         let (stop, stopped) = oneshot::channel::<()>();
         let waiting = self.clone();
-        self.run.identity.spawn(self.watch.over(async move {
+        self.run.browser.identity.spawn(self.watch.over(async move {
             let id = &waiting.request_id;
             let run = &waiting.run;
             waiting.in_flight.lock().await.permit_wait_began(run, id);
@@ -638,7 +638,7 @@ impl LeaseCheck for HandlerLease {
     fn admission_wait(&self, kind: goodfetch_protocol::governor::WorkKind) -> PermitWait {
         let (stop, stopped) = oneshot::channel::<()>();
         let waiting = self.clone();
-        self.run.identity.spawn(self.watch.over(async move {
+        self.run.browser.identity.spawn(self.watch.over(async move {
             let id = &waiting.request_id;
             let run = &waiting.run;
             waiting
@@ -835,7 +835,7 @@ pub(super) async fn attempt(
         ),
     };
     let document = document.into_inner().filter(|_| ran);
-    note_unparsable_retry_after(&run.identity, &hand_over, document.as_ref()).await;
+    note_unparsable_retry_after(&run.browser.identity, &hand_over, document.as_ref()).await;
     let waiting_for_admission = in_flight
         .lock()
         .await
@@ -1097,7 +1097,7 @@ impl On<'_> {
             }
             (AttemptPlan::ForcedWalled(_), _) => {
                 record_block(
-                    &self.run.trace,
+                    &self.run.browser.trace,
                     self.leased,
                     self.session,
                     &BlockCause::ConsentRequired,
@@ -1217,7 +1217,7 @@ impl On<'_> {
         response: Option<PageResponse>,
     ) -> CrawlRequestHandleParams {
         CrawlRequestHandleParams {
-            run_id: self.run.identity.id().clone(),
+            run_id: self.run.browser.identity.id().clone(),
             crawl_request: self.leased.crawl_request.clone(),
             attempt: self.leased.attempt,
             lease_epoch: self.leased.lease_epoch,
@@ -1412,7 +1412,13 @@ impl On<'_> {
             &self.leased.crawl_request.id,
             &self.leased.waiting.key,
         );
-        let place = self.run.governor.share().admit(WorkKind::BrowserPage).await;
+        let place = self
+            .run
+            .browser
+            .governor
+            .share()
+            .admit(WorkKind::BrowserPage)
+            .await;
         // The loop answers from memory, at once: the attempt waits for it
         // whatever its lease, so the Session it draws is always settled.
         let drawn = escalating
@@ -1423,7 +1429,7 @@ impl On<'_> {
                 domain_key: self.leased.waiting.key.clone(),
                 host: goodfetch_frontier::host_of(&self.leased.crawl_request.url).to_owned(),
                 settings: escalating.settings,
-                now: self.run.identity.clock().wall(),
+                now: self.run.browser.identity.clock().wall(),
                 place: HeldPlace::holding(place),
             })
             .await;
@@ -1460,7 +1466,7 @@ impl On<'_> {
         match self.sends_from {
             SendsFrom::Browser => tiers.in_browser(
                 http,
-                &self.run.identity,
+                &self.run.browser.identity,
                 self.in_browser,
                 self.hand_over,
                 self.context,
@@ -1593,7 +1599,7 @@ impl On<'_> {
         http: &HttpTier,
         sample: &ForcedSample,
     ) -> (Answer, Option<(ForcedSample, ForcedOutcome)>) {
-        let limits = Limits::of_run(self.run.identity.settings());
+        let limits = Limits::of_run(self.run.browser.identity.settings());
         let capture = Capture::under(limits);
         let browser = self
             .browser_run(
@@ -1630,7 +1636,7 @@ impl On<'_> {
                 let calls = capture.calls();
                 let plan = infer_plan(&document, &calls);
                 tracing::debug!(
-                    run_id = %self.run.identity.id(),
+                    run_id = %self.run.browser.identity.id(),
                     work_item = %self.leased.crawl_request.id,
                     calls = calls.len(),
                     ?plan,
@@ -1785,7 +1791,7 @@ impl On<'_> {
         tiering: &Tiering,
         escalated: Option<&'static str>,
     ) -> Result<(BrowserRun, Option<crate::staging::SetAside>, Capture, bool), Answer> {
-        let limits = Limits::of_run(self.run.identity.settings());
+        let limits = Limits::of_run(self.run.browser.identity.settings());
         if tiering.blocking_off {
             let capture = Capture::under(limits);
             let browser = self
@@ -1857,7 +1863,7 @@ impl On<'_> {
     /// Whether this request's host is covered by the Run's `wall_domains`
     /// allowance (and not in `wall_denied_domains`; ADR 0052).
     fn wall_allowed(&self) -> bool {
-        let Some(settings) = self.run.identity.settings() else {
+        let Some(settings) = self.run.browser.identity.settings() else {
             return false;
         };
         let host = goodfetch_frontier::host_of(&self.leased.crawl_request.url);
@@ -1885,7 +1891,7 @@ impl On<'_> {
         let document = goodfetch_frontier::Url::parse(&self.leased.crawl_request.url).ok()?;
         let calls = capture.calls();
         let plan = infer_plan(&document, &calls);
-        tracing::debug!(run_id = %self.run.identity.id(), work_item = %self.leased.crawl_request.id, calls = calls.len(), ?plan, "a sample's browser calls were read as a plan");
+        tracing::debug!(run_id = %self.run.browser.identity.id(), work_item = %self.leased.crawl_request.id, calls = calls.len(), ?plan, "a sample's browser calls were read as a plan");
         let plan = plan?;
         let from = if sender
             .aside(tiering, sent_on, (&REPLAYED, Some(&plan)), browser)
@@ -2138,7 +2144,7 @@ impl On<'_> {
         tokio::select! {
             biased;
             checked = async {
-                address_check(&run.identity, http, leased).await?;
+                address_check(&run.browser.identity, http, leased).await?;
                 if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
                     self.site_preferences_judged(Request::CrawlRequest, &url)
                         .await?;
@@ -2167,7 +2173,7 @@ impl On<'_> {
             ) => opened.map_err(|error| failed(&error))?,
             _ = lease.ended() => return Err(Answer::LeaseEnded),
         };
-        if let Some(refused) = refused_type(tiers, &page_id, &run.identity, leased).await {
+        if let Some(refused) = refused_type(tiers, &page_id, &run.browser.identity, leased).await {
             return Err(refused);
         }
         let after = after_fetch(navigated.response.is_some(), true);
@@ -2187,7 +2193,7 @@ impl On<'_> {
             .and_then(|response| tiers.light_exception(&page_id, &response.url));
         let recorded = tier_provenance(choice, how);
         record_tier(
-            &run.trace,
+            &run.browser.trace,
             leased,
             lease,
             (recorded, no_wall_test),
@@ -2261,7 +2267,7 @@ impl On<'_> {
             Found::Unreadable(call) => {
                 tiers.close(page_id);
                 record_tier(
-                    &run.trace,
+                    &run.browser.trace,
                     leased,
                     lease,
                     (recorded.clone(), no_wall_test),
@@ -2276,7 +2282,7 @@ impl On<'_> {
             Found::Blocked(cause, error) => {
                 tiers.close(page_id);
                 record_tier(
-                    &run.trace,
+                    &run.browser.trace,
                     leased,
                     lease,
                     (recorded.clone(), no_wall_test),
@@ -2285,7 +2291,7 @@ impl On<'_> {
                     facts.origin.clone(),
                 )
                 .await;
-                record_block(&run.trace, leased, self.session, &cause).await;
+                record_block(&run.browser.trace, leased, self.session, &cause).await;
                 return Some(match self.on_block(&cause, choice, how) {
                     Action::MoveToBrowser => Ok(escalated_unhandled(
                         BLOCKED,
@@ -2298,7 +2304,7 @@ impl On<'_> {
             Found::Readable => {}
         }
         record_tier(
-            &run.trace,
+            &run.browser.trace,
             leased,
             lease,
             (recorded.clone(), no_wall_test),
@@ -2311,9 +2317,14 @@ impl On<'_> {
             facts.origin,
             Some(goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseCache { .. })
         ) {
-            let _ = self.run.charging.reclassify_request_as_cache_hit().await;
+            let _ = self
+                .run
+                .browser
+                .charging
+                .reclassify_request_as_cache_hit()
+                .await;
         }
-        match judged(&run.identity, tiering, page_id).await {
+        match judged(&run.browser.identity, tiering, page_id).await {
             Some(Judged::Passed) | None => None,
             Some(Judged::Failed(error)) => {
                 tiers.close(page_id);
@@ -2417,7 +2428,7 @@ impl On<'_> {
         let fetched = tokio::select! {
             biased;
             document = async {
-                address_check(&run.identity, http, leased).await?;
+                address_check(&run.browser.identity, http, leased).await?;
                 if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
                     self.site_preferences_judged(Request::CrawlRequest, &url)
                         .await?;
@@ -2467,7 +2478,7 @@ impl On<'_> {
             // retry; a skipped request's are noted now (ADR 0120).
             Stop::Skipped(skip) => {
                 tracing::debug!(
-                    run_id = %self.run.identity.id(),
+                    run_id = %self.run.browser.identity.id(),
                     work_item = %self.leased.crawl_request.id,
                     reason = ?skip.reason,
                     message = skip.message,
@@ -2564,7 +2575,7 @@ impl On<'_> {
         if let Some(http) = self.http {
             tokio::select! {
                 biased;
-                checked = address_check(&run.identity, http, leased) => checked?,
+                checked = address_check(&run.browser.identity, http, leased) => checked?,
                 _ = lease.ended() => return Err(Answer::LeaseEnded),
             }
         }
@@ -2595,7 +2606,7 @@ impl On<'_> {
         hand_over: &Arc<HandOver>,
     ) -> Result<(), Answer> {
         if tiers
-            .browser_session_open(self.run.identity.id(), self.in_browser)
+            .browser_session_open(self.run.browser.identity.id(), self.in_browser)
             .await
         {
             return Ok(());
@@ -2736,7 +2747,7 @@ impl On<'_> {
         if !matches!(how, Chosen::Sample(_))
             && let Some(decoy) = reached_through_trap(leased)
         {
-            tracing::debug!(run_id = %run.identity.id(), work_item = %leased.crawl_request.id, "a page reached through a suspected trap link is a decoy on the browser tier");
+            tracing::debug!(run_id = %run.browser.identity.id(), work_item = %leased.crawl_request.id, "a page reached through a suspected trap link is a decoy on the browser tier");
             return ended(decoy);
         }
         if let Some(answer) = self.ended_in(&[CrawlHookStage::BeforeNavigation]).await {
@@ -2764,7 +2775,7 @@ impl On<'_> {
         {
             return ended(answer);
         }
-        if let Some(refused) = refused_type(tiers, &page_id, &run.identity, leased).await {
+        if let Some(refused) = refused_type(tiers, &page_id, &run.browser.identity, leased).await {
             return ended(refused);
         }
         let after = after_fetch(navigated.response.is_some(), true);
@@ -2793,7 +2804,7 @@ impl On<'_> {
             None => None,
         };
         record_tier(
-            &run.trace,
+            &run.browser.trace,
             leased,
             lease,
             (tier_provenance(&browser, how), false),
@@ -2957,7 +2968,7 @@ impl On<'_> {
         let page_url = response.map_or(self.leased.crawl_request.url.as_str(), |r| r.url.as_str());
         let signature = tiers
             .browser_signature(
-                &self.run.identity,
+                &self.run.browser.identity,
                 page_id,
                 page_url,
                 self.hand_over.extractor,
@@ -3392,11 +3403,11 @@ async fn handled(
     (params, sent_at): (&CrawlRequestHandleParams, &Mutex<Option<SystemTime>>),
     lease: &WorkItemLease,
 ) -> Answer {
-    *sent_at.lock().await = Some(run.identity.clock().wall());
+    *sent_at.lock().await = Some(run.browser.identity.clock().wall());
     if let Some(code_free) = code_free {
         return tokio::select! {
             biased;
-            handled = code_free.handled(params, run.identity.point_in_time()) => match handled {
+            handled = code_free.handled(params, run.browser.identity.point_in_time()) => match handled {
                 Ok((handled, fields)) => {
                     lease.fields_read(fields);
                     Answer::Handled(handled)
@@ -3437,10 +3448,10 @@ async fn handled(
             _ = lease.ended() => {
                 sent.cancel().await;
                 let after = watch::after(
-                    run.identity.metrics(),
+                    run.browser.identity.metrics(),
                     late(Arc::clone(run), lease.clone(), sent),
                 );
-                run.identity.spawn(after);
+                run.browser.identity.spawn(after);
                 Answer::LeaseEnded
             }
         },
@@ -3487,16 +3498,16 @@ pub(super) fn leased_count(run: &RunIdentity) -> Counted {
 async fn late(run: Arc<CrawlRun>, lease: WorkItemLease, mut sent: Sent<CrawlRequestHandled>) {
     tokio::select! {
         biased;
-        () = run.identity.owner().cancelled() => {}
+        () = run.browser.identity.owner().cancelled() => {}
         answer = sent.answer() => {
             if let Ok(handled) = answer {
-                match lease.commit(&run.state, run.keys.secrets().mask().masks(), handled.records, run.identity.point_in_time()).await {
-                    Err(CommitError::LeaseLost) => record_outcome(&run.identity, LEASE_LOST.name),
+                match lease.commit(&run.browser.state, run.browser.keys.secrets().mask().masks(), handled.records, run.browser.identity.point_in_time()).await {
+                    Err(CommitError::LeaseLost) => record_outcome(&run.browser.identity, LEASE_LOST.name),
                     Err(CommitError::Refused(refused)) => {
-                        tracing::debug!(code = refused.code(), run_id = %run.identity.id(), "a late answer's Records were refused");
+                        tracing::debug!(code = refused.code(), run_id = %run.browser.identity.id(), "a late answer's Records were refused");
                     }
                     Err(CommitError::RunState(error)) => {
-                        tracing::debug!(%error, run_id = %run.identity.id(), "a late answer was not written");
+                        tracing::debug!(%error, run_id = %run.browser.identity.id(), "a late answer was not written");
                     }
                     Ok(_) => {}
                 }

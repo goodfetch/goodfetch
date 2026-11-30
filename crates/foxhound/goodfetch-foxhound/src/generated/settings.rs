@@ -1036,6 +1036,18 @@ pub mod fetch {
         ],
     );
 
+    /// Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.
+    ///
+    /// `fetch.backend_capabilities`.
+    pub const BACKEND_CAPABILITIES: crate::settings::Setting<Vec<BackendCapabilitiesItem>> =
+        crate::settings::Setting::new(
+            "fetch.backend_capabilities",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
     /// Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).
     ///
     /// `fetch.block_classification`.
@@ -1115,6 +1127,27 @@ pub mod fetch {
             ::goodfetch_protocol::catalog::SettingScope::Run,
         ],
     );
+
+    /// A word a setting of this module takes, as the catalog spells it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum BackendCapabilitiesItem {
+        /// `http2`.
+        Http2,
+        /// `proxies`.
+        Proxies,
+        /// `tls_impersonation`.
+        TlsImpersonation,
+    }
+
+    impl ::goodfetch_protocol::catalog::SettingWord for BackendCapabilitiesItem {
+        fn word(&self) -> &'static str {
+            match self {
+                Self::Http2 => "http2",
+                Self::Proxies => "proxies",
+                Self::TlsImpersonation => "tls_impersonation",
+            }
+        }
+    }
 
     /// A word a setting of this module takes, as the catalog spells it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

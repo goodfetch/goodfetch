@@ -180,6 +180,16 @@ pub const SHEET_CAPACITY_EXCEEDED: ErrorCode = ErrorCode::from_static("sheet_cap
 /// A Sink of a crawl's Run proved a weaker Guarantee class than the Run's `crawl.min_sink_guarantee`, or its probe failed, so the Run was refused at its start and did no work. The details name the Sink, the class required, the class its probe proved, if any, and the cause of a failed probe. Deliver to a destination that proves the class, such as a Fenced SQLite Sink, or lower `crawl.min_sink_guarantee`.
 pub const SINK_GUARANTEE_UNMET: ErrorCode = ErrorCode::from_static("sink_guarantee_unmet");
 
+/// `sink_handler_failed`, in the `program` group, retryable.
+///
+/// The Sink Plugin or registered SDK Sink handler named by `sinks.<name>` raised an exception or answered a `sink.*` call with what the engine cannot take. For a process Plugin, its text is logged, never returned. Retried on ADR 0008's delivery schedule with the same delivery ID.
+pub const SINK_HANDLER_FAILED: ErrorCode = ErrorCode::from_static("sink_handler_failed");
+
+/// `sink_unavailable`, in the `unavailable` group, retryable.
+///
+/// No one answers for the Sink named by `sinks.<name>`: no installed `sink` Plugin has its name, its process or Bridge Sink container cannot start or exited, or its registered SDK handler dropped the delivery. Retried on ADR 0008's delivery schedule with the same delivery ID.
+pub const SINK_UNAVAILABLE: ErrorCode = ErrorCode::from_static("sink_unavailable");
+
 /// `staging_full`, in the `program` group, not retryable.
 ///
 /// The call would stage one more admission (an enqueue, an `enqueueLinks` call or a seed added through `ctx.run`) with an attempt that already staged `crawl.max_staged_enqueues` of them, which the attempt holds in the engine's memory until it commits. Nothing was staged. Enqueue many links with one `enqueueLinks` call, or raise the setting, which `limit` names.
@@ -191,4 +201,4 @@ pub const STAGING_FULL: ErrorCode = ErrorCode::from_static("staging_full");
 pub const WEBSUB_LISTENER_REQUIRED: ErrorCode = ErrorCode::from_static("websub_listener_required");
 
 /// Every Error code only Foxhound's catalog carries, in the catalog's order.
-pub const ALL: &[ErrorCode] = &[ATTEMPT_ENDED, BROWSER_REQUIRED, CLIENT_GONE, CRAWL_NOT_IMPORTABLE, DATASET_DUPLICATE, DATASET_KEY_INVALID, DATASET_UNKNOWN, EFFECT_STAGING_REFUSED, FETCH_BACKEND_UNAVAILABLE, FETCH_HANDLER_FAILED, HANDLER_FAILED, HANDLER_LOST, HOOK_INEFFECTIVE, HOOK_UNDECLARED, HOOK_UNKNOWN, LABEL_DUPLICATE, LABEL_UNHANDLED, LABEL_UNKNOWN, LEASE_LOST, PARTITIONS_EXCEED_GROUP_MEMBERS, PARTITIONS_NEED_GROUP, PAYLOAD_INVALID, PAYLOAD_SCHEMA_CHANGED, QUERY_FAILED, QUERY_INVALID, QUERY_MEMORY_EXCEEDED, RECORD_INVALID, RESPONSE_NOT_DOCUMENT, RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE, RESPONSES_NOT_KEPT, RETRY_REQUESTED, RUN_NOT_CONTINUOUS, SAMPLE_CRAWL_REFUSED, SHEET_CAPACITY_EXCEEDED, SINK_GUARANTEE_UNMET, STAGING_FULL, WEBSUB_LISTENER_REQUIRED];
+pub const ALL: &[ErrorCode] = &[ATTEMPT_ENDED, BROWSER_REQUIRED, CLIENT_GONE, CRAWL_NOT_IMPORTABLE, DATASET_DUPLICATE, DATASET_KEY_INVALID, DATASET_UNKNOWN, EFFECT_STAGING_REFUSED, FETCH_BACKEND_UNAVAILABLE, FETCH_HANDLER_FAILED, HANDLER_FAILED, HANDLER_LOST, HOOK_INEFFECTIVE, HOOK_UNDECLARED, HOOK_UNKNOWN, LABEL_DUPLICATE, LABEL_UNHANDLED, LABEL_UNKNOWN, LEASE_LOST, PARTITIONS_EXCEED_GROUP_MEMBERS, PARTITIONS_NEED_GROUP, PAYLOAD_INVALID, PAYLOAD_SCHEMA_CHANGED, QUERY_FAILED, QUERY_INVALID, QUERY_MEMORY_EXCEEDED, RECORD_INVALID, RESPONSE_NOT_DOCUMENT, RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE, RESPONSES_NOT_KEPT, RETRY_REQUESTED, RUN_NOT_CONTINUOUS, SAMPLE_CRAWL_REFUSED, SHEET_CAPACITY_EXCEEDED, SINK_GUARANTEE_UNMET, SINK_HANDLER_FAILED, SINK_UNAVAILABLE, STAGING_FULL, WEBSUB_LISTENER_REQUIRED];

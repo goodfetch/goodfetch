@@ -265,6 +265,9 @@ struct Shared {
     lost: watch::Sender<bool>,
     /// The main frame's document and the load states it reached.
     document: watch::Sender<Document>,
+    /// Whether a Human pause currently holds the page (ADR 0092): model waits
+    /// on document load states wait for this to clear before resolving.
+    human_paused: watch::Sender<bool>,
     /// The response observer its Session registered, and what it keeps,
     /// read once when the page opened; matching responses enqueue onto its
     /// single reader task without spawning a task per response (ADR 0140).
@@ -364,6 +367,11 @@ struct State {
     /// judged for its Block cause: by the call that waited for its
     /// navigation, or else by the page's next call.
     judged: Option<String>,
+    /// Active Human pauses holding this page: while non-zero, page events and
+    /// waiters are withheld from Clients acting for a model (ADR 0092).
+    human_pause_depth: usize,
+    /// Events withheld from model Clients during the current Human pause.
+    withheld_from_models: u64,
 }
 
 /// One request, at its latest hop.
@@ -406,6 +414,8 @@ struct Waiter {
     /// The form of the waiting call's Client, whose spelling its errors
     /// take.
     form: Form,
+    /// Whether the waiting Client acts for a model (ADR 0092).
+    for_model: bool,
     answer: oneshot::Sender<Result<PageExchange, CallError>>,
 }
 
@@ -413,10 +423,53 @@ struct Waiter {
 /// its events wait in for the call to send them.
 struct Listener {
     id: u64,
+    /// Whether the listening Client acts for a model (ADR 0092).
+    for_model: bool,
     queue: mpsc::Sender<Published>,
     /// Told when its queue was full and it was removed: its call raises
     /// `page_events_lost`.
     overflowed: Option<oneshot::Sender<()>>,
+}
+
+/// Keeps a page's events withheld from Clients acting for a model while a
+/// Human pause holds that page (ADR 0092). Dropping it releases the hold.
+pub(crate) struct HumanPauseEventHold {
+    shared: Arc<Shared>,
+    released: bool,
+}
+
+impl HumanPauseEventHold {
+    /// Releases the hold and returns how many page events were withheld from
+    /// model Clients during the pause.
+    pub(crate) fn finish(mut self) -> u64 {
+        self.released = true;
+        release_human_pause_hold(&self.shared)
+    }
+}
+
+impl Drop for HumanPauseEventHold {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = release_human_pause_hold(&self.shared);
+        }
+    }
+}
+
+fn release_human_pause_hold(shared: &Shared) -> u64 {
+    let Some(mut state) = shared.state.lock_on_drop() else {
+        return 0;
+    };
+    state.human_pause_depth = state.human_pause_depth.saturating_sub(1);
+    let withheld = state.withheld_from_models;
+    if state.human_pause_depth == 0 {
+        state.withheld_from_models = 0;
+        shared.human_paused.send_replace(false);
+        document::answer_url_waiters(
+            &mut state,
+            document::UrlReached::Committed(shared.document.borrow().generation()),
+        );
+    }
+    withheld
 }
 
 /// A listener, which listens until dropped.
@@ -596,6 +649,7 @@ impl PageEvents {
             runtime_refused: std::sync::OnceLock::new(),
             lost: watch::Sender::new(false),
             document: watch::Sender::new(Document::blank()),
+            human_paused: watch::Sender::new(false),
             observing,
             run,
         });
@@ -708,10 +762,11 @@ impl PageEvents {
     }
 
     /// Arms a listener for `event` now: the event is published while it
-    /// listens. When the event needs `Runtime` and no listener asked for it
-    /// yet, it is asked for now, which the Run's clock dates, unless the
-    /// page refuses it: the listener then raises its refusal.
-    pub(crate) fn listen(&self, event: PageEventName) -> Listening {
+    /// listens, unless `for_model` and a Human pause holds the page (ADR 0092).
+    /// When the event needs `Runtime` and no listener asked for it yet, it is
+    /// asked for now, which the Run's clock dates, unless the page refuses it:
+    /// the listener then raises its refusal.
+    pub(crate) fn listen(&self, event: PageEventName, for_model: bool) -> Listening {
         let (queue, events) = mpsc::channel(LISTENER_LIMIT);
         let (overflowed, overflow) = oneshot::channel();
         let needs_runtime = matches!(event, PageEventName::Console | PageEventName::PageError);
@@ -735,6 +790,7 @@ impl PageEvents {
         if !*self.shared.closed.borrow() {
             state.listeners.entry(event).or_default().push(Listener {
                 id,
+                for_model,
                 queue,
                 overflowed: Some(overflowed),
             });
@@ -752,6 +808,23 @@ impl PageEvents {
             events,
             overflowed: overflow,
             armed: runtime.then(|| arm_runtime(&self.shared)),
+        }
+    }
+
+    /// Marks the page as held in a Human pause so its events are withheld from
+    /// Clients acting for a model until the returned hold finishes or drops
+    /// (ADR 0092).
+    pub(crate) fn hold_for_human_pause(&self) -> HumanPauseEventHold {
+        let mut state = lock(&self.shared.state);
+        if state.human_pause_depth == 0 {
+            state.withheld_from_models = 0;
+            self.shared.human_paused.send_replace(true);
+        }
+        state.human_pause_depth += 1;
+        drop(state);
+        HumanPauseEventHold {
+            shared: Arc::clone(&self.shared),
+            released: false,
         }
     }
 
@@ -835,6 +908,7 @@ impl PageEvents {
         pattern: Option<UrlPattern>,
         form: Form,
         deadline: WaitDeadline,
+        for_model: bool,
     ) -> impl Future<Output = Result<PageExchange, CallError>> + use<> {
         let (answer, answered) = oneshot::channel();
         let mut state = lock(&self.shared.state);
@@ -843,6 +917,7 @@ impl PageEvents {
         state.waiters.push(Waiter {
             pattern,
             form,
+            for_model,
             answer,
         });
         drop(state);
@@ -1296,10 +1371,33 @@ fn emit(
     let Some(listeners) = state.listeners.get_mut(&name) else {
         return;
     };
+    let paused = state.human_pause_depth > 0;
+    if paused {
+        let mut any_program = false;
+        let mut any_model = false;
+        for listener in listeners.iter() {
+            if listener.for_model {
+                any_model = true;
+            } else {
+                any_program = true;
+            }
+        }
+        if any_model {
+            state.withheld_from_models += 1;
+        }
+        if !any_program {
+            // An event withheld from model Clients with no program listener is
+            // never encoded (ADR 0140's E1).
+            return;
+        }
+    }
     // Encoded once, every listener sharing it (ADR 0140's E1).
     let data = EventData::encode(data, &state.work);
-    listeners.retain_mut(
-        |listener| match listener.queue.try_send((event, data.clone())) {
+    listeners.retain_mut(|listener| {
+        if paused && listener.for_model {
+            return true;
+        }
+        match listener.queue.try_send((event, data.clone())) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 if let Some(overflowed) = listener.overflowed.take() {
@@ -1308,8 +1406,8 @@ fn emit(
                 false
             }
             Err(mpsc::error::TrySendError::Closed(_)) => false,
-        },
-    );
+        }
+    });
     if listeners.is_empty() {
         state.listeners.remove(&name);
     }
@@ -1359,6 +1457,7 @@ fn take_in_locked(
                 &mut state.response_waiters,
                 &exchange.request.url,
                 &exchange,
+                state.human_pause_depth > 0,
             );
             emit(state, PageEventName::Response, &PAGE_RESPONSE, &exchange);
         }
@@ -1428,6 +1527,7 @@ fn sent_request(
             &mut state.response_waiters,
             &exchange.request.url,
             &exchange,
+            state.human_pause_depth > 0,
         );
         emit(state, PageEventName::Response, &PAGE_RESPONSE, &exchange);
         emit(
@@ -1456,7 +1556,12 @@ fn sent_request(
         redirected_from: from,
         failure: None,
     };
-    answer_armed(&mut state.request_waiters, &request.url, &request);
+    answer_armed(
+        &mut state.request_waiters,
+        &request.url,
+        &request,
+        state.human_pause_depth > 0,
+    );
     document::sent(shared, state, &sent);
     emit(state, PageEventName::Request, &PAGE_REQUEST, &request);
     state.requests.insert(
@@ -1636,10 +1741,11 @@ fn answer_waiters(
     response: PageResponse,
     received: Option<u64>,
 ) {
+    let paused = state.human_pause_depth > 0;
     let (matched, waiting): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut state.waiters)
         .into_iter()
         .partition(|waiter| {
-            !waiter.answer.is_closed()
+            !(waiter.answer.is_closed() || (paused && waiter.for_model))
                 && waiter
                     .pattern
                     .as_ref()

@@ -249,7 +249,9 @@ impl CertificateExceptions {
     /// # Cancel safety
     ///
     /// Dropping the future loses only the answer.
-    pub(crate) async fn pinned(&self, host: &str) -> bool {
+    /// Whether `host` has a pin (or unreadable pin row) in the person's
+    /// known-certificates store.
+    pub async fn pinned(&self, host: &str) -> bool {
         let Some(book) = &self.book else {
             return false;
         };

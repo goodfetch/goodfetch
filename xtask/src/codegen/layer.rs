@@ -246,7 +246,61 @@ pub(super) struct PluginKind {
     pub(super) product: Product,
     pub(super) description: String,
     pub(super) methods: Vec<PluginMethod>,
+    #[serde(default)]
+    pub(super) chosen_by: Option<String>,
+    #[serde(default)]
+    pub(super) sdk_option: Option<String>,
+    #[serde(default)]
+    pub(super) sdk_builder: Option<String>,
+    #[serde(default)]
+    pub(super) sdk_stream: Option<String>,
+    #[serde(default)]
+    pub(super) handler_failed: Option<String>,
+    #[serde(default)]
+    pub(super) unavailable: Option<String>,
     pub(super) stability: Stability,
+}
+
+impl PluginKind {
+    /// The `snake_case` `connect()` option name for this kind (e.g.
+    /// `browser_backends`, `extractors`, or `<name>s` by default).
+    pub(super) fn option_snake(&self) -> String {
+        self.sdk_option
+            .clone()
+            .unwrap_or_else(|| format!("{}s", self.name))
+    }
+
+    /// The `snake_case` Rust `ConnectOptions` builder method name for this
+    /// kind (e.g. `browser_backend`, `extractor`, or `<name>` by default).
+    pub(super) fn builder_snake(&self) -> String {
+        self.sdk_builder
+            .clone()
+            .unwrap_or_else(|| self.name.clone())
+    }
+
+    /// The `snake_case` Rust stream method name for this kind (e.g.
+    /// `secret_provider_requests` or `<name>_requests` by default).
+    pub(super) fn stream_snake(&self) -> String {
+        self.sdk_stream
+            .clone()
+            .unwrap_or_else(|| format!("{}_requests", self.name))
+    }
+
+    /// The Error code raised when an SDK handler of this kind fails with a
+    /// non-`GoodfetchError`.
+    pub(super) fn handler_failed_code(&self) -> String {
+        self.handler_failed
+            .clone()
+            .unwrap_or_else(|| format!("{}_handler_failed", self.name))
+    }
+
+    /// The Error code raised when an SDK handler call of this kind is dropped
+    /// unanswered or has no registered handler.
+    pub(super) fn unavailable_code(&self) -> String {
+        self.unavailable
+            .clone()
+            .unwrap_or_else(|| format!("{}_unavailable", self.name))
+    }
 }
 
 #[derive(Debug, Deserialize)]

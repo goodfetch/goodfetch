@@ -100,6 +100,10 @@ use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, RunOrigin, SESSION_SOURCE, SettingLimit,
     SettingsLayer, TIMEOUT_ACTION, TIMEOUT_WAIT,
 };
+use goodfetch_protocol::tls::{
+    CERTIFICATE_EXCEPTION_UNSUPPORTED, CertificateExceptionUnsupportedDetails,
+    TLS_ACCEPT_INVALID_CERTS, TLS_TRUSTED_CAS,
+};
 use goodfetch_protocol::usage::PROXY_BYTES;
 use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
@@ -664,6 +668,7 @@ fn proxy_run(run: &BrowserRun, tasks: &TaskStarter) -> proxy::RunPowers {
         politeness: run.politeness.clone(),
         charging: run.charging.clone(),
         refusals: run.engine.refusals(),
+        plugins: Arc::clone(&run.plugins),
     }
 }
 
@@ -967,6 +972,12 @@ impl Sessions {
         let borrowed = opened.borrowed();
         let carried = opened.carried();
         no_local_address_on(&run, &settings, source_of(borrowed))?;
+        no_certificate_exception_on(
+            &run,
+            &settings,
+            source_of(borrowed),
+            borrowed.map_or("launched", |target| target.source_kind),
+        )?;
         let signing = open_signing(&run, identity.signing.as_ref(), context).await?;
         self.reach(&run, context).await?;
         let (position, pool, human_cell) = taken(&mut *self.state.lock().await, &run)?;
@@ -1193,6 +1204,7 @@ impl Sessions {
             session_plans(&Values::default(), &run.identity, named.as_ref(), context)?;
         let opened = opening_source(
             &run,
+            &Values::default(),
             named,
             &self.launcher,
             &self.pins,
@@ -1292,6 +1304,12 @@ impl Sessions {
             emulation.locale = profile.locale.clone();
         }
         no_local_address_on(run, own, source_of(borrowed))?;
+        no_certificate_exception_on(
+            run,
+            own,
+            source_of(borrowed),
+            borrowed.map_or("launched", |target| target.source_kind),
+        )?;
         let signing = open_signing(run, identity.signing.as_ref(), context).await?;
         let seed = match source.saved_identity() {
             Some(saved) => saved.identity_seed,
@@ -1596,6 +1614,7 @@ impl Sessions {
         }
 
         let settings = own_settings(&Map::new(), &run, context)?;
+        no_certificate_exception_on(&run, &settings, Source::Borrowed, "client_browser")?;
         let owner = run.identity.owner().child();
         let (position, session, life, open) = {
             let mut state = self.state.lock().await;
@@ -2199,6 +2218,7 @@ impl Sessions {
         let (identity, emulation) = session_plans(&own, &run.identity, named.as_ref(), context)?;
         let source = opening_source(
             &run,
+            &own,
             named,
             &self.launcher,
             &self.pins,
@@ -3345,7 +3365,7 @@ async fn recorded_sessions(
 ) -> Result<Vec<RecordedSession>, CallError> {
     run.state
         .read(|connection| {
-            let mut statement = connection.prepare(
+            let mut statement = connection.prepare_cached(
                 "SELECT position, is_default, closed, settings, identity_seed, source, state FROM page_sessions ORDER BY position",
             )?;
             let rows = statement.query_map([], |row| {
@@ -3414,7 +3434,7 @@ async fn reopened_session(
         (run, &owner),
         &settings,
         pool,
-        borrowed.as_ref().map(|target| &target.cdp_url),
+        borrowed.as_ref().map(|target| target.source_kind),
         position,
         context,
     )
@@ -3928,6 +3948,7 @@ fn reimportable_source(
 
 async fn opening_source(
     run: &Arc<BrowserRun>,
+    own: &Values,
     named: Option<NamedSource>,
     launcher: &Launcher,
     pins: &[PinnedArtifact],
@@ -3949,7 +3970,7 @@ async fn opening_source(
         });
     };
     let is_recipe_run = run.identity.is_recipe_run();
-    precheck_source(run, &source, layer, acting_for_model).await?;
+    precheck_source(run, own, &source, layer, acting_for_model).await?;
     let source_domains =
         SourceDomains::for_navigation(&source, acting_for_model || is_recipe_run).map(Arc::new);
     let login_audit = login_audit_for_source(&source, layer);
@@ -3993,6 +4014,7 @@ async fn opening_source(
 
 async fn precheck_source(
     run: &Arc<BrowserRun>,
+    own: &Values,
     source: &SessionSource,
     layer: SettingsLayer,
     acting_for_model: bool,
@@ -4009,13 +4031,16 @@ async fn precheck_source(
                 },
             };
             let _ = crate::cdp::borrowed::validate_cdp_url(run, &cdp_url).await?;
+            no_certificate_exception_on(run, own, Source::Borrowed, source.kind())?;
             Ok(())
         }
         SessionSource::CdpUrl {
             headers: Some(_), ..
         } => Err(unsupported_session_source(source, layer)),
         SessionSource::RunningBrowser { browser, .. } => {
-            crate::cdp::running_browser::check_browser_supported(*browser)
+            crate::cdp::running_browser::check_browser_supported(*browser)?;
+            no_certificate_exception_on(run, own, Source::Borrowed, source.kind())?;
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -4436,7 +4461,7 @@ async fn reopened_egress(
     (run, tasks): (&Arc<BrowserRun>, &TaskStarter),
     settings: &Values,
     pool: &Pool,
-    borrowed: Option<&CdpUrl>,
+    borrowed_source: Option<&str>,
     position: u32,
     context: &CallContext,
 ) -> (
@@ -4444,8 +4469,10 @@ async fn reopened_egress(
     Option<Arc<EgressRelay>>,
     Option<CallError>,
 ) {
-    if borrowed.is_some() {
-        return (None, None, None);
+    if let Some(source_kind) = borrowed_source {
+        let failed =
+            no_certificate_exception_on(run, settings, Source::Borrowed, source_kind).err();
+        return (None, None, failed);
     }
     let proxy = match open_proxy((run, tasks), settings, context, position, None).await {
         Ok(proxy) => proxy,
@@ -4636,7 +4663,7 @@ async fn opening_source_and_gpc(
     approvals: &Approvals,
     context: &CallContext,
 ) -> Result<(ResolvedSource, GpcPlan), CallError> {
-    let resolved = opening_source(run, named, launcher, pins, approvals, context).await?;
+    let resolved = opening_source(run, settings, named, launcher, pins, approvals, context).await?;
     let gpc = GpcPlan::of_presented(
         settings,
         run.identity.settings().map(RunSettings::resolved),
@@ -4962,6 +4989,58 @@ fn no_local_address_on(
         own,
         LocalAddressFailure::NotLaunchedHere,
     ))
+}
+
+/// Refuses a certificate exception (`tls.accept_invalid_certs` or
+/// `tls.trusted_cas`) on a Session whose browser the engine cannot route
+/// through its TLS relay — a Borrowed browser (`cdp_url`, `running_browser`,
+/// `client_browser`) or third-party CDP browser — with
+/// `certificate_exception_unsupported` naming the setting (ADRs 0042 and
+/// 0056).
+pub(crate) fn no_certificate_exception_on(
+    run: &BrowserRun,
+    own: &Values,
+    source: Source,
+    source_kind: &str,
+) -> Result<(), CallError> {
+    if source.supports_certificate_exception() {
+        return Ok(());
+    }
+    let Some(setting) = certificate_exception_setting(run, own) else {
+        return Ok(());
+    };
+    Err(CallError::new(
+        &CERTIFICATE_EXCEPTION_UNSUPPORTED,
+        format!(
+            "A `{source_kind}` Session cannot honour `{setting}`, because the engine cannot make that browser trust its TLS relay: remove `{setting}`, or open the Session on a browser the engine or a Browser host launches.",
+        ),
+        &CertificateExceptionUnsupportedDetails {
+            setting: setting.to_owned(),
+            source: source_kind.to_owned(),
+            fix: format!(
+                "Remove `{setting}` or open the Session on a launched browser or a Browser host."
+            ),
+        },
+    ))
+}
+
+/// The certificate exception setting (`tls.accept_invalid_certs` or
+/// `tls.trusted_cas`) set in `own` or `run`, when non-empty.
+fn certificate_exception_setting(run: &BrowserRun, own: &Values) -> Option<&'static str> {
+    let resolved = run.identity.settings().map(RunSettings::resolved);
+    for key in [&TLS_ACCEPT_INVALID_CERTS, &TLS_TRUSTED_CAS] {
+        let value = match own.get(key.name) {
+            Some(value) => value,
+            None => match resolved {
+                Some(settings) => settings.value(key),
+                None => continue,
+            },
+        };
+        if value.as_object().is_some_and(|entries| !entries.is_empty()) {
+            return Some(key.name);
+        }
+    }
+    None
 }
 
 /// `local_address_unavailable` for `run`'s or `own`'s `egress.local_addresses`,

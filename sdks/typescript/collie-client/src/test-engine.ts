@@ -11,11 +11,13 @@
 // reads, patches and logs nothing (ADR 0078). Rust's `testing` module of
 // `goodfetch-collie-client` and Python's `goodfetch_collie_client.testing`
 // are its twins.
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, rm } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { HOME_VARIABLE, homeOf } from "./engine-choice.ts";
+import { RunNotFoundError, ValueInvalidError } from "./generated/errors.ts";
 import type { Settings } from "./generated/settings.ts";
 import { BROWSERS_PATH_VARIABLE, browserCache } from "./installed-executables.ts";
 import { processEnvironment } from "./product-connection.ts";
@@ -57,6 +59,12 @@ export interface TestEngineOptions {
 }
 
 /**
+ * A person's answer about an uncertain Effect on a `TestEngine` (ADRs 0029 and
+ * 0106): exists in the testing kit only.
+ */
+export type ReconciliationAnswer = "happened" | "did_not_happen";
+
+/**
  * A Product's test engine, whose connection `C` is the Product's own
  * Connection type: closing it closes the connection, then removes its
  * temporary Goodfetch home; `await using` closes it.
@@ -64,6 +72,12 @@ export interface TestEngineOptions {
 export interface TestEngine<C> extends AsyncDisposable {
   /** The Product's connection, on which the code under test runs unchanged. */
   readonly connection: C;
+  /**
+   * Stands for a person's answer (`"happened"` or `"did_not_happen"`) about an
+   * uncertain Effect keyed by `key` in `runId` (ADRs 0029 and 0106). Exists in
+   * the testing kit only.
+   */
+  reconcile(runId: string, key: string, answer: ReconciliationAnswer): Promise<void>;
   /**
    * Closes the connection, then removes the temporary Goodfetch home, even
    * when closing the connection rejects.
@@ -178,4 +192,88 @@ export async function makeHome(): Promise<string> {
 /** Removes the temporary Goodfetch home `home` and all it holds. */
 export async function removeHome(home: string): Promise<void> {
   await rm(home, { recursive: true, force: true });
+}
+
+/** The per-major folder name for `version` (ADR 0030): `0.y` for `0.y.z`, else `major`. */
+function perMajorLine(version: string): string {
+  const [major = "0", minor = "0"] = version.split(".");
+  return major === "0" ? `0.${minor}` : major;
+}
+
+/** A row read from `effect_journal` during `TestEngine.reconcile`. */
+interface EffectJournalRow {
+  readonly entry: number;
+  readonly state: string;
+  readonly repeatable: number;
+}
+
+function readEffectJournalRow(raw: unknown): EffectJournalRow | undefined {
+  if (raw === null || typeof raw !== "object") {
+    return undefined;
+  }
+  const record: Record<string, unknown> = { ...raw };
+  const { entry, state, repeatable } = record;
+  if (typeof entry !== "number" || typeof state !== "string" || typeof repeatable !== "number") {
+    return undefined;
+  }
+  return { entry, state, repeatable };
+}
+
+/**
+ * Reconciles an uncertain Effect keyed by `key` in `runId`'s Run file inside a
+ * `TestEngine`'s temporary `home` (ADRs 0029 and 0106). Exists in the testing
+ * kit only; no SDK or engine RPC operation offers it.
+ */
+export async function reconcileRunEffect(
+  home: string,
+  engineVersion: string,
+  runId: string,
+  key: string,
+  answer: ReconciliationAnswer,
+): Promise<void> {
+  const runFile = join(home, perMajorLine(engineVersion), "runs", runId, "run.sqlite");
+  try {
+    await access(runFile);
+  } catch {
+    throw new RunNotFoundError(`TestEngine.reconcile: no Run file found for Run "${runId}"`);
+  }
+  const db = new DatabaseSync(runFile);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    let row = readEffectJournalRow(
+      db
+        .prepare(
+          "SELECT entry, state, repeatable FROM effect_journal WHERE namespace = '' AND key = ? LIMIT 1",
+        )
+        .get(key),
+    );
+    if (row === undefined) {
+      row = readEffectJournalRow(
+        db
+          .prepare(
+            "SELECT entry, state, repeatable FROM effect_journal " +
+              "WHERE key = ? AND (state = 'uncertain' OR (state = 'sent' AND repeatable = 0)) " +
+              "ORDER BY entry LIMIT 1",
+          )
+          .get(key),
+      );
+    }
+    const isUncertain =
+      row !== undefined &&
+      (row.state === "uncertain" || (row.state === "sent" && row.repeatable === 0));
+    if (!isUncertain || row === undefined) {
+      throw new ValueInvalidError(
+        `TestEngine.reconcile: Effect "${key}" in Run "${runId}" is not uncertain`,
+      );
+    }
+    if (answer === "happened") {
+      db.prepare(
+        "UPDATE effect_journal SET state = 'reconciled', reconciled_by = 'test-engine', reconciled_at = ? WHERE entry = ?",
+      ).run(new Date().toISOString(), row.entry);
+    } else {
+      db.prepare("DELETE FROM effect_journal WHERE entry = ?").run(row.entry);
+    }
+  } finally {
+    db.close();
+  }
 }

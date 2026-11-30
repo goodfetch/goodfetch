@@ -17,6 +17,7 @@ use std::sync::Arc;
 use goodfetch_counted_work::{CountedWork, Row};
 use tokio::sync::{mpsc, oneshot};
 
+use super::event::SessionRouter;
 use super::{Event, SessionId};
 use crate::sync::{AtomicUsize, Mutex, MutexGuard, Ordering};
 
@@ -304,15 +305,57 @@ impl Readers {
         work: Option<&CountedWork>,
         joining: &Shared,
     ) {
+        struct Dispatch<'a> {
+            readers: &'a mut Readers,
+            event: &'a Arc<Event>,
+            work: Option<&'a CountedWork>,
+            joining: &'a Shared,
+        }
+
+        impl SessionRouter for Dispatch<'_> {
+            fn on_browser(&mut self, number: u64) {
+                self.readers
+                    .hand_to(None, number, self.event, self.work, self.joining);
+            }
+
+            fn on_target(&mut self, session: &SessionId, number: u64) {
+                self.readers.hand_to(
+                    Some(session.clone()),
+                    number,
+                    self.event,
+                    self.work,
+                    self.joining,
+                );
+            }
+        }
+
+        event.route_to(&mut Dispatch {
+            readers: self,
+            event,
+            work,
+            joining,
+        });
+    }
+
+    /// Hands `event` (numbered `number`) to the readers registered under
+    /// `session`.
+    fn hand_to(
+        &mut self,
+        session: Option<SessionId>,
+        number: u64,
+        event: &Arc<Event>,
+        work: Option<&CountedWork>,
+        joining: &Shared,
+    ) {
         let std::collections::btree_map::Entry::Occupied(mut entry) =
-            self.by_session.entry(event.session().cloned())
+            self.by_session.entry(session)
         else {
             return;
         };
         let bytes = event.bytes();
         let mut fell_behind = Vec::new();
         for reader in std::mem::take(entry.get_mut()) {
-            if event.number() <= reader.after {
+            if number <= reader.after {
                 entry.get_mut().push(reader);
                 continue;
             }

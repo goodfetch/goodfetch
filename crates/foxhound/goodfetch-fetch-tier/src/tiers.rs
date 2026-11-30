@@ -1120,6 +1120,26 @@ impl FetchTiers {
         Ok(())
     }
 
+    /// Checks that every Fetch backend capability required by
+    /// `fetch.backend_capabilities` is proved before the crawl Run starts
+    /// (ADR 0033; spec #597, issue 1124).
+    ///
+    /// # Errors
+    ///
+    /// `capability_unavailable` when any required capability is unproved,
+    /// failed, or missing.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe. Reads Plugin store metadata without mutating any state.
+    pub async fn check_backend_capabilities(
+        settings: &Resolved,
+        home: &goodfetch_engine::home::Home,
+        blocking: &goodfetch_engine::tasks::BlockingThreads,
+    ) -> Result<(), CallError> {
+        backend::check_required_capabilities(settings, home, blocking).await
+    }
+
     /// Starts reading what the formats of `run`'s served documents take
     /// beside their markup, once the engine's pages were handed over
     /// ([`BrowserPages::prepare_served_formats`]): a crawl whose pages read
@@ -1403,7 +1423,7 @@ impl FetchTiers {
         };
         let tier_bound;
         let tier = if tier.backend.is_some() {
-            tier_bound = tier.with_lease(Arc::clone(&hand_over.lease));
+            tier_bound = tier.with_attempt(Arc::clone(&hand_over.lease), &hand_over.label_settings);
             &tier_bound
         } else {
             tier
@@ -3599,14 +3619,19 @@ impl HttpTier {
         (transport, deferred)
     }
 
-    /// Returns a clone whose Fetch backend transport is bound to `lease` so
-    /// every `fetch.request` checks and never outlives the attempt's lease
-    /// (ADRs 0033 and 0080).
-    pub(crate) fn with_lease(&self, lease: Arc<dyn goodfetch_engine::lease::LeaseCheck>) -> Self {
+    /// Returns a clone whose Fetch backend transport is bound to `lease` and
+    /// `label_settings` so every `fetch.request` checks and never outlives the
+    /// attempt's lease (ADRs 0033 and 0080) and bypasses the Fetch backend for
+    /// logged-in or `session.http_credentials` Labels (story 7-205).
+    pub(crate) fn with_attempt(
+        &self,
+        lease: Arc<dyn goodfetch_engine::lease::LeaseCheck>,
+        label_settings: &goodfetch_engine::settings::Values,
+    ) -> Self {
         let Some(backend) = &self.backend else {
             return self.clone();
         };
-        let bound = Arc::new(backend.for_lease(lease));
+        let bound = Arc::new(backend.for_attempt(lease, label_settings));
         let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
         let cached = answering(self.caching.as_ref(), &uncached);
         let transport: Arc<dyn Transport> = match &self.jar {

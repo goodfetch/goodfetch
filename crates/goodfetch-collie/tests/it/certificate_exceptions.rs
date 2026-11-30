@@ -698,3 +698,162 @@ fn no_authority_key_or_certificate_is_written_to_disk() {
         vec!["control".to_owned()]
     );
 }
+
+/// Issue #1620 (ADR 0042): in terminating mode, the egress relay presents a
+/// `tls.client_certificates` certificate upstream for its listed domain on
+/// Chromium (`client-certificate.certificates.test`) and never sends it to an
+/// unlisted domain (`other-client-certificate.certificates.test`, negative
+/// control).
+///
+/// Covers: story:4-34, setting:tls.client_certificates, operation:page.goto
+#[test]
+fn the_relay_presents_a_client_certificate_only_for_its_listed_domain() {
+    let mutual = "client-certificate.certificates.test";
+    let other_mutual = "other-client-certificate.certificates.test";
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    trusting(&env, &proving_ground);
+    let own = proving_ground.client_certificate().unwrap();
+    let settings = json!({
+        "tls": {
+            "client_certificates": {
+                (mutual): {
+                    "certificate": own.certificate.display().to_string(),
+                    "key": "env:CLIENT_KEY",
+                },
+            },
+        },
+    });
+    let mut program = started(
+        &env,
+        &proving_ground,
+        "mtls-scope",
+        &settings,
+        &[("CLIENT_KEY", &own.key)],
+    );
+    let page = program.new_page("mtls-scope");
+    let listed = program.goto(&page, &secure(&proving_ground, mutual, "/"));
+    let unlisted = program.goto(&page, &secure(&proving_ground, other_mutual, "/"));
+    program.finish("mtls-scope");
+
+    assert_eq!(reached(&listed), json!(200), "{listed}");
+    assert!(
+        unlisted.get("error").is_some(),
+        "unlisted mutual-TLS host must fail without a client certificate: {unlisted}"
+    );
+    assert_eq!(
+        proving_ground.observations().unwrap()["client_certificates"],
+        json!([mutual]),
+        "client certificate must go only to the listed host, never to {other_mutual}"
+    );
+}
+
+/// Issue #1620 (ADR 0042): in terminating mode, the egress relay never
+/// presents a client certificate to a host reached through
+/// `tls.accept_invalid_certs` (`secret_input_refused`) or to a host with a
+/// stored pin presenting another key (`certificate_changed`).
+///
+/// Covers: story:4-34, setting:tls.client_certificates, error:secret_input_refused, error:certificate_changed, operation:page.goto
+#[test]
+fn the_relay_withholds_a_client_certificate_under_an_exception_or_stored_pin() {
+    let mutual = "client-certificate.certificates.test";
+
+    // 1. Exception negative control: without `tls.trusted_cas`, the host
+    //    only passes via `tls.accept_invalid_certs`, so the relay withholds
+    //    the client certificate and stops with `secret_input_refused`.
+    let exc_env = TestEnv::new();
+    let exc_pg = ProvingGround::start(&exc_env, SEED).unwrap();
+    let exc_own = exc_pg.client_certificate().unwrap();
+    let exc_settings = json!({
+        "tls": {
+            "accept_invalid_certs": { "certificates.test": null },
+            "client_certificates": {
+                (mutual): {
+                    "certificate": exc_own.certificate.display().to_string(),
+                    "key": "env:CLIENT_KEY",
+                },
+            },
+        },
+    });
+    let mut exc_program = started(
+        &exc_env,
+        &exc_pg,
+        "mtls-exception",
+        &exc_settings,
+        &[("CLIENT_KEY", &exc_own.key)],
+    );
+    let page = exc_program.new_page("mtls-exception");
+    let refused = exc_program.goto(&page, &secure(&exc_pg, mutual, "/"));
+    exc_program.finish("mtls-exception");
+    let (exc_code, exc_details) = error(&refused);
+    assert_eq!(
+        (exc_code, exc_details["domain"].clone()),
+        (json!("secret_input_refused"), json!(mutual)),
+        "{refused}"
+    );
+    assert_eq!(
+        exc_pg.observations().unwrap()["client_certificates"],
+        json!([]),
+        "no client certificate may be sent to a host reached through an exception"
+    );
+    drop(exc_pg);
+
+    // 2. Pin negative control: even when `tls.trusted_cas` trusts the host's
+    //    CA, a stored pin for another key stops with `certificate_changed`
+    //    before any client certificate is sent.
+    let pin_env = TestEnv::new();
+    let pin_pg = ProvingGround::start(&pin_env, SEED).unwrap();
+    trusting(&pin_env, &pin_pg);
+    let pin_own = pin_pg.client_certificate().unwrap();
+    let owner = std::sync::Arc::new(goodfetch_engine::tasks::TaskOwner::root(
+        goodfetch_engine::tasks::BlockingPolicy::Inline,
+    ));
+    let store = goodfetch_engine::known_certificates::KnownCertificates::of(
+        &goodfetch_engine::home::Home::new(pin_env.home().to_path_buf()),
+        None,
+        owner,
+    );
+    let other_key = goodfetch_engine::known_certificates::KeyHash::from_stored(&[7; 32]).unwrap();
+    goodfetch_test_support::runtime()
+        .block_on(store.pin(
+            goodfetch_engine::CALLER,
+            mutual,
+            &other_key,
+            None,
+            jiff::Timestamp::UNIX_EPOCH,
+        ))
+        .unwrap();
+    let pin_settings = json!({
+        "tls": {
+            "accept_invalid_certs": { "certificates.test": null },
+            "client_certificates": {
+                (mutual): {
+                    "certificate": pin_own.certificate.display().to_string(),
+                    "key": "env:CLIENT_KEY",
+                },
+            },
+        },
+    });
+    let mut pin_program = started(
+        &pin_env,
+        &pin_pg,
+        "mtls-pinned",
+        &pin_settings,
+        &[("CLIENT_KEY", &pin_own.key)],
+    );
+    let page = pin_program.new_page("mtls-pinned");
+    let stopped = pin_program.goto(&page, &secure(&pin_pg, mutual, "/"));
+    pin_program.finish("mtls-pinned");
+    let (pin_code, pin_details) = error(&stopped);
+    assert_eq!(
+        (pin_code, pin_details["host"].clone()),
+        (json!("certificate_changed"), json!(mutual)),
+        "{stopped}"
+    );
+    assert_eq!(
+        pin_pg.observations().unwrap()["client_certificates"],
+        json!([]),
+        "no client certificate may be sent to a pinned host presenting another key"
+    );
+}

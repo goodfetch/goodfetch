@@ -500,6 +500,24 @@ export class SinkGuaranteeUnmetError extends RefusedError<"sink_guarantee_unmet"
 }
 
 /**
+ * The Sink Plugin or registered SDK Sink handler named by `sinks.<name>` raised an exception or answered a `sink.*` call with what the engine cannot take. For a process Plugin, its text is logged, never returned. Retried on ADR 0008's delivery schedule with the same delivery ID.
+ */
+export class SinkHandlerFailedError extends ProgramError<"sink_handler_failed"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "SinkHandlerFailedError", code: "sink_handler_failed", group: "program", retryable: true });
+  }
+}
+
+/**
+ * No one answers for the Sink named by `sinks.<name>`: no installed `sink` Plugin has its name, its process or Bridge Sink container cannot start or exited, or its registered SDK handler dropped the delivery. Retried on ADR 0008's delivery schedule with the same delivery ID.
+ */
+export class SinkUnavailableError extends UnavailableError<"sink_unavailable"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "SinkUnavailableError", code: "sink_unavailable", group: "unavailable", retryable: true });
+  }
+}
+
+/**
  * The call would stage one more admission (an enqueue, an `enqueueLinks` call or a seed added through `ctx.run`) with an attempt that already staged `crawl.max_staged_enqueues` of them, which the attempt holds in the engine's memory until it commits. Nothing was staged. Enqueue many links with one `enqueueLinks` call, or raise the setting, which `limit` names.
  */
 export class StagingFullError extends ProgramError<"staging_full"> {
@@ -562,6 +580,8 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   sample_crawl_refused: SampleCrawlRefusedError,
   sheet_capacity_exceeded: SheetCapacityExceededError,
   sink_guarantee_unmet: SinkGuaranteeUnmetError,
+  sink_handler_failed: SinkHandlerFailedError,
+  sink_unavailable: SinkUnavailableError,
   staging_full: StagingFullError,
   websub_listener_required: WebsubListenerRequiredError,
 };
@@ -604,10 +624,12 @@ export type FoxhoundErrorCode =
   | "sample_crawl_refused"
   | "sheet_capacity_exceeded"
   | "sink_guarantee_unmet"
+  | "sink_handler_failed"
+  | "sink_unavailable"
   | "staging_full"
   | "websub_listener_required";
 
-const foxhoundErrorCodes: ReadonlySet<string> = new Set<FoxhoundErrorCode>(["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "fetch_backend_unavailable", "fetch_handler_failed", "handler_failed", "handler_lost", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "partitions_exceed_group_members", "partitions_need_group", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "responses_not_kept", "retry_requested", "run_not_continuous", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "staging_full", "websub_listener_required"]);
+const foxhoundErrorCodes: ReadonlySet<string> = new Set<FoxhoundErrorCode>(["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "fetch_backend_unavailable", "fetch_handler_failed", "handler_failed", "handler_lost", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "partitions_exceed_group_members", "partitions_need_group", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "responses_not_kept", "retry_requested", "run_not_continuous", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "sink_handler_failed", "sink_unavailable", "staging_full", "websub_listener_required"]);
 
 /** An error with one of the Error codes Foxhound raises, which its `code` narrows to the code's class. */
 export type FoxhoundError =
@@ -648,6 +670,8 @@ export type FoxhoundError =
   | SampleCrawlRefusedError
   | SheetCapacityExceededError
   | SinkGuaranteeUnmetError
+  | SinkHandlerFailedError
+  | SinkUnavailableError
   | StagingFullError
   | WebsubListenerRequiredError;
 

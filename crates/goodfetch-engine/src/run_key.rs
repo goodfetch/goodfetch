@@ -239,7 +239,7 @@ pub fn store(connection: &rusqlite::Connection, stored: &StoredKey) -> rusqlite:
 ///
 /// SQLite's.
 pub fn stored(connection: &rusqlite::Connection) -> rusqlite::Result<Option<StoredKey>> {
-    let mut statement = connection.prepare("SELECT wrapped, key_reference FROM run_key")?;
+    let mut statement = connection.prepare_cached("SELECT wrapped, key_reference FROM run_key")?;
     let mut rows = statement.query([])?;
     let Some(row) = rows.next()? else {
         return Ok(None);

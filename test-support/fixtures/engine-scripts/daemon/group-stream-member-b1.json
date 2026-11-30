@@ -1,0 +1,75 @@
+{
+  "description": "Group member B1 serves a redirected key_value_store.keys streaming call with credits and two $/key items (ADR 0055).",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "log_level": "off",
+          "token": "test-group-token"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "member-stream-b1"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "key_value_store.keys",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/credit",
+        "params": {
+          "id": 1,
+          "credits": 16
+        }
+      }
+    },
+    {
+      "send": {
+        "notification": {
+          "method": "$/key",
+          "params": {
+            "id": 1,
+            "key": "alpha"
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "notification": {
+          "method": "$/key",
+          "params": {
+            "id": 1,
+            "key": "beta"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "count": 2
+        }
+      }
+    }
+  ]
+}

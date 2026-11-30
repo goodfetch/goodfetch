@@ -169,6 +169,16 @@ struct Unreached {
     reason: String,
 }
 
+/// The catalog entry or entries a manifest member serves: `"none"`, a single
+/// operation name, or a list of operation names (such as `run.effect`, which
+/// serves `effect.open` and `effect.close`, ADR 0106).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MemberEntry {
+    One(String),
+    Many(Vec<String>),
+}
+
 #[derive(Deserialize)]
 struct Member {
     /// The npm package, or the crate as `crate`.
@@ -177,7 +187,7 @@ struct Member {
     receiver: String,
     #[serde(rename = "member")]
     name: String,
-    entry: String,
+    entry: MemberEntry,
     words: Vec<String>,
     form: String,
     /// Why the other SDKs that have its receiver lack it.
@@ -186,6 +196,20 @@ struct Member {
 }
 
 impl Member {
+    /// Whether this member declares `entry = "none"`.
+    fn is_no_entry(&self) -> bool {
+        matches!(&self.entry, MemberEntry::One(entry) if entry == NO_ENTRY)
+    }
+
+    /// The catalog entries this member serves; empty when `entry = "none"`.
+    fn entries(&self) -> &[String] {
+        match &self.entry {
+            MemberEntry::One(entry) if entry == NO_ENTRY => &[],
+            MemberEntry::One(entry) => std::slice::from_ref(entry),
+            MemberEntry::Many(entries) => entries.as_slice(),
+        }
+    }
+
     /// Its words joined as a catalog name's, `start_crawl`.
     fn joined(&self) -> String {
         self.words.join("_")
@@ -341,7 +365,7 @@ fn check_entries(
             ));
             continue;
         }
-        if member.entry == NO_ENTRY {
+        if member.is_no_entry() {
             if !spelled(manifest.language, member) {
                 findings.push(Finding::new(
                     "misspelled",
@@ -356,50 +380,61 @@ fn check_entries(
             }
             continue;
         }
-        match reach.get(member.entry.as_str()) {
-            None => findings.push(Finding::new(
+        let entries = member.entries();
+        if entries.is_empty() {
+            findings.push(Finding::new(
                 "unknown-entry",
-                subject.clone(),
-                format!("`{}` is no operation of the catalog", member.entry),
-            )),
-            Some(Some(reach)) if *reach == Reach::PersonOnly.as_str() => {
+                subject,
+                "`entry = []` names no operation; use `entry = \"none\"` when the member serves none"
+                    .to_owned(),
+            ));
+            continue;
+        }
+        let (_, receiver) = member.shared_receiver(manifest.language);
+        for entry in entries {
+            match reach.get(entry.as_str()) {
+                None => findings.push(Finding::new(
+                    "unknown-entry",
+                    subject.clone(),
+                    format!("`{entry}` is no operation of the catalog"),
+                )),
+                Some(Some(reach)) if *reach == Reach::PersonOnly.as_str() => {
+                    findings.push(Finding::new(
+                        "person-only",
+                        subject.clone(),
+                        format!(
+                            "`{entry}` is only a person's to call (ADR 0041); no SDK member serves it"
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+            if !served.insert((&member.package, &member.receiver, entry.as_str())) {
                 findings.push(Finding::new(
-                    "person-only",
+                    "duplicate-entry",
                     subject.clone(),
                     format!(
-                        "`{}` is only a person's to call (ADR 0041); no SDK member serves it",
-                        member.entry
+                        "`{}` already lists a member for `{entry}`; a receiver has one member per entry (ADR 0099)",
+                        member.receiver
                     ),
                 ));
             }
-            Some(_) => {}
-        }
-        if !served.insert((&member.package, &member.receiver, &member.entry)) {
-            findings.push(Finding::new(
-                "duplicate-entry",
-                subject.clone(),
-                format!(
-                    "`{}` already lists a member for `{}`; a receiver has one member per entry (ADR 0099)",
-                    member.receiver, member.entry
-                ),
-            ));
-        }
-        let (_, receiver) = member.shared_receiver(manifest.language);
-        let written = generated.iter().any(|written| {
-            written.receiver == receiver
-                && written.entry == member.entry
-                && generated_name(manifest.language, &written.words).as_deref()
-                    == Some(member.name.as_str())
-        });
-        if written {
-            findings.push(Finding::new(
-                "generated",
-                subject,
-                format!(
-                    "the generator writes `{}` on `{receiver}` for `{}`; remove the hand-written member and its line (ADR 0099)",
-                    member.name, member.entry
-                ),
-            ));
+            let written = generated.iter().any(|written| {
+                written.receiver == receiver
+                    && written.entry == *entry
+                    && generated_name(manifest.language, &written.words).as_deref()
+                        == Some(member.name.as_str())
+            });
+            if written {
+                findings.push(Finding::new(
+                    "generated",
+                    subject.clone(),
+                    format!(
+                        "the generator writes `{}` on `{receiver}` for `{entry}`; remove the hand-written member and its line (ADR 0099)",
+                        member.name
+                    ),
+                ));
+            }
         }
     }
 }

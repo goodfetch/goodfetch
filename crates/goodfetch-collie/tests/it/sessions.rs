@@ -595,6 +595,10 @@ fn sealed_session_state_check(
         .collect();
     let recorded_states: Vec<(u32, bool, bool)> = {
         let connection = rusqlite::Connection::open(&files[0]).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+        )]
         let mut statement = connection
             .prepare(
                 "SELECT position, closed, state IS NOT NULL FROM page_sessions ORDER BY position",

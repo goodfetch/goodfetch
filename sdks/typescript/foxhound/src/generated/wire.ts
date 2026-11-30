@@ -88,6 +88,14 @@ export type FoxhoundWireType =
   | "SinkList"
   | "SinkListEntry"
   | "SinkListParams"
+  | "SinkPluginDeliverParams"
+  | "SinkPluginDeliverResult"
+  | "SinkPluginFinishParams"
+  | "SinkPluginFinishResult"
+  | "SinkPluginProbeParams"
+  | "SinkPluginProbeResult"
+  | "SinkPluginRecord"
+  | "SinkPluginRejectedRecord"
   | "SinkReport"
   | "SitemapReport"
   | "SourceReport"
@@ -181,6 +189,14 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "SinkList": { fields: { "sinks": ["sinks", { items: { type: "SinkListEntry" } }] } },
     "SinkListEntry": { fields: { "dead_letters": "deadLetters", "guarantee_class": "guaranteeClass", "outside_dedup_window": "outsideDedupWindow", "probe_cause": "probeCause" } },
     "SinkListParams": { fields: { "run_id": "runId" } },
+    "SinkPluginDeliverParams": { fields: { "declared_schema": "declaredSchema", "delivery_id": "deliveryId", "records": ["records", { items: { type: "SinkPluginRecord" } }], "run_epoch": "runEpoch", "run_id": "runId", "write_mode": "writeMode" } },
+    "SinkPluginDeliverResult": { fields: { "rejected": ["rejected", { items: { type: "SinkPluginRejectedRecord" } }], "superseded_run_epoch": "supersededRunEpoch" } },
+    "SinkPluginFinishParams": { fields: { "run_epoch": "runEpoch", "run_id": "runId" } },
+    "SinkPluginFinishResult": { fields: { "superseded_run_epoch": "supersededRunEpoch" } },
+    "SinkPluginProbeParams": { fields: { "run_epoch": "runEpoch", "run_id": "runId", "write_mode": "writeMode" } },
+    "SinkPluginProbeResult": { fields: { "guarantee_class": "guaranteeClass" } },
+    "SinkPluginRecord": { fields: { "committed_at": "committedAt", "delivery_id": "deliveryId" } },
+    "SinkPluginRejectedRecord": { fields: { "delivery_id": "deliveryId" } },
     "SinkReport": { fields: { "dead_letters": "deadLetters", "guarantee_class": "guaranteeClass", "outside_dedup_window": "outsideDedupWindow", "undeclared_datasets": "undeclaredDatasets" } },
     "SitemapReport": { fields: { "not_added": "notAdded", "not_added_by_reason": "notAddedByReason" } },
     "SourceReport": { fields: { "not_added": "notAdded", "not_added_by_reason": "notAddedByReason" } },

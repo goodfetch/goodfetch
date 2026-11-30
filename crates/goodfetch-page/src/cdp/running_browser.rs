@@ -496,7 +496,7 @@ async fn wait_for_active_port_os(
     owner: &TaskStarter,
 ) -> std::io::Result<String> {
     use std::ffi::CString;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
     use tokio::io::Interest;
     use tokio::io::unix::AsyncFd;
@@ -509,7 +509,7 @@ async fn wait_for_active_port_os(
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `dir_raw` was just returned by `open` and nothing else owns it.
-    let _dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
 
     // SAFETY: `kqueue` takes no arguments; return value checked below.
     let kq_raw = unsafe { libc::kqueue() };
@@ -519,15 +519,47 @@ async fn wait_for_active_port_os(
     // SAFETY: `kq_raw` was just returned by `kqueue` and nothing else owns it.
     let kq_fd = unsafe { OwnedFd::from_raw_fd(kq_raw) };
 
+    register_vnode_kevent(kq_fd.as_fd(), dir_fd.as_fd())?;
+
+    if let Some(url) = read_active_port(owner, port_file).await {
+        return Ok(url);
+    }
+
+    // SAFETY: `kq_fd` is an open `OwnedFd` whose descriptor stays valid for the
+    // lifetime of the `AsyncFd` owning it.
+    let async_fd = unsafe { AsyncFd::register_with_interest(kq_fd, Interest::READABLE) }?;
+
+    loop {
+        let mut guard = async_fd.readable().await?;
+        drain_vnode_kevent(async_fd.get_ref().as_fd());
+        guard.clear_ready();
+
+        if let Some(url) = read_active_port(owner, port_file).await {
+            return Ok(url);
+        }
+    }
+}
+
+/// Registers an `EVFILT_VNODE` watcher on `dir_fd` with `kq_fd`.
+///
+/// Kept synchronous so `libc::kevent` (which is `!Send` due to `udata: *mut c_void`)
+/// never lives across an `.await` point in `wait_for_active_port_os`.
+#[cfg(target_os = "macos")]
+fn register_vnode_kevent(
+    kq_fd: std::os::fd::BorrowedFd<'_>,
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
     let change = libc::kevent {
-        ident: usize::try_from(_dir_fd.as_raw_fd()).unwrap_or(0),
+        ident: usize::try_from(dir_fd.as_raw_fd()).unwrap_or(0),
         filter: libc::EVFILT_VNODE,
         flags: libc::EV_ADD | libc::EV_CLEAR,
         fflags: libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_ATTRIB | libc::NOTE_RENAME,
         data: 0,
         udata: std::ptr::null_mut(),
     };
-    // SAFETY: valid kqueue descriptor and stack-allocated kevent struct.
+    // SAFETY: `kq_fd` is a valid kqueue descriptor and `change` is a stack-allocated kevent struct.
     let added = unsafe {
         libc::kevent(
             kq_fd.as_raw_fd(),
@@ -541,46 +573,40 @@ async fn wait_for_active_port_os(
     if added < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    Ok(())
+}
 
-    if let Some(url) = read_active_port(owner, port_file).await {
-        return Ok(url);
-    }
+/// Drains one pending event from `kq_fd` without blocking.
+///
+/// Kept synchronous so `libc::kevent` (which is `!Send` due to `udata: *mut c_void`)
+/// never lives across an `.await` point in `wait_for_active_port_os`.
+#[cfg(target_os = "macos")]
+fn drain_vnode_kevent(kq_fd: std::os::fd::BorrowedFd<'_>) {
+    use std::os::fd::AsRawFd as _;
 
-    // SAFETY: `kq_fd` is an open `OwnedFd` whose descriptor stays valid for the
-    // lifetime of the `AsyncFd` owning it.
-    let async_fd = unsafe { AsyncFd::register_with_interest(kq_fd, Interest::READABLE) }?;
     let zero_timeout = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-
-    loop {
-        let mut guard = async_fd.readable().await?;
-        let mut event = libc::kevent {
-            ident: 0,
-            filter: 0,
-            flags: 0,
-            fflags: 0,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        // SAFETY: drains one pending event without blocking.
-        let _ = unsafe {
-            libc::kevent(
-                async_fd.get_ref().as_raw_fd(),
-                std::ptr::null(),
-                0,
-                &raw mut event,
-                1,
-                &raw const zero_timeout,
-            )
-        };
-        guard.clear_ready();
-
-        if let Some(url) = read_active_port(owner, port_file).await {
-            return Ok(url);
-        }
-    }
+    let mut event = libc::kevent {
+        ident: 0,
+        filter: 0,
+        flags: 0,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    // SAFETY: `kq_fd` is a valid kqueue descriptor; drains one pending event without blocking.
+    let _ = unsafe {
+        libc::kevent(
+            kq_fd.as_raw_fd(),
+            std::ptr::null(),
+            0,
+            &raw mut event,
+            1,
+            &raw const zero_timeout,
+        )
+    };
 }
 
 /// Windows: watches `data_dir` on a blocking thread with

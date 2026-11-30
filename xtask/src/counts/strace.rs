@@ -33,7 +33,7 @@ use std::process::{Command, ExitCode};
 
 use anyhow::{Context as _, Result, bail};
 
-use super::{Arguments, Cell, FAMILIES, Family};
+use super::{Arguments, Cell, Family};
 use crate::check::{self, Finding};
 use crate::environment::Environment;
 use crate::output;
@@ -68,26 +68,7 @@ pub(super) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     if !environment.has_program("strace") {
         return skip(environment, "strace is not installed on this host");
     }
-    let named: Vec<(&str, &Path)> = arguments
-        .executable
-        .iter()
-        .map(|named| (named.family.as_str(), named.path.as_path()))
-        .collect();
-    let families: Vec<&Family> = FAMILIES
-        .iter()
-        .filter(|family| !family.bypasses.is_empty())
-        .filter(|family| {
-            arguments
-                .family
-                .as_deref()
-                .is_none_or(|asked| asked == family.name)
-        })
-        // A family named by its executable is what this run asks for.
-        .filter(|family| named.is_empty() || named.iter().any(|(name, _)| *name == family.name))
-        .collect();
-    if families.is_empty() {
-        bail!("no family the strace cell runs matches the family asked for");
-    }
+    let families = arguments.strace_families()?;
     if let Some(bypass) = &arguments.bypass
         && !families
             .iter()
@@ -95,13 +76,10 @@ pub(super) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     {
         bail!("no family asked for plants the bypass {bypass}");
     }
-    let at_once = super::callgrind_at_once(arguments, environment)?;
+    let at_once = arguments.callgrind_at_once(environment)?;
     let mut findings = Vec::new();
     for family in families {
-        let executable = match named.iter().find(|(name, _)| *name == family.name) {
-            Some((_, path)) => environment.path(path),
-            None => super::build(family, false, environment)?,
-        };
+        let executable = arguments.executable_for(family, false, environment)?;
         if arguments.prove {
             for bypass in family.bypasses {
                 let caught = !traced(family, &executable, Some(bypass), at_once)?

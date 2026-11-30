@@ -143,13 +143,103 @@ if [[ -d "$staged/npm" ]] && ls "$staged/npm"/*.tgz >/dev/null 2>&1; then
   done
 fi
 
-# 4. Verify staged GHCR `nightly` OCI images on Linux start each Product's executable.
-if [[ -d "$staged/oci" ]] && command -v docker >/dev/null 2>&1; then
+# 4. Verify every staged GHCR OCI tag on Linux (`<default>`, `-slim`, `-full`,
+#    `-node`, `-python`) offline under `--network none` (ADR 0047, ADR 0049,
+#    ADR 0115; issues 143 and 202):
+#    - every required variant tar must be present (no silent skips);
+#    - executable prints `$version`;
+#    - full Clean-up rules set is present read-only under `$GOODFETCH_BROWSERS_PATH`;
+#    - turn-by-turn attached-engine RPC (no pipelining race):
+#      * `-slim` (no browser build) refuses `run.new_page` with `browser_not_installed`;
+#      * non-`-slim` tags launch Chromium offline with Clean-up rules loaded.
+smoke_oci_rpc() {
+  local image=$1
+  local product=$2
+  local variant=$3
+  python3 - "$image" "$product" "$version" "$variant" <<'PY'
+import json, subprocess, sys
+
+image, product, version, variant = sys.argv[1:5]
+cmd = ["docker", "run", "--rm", "-i", "--network", "none"]
+if variant != "-slim":
+    cmd.extend(["--shm-size=256m"])
+cmd.extend([image, "attached-engine"])
+
+proc = subprocess.Popen(
+    cmd,
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+def call(req_id: int, method: str, params: dict) -> dict:
+    frame = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+    proc.stdin.write(frame + "\n")
+    proc.stdin.flush()
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            stderr = proc.stderr.read()
+            raise RuntimeError(f"attached-engine closed stdout waiting for id={req_id} ({method}): {stderr}")
+        msg = json.loads(line)
+        if msg.get("id") == req_id:
+            return msg
+
+try:
+    hello = call(1, "hello", {
+        "protocol_version": "0.1",
+        "surface": "cli",
+        "needs": product,
+        "product_version": version,
+    })
+    if "result" not in hello:
+        raise RuntimeError(f"hello failed: {hello}")
+
+    started = call(2, "run.start", {"run_id": "oci-smoke"})
+    if "result" not in started:
+        raise RuntimeError(f"run.start failed: {started}")
+
+    page = call(3, "run.new_page", {"run_id": "oci-smoke"})
+    if variant == "-slim":
+        code = ((page.get("error") or {}).get("data") or {}).get("code")
+        if code != "browser_not_installed":
+            raise RuntimeError(f"-slim expected browser_not_installed, got: {page}")
+    else:
+        if "result" not in page:
+            raise RuntimeError(f"non-slim ({variant or 'default'}) run.new_page failed offline: {page}")
+
+    finished = call(4, "run.finish", {"run_id": "oci-smoke"})
+    if "result" not in finished:
+        raise RuntimeError(f"run.finish failed: {finished}")
+finally:
+    proc.stdin.close()
+    proc.wait(timeout=30)
+PY
+}
+
+if [[ -d "$staged/oci" ]]; then
+  command -v docker >/dev/null 2>&1 || {
+    echo "error: docker is required to smoke staged OCI images" >&2
+    exit 1
+  }
+  command -v python3 >/dev/null 2>&1 || {
+    echo "error: python3 is required to drive attached-engine RPC smoke" >&2
+    exit 1
+  }
   for product in collie foxhound; do
-    img_tar="$staged/oci/goodfetch-$product-nightly.tar"
-    if [[ -f "$img_tar" ]]; then
+    for variant in "" -slim -full -node -python; do
+      img_tar="$staged/oci/goodfetch-${product}${variant}.tar"
+      if [[ ! -f "$img_tar" ]]; then
+        echo "error: missing staged OCI image $img_tar" >&2
+        exit 1
+      fi
       loaded=$(docker load -i "$img_tar" | awk '/Loaded image:/ {print $3}' | tail -n 1)
       docker run --rm --network none "$loaded" --version | grep -F "$version" >/dev/null
-    fi
+      docker run --rm --network none --entrypoint /bin/sh "$loaded" -c \
+        'test -f "$GOODFETCH_BROWSERS_PATH/clean-up-rules/manifest.json" && test ! -w "$GOODFETCH_BROWSERS_PATH"'
+      smoke_oci_rpc "$loaded" "$product" "$variant"
+    done
   done
 fi

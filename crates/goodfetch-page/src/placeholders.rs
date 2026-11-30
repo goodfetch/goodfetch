@@ -865,6 +865,9 @@ pub(crate) fn secret_input_refused(
         SecretInputRefusedReason::OtherCodeMayRead => {
             "other code may read this browser or page (a Borrowed browser, a shared `cdp_url`, a Lent page, or a page with an open CDP session; ADR 0092)"
         }
+        SecretInputRefusedReason::PlainHttp => {
+            "the URL is plain `http:` rather than `https:`, so credentials would cross the network in clear (ADR 0092)"
+        }
     };
     CallError::new(
         &SECRET_INPUT_REFUSED,

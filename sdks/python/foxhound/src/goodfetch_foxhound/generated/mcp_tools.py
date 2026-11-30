@@ -444,6 +444,7 @@ FOXHOUND_MCP_PROFILES: dict[FoxhoundMcpProfile, tuple[str, ...]] = {
         "crawl_request_kept_responses",
         "crawl_start",
         "daemon_health",
+        "daemon_setup",
         "daemon_status",
         "daemon_stop",
         "dataset_list",

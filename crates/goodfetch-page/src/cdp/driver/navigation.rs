@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_cdp::generated::network::{self, LoaderId, RequestId, ResourceType};
 use goodfetch_cdp::generated::page::{self, FrameId, FrameStartedNavigatingNavigationType};
-use goodfetch_cdp::{RawEvent, Subscription};
+use goodfetch_cdp::{Event as _, RawEvent, Subscription};
 use goodfetch_engine::CallError;
 use goodfetch_engine::egress::{self, Navigator};
 use goodfetch_engine::net_error::NetError;
@@ -301,7 +301,7 @@ impl Navigation {
             {
                 self.requested = Some(requested.url);
             }
-        } else if event.method.starts_with("Network.") {
+        } else if event.in_domain("Network") {
             self.feed_network(event);
         } else if let Some(navigated) = event.read::<page::FrameNavigatedEvent>() {
             if navigated.frame.id == self.frame && navigated.frame.parent_id.is_none() {
@@ -328,7 +328,10 @@ impl Navigation {
             if download.frame_id == self.frame {
                 self.download = Some((download.url, download.suggested_filename));
             }
-        } else if event.method.starts_with("Page.javascriptDialog") {
+        } else if event.is_any(&[
+            page::JavascriptDialogOpeningEvent::METHOD,
+            page::JavascriptDialogClosedEvent::METHOD,
+        ]) {
             self.feed_dialog(event);
         } else if let Some(lifecycle) = event.read::<page::LifecycleEventEvent>()
             && lifecycle.frame_id == self.frame

@@ -64,12 +64,46 @@ struct Instruments {
     counted_work: CountedWork,
 }
 
+/// What a sampled folder holds, the `holds` label of the storage metrics
+/// (ADR 0122): Collie's [`SampledFolder`] values, or a value contributed by a
+/// Product crate (such as Foxhound's `warc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StorageHolds(&'static str);
+
+impl StorageHolds {
+    /// Wraps a protocol-declared [`SharedType::SampledFolder`](goodfetch_protocol::catalog::SharedType::SampledFolder)
+    /// `holds` label value.
+    pub const fn from_shared_type(
+        value: &'static goodfetch_protocol::catalog::SharedTypeValue,
+    ) -> Self {
+        assert!(
+            matches!(
+                value.shared_type,
+                goodfetch_protocol::catalog::SharedType::SampledFolder
+            ),
+            "StorageHolds requires a SharedType::SampledFolder value"
+        );
+        Self(value.name)
+    }
+
+    /// Its wire value for the `holds` metric label.
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl From<SampledFolder> for StorageHolds {
+    fn from(folder: SampledFolder) -> Self {
+        Self(folder.as_str())
+    }
+}
+
 /// What a storage sample found of the filesystem holding one folder
 /// (ADR 0122).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FolderStorage {
     /// What the folder holds.
-    pub(crate) holds: SampledFolder,
+    pub(crate) holds: StorageHolds,
     /// Its filesystem's level.
     pub(crate) level: StorageLevel,
     /// The space left on it, in bytes.

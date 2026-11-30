@@ -1,0 +1,35 @@
+# The Sink Plugin kind's suite (spec #597, ticket 1129): the Plugin kind
+# `sink`, speaking `sink.probe`, `sink.deliver` and `sink.finish` (ADRs 0008,
+# 0026, 0033, 0104 and 0129). `product` is `foxhound`, the smallest Product
+# that carries the kind (ADR 0094), so only Foxhound's executable embeds this
+# suite and Collie's `plugin test` refuses it with `not_in_product`. Bump the
+# version whenever a case changes.
+
+product = "foxhound"
+kind = "sink"
+
+[suite]
+name = "sink"
+version = "1"
+
+[[capability]]
+name = "deliver"
+
+[[capability.case]]
+# `sink.probe` reports a valid Guarantee class (`fenced`, `record_fenced`,
+# `keyed` or `at_least_once`) and per-Dataset watermarks.
+id = "a-probe-reports-a-guarantee-class-and-watermarks"
+covers = ["story:7-212", "story:7-230"]
+
+[[capability.case]]
+# `sink.deliver` accepts a commit-ordered batch carrying ADR 0008's delivery ID
+# and run epoch and answers `{ delivered: true }` idempotently on retry with
+# the same delivery ID, followed by `sink.finish`.
+id = "a-delivery-lands-records-in-commit-order-and-is-idempotent-on-retry"
+covers = ["story:7-212", "story:7-230"]
+
+[[capability.case]]
+# `sink.deliver` whose params carry a field a newer engine adds is answered as
+# without it (ADRs 0077 and 0082).
+id = "params-from-a-newer-engine-are-read-without-their-unknown-field"
+covers = ["story:7-212", "story:7-230"]

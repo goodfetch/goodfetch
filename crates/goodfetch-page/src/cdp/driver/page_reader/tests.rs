@@ -1561,7 +1561,7 @@ impl Subject {
             .owners
             .events(&self.page_id)
             .expect("invariant: the released page is open")
-            .listen(PageEventName::Request);
+            .listen(PageEventName::Request, false);
     }
 
     /// The earlier request's init scripts' calls end, as their request
@@ -1612,7 +1612,7 @@ impl Subject {
     /// Listens to the page's requests, unless the page closed.
     fn listen(&mut self) {
         let listening = match self.owners.events(&self.page_id) {
-            Ok(events) => Some(events.listen(PageEventName::Request)),
+            Ok(events) => Some(events.listen(PageEventName::Request, false)),
             Err(error) => {
                 assert_eq!(error.code(), CLOSED.name, "{error:?}");
                 None
@@ -1639,7 +1639,7 @@ impl Subject {
                 let deadline = events
                     .wait_deadline(Some(None))
                     .expect("invariant: a wait without a deadline has one");
-                Wait::Waiting(Box::pin(events.wait_for_request(None, deadline)))
+                Wait::Waiting(Box::pin(events.wait_for_request(None, deadline, false)))
             }
             Err(error) => {
                 assert_eq!(error.code(), CLOSED.name, "{error:?}");
@@ -1914,7 +1914,7 @@ impl StateMachineTest for Subject {
         let (sync, owner) = runtime.block_on(async {
             let cell = Arc::new(watch::Sender::new(page_id()));
             let events = started(cell.subscribe(), &driver, &live);
-            let sync = events.listen(PageEventName::Request);
+            let sync = events.listen(PageEventName::Request, false);
             let parts = parts(
                 (&cell, &driver, &live),
                 &dialogs,

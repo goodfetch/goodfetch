@@ -186,7 +186,8 @@ pub(crate) async fn show_waits(
             .map(|(domain, until)| HeldDomain {
                 domain: domain.clone(),
                 next_admitted_at: rate_until.unwrap_or(*until).map(|until| {
-                    run.identity
+                    run.browser
+                        .identity
                         .point_in_time_after(until.saturating_duration_since(now))
                 }),
             })
@@ -267,14 +268,16 @@ fn backoff_setting(
 /// holds it with no work, and when a Continuous crawl's next revisit is due
 /// while idle (`next_due_at`, ADR 0139).
 pub(crate) fn show_idle(run: &CrawlRun, idle: bool, next_due_at: Option<SystemTime>) {
-    run.progress.set_part(IDLE, Value::Bool(idle));
+    run.browser.progress.set_part(IDLE, Value::Bool(idle));
     match (idle, next_due_at) {
         (true, Some(due)) => {
             if let Ok(formatted) = goodfetch_protocol::point_in_time::to_rfc3339(due) {
-                run.progress.set_part(NEXT_DUE_AT, Value::String(formatted));
+                run.browser
+                    .progress
+                    .set_part(NEXT_DUE_AT, Value::String(formatted));
             }
         }
-        _ => run.progress.clear_part(NEXT_DUE_AT),
+        _ => run.browser.progress.clear_part(NEXT_DUE_AT),
     }
 }
 
@@ -287,7 +290,7 @@ pub(crate) fn show_concurrency(
     handlers: usize,
     handler_concurrency: usize,
 ) {
-    let info = run.governor.system_info();
+    let info = run.browser.governor.system_info();
     let concurrency = CrawlConcurrency {
         handlers: u64::try_from(handlers).unwrap_or(u64::MAX),
         handler_concurrency: u64::try_from(handler_concurrency).unwrap_or(u64::MAX),
@@ -303,7 +306,9 @@ pub(crate) fn show_concurrency(
             .map(|info| info.concurrency.browser_page.target),
         allowance_set_by: info.as_ref().map(|info| info.memory.allowance_source),
     };
-    run.progress.set_part(CONCURRENCY, encoded!(&concurrency));
+    run.browser
+        .progress
+        .set_part(CONCURRENCY, encoded!(&concurrency));
 }
 
 /// The crawl's requests in flight, each as its progress shows it, by work
@@ -485,7 +490,7 @@ impl InFlight {
             groups.insert(SESSION, group);
         }
         let waiting: Vec<WaitGroup> = groups.into_values().collect();
-        run.progress.set_part(WAITING, encoded!(&waiting));
+        run.browser.progress.set_part(WAITING, encoded!(&waiting));
     }
 
     /// The requests `ended` ended, their outcomes written, and the
@@ -523,12 +528,12 @@ impl InFlight {
     /// Tells the Run's progress that the requests in flight changed, and
     /// hands it those there are now, unencoded.
     fn show(&self, run: &CrawlRun) {
-        run.progress.set_typed_part(
+        run.browser.progress.set_typed_part(
             IN_FLIGHT,
             TypedPart::new(InFlightPart {
                 requests: self.requests.values().cloned().collect(),
                 counted: self.counted.clone(),
-                work: run.identity.metrics().counted_work().clone(),
+                work: run.browser.identity.metrics().counted_work().clone(),
             }),
         );
     }

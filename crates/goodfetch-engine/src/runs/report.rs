@@ -1135,4 +1135,63 @@ mod tests {
 
         assert_eq!(run_plugins(&connection).unwrap(), Some(vec![direct]));
     }
+
+    /// Recording a Bridge Sink marks `form: bridge_sink` and
+    /// `confinement: container` in `RunReport::plugins`, and its container time
+    /// appears in `usage.plugin_units`.
+    ///
+    /// Covers: story:7-214
+    #[test]
+    fn recorded_bridge_sink_and_container_time_appear_in_run_report() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE run_plugins (
+                    name TEXT NOT NULL PRIMARY KEY,
+                    form TEXT NOT NULL DEFAULT 'process',
+                    kind TEXT,
+                    origin TEXT,
+                    digest TEXT,
+                    network_level TEXT NOT NULL,
+                    confinement TEXT NOT NULL DEFAULT 'full',
+                    confinement_missing TEXT NOT NULL DEFAULT '[]'
+                ) STRICT;
+                CREATE TABLE usage_parts (
+                    usage_kind TEXT NOT NULL,
+                    part TEXT NOT NULL,
+                    amount INTEGER NOT NULL,
+                    PRIMARY KEY (usage_kind, part)
+                ) STRICT;",
+            )
+            .unwrap();
+
+        let bridge = PluginRun {
+            name: "warehouse".to_owned(),
+            form: PluginForm::BridgeSink,
+            kind: Some("sink".to_owned()),
+            origin: Some(Origin::ThirdParty),
+            digest: Some(
+                "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+                    .to_owned(),
+            ),
+            network_level: "direct".to_owned(),
+            confinement: PluginConfinement::Container,
+            confinement_missing: Vec::new(),
+        };
+        record_plugin(&connection, &bridge).unwrap();
+        assert_eq!(run_plugins(&connection).unwrap(), Some(vec![bridge]));
+
+        connection
+            .prepare_cached(
+                "INSERT INTO usage_parts (usage_kind, part, amount) VALUES (?1, ?2, ?3)",
+            )
+            .unwrap()
+            .execute((super::PLUGIN_UNITS, "qty:warehouse:container_ms", 250_i64))
+            .unwrap();
+        let units = super::plugin_units(&connection).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].plugin, "warehouse");
+        assert_eq!(units[0].unit, "container_ms");
+        assert_eq!(units[0].quantity, 250);
+    }
 }

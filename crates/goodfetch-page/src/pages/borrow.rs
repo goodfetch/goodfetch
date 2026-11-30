@@ -63,6 +63,12 @@ impl Pages {
         check_borrow_browser(params.browser.as_deref())?;
 
         let run = self.sessions.live_run(&params.run_id, &context).await?;
+        crate::sessions::no_certificate_exception_on(
+            &run,
+            &goodfetch_engine::settings::Values::default(),
+            crate::sessions::lifecycle::Source::Borrowed,
+            "client_browser",
+        )?;
         self.approve_borrow(&run, &context).await?;
         // Effect window counts bodies as sent from the start of run.borrow and
         // for any Effect opened while borrowed (ADR 0106, D35).
@@ -116,16 +122,12 @@ impl Pages {
             }
         };
 
-        record_borrow_audit(&context, &run, &session_id, page_id.as_ref()).await;
-        trace::provenance(
-            &run.trace,
-            json!({
-                "action": "borrowed_browser_attached",
-                "unguarded": true,
-                "session_id": session_id,
-                "page_id": page_id,
-                "browser_context_id": browser_context_id,
-            }),
+        record_borrow_attached(
+            &context,
+            &run,
+            &session_id,
+            page_id.as_ref(),
+            &browser_context_id,
         )
         .await;
 
@@ -275,6 +277,28 @@ impl Pages {
             }
         });
     }
+}
+
+/// Records Audit log and Provenance entries for an attached relayed borrow.
+async fn record_borrow_attached(
+    context: &CallContext,
+    run: &crate::browser_run::BrowserRun,
+    session_id: &goodfetch_protocol::page::SessionId,
+    page_id: Option<&goodfetch_protocol::page::PageId>,
+    browser_context_id: &str,
+) {
+    record_borrow_audit(context, run, session_id, page_id).await;
+    trace::provenance(
+        &run.trace,
+        json!({
+            "action": "borrowed_browser_attached",
+            "unguarded": true,
+            "session_id": session_id,
+            "page_id": page_id,
+            "browser_context_id": browser_context_id,
+        }),
+    )
+    .await;
 }
 
 /// Classifies why a `run.borrow()` call ended before or after setup.

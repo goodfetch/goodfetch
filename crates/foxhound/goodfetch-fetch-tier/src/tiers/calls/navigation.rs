@@ -66,6 +66,20 @@ pub(super) enum Step {
 /// hop once the attempt's lease ended or a Challenge under `auto`, and the
 /// chain's `too_many_redirects`, `response_unavailable` and
 /// `response_truncated`.
+fn resolve_step(page: &ServedPage, step: Step) -> Option<(String, History)> {
+    let entry = |index: usize| {
+        page.history
+            .get(index)
+            .map(|url| (url.clone(), History::At(index)))
+    };
+    match step {
+        Step::To(url) => Some((url, History::Pushed)),
+        Step::Reload => entry(page.at),
+        Step::Back => page.at.checked_sub(1).and_then(entry),
+        Step::Forward => entry(page.at + 1),
+    }
+}
+
 pub(super) async fn navigate(
     tiers: &FetchTiers,
     page_id: &PageId,
@@ -73,18 +87,7 @@ pub(super) async fn navigate(
     step: Step,
     operation: &'static str,
 ) -> Result<Navigated, CallError> {
-    let entry = |entry: usize| {
-        page.history
-            .get(entry)
-            .map(|url| (url.clone(), History::At(entry)))
-    };
-    let target = match step {
-        Step::To(url) => Some((url, History::Pushed)),
-        Step::Reload => entry(page.at),
-        Step::Back => page.at.checked_sub(1).and_then(entry),
-        Step::Forward => entry(page.at + 1),
-    };
-    let Some((url, at)) = target else {
+    let Some((url, at)) = resolve_step(&page, step) else {
         return Ok(Navigated { response: None });
     };
     let url = Url::parse(&url).map_err(|error| failed(&url, &error))?;
@@ -97,7 +100,10 @@ pub(super) async fn navigate(
     let mut permit = Some(gate.admit(&first).await.map_err(stopped)?);
     let identity = &run.identity;
     let clock = identity.clock();
-    let http = &page.http.with_lease(Arc::clone(&page.hand_over.lease));
+    let http = &page.http.with_attempt(
+        Arc::clone(&page.hand_over.lease),
+        &page.hand_over.label_settings,
+    );
     // A document tier runs no refresh: a handler's own navigation is given
     // the stub (ADR 0118).
     let following = Following {

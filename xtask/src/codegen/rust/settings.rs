@@ -258,7 +258,8 @@ pub(in super::super) const FOXHOUND_FOLDER: &str =
 
 /// Foxhound's crate's manifest: without it, the workspace has no Foxhound
 /// crate to generate into.
-const FOXHOUND_MANIFEST: &str = "crates/foxhound/goodfetch-foxhound/Cargo.toml";
+pub(in super::super) const FOXHOUND_MANIFEST: &str =
+    "crates/foxhound/goodfetch-foxhound/Cargo.toml";
 
 /// The keys of Foxhound's own settings, `settings.rs` under
 /// [`FOXHOUND_FOLDER`], beside the Collie ones of `collie`'s layer that

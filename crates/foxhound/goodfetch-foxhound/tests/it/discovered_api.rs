@@ -146,6 +146,10 @@ fn body_of(path: &str) -> Vec<u8> {
 }
 
 /// The Records the Run `run_id` committed, sorted.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn committed(env: &TestEnv, run_id: &str) -> Vec<Value> {
     let connection = Connection::open(HomeLayout::of(env.home()).run_file(run_id)).unwrap();
     let mut statement = connection.prepare("SELECT data FROM records").unwrap();

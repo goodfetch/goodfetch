@@ -142,6 +142,37 @@ impl MachineSettings {
     pub fn resolved(&self) -> Result<&Resolved, &SettingsError> {
         self.resolved.as_ref()
     }
+
+    /// Configured `saved_identity.max_unused_age` from this snapshot's
+    /// resolved settings (default 30 days; `None` when cleared to `null`).
+    pub(crate) fn saved_identity_max_unused_age(&self) -> Option<std::time::Duration> {
+        use goodfetch_protocol::page::identity::{
+            DEFAULT_MAX_UNUSED_AGE_MS, SAVED_IDENTITY_MAX_UNUSED_AGE,
+        };
+        match self.resolved() {
+            Ok(resolved) => {
+                resolved.get::<Option<std::time::Duration>>(&SAVED_IDENTITY_MAX_UNUSED_AGE)
+            }
+            Err(_) => Some(std::time::Duration::from_millis(DEFAULT_MAX_UNUSED_AGE_MS)),
+        }
+    }
+
+    /// Configured `saved_identity.cookie_expiry_window` from this snapshot's
+    /// resolved settings (default 3 days; `None` when cleared to `null`,
+    /// ADR 0056).
+    pub(crate) fn saved_identity_cookie_expiry_window(&self) -> Option<std::time::Duration> {
+        use goodfetch_protocol::page::identity::{
+            DEFAULT_COOKIE_EXPIRY_WINDOW_MS, SAVED_IDENTITY_COOKIE_EXPIRY_WINDOW,
+        };
+        match self.resolved() {
+            Ok(resolved) => {
+                resolved.get::<Option<std::time::Duration>>(&SAVED_IDENTITY_COOKIE_EXPIRY_WINDOW)
+            }
+            Err(_) => Some(std::time::Duration::from_millis(
+                DEFAULT_COOKIE_EXPIRY_WINDOW_MS,
+            )),
+        }
+    }
 }
 
 /// How the engine finds its host's defaults, and what it found of those

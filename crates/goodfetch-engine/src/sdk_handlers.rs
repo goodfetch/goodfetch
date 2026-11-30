@@ -37,25 +37,29 @@ pub(crate) fn carried(engine: Product) -> Vec<&'static PluginKind> {
         .collect()
 }
 
-/// The `notifications.channels` key name; kept as a literal rather than
-/// referencing `NOTIFICATIONS_CHANNELS` because the engine does not yet read
-/// that setting to deliver Notifications (ADR 0083).
-const NOTIFICATIONS_CHANNELS_KEY: &str = "notifications.channels";
-
 /// The single-value choosing setting of `kind`, when one setting chooses a
 /// single implementation by name (ADR 0104). Map-valued settings such as
-/// `notifications.channels` choose per entry rather than one global name.
+/// `notifications.channels` and `sinks` choose per entry rather than one global
+/// name.
 fn single_key_setting(kind: &PluginKind) -> Option<&'static Setting> {
     kind.chosen_by
-        .filter(|setting| setting.name != NOTIFICATIONS_CHANNELS_KEY)
+        .filter(|setting| !matches!(setting.kind, goodfetch_protocol::catalog::ValueKind::Map(_)))
 }
+
+/// Built-in browser backend names that no Browser backend handler may shadow.
+const BUILT_IN_BROWSER_BACKENDS: &[&str] = &["chromium"];
+
+/// Built-in Proxy provider names that no Proxy provider handler may shadow.
+const BUILT_IN_PROXY_PROVIDERS: &[&str] = &["bright_data", "oxylabs", "apify", "list"];
 
 /// The built-in names reserved for `kind`, which no SDK handler of `kind`
 /// may shadow (ADR 0104).
 fn built_in_names(kind: &str) -> &'static [&'static str] {
     match kind {
+        "browser" => BUILT_IN_BROWSER_BACKENDS,
         "extract" => CONTENT_EXTRACTORS,
         "notification" => &BUILT_IN_TYPES,
+        "proxy" => BUILT_IN_PROXY_PROVIDERS,
         "secret" => BUILT_IN_SECRET_SCHEMES,
         _ => &[],
     }
@@ -261,10 +265,13 @@ fn lookup_dotted<'a>(map: &'a Map<String, Value>, dotted: &str) -> Option<&'a Va
 
 /// Returns the setting key that chooses an SDK handler registered on this
 /// Connection (whether via `run_settings`, `connection_settings`, or the
-/// `registered` origin), if any (ADR 0104). Used to refuse `detached` starts
-/// with `detach_unsupported` naming that choosing key.
+/// `registered` origin), if any (ADR 0104). Driven by the engine's composed
+/// `PluginKind` catalog (`kinds`) so `goodfetch-engine` never names Product-
+/// specific kinds. Used to refuse `detached` starts with `detach_unsupported`
+/// naming that choosing key.
 pub(crate) fn chosen_sdk_handler_key(
     handlers: &BTreeMap<String, BTreeSet<String>>,
+    kinds: &[&'static PluginKind],
     registered: &Map<String, Value>,
     run_settings: &Map<String, Value>,
     connection_settings: &Map<String, Value>,
@@ -272,29 +279,37 @@ pub(crate) fn chosen_sdk_handler_key(
     if handlers.is_empty() {
         return None;
     }
-    if let Some(extractors) = handlers.get("extract") {
-        let effective = lookup_dotted(run_settings, CONTENT_EXTRACTOR.name)
-            .or_else(|| lookup_dotted(connection_settings, CONTENT_EXTRACTOR.name))
-            .or_else(|| registered.get(CONTENT_EXTRACTOR.name));
-        if let Some(name) = effective.and_then(Value::as_str)
-            && extractors.contains(name)
+    for (kind_name, names) in handlers {
+        if let Some(kind) = kinds.iter().find(|kind| kind.name == kind_name)
+            && let Some(setting) = kind.chosen_by
         {
-            return Some(CONTENT_EXTRACTOR.name.to_owned());
-        }
-    }
-    if let Some(channels) = handlers.get("notification") {
-        for map in [run_settings, connection_settings] {
-            if let Some(Value::Object(entries)) = lookup_dotted(map, NOTIFICATIONS_CHANNELS_KEY) {
-                for (channel_name, entry) in entries {
-                    let chosen_type = entry
-                        .as_object()
-                        .and_then(|obj| obj.get("type"))
-                        .and_then(Value::as_str);
-                    if channels.contains(channel_name)
-                        || chosen_type.is_some_and(|t| channels.contains(t))
-                    {
-                        return Some(format!("{NOTIFICATIONS_CHANNELS_KEY}.{channel_name}"));
+            if matches!(setting.kind, goodfetch_protocol::catalog::ValueKind::Map(_)) {
+                for map in [run_settings, connection_settings] {
+                    if let Some(Value::Object(entries)) = lookup_dotted(map, setting.name) {
+                        for (entry_name, entry) in entries {
+                            let chosen_type = entry
+                                .as_object()
+                                .and_then(|obj| obj.get("type"))
+                                .filter(|v| !v.is_null());
+                            let selected_by_name =
+                                chosen_type.is_none() && names.contains(entry_name);
+                            let selected_by_type = chosen_type
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| names.contains(t));
+                            if selected_by_name || selected_by_type {
+                                return Some(format!("{}.{entry_name}", setting.name));
+                            }
+                        }
                     }
+                }
+            } else {
+                let effective = lookup_dotted(run_settings, setting.name)
+                    .or_else(|| lookup_dotted(connection_settings, setting.name))
+                    .or_else(|| registered.get(setting.name));
+                if let Some(name) = effective.and_then(Value::as_str)
+                    && names.contains(name)
+                {
+                    return Some(setting.name.to_owned());
                 }
             }
         }
@@ -309,6 +324,38 @@ pub(crate) fn chosen_sdk_handler_key(
                         && secrets.contains(scheme)
                     {
                         return Some(format!("secrets.{secret_name}"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(code_sources) = handlers.get("code") {
+        for map in [run_settings, connection_settings] {
+            if let Some(Value::Object(entries)) = lookup_dotted(map, "secrets.placeholders") {
+                for (placeholder_name, entry) in entries {
+                    if let Some(source) = entry
+                        .as_object()
+                        .and_then(|obj| obj.get("code_source"))
+                        .and_then(Value::as_str)
+                        && code_sources.contains(source)
+                    {
+                        return Some(format!(
+                            "secrets.placeholders.{placeholder_name}.code_source"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(models) = handlers.get("model") {
+        for map in [run_settings, connection_settings] {
+            if let Some(Value::Object(entries)) = lookup_dotted(map, "model") {
+                for (field, value) in entries {
+                    if let Some(reference) = value.as_str()
+                        && let Some((provider, _)) = reference.split_once('/')
+                        && models.contains(provider)
+                    {
+                        return Some(format!("model.{field}"));
                     }
                 }
             }

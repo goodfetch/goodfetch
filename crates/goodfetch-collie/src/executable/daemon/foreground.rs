@@ -37,21 +37,24 @@ use goodfetch_engine::browser_cache::{
 };
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::daemon::files::DaemonFiles;
+use goodfetch_engine::daemon::setup::{self, SetupConfig};
 use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, LiveViewAt, Succession};
-use goodfetch_engine::endpoint::{Authorities, Exposure, Termination};
+use goodfetch_engine::endpoint::{Authorities, Exposure, Termination, new_token};
 use goodfetch_engine::ops::{ConfiguredBrowsers, Ops, OpsOptions};
 use goodfetch_engine::run::local_settings_error;
+use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{Resolved, SettingsError};
 use goodfetch_engine::transport::{Network, listen_ops};
 use goodfetch_engine::{Dependencies, Engine, Identity};
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::daemon::{
-    ADDRESS, DRAIN_GRACE, DaemonEndpoint, DaemonStatus, DaemonToken, IDLE_TIMEOUT, TLS_CERT_FILE,
-    TLS_KEY_FILE, TLS_UPSTREAM,
+    ADDRESS, DRAIN_GRACE, DaemonEndpoint, DaemonStatus, DaemonToken, IDLE_TIMEOUT, SETUP_TOKEN,
+    TLS_CERT_FILE, TLS_KEY_FILE, TLS_UPSTREAM,
 };
 use goodfetch_protocol::live_view::ENABLED as LIVE_VIEW_ENABLED;
 use goodfetch_protocol::ops::{ADDRESS as OPS_ADDRESS, OTLP_METRICS_ENDPOINT};
+use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{
     DAEMON_ADDRESS_VARIABLE as ADDRESS_VARIABLE,
     DAEMON_DRAIN_GRACE_VARIABLE as DRAIN_GRACE_VARIABLE, OPS_ADDRESS_VARIABLE, SETTING_INVALID,
@@ -81,6 +84,8 @@ struct Configured {
     settings: Resolved,
     /// Where its TLS is terminated.
     termination: Terminating,
+    /// Configured `daemon.setup_token` Secret reference, if any (ADR 0049).
+    setup_token: Option<(SecretReference, Option<SettingsLayer>)>,
 }
 
 /// Why the foreground Daemon did not start: a setting, or a deployment
@@ -145,49 +150,38 @@ pub(in crate::executable) fn run(
     machine: &Machine<'_>,
     json: bool,
 ) -> ExitCode {
+    match run_inner(engine, dependencies, machine, json) {
+        Ok(code) | Err(code) => code,
+    }
+}
+
+fn run_inner(
+    engine: &Engine,
+    mut dependencies: Dependencies,
+    machine: &Machine<'_>,
+    json: bool,
+) -> Result<ExitCode, ExitCode> {
     let identity = engine.identity();
-    let (configured, termination) = match opened(machine) {
-        Ok(opened) => opened,
-        Err(Refused(error)) => {
-            tracing::error!(code = error.code(), "{error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let (configured, termination) = opened(machine).map_err(|Refused(error)| {
+        tracing::error!(code = error.code(), "{error}");
+        ExitCode::FAILURE
+    })?;
     let Stores { install, accounts } =
-        match Stores::open(machine, &dependencies, Some(&configured.settings), true) {
-            Ok(stores) => stores,
-            Err(failure) => return failure.report(),
-        };
+        Stores::open(machine, &dependencies, Some(&configured.settings), true)
+            .map_err(|failure| failure.report())?;
     let files = machine.files();
-    let Tokens { token, ops_token } = match tokens(&configured, &files) {
-        Ok(tokens) => tokens,
-        Err(exit) => return exit,
-    };
-    let export = match export(&configured, engine, dependencies.clock) {
-        Ok(export) => export,
-        Err(exit) => return exit,
-    };
+    let Tokens { token, ops_token } = tokens(&configured, &files)?;
+    let is_exposed = !matches!(termination, Termination::Plain)
+        || !configured.address.ip().is_loopback()
+        || configured.setup_token.is_some();
+    let setup_completed_at = read_setup_completed_at(is_exposed, &files)?;
+    let export = export(&configured, engine, dependencies.clock)?;
     let engine = engine.clone().with_metrics(export.metrics());
     let browsers = Arc::new(PinnedBrowser::of(identity, machine));
     let pid = std::process::id();
     let runtime = runtime::multi_thread(runtime::Threads::of(Some(&configured.settings)));
     let ended = runtime.block_on(async {
-        // Listening for the signals comes first, so one sent as soon as the
-        // Daemon reports that it serves is acted on.
-        let signalled = match Signals::listen() {
-            Ok(signals) => signals,
-            Err(error) => {
-                tracing::error!(%error, "the Daemon cannot listen for SIGTERM");
-                return Err(ExitCode::FAILURE);
-            }
-        };
-        let (listener, endpoint) = match Network::Os.listen_at(configured.address).await {
-            Ok(listening) => listening,
-            Err(error) => {
-                tracing::error!(address = %configured.address, %error, "the Daemon cannot listen at `daemon.address`");
-                return Err(ExitCode::FAILURE);
-            }
-        };
+        let (signalled, listener, endpoint) = bind_listener(configured.address).await?;
         let ops = ops_listener(configured.ops, ops_token, &export, &files).await?;
         let http_listener = super::http_listener::open(
             machine,
@@ -198,7 +192,19 @@ pub(in crate::executable) fn run(
         .await
         .map_err(|failure| failure.report())?;
         let asked = CancellationToken::new();
-        let live_view = live_view_at(&endpoint, configured.settings.get::<bool>(&LIVE_VIEW_ENABLED));
+        let live_view = live_view_at(
+            &endpoint,
+            configured.settings.get::<bool>(&LIVE_VIEW_ENABLED),
+        );
+        let engine = prepare_setup(
+            engine,
+            &configured,
+            &mut dependencies,
+            &files,
+            is_exposed,
+            setup_completed_at,
+        )
+        .await?;
         let options = DaemonOptions {
             token,
             endpoint: endpoint.clone(),
@@ -221,24 +227,92 @@ pub(in crate::executable) fn run(
             live_view,
             http_listener,
         };
-        announce_serving(json, machine, identity, pid, &endpoint, &files, configured.drain_grace);
-        let grace = configured.drain_grace;
-        let deadline = async move {
-            let signal = signalled.received().await;
-            tracing::info!(signal, "the foreground Daemon was asked to drain");
-            asked.cancel();
-            // The engine's drain ends within the grace; this bounds what
-            // follows it too.
-            tokio::time::sleep(grace).await;
-        };
-        tokio::select! {
-            ended = engine.run_daemon(listener, dependencies, options) => Ok(Some(ended)),
-            () = deadline => Ok(None),
-        }
+        announce_serving(
+            json,
+            machine,
+            identity,
+            pid,
+            &endpoint,
+            &files,
+            configured.drain_grace,
+        );
+        Box::pin(run_until_drained(
+            engine,
+            listener,
+            dependencies,
+            options,
+            signalled,
+            asked,
+            configured.drain_grace,
+        ))
+        .await
     });
     runtime.shutdown_background();
     // Its last export, before the process exits.
     drop(export);
+    Ok(exit_code_for(&ended))
+}
+
+async fn run_until_drained(
+    engine: Engine,
+    listener: goodfetch_engine::transport::DaemonListener,
+    dependencies: Dependencies,
+    options: DaemonOptions,
+    signalled: Signals,
+    asked: CancellationToken,
+    grace: Duration,
+) -> Result<Option<DaemonEnd>, ExitCode> {
+    let deadline = async move {
+        let signal = signalled.received().await;
+        tracing::info!(signal, "the foreground Daemon was asked to drain");
+        asked.cancel();
+        // The engine's drain ends within the grace; this bounds what
+        // follows it too.
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        ended = engine.run_daemon(listener, dependencies, options) => Ok(Some(ended)),
+        () = deadline => Ok(None),
+    }
+}
+
+async fn bind_listener(
+    address: std::net::SocketAddr,
+) -> Result<
+    (
+        Signals,
+        goodfetch_engine::transport::DaemonListener,
+        DaemonEndpoint,
+    ),
+    ExitCode,
+> {
+    // Listening for the signals comes first, so one sent as soon as the
+    // Daemon reports that it serves is acted on.
+    let signalled = Signals::listen().map_err(|error| {
+        tracing::error!(%error, "the Daemon cannot listen for SIGTERM");
+        ExitCode::FAILURE
+    })?;
+    let (listener, endpoint) = Network::Os.listen_at(address).await.map_err(|error| {
+        tracing::error!(%address, %error, "the Daemon cannot listen at `daemon.address`");
+        ExitCode::FAILURE
+    })?;
+    Ok((signalled, listener, endpoint))
+}
+
+fn read_setup_completed_at(
+    is_exposed: bool,
+    files: &DaemonFiles,
+) -> Result<Option<std::time::SystemTime>, ExitCode> {
+    if !is_exposed {
+        return Ok(None);
+    }
+    setup::read_marker(&files.setup_file()).map_err(|error| {
+        tracing::error!(%error, "the Exposed Daemon's setup marker cannot be read");
+        ExitCode::FAILURE
+    })
+}
+
+fn exit_code_for(ended: &Result<Option<DaemonEnd>, ExitCode>) -> ExitCode {
     match ended {
         Ok(Some(DaemonEnd::ListenerFailed | DaemonEnd::Panicked)) => ExitCode::FAILURE,
         Ok(Some(_)) => ExitCode::SUCCESS,
@@ -246,7 +320,7 @@ pub(in crate::executable) fn run(
             tracing::warn!("the drain grace passed before the Daemon stopped: it exits now");
             ExitCode::FAILURE
         }
-        Err(exit) => exit,
+        Err(exit) => *exit,
     }
 }
 
@@ -435,6 +509,14 @@ fn configured(machine: &Machine<'_>) -> Result<Configured, Refused> {
     let otlp_metrics = settings
         .get::<Option<&str>>(&OTLP_METRICS_ENDPOINT)
         .map(str::to_owned);
+    let setup_token = settings
+        .get::<Option<SecretReference>>(&SETUP_TOKEN)
+        .map(|reference| {
+            let layer = settings
+                .effective(&SETUP_TOKEN)
+                .map(|effective| effective.layer);
+            (reference, layer)
+        });
     Ok(Configured {
         address,
         drain_grace,
@@ -443,7 +525,59 @@ fn configured(machine: &Machine<'_>) -> Result<Configured, Refused> {
         otlp_metrics,
         settings,
         termination,
+        setup_token,
     })
+}
+
+/// Initializes one-time setup for a fresh Exposed Daemon (ADR 0049; #668):
+/// loopback plain Daemons without `daemon.setup_token` need no setup; any
+/// Exposed Daemon (TLS, upstream TLS, non-loopback address, or configured
+/// `daemon.setup_token`) requires setup until completed once and recorded in
+/// `daemon-setup.json`. When no `daemon.setup_token` is configured, prints the
+/// generated one-time code once before masking it for all subsequent output.
+async fn prepare_setup(
+    engine: Engine,
+    configured: &Configured,
+    dependencies: &mut Dependencies,
+    files: &DaemonFiles,
+    is_exposed: bool,
+    setup_completed_at: Option<std::time::SystemTime>,
+) -> Result<Engine, ExitCode> {
+    if !is_exposed {
+        return Ok(engine);
+    }
+    if let Some(completed_at) = setup_completed_at {
+        return Ok(engine.with_exposed_setup(SetupConfig::AlreadyCompleted { completed_at }));
+    }
+    let marker = files.setup_file();
+    let config = if let Some((reference, layer)) = &configured.setup_token {
+        let resolved = engine
+            .resolve_machine_secret(
+                &configured.settings,
+                dependencies,
+                SETUP_TOKEN.name,
+                *layer,
+                reference,
+            )
+            .await
+            .map_err(|error| {
+                let call = secret_error(&error);
+                tracing::error!(code = call.code(), "{error}");
+                ExitCode::FAILURE
+            })?;
+        SetupConfig::configured(resolved, Some(marker))
+    } else {
+        let code = new_token().map_err(|error| {
+            tracing::error!(%error, "the Exposed Daemon's setup code cannot be generated");
+            ExitCode::FAILURE
+        })?;
+        tracing::info!(
+            setup_code = %code,
+            "the Exposed Daemon requires setup: submit this one-time setup code with `daemon.setup` (expires in 24 hours)"
+        );
+        SetupConfig::configured(secrecy::SecretString::from(code), Some(marker))
+    };
+    Ok(engine.with_exposed_setup(config))
 }
 
 /// Where the foreground Daemon of the machine's settings is reached, and

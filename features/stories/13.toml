@@ -78,3 +78,12 @@ milestone = "M4 Everything else"
 journey = false
 not_journey = "actor"
 status = "active"
+
+[[story]]
+id = 214
+title = "As an operator of a crawl with WARC output, I want the storage metrics to report the WARC folder's filesystem under `holds: warc`, and `/readyz` to fail when run state's filesystem is `critical`, so that I alert before the crawl stops (ADR 0122)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"

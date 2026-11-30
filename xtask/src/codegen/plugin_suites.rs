@@ -57,8 +57,14 @@ struct CompressedSuite {
     zst: Vec<u8>,
 }
 
+/// Folder holding the conformance suites embedded by `plugin_suites`.
+pub(super) const CONFORMANCE_DIR: &str = "conformance";
+
+/// File name of each suite's case table under [`CONFORMANCE_DIR`].
+pub(super) const CASES_FILE: &str = "cases.toml";
+
 pub(super) fn files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
-    let conformance_dir = root.join("conformance");
+    let conformance_dir = root.join(CONFORMANCE_DIR);
     if !conformance_dir.is_dir() {
         return Ok(BTreeMap::new());
     }
@@ -73,7 +79,7 @@ pub(super) fn files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
         if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
-        let cases_path = entry.path().join("cases.toml");
+        let cases_path = entry.path().join(CASES_FILE);
         if !cases_path.is_file() {
             continue;
         }

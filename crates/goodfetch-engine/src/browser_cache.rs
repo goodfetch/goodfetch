@@ -48,7 +48,7 @@ use goodfetch_protocol::settings::{
     SettingLimit, SettingsLayer,
 };
 
-pub use artifact::{BuildPlatform, PinnedArtifact, Pins, content_digest};
+pub use artifact::{BuildPlatform, PinnedArtifact, Pins, content_digest, single_file_tree_digest};
 pub(crate) use artifact::{FILE, file_digest, tree_digest};
 pub use clean_up::{CleanUp, CleanUpReport, InstalledExecutable, MaxUnusedAge, kept_artifacts};
 pub use copy::{ExecutableCopy, entry_present, hold as hold_copy, place_executable_copy};

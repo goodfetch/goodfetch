@@ -290,7 +290,7 @@ async fn call_hook(
     let label = target.leased.crawl_request.label.as_str();
     let stage = &hook.stage;
     let calling = Calling {
-        run_id: target.run.identity.id(),
+        run_id: target.run.browser.identity.id(),
         hook: &hook.name,
         stage,
         crawl_request,
@@ -311,7 +311,7 @@ async fn call_hook(
     else {
         return Err(Answer::ClientGone);
     };
-    let clock = target.run.identity.clock();
+    let clock = target.run.browser.identity.clock();
     let raised = |code, message: &str, details: &Map<String, Value>| {
         Answer::failed(raised(stage, (&hook.name, label), code, message, details))
     };

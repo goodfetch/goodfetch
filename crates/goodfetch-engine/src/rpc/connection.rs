@@ -69,6 +69,7 @@ use goodfetch_protocol::connection::{
     PanicEnded, PersonRequiredDetails, PrivateEndpoint, Surface, TIMEOUT_HELLO, TOO_MANY_CALLS,
     TooManyCallsDetails,
 };
+use goodfetch_protocol::daemon::{SETUP, SETUP_REQUIRED, SetupRefusal, SetupRequiredDetails};
 use goodfetch_protocol::events::{CREDIT, CreditParams};
 use goodfetch_protocol::foxhound_names;
 use goodfetch_protocol::jsonrpc::{ErrorObject, ProtocolFailure, RequestId, TraceContext};
@@ -98,7 +99,7 @@ use crate::composition::params::Arrived;
 use crate::composition::{
     Answered, CallChannels, CallContext, CallInput, CallNotifier, CallStream, Closing,
     ConnectionContext, DaemonSide, Driver, Handler, Handlers, InputSender, RecordsCollector,
-    RunOfCall,
+    RunOfCall, TokenAcceptance,
 };
 use crate::crash_report;
 use crate::endpoint::{Authorities, Exposure, Termination, same_token};
@@ -558,6 +559,13 @@ async fn watch(
     else {
         return;
     };
+    if daemon.requires_setup() {
+        engine
+            .refusals()
+            .refused(Listener::LiveView, RefusalReason::SetupRequired)
+            .await;
+        return;
+    }
     let channel = live_view::Channel {
         live_view: daemon.live_view(),
         token: Arc::from(token),
@@ -825,6 +833,7 @@ async fn serve_carried(
         closing,
         fallback_trace: None,
         single_request: false,
+        setup_only: false,
     };
     let ended = session.run(&mut reading).await;
     if let Some(mirror) = &trace_mirror {
@@ -1086,6 +1095,9 @@ struct Session<'owner> {
     /// Whether this Connection carries a single HTTP `POST /v1/rpc` request,
     /// which cannot drive streaming calls with `$/credit`.
     single_request: bool,
+    /// Whether this Connection authenticated at `hello` with the one-time
+    /// setup code alone (ADR 0049): only `daemon.setup` is permitted.
+    setup_only: bool,
 }
 
 /// A handler request the engine sent, waiting for its reply while its
@@ -1431,19 +1443,11 @@ impl Session<'_> {
             Ok(preamble) => (hello, preamble.meta),
             Err(error) => (Err(error), None),
         };
-        if let Some(expected) = self.access.token() {
-            let token = hello.as_ref().ok().and_then(|hello| hello.token.as_deref());
-            match token {
-                None => {
-                    self.refused(RefusalReason::TokenMissing).await;
-                    return self.rejected();
-                }
-                Some(token) if !same_token(token, expected) => {
-                    self.refused(RefusalReason::TokenWrong).await;
-                    return self.rejected();
-                }
-                Some(_) => {}
-            }
+        if !self
+            .check_hello_token(hello.as_ref().ok().and_then(|hello| hello.token.as_deref()))
+            .await
+        {
+            return self.rejected();
         }
         // Opened once the token is checked: a stranger's `hello` has no
         // span, and its Trace context is not read.
@@ -1687,6 +1691,83 @@ impl Session<'_> {
             .map_err(refused)
     }
 
+    /// Validates `hello`'s token against the listener's access rules.
+    async fn check_hello_token(&mut self, token: Option<&str>) -> bool {
+        let Some(expected) = self.access.token() else {
+            return true;
+        };
+        let Some(token) = token else {
+            self.refused(RefusalReason::TokenMissing).await;
+            return false;
+        };
+        match &self.access {
+            Access::Daemon(daemon) => match daemon.authenticates(token, false).await {
+                TokenAcceptance::Program => true,
+                TokenAcceptance::SetupOnly => {
+                    self.setup_only = true;
+                    true
+                }
+                TokenAcceptance::Rejected => {
+                    self.refused(RefusalReason::TokenWrong).await;
+                    false
+                }
+            },
+            Access::Exposed(daemon, _) => match daemon.authenticates(token, true).await {
+                TokenAcceptance::Program => true,
+                TokenAcceptance::SetupOnly => {
+                    self.setup_only = true;
+                    true
+                }
+                TokenAcceptance::Rejected => {
+                    self.refused(RefusalReason::TokenWrong).await;
+                    false
+                }
+            },
+            _ => {
+                if same_token(token, expected) {
+                    true
+                } else {
+                    self.refused(RefusalReason::TokenWrong).await;
+                    false
+                }
+            }
+        }
+    }
+
+    /// Refuses requests other than `daemon.setup` while an Exposed Daemon
+    /// requires one-time setup or on a setup-only Connection (ADR 0049).
+    async fn check_setup_gate(&self, method: &str) -> Option<CallError> {
+        if method == SETUP.name {
+            return None;
+        }
+        let pending = self
+            .connection
+            .daemon
+            .as_ref()
+            .is_some_and(|daemon| daemon.requires_setup());
+        if pending {
+            self.refused(RefusalReason::SetupRequired).await;
+            return Some(CallError::new(
+                &SETUP_REQUIRED,
+                "this Exposed Daemon has not completed its one-time setup yet; submit the setup code through `daemon.setup` first",
+                &SetupRequiredDetails {
+                    reason: SetupRefusal::Pending,
+                },
+            ));
+        }
+        if self.setup_only {
+            self.refused(RefusalReason::SetupRequired).await;
+            return Some(CallError::new(
+                &SETUP_REQUIRED,
+                "this Connection was opened with a one-time setup code and cannot run other operations; reconnect with a program token or Daemon token",
+                &SetupRequiredDetails {
+                    reason: SetupRefusal::AlreadyCompleted,
+                },
+            ));
+        }
+        None
+    }
+
     /// Its `hello` was refused: it closes.
     fn rejected(&mut self) -> Flow {
         if let Err(refused) = self.transition(ConnectionEvent::Rejected) {
@@ -1707,6 +1788,8 @@ impl Session<'_> {
                 ProtocolFailure::InvalidRequest,
                 format!("a call with the id {id:?} is already in flight"),
             ))
+        } else if let Some(error) = self.check_setup_gate(method).await {
+            Some(error)
         } else if let Some(handler) = self.dispatch.handlers.get(method) {
             if self.single_request && handler.streams() {
                 Some(CallError::protocol(
@@ -3310,6 +3393,7 @@ async fn serve_http_inner(
         closing,
         fallback_trace: request.fallback_trace,
         single_request: true,
+        setup_only: false,
     };
     let status = session.run_http_single(request.body).await;
     session.cancel_in_flight();

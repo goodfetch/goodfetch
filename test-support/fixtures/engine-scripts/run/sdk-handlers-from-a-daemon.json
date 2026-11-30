@@ -1,0 +1,265 @@
+{
+  "description": "TypeScript (daemon) Collie SDK: SDK handler registration, detach_unsupported, resume refusal, dispatch across kinds, GoodfetchError preservation, and extract_handler_failed (`sdk-handlers-registration-dispatch-and-detach`, ADRs 0081, 0102, 0104; issues 3400 and 3401).",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "log_level": "off",
+          "token": "scripted-daemon-token",
+          "handlers": {
+            "extract": ["custom"],
+            "notification": ["ops"],
+            "proxy": ["corp"]
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "recipe.start",
+        "params": {
+          "recipe": "demo",
+          "detached": true
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "`content.extractor` chooses an SDK handler in the program, which would wait on a Connection gone, so it cannot be detached.",
+          "data": {
+            "code": "detach_unsupported",
+            "retryable": false,
+            "key": "content.extractor",
+            "fix": "Set `content.extractor` to a built-in or an installed Plugin, or start the Run without `detached`."
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.start",
+        "params": {
+          "run_id": "resume-missing-handler"
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "`content.extractor` names `removed_ext`, which is neither a built-in Extractor, an installed Extractor Plugin, nor a registered SDK handler.",
+          "data": {
+            "code": "setting_invalid",
+            "retryable": false,
+            "key": "content.extractor",
+            "reason": "unknown Extractor `removed_ext`"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.start",
+        "params": {}
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "running",
+          "needs": "collie",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "config.explain",
+        "params": {}
+      }
+    },
+    {
+      "send": {
+        "request": {
+          "method": "extract.content",
+          "params": {
+            "url": "https://example.test/ok",
+            "html": "<p>hi</p>",
+            "handler": "custom"
+          }
+        }
+      }
+    },
+    {
+      "await_reply": {
+        "result": {
+          "title": "SDK",
+          "text": "handled:<p>hi</p>",
+          "markdown": "# <p>hi</p>",
+          "metadata": {
+            "source": "sdk"
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "request": {
+          "method": "proxy.acquire",
+          "params": {
+            "session_id": "sess-1",
+            "domain": "example.test",
+            "handler": "corp"
+          }
+        }
+      }
+    },
+    {
+      "await_reply": {
+        "result": {
+          "server": "http://proxy.test:8080",
+          "username": "u1",
+          "password": "p1"
+        }
+      }
+    },
+    {
+      "send": {
+        "request": {
+          "method": "notification.send",
+          "params": {
+            "event_id": "evt-1",
+            "event": "run_failed",
+            "text": "Run failed",
+            "handler": "ops"
+          }
+        }
+      }
+    },
+    {
+      "await_reply": {
+        "result": {
+          "delivered": true
+        }
+      }
+    },
+    {
+      "send": {
+        "request": {
+          "method": "extract.content",
+          "params": {
+            "url": "https://example.test/gf-err",
+            "html": "<p>bad</p>",
+            "handler": "custom"
+          }
+        }
+      }
+    },
+    {
+      "await_reply": {
+        "error": {
+          "code": -32001,
+          "message": "bad html",
+          "data": {
+            "code": "value_invalid",
+            "retryable": false,
+            "value": "html"
+          }
+        }
+      }
+    },
+    {
+      "send": {
+        "request": {
+          "method": "extract.content",
+          "params": {
+            "url": "https://example.test/boom",
+            "html": "<p>boom</p>",
+            "handler": "custom"
+          }
+        }
+      }
+    },
+    {
+      "await_reply": {
+        "error": {
+          "code": -32001,
+          "message": "`extract` SDK handler `custom` failed with RangeError: extractor exploded",
+          "data": {
+            "code": "extract_handler_failed",
+            "retryable": false,
+            "handler": "custom",
+            "extractor": "custom",
+            "url": "https://example.test/boom",
+            "exception_type": "RangeError",
+            "exception_message": "extractor exploded",
+            "exception_stack": "RangeError: extractor exploded\n    at extractor (handler.ts:1:1)"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "files": [],
+          "settings": [],
+          "other_product": []
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.finish",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "finished",
+          "verdict": "verified",
+          "completeness": "complete",
+          "started_at": "2026-01-01T00:00:00Z",
+          "ended_at": "2026-01-01T00:00:00Z",
+          "usage": {
+            "model": {
+              "calls": 0,
+              "tokens": 0,
+              "input_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": 0,
+              "price": null
+            },
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "requests": 0
+          }
+        }
+      }
+    }
+  ]
+}

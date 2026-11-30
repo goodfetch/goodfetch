@@ -62,7 +62,7 @@ impl On<'_> {
             Ok(sent_from) => sent_from,
             Err(answer) => return (answer, (None, false)),
         };
-        let started = run.identity.clock().now();
+        let started = run.browser.identity.clock().now();
         let (request, hand_over) = self.effective_request(self.hand_over).await;
         // The navigation's page takes the attempt's value as it opens.
         let handed_over = tiers.hand_over(Arc::clone(&hand_over));
@@ -77,7 +77,7 @@ impl On<'_> {
         // ends.
         let decoy = reached_through_trap(leased);
         if decoy.is_none() {
-            run.identity.spawn(
+            run.browser.identity.spawn(
                 self.watch.over(
                     Navigation {
                         run: Arc::clone(run),
@@ -102,7 +102,7 @@ impl On<'_> {
                 .document(tiering, &fetching, &FETCHED, &hand_over)
                 .await
                 .map_err(|unserved| unserved.answer)?;
-            let latency = run.identity.clock().now().duration_since(started);
+            let latency = run.browser.identity.clock().now().duration_since(started);
             // The first request's page is checked as a run on `http`
             // checks its own. A document only a guess could read never
             // wins: the browser reads it (ADR 0119). Nor does a Challenge:
@@ -118,7 +118,7 @@ impl On<'_> {
                     false
                 }
                 Found::Readable => matches!(
-                    judged(&run.identity, tiering, served.page_id()).await,
+                    judged(&run.browser.identity, tiering, served.page_id()).await,
                     Some(Judged::Passed) | None
                 ),
             };
@@ -135,7 +135,7 @@ impl On<'_> {
             }
         }
         record_race(
-            &run.trace,
+            &run.browser.trace,
             &Race {
                 request_id: &leased.crawl_request.id,
                 label: &leased.crawl_request.label,
@@ -185,7 +185,9 @@ impl On<'_> {
                     .await
             }
             Won::Navigation(page_id, response) => {
-                if let Some(refused) = refused_type(tiers, &page_id, &run.identity, leased).await {
+                if let Some(refused) =
+                    refused_type(tiers, &page_id, &run.browser.identity, leased).await
+                {
                     return (refused, false);
                 }
                 let encoding = read_by_browser(tiers, &page_id, response.as_ref());
@@ -194,7 +196,7 @@ impl On<'_> {
                     None => None,
                 };
                 record_tier(
-                    &run.trace,
+                    &run.browser.trace,
                     leased,
                     self.lease,
                     (tier_provenance(&BROWSER, Chosen::Raced), false),
@@ -231,7 +233,7 @@ impl On<'_> {
             facts.origin,
             Some(goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseCache { .. })
         ) {
-            let _ = run.charging.reclassify_request_as_cache_hit().await;
+            let _ = run.browser.charging.reclassify_request_as_cache_hit().await;
         }
         let lesson = if leased.is_revisit {
             None
@@ -241,7 +243,7 @@ impl On<'_> {
                 .await
         };
         record_tier(
-            &run.trace,
+            &run.browser.trace,
             leased,
             self.lease,
             (
@@ -447,7 +449,7 @@ impl Navigation {
         sending: oneshot::Sender<()>,
         navigated: oneshot::Sender<Navigated>,
     ) {
-        let clock = self.run.identity.clock();
+        let clock = self.run.browser.identity.clock();
         let mut until = self.at;
         let copy = loop {
             tokio::select! {
@@ -471,7 +473,7 @@ impl Navigation {
             let _ = navigated.send(Navigated::NotSent);
             return;
         }
-        let Ok(reservation) = self.run.charging.reserve(REQUESTS, None, 1).await else {
+        let Ok(reservation) = self.run.browser.charging.reserve(REQUESTS, None, 1).await else {
             self.second_copies.give_back(copy).await;
             let _ = navigated.send(Navigated::NotSent);
             return;
@@ -480,7 +482,7 @@ impl Navigation {
             cancelled.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ) {
-            let _ = self.run.charging.settle(reservation, 0).await;
+            let _ = self.run.browser.charging.settle(reservation, 0).await;
             self.second_copies.give_back(copy).await;
             let _ = navigated.send(Navigated::NotSent);
             return;

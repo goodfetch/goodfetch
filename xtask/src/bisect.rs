@@ -17,6 +17,7 @@
     reason = "xtask is synchronous; the blocking-fs and blocking-process bans target async crates (STYLE.md)"
 )]
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,9 @@ use crate::github;
 use crate::issues::{Issues, Label};
 use crate::junit::{self, Ending};
 use crate::output;
+use crate::owners::Owners;
 use crate::runners::{Runner, TestId};
+use crate::scan;
 
 /// CLI arguments for `xtask t3-triage`.
 #[derive(clap::Args)]
@@ -217,21 +220,48 @@ pub(crate) fn run(arguments: &T3TriageArguments, environment: &Environment) -> R
     Ok(ExitCode::SUCCESS)
 }
 
+fn collect_junit_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if path.is_file() {
+        if path.extension().is_some_and(|ext| ext == "xml") {
+            out.push(path.to_path_buf());
+        }
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+        .with_context(|| format!("reading JUnit directory `{}`", path.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        collect_junit_files(&entry, out)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn run_from_junit(
     arguments: &TriageFromJunitArguments,
     environment: &Environment,
 ) -> Result<ExitCode> {
-    let mut failures = Vec::new();
+    let mut files = Vec::new();
     for raw_path in &arguments.junit {
         let path = environment.path(raw_path);
-        if !path.is_file() {
-            continue;
-        }
+        collect_junit_files(&path, &mut files)?;
+    }
+    files.sort();
+    files.dedup();
+
+    let mut seen: BTreeSet<(Runner, String)> = BTreeSet::new();
+    let mut failures = Vec::new();
+    for path in files {
         let xml = std::fs::read_to_string(&path)
             .with_context(|| format!("reading JUnit `{}`", path.display()))?;
-        let runner = infer_runner(&path);
+        let runner = Runner::from_name(junit::infer_runner(&path)).unwrap_or(Runner::Nextest);
         for case in junit::test_cases(runner.name(), &xml)? {
-            if case.ending == Ending::Failed {
+            if case.ending == Ending::Failed && seen.insert((runner, case.test.clone())) {
                 failures.push((runner, case.test));
             }
         }
@@ -386,6 +416,7 @@ fn run_flake_filter(
             order_seed,
             entropy_seed,
             iteration,
+            None,
         )?;
         if code == 0 {
             passed += 1;
@@ -394,6 +425,10 @@ fn run_flake_filter(
     Ok((passed, count.saturating_sub(passed)))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-iteration runner inputs are distinct values from triage/bisect"
+)]
 fn execute_single_test(
     arguments: &T3TriageArguments,
     test: &TestId,
@@ -402,6 +437,7 @@ fn execute_single_test(
     order_seed: u64,
     entropy_seed: u64,
     iteration: u32,
+    test_tools: Option<&Path>,
 ) -> Result<i32> {
     if let Some(cmd_text) = &arguments.test_command {
         let status = Command::new("sh")
@@ -416,7 +452,7 @@ fn execute_single_test(
             .with_context(|| format!("running custom triage probe `{cmd_text}`"))?;
         return Ok(status.code().unwrap_or(1));
     }
-    flake_check::run_once(
+    flake_check::run_once_with_tools(
         arguments.runner,
         test,
         work_dir,
@@ -425,6 +461,7 @@ fn execute_single_test(
         order_seed,
         entropy_seed,
         iteration,
+        test_tools,
     )
 }
 
@@ -443,6 +480,7 @@ fn maybe_file_flaky_issue(
     }
     let api = arguments.github.api(environment.token());
     let mut issues = Issues::new(&api, &arguments.github.repository);
+    let owners = Owners::new(&api, &arguments.github.repository);
     let title = format!(
         "Flaky test: {} ({})",
         test.as_str(),
@@ -464,7 +502,11 @@ fn maybe_file_flaky_issue(
         &title,
         &body,
         Timestamp::now(),
-        || Ok(None),
+        || {
+            scan::added_test_for(arguments.runner.name(), test.as_str()).map_or(Ok(None), |added| {
+                owners.of_added(environment.root.as_path(), &added)
+            })
+        },
     )?;
     Ok(issues.actions().first().cloned())
 }
@@ -477,20 +519,112 @@ fn resolve_good_commit(
     if let Some(explicit) = &arguments.good {
         return Ok(Some(git::commit(root, explicit)?));
     }
-    let records = if let Some(dir) = &arguments.records {
-        environment.path(dir)
+    let state_path = if let Some(dir) = &arguments.records {
+        environment.path(dir).join(t3::STATE_FILE_NAME)
+    } else if let Some(path) = &environment.t3_state {
+        environment.path(path)
+    } else if let Some(dir) = &environment.gate_records {
+        environment.path(dir).join(t3::STATE_FILE_NAME)
     } else {
         let common = git::line(
             root,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )
         .map_or_else(|_| root.join(".git"), PathBuf::from);
-        common.join("goodfetch-gate-runs")
+        common.join("goodfetch-gate-runs").join(t3::STATE_FILE_NAME)
     };
-    let state = t3::load_state(&records.join(t3::STATE_FILE_NAME))?;
+    let state = t3::load_state(&state_path)?;
     match state.last_green_commit {
         Some(commit) => Ok(Some(git::commit(root, &commit)?)),
         None => Ok(None),
+    }
+}
+
+/// Tracks lockfile state across bisect steps so `pnpm` / `uv` only reinstall
+/// when the worktree lacks dependencies or the lockfile changed.
+#[derive(Default)]
+struct WorktreeDeps {
+    pnpm_lock: Option<Vec<u8>>,
+    uv_lock: Option<Vec<u8>>,
+}
+
+/// Prepares the detached bisect worktree for one real-runner step.
+/// Returns `Ok(Some(manifest))` for `Runner::Nextest` (pointing at the
+/// per-commit `target/test-tools.json`), `Ok(None)` for other runners, or
+/// `Err(_)` when setup/compilation fails (mapped to `git bisect skip` / 125).
+fn prepare_bisect_worktree(
+    runner: Runner,
+    work_dir: &Path,
+    environment: &Environment,
+    cargo_profile: Option<&str>,
+    deps: &mut WorktreeDeps,
+) -> Result<Option<PathBuf>> {
+    match runner {
+        Runner::Nextest => {
+            let manifest = work_dir.join("target/test-tools.json");
+            let mut cmd = Command::new(&environment.cargo);
+            cmd.current_dir(work_dir)
+                .args([
+                    "run",
+                    "--quiet",
+                    "--bin",
+                    "xtask",
+                    "--",
+                    "test-tools",
+                    "build",
+                    "--out",
+                ])
+                .arg(&manifest);
+            if let Some(profile) = cargo_profile {
+                cmd.args(["--cargo-profile", profile]);
+            }
+            let status = cmd
+                .status()
+                .context("building per-commit test-tools in bisect worktree")?;
+            if !status.success() {
+                bail!("per-commit test-tools build failed with status {status}");
+            }
+            Ok(Some(manifest))
+        }
+        Runner::Vitest | Runner::Playwright => {
+            let lock = std::fs::read(work_dir.join("pnpm-lock.yaml")).ok();
+            let needs_install = !work_dir.join("node_modules").is_dir() || deps.pnpm_lock != lock;
+            if needs_install {
+                let offline = Command::new("pnpm")
+                    .current_dir(work_dir)
+                    .args(["install", "--frozen-lockfile", "--offline"])
+                    .status()
+                    .is_ok_and(|status| status.success());
+                if !offline {
+                    let online = Command::new("pnpm")
+                        .current_dir(work_dir)
+                        .args(["install", "--frozen-lockfile"])
+                        .status()
+                        .context("running `pnpm install --frozen-lockfile` in bisect worktree")?;
+                    if !online.success() {
+                        bail!("`pnpm install --frozen-lockfile` failed with status {online}");
+                    }
+                }
+                deps.pnpm_lock = lock;
+            }
+            Ok(None)
+        }
+        Runner::Pytest => {
+            let lock = std::fs::read(work_dir.join("uv.lock")).ok();
+            let needs_sync = !work_dir.join(".venv").is_dir() || deps.uv_lock != lock;
+            if needs_sync {
+                let status = Command::new("uv")
+                    .current_dir(work_dir)
+                    .args(["sync", "--frozen", "--all-extras"])
+                    .status()
+                    .context("running `uv sync --frozen --all-extras` in bisect worktree")?;
+                if !status.success() {
+                    bail!("`uv sync --frozen --all-extras` failed with status {status}");
+                }
+                deps.uv_lock = lock;
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -519,10 +653,42 @@ fn bisect_first_parent(
         return Ok((culprit, 0));
     }
 
+    let mut deps = WorktreeDeps::default();
     let mut steps = 0_usize;
     loop {
         steps += 1;
-        let code = execute_single_test(arguments, test, &worktree.path, environment, 1, 1, 1)?;
+        let code = if arguments.test_command.is_some() {
+            execute_single_test(arguments, test, &worktree.path, environment, 1, 1, 1, None)?
+        } else {
+            match prepare_bisect_worktree(
+                arguments.runner,
+                &worktree.path,
+                environment,
+                arguments.cargo_profile.as_deref(),
+                &mut deps,
+            ) {
+                Ok(test_tools) => {
+                    let raw = execute_single_test(
+                        arguments,
+                        test,
+                        &worktree.path,
+                        environment,
+                        1,
+                        1,
+                        1,
+                        test_tools.as_deref(),
+                    )?;
+                    // cargo-nextest exits 100 on test failure and 101/other on
+                    // compilation or harness errors; skip unbuildable commits.
+                    if arguments.runner == Runner::Nextest && raw != 0 && raw != 100 {
+                        125
+                    } else {
+                        raw
+                    }
+                }
+                Err(_) => 125,
+            }
+        };
         let verdict = match code {
             0 => "good",
             125 => "skip",
@@ -603,23 +769,6 @@ fn classify_action(severity: FailureSeverity, test_id: &str, subject: &str) -> M
         }
     }
     MandatoryAction::PriorityFixForward
-}
-
-fn infer_runner(path: &Path) -> Runner {
-    let name = path
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if name.contains("vitest") {
-        Runner::Vitest
-    } else if name.contains("playwright") {
-        Runner::Playwright
-    } else if name.contains("pytest") {
-        Runner::Pytest
-    } else {
-        Runner::Nextest
-    }
 }
 
 fn render_report(report: &TriageReport) -> String {

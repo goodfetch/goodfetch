@@ -247,12 +247,15 @@ pub(crate) fn scan(
 /// the last of its titles, searched in the runner's test files, so an
 /// earlier mention elsewhere does not count. None for another runner.
 fn added_test(test: &TestKey) -> Option<Added> {
-    let (written, files) = match test.runner.as_str() {
+    added_test_for(&test.runner, &test.test)
+}
+
+/// The text that first wrote `test` for `runner` in the source, used for
+/// ADR 0136 spec/milestone ownership resolution (`scan`, `bisect`).
+pub(crate) fn added_test_for(runner: &str, test: &str) -> Option<Added> {
+    let (written, files) = match runner {
         "nextest" => {
-            let path = test
-                .test
-                .split_once(' ')
-                .map_or(test.test.as_str(), |(_, path)| path);
+            let path = test.split_once(' ').map_or(test, |(_, path)| path);
             let mut segments = path.rsplit("::");
             let leaf = segments.next()?;
             let is_case = leaf
@@ -262,12 +265,12 @@ fn added_test(test: &TestKey) -> Option<Added> {
             (format!("fn {function}("), ":(glob)**/*.rs")
         }
         "pytest" => {
-            let leaf = test.test.rsplit("::").next()?;
+            let leaf = test.rsplit("::").next()?;
             let function = leaf.split_once('[').map_or(leaf, |(function, _)| function);
             (format!("def {function}("), ":(glob)**/test_*.py")
         }
-        "vitest" => (own_title(&test.test).to_owned(), ":(glob)**/*.test.*"),
-        "playwright" => (own_title(&test.test).to_owned(), ":(glob)**/*.spec.*"),
+        "vitest" => (own_title(test).to_owned(), ":(glob)**/*.test.*"),
+        "playwright" => (own_title(test).to_owned(), ":(glob)**/*.spec.*"),
         _ => return None,
     };
     (!written.is_empty()).then(|| Added {

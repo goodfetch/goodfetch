@@ -2390,7 +2390,9 @@ simulation:
     # fresh base seed (printed for replay) with Swarm Testing active; T1/T2
     # stay on fixed deterministic seeds 1..=16.
     red=()
+    sim_filter='test(/^simulation::/)'
     if [[ ${GOODFETCH_SWARM_T3:-0} == 1 ]]; then
+      sim_filter='test(/^simulation::.*fault_plans$/)'
       if [[ -n ${GOODFETCH_SWARM_BASE_SEED:-} ]]; then
         base_seed=$GOODFETCH_SWARM_BASE_SEED
       else
@@ -2413,7 +2415,7 @@ simulation:
       GOODFETCH_TEST_SEED="$seed" GOODFETCH_TEST_SUITE=pre-merge GOODFETCH_MODEL_TRACES="$traces" \
         RUSTFLAGS="${RUSTFLAGS:-} --cfg tokio_unstable" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/simulation" \
         cargo nextest run --locked "${packages[@]}" --test it --cargo-profile {{ test_profile }} \
-        -E 'test(/^simulation::/)' || red+=("$seed")
+        -E "$sim_filter" || red+=("$seed")
     done
     # Each trace is validated once, whatever the others' verdicts.
     unmatched=()

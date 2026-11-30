@@ -24,11 +24,10 @@ pub struct Simulation {
 }
 
 impl Simulation {
-    /// A Simulation of `seed`, whose wall time starts at `start`.
-    /// Respects `GOODFETCH_SWARM_T3=1` when set; otherwise keeps every fault
-    /// kind enabled (`T1`/`T2` fixed-seed default).
+    /// A Simulation of `seed`, whose wall time starts at `start`, with every
+    /// fault kind enabled (`T1`/`T2` fixed-seed default).
     pub fn new(seed: u64, start: SystemTime) -> Self {
-        Self::with_swarm(seed, start, SwarmConfig::from_env(seed))
+        Self::with_swarm(seed, start, SwarmConfig::all(seed))
     }
 
     /// A Simulation of `seed` with `T3` Swarm Testing explicitly enabled
@@ -37,7 +36,8 @@ impl Simulation {
         Self::with_swarm(seed, start, SwarmConfig::from_seed(seed))
     }
 
-    fn with_swarm(seed: u64, start: SystemTime, swarm: SwarmConfig) -> Self {
+    /// A Simulation of `seed` with an explicit [`SwarmConfig`].
+    pub fn with_swarm(seed: u64, start: SystemTime, swarm: SwarmConfig) -> Self {
         let seeds = SeedStreams::derive(seed);
         let world = turmoil::Builder::new()
             .rng_seed(seeds.turmoil)
@@ -156,9 +156,10 @@ impl Simulation {
             match self.step() {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
-                Err(error) => {
+                Err(error) if self.swarm.is_swarm_enabled() => {
                     return Err(format!("{}\ncause: {error}", self.swarm.failure_banner()).into());
                 }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -179,7 +180,13 @@ impl Simulation {
     /// The first host's failure, or turmoil's when the run outlasts its
     /// duration.
     pub fn run(&mut self) -> turmoil::Result {
-        self.world.run()
+        match self.world.run() {
+            Ok(()) => Ok(()),
+            Err(error) if self.swarm.is_swarm_enabled() => {
+                Err(format!("{}\ncause: {error}", self.swarm.failure_banner()).into())
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

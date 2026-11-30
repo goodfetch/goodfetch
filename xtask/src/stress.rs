@@ -53,14 +53,6 @@ use crate::runners::{Runner, TestId};
 /// How many times a new or changed test runs (ADR 0064).
 const CHANGED_RUNS: u32 = 20;
 
-/// How many times a lightweight (`hermetic`) test taken off the quarantine
-/// list runs before exiting quarantine (ADR 0064, amended 2026-11-30).
-const UNQUARANTINED_LIGHTWEIGHT_RUNS: u32 = 200;
-
-/// How many times a heavy (`browser`/`container`/E2E) test taken off the
-/// quarantine list runs in a `T3` window (ADR 0064, amended 2026-11-30).
-const UNQUARANTINED_HEAVY_RUNS: u32 = 50;
-
 /// Cost tier for stress test selection (ADR 0064, amended 2026-11-30;
 /// spec #4186, #4205).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -87,7 +79,8 @@ impl StressTier {
 }
 
 /// Canonical heavy-test cost-tier classifier owned by `runners` (#4205, #4214).
-pub(crate) use crate::runners::is_heavy_test;
+#[cfg(test)]
+use crate::runners::is_heavy_test;
 
 /// The file a runner's saved listing is written to, in its commit's folder.
 fn saved_file(runner: Runner) -> &'static str {
@@ -248,12 +241,9 @@ fn owed_count(
     tier: StressTier,
     deferred_heavy: &mut usize,
 ) -> Option<u32> {
-    let heavy = is_heavy_test(runner, &listed.test, test_file);
-    let unquarantined_runs = if heavy {
-        UNQUARANTINED_HEAVY_RUNS
-    } else {
-        UNQUARANTINED_LIGHTWEIGHT_RUNS
-    };
+    let exit_tier = quarantine::exit_tier(runner, &listed.test, test_file);
+    let heavy = exit_tier.is_heavy();
+    let unquarantined_runs = exit_tier.runs();
     let pull_request = if listed_in_the_change.contains(&(runner, listed.test.clone())) {
         Some(unquarantined_runs)
     } else if !listed_at_base.contains(&listed.test)

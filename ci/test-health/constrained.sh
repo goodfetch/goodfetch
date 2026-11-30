@@ -58,6 +58,7 @@ if $t3_mode; then
 
   export GOODFETCH_ORDER_SEED="$seed"
   export GOODFETCH_DETECT_ASYNC_LEAKS=1
+  export GOODFETCH_TEST_KEEP_GOING=1
   export NEXTEST_TEST_THREADS="$reduced_cpus"
   export CARGO_BUILD_JOBS="$reduced_cpus"
   export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-p no:cacheprovider"

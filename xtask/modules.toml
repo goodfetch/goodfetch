@@ -151,6 +151,7 @@ render = []
 # Which of `budgets`'s own modules may import which.
 [submodules.budgets]
 table = []
+timings = []
 
 # Which of `journeys`'s own modules may import which.
 [submodules.journeys]

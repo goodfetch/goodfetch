@@ -23,10 +23,17 @@ status=0
 failed=()
 
 run_subcheck() {
-  local name=$1
+  local name=$1 phase=compile t0 rc=0 elapsed
   shift
+  [[ $name != host-tests ]] || phase="link"
+  t0=$(date -u +%s)
   echo "== cross-compile[$name]: $*"
-  if ! "$@"; then
+  "$@" || rc=$?
+  elapsed=$(($(date -u +%s) - t0))
+  if [[ -n ${GOODFETCH_GATE_TIMING_FILE:-} ]]; then
+    printf 'phase\t%s\t%s\t%s\n' "$phase" "$elapsed" "$rc" >>"$GOODFETCH_GATE_TIMING_FILE" || true
+  fi
+  if [[ $rc -ne 0 ]]; then
     failed+=("$name")
     status=1
   fi

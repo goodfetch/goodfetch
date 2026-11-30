@@ -102,6 +102,103 @@ if [[ -z $run ]]; then
   exit "$(cat "$run.status")"
 fi
 
+# Structured per-gate timing telemetry (`T-A0`, ADR 0135): records every
+# invocation (passed, failed, pre-filter rejected, or stopped) into a shared
+# JSON Lines log so `xtask budgets --timings` reports all-attempts and
+# passed-only latency distributions without survivor bias.
+timings_file=${GOODFETCH_GATE_TIMINGS:-$common/goodfetch-gate-timings.jsonl}
+timing_events="$run.timing.tsv"
+export GOODFETCH_GATE_TIMING_FILE="$timing_events"
+request_started_epoch=$(date -u +%s)
+pre_filter_seconds=0
+lock_wait_seconds=0
+lock_wait_started=""
+head=""
+gate=""
+
+record_gate_timing() {
+  local exit_status=$1 ended_epoch request_to_verdict recorded_at gate_label head_label
+  ended_epoch=$(date -u +%s)
+  if [[ -n $lock_wait_started ]]; then
+    lock_wait_seconds=$((lock_wait_seconds + ended_epoch - lock_wait_started))
+    lock_wait_started=""
+  fi
+  request_to_verdict=$((ended_epoch - request_started_epoch))
+  ((request_to_verdict >= 0)) || request_to_verdict=0
+  recorded_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  gate_label=${gate:-pre-filter}
+  head_label=${head:-unknown}
+  mkdir -p "$(dirname "$timings_file")" 2>/dev/null || true
+  perl -MFcntl=:flock -e '
+    use strict;
+    use warnings;
+    my ($out, $events, $recorded_at, $pr, $head, $gate, $exit_status,
+        $pre_filter, $lock_wait, $request_to_verdict) = @ARGV;
+    sub jstr {
+      my ($s) = @_;
+      $s =~ s/\\/\\\\/g;
+      $s =~ s/"/\\"/g;
+      $s =~ s/\n/\\n/g;
+      $s =~ s/\r/\\r/g;
+      $s =~ s/\t/\\t/g;
+      return qq{"$s"};
+    }
+    my ($compile, $link, $compat) = (0, 0, 0);
+    my $saw_phase = 0;
+    my @steps;
+    if (-f $events && open my $efh, "<", $events) {
+      while (my $line = <$efh>) {
+        chomp $line;
+        my ($kind, $name, $dur, $rc) = split /\t/, $line, 4;
+        next unless defined $rc && $dur =~ /^\d+$/ && $rc =~ /^-?\d+$/;
+        if ($kind eq "step") {
+          push @steps, sprintf(
+            qq{{"name":%s,"duration_seconds":%d,"exit_status":%d}},
+            jstr($name), $dur, $rc
+          );
+          if ($name =~ /^(?:msrv|fuzz-check|sdk-features)$/) {
+            $compile += $dur;
+          } elsif ($name eq "compat" || $name eq "compat-check") {
+            $compat += $dur;
+          }
+        } elsif ($kind eq "substep") {
+          if ($name eq "xtask-compat" || $name eq "compat-check") {
+            $compat += $dur;
+          } elsif ($name =~ /^(?:clippy|clippy-excluded|xtask|fuzz-check|msrv)$/) {
+            $compile += $dur;
+          }
+        } elsif ($kind eq "phase") {
+          $saw_phase = 1;
+          if ($name eq "compile") {
+            $compile += $dur;
+          } elsif ($name eq "link") {
+            $link += $dur;
+          } elsif ($name eq "compat") {
+            $compat += $dur;
+          }
+        }
+      }
+      close $efh;
+    }
+    my $outcome = ($exit_status == 0) ? "pass" : "fail";
+    my $steps_json = "[" . join(",", @steps) . "]";
+    my $json = sprintf(
+      qq{{"recorded_at":%s,"pr":%d,"head":%s,"gate":%s,"outcome":%s,"exit_status":%d,"pre_filter_seconds":%d,"lock_wait_seconds":%d,"compile_seconds":%d,"link_seconds":%d,"compat_check_seconds":%d,"request_to_verdict_seconds":%d,"steps":%s}\n},
+      jstr($recorded_at), $pr + 0, jstr($head), jstr($gate), jstr($outcome),
+      $exit_status + 0, $pre_filter + 0, $lock_wait + 0, $compile + 0,
+      $link + 0, $compat + 0, $request_to_verdict + 0, $steps_json
+    );
+    if (open my $fh, ">>", $out) {
+      flock($fh, LOCK_EX);
+      print $fh $json;
+      close $fh;
+    }
+  ' "$timings_file" "$timing_events" "$recorded_at" "$number" "$head_label" \
+    "$gate_label" "$exit_status" "$pre_filter_seconds" "$lock_wait_seconds" \
+    "$request_to_verdict" 2>/dev/null || true
+  rm -f "$timing_events"
+}
+
 # The gate's end, however it comes: after a gate that ran, pass or fail, and
 # before the lock is released, the build units no gate read since the day
 # before this gate started go, which `relatime` keeps telling apart
@@ -113,6 +210,7 @@ locked=""
 on_exit() {
   local status=$?
   trap '' TERM HUP INT
+  record_gate_timing "$status"
   if [[ -n $started ]]; then
     (cd "$worktree" && cargo run --quiet --locked --bin xtask -- sweep-target --read-since "$started") ||
       echo "warning: the gate's target/ was not swept" >&2
@@ -361,12 +459,14 @@ read_pull_request() {
 # before acquiring the exclusive merge worktree lock, so pushes that bypassed
 # local hooks fail immediately without stalling the merge queue.
 pre_lock_filter() {
-  local check failed=()
+  local check failed=() started_filter
+  started_filter=$(date -u +%s)
   for check in dco commit-messages floor-guard commit-leaks; do
     if ! just "$check" "origin/$base" "$head"; then
       failed+=("$check")
     fi
   done
+  pre_filter_seconds=$((pre_filter_seconds + $(date -u +%s) - started_filter))
   if [[ ${#failed[@]} -gt 0 ]]; then
     echo "error: pull request #$number failed pre-lock pre-filter (${failed[*]}), before acquiring the merge lock" >&2
     exit 1
@@ -384,6 +484,7 @@ pre_lock_filter
 source "$(dirname "$0")/gate-worktree.sh"
 # shellcheck source=ci/output-value.sh
 source "$(dirname "$0")/output-value.sh"
+lock_wait_started=$(date -u +%s)
 gate_worktree_lock
 locked=1
 
@@ -419,6 +520,10 @@ while ahead=$(run_in_the_backstops_worktree "$$") && [[ -n $ahead ]]; do
   fi
   sleep 1
 done
+if [[ -n $lock_wait_started ]]; then
+  lock_wait_seconds=$((lock_wait_seconds + $(date -u +%s) - lock_wait_started))
+  lock_wait_started=""
+fi
 # Called as a command of its own, so `set -e` holds in its body.
 if [[ -n $waiting_for ]]; then
   read_pull_request

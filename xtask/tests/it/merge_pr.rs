@@ -194,6 +194,9 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
            while [ -f \"{hold}\" ]; do sleep 0.02; done\n\
            echo 'the steps ran'\n\
            if [ -f \"{lengthy}\" ]; then sleep 1; fi\n\
+           if [ -f \"{timing_events}\" ] && [ -n \"${{GOODFETCH_GATE_TIMING_FILE:-}}\" ]; then\n\
+             cat \"{timing_events}\" >>\"$GOODFETCH_GATE_TIMING_FILE\"\n\
+           fi\n\
            [ -z \"$alone\" ] || rmdir \"{running}\"\n\
            if [ -f \"{failing}\" ]; then\n\
              mkdir -p target/red-steps/quick/nextest/quick && echo '<testsuites/>' >target/red-steps/quick/nextest/quick/junit.xml\n\
@@ -221,6 +224,7 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
         running = folder.join("running").display(),
         together = folder.join("together").display(),
         lengthy = folder.join("lengthy").display(),
+        timing_events = folder.join("timing-events").display(),
         base_listings = folder.join("base-listings").display(),
         no_plan = folder.join("no-plan").display(),
         signals = folder.join("signals").display(),
@@ -2443,5 +2447,93 @@ fn pre_lock_filter_refuses_bad_commits_before_acquiring_the_merge_lock(#[case] f
             .any(|call| call.starts_with("just pre-merge") || call.starts_with("gh pr merge")),
         "a pre-lock rejection must never start the gate or merge: {:?}",
         run.calls
+    );
+}
+
+/// Gate timing telemetry (`T-A0`, spec #4185, issue 4197): every `ci/merge-pr.sh`
+/// invocation (passed, pre-filter rejected, and failed gate step) writes a
+/// structured JSONL record that `xtask budgets --timings` summarizes across
+/// all-attempts and passed-only runs separately.
+#[test]
+fn merge_gate_records_structured_timing_telemetry_for_passed_and_failed_runs() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let timings_path = workspace.path().join("gate-timings.jsonl");
+    let timings_arg = timings_path.to_str().unwrap().to_owned();
+
+    // 1. Passing run with synthetic step, substep, and phase timing events.
+    std::fs::write(
+        stand_in.join("timing-events"),
+        "phase\tcompile\t11\t0\nphase\tlink\t7\t0\nstep\tcross-compile\t18\t0\nsubstep\txtask-compat\t13\t0\nstep\tlint\t25\t0\n",
+    )
+    .unwrap();
+    let pass_run = merge(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(
+        pass_run.code,
+        Some(0),
+        "{}{}",
+        pass_run.stdout,
+        pass_run.stderr
+    );
+
+    // 2. Pre-lock filter rejection.
+    std::fs::write(stand_in.join("prefilter-fails"), "dco\n").unwrap();
+    let prefilter_run = merge(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(prefilter_run.code, Some(1));
+    std::fs::remove_file(stand_in.join("prefilter-fails")).unwrap();
+
+    // 3. Failing gate step.
+    std::fs::write(stand_in.join("failing"), "").unwrap();
+    let fail_run = merge(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_GATE_TIMINGS", &timings_arg),
+        ],
+    );
+    assert_eq!(fail_run.code, Some(3));
+
+    let raw = std::fs::read_to_string(&timings_path).expect("timings JSONL written");
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("valid JSONL line"))
+        .collect();
+    assert_eq!(records.len(), 3, "raw:\n{raw}");
+    assert_eq!(records[0]["outcome"], "pass");
+    assert_eq!(records[0]["compile_seconds"], 11);
+    assert_eq!(records[0]["link_seconds"], 7);
+    assert_eq!(records[0]["compat_check_seconds"], 13);
+    assert_eq!(records[0]["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(records[1]["outcome"], "fail");
+    assert_eq!(records[1]["gate"], "pre-filter");
+    assert_eq!(records[2]["outcome"], "fail");
+    assert_eq!(records[2]["exit_status"], 3);
+
+    // Feed the emitted file directly into `xtask budgets --timings`.
+    let report = workspace.xtask(&["budgets", "--timings", "gate-timings.jsonl"]);
+    assert_eq!(report.code, 0, "{}", report.stderr);
+    assert!(
+        report.stdout.contains("(3 runs, 2 failed)")
+            && report.stdout.contains("(1 runs, 0 failed)")
+            && report.stdout.contains("gate-timing compat-check:")
+            && report.stdout.contains("gate-timing step/lint:"),
+        "{}",
+        report.stdout
     );
 }

@@ -27,7 +27,7 @@ use goodfetch_protocol::foxhound::crawl::CRAWL_MAX_STAGED_ENQUEUES;
 use goodfetch_protocol::foxhound::search::DATASET_SEARCH_INDEX;
 use goodfetch_protocol::foxhound::settings::DATASET_RECORDS;
 use goodfetch_protocol::run::RunId;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::sync::AsyncMutex as Mutex;
 
@@ -111,11 +111,37 @@ pub(crate) struct Opened {
 const JOINING: usize = 16;
 
 /// The live crawls of one engine, plus registered Partition routers for
-/// Partitioned crawl runs (so resumes re-attach their router).
+/// Partitioned crawl runs (so resumes re-attach their router) and opening
+/// barriers for resumed crawls whose driver has been spawned but has not
+/// reached [`Crawls::open`] yet.
 #[derive(Clone, Default)]
 pub(crate) struct Crawls {
     live: Arc<Mutex<BTreeMap<RunId, Live>>>,
+    opening: Arc<crate::sync::Mutex<BTreeMap<RunId, watch::Sender<bool>>>>,
     routers: Arc<crate::sync::Mutex<BTreeMap<RunId, Arc<dyn PartitionRouter>>>>,
+}
+
+/// Clears a crawl's opening barrier on drop unless disarmed, so an early exit
+/// or failed resume never leaves callers of [`Crawls::live`] waiting.
+pub(crate) struct OpeningGuard {
+    crawls: Crawls,
+    run_id: RunId,
+    armed: bool,
+}
+
+impl OpeningGuard {
+    /// Hands responsibility for clearing the barrier to the spawned driver.
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.crawls.finish_opening(&self.run_id);
+        }
+    }
 }
 
 /// Whether the crawl `run` keeps Records, its `dataset.records` (ADR 0138):
@@ -169,18 +195,21 @@ impl Crawls {
         ));
         let egress = Arc::new(egress);
         let intake = Intake::default();
-        self.live.lock().await.insert(
-            identity.id().clone(),
-            Live {
-                run: Arc::clone(run),
-                egress: Arc::clone(&egress),
-                invariants: invariants.clone(),
-                joining,
-                asking: asking.clone(),
-                staging: staging.clone(),
-                datasets: datasets.clone(),
-            },
-        );
+        {
+            self.live.lock().await.insert(
+                identity.id().clone(),
+                Live {
+                    run: Arc::clone(run),
+                    egress: Arc::clone(&egress),
+                    invariants: invariants.clone(),
+                    joining,
+                    asking: asking.clone(),
+                    staging: staging.clone(),
+                    datasets: datasets.clone(),
+                },
+            );
+        }
+        self.finish_opening(identity.id());
         Opened {
             joined,
             asked,
@@ -191,6 +220,37 @@ impl Crawls {
             intake,
             datasets,
             initial_held_domains,
+        }
+    }
+
+    /// Marks `run_id` as opening so [`Self::live`] waits for its spawned
+    /// resume driver to register in `live` (or exit) before answering `None`.
+    pub(crate) fn begin_opening(&self, run_id: RunId) -> OpeningGuard {
+        let (tx, _rx) = watch::channel(false);
+        if let Some(previous) = self.opening.lock().insert(run_id.clone(), tx) {
+            let _ = previous.send(true);
+        }
+        OpeningGuard {
+            crawls: self.clone(),
+            run_id,
+            armed: true,
+        }
+    }
+
+    /// Returns a drop guard that clears any opening barrier for `run_id` when
+    /// a resumed crawl driver exits before calling [`Self::open`].
+    pub(crate) fn finish_opening_on_drop(&self, run_id: RunId) -> OpeningGuard {
+        OpeningGuard {
+            crawls: self.clone(),
+            run_id,
+            armed: true,
+        }
+    }
+
+    /// Releases any callers waiting in [`Self::live`] for `run_id` to open.
+    pub(crate) fn finish_opening(&self, run_id: &RunId) {
+        if let Some(tx) = self.opening.lock().remove(run_id) {
+            let _ = tx.send(true);
         }
     }
 
@@ -206,6 +266,14 @@ impl Crawls {
 
     /// What adds to the live crawl `run_id`, if this engine runs it.
     pub(crate) async fn live(&self, run_id: &RunId) -> Option<LiveCrawl> {
+        let waiting = self
+            .opening
+            .lock()
+            .get(run_id)
+            .map(watch::Sender::subscribe);
+        if let Some(mut rx) = waiting {
+            let _ = rx.wait_for(|done| *done).await;
+        }
         self.live.lock().await.get(run_id).map(|live| LiveCrawl {
             run: Arc::clone(&live.run),
             egress: Arc::clone(&live.egress),

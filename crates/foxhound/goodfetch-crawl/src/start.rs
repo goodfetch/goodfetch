@@ -508,6 +508,7 @@ async fn drive_resumed_crawl(
     crawls: Crawls,
     tiers: FetchTiers,
 ) {
+    let _finish_opening = crawls.finish_opening_on_drop(run.identity.id().clone());
     // A resumed copy probes its Sinks again (ADR 0026): one that no longer
     // meets the Run's minimum ends it. Read the Run's declared Datasets so
     // inherited Sinks that were inactive for undeclared Datasets stay inactive
@@ -1533,6 +1534,7 @@ async fn resume_started(
         path,
         rollback: None,
     });
+    let opening_guard = crawls.begin_opening(run_id.clone());
     let resumed = match resume_run(
         context,
         run_id,
@@ -1548,6 +1550,9 @@ async fn resume_started(
     .await
     {
         Ok(resumed) => {
+            if resumed.started_as == StartedAs::Resumed {
+                opening_guard.disarm();
+            }
             if let Some(pending) = pending {
                 match resumed.started_as {
                     StartedAs::Resumed => pending.commit(),

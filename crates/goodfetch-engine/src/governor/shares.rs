@@ -6,10 +6,11 @@
 //! rest; within a Run, its gate in admission orders its domains (ADR 0004).
 //! A Run holds at most its share of a kind's target, at least one.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::{AtomicBool, Mutex, MutexGuard, Ordering};
 
 use goodfetch_protocol::governor::{GovernorLevel, WorkKind};
 use tokio::sync::{Notify, watch};
@@ -54,6 +55,10 @@ struct Member {
     share: u64,
     in_use: [u32; 3],
     reserved: [u32; 3],
+    /// How many of its `browser_page` admissions are held by Spare pages.
+    spare_browser_pages: u32,
+    /// How many `browser_page` places this Run owes now.
+    owed_browser_pages: u32,
     /// Woken when an admission of each kind is set aside for it.
     turns: [Arc<Notify>; 3],
 }
@@ -85,14 +90,35 @@ pub struct Permit {
     shares: Shares,
     run: u64,
     kind: WorkKind,
+    /// Whether a Spare page holds this admission (only `BrowserPage`),
+    /// changed only under `shares`'s state lock so it stays in step with
+    /// `Member::spare_browser_pages`.
+    spare: AtomicBool,
 }
+
+const BROWSER_PAGE: usize = 1;
 
 fn index(kind: WorkKind) -> usize {
     match kind {
         WorkKind::Http => 0,
-        WorkKind::BrowserPage => 1,
+        WorkKind::BrowserPage => BROWSER_PAGE,
         WorkKind::ModelCall => 2,
     }
+}
+
+/// Whether a Run holding `holder_in_use` browser-page places may owe one to
+/// a waiting Run holding `waiter_in_use` (ADR 0143).
+fn may_owe(holder_in_use: u32, waiter_in_use: u32) -> bool {
+    if waiter_in_use == 0 {
+        holder_in_use >= 1
+    } else {
+        holder_in_use.saturating_sub(waiter_in_use) >= 2
+    }
+}
+
+/// Orders Runs in turn starting at `after`, wrapping around to earlier IDs.
+fn turn_key(run: u64, after: u64) -> (bool, u64) {
+    (run < after, run)
 }
 
 impl Shares {
@@ -149,6 +175,8 @@ impl Shares {
                 share,
                 in_use: [0; 3],
                 reserved: [0; 3],
+                spare_browser_pages: 0,
+                owed_browser_pages: 0,
                 turns: [(); 3].map(|()| Arc::new(Notify::new())),
             },
         );
@@ -166,6 +194,7 @@ impl Shares {
             state.kinds[index].target = target;
             state.distribute(index);
         }
+        state.recompute_owed();
     }
 
     /// Each kind's admissions held now.
@@ -230,6 +259,9 @@ impl State {
             member.in_use[index] += 1;
             kind.reserved -= 1;
             kind.in_use += 1;
+            if index == BROWSER_PAGE {
+                self.recompute_owed();
+            }
             return true;
         }
         let room = kind.in_use + kind.reserved < kind.target;
@@ -250,19 +282,45 @@ impl State {
             kind.in_use += 1;
             kind.waiting.remove(&run);
             kind.last = Some(run);
+            if index == BROWSER_PAGE {
+                self.recompute_owed();
+            }
             return true;
         }
         kind.waiting.insert(run);
+        if index == BROWSER_PAGE {
+            self.recompute_owed();
+        }
         false
     }
 
     /// `run` gave an admission of kind `index` back.
-    fn give_back(&mut self, run: u64, index: usize) {
+    fn give_back(&mut self, run: u64, index: usize, spare: bool) {
         self.kinds[index].in_use -= 1;
         if let Some(member) = self.runs.get_mut(&run) {
             member.in_use[index] -= 1;
+            if spare && index == BROWSER_PAGE {
+                member.spare_browser_pages = member.spare_browser_pages.saturating_sub(1);
+            }
         }
         self.distribute(index);
+        if index == BROWSER_PAGE {
+            self.recompute_owed();
+        }
+    }
+
+    /// `run` marked one of its `browser_page` admissions as held (or no longer
+    /// held) by a Spare page.
+    fn set_spare(&mut self, run: u64, spare: bool) {
+        let Some(member) = self.runs.get_mut(&run) else {
+            return;
+        };
+        if spare {
+            member.spare_browser_pages += 1;
+        } else {
+            member.spare_browser_pages = member.spare_browser_pages.saturating_sub(1);
+        }
+        self.recompute_owed();
     }
 
     /// `run` has nothing of kind `index` to admit: it waits no more, and
@@ -275,6 +333,9 @@ impl State {
             member.reserved[index] = 0;
         }
         self.distribute(index);
+        if index == BROWSER_PAGE {
+            self.recompute_owed();
+        }
     }
 
     /// `run` left: what was set aside for it goes to the others; each
@@ -288,6 +349,65 @@ impl State {
             kind.reserved -= member.reserved[index];
             kind.waiting.remove(&run);
             self.distribute(index);
+        }
+        self.recompute_owed();
+    }
+
+    /// Recomputes how many `browser_page` places each Run owes to the Runs
+    /// that wait (ADR 0143). Waiting Runs are served in turn order; among Runs
+    /// that may owe one, a Run with a remaining Spare page owes first, then
+    /// the one holding the most remaining places, with ties broken by turn.
+    fn recompute_owed(&mut self) {
+        for member in self.runs.values_mut() {
+            member.owed_browser_pages = 0;
+        }
+        let kind = &self.kinds[BROWSER_PAGE];
+        if kind.waiting.is_empty() {
+            return;
+        }
+        let target = kind.target;
+        let after = kind.last.map_or(0, |last| last + 1);
+        for &waiter in kind
+            .waiting
+            .range(after..)
+            .chain(kind.waiting.range(..after))
+        {
+            let Some(waiter_in_use) = self.runs.get(&waiter).and_then(|member| {
+                let eligible = member.reserved[BROWSER_PAGE] == 0
+                    && member.below_cap(BROWSER_PAGE, target)
+                    && member.spare_browser_pages == 0;
+                eligible.then_some(member.in_use[BROWSER_PAGE])
+            }) else {
+                continue;
+            };
+            let debtor = self
+                .runs
+                .iter()
+                .filter_map(|(&run, member)| {
+                    if run == waiter {
+                        return None;
+                    }
+                    let remaining_in_use =
+                        member.in_use[BROWSER_PAGE].saturating_sub(member.owed_browser_pages);
+                    if !may_owe(remaining_in_use, waiter_in_use) {
+                        return None;
+                    }
+                    let has_spare = member
+                        .spare_browser_pages
+                        .saturating_sub(member.owed_browser_pages)
+                        > 0;
+                    Some((
+                        (has_spare, remaining_in_use, Reverse(turn_key(run, after))),
+                        run,
+                    ))
+                })
+                .max_by_key(|&(rank, _)| rank)
+                .map(|(_, run)| run);
+            if let Some(debtor) = debtor
+                && let Some(member) = self.runs.get_mut(&debtor)
+            {
+                member.owed_browser_pages += 1;
+            }
         }
     }
 }
@@ -304,6 +424,7 @@ impl RunShare {
                 shares: self.shares.clone(),
                 run: self.run,
                 kind,
+                spare: AtomicBool::new(false),
             })
     }
 
@@ -325,6 +446,15 @@ impl RunShare {
                 .runs
                 .get(&self.run)
                 .is_some_and(|member| member.reserved[index] == 0)
+    }
+
+    /// How many `browser_page` places the Run owes now (ADR 0143).
+    pub fn owes(&self) -> u32 {
+        self.shares
+            .state()
+            .runs
+            .get(&self.run)
+            .map_or(0, |member| member.owed_browser_pages)
     }
 
     /// Answers once an admission of `kind` was set aside for the Run, after
@@ -396,12 +526,27 @@ impl Permit {
     pub fn kind(&self) -> WorkKind {
         self.kind
     }
+
+    /// Tells the governor when a Spare page starts or stops holding this
+    /// `browser_page` admission (ADR 0143). Other kinds hold nothing idle,
+    /// so this is a no-op for them.
+    pub fn set_spare(&self, spare: bool) {
+        if self.kind != WorkKind::BrowserPage {
+            return;
+        }
+        let mut state = self.shares.state();
+        if self.spare.swap(spare, Ordering::Relaxed) == spare {
+            return;
+        }
+        state.set_spare(self.run, spare);
+    }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(mut state) = self.shares.state.lock_on_drop() {
-            state.give_back(self.run, index(self.kind));
+            let spare = self.spare.load(Ordering::Relaxed);
+            state.give_back(self.run, index(self.kind), spare);
         }
     }
 }

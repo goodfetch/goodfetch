@@ -32,6 +32,18 @@ export interface Settings {
      */
     readonly accessMode?: "standard" | "identified" | "stealth";
     /**
+     * The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+     *
+     * `browser.backend`.
+     */
+    readonly backend?: string | null;
+    /**
+     * Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+     *
+     * `browser.block_classification`.
+     */
+    readonly blockClassification?: boolean;
+    /**
      * The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
      *
      * `browser.block_resources`.
@@ -143,6 +155,14 @@ export interface Settings {
      * `cache.mode`.
      */
     readonly mode?: "off" | "revalidate" | "replay";
+  };
+  readonly challenge?: {
+    /**
+     * The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `challenge.solver`.
+     */
+    readonly solver?: string | null;
   };
   readonly checkpoint?: {
     /**
@@ -435,11 +455,17 @@ export interface Settings {
        */
       readonly contextsPerProcess?: number;
       /**
-       * The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+       * The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
        *
        * `governor.browser.memory_cap`.
        */
       readonly memoryCap?: number | null;
+      /**
+       * The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+       *
+       * `governor.browser.memory_growth`.
+       */
+      readonly memoryGrowth?: number | null;
       /**
        * The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.
        *
@@ -447,17 +473,29 @@ export interface Settings {
        */
       readonly pageMemoryCap?: number;
       /**
+       * How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+       *
+       * `governor.browser.recycle_at_once`.
+       */
+      readonly recycleAtOnce?: number | null;
+      /**
        * How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
        *
        * `governor.browser.recycle_idle`.
        */
       readonly recycleIdle?: number;
       /**
-       * How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+       * How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
        *
        * `governor.browser.recycle_pages`.
        */
-      readonly recyclePages?: number;
+      readonly recyclePages?: number | null;
+      /**
+       * How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
+       *
+       * `governor.browser.warm_up_pages`.
+       */
+      readonly warmUpPages?: number;
     };
     /**
      * The share, in percent, of each kind's concurrency one Run may hold at once, at least one: 100. An Operator policy cap bounds every Run's share.
@@ -753,6 +791,14 @@ export interface Settings {
        */
       readonly watchRuns?: number;
     };
+  };
+  readonly search?: {
+    /**
+     * The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `search.provider`.
+     */
+    readonly provider?: string | null;
   };
   readonly secrets?: {
     /**
@@ -1070,6 +1116,18 @@ export interface RunSettings {
      */
     readonly accessMode?: "standard" | "identified" | "stealth";
     /**
+     * The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+     *
+     * `browser.backend`.
+     */
+    readonly backend?: string | null;
+    /**
+     * Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+     *
+     * `browser.block_classification`.
+     */
+    readonly blockClassification?: boolean;
+    /**
      * The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
      *
      * `browser.block_resources`.
@@ -1181,6 +1239,14 @@ export interface RunSettings {
      * `cache.mode`.
      */
     readonly mode?: "off" | "revalidate" | "replay";
+  };
+  readonly challenge?: {
+    /**
+     * The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `challenge.solver`.
+     */
+    readonly solver?: string | null;
   };
   readonly checkpoint?: {
     /**
@@ -1453,11 +1519,17 @@ export interface RunSettings {
        */
       readonly contextsPerProcess?: number;
       /**
-       * The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+       * The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
        *
        * `governor.browser.memory_cap`.
        */
       readonly memoryCap?: number | null;
+      /**
+       * The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+       *
+       * `governor.browser.memory_growth`.
+       */
+      readonly memoryGrowth?: number | null;
       /**
        * The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.
        *
@@ -1465,17 +1537,29 @@ export interface RunSettings {
        */
       readonly pageMemoryCap?: number;
       /**
+       * How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+       *
+       * `governor.browser.recycle_at_once`.
+       */
+      readonly recycleAtOnce?: number | null;
+      /**
        * How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
        *
        * `governor.browser.recycle_idle`.
        */
       readonly recycleIdle?: number;
       /**
-       * How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+       * How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
        *
        * `governor.browser.recycle_pages`.
        */
-      readonly recyclePages?: number;
+      readonly recyclePages?: number | null;
+      /**
+       * How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).
+       *
+       * `governor.browser.warm_up_pages`.
+       */
+      readonly warmUpPages?: number;
     };
     /**
      * The share, in percent, of each kind's concurrency one Run may hold at once, at least one: 100. An Operator policy cap bounds every Run's share.
@@ -1771,6 +1855,14 @@ export interface RunSettings {
        */
       readonly watchRuns?: number;
     };
+  };
+  readonly search?: {
+    /**
+     * The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `search.provider`.
+     */
+    readonly provider?: string | null;
   };
   readonly secrets?: {
     /**
@@ -2420,6 +2512,8 @@ const SPELLING: Spelling = {
   }],
   browser: ["browser", {
     accessMode: "access_mode",
+    backend: "backend",
+    blockClassification: "block_classification",
     blockResources: "block_resources",
     cdpCommandLog: "cdp_command_log",
     colorScheme: "color_scheme",
@@ -2447,6 +2541,9 @@ const SPELLING: Spelling = {
     maxAgeCeiling: "max_age_ceiling",
     maxSize: "max_size",
     mode: "mode",
+  }],
+  challenge: ["challenge", {
+    solver: "solver",
   }],
   checkpoint: ["checkpoint", {
     interval: "interval",
@@ -2543,9 +2640,12 @@ const SPELLING: Spelling = {
     browser: ["browser", {
       contextsPerProcess: "contexts_per_process",
       memoryCap: "memory_cap",
+      memoryGrowth: "memory_growth",
       pageMemoryCap: "page_memory_cap",
+      recycleAtOnce: "recycle_at_once",
       recycleIdle: "recycle_idle",
       recyclePages: "recycle_pages",
+      warmUpPages: "warm_up_pages",
     }],
     browserPage: ["browser_page", {
       ceiling: "ceiling",
@@ -2696,6 +2796,9 @@ const SPELLING: Spelling = {
     }],
     tick: "tick",
     wakeThreshold: "wake_threshold",
+  }],
+  search: ["search", {
+    provider: "provider",
   }],
   secretProviders: ["secret_providers", {
     awsSm: ["aws_sm", {

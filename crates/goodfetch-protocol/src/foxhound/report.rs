@@ -52,9 +52,10 @@ pub const PROVENANCE_OFF: &str = "provenance_off";
 /// Record (ADR 0138).
 pub const RECORDS_OFF: &str = "records_off";
 
-/// The warning that a crawl ran with `fetch.block_classification` off, so
-/// no document was read for a Block cause (ADR 0138).
-pub const BLOCK_CLASSIFICATION_OFF: &str = "block_classification_off";
+/// The warning that a Run ran with block classification off, so no document on
+/// that path was read for a Block cause (ADR 0138): shared with Collie's
+/// `browser.block_classification` and re-exported here for Foxhound callers.
+pub use crate::run::warning::BLOCK_CLASSIFICATION_OFF;
 
 /// The warning that a Session replacing one a block retired found every
 /// block of the Run's local addresses blocked on its domain, so it rotated
@@ -792,12 +793,6 @@ pub const ENTRIES: Entries = Entries {
             shared_type: SharedType::RunWarningCode,
             name: RECORDS_OFF,
             description: "The crawl ran with `dataset.records` off: it kept no Record, so its Datasets are empty by the setting, not for want of pages.",
-            arrived_in: ARRIVED_IN,
-        },
-        SharedTypeValue {
-            shared_type: SharedType::RunWarningCode,
-            name: BLOCK_CLASSIFICATION_OFF,
-            description: "The crawl ran with `fetch.block_classification` off: no document was read for a Challenge or a captcha, so a page a site blocked may be among its successes.",
             arrived_in: ARRIVED_IN,
         },
         SharedTypeValue {

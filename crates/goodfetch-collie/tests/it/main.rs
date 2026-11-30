@@ -32,6 +32,7 @@ mod attached;
 mod audit;
 #[cfg(unix)]
 mod background_traffic;
+mod block_classification;
 #[cfg(unix)]
 mod borrowed_browser;
 mod browser;

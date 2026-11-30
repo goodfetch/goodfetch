@@ -113,11 +113,37 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "No one answers for the Browser backend `browser.backend` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/BrowserBackendUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "browser_backend_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Borrowed browser serves one Run at a time and cannot be shared across a second Run or across multiple Partitions of a Partitioned crawl.",
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
       "name": "browser_borrowed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Browser backend SDK handler `browser.backend` names raised an exception or answered `browser.launch` with an invalid shape. Fix the handler, or choose another Browser backend.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "browser_handler_failed",
       "product": "collie",
       "retryable": false
     },
@@ -338,6 +364,32 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Challenge solver SDK handler `challenge.solver` names raised an exception or answered `challenge.solve` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "challenge_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the Challenge solver `challenge.solver` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/ChallengeSolverUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "challenge_solver_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The page met a Challenge that every step of the ladder ended without passing: a timed wait for an invisible challenge, the Challenge solver when `challenge.solve` is on, and a Human pause when a person can answer and `session.recovery.human_pause` is on. Only the Page check declares a Challenge passed. The Session stays open with its cookies; an Agent's page gets it as its action's outcome. The details name the Block cause, `challenge` or `captcha`, the URL, the status and `steps`, each step tried with why it ended.",
       "exit_code": null,
       "group": "page",
@@ -378,6 +430,32 @@
       "name": "closed",
       "product": "collie",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Code source SDK handler raised an exception or answered `code.read` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "code_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the named Code source: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/CodeSourceUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "code_source_unavailable",
+      "product": "collie",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -518,6 +596,32 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Decision provider SDK handler raised an exception or answered `decision.decide` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "decision_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the named Decision provider: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/DecisionProviderUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "decision_provider_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A `detached` start of a Run that would die with its Connection, so no Run started: an Attached or linked engine ends with its Connection, and a Run whose handler is in the program waits on it. The details name what keeps the Run from detaching, `engine` or the key that gives it a handler in the program, and the fix.",
       "details": {
         "$ref": "#/$defs/DetachUnsupportedDetails"
@@ -545,6 +649,9 @@
     {
       "arrived_in": "0.1",
       "description": "A top-level navigation, new tab, or cookie operation targeted a registrable domain outside the Session source's bound `domains` (ADRs 0056 and 0092).",
+      "details": {
+        "$ref": "#/$defs/DomainNotAllowedDetails"
+      },
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
@@ -945,6 +1052,9 @@
     {
       "arrived_in": "0.1",
       "description": "A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.",
+      "details": {
+        "$ref": "#/$defs/HumanPauseDeclinedDetails"
+      },
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
@@ -1159,6 +1269,19 @@
       "group": "page",
       "json_rpc_class": -32003,
       "name": "logged_out",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Model provider SDK handler raised an exception or answered `model.complete` with an invalid shape. Fix the handler, or choose another model.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "model_handler_failed",
       "product": "collie",
       "retryable": false
     },
@@ -1815,6 +1938,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Proxy provider SDK handler `proxy.provider` names raised an exception or answered `proxy.acquire` with an invalid shape. Fix the handler, or choose another Proxy provider.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "proxy_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Session's Proxy provider answered through its proxy with a failure of its own: its traffic quota or balance is spent (`quota_exhausted`), the Session's sticky exit is gone (`sticky_session_expired`), or a failure Goodfetch does not recognize (`unrecognized`, whose text is logged, never returned). The details name the provider, the proxy and the failure, never the credentials. A provider's refusal of the credentials is `proxy_auth_failed` instead. Retry later, or open a new Session for a new exit.",
       "details": {
         "$ref": "#/$defs/ProxyProviderUnavailableDetails"
@@ -2383,6 +2519,32 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Search provider SDK handler `search.provider` names raised an exception or answered `search.query` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "search_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the Search provider `search.provider` names: its Plugin cannot start, or its SDK handler left the call unanswered.",
+      "details": {
+        "$ref": "#/$defs/SearchProviderUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "search_provider_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Secret placeholder's value would go to a domain outside its binding's `domains`: the field's frame or the request's URL. The details name the placeholder, the reference and the domain, never a value.",
       "details": {
         "$ref": "#/$defs/SecretDomainNotAllowedDetails"
@@ -2391,6 +2553,19 @@
       "group": "refused",
       "json_rpc_class": -32002,
       "name": "secret_domain_not_allowed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A named Secret provider SDK handler raised an exception or answered `secret.resolve` with an invalid shape. Fix the handler.",
+      "details": {
+        "$ref": "#/$defs/PluginHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "secret_handler_failed",
       "product": "collie",
       "retryable": false
     },
@@ -2475,6 +2650,9 @@
     {
       "arrived_in": "0.1",
       "description": "This Session's source cannot be saved as a Saved identity directly (for example, a Profile directory used in place or a Borrowed browser); import via the named alternative instead (ADRs 0056 and 0092).",
+      "details": {
+        "$ref": "#/$defs/SessionNotSavableDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -3459,14 +3637,15 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The browsers the Daemon's Runs' pools recycled, by why: `pages`, after `governor.browser.recycle_pages`; `memory`, past `governor.browser.memory_cap`; `idle`, past `governor.browser.recycle_idle` with no open page; `shed`, by the Resource governor at critical (ADR 0040).",
+      "description": "The browsers the Daemon's Runs' pools recycled, by why: `pages`, after `governor.browser.recycle_pages`; `memory_growth`, past `governor.browser.memory_growth` percent of its warm-up size; `memory_cap`, past `governor.browser.memory_cap`; `idle`, past `governor.browser.recycle_idle` with no open page; `shed`, by the Resource governor at critical (ADRs 0040, 0143).",
       "instrument": "counter",
       "labels": [
         {
           "name": "reason",
           "values": [
             "pages",
-            "memory",
+            "memory_growth",
+            "memory_cap",
             "idle",
             "shed"
           ]
@@ -7681,7 +7860,103 @@
   "plugin_kinds": [
     {
       "arrived_in": "0.1",
+      "chosen_by": "browser.backend",
+      "description": "Supplies a Session's browser in place of the built-in browser launcher.",
+      "handler_failed": "browser_handler_failed",
+      "methods": [
+        {
+          "description": "Launches or allocates a browser for a Session and returns its CDP URL.",
+          "name": "launch",
+          "params": {
+            "$ref": "#/$defs/BrowserLaunchParams"
+          },
+          "result": {
+            "$ref": "#/$defs/BrowserLaunchResult"
+          }
+        }
+      ],
+      "name": "browser",
+      "product": "collie",
+      "sdk_builder": "browser_backend",
+      "sdk_option": "browser_backends",
+      "stability": "experimental",
+      "unavailable": "browser_backend_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "challenge.solver",
+      "description": "Solves a page Challenge when `challenge.solver` chooses it.",
+      "handler_failed": "challenge_handler_failed",
+      "methods": [
+        {
+          "description": "Attempts to solve one page Challenge and returns its outcome.",
+          "name": "solve",
+          "params": {
+            "$ref": "#/$defs/ChallengeSolveParams"
+          },
+          "result": {
+            "$ref": "#/$defs/ChallengeSolveResult"
+          }
+        }
+      ],
+      "name": "challenge",
+      "product": "collie",
+      "sdk_builder": "challenge_solver",
+      "sdk_option": "challenge_solvers",
+      "stability": "experimental",
+      "unavailable": "challenge_solver_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.",
+      "handler_failed": "code_handler_failed",
+      "methods": [
+        {
+          "description": "Reads one pending one-time login code.",
+          "name": "read",
+          "params": {
+            "$ref": "#/$defs/CodeReadParams"
+          },
+          "result": {
+            "$ref": "#/$defs/CodeReadResult"
+          }
+        }
+      ],
+      "name": "code",
+      "product": "collie",
+      "sdk_builder": "code_source",
+      "sdk_option": "code_sources",
+      "stability": "experimental",
+      "unavailable": "code_source_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Picks one of several options for a decision step.",
+      "handler_failed": "decision_handler_failed",
+      "methods": [
+        {
+          "description": "Chooses one option from the candidate list.",
+          "name": "decide",
+          "params": {
+            "$ref": "#/$defs/DecisionDecideParams"
+          },
+          "result": {
+            "$ref": "#/$defs/DecisionDecideResult"
+          }
+        }
+      ],
+      "name": "decision",
+      "product": "collie",
+      "sdk_builder": "decision_provider",
+      "sdk_option": "decision_providers",
+      "stability": "experimental",
+      "unavailable": "decision_provider_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "content.extractor",
       "description": "Reads a page's main content in place of the main-content step, on the page Collie is on.",
+      "handler_failed": "extract_handler_failed",
       "methods": [
         {
           "description": "Reads the main content of a page's document.",
@@ -7696,11 +7971,16 @@
       ],
       "name": "extract",
       "product": "collie",
-      "stability": "experimental"
+      "sdk_builder": "extractor",
+      "sdk_option": "extractors",
+      "stability": "experimental",
+      "unavailable": "extractor_unavailable"
     },
     {
       "arrived_in": "0.1",
+      "chosen_by": "fetch.backend",
       "description": "Carries the HTTP tiers' requests of a crawl, each hop checked under the page class and the Run's domain policy before the backend receives it.",
+      "handler_failed": "fetch_handler_failed",
       "methods": [
         {
           "description": "Sends one HTTP hop and answers its status, headers and body, returning 3xx responses unfollowed.",
@@ -7715,11 +7995,39 @@
       ],
       "name": "fetch",
       "product": "foxhound",
-      "stability": "experimental"
+      "sdk_builder": "fetch_backend",
+      "sdk_option": "fetch_backends",
+      "stability": "experimental",
+      "unavailable": "fetch_backend_unavailable"
     },
     {
       "arrived_in": "0.1",
+      "description": "Answers model calls for Model references naming this provider.",
+      "handler_failed": "model_handler_failed",
+      "methods": [
+        {
+          "description": "Runs one model completion request and returns its text and optional token counts.",
+          "name": "complete",
+          "params": {
+            "$ref": "#/$defs/ModelCompleteParams"
+          },
+          "result": {
+            "$ref": "#/$defs/ModelCompleteResult"
+          }
+        }
+      ],
+      "name": "model",
+      "product": "collie",
+      "sdk_builder": "model_provider",
+      "sdk_option": "model_providers",
+      "stability": "experimental",
+      "unavailable": "model_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "notifications.channels",
       "description": "Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.",
+      "handler_failed": "notification_handler_failed",
       "methods": [
         {
           "description": "Delivers one Notification event and answers whether it was delivered.",
@@ -7734,7 +8042,34 @@
       ],
       "name": "notification",
       "product": "collie",
-      "stability": "experimental"
+      "sdk_builder": "notification_channel",
+      "sdk_option": "notification_channels",
+      "stability": "experimental",
+      "unavailable": "notification_channel_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
+      "chosen_by": "proxy.provider",
+      "description": "Supplies one proxy per Session when `proxy.provider` chooses it.",
+      "handler_failed": "proxy_handler_failed",
+      "methods": [
+        {
+          "description": "Acquires one proxy server and optional credentials for a Session.",
+          "name": "acquire",
+          "params": {
+            "$ref": "#/$defs/ProxyAcquireParams"
+          },
+          "result": {
+            "$ref": "#/$defs/ProxyAcquireResult"
+          }
+        }
+      ],
+      "name": "proxy",
+      "product": "collie",
+      "sdk_builder": "proxy_provider",
+      "sdk_option": "proxy_providers",
+      "stability": "experimental",
+      "unavailable": "proxy_provider_unavailable"
     },
     {
       "arrived_in": "0.1",
@@ -7776,7 +8111,32 @@
     },
     {
       "arrived_in": "0.1",
+      "chosen_by": "search.provider",
+      "description": "Answers search queries when `search.provider` chooses it.",
+      "handler_failed": "search_handler_failed",
+      "methods": [
+        {
+          "description": "Runs one search query and returns its ranked hits.",
+          "name": "query",
+          "params": {
+            "$ref": "#/$defs/SearchQueryParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SearchQueryResult"
+          }
+        }
+      ],
+      "name": "search",
+      "product": "collie",
+      "sdk_builder": "search_provider",
+      "sdk_option": "search_providers",
+      "stability": "experimental",
+      "unavailable": "search_provider_unavailable"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.",
+      "handler_failed": "secret_handler_failed",
       "methods": [
         {
           "description": "Resolves one Secret reference and returns its value.",
@@ -7791,11 +8151,17 @@
       ],
       "name": "secret",
       "product": "collie",
-      "stability": "experimental"
+      "sdk_builder": "secret_provider",
+      "sdk_option": "secret_providers",
+      "sdk_stream": "secret_provider_requests",
+      "stability": "experimental",
+      "unavailable": "secret_unavailable"
     },
     {
       "arrived_in": "0.1",
+      "chosen_by": "sinks",
       "description": "Delivers a crawl's committed Records to an outside destination with ADR 0008's delivery ID and run epoch and ADR 0026's Guarantee-class probe.",
+      "handler_failed": "sink_handler_failed",
       "methods": [
         {
           "description": "Probes the destination and reports its Guarantee class and per-Dataset watermarks for the Run copy.",
@@ -7830,7 +8196,10 @@
       ],
       "name": "sink",
       "product": "foxhound",
-      "stability": "experimental"
+      "sdk_builder": "sink",
+      "sdk_option": "sinks",
+      "stability": "experimental",
+      "unavailable": "sink_unavailable"
     }
   ],
   "protocol_failures": [
@@ -8019,6 +8388,58 @@
       },
       "weakening": null,
       "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).",
+      "fixed_for_run": false,
+      "name": "browser.backend",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
+      "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+      "fixed_for_run": false,
+      "name": "browser.block_classification",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": {
+        "values": [
+          false
+        ]
+      },
+      "weakens": true
     },
     {
       "arrived_in": "0.1",
@@ -8730,6 +9151,30 @@
           "revalidate",
           "replay"
         ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.",
+      "fixed_for_run": false,
+      "name": "challenge.solver",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
       },
       "weakening": null,
       "weakens": false
@@ -13092,9 +13537,34 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.",
+      "description": "The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.",
       "fixed_for_run": false,
       "name": "governor.browser.memory_cap",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": 200,
+      "deprecated": null,
+      "description": "The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.",
+      "fixed_for_run": false,
+      "name": "governor.browser.memory_growth",
       "product": "collie",
       "products": [
         "collie",
@@ -13139,6 +13609,31 @@
     {
       "arrived_in": "0.1",
       "authority": "every",
+      "clearable": true,
+      "default": 1,
+      "deprecated": null,
+      "description": "How many browsers of a Run may drain for memory growth or request count at once: 1 (at least 1); unset means no limit. `memory_cap`, idleness and critical shedding never wait.",
+      "fixed_for_run": false,
+      "name": "governor.browser.recycle_at_once",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
       "clearable": false,
       "default": 300000,
       "deprecated": null,
@@ -13165,10 +13660,10 @@
     {
       "arrived_in": "0.1",
       "authority": "every",
-      "clearable": false,
-      "default": 100,
+      "clearable": true,
+      "default": null,
       "deprecated": null,
-      "description": "How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
+      "description": "How many requests a browser serves before it is recycled (at least 1); unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
       "fixed_for_run": false,
       "name": "governor.browser.recycle_pages",
       "product": "collie",
@@ -13181,7 +13676,32 @@
         "run"
       ],
       "value": {
-        "minimum": 0,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 32,
+      "deprecated": null,
+      "description": "How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32 (at least 1).",
+      "fixed_for_run": false,
+      "name": "governor.browser.warm_up_pages",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 1,
         "type": "integer"
       },
       "weakening": null,
@@ -17290,6 +17810,30 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "not_by_recipe_or_model",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.",
+      "fixed_for_run": false,
+      "name": "search.provider",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "configuration",
       "clearable": true,
       "default": null,
@@ -21093,9 +21637,9 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The crawl ran with `fetch.block_classification` off: no document was read for a Challenge or a captcha, so a page a site blocked may be among its successes.",
+      "description": "The Run ran with `browser.block_classification` or `fetch.block_classification` off: no document on that path was read for a Block cause, so a page a site blocked may be among its results.",
       "name": "block_classification_off",
-      "product": "foxhound",
+      "product": "collie",
       "type": "run_warning_code"
     },
     {
@@ -21471,9 +22015,9 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A run switched off a per-page feature that is on by default, `provenance.log`, `dataset.records`, `fetch.block_classification`, `crawl.trap_links.avoid` or the browser-fetch of `fetch.http_from` (its value `transport`), once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0138): no page of the run does that feature's work.",
+      "description": "A run switched off a per-page feature that is on by default (`browser.block_classification`, or in Foxhound `provenance.log`, `dataset.records`, `fetch.block_classification`, `crawl.trap_links.avoid` or `fetch.http_from: transport`), once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0138): no page of the run does that feature's work.",
       "name": "feature_switched_off",
-      "product": "foxhound",
+      "product": "collie",
       "type": "audit_kind"
     },
     {

@@ -5,8 +5,19 @@
 //! the Filter lists touched, and a page whose Page check failed for a Block
 //! cause, from a page that blocking may have broken (ADR 0047).
 
+use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::settings::{RunSettings, get_or_default};
 use goodfetch_protocol::block::BlockCause;
-use goodfetch_protocol::page::PageResponse;
+use goodfetch_protocol::page::{BROWSER_BLOCK_CLASSIFICATION, PageResponse};
+
+/// Whether `run`'s browser pages classify navigations for Block causes
+/// (`browser.block_classification`, ADRs 0035 and 0138).
+pub(crate) fn enabled(run: &RunIdentity) -> bool {
+    get_or_default(
+        run.settings().map(RunSettings::resolved),
+        &BROWSER_BLOCK_CLASSIFICATION,
+    )
+}
 
 /// Who answered a request through the Session's proxy, as the
 /// proxy-or-site rule (`crate::proxy`) tells it: a classifier reads only the

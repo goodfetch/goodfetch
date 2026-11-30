@@ -1,0 +1,41 @@
+#:schema ./journey.schema.json
+id = "J-130"
+title = "Open a Session from a Saved identity, keep Sessions isolated, and close each with its pages"
+goal = """
+A developer logs in on a Proving ground site in a Collie Session and saves the \
+identity, then starts a second Run that opens one Session from that Saved \
+identity via `run.newSession({ source })` and a second fresh Session via \
+`run.newSession({ source: null })`, plus a page in the Run's default Session \
+via `run.newPage()` reached through `page.session()`. The Session opened from \
+the Saved identity MUST send the saved login cookie to the Proving ground \
+while the fresh Session in the same Run MUST stay isolated from it; closing \
+the Saved identity Session MUST close its pages so later calls raise `closed`, \
+while the fresh Session and the Run's default Session MUST continue opening \
+pages (ADRs 0056, 0078 and 0092; P40)."""
+area = 11
+product = "collie"
+status = "active"
+covers = ["story:11-92"]
+
+[proving_ground]
+seed = 130
+
+[surfaces]
+sdk-rust = "M3"
+sdk-typescript = "M3"
+sdk-python = "M3"
+
+[[steps]]
+text = "Log in on the Proving ground in a fresh Session and save the Saved identity"
+
+[[steps]]
+text = "Start a second Run, open one Session from the Saved identity and a second fresh Session, and load the Proving ground in each"
+
+[[steps]]
+text = "Close the Saved identity Session and verify its page refuses calls with `closed` while the fresh Session and the Run's default Session keep working"
+
+[[expect]]
+text = "The Session opened from the Saved identity sends the saved login cookie to the Proving ground while the fresh Session in the same Run is isolated from it"
+
+[[expect]]
+text = "Closing the Saved identity Session closes its pages, while the fresh Session and the Run's default Session (reached through `page.session()`) still open pages"

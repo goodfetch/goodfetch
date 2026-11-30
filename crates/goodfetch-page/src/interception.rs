@@ -149,7 +149,7 @@ use crate::cdp::{
 };
 use crate::clean_up_versions::{ListsRun, Versions};
 use crate::page_children::{Child, ChildKind, OnChild};
-use crate::page_events::Refusals;
+use crate::page_events::{PageBodies, Refusals};
 use crate::page_value::OwnFetch;
 use crate::placeholders::HeaderPlaceholders;
 use crate::url_pattern::UrlPattern;
@@ -569,6 +569,9 @@ pub(super) struct PageState {
     /// What it does with each document its main frame receives, when a
     /// program opened it; none for a service worker's own.
     on_document: Option<Arc<dyn OnDocument>>,
+    /// Handle into the page's events for staging response-stage wire bytes
+    /// and checking whether a non-document request's response is wanted.
+    pub(super) bodies: PageBodies,
     /// Active discovery-click capture (issue 1087): when set, main-frame
     /// navigations, popup first requests and unsafe requests (`method` not
     /// `GET`/`HEAD`/`OPTIONS`) are recorded and aborted unsent inline on the
@@ -1246,7 +1249,7 @@ impl Interception {
         driver: &PageDriver,
         (run, page_tasks): (&RunPowers, &RunIdentity),
         own: &Values,
-        (refusals, on_document): (Refusals, Option<Arc<dyn OnDocument>>),
+        (refusals, bodies, on_document): (Refusals, PageBodies, Option<Arc<dyn OnDocument>>),
     ) -> Result<HeldPage, CallError> {
         let policy = policy_of(run.identity())?;
         let resolved = run.identity().settings().map(RunSettings::resolved);
@@ -1288,7 +1291,7 @@ impl Interception {
             },
             run,
             (&policy, &blocking, version, scriptlets),
-            (clean_up.cosmetic.clone(), on_document),
+            (clean_up.cosmetic.clone(), bodies, on_document),
         );
         let (page, cdp) = (
             PageInterception::joined(page_id, &state),
@@ -1399,7 +1402,11 @@ impl Interception {
             Option<String>,
             Option<ScriptletsState>,
         ),
-        (cosmetic, on_document): (Option<Cosmetic>, Option<Arc<dyn OnDocument>>),
+        (cosmetic, bodies, on_document): (
+            Option<Cosmetic>,
+            PageBodies,
+            Option<Arc<dyn OnDocument>>,
+        ),
     ) -> (Arc<PageState>, Option<Arc<Lookups>>) {
         let owner = run.identity().owner().state_owner();
         let state = Arc::new(PageState {
@@ -1431,6 +1438,7 @@ impl Interception {
             hook_blocked: Mutex::new(Vec::new()),
             has_hook_blocks: AtomicBool::new(false),
             on_document,
+            bodies,
             discovery: Mutex::owned(None, owner.clone()),
             caching: session.caching.clone(),
             pending_cache: Mutex::owned(None, owner.clone()),
@@ -1593,6 +1601,7 @@ impl Interception {
                         hook_blocked: Mutex::new(Vec::new()),
                         has_hook_blocks: AtomicBool::new(false),
                         on_document: None,
+                        bodies: PageBodies::default(),
                         discovery: Mutex::owned(None, owner.clone()),
                         caching: session.caching.clone(),
                         pending_cache: Mutex::owned(None, owner.clone()),

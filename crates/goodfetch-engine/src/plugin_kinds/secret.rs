@@ -183,6 +183,7 @@ impl<'a> SecretProviderDriver<'a> {
         let plugin = self.implementation.name();
         let params = SecretResolveParams {
             reference: reference.as_str().to_owned(),
+            handler: None,
         };
         let answer = if let Some(under) = self.implementation.resolve_under(&params, self.deadline)
         {

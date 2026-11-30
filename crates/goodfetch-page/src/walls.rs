@@ -371,8 +371,9 @@ async fn attempt_refetch<F, Fut>(
                 return;
             }
             let work = ctx.run.identity.metrics().counted_work();
-            if let Some(block) =
-                classify_reloaded_block(ctx.driver, work, ctx.blocks, &reloaded).await
+            if crate::blocks::enabled(&ctx.run.identity)
+                && let Some(block) =
+                    classify_reloaded_block(ctx.driver, work, ctx.blocks, &reloaded).await
             {
                 ctx.owner.interception().discard_cached_navigation();
                 record_refetch_stop(

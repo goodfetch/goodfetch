@@ -159,10 +159,12 @@ pub(crate) fn check_and_arm(count: usize) -> usize {
                     let command = world::call(
                         &check_script,
                         check::argument(
-                            check::Target::Locator("#target", &[]),
+                            check::Target::Locator("#target", None, &[]),
                             "pointer",
                             SLICE,
                             false,
+                            goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+                            check::CheckExtras::default(),
                         ),
                         1,
                     );

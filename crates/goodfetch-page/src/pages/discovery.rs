@@ -185,7 +185,8 @@ async fn click_one(
         operation: OPERATION,
         locator: LocatorRef::of(locator),
         handle: Some(handle),
-        action: Action::Click,
+        action: Action::Click(crate::guard::ClickOptions::default()),
+        force: false,
         window: Window {
             limit,
             duration,

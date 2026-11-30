@@ -350,6 +350,11 @@ impl Turn {
         &self.call
     }
 
+    /// The page's keyboard and mouse state held across gestures (ADR 0085).
+    pub(crate) fn devices(&mut self) -> &mut crate::gesture_order::Devices {
+        self.granted.devices()
+    }
+
     /// Lends the page's pointer between two of the gesture's checks
     /// ([`GestureTurn::lend_pointer`]).
     ///

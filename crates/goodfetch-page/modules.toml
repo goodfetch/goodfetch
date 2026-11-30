@@ -161,6 +161,7 @@ messages = []
 # Which of `guard`'s own modules may import which.
 [submodules.guard]
 check = []
+drag = ["check"]
 human = []
 
 # Which of `pages`'s own modules may import which.
@@ -176,6 +177,7 @@ hooks = []
 identity = []
 input = []
 lend = []
+locator_actions = []
 pause = []
 plugin_extractor = []
 recovery_ladder = ["arrival", "pause"]

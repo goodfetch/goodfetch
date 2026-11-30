@@ -2643,6 +2643,23 @@ class InitScriptEnded(BaseModel):
     )
 
 
+class InputFile(BaseModel):
+    """One in-memory file passed to `locator.set_input_files` (ADR 0085)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    content_base64: str
+    """The file's bytes encoded in standard Base64 (RFC 4648)."""
+    mime_type: str | None = None
+    """
+    The MIME type exposed on `File.type` (e.g. `"text/plain"`); empty when
+    absent.
+    """
+    name: str
+    """The file name exposed on `File.name` (e.g. `"report.txt"`)."""
+
+
 class InstalledPluginApprovals(BaseModel):
     """The Operator policy approval state recorded for an installed Plugin."""
 
@@ -6963,6 +6980,37 @@ class SeedsKept(BaseModel):
     """
 
 
+class SelectOption(BaseModel):
+    """
+    One `<option>` matcher passed to `locator.select_option` (ADR 0085):
+    matches by `value`, visible `label`, or zero-based `index`. Pass at least
+    one field; passing none fails with `invalid_params`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    index: Annotated[int | None, Field(ge=0)] = None
+    """Match the `<option>` at this zero-based index in `select.options`."""
+    label: str | None = None
+    """Match an `<option>` whose label equals this string."""
+    value: str | None = None
+    """Match an `<option>` whose `value` attribute equals this string."""
+
+
+class SelectedOptions(BaseModel):
+    """
+    What `locator.select_option` answers: the `value` strings of every
+    `<option>` selected after the call.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    values: list[str]
+    """The selected option values, in document order."""
+
+
 class SelectorInvalidDetails(BaseModel):
     """
     What `selector_invalid` details (ADR 0085): a selector passed to
@@ -8105,6 +8153,27 @@ class TargetNotUniqueDetails(BaseModel):
     """How long the call waited, in milliseconds (`0` for non-waiting questions)."""
     matches: list[TargetMatch]
     """Every element it matched at the last observation."""
+
+
+class TargetUnsupportedDetails(BaseModel):
+    """
+    What `target_unsupported` details (ADR 0085): an action called on an
+    element of the wrong kind, after following a `<label>` to its control where
+    the action follows it.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    accepts: str
+    """What kind of element the action accepts."""
+    action: str
+    """The action that refused the target, such as `locator.fill`."""
+    found: str
+    """
+    The element the locator matched (after following `<label>` when the
+    action follows it), as its opening tag and text start.
+    """
 
 
 class ThinNotification(BaseModel):
@@ -14729,24 +14798,95 @@ class RunReport(BaseModel):
 
 
 class ClickParams(BaseModel):
-    """What `locator.click` takes: the locator whose element it clicks."""
+    """
+    What `locator.click` takes: the locator whose element it clicks, optional
+    mouse button, click count, delay, and `force`.
+    """
 
     model_config = ConfigDict(
         extra="forbid",
     )
+    button: MouseButton | None = None
+    """The mouse button; none for the left button."""
+    click_count: Annotated[int | None, Field(ge=1, le=10)] = None
+    """How many clicks, one after another; none for 1. At most 10."""
+    delay: Annotated[int | None, Field(ge=0)] = None
+    """
+    The milliseconds the button stays down at each click and between clicks;
+    none for no wait.
+    """
+    force: bool | None = None
+    """
+    Whether to skip actionability checks and interception replay while
+    keeping uniqueness, marking the action unguarded in Provenance
+    (ADRs 0023 and 0085); absent falls back to `action.force`.
+    """
     locator: Locator
     """The locator."""
 
 
-class FillParams(BaseModel):
+class DblclickParams(BaseModel):
     """
-    What `locator.fill` takes: the locator whose field it fills, and the
-    text or Secret placeholder name.
+    What `locator.dblclick` takes: the locator, optional mouse button, optional
+    press/release delay, and `force`.
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
+    button: MouseButton | None = None
+    """The mouse button; none for the left button."""
+    delay: Annotated[int | None, Field(ge=0)] = None
+    """
+    The milliseconds the button stays down at each click and between the
+    two clicks; none for no wait.
+    """
+    force: bool | None = None
+    """
+    Whether to skip actionability checks and interception replay while
+    keeping uniqueness, marking the action unguarded in Provenance
+    (ADRs 0023 and 0085); absent falls back to `action.force`.
+    """
+    locator: Locator
+    """The locator."""
+
+
+class DragToParams(BaseModel):
+    """
+    What `locator.drag_to` takes: the source locator, the drop target locator
+    on the same page, and optional `force`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    force: bool | None = None
+    """
+    Whether to skip actionability checks and interception replay while
+    keeping uniqueness, marking the action unguarded in Provenance
+    (ADRs 0023 and 0085); absent falls back to `action.force`.
+    """
+    locator: Locator
+    """The source locator to drag."""
+    target: Locator
+    """The destination locator on the same page to drop onto."""
+
+
+class FillParams(BaseModel):
+    """
+    What `locator.fill` takes: the locator whose field it fills, the
+    text or Secret placeholder name, and optional `force`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    force: bool | None = None
+    """
+    Whether to skip visibility, enabled and editable checks while keeping
+    uniqueness and target-kind validation, marking the action unguarded in
+    Provenance (ADRs 0023 and 0085); absent falls back to `action.force`.
+    """
     locator: Locator
     """The locator."""
     secret: str | None = None
@@ -14760,6 +14900,25 @@ class FillParams(BaseModel):
     The text the field holds afterwards, or a `%name%` Secret placeholder
     (ADR 0092); an empty text clears it (or accompanies `secret`).
     """
+
+
+class ForceLocatorParams(BaseModel):
+    """
+    What a locator action taking only `locator` and optional `force` takes
+    (`tap`, `hover`, `check`, `uncheck`, `clear`, `select_text`).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    force: bool | None = None
+    """
+    Whether to skip actionability checks and interception replay while
+    keeping uniqueness, marking the action unguarded in Provenance
+    (ADRs 0023 and 0085); absent falls back to `action.force`.
+    """
+    locator: Locator
+    """The locator."""
 
 
 class Locator(BaseModel):
@@ -14795,6 +14954,19 @@ class Locator(BaseModel):
     Ordered composition steps applied after matching the root (ADR 0085).
     Empty for a plain locator.
     """
+
+
+class LocatorActionParams(BaseModel):
+    """
+    What `locator.focus`, `locator.blur` and
+    `locator.scroll_into_view_if_needed` take: the locator alone.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    locator: Locator
+    """The locator."""
 
 
 class LocatorEvaluateAllParams(BaseModel):
@@ -15112,17 +15284,128 @@ class PageFormats(BaseModel):
 
 class PressParams(BaseModel):
     """
-    What `locator.press` takes: the locator whose element gets the key, and
-    the key.
+    What `locator.press` takes: the locator whose element gets the key,
+    the key, optional press/release delay, and optional `force`.
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
+    delay: Annotated[int | None, Field(ge=0)] = None
+    """The milliseconds the key stays down before release; none for no wait."""
+    force: bool | None = None
+    """
+    Whether to skip visibility and enabled checks while keeping uniqueness,
+    marking the action unguarded in Provenance (ADRs 0023 and 0085); absent
+    falls back to `action.force`.
+    """
     key: str
     """
     A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by
     Playwright's key names.
+    """
+    locator: Locator
+    """The locator."""
+
+
+class PressSequentiallyParams(BaseModel):
+    """
+    What `locator.press_sequentially` takes: the locator, the text or Secret
+    placeholder name to type character by character, optional per-key delay,
+    and optional `force`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delay: Annotated[int | None, Field(ge=0)] = None
+    """
+    The milliseconds between each key going down and coming up; none for
+    no wait.
+    """
+    force: bool | None = None
+    """
+    Whether to skip actionability checks while keeping uniqueness, marking
+    the action unguarded in Provenance (ADRs 0023 and 0085); absent falls
+    back to `action.force`.
+    """
+    locator: Locator
+    """The locator."""
+    secret: str | None = None
+    """
+    A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
+    resolved at the moment of use only when the target field's frame is on
+    the placeholder's bound domains and no other code may read the browser.
+    """
+    text: str
+    """The text typed one character at a time; empty when `secret` is given."""
+
+
+class SelectOptionParams(BaseModel):
+    """
+    What `locator.select_option` takes: the locator, the options to select,
+    and optional `force`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    force: bool | None = None
+    """
+    Whether to skip visibility and enabled checks while keeping uniqueness
+    and target-kind validation, marking the action unguarded in Provenance
+    (ADRs 0023 and 0085); absent falls back to `action.force`.
+    """
+    locator: Locator
+    """The locator."""
+    values: list[SelectOption]
+    """
+    The options to select (by `value`, `label`, or `index`); an empty list
+    clears the selection.
+    """
+
+
+class SetCheckedParams(BaseModel):
+    """
+    What `locator.set_checked` takes: the locator, the desired checked state,
+    and optional `force`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    checked: bool
+    """Whether the control should end checked (`true`) or unchecked (`false`)."""
+    force: bool | None = None
+    """
+    Whether to skip actionability checks and interception replay while
+    keeping uniqueness, marking the action unguarded in Provenance
+    (ADRs 0023 and 0085); absent falls back to `action.force`.
+    """
+    locator: Locator
+    """The locator."""
+
+
+class SetInputFilesParams(BaseModel):
+    """
+    What `locator.set_input_files` takes: the locator, the files to attach
+    (empty to clear), and optional `force`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    files: list[InputFile]
+    """
+    The files to set on the `<input type="file">`; an empty list clears the
+    selected files. Passing more than one file to an input without
+    `multiple` fails at once with `target_unsupported`.
+    """
+    force: bool | None = None
+    """
+    Whether to skip the enabled check while keeping uniqueness and
+    target-kind validation, marking the action unguarded in Provenance
+    (ADRs 0023 and 0085); absent falls back to `action.force`.
     """
     locator: Locator
     """The locator."""
@@ -15178,7 +15461,10 @@ class MicrodataValue(RootModel[str | MicrodataItem]):
 
 
 ClickParams.model_rebuild()
+DblclickParams.model_rebuild()
+DragToParams.model_rebuild()
 FillParams.model_rebuild()
+ForceLocatorParams.model_rebuild()
 Locator.model_rebuild()
 LocatorQuery.model_rebuild()
 Metadata.model_rebuild()

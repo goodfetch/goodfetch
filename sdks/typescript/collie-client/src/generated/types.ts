@@ -622,6 +622,13 @@ export type KnownCertificateFailure =
  */
 export type Claim = "done" | "gave_up" | (string & {});
 /**
+ * A mouse button.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "MouseButton".
+ */
+export type MouseButton = "left" | "right" | "middle";
+/**
  * A Playwright semantic locator constructor (ADR 0085): `getByRole`,
  * `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`, `getByTitle`
  * or `getByTestId`. All pierce open shadow roots, matching whitespace-
@@ -1839,13 +1846,6 @@ export type Milliseconds = number;
  * via the `definition` "ModelUnavailableReason".
  */
 export type ModelUnavailableReason = "unreachable" | "server_error" | "rate_limited" | (string & {});
-/**
- * A mouse button.
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "MouseButton".
- */
-export type MouseButton = "left" | "right" | "middle";
 /**
  * Which resolver the engine asked for a name.
  *
@@ -4539,12 +4539,32 @@ export interface ClearCookiesParams {
   sessionId: SessionId;
 }
 /**
- * What `locator.click` takes: the locator whose element it clicks.
+ * What `locator.click` takes: the locator whose element it clicks, optional
+ * mouse button, click count, delay, and `force`.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ClickParams".
  */
 export interface ClickParams {
+  /**
+   * The mouse button; none for the left button.
+   */
+  button?: MouseButton | null;
+  /**
+   * How many clicks, one after another; none for 1. At most 10.
+   */
+  clickCount?: number | null;
+  /**
+   * The milliseconds the button stays down at each click and between clicks;
+   * none for no wait.
+   */
+  delay?: number | null;
+  /**
+   * Whether to skip actionability checks and interception replay while
+   * keeping uniqueness, marking the action unguarded in Provenance
+   * (ADRs 0023 and 0085); absent falls back to `action.force`.
+   */
+  force?: boolean | null;
   /**
    * The locator.
    */
@@ -5516,6 +5536,34 @@ export interface WallMarker {
   vendor?: string | null;
 }
 /**
+ * What `locator.dblclick` takes: the locator, optional mouse button, optional
+ * press/release delay, and `force`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DblclickParams".
+ */
+export interface DblclickParams {
+  /**
+   * The mouse button; none for the left button.
+   */
+  button?: MouseButton | null;
+  /**
+   * The milliseconds the button stays down at each click and between the
+   * two clicks; none for no wait.
+   */
+  delay?: number | null;
+  /**
+   * Whether to skip actionability checks and interception replay while
+   * keeping uniqueness, marking the action unguarded in Provenance
+   * (ADRs 0023 and 0085); absent falls back to `action.force`.
+   */
+  force?: boolean | null;
+  /**
+   * The locator.
+   */
+  locator: Locator;
+}
+/**
  * What `deadline_exceeded` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -5841,6 +5889,29 @@ export interface DownloadSaved {
    * the SDK writes the path.
    */
   written: boolean;
+}
+/**
+ * What `locator.drag_to` takes: the source locator, the drop target locator
+ * on the same page, and optional `force`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DragToParams".
+ */
+export interface DragToParams {
+  /**
+   * Whether to skip actionability checks and interception replay while
+   * keeping uniqueness, marking the action unguarded in Provenance
+   * (ADRs 0023 and 0085); absent falls back to `action.force`.
+   */
+  force?: boolean | null;
+  /**
+   * The source locator to drag.
+   */
+  locator: Locator;
+  /**
+   * The destination locator on the same page to drop onto.
+   */
+  target: Locator;
 }
 /**
  * What `edge_handlers_unsupported` details.
@@ -6551,13 +6622,19 @@ export interface FileWriteFailedDetails {
   side: WriteSide;
 }
 /**
- * What `locator.fill` takes: the locator whose field it fills, and the
- * text or Secret placeholder name.
+ * What `locator.fill` takes: the locator whose field it fills, the
+ * text or Secret placeholder name, and optional `force`.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "FillParams".
  */
 export interface FillParams {
+  /**
+   * Whether to skip visibility, enabled and editable checks while keeping
+   * uniqueness and target-kind validation, marking the action unguarded in
+   * Provenance (ADRs 0023 and 0085); absent falls back to `action.force`.
+   */
+  force?: boolean | null;
   /**
    * The locator.
    */
@@ -6573,6 +6650,25 @@ export interface FillParams {
    * (ADR 0092); an empty text clears it (or accompanies `secret`).
    */
   value: string;
+}
+/**
+ * What a locator action taking only `locator` and optional `force` takes
+ * (`tap`, `hover`, `check`, `uncheck`, `clear`, `select_text`).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ForceLocatorParams".
+ */
+export interface ForceLocatorParams {
+  /**
+   * Whether to skip actionability checks and interception replay while
+   * keeping uniqueness, marking the action unguarded in Provenance
+   * (ADRs 0023 and 0085); absent falls back to `action.force`.
+   */
+  force?: boolean | null;
+  /**
+   * The locator.
+   */
+  locator: Locator;
 }
 /**
  * What `format_version_unsupported` details.
@@ -7650,6 +7746,27 @@ export interface SignerIdentity {
  */
 export interface InitScriptEnded {}
 /**
+ * One in-memory file passed to `locator.set_input_files` (ADR 0085).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "InputFile".
+ */
+export interface InputFile {
+  /**
+   * The file's bytes encoded in standard Base64 (RFC 4648).
+   */
+  contentBase64: string;
+  /**
+   * The MIME type exposed on `File.type` (e.g. `"text/plain"`); empty when
+   * absent.
+   */
+  mimeType?: string | null;
+  /**
+   * The file name exposed on `File.name` (e.g. `"report.txt"`).
+   */
+  name: string;
+}
+/**
  * The Operator policy approval state recorded for an installed Plugin.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -8358,6 +8475,19 @@ export interface LocalAddressUnavailableDetails {
    * The setting it comes from: `egress.local_addresses`.
    */
   setting: string;
+}
+/**
+ * What `locator.focus`, `locator.blur` and
+ * `locator.scroll_into_view_if_needed` take: the locator alone.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorActionParams".
+ */
+export interface LocatorActionParams {
+  /**
+   * The locator.
+   */
+  locator: Locator;
 }
 /**
  * What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)
@@ -11914,13 +12044,23 @@ export interface PolitenessStoreDegraded {
   runId: RunId;
 }
 /**
- * What `locator.press` takes: the locator whose element gets the key, and
- * the key.
+ * What `locator.press` takes: the locator whose element gets the key,
+ * the key, optional press/release delay, and optional `force`.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PressParams".
  */
 export interface PressParams {
+  /**
+   * The milliseconds the key stays down before release; none for no wait.
+   */
+  delay?: number | null;
+  /**
+   * Whether to skip visibility and enabled checks while keeping uniqueness,
+   * marking the action unguarded in Provenance (ADRs 0023 and 0085); absent
+   * falls back to `action.force`.
+   */
+  force?: boolean | null;
   /**
    * A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by
    * Playwright's key names.
@@ -11930,6 +12070,41 @@ export interface PressParams {
    * The locator.
    */
   locator: Locator;
+}
+/**
+ * What `locator.press_sequentially` takes: the locator, the text or Secret
+ * placeholder name to type character by character, optional per-key delay,
+ * and optional `force`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PressSequentiallyParams".
+ */
+export interface PressSequentiallyParams {
+  /**
+   * The milliseconds between each key going down and coming up; none for
+   * no wait.
+   */
+  delay?: number | null;
+  /**
+   * Whether to skip actionability checks while keeping uniqueness, marking
+   * the action unguarded in Provenance (ADRs 0023 and 0085); absent falls
+   * back to `action.force`.
+   */
+  force?: boolean | null;
+  /**
+   * The locator.
+   */
+  locator: Locator;
+  /**
+   * A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
+   * resolved at the moment of use only when the target field's frame is on
+   * the placeholder's bound domains and no other code may read the browser.
+   */
+  secret?: string | null;
+  /**
+   * The text typed one character at a time; empty when `secret` is given.
+   */
+  text: string;
 }
 /**
  * One previewed Occurrence of a trigger: its UTC instant and its local
@@ -14805,6 +14980,65 @@ export interface SeedBatch {
   seeds?: Seed[];
 }
 /**
+ * One `<option>` matcher passed to `locator.select_option` (ADR 0085):
+ * matches by `value`, visible `label`, or zero-based `index`. Pass at least
+ * one field; passing none fails with `invalid_params`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SelectOption".
+ */
+export interface SelectOption {
+  /**
+   * Match the `<option>` at this zero-based index in `select.options`.
+   */
+  index?: number | null;
+  /**
+   * Match an `<option>` whose label equals this string.
+   */
+  label?: string | null;
+  /**
+   * Match an `<option>` whose `value` attribute equals this string.
+   */
+  value?: string | null;
+}
+/**
+ * What `locator.select_option` takes: the locator, the options to select,
+ * and optional `force`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SelectOptionParams".
+ */
+export interface SelectOptionParams {
+  /**
+   * Whether to skip visibility and enabled checks while keeping uniqueness
+   * and target-kind validation, marking the action unguarded in Provenance
+   * (ADRs 0023 and 0085); absent falls back to `action.force`.
+   */
+  force?: boolean | null;
+  /**
+   * The locator.
+   */
+  locator: Locator;
+  /**
+   * The options to select (by `value`, `label`, or `index`); an empty list
+   * clears the selection.
+   */
+  values: SelectOption[];
+}
+/**
+ * What `locator.select_option` answers: the `value` strings of every
+ * `<option>` selected after the call.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SelectedOptions".
+ */
+export interface SelectedOptions {
+  /**
+   * The selected option values, in document order.
+   */
+  values: string[];
+}
+/**
  * What `selector_invalid` details (ADR 0085): a selector passed to
  * `locator()` that uses a Playwright selector engine, `>>` chain, or CSS
  * extension outside CSS and XPath, with the method to use instead.
@@ -15056,6 +15290,54 @@ export interface SessionRouteParams {
    * The URLs it answers.
    */
   url: UrlMatcher;
+}
+/**
+ * What `locator.set_checked` takes: the locator, the desired checked state,
+ * and optional `force`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SetCheckedParams".
+ */
+export interface SetCheckedParams {
+  /**
+   * Whether the control should end checked (`true`) or unchecked (`false`).
+   */
+  checked: boolean;
+  /**
+   * Whether to skip actionability checks and interception replay while
+   * keeping uniqueness, marking the action unguarded in Provenance
+   * (ADRs 0023 and 0085); absent falls back to `action.force`.
+   */
+  force?: boolean | null;
+  /**
+   * The locator.
+   */
+  locator: Locator;
+}
+/**
+ * What `locator.set_input_files` takes: the locator, the files to attach
+ * (empty to clear), and optional `force`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SetInputFilesParams".
+ */
+export interface SetInputFilesParams {
+  /**
+   * The files to set on the `<input type="file">`; an empty list clears the
+   * selected files. Passing more than one file to an input without
+   * `multiple` fails at once with `target_unsupported`.
+   */
+  files: InputFile[];
+  /**
+   * Whether to skip the enabled check while keeping uniqueness and
+   * target-kind validation, marking the action unguarded in Provenance
+   * (ADRs 0023 and 0085); absent falls back to `action.force`.
+   */
+  force?: boolean | null;
+  /**
+   * The locator.
+   */
+  locator: Locator;
 }
 /**
  * What `connection.set_log_level` takes.
@@ -15421,6 +15703,29 @@ export interface TargetNotUniqueDetails {
    * Every element it matched at the last observation.
    */
   matches: TargetMatch[];
+}
+/**
+ * What `target_unsupported` details (ADR 0085): an action called on an
+ * element of the wrong kind, after following a `<label>` to its control where
+ * the action follows it.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TargetUnsupportedDetails".
+ */
+export interface TargetUnsupportedDetails {
+  /**
+   * What kind of element the action accepts.
+   */
+  accepts: string;
+  /**
+   * The action that refused the target, such as `locator.fill`.
+   */
+  action: string;
+  /**
+   * The element the locator matched (after following `<label>` when the
+   * action follows it), as its opening tag and text start.
+   */
+  found: string;
 }
 /**
  * What `too_many_calls` names: how many calls in flight the engine serves

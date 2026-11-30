@@ -39,6 +39,24 @@ pub const PLUGINS: crate::settings::Setting<
     ],
 );
 
+/// The `action.*` settings.
+pub mod action {
+
+    /// Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+    ///
+    /// `action.force`.
+    pub const FORCE: crate::settings::Setting<bool> = crate::settings::Setting::new(
+        "action.force",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+            ::goodfetch_protocol::catalog::SettingScope::Label,
+            ::goodfetch_protocol::catalog::SettingScope::Session,
+            ::goodfetch_protocol::catalog::SettingScope::Page,
+        ],
+    );
+}
+
 /// The `admission.*` settings.
 pub mod admission {
 

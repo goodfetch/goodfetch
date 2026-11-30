@@ -11,7 +11,7 @@ product = "collie"
 
 [suite]
 name = "page"
-version = "48"
+version = "49"
 
 [[capability]]
 name = "sessions.default"
@@ -415,6 +415,21 @@ name = "locators.questions"
 [[capability.case]]
 id = "non-waiting-questions-raise-target-not-unique-at-once-and-narrowing-answers"
 covers = ["story:5-4", "operation:locator.is_visible", "operation:locator.is_hidden", "error:target_not_unique"]
+
+[[capability]]
+name = "locators.actions"
+
+[[capability.case]]
+id = "wrong-kind-targets-raise-target-unsupported-at-once-after-following-label"
+covers = ["story:5-5", "error:target_unsupported", "operation:locator.fill", "operation:locator.clear", "operation:locator.select_option", "operation:locator.set_input_files", "operation:locator.check", "operation:locator.uncheck", "operation:locator.set_checked"]
+
+[[capability.case]]
+id = "force-acts-through-cover-keeps-uniqueness-and-marks-provenance-unguarded"
+covers = ["story:5-6", "setting:action.force", "operation:locator.click"]
+
+[[capability.case]]
+id = "every-locator-action-runs-through-the-guard-on-proving-ground-pages"
+covers = ["story:5-5", "operation:locator.dblclick", "operation:locator.tap", "operation:locator.hover", "operation:locator.drag_to", "operation:locator.press", "operation:locator.press_sequentially", "operation:locator.select_text", "operation:locator.focus", "operation:locator.blur", "operation:locator.scroll_into_view_if_needed"]
 
 [[capability]]
 name = "routes"

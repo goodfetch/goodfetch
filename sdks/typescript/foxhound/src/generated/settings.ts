@@ -16,6 +16,14 @@ import {
  * that `undefined` is never a value.
  */
 export interface FoxhoundSettings {
+  readonly action?: {
+    /**
+     * Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+     *
+     * `action.force`.
+     */
+    readonly force?: boolean;
+  };
   readonly admission?: {
     /**
      * How many requests a Run admits in a minute at most, spaced evenly (GCRA), whatever its concurrency; none by default. An Operator policy cap bounds it even when unset.
@@ -1966,6 +1974,14 @@ export interface FoxhoundSettings {
  * that `undefined` is never a value.
  */
 export interface CrawlSettings {
+  readonly action?: {
+    /**
+     * Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+     *
+     * `action.force`.
+     */
+    readonly force?: boolean;
+  };
   readonly admission?: {
     /**
      * How many requests a Run admits in a minute at most, spaced evenly (GCRA), whatever its concurrency; none by default. An Operator policy cap bounds it even when unset.
@@ -3890,6 +3906,14 @@ export interface CrawlSettings {
  * that `undefined` is never a value.
  */
 export interface LabelSettings {
+  readonly action?: {
+    /**
+     * Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+     *
+     * `action.force`.
+     */
+    readonly force?: boolean;
+  };
   readonly content?: {
     /**
      * The main-content step `page.formats` reads a page's main content with, before its Markdown and its text: `dom_smoothie` (the default), Readability's algorithm, `trafilatura`, the rs-trafilatura port, or the name of an installed Extractor Plugin. A built-in step that finds no text in a document holding text outside its navigation landmarks answers that text. An Extractor Plugin reads the page as the Clean-up rules left it and answers its Markdown and its text; it has no main HTML. Set at any scope down to a page: a Run, a Session's or a page's own `settings`. A Session or a page naming no built-in and no installed Extractor is refused; a Run's name is checked as its page reads with it.
@@ -4079,6 +4103,9 @@ export interface LabelSettings {
 const SPELLING: Spelling = {
   accounts: ["accounts", {
     enabled: "enabled",
+  }],
+  action: ["action", {
+    force: "force",
   }],
   admission: ["admission", {
     maxRequestsPerMinute: "max_requests_per_minute",

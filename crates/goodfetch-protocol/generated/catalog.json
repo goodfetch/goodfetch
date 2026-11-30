@@ -2861,6 +2861,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The element the locator matched is of the wrong kind for this action, after following a `<label>` to its control where the action follows it (for example, `fill` on a `<div>`, `select_option` on an `<input>`, `set_input_files` on a `<button>`, or `uncheck` on a radio button). Fails at once without waiting; `action`, `accepts` and `found` name what was asked, what the action takes and what matched.",
+      "details": {
+        "$ref": "#/$defs/TargetUnsupportedDetails"
+      },
+      "exit_code": null,
+      "group": "page",
+      "json_rpc_class": -32003,
+      "name": "target_unsupported",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Connection already has as many calls in flight as the engine serves on one, which `max` gives, so the engine refused this call at once and did nothing for it; the calls in flight go on, and the engine still reads their `$/cancel`, their `$/credit` and the replies to its own requests. Make the call again once an earlier call ended, cancel the calls no longer needed, or open another Connection.",
       "details": {
         "$ref": "#/$defs/TooManyCallsDetails"
@@ -5455,12 +5468,107 @@
       "cancellable": true,
       "class": "effect",
       "deprecated": null,
+      "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.blur",
+      "params": {
+        "$ref": "#/$defs/LocatorActionParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.check",
+      "params": {
+        "$ref": "#/$defs/ForceLocatorParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.clear",
+      "params": {
+        "$ref": "#/$defs/ForceLocatorParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
       "description": "Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
       "events": [],
       "kind": "round_trip",
       "name": "locator.click",
       "params": {
         "$ref": "#/$defs/ClickParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.dblclick",
+      "params": {
+        "$ref": "#/$defs/DblclickParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.drag_to",
+      "params": {
+        "$ref": "#/$defs/DragToParams"
       },
       "product": "collie",
       "reach": "all_surfaces",
@@ -5499,6 +5607,44 @@
       "name": "locator.fill",
       "params": {
         "$ref": "#/$defs/FillParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Focuses the element the locator matches once it is attached and unique (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.focus",
+      "params": {
+        "$ref": "#/$defs/LocatorActionParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.hover",
+      "params": {
+        "$ref": "#/$defs/ForceLocatorParams"
       },
       "product": "collie",
       "reach": "all_surfaces",
@@ -5569,6 +5715,25 @@
       "cancellable": true,
       "class": "effect",
       "deprecated": null,
+      "description": "Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.press_sequentially",
+      "params": {
+        "$ref": "#/$defs/PressSequentiallyParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
       "description": "Reads a virtualized or infinite list whole: at each step a page function, called with each element the locator matches and its one JSON argument, in the isolated world unless `world` says otherwise, answers the element's `{ key, value }` or `null` to skip it, and each new key's value is kept in first-seen order, a duplicate key keeping its first. Then the last match is scrolled into view, a gesture through the guard, and the step waits up to `step_wait` for an element with a new key. It ends `end_of_list` after `idle_steps` steps in a row without one, or `max_rows` once it kept that many rows, and answers the rows, how it ended and the rows the list declares through `aria-rowcount` or its items' `aria-setsize` (`unknown` for `-1`, `null` for none). Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded` whose `observed` gives the rows kept and the last key; a guard refusal stops it with the guard's code, and an exception thrown in the page raises `page_function_failed`. No other read scrolls.",
       "events": [],
       "kind": "round_trip",
@@ -5580,6 +5745,139 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/ScrollCollected"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.scroll_into_view_if_needed",
+      "params": {
+        "$ref": "#/$defs/LocatorActionParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.select_option",
+      "params": {
+        "$ref": "#/$defs/SelectOptionParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/SelectedOptions"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.select_text",
+      "params": {
+        "$ref": "#/$defs/ForceLocatorParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.set_checked",
+      "params": {
+        "$ref": "#/$defs/SetCheckedParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Sets the files on the `<input type=\"file\">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.set_input_files",
+      "params": {
+        "$ref": "#/$defs/SetInputFilesParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.tap",
+      "params": {
+        "$ref": "#/$defs/ForceLocatorParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.uncheck",
+      "params": {
+        "$ref": "#/$defs/ForceLocatorParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Acted"
       },
       "stability": "experimental"
     },
@@ -8383,6 +8681,37 @@
       },
       "weakening": null,
       "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": false,
+      "deprecated": null,
+      "description": "Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.",
+      "fixed_for_run": false,
+      "name": "action.force",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label",
+        "session",
+        "page"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": {
+        "values": [
+          true
+        ]
+      },
+      "weakens": true
     },
     {
       "arrived_in": "0.1",

@@ -526,7 +526,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 160] = [
+    const COLLIE: [&str; 177] = [
         "connection.set_log_level",
         "daemon.status",
         "daemon.stop",
@@ -561,6 +561,23 @@ mod tests {
         "locator.click",
         "locator.fill",
         "locator.press",
+        "locator.dblclick",
+        "locator.tap",
+        "locator.hover",
+        "locator.check",
+        "locator.uncheck",
+        "locator.set_checked",
+        "locator.drag_to",
+        "locator.clear",
+        "locator.press_sequentially",
+        "locator.select_option",
+        "locator.select_text",
+        "locator.set_input_files",
+        "locator.focus",
+        "locator.blur",
+        "locator.scroll_into_view_if_needed",
+        "locator.is_visible",
+        "locator.is_hidden",
         "page.keyboard.down",
         "page.keyboard.up",
         "page.keyboard.press",

@@ -61,6 +61,7 @@ const LOCATORS: Part = (
         "locators.input",
         "locators.constructors",
         "locators.questions",
+        "locators.actions",
     ],
 );
 const ROUTES: Part = ("routes", &["routes", "routes.interception_order"]);

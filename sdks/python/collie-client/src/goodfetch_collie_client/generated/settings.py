@@ -8,6 +8,16 @@ from datetime import timedelta
 from typing import Final, Literal, NotRequired, TypedDict
 
 
+class ConnectionActionSettings(TypedDict):
+    """The `action` settings of `Settings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
+
+
 class ConnectionAdmissionSettings(TypedDict):
     """The `admission` settings of `Settings`."""
 
@@ -1758,6 +1768,8 @@ class Settings(TypedDict):
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
 
+    action: NotRequired[ConnectionActionSettings]
+
     admission: NotRequired[ConnectionAdmissionSettings]
 
     browser: NotRequired[ConnectionBrowserSettings]
@@ -1843,6 +1855,16 @@ class Settings(TypedDict):
     tls: NotRequired[ConnectionTlsSettings]
 
     wall: NotRequired[ConnectionWallSettings]
+
+
+class RunActionSettings(TypedDict):
+    """The `action` settings of `RunSettings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
 
 
 class RunAdmissionSettings(TypedDict):
@@ -3012,6 +3034,8 @@ class RunSettings(TypedDict):
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
 
+    action: NotRequired[RunActionSettings]
+
     admission: NotRequired[RunAdmissionSettings]
 
     browser: NotRequired[RunBrowserSettings]
@@ -3095,6 +3119,16 @@ class RunSettings(TypedDict):
     tls: NotRequired[RunTlsSettings]
 
     wall: NotRequired[RunWallSettings]
+
+
+class SessionActionSettings(TypedDict):
+    """The `action` settings of `SessionSettings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
 
 
 class SessionBrowserSettings(TypedDict):
@@ -3456,6 +3490,8 @@ class SessionSettings(TypedDict):
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
 
+    action: NotRequired[SessionActionSettings]
+
     browser: NotRequired[SessionBrowserSettings]
 
     code_sources: NotRequired[Mapping[str, CodeSourcesEntry]]
@@ -3489,6 +3525,16 @@ class SessionSettings(TypedDict):
     stealth: NotRequired[SessionStealthSettings]
 
 
+class PageActionSettings(TypedDict):
+    """The `action` settings of `PageSettings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
+
+
 class PageContentSettings(TypedDict):
     """The `content` settings of `PageSettings`."""
 
@@ -3515,6 +3561,8 @@ class PageSettings(TypedDict):
     A key left out inherits, `None` clears a setting that can be cleared,
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
+
+    action: NotRequired[PageActionSettings]
 
     content: NotRequired[PageContentSettings]
 

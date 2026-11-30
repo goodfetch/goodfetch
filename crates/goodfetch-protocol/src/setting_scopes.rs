@@ -28,8 +28,8 @@ use crate::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID}
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_ITEMS, STEALTH_ITEMS};
 use crate::page::emulation::EMULATION_SETTINGS;
 use crate::page::{
-    BROWSER_BLOCK_RESOURCES, BROWSER_HEADLESS, BROWSER_SERVICE_WORKERS, CONTENT_EXTRACTOR,
-    LIVE_VIEW_HIDING, LOCATOR_TEST_ID_ATTRIBUTE,
+    ACTION_FORCE, BROWSER_BLOCK_RESOURCES, BROWSER_HEADLESS, BROWSER_SERVICE_WORKERS,
+    CONTENT_EXTRACTOR, LIVE_VIEW_HIDING, LOCATOR_TEST_ID_ATTRIBUTE,
 };
 use crate::secrets::code_sources::CODE_SOURCES;
 use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
@@ -78,7 +78,7 @@ const SESSION_SETTINGS: [&Setting; 15] = [
 /// refused every other key: the Run's proxy, Politeness and bounds
 /// always, and the rest of ADR 0093's Label settings until this engine
 /// applies them (issue 1472).
-pub const LABEL_SETTINGS: [&Setting; 26] = [
+pub const LABEL_SETTINGS: [&Setting; 27] = [
     &FETCH_TIER,
     &FETCH_HTTP_FROM,
     &FETCH_ENCODING,
@@ -101,6 +101,7 @@ pub const LABEL_SETTINGS: [&Setting; 26] = [
     &REVISIT_SITE_HINTS_LASTMOD,
     &CONTENT_EXTRACTOR,
     &LOCATOR_TEST_ID_ATTRIBUTE,
+    &ACTION_FORCE,
     &TIMEOUT_HOOK,
     &SESSION_PAGE_CHECK,
     &SESSION_SOURCE,
@@ -122,7 +123,10 @@ pub fn of(setting: &Setting) -> &'static [SettingScope] {
         &[]
     } else if name == TIMEOUT_RUN.name || matches!(setting.authority, Authority::ConnectionAlone) {
         &[Connection]
-    } else if name == CONTENT_EXTRACTOR.name || name == LOCATOR_TEST_ID_ATTRIBUTE.name {
+    } else if name == CONTENT_EXTRACTOR.name
+        || name == LOCATOR_TEST_ID_ATTRIBUTE.name
+        || name == ACTION_FORCE.name
+    {
         &[Connection, Run, Label, Session, Page]
     } else if SESSION_SETTINGS.iter().any(|setting| setting.name == name)
         || fixed_for_the_session(name)

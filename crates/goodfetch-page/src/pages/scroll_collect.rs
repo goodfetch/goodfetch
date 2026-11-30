@@ -86,6 +86,7 @@ impl Collection<'_> {
             LOCATOR_SCROLL_COLLECT.name,
             self.locator,
             Action::Scroll,
+            false,
             Duration::ZERO,
             self.form,
         )

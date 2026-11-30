@@ -760,7 +760,7 @@ impl Case {
             Self::References(case) => case.run(connection, site, checks),
             Self::Structured(case) => case.run(connection, site, checks),
             Self::Guard(case) => case.run(connection, site, checks),
-            Self::Locators(case) => case.run(connection, site, checks),
+            Self::Locators(case) => case.run(connection, target, site, checks),
             Self::Input(case) => case.run(connection, target, site, checks),
             Self::Launch(case) => case.run(connection, site, checks),
             Self::Stealth(case) => case.run(connection, site, checks),

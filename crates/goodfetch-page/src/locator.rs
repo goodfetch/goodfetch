@@ -310,9 +310,9 @@ fn leading_engine_prefix(selector: &str) -> Option<&str> {
     None
 }
 
-/// Returns true when `selector` contains Playwright's `>>` chain combinator
-/// outside quoted strings and `[...]` attribute selectors.
-fn has_playwright_chain(selector: &str) -> bool {
+/// Walks each byte of `selector` outside quoted strings and `[...]` attribute
+/// selectors, returning the first `Some` produced by `visit`.
+fn scan_top_level<T>(selector: &str, mut visit: impl FnMut(usize, u8) -> Option<T>) -> Option<T> {
     let bytes = selector.as_bytes();
     let mut index = 0;
     let mut quote: Option<u8> = None;
@@ -334,14 +334,26 @@ fn has_playwright_chain(selector: &str) -> bool {
             b'"' | b'\'' => quote = Some(byte),
             b'[' => bracket_depth += 1,
             b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'>' if bracket_depth == 0 && index + 1 < bytes.len() && bytes[index + 1] == b'>' => {
-                return true;
+            _ if bracket_depth == 0 => {
+                if let Some(found) = visit(index, byte) {
+                    return Some(found);
+                }
             }
             _ => {}
         }
         index += 1;
     }
-    false
+    None
+}
+
+/// Returns true when `selector` contains Playwright's `>>` chain combinator
+/// outside quoted strings and `[...]` attribute selectors.
+fn has_playwright_chain(selector: &str) -> bool {
+    let bytes = selector.as_bytes();
+    scan_top_level(selector, |index, byte| {
+        (byte == b'>' && index + 1 < bytes.len() && bytes[index + 1] == b'>').then_some(())
+    })
+    .is_some()
 }
 
 /// Scans for Playwright's non-standard CSS pseudo-class extensions outside
@@ -391,54 +403,31 @@ fn find_playwright_css_extension(selector: &str) -> Option<(&'static str, &'stat
         ),
     ];
     let bytes = selector.as_bytes();
-    let mut index = 0;
-    let mut quote: Option<u8> = None;
-    let mut bracket_depth: usize = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if let Some(active) = quote {
-            if byte == b'\\' && index + 1 < bytes.len() {
-                index += 2;
-                continue;
-            }
-            if byte == active {
-                quote = None;
-            }
-            index += 1;
-            continue;
+    scan_top_level(selector, |index, byte| {
+        if byte != b':' {
+            return None;
         }
-        match byte {
-            b'"' | b'\'' => quote = Some(byte),
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b':' if bracket_depth == 0 => {
-                let tail = &selector[index..];
-                for &(prefix, fix) in FUNCTIONAL {
-                    if tail.len() >= prefix.len()
-                        && tail[..prefix.len()].eq_ignore_ascii_case(prefix)
-                    {
-                        return Some((prefix, fix));
-                    }
-                }
-                if tail.len() >= ":visible".len()
-                    && tail[..":visible".len()].eq_ignore_ascii_case(":visible")
-                {
-                    let next = bytes.get(index + ":visible".len()).copied();
-                    let continues_ident =
-                        next.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-                    if !continues_ident {
-                        return Some((
-                            ":visible",
-                            "use `.filter({ visible: true })` instead of `:visible`",
-                        ));
-                    }
-                }
+        let tail = &selector[index..];
+        for &(prefix, fix) in FUNCTIONAL {
+            if tail.len() >= prefix.len() && tail[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                return Some((prefix, fix));
             }
-            _ => {}
         }
-        index += 1;
-    }
-    None
+        if tail.len() >= ":visible".len()
+            && tail[..":visible".len()].eq_ignore_ascii_case(":visible")
+        {
+            let next = bytes.get(index + ":visible".len()).copied();
+            let continues_ident =
+                next.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !continues_ident {
+                return Some((
+                    ":visible",
+                    "use `.filter({ visible: true })` instead of `:visible`",
+                ));
+            }
+        }
+        None
+    })
 }
 
 fn validate_by(by: &LocatorBy) -> Result<(), CallError> {
@@ -551,6 +540,10 @@ fn write_root(out: &mut String, form: Form, selector: &str, by: Option<&LocatorB
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "renders all 7 LocatorBy constructor variants across every client language form"
+)]
 fn write_by(out: &mut String, form: Form, by: &LocatorBy) {
     let ts = form == Form::Typescript;
     let py = form == Form::Python;

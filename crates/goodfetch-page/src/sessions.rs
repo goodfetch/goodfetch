@@ -91,8 +91,8 @@ use goodfetch_protocol::page::access_mode::{IDENTIFIED_SIGNATURE_AGENT, IDENTIFI
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
 use goodfetch_protocol::page::session::{NewSessionParams, SessionOpened};
 use goodfetch_protocol::page::{
-    BROWSER_HEADLESS, CONTENT_EXTRACTOR, CONTENT_EXTRACTORS, DEFAULT_TEST_ID_ATTRIBUTE,
-    LOCATOR_TEST_ID_ATTRIBUTE, PageId, PageOpened, SessionId,
+    ACTION_FORCE, BROWSER_HEADLESS, CONTENT_EXTRACTOR, CONTENT_EXTRACTORS,
+    DEFAULT_TEST_ID_ATTRIBUTE, LOCATOR_TEST_ID_ATTRIBUTE, PageId, PageOpened, SessionId,
 };
 use goodfetch_protocol::run::{Lifecycle, RUN_ENDED, RUN_NOT_FOUND, RunDetails, RunId};
 use goodfetch_protocol::setting_scopes;
@@ -506,6 +506,10 @@ pub(crate) struct OpenPage {
     /// when the page opened (page -> Session -> Run -> `"data-testid"`), so
     /// locator reads never look up settings per call (ADRs 0085 and 0140).
     pub(crate) test_id_attribute: Arc<str>,
+    /// Resolved `action.force` for this page, snapshotted once when the page
+    /// opened (page -> Session -> Run -> `false`), so locator actions never
+    /// look up settings per call (ADRs 0023, 0085 and 0140).
+    pub(crate) action_force: bool,
     pub(crate) driver: PageDriver,
     /// Its owner (ADR 0146), which a click's input passes through.
     pub(crate) owner: PageOwner,
@@ -3141,6 +3145,26 @@ pub(super) fn resolve_test_id_attribute(
         })
         .unwrap_or(DEFAULT_TEST_ID_ATTRIBUTE);
     Arc::from(resolved)
+}
+
+/// Resolves `action.force` once from page -> Session -> Run -> default
+/// (`false`), snapshotted onto `OpenPage`.
+pub(super) fn resolve_action_force(
+    page: &Values,
+    session: &Values,
+    identity: &RunIdentity,
+) -> bool {
+    fn pick(values: &Values) -> Option<bool> {
+        values.get(ACTION_FORCE.name).and_then(Value::as_bool)
+    }
+    pick(page)
+        .or_else(|| pick(session))
+        .or_else(|| {
+            identity
+                .settings()
+                .map(|settings| settings.resolved().get::<bool>(&ACTION_FORCE))
+        })
+        .unwrap_or(false)
 }
 
 fn is_valid_html_attribute(name: &str) -> bool {

@@ -2,6 +2,8 @@
 //! `locator.test_id_attribute` scoping, and open shadow roots (ADR 0085;
 //! spec #576, ticket #3275).
 
+mod actions;
+
 use std::time::{Duration, Instant};
 
 use goodfetch_protocol::journey::TaskId;
@@ -15,12 +17,13 @@ use goodfetch_protocol::result_document::OracleOutcome;
 use serde_json::{Value, json};
 
 use super::{Checks, Site, finish_run, new_page, poll, start_run};
+use crate::EngineTarget;
 use crate::protocol::connection::{Connection, Gone};
 use crate::proving_ground::Submission;
 
 const EFFECT_WAIT: Duration = Duration::from_secs(10);
 
-/// A case of `locators.constructors`, by its ID in `conformance/page/cases.toml`.
+/// A case of `locators.*`, by its ID in `conformance/page/cases.toml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Case {
     ConstructorsMatchLikePlaywright,
@@ -28,6 +31,9 @@ pub(crate) enum Case {
     OpenShadowRootsAndXpath,
     SelectorRulesRejectPlaywrightEngines,
     StrictQuestionsAndNarrowing,
+    WrongKindAndLabelFollowing,
+    ForceAndProvenance,
+    EveryActionThroughGuard,
 }
 
 impl Case {
@@ -46,6 +52,15 @@ impl Case {
             "non-waiting-questions-raise-target-not-unique-at-once-and-narrowing-answers" => {
                 Self::StrictQuestionsAndNarrowing
             }
+            "wrong-kind-targets-raise-target-unsupported-at-once-after-following-label" => {
+                Self::WrongKindAndLabelFollowing
+            }
+            "force-acts-through-cover-keeps-uniqueness-and-marks-provenance-unguarded" => {
+                Self::ForceAndProvenance
+            }
+            "every-locator-action-runs-through-the-guard-on-proving-ground-pages" => {
+                Self::EveryActionThroughGuard
+            }
             _ => return None,
         })
     }
@@ -53,6 +68,7 @@ impl Case {
     pub(super) fn run(
         self,
         connection: &mut Connection,
+        target: &EngineTarget,
         site: &Site,
         checks: &mut Checks,
     ) -> Result<(), Gone> {
@@ -69,6 +85,15 @@ impl Case {
             }
             Self::StrictQuestionsAndNarrowing => {
                 strict_questions_and_narrowing(connection, site, checks)
+            }
+            Self::WrongKindAndLabelFollowing => {
+                actions::wrong_kind_and_label_following(connection, site, checks)
+            }
+            Self::ForceAndProvenance => {
+                actions::force_and_provenance(connection, target, site, checks)
+            }
+            Self::EveryActionThroughGuard => {
+                actions::every_action_through_guard(connection, site, checks)
             }
         }
     }
@@ -105,6 +130,10 @@ fn goto_locators(
     Ok(ok)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single conformance case covering all 7 Playwright locator constructors, XPath, and trusted click"
+)]
 fn constructors_match_like_playwright(
     connection: &mut Connection,
     site: &Site,
@@ -292,6 +321,10 @@ fn constructors_match_like_playwright(
     finish_run(connection, run_id)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single conformance case checking Run -> Session -> Page scoping and cross-Run isolation"
+)]
 fn test_id_attribute_scoping(
     connection: &mut Connection,
     site: &Site,

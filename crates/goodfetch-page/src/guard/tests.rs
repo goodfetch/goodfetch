@@ -237,7 +237,8 @@ fn click_request<'a>(
         operation: "locator.click",
         locator: crate::locator::LocatorRef::plain("#target"),
         handle: None,
-        action: Action::Click,
+        action: Action::Click(super::ClickOptions::default()),
+        force: false,
         window: Window {
             limit: SettingLimit {
                 key: "timeout.action".to_owned(),

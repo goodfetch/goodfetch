@@ -6,59 +6,115 @@
 use std::time::Duration;
 
 use goodfetch_protocol::connection::WaitedFor;
+use goodfetch_protocol::page::actions::{InputFile, SelectOption};
 use goodfetch_protocol::page::waits::ElementState;
+use goodfetch_protocol::page::{LocatorBy, LocatorStep};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-
-use crate::locator::LocatorRef;
 
 /// The check and arm, a function the guard's world calls.
 pub(crate) const CHECK: &str = include_str!("check.js");
 
-/// The events of a click the interception listener checks.
-const CLICK_EVENTS: [&str; 5] = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
+/// The events of a click/dblclick/right-click the interception listener checks.
+pub(crate) const CLICK_EVENTS: [&str; 7] = [
+    "pointerdown",
+    "mousedown",
+    "pointerup",
+    "mouseup",
+    "click",
+    "dblclick",
+    "contextmenu",
+];
+
+/// The events of a hover the interception listener checks.
+pub(crate) const HOVER_EVENTS: [&str; 4] =
+    ["pointermove", "mousemove", "pointerenter", "mouseenter"];
+
+/// The events of a touch tap the interception listener checks.
+pub(crate) const TAP_EVENTS: [&str; 5] = [
+    "touchstart",
+    "touchend",
+    "pointerdown",
+    "pointerup",
+    "click",
+];
+
+/// The events of a drag start the interception listener checks.
+pub(crate) const DRAG_SOURCE_EVENTS: [&str; 2] = ["pointerdown", "mousedown"];
 
 /// What a check looks at.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Target<'a> {
-    /// A locator (root selector or `getBy*` constructor plus optional ordered steps).
-    Locator(LocatorRef<'a>),
+    /// A locator (root selector, optional `getBy*` constructor, and optional ordered steps).
+    Locator(&'a str, Option<&'a LocatorBy>, &'a [LocatorStep]),
     /// The element another engine script put in the world's registry of
     /// guard targets under this handle.
     Handle(u64),
 }
 
+/// Optional extra payload carried on a guard check argument.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CheckExtras<'a> {
+    /// Whether `force` (`action.force`) skips actionability checks and replay
+    /// while keeping uniqueness and target-kind checks.
+    pub(crate) force: bool,
+    /// Events the interception listener watches for pointer actions.
+    pub(crate) events: &'static [&'static str],
+    /// Option matchers for `locator.select_option`.
+    pub(crate) options: Option<&'a [SelectOption]>,
+    /// Files for `locator.set_input_files`.
+    pub(crate) files: Option<&'a [InputFile]>,
+}
+
 /// The check's argument: its target, the kind of action, which decides the
-/// conditions (`pointer`, `text`, `fill` or `scroll`), how long it may wait
-/// in the page before it answers, whether an off-screen target should
-/// ask the engine to scroll with wheel notches instead of teleporting into
-/// view, and the page's configured `locator.test_id_attribute`.
+/// conditions (`pointer`, `text`, `fill`, `clear`, `hover`, `tap`, `check`,
+/// `uncheck`, `select_option`, `select_text`, `set_input_files`, `focus`,
+/// `blur`, `scroll_into_view_if_needed`, `drag_source`, `drag_target`, or
+/// `scroll`), how long it may wait in the page before it answers, whether an
+/// off-screen target should ask the engine to scroll with wheel notches
+/// instead of teleporting into view, the page's configured
+/// `locator.test_id_attribute`, and action-specific options.
 pub(crate) fn argument(
     target: Target<'_>,
     kind: &str,
     slice: Duration,
     human_scroll: bool,
     test_id_attribute: &str,
+    extras: CheckExtras<'_>,
 ) -> Value {
+    let events = if extras.events.is_empty() {
+        &CLICK_EVENTS[..]
+    } else {
+        extras.events
+    };
     let mut argument = json!({
         "action": kind,
-        "events": CLICK_EVENTS,
+        "events": events,
         "slice": u64::try_from(slice.as_millis()).unwrap_or(u64::MAX),
     });
     if human_scroll {
         argument["human_scroll"] = json!(true);
     }
+    if extras.force {
+        argument["force"] = json!(true);
+    }
+    if let Some(options) = extras.options {
+        argument["options"] = json!(options);
+    }
+    if let Some(files) = extras.files {
+        argument["files"] = json!(files);
+    }
     if test_id_attribute != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE {
         argument["test_id_attribute"] = json!(test_id_attribute);
     }
     match target {
-        Target::Locator(locator) => {
-            argument["selector"] = json!(locator.selector);
-            if let Some(by) = locator.by {
+        Target::Locator(selector, by, steps) => {
+            argument["selector"] = json!(selector);
+            if let Some(by) = by {
                 argument["by"] = json!(by);
             }
-            if !locator.steps.is_empty() {
-                argument["steps"] = json!(locator.steps);
+            if !steps.is_empty() {
+                argument["steps"] = json!(steps);
             }
         }
         Target::Handle(handle) => argument["handle"] = json!(handle),
@@ -71,22 +127,22 @@ pub(crate) fn argument(
 /// within `min` and `max`), how long it may wait in the page before it
 /// answers, and the page's configured `locator.test_id_attribute`.
 pub(crate) fn wait_argument(
-    locator: LocatorRef<'_>,
+    (selector, by, steps): (&str, Option<&LocatorBy>, &[LocatorStep]),
     state: &str,
     (min, max): (Option<u64>, Option<u64>),
     slice: Duration,
     test_id_attribute: &str,
 ) -> Value {
     let mut argument = json!({
-        "selector": locator.selector,
+        "selector": selector,
         "action": state,
         "slice": u64::try_from(slice.as_millis()).unwrap_or(u64::MAX),
     });
-    if let Some(by) = locator.by {
+    if let Some(by) = by {
         argument["by"] = json!(by);
     }
-    if !locator.steps.is_empty() {
-        argument["steps"] = json!(locator.steps);
+    if !steps.is_empty() {
+        argument["steps"] = json!(steps);
     }
     if test_id_attribute != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE {
         argument["test_id_attribute"] = json!(test_id_attribute);
@@ -113,7 +169,7 @@ const fn default_height() -> f64 {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Seen {
     /// A pointer action's target is ready, the interception listener
-    /// armed, at the point to press.
+    /// armed (unless `forced` is true), at the point to press.
     Armed {
         /// The point's distance from the viewport's left, in CSS pixels.
         x: f64,
@@ -125,6 +181,10 @@ pub(crate) enum Seen {
         /// The viewport's height, in CSS pixels.
         #[serde(default = "default_height")]
         height: f64,
+        /// Whether the action ran under `force` (or is a drop target) so no
+        /// interception listener was armed and no disarm/replay runs.
+        #[serde(default)]
+        forced: bool,
     },
     /// A pointer action's target lies outside the viewport under
     /// human-like input: scroll by `(dx, dy)` using wheel notches first.
@@ -137,14 +197,14 @@ pub(crate) enum Seen {
         height: f64,
     },
     /// A text action's target is ready and has the focus, its text
-    /// selected for `fill`.
+    /// selected for `fill`/`clear`.
     Focused {
-        /// For `fill`, whether the target is an input whose value a
+        /// For `fill`/`clear`, whether the target is an input whose value a
         /// person picks rather than types, which the guard sets.
         #[serde(default)]
         set_value: bool,
-        /// For `fill`, whether the target is a password input
-        /// (`<input type="password">`), read from the same check with no
+        /// For `fill`/`press_sequentially`, whether the target is a password
+        /// input (`<input type="password">`), read from the same check with no
         /// extra CDP command (ADR 0006, ticket #2447).
         #[serde(default)]
         password: bool,
@@ -157,6 +217,25 @@ pub(crate) enum Seen {
     /// A scroll's target, the last match, is visible and was scrolled to
     /// the top of the view.
     Scrolled,
+    /// An in-page action (`focus`, `blur`, `scroll_into_view_if_needed`,
+    /// `select_text`, `set_input_files`, or idempotent `check`/`uncheck`)
+    /// completed inside the check call.
+    Done,
+    /// `select_option` selected its requested options and returned the values
+    /// of every currently selected option.
+    Selected {
+        /// Selected `<option>` values in document order.
+        values: Vec<String>,
+    },
+    /// The matched element (after following `<label>` when the action follows
+    /// it) is of the wrong kind for this action: fails at once with
+    /// `target_unsupported` (ADR 0085).
+    Unsupported {
+        /// What element kind the action accepts.
+        accepts: String,
+        /// The element that matched, described as its opening tag and text start.
+        found: String,
+    },
     /// A locator wait's matches are in the state it waits for.
     Ready {
         /// For `count`, how many elements matched.

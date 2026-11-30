@@ -8,6 +8,16 @@ from datetime import timedelta
 from typing import Final, Literal, NotRequired, TypedDict
 
 
+class ConnectionActionSettings(TypedDict):
+    """The `action` settings of `FoxhoundSettings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
+
+
 class ConnectionAdmissionSettings(TypedDict):
     """The `admission` settings of `FoxhoundSettings`."""
 
@@ -3254,6 +3264,8 @@ class FoxhoundSettings(TypedDict):
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
 
+    action: NotRequired[ConnectionActionSettings]
+
     admission: NotRequired[ConnectionAdmissionSettings]
 
     browser: NotRequired[ConnectionBrowserSettings]
@@ -3373,6 +3385,16 @@ class FoxhoundSettings(TypedDict):
     wall: NotRequired[ConnectionWallSettings]
 
     warc: NotRequired[ConnectionWarcSettings]
+
+
+class RunActionSettings(TypedDict):
+    """The `action` settings of `CrawlSettings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
 
 
 class RunAdmissionSettings(TypedDict):
@@ -5534,6 +5556,8 @@ class CrawlSettings(TypedDict):
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
 
+    action: NotRequired[RunActionSettings]
+
     admission: NotRequired[RunAdmissionSettings]
 
     browser: NotRequired[RunBrowserSettings]
@@ -5651,6 +5675,16 @@ class CrawlSettings(TypedDict):
     wall: NotRequired[RunWallSettings]
 
     warc: NotRequired[RunWarcSettings]
+
+
+class LabelActionSettings(TypedDict):
+    """The `action` settings of `LabelSettings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
 
 
 class LabelContentSettings(TypedDict):
@@ -5871,6 +5905,8 @@ class LabelSettings(TypedDict):
     A key left out inherits, `None` clears a setting that can be cleared,
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
+
+    action: NotRequired[LabelActionSettings]
 
     content: NotRequired[LabelContentSettings]
 

@@ -53,6 +53,7 @@ use crate::run::RunId;
 use crate::settings::SettingLimit;
 
 pub mod access_mode;
+pub mod actions;
 pub mod ai_work;
 pub mod borrow;
 pub mod browser_host;
@@ -786,17 +787,37 @@ pub use self::locator::{
     AriaRole, Locator, LocatorBy, LocatorQuery, LocatorRegex, LocatorStep, LocatorText,
 };
 
-/// What `locator.click` takes: the locator whose element it clicks.
+/// What `locator.click` takes: the locator whose element it clicks, optional
+/// mouse button, click count, delay, and `force`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClickParams {
     /// The locator.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub locator: Locator,
+    /// The mouse button; none for the left button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub button: Option<input::MouseButton>,
+    /// How many clicks, one after another; none for 1. At most 10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 10), extend("arrived_in" = "0.1"))]
+    pub click_count: Option<u32>,
+    /// The milliseconds the button stays down at each click and between clicks;
+    /// none for no wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub delay: Option<u64>,
+    /// Whether to skip actionability checks and interception replay while
+    /// keeping uniqueness, marking the action unguarded in Provenance
+    /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub force: Option<bool>,
 }
 
-/// What `locator.fill` takes: the locator whose field it fills, and the
-/// text or Secret placeholder name.
+/// What `locator.fill` takes: the locator whose field it fills, the
+/// text or Secret placeholder name, and optional `force`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FillParams {
@@ -813,10 +834,16 @@ pub struct FillParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub secret: Option<String>,
+    /// Whether to skip visibility, enabled and editable checks while keeping
+    /// uniqueness and target-kind validation, marking the action unguarded in
+    /// Provenance (ADRs 0023 and 0085); absent falls back to `action.force`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub force: Option<bool>,
 }
 
-/// What `locator.press` takes: the locator whose element gets the key, and
-/// the key.
+/// What `locator.press` takes: the locator whose element gets the key,
+/// the key, optional press/release delay, and optional `force`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PressParams {
@@ -827,6 +854,16 @@ pub struct PressParams {
     /// Playwright's key names.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub key: String,
+    /// The milliseconds the key stays down before release; none for no wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub delay: Option<u64>,
+    /// Whether to skip visibility and enabled checks while keeping uniqueness,
+    /// marking the action unguarded in Provenance (ADRs 0023 and 0085); absent
+    /// falls back to `action.force`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub force: Option<bool>,
 }
 
 /// What a locator action answers once its input landed on its target:
@@ -907,6 +944,33 @@ pub const SELECTOR_INVALID: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "selector_invalid",
     description: "A selector passed to `locator()` uses Playwright's other selector engines (`text=`, `role=`, `internal:`), a `>>` chain, or a Playwright CSS extension (`:has-text()`, `:visible`, `:nth-match()`), or is empty. `locator()` accepts standard CSS (including `:has()` and `:is()`) or XPath (`//`, `..`, `xpath=`); `fix` names the locator method to use instead.",
     group: ErrorGroup::Program,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `target_unsupported` details (ADR 0085): an action called on an
+/// element of the wrong kind, after following a `<label>` to its control where
+/// the action follows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TargetUnsupportedDetails {
+    /// The action that refused the target, such as `locator.fill`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub action: String,
+    /// What kind of element the action accepts.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub accepts: String,
+    /// The element the locator matched (after following `<label>` when the
+    /// action follows it), as its opening tag and text start.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub found: String,
+}
+
+/// An action called on an element of the wrong kind (ADR 0085).
+pub const TARGET_UNSUPPORTED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "target_unsupported",
+    description: "The element the locator matched is of the wrong kind for this action, after following a `<label>` to its control where the action follows it (for example, `fill` on a `<div>`, `select_option` on an `<input>`, `set_input_files` on a `<button>`, or `uncheck` on a radio button). Fails at once without waiting; `action`, `accepts` and `found` name what was asked, what the action takes and what matched.",
+    group: ErrorGroup::Page,
     retryable: false,
     exit_code: None,
     arrived_in: ARRIVED_IN,
@@ -1449,6 +1513,31 @@ pub const LOCATOR_TEST_ID_ATTRIBUTE: Setting = Setting {
 
 fn data_testid() -> serde_json::Value {
     serde_json::Value::String(DEFAULT_TEST_ID_ATTRIBUTE.to_owned())
+}
+
+/// `action.force` (ADRs 0023, 0083 and 0085): whether locator actions skip
+/// actionability checks and interception replay by default, keeping uniqueness
+/// and marking each forced action unguarded in Provenance.
+pub const ACTION_FORCE: Setting = Setting {
+    name: "action.force",
+    description: "Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.",
+    kind: ValueKind::Boolean,
+    default: action_force_default,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: Some(switched_on),
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn action_force_default() -> serde_json::Value {
+    serde_json::Value::Bool(false)
+}
+
+fn switched_on(value: &serde_json::Value) -> bool {
+    *value == serde_json::Value::Bool(true)
 }
 
 /// The values `extraction.removal_share` takes (ADR 0138).
@@ -2137,6 +2226,21 @@ pub const ENTRIES: Entries = Entries {
         LOCATOR_CLICK,
         LOCATOR_FILL,
         LOCATOR_PRESS,
+        actions::LOCATOR_DBLCLICK,
+        actions::LOCATOR_TAP,
+        actions::LOCATOR_HOVER,
+        actions::LOCATOR_CHECK,
+        actions::LOCATOR_UNCHECK,
+        actions::LOCATOR_SET_CHECKED,
+        actions::LOCATOR_DRAG_TO,
+        actions::LOCATOR_CLEAR,
+        actions::LOCATOR_PRESS_SEQUENTIALLY,
+        actions::LOCATOR_SELECT_OPTION,
+        actions::LOCATOR_SELECT_TEXT,
+        actions::LOCATOR_SET_INPUT_FILES,
+        actions::LOCATOR_FOCUS,
+        actions::LOCATOR_BLUR,
+        actions::LOCATOR_SCROLL_INTO_VIEW_IF_NEEDED,
         LOCATOR_IS_VISIBLE,
         LOCATOR_IS_HIDDEN,
         input::PAGE_KEYBOARD_DOWN,
@@ -2239,6 +2343,7 @@ pub const ENTRIES: Entries = Entries {
         BROWSER_HOST_OUTDATED,
         BROWSER_HOST_UNREACHABLE,
         TARGET_NOT_UNIQUE,
+        TARGET_UNSUPPORTED,
         SELECTOR_INVALID,
         PATTERN_UNSUPPORTED,
         PAGE_HANDLER_FAILED,
@@ -2274,6 +2379,7 @@ pub const ENTRIES: Entries = Entries {
         LIVE_VIEW_HIDING,
         CONTENT_EXTRACTOR,
         LOCATOR_TEST_ID_ATTRIBUTE,
+        ACTION_FORCE,
         EXTRACTION_REMOVAL_SHARE,
         EXTRACTION_READABILITY,
     ],

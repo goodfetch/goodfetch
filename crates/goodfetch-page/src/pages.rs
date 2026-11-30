@@ -91,11 +91,10 @@ use goodfetch_protocol::page::session_pages::{
     self, PageCloseParams, PageClosed, SESSION_ON, SESSION_PAGES, SessionEventName, SessionOnParams,
 };
 use goodfetch_protocol::page::{
-    Acted, ClickParams, FillParams, FormatsParams, FormatsRequest, GotoParams, LOCATOR_CLICK,
-    LOCATOR_FILL, LOCATOR_IS_HIDDEN, LOCATOR_IS_VISIBLE, LOCATOR_PRESS, Locator, LocatorBool,
-    LocatorQueryParams, Navigated, NewPageParams, PAGE_FORMATS, PAGE_GO_BACK, PAGE_GO_FORWARD,
-    PAGE_GOTO, PAGE_RELOAD, PageFormats, PageId, PageOpened, PageParams, PageResponse, PressParams,
-    RUN_NEW_PAGE, SessionId, WaitUntil,
+    Acted, FillParams, FormatsParams, FormatsRequest, GotoParams, LOCATOR_FILL, Locator,
+    LocatorBool, Navigated, NewPageParams, PAGE_FORMATS, PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO,
+    PAGE_RELOAD, PageFormats, PageId, PageOpened, PageParams, PageResponse, RUN_NEW_PAGE,
+    SessionId, WaitUntil,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
@@ -148,6 +147,7 @@ mod hooks;
 mod identity;
 mod input;
 mod lend;
+mod locator_actions;
 mod pause;
 mod plugin_extractor;
 mod recovery_ladder;
@@ -335,7 +335,7 @@ pub fn contribution_with(
     let contribution = with_save_identity_handler(contribution, &pages.sessions);
     let contribution = storage::with_storage_handlers(contribution, &pages);
     let contribution = recovery_ladder::with_recovery_handlers(contribution, &pages);
-    let contribution = with_locator_handlers(contribution, &pages);
+    let contribution = locator_actions::with_locator_handlers(contribution, &pages);
     let contribution = input::with_input_handlers(contribution, &pages);
     let contribution = with_event_handlers(contribution, &pages);
     let contribution = with_route_handlers(contribution, (&pages.interception, &pages.sessions));
@@ -623,6 +623,7 @@ async fn gesture(
     operation: &'static str,
     locator: &Locator,
     action: Action,
+    force: bool,
     spent: Duration,
     form: Form,
 ) -> Result<guard::Acted, CallError> {
@@ -632,6 +633,7 @@ async fn gesture(
         locator: crate::locator::LocatorRef::of(locator),
         handle: None,
         action,
+        force,
         window: Window {
             limit,
             duration,
@@ -1172,87 +1174,6 @@ async fn in_call<T>(
     call: impl Future<Output = Result<T, CallError>>,
 ) -> Result<T, CallError> {
     call.await.map_err(|error| error.in_call(operation, form))
-}
-
-/// Adds the handlers of the locator actions and non-waiting questions.
-fn with_locator_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let (clicking, filling, pressing, visible, hidden) = (
-        pages.clone(),
-        pages.clone(),
-        pages.clone(),
-        pages.clone(),
-        pages.clone(),
-    );
-    contribution
-        .with_handler(Handler::new(
-            &LOCATOR_CLICK,
-            move |params: ClickParams, context: CallContext| {
-                let pages = clicking.clone();
-                in_call((LOCATOR_CLICK.name, context.form()), async move {
-                    pages
-                        .act(
-                            LOCATOR_CLICK.name,
-                            params.locator,
-                            Ok(Action::Click),
-                            &context,
-                        )
-                        .await
-                })
-            },
-        ))
-        .with_handler(Handler::new(
-            &LOCATOR_FILL,
-            move |params: FillParams, context: CallContext| {
-                let pages = filling.clone();
-                in_call((LOCATOR_FILL.name, context.form()), async move {
-                    pages.fill(params, &context).await
-                })
-            },
-        ))
-        .with_handler(Handler::new(
-            &LOCATOR_PRESS,
-            move |params: PressParams, context: CallContext| {
-                let pages = pressing.clone();
-                in_call((LOCATOR_PRESS.name, context.form()), async move {
-                    let action = Action::press(&params.key);
-                    pages
-                        .act(LOCATOR_PRESS.name, params.locator, action, &context)
-                        .await
-                })
-            },
-        ))
-        .with_handler(Handler::new(
-            &LOCATOR_IS_VISIBLE,
-            move |params: LocatorQueryParams, context: CallContext| {
-                let pages = visible.clone();
-                in_call((LOCATOR_IS_VISIBLE.name, context.form()), async move {
-                    pages
-                        .ask(
-                            LOCATOR_IS_VISIBLE.name,
-                            params.locator,
-                            guard::Question::IsVisible,
-                            &context,
-                        )
-                        .await
-                })
-            },
-        ))
-        .with_handler(Handler::new(
-            &LOCATOR_IS_HIDDEN,
-            move |params: LocatorQueryParams, context: CallContext| {
-                let pages = hidden.clone();
-                in_call((LOCATOR_IS_HIDDEN.name, context.form()), async move {
-                    pages
-                        .ask(
-                            LOCATOR_IS_HIDDEN.name,
-                            params.locator,
-                            guard::Question::IsHidden,
-                            &context,
-                        )
-                        .await
-                })
-            },
-        ))
 }
 
 /// The browser pages the Product opens for its handlers itself: each in the
@@ -2228,8 +2149,14 @@ impl Pages {
         } else {
             Ok(Action::Fill(params.value))
         };
-        self.act(LOCATOR_FILL.name, params.locator, action, context)
-            .await
+        self.act(
+            LOCATOR_FILL.name,
+            params.locator,
+            action,
+            params.force,
+            context,
+        )
+        .await
     }
 
     /// Binds one Secret placeholder for typing into a form field on `page`,
@@ -2255,15 +2182,34 @@ impl Pages {
     }
 
     /// Performs `action` on the element `locator` matches, through the
-    /// guard; `action` is the params' own failure when they name none.
-    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %locator.page_id.0, operation = operation, run_id = tracing::field::Empty))]
+    /// guard, returning [`Acted`].
     async fn act(
         &self,
         operation: &'static str,
         locator: Locator,
         action: Result<Action, CallError>,
+        force: Option<bool>,
         context: &CallContext,
     ) -> Result<Acted, CallError> {
+        let _ = self
+            .act_outcome(operation, locator, action, force, context)
+            .await?;
+        Ok(Acted {})
+    }
+
+    /// Performs `action` on the element `locator` matches, through the
+    /// guard; `action` is the params' own failure when they name none.
+    /// Marks Provenance unguarded when `force` (or `action.force`) is on
+    /// (ADRs 0023 and 0085).
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %locator.page_id.0, operation = operation, run_id = tracing::field::Empty))]
+    async fn act_outcome(
+        &self,
+        operation: &'static str,
+        locator: Locator,
+        action: Result<Action, CallError>,
+        force: Option<bool>,
+        context: &CallContext,
+    ) -> Result<guard::Acted, CallError> {
         let action = action?;
         let (page, spent) = self
             .open(
@@ -2273,8 +2219,31 @@ impl Pages {
             )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        let outcome = gesture(&page, operation, &locator, action, spent, context.form()).await?;
-        if let Some(pending) = outcome.needs_human_pause {
+        let forced = force.unwrap_or(page.action_force);
+        let outcome = gesture(
+            &page,
+            operation,
+            &locator,
+            action,
+            forced,
+            spent,
+            context.form(),
+        )
+        .await?;
+        if forced {
+            trace::provenance(
+                &page.run.trace,
+                serde_json::json!({
+                    "action": "forced_action",
+                    "operation": operation,
+                    "page_id": locator.page_id,
+                    "session_id": page.session,
+                    "unguarded": true,
+                }),
+            )
+            .await;
+        }
+        if let Some(pending) = outcome.needs_human_pause.clone() {
             let pause_params = goodfetch_protocol::page::pause::PagePauseParams {
                 page_id: locator.page_id.clone(),
                 reason: Some(pending.reason),
@@ -2310,7 +2279,7 @@ impl Pages {
             page.page_check.login.note_password_filled();
         }
         self.sessions.persist_page_state(&page).await;
-        Ok(Acted {})
+        Ok(outcome)
     }
 
     /// Sends the request `params` names from its page's Session, through

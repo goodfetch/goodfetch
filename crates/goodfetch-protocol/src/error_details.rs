@@ -205,6 +205,7 @@ details! {
     crate::page::SelectorInvalidDetails => ErrorCode::SELECTOR_INVALID,
     crate::page::SitePreferencesRefusedDetails => ErrorCode::SITE_PREFERENCES_REFUSED,
     crate::page::TargetNotUniqueDetails => ErrorCode::TARGET_NOT_UNIQUE,
+    crate::page::TargetUnsupportedDetails => ErrorCode::TARGET_UNSUPPORTED,
     crate::page::ai_work::NotVerifiedDetails => ErrorCode::NOT_VERIFIED,
     crate::page::ai_work::PageNavigatedDuringCallDetails => ErrorCode::PAGE_NAVIGATED_DURING_CALL,
     crate::page::TooManyRedirectsDetails => ErrorCode::TOO_MANY_REDIRECTS,

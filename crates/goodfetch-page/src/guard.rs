@@ -1,34 +1,35 @@
-//! The guard (ADRs 0019 and 0085): a locator action waits until its
+//! The guard (ADRs 0019, 0023 and 0085): a locator action waits until its
 //! target is unique and actionable, acts with trusted input, and replays a
 //! gesture that landed elsewhere, until its window, `timeout.action`,
-//! passes. The conditions are uniqueness, visibility, enabled, stable and
-//! receiving the event for a pointer action; visible and enabled for a text
-//! action; and editable too for `fill`. A scroll collection's scroll
-//! (`locator.scroll_collect`, #807) is a gesture of its own: its check
-//! scrolls the last of the locator's matches to the top of the view once it
-//! is visible, with no uniqueness to wait for. A click or a key press that starts
-//! a navigation of the page answers once that navigation's document
-//! committed, or once it ended without one (ADR 0085), within
-//! `timeout.navigation`, the page's turn, and the pointer with it, let go
-//! of meanwhile. Each check and the arming of the interception listener are
-//! one round trip into the guard's isolated world, and stability is waited
-//! for only while an animation or a transition runs. The locator is resolved again at every check, so a
-//! re-render that replaces its element changes nothing. A target live
-//! hiding hid has its rule lifted for the Session, and is looked at again
-//! at once (ADR 0047). At the deadline the last observation decides: still
-//! ambiguous raises `target_not_unique` with every match, anything else
-//! `deadline_exceeded` naming the step it waited for. The same check and
-//! arm serve the Consent prompt runner's clicks on the elements it hands
-//! the guard ([`Element`]), in any frame, and the same check, arming
-//! nothing, the locator waits (ADR 0080): a state of the locator's one
-//! element, or a count of its matches, under `timeout.wait`, outside any
-//! gesture's turn.
+//! passes. Wrong-kind targets fail at once with `target_unsupported` after
+//! following a `<label>` to its control where the action follows it. `force`
+//! (`action.force`) skips actionability checks and interception replay while
+//! keeping uniqueness and target-kind checks, and Provenance marks the action
+//! unguarded. A scroll collection's scroll (`locator.scroll_collect`, #807) is
+//! a gesture of its own: its check scrolls the last of the locator's matches
+//! to the top of the view once it is visible, with no uniqueness to wait for.
+//! A click or a key press that starts a navigation of the page answers once
+//! that navigation's document committed, or once it ended without one
+//! (ADR 0085), within `timeout.navigation`, the page's turn, and the pointer
+//! with it, let go of meanwhile. Each check and the arming of the interception
+//! listener are one round trip into the guard's isolated world, and stability
+//! is waited for only while an animation or a transition runs. The locator is
+//! resolved again at every check, so a re-render that replaces its element
+//! changes nothing. A target live hiding hid has its rule lifted for the
+//! Session, and is looked at again at once (ADR 0047). At the deadline the
+//! last observation decides: still ambiguous raises `target_not_unique` with
+//! every match, anything else `deadline_exceeded` naming the step it waited
+//! for. The same check and arm serve the Consent prompt runner's clicks on the
+//! elements it hands the guard ([`Element`]), in any frame, and the same
+//! check, arming nothing, the locator waits (ADR 0080) and non-waiting strict
+//! questions (`is_visible`, `is_hidden`).
 //!
 //! Size: one concern — actionability checking, trusted input dispatch,
 //! unpaused deadline tracking, and locator wait polling sharing the guard's
 //! isolated-world protocol and error builders.
 
 mod check;
+mod drag;
 mod human;
 #[cfg(test)]
 mod tests;
@@ -43,17 +44,22 @@ use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::runs::{PauseWatcher, Progress, RunSendWindow};
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, Form};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::page::actions::{InputFile, SelectOption};
+use goodfetch_protocol::page::input::MouseButton;
 use goodfetch_protocol::page::waits::{Count, ElementState};
-use goodfetch_protocol::page::{TARGET_NOT_UNIQUE, TargetMatch, TargetNotUniqueDetails};
+use goodfetch_protocol::page::{
+    Locator, TARGET_NOT_UNIQUE, TARGET_UNSUPPORTED, TargetMatch, TargetNotUniqueDetails,
+    TargetUnsupportedDetails,
+};
 use goodfetch_protocol::settings::SettingLimit;
 use secrecy::ExposeSecret as _;
 use serde::Deserialize;
 use tokio::time::Instant;
 
-use self::check::{CHECK, Seen, Step, Target};
+use self::check::{CHECK, CLICK_EVENTS, CheckExtras, HOVER_EVENTS, Seen, Step, TAP_EVENTS, Target};
 use crate::cdp::driver::PageDriver;
-use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, TargetSession, keys};
-use crate::errors::Unanswered;
+use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, Press, TargetSession, keys};
+use crate::errors::{Call, Unanswered};
 use crate::hiding::Hidden;
 use crate::human_input::{PageHumanInput, Point, Viewport};
 use crate::locator::{self, LocatorRef};
@@ -84,17 +90,71 @@ const SLICE: Duration = Duration::from_secs(1);
 /// beats [`act`]'s outer timer.
 const CHECK_GRACE: Duration = Duration::from_millis(500);
 
+/// Pointer click options for `locator.click` and `locator.dblclick`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClickOptions {
+    /// Mouse button to press.
+    pub(crate) button: MouseButton,
+    /// Number of clicks (1 for `click`, 2 for `dblclick`, up to 10).
+    pub(crate) click_count: u32,
+    /// Delay between down and up (and between clicks).
+    pub(crate) delay: Duration,
+}
+
+impl Default for ClickOptions {
+    fn default() -> Self {
+        Self {
+            button: MouseButton::Left,
+            click_count: 1,
+            delay: Duration::ZERO,
+        }
+    }
+}
+
 /// What an action does once its target is ready.
 pub(crate) enum Action {
-    /// Clicks its centre with the left button.
-    Click,
+    /// Clicks or double-clicks its target.
+    Click(ClickOptions),
+    /// Taps its target with one finger.
+    Tap,
+    /// Moves the pointer over its target.
+    Hover,
+    /// Ensures its checkable target is checked (`true`) or unchecked (`false`).
+    Check(bool),
+    /// Drags its target and drops it onto the destination locator.
+    DragTo(Locator),
     /// Replaces its text with this text.
     Fill(String),
     /// Replaces its text with a Secret placeholder's value, resolved only
     /// after checking the target frame's origin and browser trust (ADR 0092).
     FillSecret(Box<BoundSecret>),
-    /// Sends this key press to it.
-    Press(KeyPress),
+    /// Clears an editable field.
+    Clear,
+    /// Sends this key press to it, holding keys for `delay`.
+    Press {
+        keys: Vec<keys::Key>,
+        events: KeyPress,
+        delay: Duration,
+    },
+    /// Types text one character at a time with optional per-key `delay`.
+    PressSequentially { text: String, delay: Duration },
+    /// Types a bound Secret placeholder one character at a time (ADR 0092).
+    PressSequentiallySecret {
+        bound: Box<BoundSecret>,
+        delay: Duration,
+    },
+    /// Selects `<option>` elements on a `<select>`.
+    SelectOption(Vec<SelectOption>),
+    /// Selects the text of its target (or its `<label>`'s control).
+    SelectText,
+    /// Sets files on an `<input type="file">`.
+    SetInputFiles(Vec<InputFile>),
+    /// Focuses its target once attached and unique.
+    Focus,
+    /// Blurs its target once attached and unique.
+    Blur,
+    /// Scrolls its target into view if not already fully inside the viewport.
+    ScrollIntoViewIfNeeded,
     /// Presses and holds its centre with the left button for this duration.
     #[cfg_attr(
         not(test),
@@ -111,40 +171,106 @@ pub(crate) enum Action {
 }
 
 impl Action {
-    /// A press of `key`, by Playwright's key names.
+    /// A press of `key`, by Playwright's key names, with optional `delay`.
     ///
     /// # Errors
     ///
     /// `invalid_params` for a key the keyboard has no key for.
-    pub(crate) fn press(key: &str) -> Result<Self, CallError> {
-        keys::events(key).map(Self::Press).map_err(|unknown| {
+    pub(crate) fn press(key: &str, delay: Duration) -> Result<Self, CallError> {
+        let parsed = keys::keys(key).map_err(|unknown| {
             CallError::protocol(ProtocolFailure::InvalidParams, unknown.to_string())
+        })?;
+        let events = keys::events(key).map_err(|unknown| {
+            CallError::protocol(ProtocolFailure::InvalidParams, unknown.to_string())
+        })?;
+        Ok(Self::Press {
+            keys: parsed,
+            events,
+            delay,
         })
     }
 
     /// The kind the check takes: which conditions apply.
     fn kind(&self) -> &'static str {
         match self {
-            Self::Click | Self::PressAndHold(_) => "pointer",
+            Self::Click(_) | Self::PressAndHold(_) => "pointer",
+            Self::Tap => "tap",
+            Self::Hover => "hover",
+            Self::Check(true) => "check",
+            Self::Check(false) => "uncheck",
+            Self::DragTo(_) => "drag_source",
             Self::Fill(_) | Self::FillSecret(_) => "fill",
-            Self::Press(_) => "text",
+            Self::Clear => "clear",
+            Self::Press { .. } => "text",
+            Self::PressSequentially { .. } | Self::PressSequentiallySecret { .. } => {
+                "press_sequentially"
+            }
+            Self::SelectOption(_) => "select_option",
+            Self::SelectText => "select_text",
+            Self::SetInputFiles(_) => "set_input_files",
+            Self::Focus => "focus",
+            Self::Blur => "blur",
+            Self::ScrollIntoViewIfNeeded => "scroll_into_view_if_needed",
             Self::Scroll => "scroll",
         }
     }
 
+    /// Events the interception listener watches for this action.
+    const fn events(&self) -> &'static [&'static str] {
+        match self {
+            Self::Tap => &TAP_EVENTS,
+            Self::Hover => &HOVER_EVENTS,
+            _ => &CLICK_EVENTS,
+        }
+    }
+
+    /// Whether `check.js` itself mutates the page when the target is ready,
+    /// so `sent.mark` must run before the first check.
+    const fn mutates_in_check(&self) -> bool {
+        matches!(
+            self,
+            Self::Scroll
+                | Self::SelectOption(_)
+                | Self::SelectText
+                | Self::SetInputFiles(_)
+                | Self::Focus
+                | Self::Blur
+                | Self::ScrollIntoViewIfNeeded
+        )
+    }
+
     /// The row its attempt's commands count on: `C3.commands` of its kind
     /// (ADR 0140), with human-like gestures (`Click`, `Fill`, `PressAndHold`)
-    /// counted on their own action kind while direct `Press` and `Scroll`
-    /// keep their standard rows.
+    /// counted on their own action kind while direct actions keep their
+    /// standard rows.
     const fn commands(&self, human_input: bool) -> Row {
-        if human_input && !matches!(self, Self::Scroll | Self::Press(_)) {
+        if human_input
+            && matches!(
+                self,
+                Self::Click(_) | Self::Fill(_) | Self::FillSecret(_) | Self::PressAndHold(_)
+            )
+        {
             return Row::ActionHumanInputCommands;
         }
         match self {
-            Self::Click | Self::PressAndHold(_) => Row::ActionClickCommands,
-            Self::Fill(_) | Self::FillSecret(_) => Row::ActionFillCommands,
-            Self::Press(_) => Row::ActionPressCommands,
-            Self::Scroll => Row::ActionScrollCollectCommands,
+            Self::Click(_)
+            | Self::Tap
+            | Self::Hover
+            | Self::Check(_)
+            | Self::DragTo(_)
+            | Self::PressAndHold(_) => Row::ActionClickCommands,
+            Self::Fill(_)
+            | Self::FillSecret(_)
+            | Self::Clear
+            | Self::SelectOption(_)
+            | Self::SelectText
+            | Self::SetInputFiles(_) => Row::ActionFillCommands,
+            Self::Press { .. }
+            | Self::PressSequentially { .. }
+            | Self::PressSequentiallySecret { .. }
+            | Self::Focus
+            | Self::Blur => Row::ActionPressCommands,
+            Self::Scroll | Self::ScrollIntoViewIfNeeded => Row::ActionScrollCollectCommands,
         }
     }
 }
@@ -182,6 +308,9 @@ pub(crate) struct Request<'a> {
     pub(crate) handle: Option<u64>,
     /// What it does.
     pub(crate) action: Action,
+    /// Whether `force` (`action.force`) skips actionability checks and
+    /// interception replay while keeping uniqueness and target-kind checks.
+    pub(crate) force: bool,
     /// How long it may wait.
     pub(crate) window: Window,
     /// The Client's form, in which its errors show targets.
@@ -235,14 +364,18 @@ enum Landed {
 /// What an action completed through the guard observed of its target.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Acted {
-    /// Whether `fill` wrote into a password input (`<input type="password">`),
-    /// so the Session learns when a later document outside a login path gives
-    /// it a login (ADR 0006, ticket #2447).
+    /// Whether `fill` or `press_sequentially` wrote into a password input
+    /// (`<input type="password">`), so the Session learns when a later
+    /// document outside a login path gives it a login (ADR 0006, ticket #2447).
     pub(crate) password_filled: bool,
-    /// When a `code_source`-bound `fill` received no code within its window and
-    /// `session.recovery.human_pause` is enabled, the details for the Human
-    /// pause to raise after releasing the guard's turn (ADR 0092, ticket #734).
+    /// When a `code_source`-bound `fill` / `press_sequentially` received no
+    /// code within its window and `session.recovery.human_pause` is enabled,
+    /// the details for the Human pause to raise after releasing the guard's
+    /// turn (ADR 0092, ticket #734).
     pub(crate) needs_human_pause: Option<PendingCodePause>,
+    /// For `locator.select_option`, the values of every `<option>` selected
+    /// after the call.
+    pub(crate) selected_values: Vec<String>,
 }
 
 async fn sleep_window(clock: &Clock, progress: Option<&Progress>, duration: Duration) {
@@ -253,7 +386,7 @@ async fn sleep_window(clock: &Clock, progress: Option<&Progress>, duration: Dura
 }
 
 /// Tracks remaining unpaused time in an action's window (ADRs 0080 and 0092).
-struct ActionBudget {
+pub(super) struct ActionBudget {
     clock: Clock,
     remaining: Duration,
     spent: Duration,
@@ -289,18 +422,18 @@ impl ActionBudget {
         }
     }
 
-    fn remaining(&mut self) -> Duration {
+    pub(super) fn remaining(&mut self) -> Duration {
         self.sync();
         self.remaining
     }
 
-    fn spent(&mut self) -> Duration {
+    pub(super) fn spent(&mut self) -> Duration {
         self.sync();
         self.spent
     }
 
     /// Awaits `future` while deducting only unpaused time from the budget.
-    async fn track<F: Future>(&mut self, future: F) -> F::Output {
+    pub(super) async fn track<F: Future>(&mut self, future: F) -> F::Output {
         self.sync();
         let mut future = std::pin::pin!(future);
         loop {
@@ -331,7 +464,7 @@ impl ActionBudget {
     }
 
     /// Awaits `future` until it completes or the unpaused budget runs out.
-    async fn run_before_deadline<F: Future>(&mut self, future: F) -> Option<F::Output> {
+    pub(super) async fn run_before_deadline<F: Future>(&mut self, future: F) -> Option<F::Output> {
         self.sync();
         if self.remaining.is_zero() {
             return None;
@@ -409,8 +542,9 @@ impl ActionBudget {
 ///
 /// # Errors
 ///
+/// `target_unsupported` immediately on an element of the wrong kind,
 /// `target_not_unique` or `deadline_exceeded` at the deadline,
-/// `invalid_params` for a selector the page does not parse, and the
+/// `selector_invalid` or `invalid_params` for an invalid selector, and the
 /// browser's failures as their codes.
 ///
 /// # Cancel safety
@@ -429,6 +563,9 @@ pub(crate) async fn act(
     clock: &Clock,
 ) -> Result<Acted, CallError> {
     locator::validate(request.locator)?;
+    if let Action::DragTo(ref target) = request.action {
+        locator::validate(LocatorRef::of(target))?;
+    }
     let asked = Asked {
         locator: request.locator,
         form: request.form,
@@ -458,7 +595,7 @@ pub(crate) async fn act(
 /// it lands, fails or its deadline passes between two checks.
 #[expect(
     clippy::too_many_lines,
-    reason = "actionability check-and-act state loop across scroll, armed, focused, and waiting states"
+    reason = "actionability check-and-act state loop across scroll, armed, focused, unsupported, and waiting states"
 )]
 async fn attempt(
     page: &PageDriver,
@@ -482,11 +619,14 @@ async fn attempt(
         request.operation,
         turn_guard,
     );
+    if let Action::DragTo(ref target) = request.action {
+        return drag::run(page, &request, target, turn, &mut budget, clock).await;
+    }
     let mut human_scrolled = false;
     let mut answered_any = false;
-    // A scroll is made by the check that finds its target ready, so the
-    // window is marked before the first check may make it.
-    if matches!(request.action, Action::Scroll) {
+    // Actions whose `check.js` mutates the page directly mark the send window
+    // before the first check can mutate it.
+    if request.action.mutates_in_check() {
         request.sent.mark(request.operation).await?;
     }
     loop {
@@ -504,19 +644,40 @@ async fn attempt(
         if remaining.is_zero() {
             return Err(deadline_error(&request, last, budget.spent()));
         }
-        let target = request
-            .handle
-            .map_or_else(|| Target::Locator(request.locator), Target::Handle);
+        let target = request.handle.map_or_else(
+            || {
+                Target::Locator(
+                    request.locator.selector,
+                    request.locator.by,
+                    request.locator.steps,
+                )
+            },
+            Target::Handle,
+        );
         let human_scroll = request.human_input.is_some()
             && !human_scrolled
-            && !matches!(request.action, Action::Scroll);
+            && !request.force
+            && !request.action.mutates_in_check();
         let slice = remaining.min(SLICE);
+        let extras = CheckExtras {
+            force: request.force,
+            events: request.action.events(),
+            options: match &request.action {
+                Action::SelectOption(options) => Some(options.as_slice()),
+                _ => None,
+            },
+            files: match &request.action {
+                Action::SetInputFiles(files) => Some(files.as_slice()),
+                _ => None,
+            },
+        };
         let argument = check::argument(
             target,
             request.action.kind(),
             slice,
             human_scroll,
             request.test_id_attribute,
+            extras,
         );
         // Let the bounded slice finish so `check.js` returns its last
         // observation; once a check has answered, a shorter grace timer beats
@@ -543,6 +704,16 @@ async fn attempt(
             Err(Unanswered::Failed(error)) => return Err(error),
         };
         match seen {
+            Seen::Unsupported { accepts, found } => {
+                return Err(target_unsupported(request.operation, accepts, found));
+            }
+            Seen::Done => return Ok(Acted::default()),
+            Seen::Selected { values } => {
+                return Ok(Acted {
+                    selected_values: values,
+                    ..Acted::default()
+                });
+            }
             Seen::Scroll {
                 dx,
                 dy,
@@ -574,6 +745,7 @@ async fn attempt(
                 y,
                 width,
                 height,
+                forced,
             } => {
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
@@ -586,14 +758,16 @@ async fn attempt(
                         page,
                         &mut turn,
                         &request,
-                        (target, viewport),
+                        (target, viewport, forced),
                         (clock, step_end),
                     ))
                     .await?
                 {
                     PointerOutcome::Landed(watch) => {
                         drop(turn);
-                        if request.handle.is_none() {
+                        if request.handle.is_none()
+                            && let Some(watch) = watch
+                        {
                             Box::pin(page.settle_gesture(*watch)).await;
                         }
                         return Ok(Acted::default());
@@ -662,6 +836,20 @@ async fn attempt(
     }
 }
 
+/// Builds `target_unsupported` immediately when an action matched an element
+/// of the wrong kind (ADR 0085).
+fn target_unsupported(action: &'static str, accepts: String, found: String) -> CallError {
+    CallError::new(
+        &TARGET_UNSUPPORTED,
+        format!("{action} accepts {accepts}, but matched {found}."),
+        &TargetUnsupportedDetails {
+            action: action.to_owned(),
+            accepts,
+            found,
+        },
+    )
+}
+
 /// Builds the deadline-exceeded error for `request` once its window expires.
 fn deadline_error(request: &Request<'_>, last: Seen, spent: Duration) -> CallError {
     let asked = Asked {
@@ -697,7 +885,8 @@ enum FocusedOutcome {
     Settle(Box<crate::cdp::driver::GestureWatch>),
 }
 
-/// Runs a ready `Fill`, `FillSecret`, or `Press` action on a focused field.
+/// Runs a ready `Fill`, `FillSecret`, `Clear`, `Press`, `PressSequentially`,
+/// or `PressSequentiallySecret` action on a focused field.
 async fn perform_focused(
     page: &PageDriver,
     turn: &mut Turn,
@@ -710,6 +899,7 @@ async fn perform_focused(
         Action::Fill(value) => {
             perform_fill(page, turn, request, value, (set_value, password), timing).await
         }
+        Action::Clear => perform_fill(page, turn, request, "", (set_value, password), timing).await,
         Action::FillSecret(bound) => {
             bound.admit(page, frame_url)?;
             match bound.resolve(frame_url).await? {
@@ -727,23 +917,121 @@ async fn perform_focused(
                 ResolvedSecret::NeedsHumanPause(pending) => Ok(FocusedOutcome::Done(Acted {
                     password_filled: false,
                     needs_human_pause: Some(pending),
+                    selected_values: Vec::new(),
                 })),
             }
         }
-        Action::Press(events) => {
+        Action::Press {
+            keys,
+            events,
+            delay,
+        } => {
             request.sent.mark(request.operation).await?;
             let mut watch = page.watch_gesture();
+            let call = Call::Action {
+                operation: request.operation,
+            };
             Box::pin(watch.during(async {
-                CdpPage::of(page)
-                    .press_keys(events, turn.gesture_call())
-                    .await?;
+                let cdp = CdpPage::of(page);
+                if delay.is_zero() {
+                    cdp.press_keys(events, &call).await?;
+                } else {
+                    cdp.keys_going((Press::Down, keys), turn.devices(), &call)
+                        .await?;
+                    timing.0.sleep(*delay).await;
+                    let mut reversed = keys.clone();
+                    reversed.reverse();
+                    cdp.keys_going((Press::Up, &reversed), turn.devices(), &call)
+                        .await?;
+                }
                 settled(turn).await
             }))
             .await?;
             Ok(FocusedOutcome::Settle(Box::new(watch)))
         }
-        Action::Click | Action::PressAndHold(_) | Action::Scroll => Err(mismatched(&"focused")),
+        Action::PressSequentially { text, delay } => {
+            type_sequentially(page, turn, request, text, *delay, password, timing.0).await
+        }
+        Action::PressSequentiallySecret { bound, delay } => {
+            bound.admit(page, frame_url)?;
+            match bound.resolve(frame_url).await? {
+                ResolvedSecret::Value(value) => {
+                    type_sequentially(
+                        page,
+                        turn,
+                        request,
+                        value.expose_secret(),
+                        *delay,
+                        password,
+                        timing.0,
+                    )
+                    .await
+                }
+                ResolvedSecret::NeedsHumanPause(pending) => Ok(FocusedOutcome::Done(Acted {
+                    password_filled: false,
+                    needs_human_pause: Some(pending),
+                    selected_values: Vec::new(),
+                })),
+            }
+        }
+        _ => Err(mismatched(&"focused")),
     }
+}
+
+/// Types `text` character by character as trusted keyboard input with optional
+/// per-key `delay`.
+async fn type_sequentially(
+    page: &PageDriver,
+    turn: &mut Turn,
+    request: &Request<'_>,
+    text: &str,
+    delay: Duration,
+    password: bool,
+    clock: &Clock,
+) -> Result<FocusedOutcome, CallError> {
+    request.sent.mark(request.operation).await?;
+    let cdp = CdpPage::of(page);
+    let call = Call::Action {
+        operation: request.operation,
+    };
+    if delay.is_zero() {
+        let mut run = Vec::new();
+        for character in text.chars() {
+            if let Some(key) = keys::typed(character) {
+                run.push(key);
+                continue;
+            }
+            if !run.is_empty() {
+                cdp.press_each(&run, turn.devices(), &call).await?;
+                run.clear();
+            }
+            cdp.insert_text(character.encode_utf8(&mut [0; 4]), &call)
+                .await?;
+        }
+        if !run.is_empty() {
+            cdp.press_each(&run, turn.devices(), &call).await?;
+        }
+    } else {
+        for character in text.chars() {
+            if let Some(key) = keys::typed(character) {
+                let single = std::slice::from_ref(&key);
+                cdp.keys_going((Press::Down, single), turn.devices(), &call)
+                    .await?;
+                clock.sleep(delay).await;
+                cdp.keys_going((Press::Up, single), turn.devices(), &call)
+                    .await?;
+            } else {
+                clock.sleep(delay).await;
+                cdp.insert_text(character.encode_utf8(&mut [0; 4]), &call)
+                    .await?;
+            }
+        }
+    }
+    Ok(FocusedOutcome::Done(Acted {
+        password_filled: password,
+        needs_human_pause: None,
+        selected_values: Vec::new(),
+    }))
 }
 
 /// Completes a focused fill; returns `Retry` when setting a picked control's
@@ -764,7 +1052,7 @@ async fn perform_fill(
         return Ok(FocusedOutcome::Retry);
     }
     match &request.human_input {
-        Some(input) if !value.is_empty() => {
+        Some(input) if !value.is_empty() && !request.force => {
             human::fill(page, turn, input, value, timing).await?;
         }
         _ => fill(page, turn, value).await?,
@@ -772,39 +1060,114 @@ async fn perform_fill(
     Ok(FocusedOutcome::Done(Acted {
         password_filled: password,
         needs_human_pause: None,
+        selected_values: Vec::new(),
     }))
 }
 
 /// What a pointer action produced before settling any navigation it started.
 enum PointerOutcome {
-    Landed(Box<crate::cdp::driver::GestureWatch>),
+    Landed(Option<Box<crate::cdp::driver::GestureWatch>>),
     Intercepted(String),
 }
 
-/// Runs a ready pointer action (`Click` or `PressAndHold`) inside a
-/// navigation watch. Returns `Landed(watch)` so the caller drops `turn`
-/// before settling the navigation (ADR 0085), or `Intercepted(observed)` so
-/// the guard retries.
+/// Runs a ready pointer action (`Click`, `Tap`, `Hover`, `Check`, or
+/// `PressAndHold`) inside a navigation watch when it can navigate. Returns
+/// `Landed(watch)` so the caller drops `turn` before settling any navigation
+/// (ADR 0085), or `Intercepted(observed)` so the guard retries.
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches all guarded pointer action variants (Click, Check, Tap, Hover, PressAndHold) inside navigation watch"
+)]
 async fn perform_pointer(
     page: &PageDriver,
     turn: &mut Turn,
     request: &Request<'_>,
-    (target, viewport): (Point, Viewport),
+    (target, viewport, forced): (Point, Viewport, bool),
     timing: (&Clock, tokio::time::Instant),
 ) -> Result<PointerOutcome, CallError> {
+    let call = Call::Action {
+        operation: request.operation,
+    };
     match &request.action {
-        Action::Click => {
+        Action::Click(opts) => {
             request.sent.mark(request.operation).await?;
             let mut watch = page.watch_gesture();
-            let landed = if let Some(input) = &request.human_input {
+            let plain_left =
+                opts.button == MouseButton::Left && opts.click_count == 1 && opts.delay.is_zero();
+            let landed = if plain_left
+                && !forced
+                && let Some(input) = &request.human_input
+            {
                 let clicked = human::click(page, turn, input, (target, viewport), timing);
                 Box::pin(watch.during(clicked)).await?
             } else {
-                let clicked = click(page, turn, (target.x, target.y));
+                let clicked = dispatch_click(
+                    page,
+                    turn,
+                    (target.x, target.y),
+                    *opts,
+                    forced,
+                    timing.0,
+                    &call,
+                );
                 Box::pin(watch.during(clicked)).await?
             };
             Ok(match landed {
-                Landed::Landed => PointerOutcome::Landed(Box::new(watch)),
+                Landed::Landed => PointerOutcome::Landed(Some(Box::new(watch))),
+                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
+            })
+        }
+        Action::Check(_) => {
+            request.sent.mark(request.operation).await?;
+            let mut watch = page.watch_gesture();
+            let clicked = dispatch_click(
+                page,
+                turn,
+                (target.x, target.y),
+                ClickOptions::default(),
+                forced,
+                timing.0,
+                &call,
+            );
+            let landed = Box::pin(watch.during(clicked)).await?;
+            Ok(match landed {
+                Landed::Landed => PointerOutcome::Landed(Some(Box::new(watch))),
+                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
+            })
+        }
+        Action::Tap => {
+            request.sent.mark(request.operation).await?;
+            let mut watch = page.watch_gesture();
+            let tapped = async {
+                CdpPage::of(page)
+                    .touch_tap((target.x, target.y), turn.devices(), &call)
+                    .await?;
+                if forced {
+                    settled(turn).await?;
+                    Ok(Landed::Landed)
+                } else {
+                    landed(turn).await
+                }
+            };
+            let outcome = Box::pin(watch.during(tapped)).await?;
+            Ok(match outcome {
+                Landed::Landed => PointerOutcome::Landed(Some(Box::new(watch))),
+                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
+            })
+        }
+        Action::Hover => {
+            request.sent.mark(request.operation).await?;
+            CdpPage::of(page)
+                .mouse_move(((target.x, target.y), 1), turn.devices(), &call)
+                .await?;
+            let outcome = if forced {
+                settled(turn).await?;
+                Landed::Landed
+            } else {
+                landed(turn).await?
+            };
+            Ok(match outcome {
+                Landed::Landed => PointerOutcome::Landed(None),
                 Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
             })
         }
@@ -820,13 +1183,53 @@ async fn perform_pointer(
             );
             let landed = Box::pin(watch.during(action)).await?;
             Ok(match landed {
-                Landed::Landed => PointerOutcome::Landed(Box::new(watch)),
+                Landed::Landed => PointerOutcome::Landed(Some(Box::new(watch))),
                 Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
             })
         }
-        Action::Fill(_) | Action::FillSecret(_) | Action::Press(_) | Action::Scroll => {
-            Err(mismatched(&"armed"))
+        _ => Err(mismatched(&"armed")),
+    }
+}
+
+/// Dispatches a pointer click with `opts` at `(x, y)` and reads where it
+/// landed (or settles without disarming when `forced`).
+async fn dispatch_click(
+    page: &PageDriver,
+    turn: &mut Turn,
+    (x, y): (f64, f64),
+    opts: ClickOptions,
+    forced: bool,
+    clock: &Clock,
+    call: &Call,
+) -> Result<Landed, CallError> {
+    let cdp = CdpPage::of(page);
+    if opts.button == MouseButton::Left && opts.click_count == 1 && opts.delay.is_zero() {
+        cdp.pointer_click(x, y, call).await?;
+    } else if opts.delay.is_zero() {
+        cdp.mouse_click(
+            ((x, y), opts.button, opts.click_count),
+            turn.devices(),
+            call,
+        )
+        .await?;
+    } else {
+        cdp.mouse_move(((x, y), 1), turn.devices(), call).await?;
+        for count in 1..=opts.click_count {
+            if count > 1 {
+                clock.sleep(opts.delay).await;
+            }
+            cdp.mouse_button((Press::Down, opts.button, count), turn.devices(), call)
+                .await?;
+            clock.sleep(opts.delay).await;
+            cdp.mouse_button((Press::Up, opts.button, count), turn.devices(), call)
+                .await?;
         }
+    }
+    if forced {
+        settled(turn).await?;
+        Ok(Landed::Landed)
+    } else {
+        landed(turn).await
     }
 }
 
@@ -872,6 +1275,7 @@ pub(crate) async fn check_element(
         slice,
         false,
         goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+        CheckExtras::default(),
     );
     page.work().count(Row::ActionScriptSends);
     let Ok(value) = page
@@ -917,18 +1321,6 @@ async fn settled(turn: &mut Turn) -> Result<(), CallError> {
         Ok(_) | Err(Unanswered::WorldGone) => Ok(()),
         Err(Unanswered::Failed(error)) => Err(error),
     }
-}
-
-/// Clicks at the point `(x, y)`, then reads where the click landed.
-async fn click(
-    page: &PageDriver,
-    turn: &mut Turn,
-    (x, y): (f64, f64),
-) -> Result<Landed, CallError> {
-    CdpPage::of(page)
-        .pointer_click(x, y, turn.gesture_call())
-        .await?;
-    landed(turn).await
 }
 
 /// Where the gesture just sent landed; a document gone with it means it
@@ -1057,6 +1449,10 @@ pub(crate) struct Wait<'a> {
 /// # Cancel safety
 ///
 /// Dropping the future leaves nothing behind in the page.
+#[expect(
+    clippy::too_many_lines,
+    reason = "polling wait loop handling deadline expiry, gone documents, and every Seen variant"
+)]
 pub(crate) async fn wait(
     page: &PageDriver,
     wait: Wait<'_>,
@@ -1099,7 +1495,7 @@ pub(crate) async fn wait(
             return Err(at_deadline(asked, last, window.duration));
         }
         let argument = check::wait_argument(
-            wait.locator,
+            (wait.locator.selector, wait.locator.by, wait.locator.steps),
             step.as_str(),
             bounds,
             slice,
@@ -1155,6 +1551,9 @@ pub(crate) async fn wait(
             | Seen::Scroll { .. }
             | Seen::Focused { .. }
             | Seen::Scrolled
+            | Seen::Done
+            | Seen::Selected { .. }
+            | Seen::Unsupported { .. }
             | Seen::Answer { .. } => {
                 return Err(mismatched(&value));
             }
@@ -1212,7 +1611,7 @@ pub(crate) async fn ask(
 ) -> Result<bool, CallError> {
     locator::validate(locator)?;
     let argument = check::wait_argument(
-        locator,
+        (locator.selector, locator.by, locator.steps),
         question.action_name(),
         (None, None),
         Duration::ZERO,
@@ -1273,10 +1672,10 @@ const RECHECK: Duration = Duration::from_millis(20);
 /// What a call at its deadline asked: its locator, the Client's form and the
 /// setting whose time passed. The call's handler heads the error with its
 /// operation.
-struct Asked<'a> {
-    locator: LocatorRef<'a>,
-    form: Form,
-    limit: SettingLimit,
+pub(super) struct Asked<'a> {
+    pub(super) locator: LocatorRef<'a>,
+    pub(super) form: Form,
+    pub(super) limit: SettingLimit,
 }
 
 /// The error of an action or a locator wait whose deadline passed with
@@ -1295,6 +1694,9 @@ fn at_deadline(asked: Asked<'_>, last: Seen, elapsed: Duration) -> CallError {
         | Seen::Scroll { .. }
         | Seen::Focused { .. }
         | Seen::Scrolled
+        | Seen::Done
+        | Seen::Selected { .. }
+        | Seen::Unsupported { .. }
         | Seen::Ready { .. }
         | Seen::Answer { .. }
         | Seen::Invalid { .. } => (

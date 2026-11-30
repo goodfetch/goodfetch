@@ -79,7 +79,7 @@ mod release;
 mod runs;
 mod shards;
 mod steps;
-mod t3;
+pub(crate) mod t3;
 mod verdict;
 
 use std::collections::{BTreeMap, BTreeSet};

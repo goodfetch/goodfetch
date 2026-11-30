@@ -184,7 +184,7 @@ fn default_base_seed() -> u64 {
     clippy::too_many_arguments,
     reason = "single-iteration runner inputs are distinct values from run()"
 )]
-fn run_once(
+pub(crate) fn run_once(
     runner: Runner,
     test: &TestId,
     root: &Path,

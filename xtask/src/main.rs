@@ -20,6 +20,7 @@ mod api_baseline;
 mod api_check;
 mod artifacts;
 mod base_console;
+mod bisect;
 mod browser_releases;
 mod budgets;
 mod ceiling;
@@ -527,6 +528,12 @@ enum Command {
     /// read units of the folders given, none read in the last `--keep-hours`,
     /// only while their file systems have less free space than that line.
     SweepTarget(sweep_target::Arguments),
+    /// Automated `T3` red-run triage (`just t3-triage <runner> <test-id>`;
+    /// ADR 0064 & ADR 0135, `#4217`): 5x isolated flake filter followed by
+    /// single-test `git bisect --first-parent` for deterministic regressions.
+    T3Triage(bisect::T3TriageArguments),
+    /// Automatically triages failing test cases from `T3` JUnit XML outputs.
+    TriageFromJunit(bisect::TriageFromJunitArguments),
     /// The Performance targets report (ADR 0134): each target's figure on
     /// this machine, met or missed, never published and gating nothing.
     Targets {
@@ -912,6 +919,8 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         }
         Command::Stress { command } => stress::run(command, environment),
         Command::SweepTarget(arguments) => sweep_target::run(&arguments, environment),
+        Command::T3Triage(arguments) => bisect::run(&arguments, environment),
+        Command::TriageFromJunit(arguments) => bisect::run_from_junit(&arguments, environment),
         Command::Targets { command } => targets::run(command, environment),
         Command::Telemetry => Ok(check::report(&telemetry::check(root)?)),
         Command::TestSlice(arguments) => test_slice::run(&arguments, environment),

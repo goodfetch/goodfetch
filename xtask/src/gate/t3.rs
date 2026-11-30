@@ -113,13 +113,13 @@ impl DebtReport {
 
 /// Validated preflight plan for a `T3` run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct T3PreflightPlan {
-    pub(crate) mode: T3Mode,
-    pub(crate) fail_fast: bool,
-    pub(crate) free_disk_gb: u64,
-    pub(crate) min_free_gb: u64,
-    pub(crate) budget: ResourceBudget,
-    pub(crate) phases: Vec<&'static str>,
+pub(super) struct T3PreflightPlan {
+    pub(super) mode: T3Mode,
+    pub(super) fail_fast: bool,
+    pub(super) free_disk_gb: u64,
+    pub(super) min_free_gb: u64,
+    pub(super) budget: ResourceBudget,
+    pub(super) phases: Vec<&'static str>,
 }
 
 impl T3PreflightPlan {
@@ -320,7 +320,7 @@ pub(crate) fn record_green(
 
 /// Validates `T3` preflight invariants (`>= min_free_gb` free disk and unheld
 /// `quiet share` lock) and computes the mode's execution plan.
-pub(crate) fn check_preflight(
+pub(super) fn check_preflight(
     mode: T3Mode,
     available_free_gb: u64,
     min_free_gb: u64,

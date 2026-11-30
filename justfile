@@ -1227,6 +1227,23 @@ flake-check runner test_id *args:
       --cargo-profile "{{ test_profile }}" \
       "$@"
 
+# Automated `T3` red-run triage (ADR 0064 & ADR 0135, spec #4188 / #4217):
+# runs 5 isolated replays of only `<test_id>`; if flaky, files/updates a
+# `flaky-test` issue for same-day `quarantine.toml` and skips bisect; if
+# deterministic, runs single-test `git bisect --first-parent` from the last
+# green `T3` commit to `HEAD` and emits a structured culprit report.
+[positional-arguments]
+t3-triage runner test_id *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runner=$1
+    test_id=$2
+    shift 2
+    exec cargo run --quiet --bin xtask -- t3-triage \
+      --runner "$runner" \
+      --test "$test_id" \
+      "$@"
+
 # Produces (or appends with `--write`) a validated `quarantine.toml` entry
 # linked to an open `flaky-test` issue using captured flake evidence (#4204).
 [positional-arguments]

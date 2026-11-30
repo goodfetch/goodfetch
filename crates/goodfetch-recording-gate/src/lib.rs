@@ -15,7 +15,8 @@ use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
 use goodfetch_engine::sync::{Mutex, MutexGuard};
 use goodfetch_page::page_value::{
     Admission, DocumentJudgment, DocumentResponse, HandlerPages, Kept, Navigation, NavigationGate,
-    ObservedResponse, Observer, PageValue, Permit, Refusal, ResponseObserver, Sending,
+    ObservedOrigin, ObservedResponse, Observer, PageValue, Permit, Refusal, ResponseObserver,
+    Sending,
 };
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::page::{PageId, SessionId, SitePreference};
@@ -319,6 +320,9 @@ impl ResponseObserver for RecordingGate {
     }
 
     fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
+        if response.origin == ObservedOrigin::PageRequest {
+            return;
+        }
         lock(&self.shared.records).observed.push(Observed {
             page_id: response.page_id.clone(),
             url: response.url.to_owned(),

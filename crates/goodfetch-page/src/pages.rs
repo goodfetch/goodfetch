@@ -1554,6 +1554,7 @@ impl BrowserPages for Opener {
                 limits,
                 read: browser_fetch::BodyRead::Whole,
                 placeholders: None,
+                observe: None,
             };
             // A cancelled fetch closes the engine's page as it drops.
             let mut engine_page = self
@@ -2269,6 +2270,7 @@ impl Pages {
             limits,
             read: browser_fetch::BodyRead::Whole,
             placeholders: placeholders.as_ref(),
+            observe: Some(&events),
         };
         page.sending(PAGE_REQUEST.name).await?;
         if context.surface().acts_for_model() {
@@ -2304,11 +2306,10 @@ impl Pages {
         ) {
             reader.read(steps, &fetched.response.url);
         }
-        let (observed_body, observed_truncated, kept) =
+        let kept =
             match fetched.body {
                 browser_fetch::Body::Whole(bytes) => {
-                    let shared = bytes::Bytes::from(bytes);
-                    let handle = page.run.files.store_body(shared.clone()).await.map_err(
+                    let handle = page.run.files.store_body(bytes.into()).await.map_err(
                         |error| {
                             CallError::protocol(
                                 ProtocolFailure::InternalError,
@@ -2318,60 +2319,17 @@ impl Pages {
                             )
                         },
                     )?;
-                    (Some(shared), false, Requested::Whole(handle))
+                    Requested::Whole(handle)
                 }
-                browser_fetch::Body::Cut { received, expected } => (
-                    None,
-                    true,
-                    Requested::Cut {
-                        url: fetched.response.url.clone(),
-                        received,
-                        expected,
-                    },
-                ),
+                browser_fetch::Body::Cut { received, expected } => Requested::Cut {
+                    url: fetched.response.url.clone(),
+                    received,
+                    expected,
+                },
             };
-        Self::observe_page_request(
-            &events,
-            &params,
-            &fetched.response,
-            observed_body,
-            observed_truncated,
-        )
-        .await;
         events.keep_requested(fetched.response.request_id.clone(), kept);
         self.sessions.persist_page_state(&page).await;
         Ok(fetched.response)
-    }
-
-    /// Hands a `page.request` response to the page's response observer when one
-    /// is attached.
-    async fn observe_page_request(
-        events: &PageEvents,
-        params: &PageRequestParams,
-        response: &PageResponse,
-        body: Option<bytes::Bytes>,
-        truncated: bool,
-    ) {
-        let req_headers: Vec<(String, String)> = params
-            .headers
-            .as_ref()
-            .map(|h| h.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default();
-        let req_body = params
-            .post_data
-            .as_deref()
-            .and_then(|encoded| data_encoding::BASE64.decode(encoded.as_bytes()).ok())
-            .unwrap_or_default();
-        events
-            .observe_direct(
-                params.method.as_deref().unwrap_or("GET"),
-                req_headers,
-                req_body,
-                response.clone(),
-                body,
-                truncated,
-            )
-            .await;
     }
 
     /// The Secret placeholders `params` carries, bound through `page`'s

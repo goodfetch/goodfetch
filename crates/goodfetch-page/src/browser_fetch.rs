@@ -72,6 +72,7 @@ use crate::cdp::{
 };
 use crate::errors::{gate_refused, network_error};
 use crate::interception::{EngineRequest, EngineRequests, Overrides, authentication};
+use crate::page_events::PageEvents;
 use crate::page_value::{Navigation, NavigationKind, Permit};
 use crate::paused_body::{declared_within_limits, streamed};
 use crate::placeholders::Placeholders;
@@ -158,6 +159,10 @@ pub(crate) struct Request<'a> {
     /// The Secret placeholders its header values and JSON body hold, whose
     /// values step 7 adds at each hop (ADR 0092).
     pub(crate) placeholders: Option<&'a Placeholders>,
+    /// The calling page's event observer, set by `page.request` so each hop
+    /// (3xx redirects and the final response, live or cut) is observed with
+    /// its own method, URL, headers and body (ADRs 0105 and 0122).
+    pub(crate) observe: Option<&'a PageEvents>,
 }
 
 /// How a request's body is read, once its response arrived.
@@ -674,30 +679,29 @@ impl<'a> Load<'a> {
                     self.from_the_network,
                     encoded,
                 );
-                self.record_hop(response.status, raw_headers, &bytes, is_cut)
-                    .await;
                 if is_cut {
+                    self.record_hop(&response, raw_headers, &bytes, true).await;
                     return Some(Ok(FollowOutcome::Ready(cut(response, &bytes))));
                 }
-                Some(
-                    within_limits(&self.request.limits, &response, &bytes, encoded).map(|()| {
-                        FollowOutcome::Ready(Fetched {
-                            response,
-                            body: Body::Whole(bytes),
-                        })
-                    }),
-                )
+                if let Err(exceeded) =
+                    within_limits(&self.request.limits, &response, &bytes, encoded)
+                {
+                    return Some(Err(exceeded));
+                }
+                self.record_hop(&response, raw_headers, &bytes, false).await;
+                Some(Ok(FollowOutcome::Ready(Fetched {
+                    response,
+                    body: Body::Whole(bytes),
+                })))
             }
             HopEvent::LoadingFailed(failed) if self.ours(failed.network_id()) => {
                 let raw_headers = std::mem::take(&mut self.recording_headers);
                 let error = failed.error();
-                if let Some((response, bytes)) = self.answered.as_ref()
-                    && cut_after_sent_on(&error)
+                if cut_after_sent_on(&error)
+                    && let Some((response, bytes)) = self.answered.take()
                 {
-                    let status = response.status;
-                    let bytes_copy = bytes.clone();
-                    self.record_hop(status, raw_headers, &bytes_copy, true)
-                        .await;
+                    self.record_hop(&response, raw_headers, &bytes, true).await;
+                    return Some(Ok(FollowOutcome::Ready(cut(response, &bytes))));
                 }
                 Some(self.failed(&error).map(FollowOutcome::Ready))
             }
@@ -885,6 +889,11 @@ impl<'a> Load<'a> {
                 }
                 Source::RecordedCut(served) => {
                     let response = self.recorded_response(current_url.as_str(), &served.head);
+                    if let Some(events) = self.request.observe {
+                        events
+                            .observe_direct(&method, headers, body, response.clone(), None, true)
+                            .await;
+                    }
                     self.fail(paused.id(), AbortReason::Aborted).await;
                     return Ok(cut(response, &served.body));
                 }
@@ -893,25 +902,18 @@ impl<'a> Load<'a> {
                     recorded_at,
                 } => {
                     let response = self.recorded_response(current_url.as_str(), &served.head);
-                    if let Some(trace) = self.sender.trace().filter(|t| t.logs_provenance()) {
-                        let mut origin = serde_json::json!({ "kind": "response_recording" });
-                        if let Some(at) = recorded_at
-                            && let Ok(ts) = goodfetch_protocol::point_in_time::to_rfc3339(at)
-                        {
-                            origin["recorded_at"] = serde_json::json!(ts);
-                        }
-                        crate::trace::provenance(
-                            trace,
-                            serde_json::json!({
-                                "action": "response_recording",
-                                "method": &method,
-                                "url": current_url.as_str(),
-                                "status": served.head.status,
-                                "origin": origin,
-                            }),
-                        )
-                        .await;
-                    }
+                    self.log_replay_provenance(
+                        &method,
+                        current_url.as_str(),
+                        served.head.status,
+                        recorded_at,
+                    )
+                    .await;
+                    let hop_request = self
+                        .request
+                        .observe
+                        .is_some_and(PageEvents::has_observer)
+                        .then_some(cache_request);
                     if let Some(next_url) = self
                         .replay_redirect(
                             paused.id(),
@@ -921,6 +923,13 @@ impl<'a> Load<'a> {
                         )
                         .await?
                     {
+                        self.observe_replayed_hop(
+                            hop_request,
+                            &response,
+                            Some(Bytes::new()),
+                            false,
+                        )
+                        .await;
                         match next_url {
                             ReplayStep::Redirect(url) => {
                                 current_url = url;
@@ -930,6 +939,19 @@ impl<'a> Load<'a> {
                         }
                     }
                     let fetched = self.decode_recorded(response, &served.head, &served.body);
+                    if let Ok(fetched) = &fetched {
+                        let (obs_body, truncated) = match &fetched.body {
+                            Body::Whole(bytes) => (Some(Bytes::copy_from_slice(bytes)), false),
+                            Body::Cut { .. } => (None, true),
+                        };
+                        self.observe_replayed_hop(
+                            hop_request,
+                            &fetched.response,
+                            obs_body,
+                            truncated,
+                        )
+                        .await;
+                    }
                     self.fail(paused.id(), AbortReason::Aborted).await;
                     return fetched;
                 }
@@ -938,6 +960,57 @@ impl<'a> Load<'a> {
                     return Err(network_error(current_url.as_str(), "net::ERR_FAILED"));
                 }
             }
+        }
+    }
+
+    async fn log_replay_provenance(
+        &self,
+        method: &str,
+        url: &str,
+        status: u16,
+        recorded_at: Option<std::time::SystemTime>,
+    ) {
+        if let Some(trace) = self.sender.trace().filter(|t| t.logs_provenance()) {
+            let mut origin = serde_json::json!({ "kind": "response_recording" });
+            if let Some(at) = recorded_at
+                && let Ok(ts) = goodfetch_protocol::point_in_time::to_rfc3339(at)
+            {
+                origin["recorded_at"] = serde_json::json!(ts);
+            }
+            crate::trace::provenance(
+                trace,
+                serde_json::json!({
+                    "action": "response_recording",
+                    "method": method,
+                    "url": url,
+                    "status": status,
+                    "origin": origin,
+                }),
+            )
+            .await;
+        }
+    }
+
+    /// Hands a replayed `page.request` hop to the calling page's response
+    /// observer when one is attached.
+    async fn observe_replayed_hop(
+        &self,
+        hop_request: Option<CacheRequest>,
+        response: &PageResponse,
+        body: Option<Bytes>,
+        truncated: bool,
+    ) {
+        if let (Some(events), Some(request)) = (self.request.observe, hop_request) {
+            events
+                .observe_direct(
+                    &request.method,
+                    request.headers.clone(),
+                    request.body().to_vec(),
+                    response.clone(),
+                    body,
+                    truncated,
+                )
+                .await;
         }
     }
 
@@ -1123,8 +1196,7 @@ impl<'a> Load<'a> {
         let raw_headers = paused.response_header_list();
         let redirect = redirects(response.status) && response.headers.contains_key("location");
         if redirect {
-            self.record_hop(response.status, raw_headers, &[], false)
-                .await;
+            self.record_hop(&response, raw_headers, &[], false).await;
             let followed = u32::try_from(self.chain.len().saturating_sub(1)).unwrap_or(u32::MAX);
             if self.request.max_redirects == 0 {
                 self.fail(paused.id(), AbortReason::Aborted).await;
@@ -1173,7 +1245,7 @@ impl<'a> Load<'a> {
             let fetched = match read {
                 Ok(bytes) => {
                     let is_cut = short_of_its_length(self.request.method, &response, bytes.len());
-                    self.record_hop(response.status, raw_headers, &bytes, is_cut)
+                    self.record_hop(&response, raw_headers, &bytes, is_cut)
                         .await;
                     Ok(FollowOutcome::Ready(self.streamed_fetched(response, bytes)))
                 }
@@ -1271,14 +1343,22 @@ impl<'a> Load<'a> {
         }
     }
 
-    /// Captures the outgoing request for `mode: "record"` before it is sent on.
+    /// Whether outgoing hop requests should be captured for recording or the
+    /// calling page's response observer.
+    fn should_capture_hop(&self) -> bool {
+        self.sender.caching().is_some_and(|c| c.recording())
+            || self.request.observe.is_some_and(PageEvents::has_observer)
+    }
+
+    /// Captures the outgoing request for `mode: "record"` or `page.request`
+    /// observation before it is sent on.
     fn capture_outgoing_request(
         &mut self,
         paused: &PausedRequest,
         navigation: &Navigation,
         command: &ContinueRequest,
     ) {
-        if self.sender.caching().is_some_and(|c| c.recording())
+        if self.should_capture_hop()
             && let Ok(parsed_url) = url::Url::parse(&navigation.url)
         {
             let headers = replay_headers(paused, command);
@@ -1292,18 +1372,36 @@ impl<'a> Load<'a> {
         }
     }
 
-    /// Records one completed or cut hop when the Run runs in `mode: "record"`.
+    /// Records one completed or cut hop when the Run runs in `mode: "record"`
+    /// and/or hands it to the calling page's response observer (`page.request`).
     async fn record_hop(
         &mut self,
-        status: u16,
+        response: &PageResponse,
         headers: Vec<(String, String)>,
         body: &[u8],
         truncated: bool,
     ) {
+        let Some(request) = self.recording_request.take() else {
+            return;
+        };
+        if let Some(events) = self.request.observe {
+            let observed_body = (!truncated).then(|| Bytes::copy_from_slice(body));
+            events
+                .observe_direct(
+                    &request.method,
+                    request.headers.clone(),
+                    request.body().to_vec(),
+                    response.clone(),
+                    observed_body,
+                    truncated,
+                )
+                .await;
+        }
+        let mut req = Some(request);
         record_hop(
             self.sender.caching(),
-            &mut self.recording_request,
-            status,
+            &mut req,
+            response.status,
             headers,
             body,
             truncated,

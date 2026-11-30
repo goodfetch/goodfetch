@@ -544,6 +544,23 @@ impl StartCrawl {
 
     /// Replays or records a Response recording for this crawl Run, as
     /// [`crate::StartCrawl::recording`] does (ADR 0105).
+    ///
+    /// ```no_run
+    /// # fn replay(foxhound: &goodfetch_foxhound::blocking::Foxhound, crawl: &goodfetch_foxhound::blocking::Crawl) -> Result<(), goodfetch_foxhound::Error> {
+    /// use goodfetch_foxhound::{Recording, RecordingMode, Seed};
+    ///
+    /// let recording = Recording {
+    ///     mode: RecordingMode::Replay,
+    ///     path: "site.warc".to_owned(),
+    /// };
+    /// let run = foxhound
+    ///     .start_crawl(crawl, [Seed::named("https://example.com/", "page")])
+    ///     .recording(recording)
+    ///     .send()?;
+    /// # let _ = run;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn recording(self, recording: Recording) -> Self {
         Self {
             start: self.start.recording(recording),

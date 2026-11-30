@@ -639,6 +639,7 @@ impl Pages {
             limits,
             read: browser_fetch::BodyRead::Whole,
             placeholders: None,
+            observe: None,
         };
         let mut engine_page = self
             .sessions

@@ -137,7 +137,7 @@ use crate::cdp::{
 };
 use crate::errors::events_lost;
 use crate::page_children::{Child, ChildKind, OnChild};
-use crate::page_value::{Kept, ObservedResponse, Observer};
+use crate::page_value::{Kept, ObservedOrigin, ObservedResponse, Observer};
 use crate::url_pattern::UrlPattern;
 
 /// The refusals the interception made, by the browser's ID of the request,
@@ -364,16 +364,60 @@ struct Shared {
     observing: Option<Observing>,
 }
 
+/// Shared observer sender and count of live event-reader tasks (`read` plus
+/// active `read_frame` tasks) keeping the observer channel open.
+struct ObserverSenders {
+    sender: Option<mpsc::Sender<ObserveJob>>,
+    active_readers: usize,
+}
+
 /// Bounded hand-off from the page's event readers to its single observer task:
 /// caps both queued jobs ([`OBSERVER_LIMIT`]) and total staged wire bytes held
 /// in flight (`staged_budget`, bounded by `staged_limit`).
 struct Observing {
     kept: Kept,
-    sender: Mutex<Option<mpsc::Sender<ObserveJob>>>,
+    senders: Mutex<ObserverSenders>,
     staged_budget: Arc<Semaphore>,
     staged_limit: usize,
     draining: watch::Sender<bool>,
     drained: watch::Sender<bool>,
+}
+
+/// Keeps `observing.senders.sender` open while its owning event reader
+/// (`read` or `read_frame`) is active; dropping the last reader closes the
+/// observer channel so `run_observer` drains and signals `drained` (ADR 0148).
+struct ObserverReaderGuard(Option<Arc<Shared>>);
+
+impl ObserverReaderGuard {
+    fn acquire(shared: &Arc<Shared>) -> Self {
+        let Some(observing) = &shared.observing else {
+            return Self(None);
+        };
+        let mut senders = lock(&observing.senders);
+        if senders.sender.is_none() {
+            return Self(None);
+        }
+        senders.active_readers += 1;
+        Self(Some(Arc::clone(shared)))
+    }
+}
+
+impl Drop for ObserverReaderGuard {
+    fn drop(&mut self) {
+        let Some(shared) = self.0.take() else {
+            return;
+        };
+        let Some(observing) = &shared.observing else {
+            return;
+        };
+        let Some(mut senders) = observing.senders.lock_on_drop() else {
+            return;
+        };
+        senders.active_readers = senders.active_readers.saturating_sub(1);
+        if senders.active_readers == 0 {
+            senders.sender.take();
+        }
+    }
 }
 
 /// One matching response queued for the page's single observer reader task.
@@ -381,7 +425,7 @@ struct ObserveJob {
     method: String,
     request_headers: Vec<(String, String)>,
     request_body: Vec<u8>,
-    is_main_document: bool,
+    origin: ObservedOrigin,
     response: PageResponse,
     received: Option<u64>,
     staged: Option<StagedBody>,
@@ -758,7 +802,13 @@ impl PageEvents {
                 (
                     Some(Observing {
                         kept,
-                        sender: Mutex::owned(Some(tx), state_owner.clone()),
+                        senders: Mutex::owned(
+                            ObserverSenders {
+                                sender: Some(tx),
+                                active_readers: 0,
+                            },
+                            state_owner.clone(),
+                        ),
                         staged_budget: Arc::new(Semaphore::new(observer_staged_limit)),
                         staged_limit: observer_staged_limit,
                         draining: watch::Sender::new(false),
@@ -801,7 +851,8 @@ impl PageEvents {
         if let Some((observer, byte_cap, rx)) = observer_task {
             shared.spawn(run_observer(Arc::clone(&shared), observer, byte_cap, rx));
         }
-        shared.spawn(read(followed, Arc::clone(&shared)));
+        let reader_guard = ObserverReaderGuard::acquire(&shared);
+        shared.spawn(read(followed, Arc::clone(&shared), reader_guard));
         shared.spawn(document::watch_idle(Arc::clone(&shared)));
         Self { shared }
     }
@@ -839,7 +890,14 @@ impl PageEvents {
                         {
                             tracing::debug!(%failure, "an out-of-process frame went before its console was read");
                         }
-                        shared.spawn(read_frame(events, gone, session, Arc::clone(&shared)));
+                        let reader_guard = ObserverReaderGuard::acquire(&shared);
+                        shared.spawn(read_frame(
+                            events,
+                            gone,
+                            session,
+                            Arc::clone(&shared),
+                            reader_guard,
+                        ));
                     }
                     Err(failure) => {
                         tracing::debug!(%failure, ?kind, "a page child went before its network was read");
@@ -1031,9 +1089,16 @@ impl PageEvents {
         }
     }
 
-    /// Hands a directly fetched response (such as `page.request`) to the
-    /// page's single response observer task when the observer matches its URL,
-    /// reusing the already-fetched bytes with zero extra body reads.
+    /// Whether a response observer is attached to this page.
+    pub(crate) fn has_observer(&self) -> bool {
+        self.shared.observing.is_some()
+    }
+
+    /// Hands one hop of a directly fetched `page.request` to the page's single
+    /// response observer task when the observer matches its URL, reusing the
+    /// already-fetched bytes with zero extra body reads and marking
+    /// [`ObservedResponse::from_page_request`] so page-traffic observers ignore
+    /// it.
     pub(crate) async fn observe_direct(
         &self,
         method: &str,
@@ -1065,7 +1130,7 @@ impl PageEvents {
             method: method.to_owned(),
             request_headers,
             request_body,
-            is_main_document: false,
+            origin: ObservedOrigin::PageRequest,
             response,
             received,
             staged,
@@ -1391,7 +1456,11 @@ fn observe_job(
         method: request.method.clone(),
         request_headers,
         request_body,
-        is_main_document,
+        origin: if is_main_document {
+            ObservedOrigin::MainDocument
+        } else {
+            ObservedOrigin::Subresource
+        },
         response: response.clone(),
         received,
         staged,
@@ -1421,7 +1490,7 @@ async fn enqueue_observer(shared: &Arc<Shared>, mut job: ObserveJob) {
     let Some(observing) = &shared.observing else {
         return;
     };
-    let Some(tx) = lock(&observing.sender).clone() else {
+    let Some(tx) = lock(&observing.senders).sender.clone() else {
         return;
     };
     let mut closed = shared.closed.subscribe();
@@ -1464,7 +1533,7 @@ async fn run_observer(
         method,
         request_headers,
         request_body,
-        is_main_document,
+        origin,
         response,
         received,
         staged,
@@ -1504,7 +1573,7 @@ async fn run_observer(
             method: &method,
             request_headers: &request_headers,
             request_body: &request_body,
-            is_main_document,
+            origin,
             body_length: body.as_ref().map_or(0, Bytes::len),
             status: response.status,
             status_text: &response.status_text,
@@ -1643,7 +1712,11 @@ fn millis_since_epoch(wall: SystemTime) -> f64 {
 /// lost events, its reader's having fallen behind: its waiters, body reads
 /// and listeners raise `page_events_lost`, as the page's close, which the
 /// Run trace records, makes every call on it do.
-async fn read(mut followed: FollowedEvents, shared: Arc<Shared>) {
+async fn read(
+    mut followed: FollowedEvents,
+    shared: Arc<Shared>,
+    reader_guard: ObserverReaderGuard,
+) {
     enum ReadNext {
         Closed,
         Draining,
@@ -1672,8 +1745,9 @@ async fn read(mut followed: FollowedEvents, shared: Arc<Shared>) {
         match next {
             ReadNext::Closed => break,
             ReadNext::Draining => {
-                // Drain already-buffered CDP events before closing the observer
-                // channel so trailing responses are not dropped on page close.
+                // Drain already-buffered CDP events before releasing this
+                // reader's observer guard so trailing responses are not dropped
+                // on page close.
                 while let Some(Some(event)) = followed.next().now_or_never() {
                     take_in(&shared, event, None).await;
                 }
@@ -1682,9 +1756,7 @@ async fn read(mut followed: FollowedEvents, shared: Arc<Shared>) {
             ReadNext::Event(event) => take_in(&shared, *event, None).await,
         }
     }
-    if let Some(observing) = &shared.observing {
-        lock(&observing.sender).take();
-    }
+    drop(reader_guard);
     let lost = followed.fell_behind() && !*closed.borrow();
     if lost {
         tracing::warn!(
@@ -1701,20 +1773,58 @@ async fn read(mut followed: FollowedEvents, shared: Arc<Shared>) {
 
 /// Reads the network events (and, for out-of-process frames, console and
 /// uncaught exceptions) of one of the page's out-of-process frames or
-/// dedicated workers, on its `session`, until its target goes (`gone`), as
-/// the page's own: a document request the page started and the frame finished
-/// ends there.
+/// dedicated workers, on its `session`, until its target goes (`gone`), the
+/// page closes, or `drain_observer` drains it, as the page's own: a document
+/// request the page started and the frame finished ends there.
 async fn read_frame(
     mut followed: FollowedEvents,
     gone: CancellationToken,
     session: TargetSession,
     shared: Arc<Shared>,
+    reader_guard: ObserverReaderGuard,
 ) {
-    while let Some(event) = gone.run_until_cancelled(followed.next()).await.flatten() {
-        let _ = gone
-            .run_until_cancelled(take_in(&shared, event, Some(&session)))
-            .await;
+    enum FrameNext {
+        Gone,
+        Draining,
+        Event(Box<FollowedEvent>),
     }
+
+    let mut closed = shared.closed.subscribe();
+    let mut draining = shared.observing.as_ref().map(|o| o.draining.subscribe());
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = gone.cancelled() => FrameNext::Gone,
+            _ = closed.wait_for(|closed| *closed) => FrameNext::Gone,
+            () = async {
+                match &mut draining {
+                    Some(rx) => {
+                        let _ = rx.wait_for(|draining| *draining).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => FrameNext::Draining,
+            event = followed.next() => match event {
+                Some(event) => FrameNext::Event(Box::new(event)),
+                None => FrameNext::Gone,
+            },
+        };
+        match next {
+            FrameNext::Gone => break,
+            FrameNext::Draining => {
+                while let Some(Some(event)) = followed.next().now_or_never() {
+                    take_in(&shared, event, Some(&session)).await;
+                }
+                break;
+            }
+            FrameNext::Event(event) => {
+                let _ = gone
+                    .run_until_cancelled(take_in(&shared, *event, Some(&session)))
+                    .await;
+            }
+        }
+    }
+    drop(reader_guard);
     lock(&shared.state)
         .frames
         .retain(|(frame, _)| *frame != session);
@@ -1832,13 +1942,19 @@ async fn take_in(shared: &Arc<Shared>, event: FollowedEvent, session: Option<&Ta
     // A failed request's refusal and its relay's error are taken before the
     // page's state, so its lock never holds another.
     let how = failure_of(shared, &failed);
-    let mut guard = lock(&shared.state);
-    let state = &mut *guard;
-    state.staged.remove(failed.network_id());
-    failed_request(shared, state, &failed, how);
-    ended(shared, state, failed.network_id());
-    document::ended(shared, state, failed.network_id());
-    shared.changed.notify_waiters();
+    let job = {
+        let mut guard = lock(&shared.state);
+        let state = &mut *guard;
+        state.staged.remove(failed.network_id());
+        let job = failed_request(shared, state, &failed, how);
+        ended(shared, state, failed.network_id());
+        document::ended(shared, state, failed.network_id());
+        shared.changed.notify_waiters();
+        job
+    };
+    if let Some(job) = job {
+        enqueue_observer(shared, job).await;
+    }
 }
 
 /// Takes in an event other than a request's failure, under the page's
@@ -2163,19 +2279,36 @@ fn failure_of(shared: &Shared, failed: &LoadingFailed) -> HowItFailed {
 /// A request failed: its failure carries the interception's refusal, which
 /// the Run trace records when no call waited on the request, as the Run's
 /// outcome record names its Error code.
-fn failed_request(shared: &Shared, state: &mut State, failed: &LoadingFailed, how: HowItFailed) {
+fn failed_request(
+    shared: &Shared,
+    state: &mut State,
+    failed: &LoadingFailed,
+    how: HowItFailed,
+) -> Option<ObserveJob> {
     let HowItFailed { refusal, error } = how;
-    if state.requests.get(failed.network_id()).is_none() {
-        return;
-    }
+    state.requests.get(failed.network_id())?;
     let record_trace = matches!(&refusal, Some((_, true)));
     let emit_failed = will_emit(state, PageEventName::RequestFailed);
-    let Some(tracked) = state.requests.get_mut(failed.network_id()) else {
-        return;
+    let tracked = state.requests.get_mut(failed.network_id())?;
+    let job = if shared.observing.is_some()
+        && cut_by(&error)
+        && let Some(response) = &tracked.response
+    {
+        observe_job(
+            shared,
+            &tracked.request,
+            tracked.is_main_document,
+            response,
+            None,
+            None,
+            true,
+        )
+    } else {
+        None
     };
     if !record_trace && emit_failed.is_none() {
         tracked.ended = Some(Ended::Failed(error));
-        return;
+        return job;
     }
     let mut request = tracked.request.clone();
     request.failure = Some(RequestFailure {
@@ -2196,6 +2329,7 @@ fn failed_request(shared: &Shared, state: &mut State, failed: &LoadingFailed, ho
     if let Some(permit) = emit_failed {
         send_encoded(state, permit, &PAGE_REQUEST_FAILED, &request);
     }
+    job
 }
 
 /// The events of sockets, of the main frame's document and of the

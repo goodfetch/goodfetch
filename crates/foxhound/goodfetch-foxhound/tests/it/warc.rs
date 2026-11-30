@@ -34,6 +34,8 @@ use goodfetch_protocol::home::DaemonFile;
 use goodfetch_test_client::{Attached, HomeLayout};
 #[cfg(target_os = "linux")]
 use goodfetch_test_client::{DaemonClient, Hello};
+#[cfg(not(windows))]
+use goodfetch_test_support::browser_cache_with_lightpanda;
 use goodfetch_test_support::{
     BROWSERS_PATH_VARIABLE, Canaries, Output, ProvingGround, SecretKind, TestEnv, browser_cache,
 };
@@ -45,8 +47,28 @@ use goodfetch_test_support::{
 use rstest::rstest;
 use serde_json::{Value, json};
 
+use crate::fetch_tiers::tiers;
 use crate::frontier::seed_labels;
 use crate::{FOXHOUND, attached, attached_with};
+
+/// Encodes `warc.folder = <path>` as a Windows-safe TOML basic string.
+fn warc_folder_toml(dir: &Path) -> String {
+    let encoded =
+        serde_json::to_string(&dir.to_string_lossy()).expect("path encodes as TOML string");
+    format!("warc.folder = {encoded}\n")
+}
+
+/// Asserts that `report` ran in replay mode with zero recording misses
+/// (`RecordingReport::misses` uses `skip_serializing_if = "Vec::is_empty"`).
+fn assert_no_recording_misses(report: &Value, context: &str) {
+    let recording = &report["result"]["recording"];
+    assert_eq!(recording["mode"], "replay", "{context}: {report}");
+    let misses = recording.get("misses");
+    assert!(
+        misses.is_none() || misses.and_then(Value::as_array).is_some_and(Vec::is_empty),
+        "{context}: WARC replay must have zero misses; got {misses:?} in {report}"
+    );
+}
 
 fn seed(url: &str) -> Value {
     json!({ "url": url, "label": "page" })
@@ -301,7 +323,7 @@ fn http_crawl_writes_warc_1_1_that_replays_to_the_same_records(
 ) {
     let env = TestEnv::new();
     let warc_dir = env.folder().join("warc-out");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&warc_folder_toml(&warc_dir));
 
     let mut routes = BTreeMap::new();
     routes.insert(
@@ -686,7 +708,7 @@ fn append_torn_tail(path: &Path) {
 fn failed_warc_write_stops_run_resumably_and_resume_continues_same_files() {
     let env = TestEnv::new();
     let warc_dir = env.folder().join("warc-midcrawl");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&warc_folder_toml(&warc_dir));
 
     let site = two_page_site();
     let resolve = LocalHttpSite::resolve_map();
@@ -1316,6 +1338,7 @@ fn browser_subresource_site() -> LocalHttpSite {
         "/".to_owned(),
         Route::html(
             "<!doctype html><html><head><title>Browser Home</title>\
+             <link rel=\"icon\" href=\"data:,\">\
              <link rel=\"stylesheet\" href=\"/style.css\">\
              <script src=\"/app.js\"></script>\
              </head><body><main>\
@@ -1330,7 +1353,8 @@ fn browser_subresource_site() -> LocalHttpSite {
     routes.insert(
         "/page2".to_owned(),
         Route::html(
-            "<!doctype html><html><head><title>Browser Two</title></head>\
+            "<!doctype html><html><head><title>Browser Two</title>\
+             <link rel=\"icon\" href=\"data:,\"></head>\
              <body><main><h1>Browser Two</h1>\
              <p>Second browser page reached through a redirect hop.</p>\
              </main></body></html>",
@@ -1416,7 +1440,7 @@ fn browser_crawl_writes_warc_1_1_with_images_and_fonts_and_replays_offline() {
     let seed_url = site.url("/");
     let env = TestEnv::new();
     let warc_dir = env.folder().join("warc-browser-all");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&warc_folder_toml(&warc_dir));
 
     let live_settings = crawl_settings(
         &LocalHttpSite::resolve_map(),
@@ -1485,16 +1509,13 @@ fn browser_crawl_writes_warc_1_1_with_images_and_fonts_and_replays_offline() {
         replay_report["result"]["lifecycle"], "finished",
         "browser-tier replay from WARC must finish cleanly: {replay_report}"
     );
-    assert_eq!(
-        replay_report["result"]["recording"]["mode"], "replay",
-        "{replay_report}"
-    );
+    assert_no_recording_misses(&replay_report, "browser-tier WARC replay");
     assert!(
         replay_report["result"]["recording"]["responses_used"]
             .as_u64()
             .unwrap_or(0)
-            >= 2,
-        "{replay_report}"
+            >= 7,
+        "expected documents, redirect, and subresources to be replayed from WARC: {replay_report}"
     );
     assert_eq!(
         canonical_pages(&replay_records),
@@ -1513,7 +1534,7 @@ fn browser_warc_content_documents_excludes_images_and_fonts() {
     let seed_url = site.url("/");
     let env = TestEnv::new();
     let warc_dir = env.folder().join("warc-browser-docs");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&warc_folder_toml(&warc_dir));
 
     let settings = crawl_settings(
         &LocalHttpSite::resolve_map(),
@@ -1569,7 +1590,7 @@ fn browser_crawl_against_proving_ground_replays_from_warc_with_zero_proving_grou
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, 1037).expect("Proving ground starts");
     let warc_dir = env.folder().join("warc-pg-browser");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&warc_folder_toml(&warc_dir));
 
     let resolve: serde_json::Map<String, Value> = proving_ground
         .description()
@@ -1641,6 +1662,25 @@ fn browser_crawl_against_proving_ground_replays_from_warc_with_zero_proving_grou
         "{replay_report}"
     );
     assert_eq!(
+        replay_report["result"]["recording"]["mode"], "replay",
+        "{replay_report}"
+    );
+    // Chrome may request `/favicon.ico` asynchronously after `load` on Proving
+    // ground pages (see `sdk/response_recordings.rs`); every real page and
+    // subresource request must replay with zero misses.
+    let non_favicon_misses: Vec<&str> = replay_report["result"]["recording"]
+        .get("misses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|miss| !miss.ends_with("/favicon.ico"))
+        .collect();
+    assert!(
+        non_favicon_misses.is_empty(),
+        "Proving ground WARC replay must have zero non-favicon misses; got {non_favicon_misses:?} in {replay_report}"
+    );
+    assert_eq!(
         proving_ground
             .received_requests()
             .expect("read received requests after replay")
@@ -1656,12 +1696,7 @@ fn browser_crawl_against_proving_ground_replays_from_warc_with_zero_proving_grou
     );
 }
 
-/// The `browser_fetch` tier writes WARC 1.1 (stripping stale `Content-Encoding`
-/// headers on browser-decoded bodies) that replays offline cleanly (#1037).
-///
-/// Covers: story:6-302, setting:warc.enabled
-#[test]
-fn browser_fetch_crawl_writes_warc_1_1_that_replays_offline() {
+fn browser_fetch_gzip_site() -> LocalHttpSite {
     use flate2::Compression;
     use flate2::write::GzEncoder;
 
@@ -1703,16 +1738,26 @@ fn browser_fetch_crawl_writes_warc_1_1_that_replays_offline() {
              <body><main><h1>BF Next</h1><p>Second browser-fetch page.</p></main></body></html>",
         ),
     );
-    let site = LocalHttpSite::start(routes);
+    LocalHttpSite::start(routes)
+}
+
+/// The `browser_fetch` tier writes WARC 1.1 (stripping stale `Content-Encoding`
+/// headers on browser-decoded bodies) that replays offline cleanly (#1037).
+///
+/// Covers: story:6-302, setting:warc.enabled
+#[test]
+fn browser_fetch_crawl_writes_warc_1_1_that_replays_offline() {
+    let site = browser_fetch_gzip_site();
     let seed_url = site.url("/");
     let env = TestEnv::new();
     let warc_dir = env.folder().join("warc-browser-fetch");
-    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+    env.user_configuration(&warc_folder_toml(&warc_dir));
 
     let live_settings = crawl_settings(
         &LocalHttpSite::resolve_map(),
         &json!({
             "fetch": { "tier": "browser_fetch" },
+            "consent": { "handling": "off" },
             "warc": {
                 "enabled": true,
                 "content": "all",
@@ -1739,6 +1784,7 @@ fn browser_fetch_crawl_writes_warc_1_1_that_replays_offline() {
 
     let replay_settings = json!({
         "fetch": { "tier": "browser_fetch" },
+        "consent": { "handling": "off" },
         "politeness": { "domain": { "delay": 0 } },
     });
     let (replay_report, replay_records) = run_code_free(
@@ -1755,9 +1801,693 @@ fn browser_fetch_crawl_writes_warc_1_1_that_replays_offline() {
         replay_report["result"]["lifecycle"], "finished",
         "browser_fetch replay from WARC must finish cleanly: {replay_report}"
     );
+    assert_no_recording_misses(&replay_report, "browser_fetch WARC replay");
+    assert!(
+        replay_report["result"]["recording"]["responses_used"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2,
+        "{replay_report}"
+    );
     assert_eq!(
         canonical_pages(&replay_records),
         canonical_pages(&live_records),
         "replayed browser_fetch crawl must commit the same Records"
     );
+}
+
+struct HandlerCtx<'a> {
+    engine: &'a mut Attached,
+    calls: &'a mut u32,
+}
+
+impl HandlerCtx<'_> {
+    fn engine(&mut self) -> &mut Attached {
+        self.engine
+    }
+
+    fn call(&mut self, method: &str, params: &Value) -> Value {
+        *self.calls += 1;
+        let id = format!("warc-inside-{}", self.calls);
+        self.engine.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        loop {
+            let reply = self.engine.next().expect("engine replied to handler call");
+            if reply.get("id").is_none() {
+                continue;
+            }
+            assert_eq!(reply["id"], id, "{reply}");
+            return reply;
+        }
+    }
+
+    fn push(&mut self, handle: &Value, dataset: &str, data: &Value) {
+        let reply = self.call(
+            "crawl_request.push",
+            &json!({
+                "run_id": handle["run_id"],
+                "crawl_request_id": handle["crawl_request"]["id"],
+                "lease_epoch": handle["lease_epoch"],
+                "dataset": dataset,
+                "records": [data],
+            }),
+        );
+        assert!(reply.get("result").is_some(), "push failed: {reply}");
+    }
+}
+
+fn run_with_handler(
+    engine: &mut Attached,
+    run_id: &str,
+    seeds: &[Value],
+    labels: &Value,
+    settings: &Value,
+    recording: Option<&Value>,
+    handle: &mut dyn FnMut(&mut HandlerCtx<'_>, &Value) -> Value,
+) -> (Value, Vec<Value>) {
+    let mut params = json!({
+        "run_id": run_id,
+        "seeds": seeds,
+        "labels": labels,
+        "datasets": [{ "name": "pages" }],
+        "settings": settings,
+    });
+    if let Some(rec) = recording {
+        params["recording"] = rec.clone();
+    }
+    let started = engine.call("start", "crawl.start", &params, &mut |incoming| {
+        panic!("unexpected handler request during crawl.start: {incoming}");
+    });
+    assert!(
+        started.get("result").is_some(),
+        "crawl.start failed: {started}"
+    );
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "finish",
+        "method": "run.finish",
+        "params": { "run_id": run_id },
+    }));
+    let mut calls = 0_u32;
+    let report = loop {
+        let incoming = engine
+            .next()
+            .expect("engine closed before run.finish replied");
+        if incoming.get("id") == Some(&json!("finish")) {
+            break incoming;
+        }
+        if incoming["method"] == "crawl_request.handle" {
+            let mut inside = HandlerCtx {
+                engine,
+                calls: &mut calls,
+            };
+            let mut reply = handle(&mut inside, &incoming["params"]);
+            reply["jsonrpc"] = json!("2.0");
+            reply["id"] = incoming["id"].clone();
+            engine.send(&reply);
+        }
+    };
+    let records = read_records(engine, run_id);
+    (report, records)
+}
+
+fn discovered_api_scroll_site() -> LocalHttpSite {
+    let mut routes = BTreeMap::new();
+    for n in 1..=3 {
+        let html = format!(
+            "<!doctype html><html><head><title>Scroll {n}</title><link rel=\"icon\" href=\"data:,\"></head>\
+             <body><ul id=\"items\"></ul><script>\
+             (async () => {{\
+               for (let p = 1; p <= 2; p++) {{\
+                 const r = await fetch('/api/scroll/{n}?page=' + p);\
+                 const d = await r.json();\
+                 if (!d.items.length) break;\
+               }}\
+             }})();\
+             </script></body></html>"
+        );
+        routes.insert(format!("/scroll/{n}"), Route::html(&html));
+        for (page, items) in [
+            (1, json!([format!("s{n}-1"), format!("s{n}-2")])),
+            (2, json!([format!("s{n}-3"), format!("s{n}-4")])),
+            (3, json!([])),
+        ] {
+            let body = serde_json::to_vec(&json!({ "items": items })).unwrap();
+            routes.insert(
+                format!("/api/scroll/{n}?page={page}"),
+                Route {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body,
+                },
+            );
+        }
+    }
+    LocalHttpSite::start(routes)
+}
+
+fn handle_discovered_api_scroll(inside: &mut HandlerCtx<'_>, handle: &Value) -> Value {
+    let page_id = handle["page_id"].clone();
+    let engine = inside.engine();
+    let patterns = [r"/api/scroll/\d+\?page=1$", r"/api/scroll/\d+\?page=2$"];
+    for (index, pattern) in patterns.iter().enumerate() {
+        engine.send(&json!({
+            "jsonrpc": "2.0", "id": format!("fin-{index}"),
+            "method": "page.wait_for_request_finished",
+            "params": {
+                "page_id": page_id,
+                "url": { "kind": "regex", "pattern": pattern },
+                "timeout": 15_000,
+            },
+        }));
+    }
+    engine.send(&json!({
+        "jsonrpc": "2.0", "id": "reload", "method": "page.reload",
+        "params": { "page_id": page_id },
+    }));
+    let mut replies = BTreeMap::new();
+    while replies.len() < 3 {
+        let reply = engine.next().unwrap();
+        let Some(id) = reply["id"].as_str() else {
+            continue;
+        };
+        replies.insert(id.to_owned(), reply);
+    }
+    let mut items = Vec::new();
+    for index in 0..2 {
+        let response = &replies[&format!("fin-{index}")]["result"]["response"];
+        let read = inside.call(
+            "response.body",
+            &json!({ "page_id": page_id, "request_id": response["request_id"] }),
+        );
+        let path = read["result"]["path"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no body path: {read}"));
+        let body: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        items.extend(body["items"].as_array().into_iter().flatten().cloned());
+    }
+    inside.push(
+        handle,
+        "pages",
+        &json!({ "url": handle["crawl_request"]["url"], "items": items }),
+    );
+    json!({ "result": {} })
+}
+
+fn provenance_tier_choices(env: &TestEnv, run_id: &str) -> Vec<String> {
+    tiers(env, run_id)
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} {}",
+                entry[1].as_str().unwrap(),
+                entry[2].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+fn sort_item_records(records: &[Value]) -> BTreeMap<String, Value> {
+    records
+        .iter()
+        .map(|r| {
+            (
+                r["url"].as_str().unwrap_or_default().to_owned(),
+                r["items"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// The `discovered_api` tier writes WARC 1.1 across both its initial browser
+/// sample and its replayed HTTP API calls, and replays offline from that WARC
+/// to commit the exact same Records with zero misses (ADR 0105; #1037).
+///
+/// Covers: story:6-302, setting:fetch.tier, setting:warc.enabled
+#[test]
+fn discovered_api_crawl_writes_warc_1_1_and_replays_offline() {
+    let site = discovered_api_scroll_site();
+    let seeds: Vec<Value> = (1..=3)
+        .map(|n| json!({ "url": site.url(&format!("/scroll/{n}")), "label": "scroll" }))
+        .collect();
+    let env = TestEnv::new();
+    let warc_dir = env.folder().join("warc-discovered-api");
+    env.user_configuration(&warc_folder_toml(&warc_dir));
+
+    let live_settings = crawl_settings(
+        &LocalHttpSite::resolve_map(),
+        &json!({
+            "fetch": { "tier": "discovered_api" },
+            "consent": { "handling": "off" },
+            "crawl": { "handler": { "concurrency": 1 } },
+            "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+            "site_preferences": { "respect_robots_txt": false },
+            "warc": {
+                "enabled": true,
+                "content": "all",
+                "compression": "gzip",
+            },
+        }),
+    );
+
+    let mut engine = browser_attached(&env);
+    let (live_report, live_records) = run_with_handler(
+        &mut engine,
+        "warc-api-live",
+        &seeds,
+        &json!({ "scroll": {} }),
+        &live_settings,
+        None,
+        &mut handle_discovered_api_scroll,
+    );
+    assert_eq!(
+        live_report["result"]["lifecycle"], "finished",
+        "{live_report}"
+    );
+    let expected_tiers = vec![
+        "browser sample",
+        "discovered_api forced",
+        "discovered_api forced",
+    ];
+    assert_eq!(
+        provenance_tier_choices(&env, "warc-api-live"),
+        expected_tiers,
+        "expected browser sample followed by discovered_api replays"
+    );
+
+    let response_uris = all_warc_response_uris(&warc_dir);
+    for expected in [
+        "/scroll/1",
+        "/api/scroll/1?page=1",
+        "/api/scroll/2?page=1",
+        "/api/scroll/3?page=1",
+    ] {
+        assert!(
+            response_uris.iter().any(|u| u.ends_with(expected)),
+            "discovered_api WARC must archive `{expected}`; got {response_uris:?}"
+        );
+    }
+
+    drop(site);
+
+    let replay_settings = json!({
+        "fetch": { "tier": "discovered_api" },
+        "consent": { "handling": "off" },
+        "crawl": { "handler": { "concurrency": 1 } },
+        "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+        "site_preferences": { "respect_robots_txt": false },
+    });
+    let (replay_report, replay_records) = run_with_handler(
+        &mut engine,
+        "warc-api-replay",
+        &seeds,
+        &json!({ "scroll": {} }),
+        &replay_settings,
+        Some(&json!({
+            "mode": "replay",
+            "path": warc_dir.to_string_lossy(),
+        })),
+        &mut handle_discovered_api_scroll,
+    );
+    assert_eq!(
+        replay_report["result"]["lifecycle"], "finished",
+        "discovered_api WARC replay must finish cleanly: {replay_report}"
+    );
+    assert_no_recording_misses(&replay_report, "discovered_api WARC replay");
+    assert_eq!(
+        provenance_tier_choices(&env, "warc-api-replay"),
+        expected_tiers,
+        "expected replay to run browser sample followed by discovered_api replays"
+    );
+    assert_eq!(
+        sort_item_records(&replay_records),
+        sort_item_records(&live_records),
+        "replayed discovered_api crawl must commit the same Records as the live crawl"
+    );
+}
+
+/// The `light_browser` tier writes WARC 1.1 that replays offline cleanly with
+/// zero misses and identical committed Records (ADR 0105; #1037).
+///
+/// Lightpanda pins no Windows build, so this test runs on non-Windows targets.
+///
+/// Covers: story:6-302, setting:fetch.tier, setting:fetch.light_browser, setting:warc.enabled
+#[cfg(not(windows))]
+#[test]
+fn light_browser_crawl_writes_warc_1_1_and_replays_offline() {
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/robots.txt".to_owned(),
+        Route::text("User-agent: *\nAllow: /\n"),
+    );
+    routes.insert(
+        "/".to_owned(),
+        Route::html(
+            "<!doctype html><html><head><title>Light Home</title></head>\
+             <body><main><h1>Light Home</h1>\
+             <p id=\"msg\">Before</p>\
+             <a href=\"/page2\">Next</a>\
+             <script>document.getElementById('msg').textContent = 'Rendered by light_browser';</script>\
+             </main></body></html>",
+        ),
+    );
+    routes.insert(
+        "/page2".to_owned(),
+        Route::html(
+            "<!doctype html><html><head><title>Light Two</title></head>\
+             <body><main><h1>Light Two</h1><p>Second light_browser page.</p></main></body></html>",
+        ),
+    );
+    let site = LocalHttpSite::start(routes);
+    let seed_url = site.url("/");
+    let env = TestEnv::new();
+    let cache = browser_cache_with_lightpanda(&env)
+        .expect("Playwright's Chrome for Testing and the tests' Lightpanda are installed");
+    let warc_dir = env.folder().join("warc-light-browser");
+    env.user_configuration(&warc_folder_toml(&warc_dir));
+
+    let live_settings = crawl_settings(
+        &LocalHttpSite::resolve_map(),
+        &json!({
+            "fetch": { "tier": "light_browser", "light_browser": true },
+            "consent": { "handling": "off" },
+            "warc": {
+                "enabled": true,
+                "content": "all",
+                "compression": "gzip",
+            },
+        }),
+    );
+
+    let mut engine = attached_with(&env, None, |command| {
+        command.env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+    let (live_report, live_records) = run_code_free(
+        &mut engine,
+        "warc-light-live",
+        &[seed(&seed_url)],
+        &live_settings,
+        None,
+    );
+    assert_eq!(
+        live_report["result"]["lifecycle"], "finished",
+        "{live_report}"
+    );
+    assert_eq!(live_records.len(), 2, "{live_records:?}");
+    let live_tiers: Vec<String> = tiers(&env, "warc-light-live")
+        .iter()
+        .map(|entry| entry[1].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert!(
+        live_tiers.iter().all(|t| t == "light_browser") && !live_tiers.is_empty(),
+        "expected light_browser tier in provenance: {live_tiers:?}"
+    );
+
+    let response_uris = all_warc_response_uris(&warc_dir);
+    for expected in ["/", "/page2"] {
+        assert!(
+            response_uris.iter().any(|u| u.ends_with(expected)),
+            "light_browser WARC must archive `{expected}`; got {response_uris:?}"
+        );
+    }
+
+    drop(site);
+
+    let replay_settings = json!({
+        "fetch": { "tier": "light_browser", "light_browser": true },
+        "consent": { "handling": "off" },
+        "politeness": { "domain": { "delay": 0 } },
+    });
+    let (replay_report, replay_records) = run_code_free(
+        &mut engine,
+        "warc-light-replay",
+        &[seed(&seed_url)],
+        &replay_settings,
+        Some(&json!({
+            "mode": "replay",
+            "path": warc_dir.to_string_lossy(),
+        })),
+    );
+    assert_eq!(
+        replay_report["result"]["lifecycle"], "finished",
+        "light_browser replay from WARC must finish cleanly: {replay_report}"
+    );
+    assert_no_recording_misses(&replay_report, "light_browser WARC replay");
+    assert_eq!(
+        canonical_pages(&replay_records),
+        canonical_pages(&live_records),
+        "replayed light_browser crawl must commit the same Records"
+    );
+}
+
+fn page_request_redirect_site() -> LocalHttpSite {
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/robots.txt".to_owned(),
+        Route::text("User-agent: *\nAllow: /\n"),
+    );
+    routes.insert(
+        "/".to_owned(),
+        Route::html(
+            "<!doctype html><html><head><title>PR Home</title><link rel=\"icon\" href=\"data:,\"></head>\
+             <body><main><h1>PR Home</h1></main></body></html>",
+        ),
+    );
+    routes.insert(
+        "/api/redirect".to_owned(),
+        Route {
+            status: 303,
+            reason: "See Other",
+            headers: vec![("Location".to_owned(), "/api/final".to_owned())],
+            body: Vec::new(),
+        },
+    );
+    routes.insert(
+        "/api/final".to_owned(),
+        Route {
+            status: 200,
+            reason: "OK",
+            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            body: br#"{"done":true}"#.to_vec(),
+        },
+    );
+    LocalHttpSite::start(routes)
+}
+
+fn handle_page_request_redirect(
+    api_redirect_url: &str,
+    inside: &mut HandlerCtx<'_>,
+    handle: &Value,
+) -> Value {
+    // Base64 of `{"step":1}`.
+    const POST_BODY_B64: &str = "eyJzdGVwIjoxfQ==";
+
+    let page_id = handle["page_id"].clone();
+    let req_reply = inside.call(
+        "page.request",
+        &json!({
+            "page_id": page_id,
+            "url": api_redirect_url,
+            "method": "POST",
+            "headers": { "Content-Type": "application/json" },
+            "post_data": POST_BODY_B64,
+        }),
+    );
+    let response = &req_reply["result"];
+    assert_eq!(response["status"], json!(200), "{req_reply}");
+    assert!(
+        response["url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/api/final")),
+        "{req_reply}"
+    );
+    let body_reply = inside.call(
+        "response.body",
+        &json!({
+            "page_id": page_id,
+            "request_id": response["request_id"],
+        }),
+    );
+    let path = body_reply["result"]["path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no body path: {body_reply}"));
+    let body: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+
+    let kept_reply = inside.call(
+        "crawl_request.kept_responses",
+        &json!({
+            "run_id": handle["run_id"],
+            "crawl_request_id": handle["crawl_request"]["id"],
+            "lease_epoch": handle["lease_epoch"],
+        }),
+    );
+    let kept_urls: Vec<String> = kept_reply["result"]["responses"]
+        .as_array()
+        .unwrap_or_else(|| panic!("kept_responses failed: {kept_reply}"))
+        .iter()
+        .map(|r| r["url"].as_str().unwrap_or_default().to_owned())
+        .collect();
+
+    inside.push(
+        handle,
+        "pages",
+        &json!({
+            "url": response["url"],
+            "body": body,
+            "kept_urls": kept_urls,
+        }),
+    );
+    json!({ "result": {} })
+}
+
+fn assert_page_request_redirect_warc_hops(warc_dir: &Path) {
+    let mut hop1_req = None;
+    let mut hop1_resp = None;
+    let mut hop2_req = None;
+    let mut hop2_resp = None;
+    for file in warc_files_in(warc_dir) {
+        let bytes = std::fs::read(&file).expect("read WARC file");
+        for record in warc::read(&Bytes::from(bytes), 100).expect("valid WARC 1.1") {
+            let Some(uri) = record.target_uri() else {
+                continue;
+            };
+            let payload = String::from_utf8_lossy(record.block()).into_owned();
+            match (
+                record.record_type(),
+                uri.ends_with("/api/redirect"),
+                uri.ends_with("/api/final"),
+            ) {
+                (RecordType::Request, true, _) => hop1_req = Some(payload),
+                (RecordType::Response, true, _) => hop1_resp = Some(payload),
+                (RecordType::Request, _, true) => hop2_req = Some(payload),
+                (RecordType::Response, _, true) => hop2_resp = Some(payload),
+                _ => {}
+            }
+        }
+    }
+    let hop1_req = hop1_req.expect("WARC must record hop 1 request (/api/redirect)");
+    let hop1_resp = hop1_resp.expect("WARC must record hop 1 303 response (/api/redirect)");
+    let hop2_req = hop2_req.expect("WARC must record hop 2 request (/api/final)");
+    let hop2_resp = hop2_resp.expect("WARC must record hop 2 200 response (/api/final)");
+
+    assert!(
+        hop1_req.starts_with("POST /api/redirect"),
+        "hop 1 request must be POST /api/redirect; got:\n{hop1_req}"
+    );
+    assert!(
+        hop1_req.ends_with(r#"{"step":1}"#),
+        "hop 1 request must carry original POST body; got:\n{hop1_req}"
+    );
+    assert!(
+        hop1_resp.starts_with("HTTP/1.1 303"),
+        "hop 1 response must be 303; got:\n{hop1_resp}"
+    );
+    assert!(
+        hop2_req.starts_with("GET /api/final"),
+        "hop 2 request after 303 redirect must be rewritten to GET /api/final; got:\n{hop2_req}"
+    );
+    assert!(
+        !hop2_req.contains(r#"{"step":1}"#),
+        "hop 2 GET request must not carry hop 1 POST body; got:\n{hop2_req}"
+    );
+    assert!(
+        hop2_resp.starts_with("HTTP/1.1 200") && hop2_resp.ends_with(r#"{"done":true}"#),
+        "hop 2 response must be 200 JSON; got:\n{hop2_resp}"
+    );
+}
+
+/// A redirected `page.request` (`POST /api/redirect` -> `303 See Other` ->
+/// `GET /api/final`) records each hop accurately in WARC 1.1 with its own
+/// method, URL, and request body, does not leak into `KeptResponses`, and
+/// replays offline with zero misses (ADRs 0105, 0110, 0122; #1037).
+///
+/// Covers: story:6-302, operation:page.request, setting:warc.enabled, setting:fetch.kept_responses.urls
+#[test]
+fn page_request_redirect_writes_each_hop_to_warc_without_leaking_to_kept_responses_and_replays_offline()
+ {
+    let site = page_request_redirect_site();
+    let seed_url = site.url("/");
+    let api_redirect_url = site.url("/api/redirect");
+    let env = TestEnv::new();
+    let warc_dir = env.folder().join("warc-page-request-redirect");
+    env.user_configuration(&warc_folder_toml(&warc_dir));
+
+    let live_settings = crawl_settings(
+        &LocalHttpSite::resolve_map(),
+        &json!({
+            "fetch": {
+                "tier": "browser",
+                "kept_responses": {
+                    "urls": ["**/api/**"],
+                },
+            },
+            "warc": {
+                "enabled": true,
+                "content": "all",
+                "compression": "none",
+            },
+        }),
+    );
+
+    let mut handler = |inside: &mut HandlerCtx<'_>, handle: &Value| {
+        handle_page_request_redirect(&api_redirect_url, inside, handle)
+    };
+    let mut engine = browser_attached(&env);
+    let (live_report, live_records) = run_with_handler(
+        &mut engine,
+        "warc-pr-live",
+        &[seed(&seed_url)],
+        &json!({ "page": {} }),
+        &live_settings,
+        None,
+        &mut handler,
+    );
+    assert_eq!(
+        live_report["result"]["lifecycle"], "finished",
+        "{live_report}"
+    );
+    assert_eq!(live_records.len(), 1, "{live_records:?}");
+    assert_eq!(live_records[0]["body"], json!({ "done": true }));
+    assert_eq!(
+        live_records[0]["kept_urls"],
+        json!([]),
+        "page.request hops must not leak into KeptResponses: {live_records:?}"
+    );
+
+    assert_page_request_redirect_warc_hops(&warc_dir);
+
+    drop(site);
+
+    let replay_settings = json!({
+        "fetch": {
+            "tier": "browser",
+            "kept_responses": {
+                "urls": ["**/api/**"],
+            },
+        },
+        "politeness": { "domain": { "delay": 0 } },
+    });
+    let (replay_report, replay_records) = run_with_handler(
+        &mut engine,
+        "warc-pr-replay",
+        &[seed(&seed_url)],
+        &json!({ "page": {} }),
+        &replay_settings,
+        Some(&json!({
+            "mode": "replay",
+            "path": warc_dir.to_string_lossy(),
+        })),
+        &mut handler,
+    );
+    assert_eq!(
+        replay_report["result"]["lifecycle"], "finished",
+        "redirected page.request WARC replay must finish cleanly: {replay_report}"
+    );
+    assert_no_recording_misses(&replay_report, "redirected page.request WARC replay");
+    assert_eq!(replay_records, live_records);
 }

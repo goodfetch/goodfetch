@@ -32,12 +32,12 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::sync::Mutex;
 
 use goodfetch_engine::response_limits::{Limits, parse_json};
-use goodfetch_page::page_value::{Kept, ObservedResponse, ResponseObserver};
+use goodfetch_page::page_value::{Kept, ObservedOrigin, ObservedResponse, ResponseObserver};
 use goodfetch_page::url_pattern::UrlPattern;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,17 +77,25 @@ impl Capture {
     }
 }
 
+static ANY_URL_PATTERN: OnceLock<UrlPattern> = OnceLock::new();
+
+fn any_url_pattern() -> UrlPattern {
+    ANY_URL_PATTERN
+        .get_or_init(|| UrlPattern::glob("").expect("invariant: the empty glob compiles"))
+        .clone()
+}
+
 impl ResponseObserver for Capture {
     fn kept(&self) -> Kept {
         Kept {
-            urls: vec![UrlPattern::glob("").expect("invariant: the empty glob compiles")],
+            urls: vec![any_url_pattern()],
             documents: false,
             byte_cap: MAX_ANSWER,
         }
     }
 
     fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
-        if response.truncated {
+        if response.truncated || response.origin == ObservedOrigin::PageRequest {
             return;
         }
         let json = response.headers.iter().any(|(name, value)| {

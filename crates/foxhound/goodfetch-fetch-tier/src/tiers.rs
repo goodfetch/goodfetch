@@ -3187,22 +3187,27 @@ impl HandlerPages for FetchTiers {
             .as_ref()
             .and_then(|hand_over| hand_over.capture.clone());
         let warc = active.and_then(|hand_over| hand_over.warc.clone());
-        let mut observers: Vec<Arc<dyn goodfetch_page::page_value::ResponseObserver>> =
-            Vec::with_capacity(3);
-        if let Some(capture) = capture {
-            observers.push(Arc::new(capture));
-        }
-        if let Some(kept) = kept {
-            observers.push(Arc::new(kept));
-        }
-        if let Some(warc) = warc {
-            observers.push(Arc::new(warc));
-        }
-        match observers.len() {
-            0 => ProgramPages.observer(run, session),
-            _ => Some(Observer::new(crate::kept_responses::CombinedObserver::new(
-                observers,
-            ))),
+        match (capture, kept, warc) {
+            (None, None, None) => ProgramPages.observer(run, session),
+            (Some(capture), None, None) => Some(Observer::new(capture)),
+            (None, Some(kept), None) => Some(Observer::new(kept)),
+            (None, None, Some(warc)) => Some(Observer::new(warc)),
+            (capture, kept, warc) => {
+                let mut observers: Vec<Arc<dyn goodfetch_page::page_value::ResponseObserver>> =
+                    Vec::with_capacity(3);
+                if let Some(capture) = capture {
+                    observers.push(Arc::new(capture));
+                }
+                if let Some(kept) = kept {
+                    observers.push(Arc::new(kept));
+                }
+                if let Some(warc) = warc {
+                    observers.push(Arc::new(warc));
+                }
+                Some(Observer::new(crate::kept_responses::CombinedObserver::new(
+                    observers,
+                )))
+            }
         }
     }
 

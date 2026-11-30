@@ -23,7 +23,7 @@ use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::replay::{self, answer, event};
 use crate::live_run::{LiveRun, played_page};
 use crate::page_children::{Child, ChildKind};
-use crate::page_value::{Kept, ObservedResponse, Observer, ResponseObserver};
+use crate::page_value::{Kept, ObservedOrigin, ObservedResponse, Observer, ResponseObserver};
 use crate::url_pattern::UrlPattern;
 
 /// The session of the page's out-of-process iframe.
@@ -1567,7 +1567,7 @@ impl ResponseObserver for DetailedObserver {
         let _ = self.seen.send(DetailedObserved {
             url: response.url.to_owned(),
             method: response.method.to_owned(),
-            is_main_document: response.is_main_document,
+            is_main_document: response.origin == ObservedOrigin::MainDocument,
             status: response.status,
             body: body.map(<[u8]>::to_vec),
             truncated: response.truncated,
@@ -1766,6 +1766,288 @@ fn documents_only_observer_skips_subresources_and_drains_on_close() {
                 Some(b"<html>ok</html>".as_slice())
             );
             assert!(!items[1].truncated);
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+fn failed_request_events(
+    id: &str,
+    url: &str,
+    resource_type: &str,
+    mime: &str,
+    with_response: bool,
+    error_text: &str,
+) -> Vec<Value> {
+    let mut events = vec![event(
+        "Network.requestWillBeSent",
+        json!({
+            "requestId": id,
+            "loaderId": "loader-cut",
+            "documentURL": "https://site.test/stream",
+            "request": {
+                "url": url,
+                "method": "GET",
+                "headers": {},
+                "initialPriority": "High",
+                "referrerPolicy": "no-referrer"
+            },
+            "timestamp": 1.0,
+            "wallTime": 1.0,
+            "initiator": { "type": "other" },
+            "redirectHasExtraInfo": false,
+            "type": resource_type,
+            "frameId": replay::FRAME
+        }),
+    )];
+    if with_response {
+        events.push(event(
+            "Network.responseReceived",
+            json!({
+                "requestId": id,
+                "loaderId": "loader-cut",
+                "timestamp": 1.1,
+                "type": resource_type,
+                "hasExtraInfo": false,
+                "response": {
+                    "url": url,
+                    "status": 200,
+                    "statusText": "OK",
+                    "headers": { "content-type": mime },
+                    "mimeType": mime,
+                    "charset": "utf-8",
+                    "connectionReused": false,
+                    "connectionId": 1,
+                    "encodedDataLength": 10,
+                    "securityState": "secure"
+                },
+                "frameId": replay::FRAME
+            }),
+        ));
+    }
+    events.push(event(
+        "Network.loadingFailed",
+        json!({
+            "requestId": id,
+            "timestamp": 1.2,
+            "type": resource_type,
+            "errorText": error_text,
+        }),
+    ));
+    events
+}
+
+fn loading_failed_cut_events() -> Vec<Value> {
+    let mut events = Vec::new();
+    events.extend(failed_request_events(
+        "req-cut",
+        "https://site.test/stream",
+        "Document",
+        "text/html",
+        true,
+        "net::ERR_INCOMPLETE_CHUNKED_ENCODING",
+    ));
+    events.extend(failed_request_events(
+        "req-abort",
+        "https://site.test/aborted.js",
+        "Script",
+        "application/javascript",
+        true,
+        "net::ERR_ABORTED",
+    ));
+    events.extend(failed_request_events(
+        "req-no-resp",
+        "https://site.test/unreachable.js",
+        "Script",
+        "application/javascript",
+        false,
+        "net::ERR_CONNECTION_CLOSED",
+    ));
+    events
+}
+
+/// A `Network.loadingFailed` arriving after `Network.responseReceived` with a
+/// mid-body cut error (e.g. `net::ERR_INCOMPLETE_CHUNKED_ENCODING`) emits a
+/// `truncated: true` observation to the page's observer (ADRs 0105, 0118),
+/// whereas a browser cancel (`net::ERR_ABORTED`) or a failure before any
+/// response emits nothing.
+#[test]
+fn loading_failed_after_response_with_cut_error_emits_truncated_observation() {
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-cut".to_owned()));
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let observer = Observer::new(DetailedObserver {
+            kept: Kept {
+                urls: vec![UrlPattern::glob("").expect("valid glob")],
+                documents: true,
+                byte_cap: usize::MAX,
+            },
+            seen: seen_tx,
+        });
+        let events = started_with_observer(cell.subscribe(), &driver, &live, Some(observer));
+
+        let check = async {
+            assert!(played.send(&loading_failed_cut_events()).await);
+
+            tokio::task::yield_now().await;
+            events.drain_observer().await;
+
+            let mut items = Vec::new();
+            while let Ok(item) = seen_rx.try_recv() {
+                items.push(item);
+            }
+            assert_eq!(
+                items.len(),
+                1,
+                "only the mid-body cut after response must be observed: {items:?}"
+            );
+            assert_eq!(items[0].url, "https://site.test/stream");
+            assert_eq!(items[0].status, 200);
+            assert!(items[0].is_main_document);
+            assert!(items[0].truncated);
+            assert!(items[0].body.is_none());
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+fn oopif_subresource_events() -> [Value; 3] {
+    let mut req = event(
+        "Network.requestWillBeSent",
+        json!({
+            "requestId": "req-iframe-sub",
+            "loaderId": "loader-iframe",
+            "documentURL": "https://frame.test/",
+            "request": {
+                "url": "https://frame.test/widget.js",
+                "method": "GET",
+                "headers": {},
+                "initialPriority": "Low",
+                "referrerPolicy": "no-referrer"
+            },
+            "timestamp": 1.0,
+            "wallTime": 1.0,
+            "initiator": { "type": "parser" },
+            "redirectHasExtraInfo": false,
+            "type": "Script",
+            "frameId": "iframe-frame"
+        }),
+    );
+    req["sessionId"] = json!(IFRAME);
+    let mut resp = event(
+        "Network.responseReceived",
+        json!({
+            "requestId": "req-iframe-sub",
+            "loaderId": "loader-iframe",
+            "timestamp": 1.1,
+            "type": "Script",
+            "hasExtraInfo": false,
+            "response": {
+                "url": "https://frame.test/widget.js",
+                "status": 200,
+                "statusText": "OK",
+                "headers": { "content-type": "application/javascript" },
+                "mimeType": "application/javascript",
+                "charset": "utf-8",
+                "connectionReused": false,
+                "connectionId": 3,
+                "encodedDataLength": 9,
+                "securityState": "secure"
+            },
+            "frameId": "iframe-frame"
+        }),
+    );
+    resp["sessionId"] = json!(IFRAME);
+    let mut fin = event(
+        "Network.loadingFinished",
+        json!({
+            "requestId": "req-iframe-sub",
+            "timestamp": 1.2,
+            "encodedDataLength": 9
+        }),
+    );
+    fin["sessionId"] = json!(IFRAME);
+    [req, resp, fin]
+}
+
+/// `drain_observer` drains buffered events from active `read_frame` tasks
+/// (out-of-process frames / dedicated workers) before closing the observer
+/// channel so trailing frame responses are not dropped on page close.
+#[test]
+fn drain_observer_flushes_oopif_frame_responses_before_closing_channel() {
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-oopif".to_owned()));
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let observer = Observer::new(DetailedObserver {
+            kept: Kept {
+                urls: vec![UrlPattern::glob("").expect("valid glob")],
+                documents: true,
+                byte_cap: usize::MAX,
+            },
+            seen: seen_tx,
+        });
+        let events = started_with_observer(cell.subscribe(), &driver, &live, Some(observer));
+        let bodies = events.bodies();
+
+        let check = async {
+            let child = Child {
+                kind: ChildKind::Frame,
+                parent: TargetSession(replay::SESSION.to_owned()),
+                session: TargetSession(IFRAME.to_owned()),
+                target: "iframe-target".to_owned(),
+                url: "https://frame.test/".to_owned(),
+                gone: CancellationToken::new(),
+            };
+            let enable = async {
+                let command = played.command().await;
+                assert!(played.send(&[answered_on_its_session(&command)]).await);
+            };
+            let (held, ()) = tokio::join!((events.frames())(&child), enable);
+            assert!(held);
+
+            bodies.stage(
+                "req-iframe-sub".to_owned(),
+                StagedBody::Whole(Bytes::from_static(b"iframe-js")),
+            );
+            assert!(played.send(&oopif_subresource_events()).await);
+            events.drain_observer().await;
+
+            let mut items = Vec::new();
+            while let Ok(item) = seen_rx.try_recv() {
+                items.push(item);
+            }
+            assert_eq!(
+                items.len(),
+                1,
+                "OOPIF response must be drained before observer channel closes: {items:?}"
+            );
+            assert_eq!(items[0].url, "https://frame.test/widget.js");
+            assert_eq!(items[0].body.as_deref(), Some(b"iframe-js".as_slice()));
+            assert!(!items[0].truncated);
         };
 
         tokio::select! {

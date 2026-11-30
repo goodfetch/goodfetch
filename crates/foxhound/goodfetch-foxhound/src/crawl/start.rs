@@ -197,6 +197,23 @@ impl StartCrawl {
 
     /// Replays or records a Response recording for this crawl Run, as
     /// [`Start::recording`](crate::Start::recording) does (ADR 0105).
+    ///
+    /// ```no_run
+    /// # async fn replay(foxhound: &goodfetch_foxhound::Foxhound, crawl: &goodfetch_foxhound::Crawl<'_>) -> Result<(), goodfetch_foxhound::Error> {
+    /// use goodfetch_foxhound::{Recording, RecordingMode, Seed};
+    ///
+    /// let recording = Recording {
+    ///     mode: RecordingMode::Replay,
+    ///     path: "site.warc".to_owned(),
+    /// };
+    /// let run = foxhound
+    ///     .start_crawl(crawl, [Seed::named("https://example.com/", "page")])
+    ///     .recording(recording)
+    ///     .await?;
+    /// # let _ = run;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn recording(mut self, recording: Recording) -> Self {
         if let Ok(params) = &mut self.params {
             params.recording = Some(recording);

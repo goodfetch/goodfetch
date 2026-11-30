@@ -104,6 +104,7 @@ impl Refetcher {
             limits,
             read: browser_fetch::BodyRead::Whole,
             placeholders: None,
+            observe: None,
         };
         let without_cache = steps.without_caching();
         let (driver, document_continued) = engine_page.fetch_parts();

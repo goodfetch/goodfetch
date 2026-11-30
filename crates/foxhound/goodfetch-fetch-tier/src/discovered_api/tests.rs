@@ -5,7 +5,7 @@
 )]
 
 use goodfetch_engine::response_limits::Limits;
-use goodfetch_page::page_value::{ObservedResponse, ResponseObserver};
+use goodfetch_page::page_value::{ObservedOrigin, ObservedResponse, ResponseObserver};
 use goodfetch_protocol::page::PageId;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -263,7 +263,7 @@ fn keeps_the_answer(depth: usize, limit: u64) -> bool {
             method: "GET",
             request_headers: &[],
             request_body: &[],
-            is_main_document: false,
+            origin: ObservedOrigin::Subresource,
             body_length: body.len(),
             status: 200,
             status_text: "OK",
@@ -565,5 +565,35 @@ fn url_search_params_encoding_differences_still_map_document_parameters() {
             "http://t.test/api/search?q=foo%20bar&filter%5Btag%5D=c%2fd&keep=x%7ey&page=1",
             "http://t.test/api/search?q=foo%20bar&filter%5Btag%5D=c%2fd&keep=x%7ey&page=2",
         ]
+    );
+}
+
+#[test]
+fn capture_ignores_responses_from_page_request() {
+    let capture = Capture::under(Limits::default());
+    let page_id = PageId("page".to_owned());
+    let headers = [("content-type".to_owned(), "application/json".to_owned())];
+    let body = br#"{"items":[1,2,3]}"#;
+    capture.on_response(
+        &ObservedResponse {
+            page_id: &page_id,
+            request_id: "req-direct",
+            url: "http://t.test/api/direct?page=1",
+            method: "GET",
+            request_headers: &[],
+            request_body: &[],
+            origin: ObservedOrigin::PageRequest,
+            body_length: body.len(),
+            status: 200,
+            status_text: "OK",
+            headers: &headers,
+            from_service_worker: false,
+            truncated: false,
+        },
+        Some(body),
+    );
+    assert!(
+        capture.calls().is_empty(),
+        "handler page.request calls must not be captured as page-initiated APIs"
     );
 }

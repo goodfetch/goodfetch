@@ -24,7 +24,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::run_trace::RequestLog;
 use goodfetch_page::BrowserRun;
-use goodfetch_page::page_value::{Kept, ObservedResponse, ResponseObserver};
+use goodfetch_page::page_value::{Kept, ObservedOrigin, ObservedResponse, ResponseObserver};
 use goodfetch_page::url_pattern::UrlPattern;
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails};
 use goodfetch_protocol::foxhound::crawl::{
@@ -329,7 +329,7 @@ impl ResponseObserver for KeptResponses {
     }
 
     fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
-        if response.truncated {
+        if response.truncated || response.origin == ObservedOrigin::PageRequest {
             return;
         }
         if !self
@@ -418,37 +418,39 @@ impl ResponseObserver for KeptResponses {
 #[derive(Clone, Debug)]
 pub(crate) struct CombinedObserver {
     observers: Vec<(Arc<dyn ResponseObserver>, usize)>,
+    kept: Kept,
 }
 
 impl CombinedObserver {
     pub(crate) fn new(observers: Vec<Arc<dyn ResponseObserver>>) -> Self {
+        let mut urls = Vec::new();
+        let mut documents = false;
+        let mut byte_cap = 0_usize;
         let observers = observers
             .into_iter()
             .map(|observer| {
-                let cap = observer.kept().byte_cap;
+                let kept = observer.kept();
+                let cap = kept.byte_cap;
+                urls.extend(kept.urls);
+                documents |= kept.documents;
+                byte_cap = byte_cap.max(cap);
                 (observer, cap)
             })
             .collect();
-        Self { observers }
+        Self {
+            observers,
+            kept: Kept {
+                urls,
+                documents,
+                byte_cap,
+            },
+        }
     }
 }
 
 impl ResponseObserver for CombinedObserver {
     fn kept(&self) -> Kept {
-        let mut urls = Vec::new();
-        let mut documents = false;
-        let mut byte_cap = 0_usize;
-        for (observer, _) in &self.observers {
-            let kept = observer.kept();
-            urls.extend(kept.urls);
-            documents |= kept.documents;
-            byte_cap = byte_cap.max(kept.byte_cap);
-        }
-        Kept {
-            urls,
-            documents,
-            byte_cap,
-        }
+        self.kept.clone()
     }
 
     fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {

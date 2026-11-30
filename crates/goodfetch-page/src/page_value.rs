@@ -1030,6 +1030,21 @@ impl PageValue {
     }
 }
 
+/// Where an [`ObservedResponse`] came from on a page (ADRs 0105, 0110, 0122):
+/// makes the impossible state of a `page.request` main-document navigation
+/// unrepresentable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservedOrigin {
+    /// A main-frame document navigation (or one of its redirect hops).
+    MainDocument,
+    /// A subresource, fetch/XHR, or child-frame request initiated by the page.
+    Subresource,
+    /// A handler's direct `page.request` hop (ignored by page-traffic observers
+    /// such as `KeptResponses` and `discovered_api::Capture`; archived by WARC
+    /// under `warc.content: all`).
+    PageRequest,
+}
+
 /// A response the engine observed on a page, one a service worker of its
 /// Session answered included.
 #[derive(Clone, Copy, Debug)]
@@ -1048,9 +1063,8 @@ pub struct ObservedResponse<'a> {
     pub request_headers: &'a [(String, String)],
     /// The request body bytes sent on this hop (empty when none).
     pub request_body: &'a [u8],
-    /// Whether this response answered a main-frame document navigation (or one
-    /// of its redirect hops).
-    pub is_main_document: bool,
+    /// Where this observed response originated.
+    pub origin: ObservedOrigin,
     /// The length of its whole body, after any content coding: more than
     /// the observer receives when its byte cap cut it; 0 for a body
     /// unavailable.

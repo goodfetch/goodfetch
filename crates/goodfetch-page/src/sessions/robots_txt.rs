@@ -174,6 +174,7 @@ impl Reader {
             limits,
             read: browser_fetch::BodyRead::Streamed,
             placeholders: None,
+            observe: None,
         };
         let (driver, document_continued) = engine_page.fetch_parts();
         let fetched = browser_fetch::send(driver, document_continued, steps, &request).await;

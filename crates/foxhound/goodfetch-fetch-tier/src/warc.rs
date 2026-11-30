@@ -8,7 +8,7 @@
 //! is done.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::{Bytes, BytesMut};
 use goodfetch_engine::clock::Clock;
@@ -16,7 +16,7 @@ use goodfetch_engine::mask::Mask;
 use goodfetch_engine::response_cache::{CacheRequest, ResponseHead};
 use goodfetch_engine::response_recording::SanitizedExchange;
 use goodfetch_engine::sync::StateOwner;
-use goodfetch_page::page_value::{Kept, ObservedResponse, ResponseObserver};
+use goodfetch_page::page_value::{Kept, ObservedOrigin, ObservedResponse, ResponseObserver};
 use goodfetch_page::url_pattern::UrlPattern;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::warc::WarcContent;
@@ -118,13 +118,19 @@ fn is_bodiless_or_redirect(method: &str, status: u16) -> bool {
         || (300..400).contains(&status)
 }
 
+static HTTP_SCHEME_PATTERN: OnceLock<UrlPattern> = OnceLock::new();
+
+fn http_scheme_pattern() -> UrlPattern {
+    HTTP_SCHEME_PATTERN
+        .get_or_init(|| UrlPattern::regex(r"^https?://").expect("invariant: scheme regex compiles"))
+        .clone()
+}
+
 impl ResponseObserver for WarcCapture {
     fn kept(&self) -> Kept {
         match self.content {
             WarcContent::All => Kept {
-                urls: vec![
-                    UrlPattern::regex(r"^https?://").expect("invariant: scheme regex compiles"),
-                ],
+                urls: vec![http_scheme_pattern()],
                 documents: true,
                 byte_cap: usize::MAX,
             },
@@ -137,7 +143,8 @@ impl ResponseObserver for WarcCapture {
     }
 
     fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
-        if self.content == WarcContent::Documents && !response.is_main_document {
+        if self.content == WarcContent::Documents && response.origin != ObservedOrigin::MainDocument
+        {
             return;
         }
         let Ok(url) = Url::parse(response.url) else {
@@ -354,7 +361,7 @@ mod tests {
             method: "GET",
             request_headers: &[],
             request_body: &[],
-            is_main_document: true,
+            origin: ObservedOrigin::MainDocument,
             body_length: 11,
             status: 200,
             status_text: "OK",
@@ -365,7 +372,7 @@ mod tests {
         let img_obs = ObservedResponse {
             request_id: "r2",
             url: "https://site.test/logo.png",
-            is_main_document: false,
+            origin: ObservedOrigin::Subresource,
             body_length: 4,
             headers: &img_headers,
             ..doc_obs
@@ -373,7 +380,7 @@ mod tests {
         let font_obs = ObservedResponse {
             request_id: "r3",
             url: "https://site.test/font.woff2",
-            is_main_document: false,
+            origin: ObservedOrigin::Subresource,
             body_length: 4,
             headers: &font_headers,
             ..doc_obs
@@ -381,7 +388,7 @@ mod tests {
         let data_obs = ObservedResponse {
             request_id: "r4",
             url: "data:image/png;base64,AA",
-            is_main_document: false,
+            origin: ObservedOrigin::Subresource,
             body_length: 2,
             headers: &img_headers,
             ..doc_obs

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
-use goodfetch_page::page_value::{ObservedResponse, ResponseObserver};
+use goodfetch_page::page_value::{ObservedOrigin, ObservedResponse, ResponseObserver};
 use goodfetch_page::url_pattern::UrlPattern;
 use goodfetch_protocol::foxhound::fetch::KeptResponseUrl;
 use goodfetch_protocol::page::PageId;
@@ -28,7 +28,7 @@ fn observed<'a>(
         method: "GET",
         request_headers: &[],
         request_body: &[],
-        is_main_document: false,
+        origin: ObservedOrigin::Subresource,
         body_length,
         status: 200,
         status_text: "OK",
@@ -259,4 +259,43 @@ async fn wait_returns_already_kept_wakes_on_arrival_and_names_settings_on_timeou
         "{}",
         err.message()
     );
+}
+
+#[test]
+fn ignores_responses_from_page_request_and_preserves_size_budget() {
+    let config = KeptResponsesConfig::compile(&[KeptResponseUrl::Glob("**/api/**".to_owned())], 16)
+        .expect("valid pattern");
+    let kept = KeptResponses::new("req-1".to_owned(), config, None);
+    let own_page = PageId("page-own".to_owned());
+    kept.bind_page(&own_page);
+
+    let headers = [("Content-Type".to_owned(), "application/json".to_owned())];
+    let mut from_req = observed(
+        &own_page,
+        "r-page-req",
+        "https://site.test/api/direct",
+        &headers,
+        16,
+        false,
+    );
+    from_req.origin = ObservedOrigin::PageRequest;
+    kept.on_response(&from_req, Some(b"0123456789abcdef"));
+
+    assert!(
+        kept.list(None).is_empty(),
+        "page.request response must not be stored in KeptResponses"
+    );
+
+    // Budget must still have all 16 bytes free for real page-initiated traffic.
+    let page_resp = observed(
+        &own_page,
+        "r-page",
+        "https://site.test/api/live",
+        &headers,
+        12,
+        false,
+    );
+    kept.on_response(&page_resp, Some(br#"{"ok":true!}"#));
+    assert_eq!(kept.list(None).len(), 1);
+    assert_eq!(kept.list(None)[0].request_id, "r-page");
 }

@@ -26,7 +26,7 @@ fn seed(site: &Site, path: &str) -> Value {
 /// The handler's answer for `params`'s page: a Record, the `blocked`
 /// failure with the cause its path names, or its own failure for a path
 /// naming `handler_failed`.
-fn answer(ctx: &mut crate::site::HandlerCtx<'_>, params: &Value) -> Value {
+fn answer(ctx: &mut crate::site::HandlerContext<'_>, params: &Value) -> Value {
     let url = params["crawl_request"]["url"].as_str().unwrap();
     if url.contains("handler_failed") {
         return json!({ "error": { "code": -32003, "message": "my bug", "data": {

@@ -281,6 +281,12 @@ fn served(connection: &mut Connection, operation: &str, params: &Value) -> Resul
                 }),
             )?;
             let pushed = connection.answer(push_id)?;
+            if pushed.message.get("result").is_none() {
+                return Err(Gone::Failed(format!(
+                    "crawl_request.push failed: {}",
+                    pushed.message
+                )));
+            }
             queued.extend(pushed.others);
             connection.reply(&message["id"], &json!({}))?;
         }

@@ -51,12 +51,12 @@ fn a_reader_that_stalls_does_not_hold_back_a_crawl_of_the_proving_ground() {
             json!({ "url": proving_ground.url("scale.test", &format!("/items/{item}")), "label": "item" })
         })
         .collect();
-    let mut handler = |ctx: &mut crate::site::DaemonHandlerCtx<'_>, params: &Value| {
+    let mut handler = |ctx: &mut crate::site::HandlerContext<'_>, params: &Value| {
         let url = params["crawl_request"]["url"].as_str().unwrap();
         ctx.push(params, "items", json!({ "url": url }));
         Some(json!({ "result": {} }))
     };
-    crate::site::call_handling_daemon(
+    crate::site::call_handling(
         &mut crawler,
         "start",
         "crawl.start",
@@ -78,7 +78,7 @@ fn a_reader_that_stalls_does_not_hold_back_a_crawl_of_the_proving_ground() {
         }));
     }
 
-    let report = crate::site::call_handling_daemon(
+    let report = crate::site::call_handling(
         &mut crawler,
         "finish",
         "run.finish",

@@ -625,7 +625,7 @@ fn handler_start_params(run_id: &str, seeds: &[Value], settings: &Value) -> Valu
     })
 }
 
-fn push_url_record(ctx: &mut crate::site::HandlerCtx<'_>, params: &Value) -> Value {
+fn push_url_record(ctx: &mut crate::site::HandlerContext<'_>, params: &Value) -> Value {
     let url = params["crawl_request"]["url"].as_str().unwrap_or_default();
     ctx.push(params, "pages", json!({ "url": url }));
     json!({ "result": {} })
@@ -699,7 +699,7 @@ fn failed_warc_write_stops_run_resumably_and_resume_continues_same_files() {
 
     let mut blocked_rollover = false;
     let mut handle_run1 =
-        |ctx: &mut crate::site::HandlerCtx<'_>, params: &Value| -> Option<Value> {
+        |ctx: &mut crate::site::HandlerContext<'_>, params: &Value| -> Option<Value> {
             let url = params["crawl_request"]["url"].as_str().unwrap_or_default();
             if url.ends_with("/p2") && !blocked_rollover {
                 assert_eq!(warc_files_in(&warc_dir).len(), 1);
@@ -750,7 +750,7 @@ fn failed_warc_write_stops_run_resumably_and_resume_continues_same_files() {
         &resolve,
         &json!({ "enabled": true, "content": "documents", "compression": "gzip", "max_file_size": 1_048_576 }),
     );
-    let mut handle_run2 = |ctx: &mut crate::site::HandlerCtx<'_>,
+    let mut handle_run2 = |ctx: &mut crate::site::HandlerContext<'_>,
                            params: &Value|
      -> Option<Value> { Some(push_url_record(ctx, params)) };
     let resumed_start = crate::site::call_handling(
@@ -928,8 +928,9 @@ fn warc_filesystem_at_critical_stops_run_resumably_and_resume_continues() {
 
     free_filesystem(&filler);
 
-    let mut handle_resume =
-        |ctx: &mut crate::site::HandlerCtx<'_>, params: &Value| Some(push_url_record(ctx, params));
+    let mut handle_resume = |ctx: &mut crate::site::HandlerContext<'_>, params: &Value| {
+        Some(push_url_record(ctx, params))
+    };
     let resumed_start = crate::site::call_handling(
         &mut engine,
         "start-2",
@@ -1052,7 +1053,7 @@ fn secret_canaries_are_absent_from_warc_files() {
             }
         }),
     );
-    let mut handle = |ctx: &mut crate::site::HandlerCtx<'_>, params: &Value| -> Option<Value> {
+    let mut handle = |ctx: &mut crate::site::HandlerContext<'_>, params: &Value| -> Option<Value> {
         if params.get("hook").is_some() {
             Some(json!({
                 "result": {
@@ -1216,13 +1217,12 @@ fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state(
         "datasets": [{ "name": "pages" }],
         "settings": settings,
     });
-    let mut handle =
-        |ctx: &mut crate::site::DaemonHandlerCtx<'_>, params: &Value| -> Option<Value> {
-            let url = params["crawl_request"]["url"].as_str().unwrap_or_default();
-            ctx.push(params, "pages", json!({ "url": url }));
-            Some(json!({ "result": {} }))
-        };
-    let started = crate::site::call_handling_daemon(
+    let mut handle = |ctx: &mut crate::site::HandlerContext<'_>, params: &Value| -> Option<Value> {
+        let url = params["crawl_request"]["url"].as_str().unwrap_or_default();
+        ctx.push(params, "pages", json!({ "url": url }));
+        Some(json!({ "result": {} }))
+    };
+    let started = crate::site::call_handling(
         &mut client,
         "start-1",
         "crawl.start",
@@ -1230,7 +1230,7 @@ fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state(
         &mut handle,
     );
     assert_eq!(started["result"]["started_as"], "new", "{started}");
-    let stopped = crate::site::call_handling_daemon(
+    let stopped = crate::site::call_handling(
         &mut client,
         "finish-1",
         "run.finish",
@@ -1250,7 +1250,7 @@ fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state(
     free_filesystem(&filler);
     wait_storage_metrics_at(ops_addr, &ops_token, pid, &warc_dir, "warc", "0");
 
-    let resumed = crate::site::call_handling_daemon(
+    let resumed = crate::site::call_handling(
         &mut client,
         "start-2",
         "crawl.start",
@@ -1258,7 +1258,7 @@ fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state(
         &mut handle,
     );
     assert_eq!(resumed["result"]["started_as"], "resumed", "{resumed}");
-    let finished = crate::site::call_handling_daemon(
+    let finished = crate::site::call_handling(
         &mut client,
         "finish-2",
         "run.finish",

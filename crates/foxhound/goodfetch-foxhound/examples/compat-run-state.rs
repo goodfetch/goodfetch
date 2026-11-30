@@ -23,7 +23,7 @@
 //! differ and stop the rule, and a sitemap seed whose sitemap it reads as
 //! listing an entry no rule matches and one the scope refuses, beside one
 //! whose sitemap answered 404, whose handler enqueues a `forefront` request on another domain from the
-//! first and pushes there a Record the engine rejects into its rejection table, answers Records for its two Datasets, `pages` with a schema and
+//! first and pushes there a Record the engine rejects into its rejection table, pushes Records for its two Datasets, `pages` with a schema and
 //! a key and `links` with neither, for the first, the `POST` and that request and
 //! fails on the second, whose first byte never came, so its
 //! domain still backs off when `run.finish` ends it, and whose last site
@@ -1206,47 +1206,92 @@ fn push_record(request: &Value, id: &str, dataset: &str, record: &Value) -> Valu
     })
 }
 
-/// What the home page's attempt sends after `received`, the reply to its
-/// enqueue or to each push: the rejected push, then its `pages` and `links`
-/// pushes, then its answer, which ends the attempt; `None` for any other
-/// message.
-fn after_enqueue(enqueuing: &mut Option<Value>, received: &Value) -> Result<Option<Value>, String> {
-    let Some(request) = enqueuing.as_ref() else {
-        return Ok(None);
-    };
-    if received["id"] == "enqueue" {
-        if received["result"]["kind"] != "added" {
-            return Err(format!("the enqueue failed: {received}"));
-        }
-        return Ok(Some(reject(request)));
-    }
-    if received["id"] == "reject" {
-        if received["error"]["data"]["code"] != "record_invalid" {
-            return Err(format!("the push was not rejected: {received}"));
-        }
-        return Ok(Some(push_record(
+/// Which of a `"home"` request's two Records is currently in flight.
+enum PushStage {
+    Pages,
+    Links,
+}
+
+/// An in-flight `"home"` handler request pushing its `pages` and `links`
+/// Records before answering `{}`.
+struct HomePush {
+    request: Value,
+    stage: PushStage,
+}
+
+/// Starts pushing `pages` and `links` for a `"home"` handler request and
+/// tracks it in `pushing` under its `pages` push id.
+fn start_home_pushes(pushing: &mut BTreeMap<String, HomePush>, request: Value) -> Value {
+    let handle_id = &request["id"];
+    let push_id = format!("push-pages-{handle_id}");
+    let message = push_record(
+        &request,
+        &push_id,
+        "pages",
+        &json!({ "url": "https://shop.test/", "title": "Shop" }),
+    );
+    pushing.insert(
+        push_id,
+        HomePush {
             request,
-            "push-pages",
-            "pages",
-            &json!({ "url": "https://shop.test/", "title": "Shop" }),
-        )));
-    }
-    if received["id"] == "push-pages" {
-        if received.get("result").is_none() {
-            return Err(format!("the pages push failed: {received}"));
+            stage: PushStage::Pages,
+        },
+    );
+    message
+}
+
+/// What a `"home"` attempt sends after `received`, the reply to its enqueue,
+/// rejected push, or `pages`/`links` push: the next step in sequence, ending
+/// with its empty answer; `None` for any other message.
+fn after_home_step(
+    enqueuing: &mut Option<Value>,
+    pushing: &mut BTreeMap<String, HomePush>,
+    received: &Value,
+) -> Result<Option<Value>, String> {
+    if let Some(request) = enqueuing.as_ref() {
+        if received["id"] == "enqueue" {
+            if received["result"]["kind"] != "added" {
+                return Err(format!("the enqueue failed: {received}"));
+            }
+            return Ok(Some(reject(request)));
         }
-        return Ok(Some(push_record(
-            request,
-            "push-links",
-            "links",
-            &json!({ "href": "https://shop.test/broken" }),
-        )));
-    }
-    if received["id"] == "push-links" {
-        if received.get("result").is_none() {
-            return Err(format!("the links push failed: {received}"));
+        if received["id"] == "reject" {
+            if received["error"]["data"]["code"] != "record_invalid" {
+                return Err(format!("the push was not rejected: {received}"));
+            }
+            let request = enqueuing
+                .take()
+                .ok_or_else(|| "missing enqueuing request".to_owned())?;
+            return Ok(Some(start_home_pushes(pushing, request)));
         }
-        return Ok(enqueuing.take().map(|request| handle(&request)));
+    }
+    if let Some(id) = received["id"].as_str()
+        && let Some(pending) = pushing.remove(id)
+    {
+        if received.get("result").is_none() {
+            return Err(format!("the home push {id} failed: {received}"));
+        }
+        return match pending.stage {
+            PushStage::Pages => {
+                let handle_id = &pending.request["id"];
+                let links_id = format!("push-links-{handle_id}");
+                let message = push_record(
+                    &pending.request,
+                    &links_id,
+                    "links",
+                    &json!({ "href": "https://shop.test/broken" }),
+                );
+                pushing.insert(
+                    links_id,
+                    HomePush {
+                        request: pending.request,
+                        stage: PushStage::Links,
+                    },
+                );
+                Ok(Some(message))
+            }
+            PushStage::Links => Ok(Some(handle(&pending.request))),
+        };
     }
     Ok(None)
 }
@@ -1385,6 +1430,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut messages = BufReader::new(reader).lines();
             let mut last = Value::Null;
             let mut enqueuing = None;
+            let mut pushing = BTreeMap::new();
             // The home page's handler request, held until `compat.learned`
             // answered.
             let mut home = None;
@@ -1406,10 +1452,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } else {
                                 home = Some(received);
                             }
+                        } else if received["params"]["crawl_request"]["label"] == "home" {
+                            let push = start_home_pushes(&mut pushing, received);
+                            writer.write_all(&line(&push)?).await?;
                         } else {
                             writer.write_all(&line(&handle(&received))?).await?;
                         }
-                    } else if let Some(next) = after_enqueue(&mut enqueuing, &received)? {
+                    } else if let Some(next) =
+                        after_home_step(&mut enqueuing, &mut pushing, &received)?
+                    {
                         writer.write_all(&line(&next)?).await?;
                     } else if received["id"] == message["id"] {
                         if received.get("error").is_some() {

@@ -132,7 +132,7 @@ fn crawled_on_the_daemon(endpoint: &DaemonEndpoint, token: &str, crawl: &Value) 
         endpoint,
         &Hello::needing(Product::Foxhound).id("hello").token(token),
     );
-    let mut handler = |ctx: &mut crate::site::DaemonHandlerCtx<'_>, params: &Value| {
+    let mut handler = |ctx: &mut crate::site::HandlerContext<'_>, params: &Value| {
         ctx.push(
             params,
             "pages",
@@ -140,8 +140,8 @@ fn crawled_on_the_daemon(endpoint: &DaemonEndpoint, token: &str, crawl: &Value) 
         );
         Some(json!({ "result": {} }))
     };
-    crate::site::call_handling_daemon(&mut client, "start", "crawl.start", crawl, &mut handler);
-    crate::site::call_handling_daemon(
+    crate::site::call_handling(&mut client, "start", "crawl.start", crawl, &mut handler);
+    crate::site::call_handling(
         &mut client,
         "finish",
         "run.finish",

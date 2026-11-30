@@ -1207,7 +1207,7 @@ fn a_label_whose_segments_disagree_is_split_by_first_segment_and_a_segment_that_
 
 /// A crawl request's handler that pushes one Record naming its URL via
 /// `crawl_request.push` and replies `{}`, the same on every tier.
-fn same_everywhere(ctx: &mut crate::site::HandlerCtx<'_>, params: &Value) -> Value {
+fn same_everywhere(ctx: &mut crate::site::HandlerContext<'_>, params: &Value) -> Value {
     ctx.push(
         params,
         "pages",
@@ -1275,7 +1275,7 @@ fn the_tier_a_label_learned_survives_a_resume() {
     let mut resuming = engine_on(&env, &cache);
 
     let mut after = Vec::new();
-    let mut answer = |ctx: &mut crate::site::HandlerCtx<'_>, params: &Value| {
+    let mut answer = |ctx: &mut crate::site::HandlerContext<'_>, params: &Value| {
         after.push((
             path_of(params["crawl_request"]["url"].as_str().unwrap()),
             params["tier"].clone(),

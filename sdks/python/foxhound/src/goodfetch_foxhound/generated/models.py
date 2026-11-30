@@ -3768,10 +3768,7 @@ class InvalidRecord(BaseModel):
     issues: list[RecordIssue]
     """Each way it does not hold, at least one."""
     position: Annotated[int, Field(ge=0)]
-    """
-    Its position, from 0, among the Records pushed together, or among
-    those of the handler's answer.
-    """
+    """Its position, from 0, among the Records pushed together."""
 
 
 class LearnedRule(BaseModel):
@@ -3879,7 +3876,7 @@ class RecordInvalidDetails(BaseModel):
     """
     The Record's number in its Dataset when an SDK reading it from
     `run.records` could not parse it, which `records` then holds at
-    position 0; absent when a push or a handler's answer is refused.
+    position 0; absent when a push is refused.
     """
     records: list[InvalidRecord]
     """Each Record that does not hold, in position order, at least one."""

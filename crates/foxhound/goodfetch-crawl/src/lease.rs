@@ -174,8 +174,9 @@ impl Leases {
         self
     }
 
-    /// The same, each commit checking its Records against `datasets`, the
-    /// crawl's, built once as it opened (ADR 0138).
+    /// The same, each commit reading its crawl's Dataset settings
+    /// (`keeps_records`, `indexes_records`) from `datasets`, built once as
+    /// the crawl opened (ADR 0138).
     #[must_use]
     pub(crate) fn checking_against(mut self, datasets: Datasets) -> Self {
         self.datasets = datasets;

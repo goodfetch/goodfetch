@@ -3883,8 +3883,7 @@ export interface InvalidRecord {
    */
   issues: RecordIssue[];
   /**
-   * Its position, from 0, among the Records pushed together, or among
-   * those of the handler's answer.
+   * Its position, from 0, among the Records pushed together.
    */
   position: number;
 }
@@ -4026,7 +4025,7 @@ export interface RecordInvalidDetails {
   /**
    * The Record's number in its Dataset when an SDK reading it from
    * `run.records` could not parse it, which `records` then holds at
-   * position 0; absent when a push or a handler's answer is refused.
+   * position 0; absent when a push is refused.
    */
   number?: number | null;
   /**

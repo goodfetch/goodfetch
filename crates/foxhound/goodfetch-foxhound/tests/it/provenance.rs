@@ -278,8 +278,8 @@ fn decompressed_exports(
 /// A Record pushed holding a value the Run resolved, here its
 /// key-encryption key, which `run_state.key_reference` names, is kept as
 /// `%run_state.key_reference%` in its Dataset, as is one its schema
-/// refused in the Dataset's rejection table, and as is a Record of the
-/// handler's answer; `run.records` reads it so, and the canary is found
+/// refused in the Dataset's rejection table; `run.records` reads it so,
+/// and the canary is found
 /// nowhere in the Run's folder nor in the Dataset's Exports: JSON, a CSV
 /// compressed with gzip, and an XLSX workbook, each part of it read
 /// decompressed, each holding the placeholder instead (ticket #972).

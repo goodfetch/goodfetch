@@ -868,7 +868,7 @@ fn a_crawl_resumed_after_its_schema_changed_checks_new_records_against_it_and_ea
     killed.kill();
 
     let mut resuming = site.engine(&env);
-    let mut answer = |ctx: &mut crate::site::HandlerCtx<'_>, params: &Value| {
+    let mut answer = |ctx: &mut crate::site::HandlerContext<'_>, params: &Value| {
         assert_eq!(params["crawl_request"]["url"], site.page("/b"));
         ctx.push(params, "books", second.clone());
         Some(json!({ "result": {} }))

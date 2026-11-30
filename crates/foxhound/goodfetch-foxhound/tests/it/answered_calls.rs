@@ -14,7 +14,7 @@ use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 
 use crate::seeds::{Came, STREAM, next_for_stream, seed, send_seeds};
-use crate::site::{HandlerCtx, Site, call_handling};
+use crate::site::{HandlerContext, Site, call_handling};
 
 /// The Run ID of the crawl the case kills.
 const RUN_ID: &str = "answered";
@@ -24,7 +24,7 @@ const RUN_ID: &str = "answered";
 fn start(
     engine: &mut Attached,
     failing: &str,
-    handler: &mut impl FnMut(&mut HandlerCtx<'_>, &Value) -> Option<Value>,
+    handler: &mut impl FnMut(&mut HandlerContext<'_>, &Value) -> Option<Value>,
 ) -> Value {
     call_handling(
         engine,
@@ -103,7 +103,7 @@ fn at_batch_a_kill_right_after_an_answer_loses_no_call_that_no_page_will_make_ag
 
     let mut resuming = site.engine(&env);
     let handled = RefCell::new(Vec::new());
-    let mut answer = |ctx: &mut HandlerCtx<'_>, params: &Value| {
+    let mut answer = |ctx: &mut HandlerContext<'_>, params: &Value| {
         let url = params["crawl_request"]["url"].clone();
         handled.borrow_mut().push(url.clone());
         ctx.push(params, "pages", json!({ "url": url }));

@@ -40,7 +40,7 @@ pub(crate) async fn stage(
     run_id: &RunId,
     crawl_request_id: &str,
     lease_epoch: u64,
-    dataset: &str,
+    dataset: String,
     records: Vec<RecordData>,
     crawls: &Crawls,
 ) -> Result<(), CallError> {
@@ -74,7 +74,6 @@ pub(crate) async fn stage(
     // check is a validation, so it runs off the async workers.
     let work = run.browser.identity.metrics().counted_work().clone();
     let work_item = crawl_request_id.to_owned();
-    let dataset = dataset.to_owned();
     let staged = run
         .browser
         .identity
@@ -114,7 +113,7 @@ async fn push(
         &run_id,
         &crawl_request_id,
         lease_epoch,
-        &dataset,
+        dataset,
         records,
         &crawls,
     )

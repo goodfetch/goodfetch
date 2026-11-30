@@ -5,8 +5,8 @@
 //! request (Collie's `page_formats_schema`) with the Record's `status` and
 //! `fetched_at`; a start that also declares a Dataset is refused with
 //! `invalid_params`. Each attempt reads the formats of the page its tier
-//! served, as `page.formats` answers them, and answers one Record of
-//! `pages`, committed under its lease as a handler's answer is; under
+//! served, as `page.formats` answers them, and pushes one Record of
+//! `pages`, committed under its lease as a handler's push is; under
 //! `follow: scope` it first admits every `a[href]` link of the page as
 //! `enqueueLinks` does, staged with the attempt, and under `follow:
 //! sitemap` the start seeds the sitemaps each seed's site names in its
@@ -718,7 +718,7 @@ impl CodeFree {
             &params.run_id,
             request_id,
             params.lease_epoch,
-            CODE_FREE_DATASET,
+            CODE_FREE_DATASET.to_owned(),
             vec![data],
             &self.crawls,
         )
@@ -765,7 +765,7 @@ impl CodeFree {
                 &params.run_id,
                 &params.crawl_request.id,
                 params.lease_epoch,
-                dataset,
+                dataset.clone(),
                 vec![data],
                 &self.crawls,
             )

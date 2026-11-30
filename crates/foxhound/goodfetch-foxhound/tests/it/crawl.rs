@@ -23,7 +23,7 @@ use goodfetch_test_support::TestEnv;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use crate::site::{HandlerCtx, Site, call_handling, path_of};
+use crate::site::{HandlerContext, Site, call_handling, path_of};
 
 fn seeds(site: &Site) -> Value {
     json!([
@@ -45,7 +45,7 @@ fn a_crawl_on_foxhounds_executable_commits_its_handlers_records_once_in_its_own_
         &json!({ "run_id": "shop", "seeds": seeds(&site), "labels": { "page": {} } }),
         &mut |_| None,
     );
-    let mut handler = |ctx: &mut HandlerCtx<'_>, params: &Value| {
+    let mut handler = |ctx: &mut HandlerContext<'_>, params: &Value| {
         let flaky = params["crawl_request"]["payload"]["flaky"] == true;
         Some(if flaky && params["attempt"] == 1 {
             json!({ "error": { "code": -32003, "message": "try again", "data": { "code": "retry_requested", "retryable": true } } })
@@ -147,16 +147,6 @@ fn cancel_of_run_finish_in_flight_answers_call_cancelled() {
 /// (`crawl.handler.concurrency`).
 const HANDLER_CONCURRENCY: usize = 16;
 
-/// A slow handler holds the crawl back: no more than the handler
-/// concurrency's requests wait for it, and once it answers, every work
-/// item's Records are committed once. A subscriber that grants no credits
-/// holds back nothing only Foxhound produces, since Records are read from
-/// run state (ADR 0103), and its queue still gets every axis change. It
-/// subscribes once `crawl.start` answered, from the start of the engine
-/// instance its `hello` named: the engine runs a Connection's calls
-/// concurrently, so a subscription sent before `crawl.start` may still be
-/// armed after the Run's first axis change.
-///
 /// Pushes one `{ "url": ... }` Record for `request` and appends any interleaved
 /// `crawl_request.handle` requests into `waiting`.
 fn push_held_url(
@@ -183,6 +173,16 @@ fn push_held_url(
     );
 }
 
+/// A slow handler holds the crawl back: no more than the handler
+/// concurrency's requests wait for it, and once it answers, every work
+/// item's Records are committed once. A subscriber that grants no credits
+/// holds back nothing only Foxhound produces, since Records are read from
+/// run state (ADR 0103), and its queue still gets every axis change. It
+/// subscribes once `crawl.start` answered, from the start of the engine
+/// instance its `hello` named: the engine runs a Connection's calls
+/// concurrently, so a subscription sent before `crawl.start` may still be
+/// armed after the Run's first axis change.
+///
 /// Covers: story:3-8, event:run.axes_changed
 #[test]
 fn a_slow_handler_holds_the_crawl_back_and_a_slow_subscriber_loses_no_record_or_axis_change() {
@@ -303,7 +303,7 @@ fn a_crawls_outcomes_and_failed_requests_are_read_on_foxhounds_executable() {
         &json!({ "run_id": "endings", "seeds": seeds, "labels": { "page": {} } }),
         &mut |_| None,
     );
-    let mut handler = |ctx: &mut HandlerCtx<'_>, params: &Value| {
+    let mut handler = |ctx: &mut HandlerContext<'_>, params: &Value| {
         let failure = |code: &str, extra: Value| {
             let mut data = json!({ "code": code, "retryable": false });
             data.as_object_mut()
@@ -386,7 +386,7 @@ fn a_crawls_outcomes_and_failed_requests_are_read_on_foxhounds_executable() {
 }
 
 /// The handler of the keep-alive crawls: one Record naming each page.
-fn record_the_page(ctx: &mut HandlerCtx<'_>, params: &Value) -> Value {
+fn record_the_page(ctx: &mut HandlerContext<'_>, params: &Value) -> Value {
     ctx.push(
         params,
         "pages",

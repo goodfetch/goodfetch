@@ -133,7 +133,7 @@ fn a_challenge_met_over_http_moves_its_request_to_the_browser_and_its_domain_sta
         &crawl_settings(&proving_ground, "auto"),
         &mut |_, handle| {
             handled_by.push(seen(handle));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, "moved");
@@ -201,7 +201,7 @@ fn a_challenge_under_a_forced_http_tier_ends_its_request_blocked_and_never_moves
         &crawl_settings(&proving_ground, "http"),
         &mut |_, handle| {
             handled_by.push(seen(handle));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, "forced");
@@ -270,7 +270,7 @@ fn with_block_classification_off_a_challenge_page_is_handled_as_it_is() {
         ),
         &mut |_, handle| {
             handled_by.push(seen(handle));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, "unclassified");
@@ -327,7 +327,7 @@ fn a_challenge_the_programs_code_names_moves_its_request_to_the_browser_as_a_det
                     "code": "blocked", "retryable": false, "cause": "challenge",
                 } } })
             } else {
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             }
         },
     );
@@ -398,7 +398,7 @@ fn a_challenge_a_handlers_goto_meets_over_http_moves_its_request_to_the_browser(
                     &json!({ "page_id": handle["page_id"], "url": challenge }),
                 );
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, "navigated");
@@ -571,7 +571,8 @@ fn under_transport_a_call_only_the_browser_serves_runs_again_in_a_browser_sessio
                     return json!({ "error": reply["error"] });
                 }
             }
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "path": path } }] } })
+            inside.push(handle, "pages", json!({ "path": path }));
+            json!({ "result": {} })
         },
     );
     let outcomes = engine.call(
@@ -670,7 +671,7 @@ fn under_transport_a_challenge_moves_its_request_to_a_browser_session(#[case] pl
                     "code": "blocked", "retryable": false, "cause": "challenge",
                 } } })
             } else {
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             }
         },
     );
@@ -712,5 +713,112 @@ fn under_transport_a_challenge_moves_its_request_to_a_browser_session(#[case] pl
             vec![json!("succeeded"); 3],
         ),
         "{handled_by:?}"
+    );
+}
+
+/// An `http` run that passes its Page check and then escalates when its
+/// handler calls a browser-only page operation is discarded and teaches the
+/// Frontier nothing: pending pages on the Label are not merged on the
+/// discarded lesson (issue 1775).
+///
+/// Covers: story:6-216, setting:fetch.tier
+#[test]
+fn a_discarded_escalated_http_run_teaches_the_frontier_nothing() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let (host, ip) = ("learning.test", proving_ground.address().ip().to_string());
+    let origin = proving_ground.url(host, "");
+    let (escalated, pending) = ("/shop/3?n=3&ref=3", "/shop/3?n=7&ref=7");
+    let settings = json!({
+        "fetch": { "tier": "auto", "http_from": "browser", "sample": { "count": 1 } },
+        "session": { "pool": { "max_size": 1 } },
+        "egress": { "private_ranges": [host] },
+        "network": { "resolve": { host: [ip] } },
+        "run_state": { "batch": { "per_attempt": true } },
+    });
+    let seeds: Vec<Value> = [
+        "/shop/3?n=4",
+        "/shop/3?n=1",
+        "/shop/3?n=1&ref=1",
+        "/shop/3?n=2",
+        "/shop/3?n=2&ref=2",
+        "/shop/3?n=3",
+        "/shop/3?n=7",
+        escalated,
+        pending,
+    ]
+    .into_iter()
+    .map(|path| json!({ "url": format!("{origin}{path}"), "label": "page" }))
+    .collect();
+
+    let mut handled_by = Vec::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        "escalated-teaches-nothing",
+        &seeds,
+        &json!({ "page": {} }),
+        &settings,
+        &mut |inside, handle| {
+            let url = handle["crawl_request"]["url"].as_str().unwrap();
+            let path = url.strip_prefix(&origin).unwrap().to_owned();
+            let tier = handle["tier"].clone();
+            handled_by.push((path.clone(), tier.clone()));
+            if path == escalated && tier == "http" {
+                let reply = inside.call(
+                    "page.evaluate",
+                    &json!({ "page_id": handle["page_id"], "function": "() => document.title" }),
+                );
+                if reply.get("error").is_some() {
+                    return json!({ "error": reply["error"] });
+                }
+            }
+            inside.push(handle, "pages", json!({ "path": path }));
+            json!({ "result": {} })
+        },
+    );
+    let run = json!({ "run_id": "escalated-teaches-nothing" });
+    let outcomes = engine.call("outcomes", "run.outcomes", &run, &mut |_| None);
+    let report = engine.call("report", "run.report", &run, &mut |_| None);
+    assert!(engine.finished());
+
+    let escalated_tiers: Vec<Value> = handled_by
+        .iter()
+        .filter(|(path, _)| path == escalated)
+        .map(|(_, tier)| tier.clone())
+        .collect();
+    let pending_url = format!("{origin}{pending}");
+    let pending_outcome = outcomes["result"]["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|outcome| outcome["request"]["url"].as_str() == Some(pending_url.as_str()))
+        .map(|outcome| outcome["kind"].clone());
+    let rules = report["result"]["learned_rules"].as_array().unwrap();
+    let merged: Vec<&Value> = rules
+        .iter()
+        .flat_map(|rule| rule["merged"].as_array().into_iter().flatten())
+        .collect();
+    let mentions_escalated = rules.iter().any(|rule| {
+        rule["evidence"]
+            .as_str()
+            .is_some_and(|e| e.contains(escalated))
+    });
+    assert_eq!(
+        (
+            &finished["result"]["lifecycle"],
+            escalated_tiers,
+            pending_outcome,
+            merged,
+            mentions_escalated,
+        ),
+        (
+            &json!("finished"),
+            vec![json!("http"), json!("browser")],
+            Some(json!("succeeded")),
+            Vec::<&Value>::new(),
+            false,
+        ),
+        "handled_by={handled_by:?}, rules={rules:?}"
     );
 }

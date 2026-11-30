@@ -23,6 +23,7 @@ use goodfetch_protocol::run::{RUN_ABORT, RunAbortParams, RunId, RunOwner, RunRep
 use goodfetch_protocol::settings::TIMEOUT_CLOSE;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::attached::read_token;
@@ -30,7 +31,7 @@ use crate::clock::Clock;
 use crate::daemon::files::DaemonFiles;
 use crate::deadline::Deadline;
 use crate::home::Home;
-use crate::runs::{Aborter, Forwarder, ReadAnswer};
+use crate::runs::{Aborter, ForwardAnswer, ForwardDeadline, ForwardedCall, Forwarder};
 use crate::settings::Settings;
 use crate::tasks::TaskOwner;
 use crate::transport::Connection;
@@ -58,6 +59,12 @@ enum NoAnswer {
     /// The owner did not answer `hello` within [`HELLO_DEADLINE`].
     #[error("no answer to `hello`")]
     HelloUnanswered,
+    /// `hello`'s answer could not be read.
+    #[error("`hello` unread: {0}")]
+    HelloUnread(#[source] io::Error),
+    /// The Connection ended before `hello` was answered.
+    #[error("the Connection closed before `hello` was answered")]
+    HelloClosed,
     /// The owner did not answer the call within its deadline.
     #[error("no answer to `{0}`")]
     CallUnanswered(String),
@@ -76,12 +83,37 @@ enum NoAnswer {
     /// The Connection ended before the answer.
     #[error("the Connection closed")]
     Closed,
+    /// This engine stopped while waiting for the answer.
+    #[error("this engine stopped waiting")]
+    Cancelled,
     /// An abort answered with the failure of this code.
     #[error("answered `{0}`")]
     Failed(String),
     /// An abort's answer is no Run report.
     #[error("no Run report: {0}")]
     NoReport(#[source] serde_json::Error),
+}
+
+impl NoAnswer {
+    /// Classifies a failed forwarded call into whether the owner could not be
+    /// reached before receiving the call, accepted the call without answering,
+    /// or this engine stopped waiting.
+    fn as_forwarded_call(&self) -> ForwardedCall {
+        match self {
+            Self::Unconnected(_)
+            | Self::HelloRefused(_)
+            | Self::HelloUnanswered
+            | Self::HelloUnread(_)
+            | Self::HelloClosed
+            | Self::NotSent { .. } => ForwardedCall::Unreachable,
+            Self::CallUnanswered(_)
+            | Self::Unread(_)
+            | Self::Closed
+            | Self::Failed(_)
+            | Self::NoReport(_) => ForwardedCall::Unanswered,
+            Self::Cancelled => ForwardedCall::Cancelled,
+        }
+    }
 }
 
 /// Forwards to the owner the Run index names: a Daemon of one major, or an
@@ -177,7 +209,14 @@ impl Forwarder for ToOwner {
             let hello = self.hello_from(surface, token, Product::Collie);
             let deadline = Some(self.answer_deadline().await);
             let answered = self
-                .call(&endpoint, &hello, RUN_ABORT.name, &params, deadline)
+                .call(
+                    &endpoint,
+                    &hello,
+                    RUN_ABORT.name,
+                    &params,
+                    deadline,
+                    Some(tasks.token()),
+                )
                 .await;
             let report = match answered {
                 Ok(Ok(report)) => serde_json::from_value(report).map_err(NoAnswer::NoReport),
@@ -194,26 +233,43 @@ impl Forwarder for ToOwner {
         })
     }
 
-    fn read<'a>(
+    fn forward<'a>(
         &'a self,
         owner: &'a RunOwner,
         needs: Product,
         method: &'static str,
         params: Value,
+        deadline: ForwardDeadline,
         tasks: &'a TaskOwner,
-    ) -> ReadAnswer<'a> {
+    ) -> ForwardAnswer<'a> {
         Box::pin(async move {
-            let (endpoint, token) = self.reach(owner, tasks).await?;
+            let Some((endpoint, token)) = self.reach(owner, tasks).await else {
+                return if tasks.token().is_cancelled() {
+                    ForwardedCall::Cancelled
+                } else {
+                    ForwardedCall::Unreachable
+                };
+            };
             let hello = self.hello(token, needs);
-            let deadline = Some(self.answer_deadline().await);
+            let deadline = match deadline {
+                ForwardDeadline::Default => Some(self.answer_deadline().await),
+                ForwardDeadline::None => None,
+            };
             match self
-                .call(&endpoint, &hello, method, &params, deadline)
+                .call(
+                    &endpoint,
+                    &hello,
+                    method,
+                    &params,
+                    deadline,
+                    Some(tasks.token()),
+                )
                 .await
             {
-                Ok(answer) => Some(answer),
+                Ok(answer) => ForwardedCall::Answered(answer),
                 Err(reason) => {
-                    tracing::debug!(%owner, method, %reason, "the Run's owner did not answer a read");
-                    None
+                    tracing::debug!(%owner, method, %reason, "the Run's owner did not answer a forwarded call");
+                    reason.as_forwarded_call()
                 }
             }
         })
@@ -235,6 +291,7 @@ impl ToOwner {
         method: &'static str,
         params: &impl serde::Serialize,
         deadline: Option<Duration>,
+        cancel: Option<&CancellationToken>,
     ) -> Result<Result<Value, ErrorObject>, NoAnswer> {
         let span = trace::client_span(method);
         let mut params = serde_json::to_value(params).expect("invariant: params encode");
@@ -264,7 +321,7 @@ impl ToOwner {
             let connection = transport::connect_daemon(owner)
                 .await
                 .map_err(NoAnswer::Unconnected)?;
-            self.exchange(connection, hello, (method, &params), deadline)
+            self.exchange(connection, hello, (method, &params), deadline, cancel)
                 .await
         }
         .instrument(span.clone())
@@ -285,28 +342,46 @@ impl ToOwner {
         hello: &HelloParams,
         (method, params): (&str, &Value),
         deadline: Option<Duration>,
+        cancel: Option<&CancellationToken>,
     ) -> Result<Result<Value, ErrorObject>, NoAnswer> {
         let (reader, mut writer) = connection.split();
         let mut lines = BufReader::new(reader).lines();
         send(&mut writer, 0, HELLO, hello).await?;
-        tokio::select! {
-            answer = reply(&mut lines, 0) => {
-                answer?.map_err(|failure| NoAnswer::HelloRefused(failure.data.code))?;
-            }
+        let hello_answer = tokio::select! {
+            answer = reply(&mut lines, 0) => answer.map_err(|error| match error {
+                NoAnswer::Unread(io) => NoAnswer::HelloUnread(io),
+                NoAnswer::Closed => NoAnswer::HelloClosed,
+                other => other,
+            })?,
             () = self.clock.sleep(HELLO_DEADLINE) => return Err(NoAnswer::HelloUnanswered),
-        }
+            () = cancelled(cancel) => return Err(NoAnswer::Cancelled),
+        };
+        hello_answer.map_err(|failure| NoAnswer::HelloRefused(failure.data.code))?;
         send(&mut writer, CALL, method, params).await?;
-        let answer = match deadline {
-            Some(deadline) => tokio::select! {
+        let answer = if let Some(deadline) = deadline {
+            tokio::select! {
                 answer = reply(&mut lines, CALL) => answer?,
                 () = self.clock.sleep(deadline) => {
                     return Err(NoAnswer::CallUnanswered(method.to_owned()));
                 }
-            },
-            None => reply(&mut lines, CALL).await?,
+                () = cancelled(cancel) => return Err(NoAnswer::Cancelled),
+            }
+        } else {
+            tokio::select! {
+                answer = reply(&mut lines, CALL) => answer?,
+                () = cancelled(cancel) => return Err(NoAnswer::Cancelled),
+            }
         };
         let _ = writer.shutdown().await;
         Ok(answer)
+    }
+}
+
+/// Resolves once `token` is cancelled, or pends forever when `None`.
+async fn cancelled(token: Option<&CancellationToken>) {
+    match token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
     }
 }
 

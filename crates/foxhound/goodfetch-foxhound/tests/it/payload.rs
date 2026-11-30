@@ -99,7 +99,7 @@ fn a_payload_reaches_its_handler_as_given_apart_from_its_identity_and_one_that_d
                     answers.push(enqueue(inside, handle, &url, "book", payload));
                 }
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -268,7 +268,7 @@ fn a_payload_longer_than_crawl_payload_max_size_is_refused_at_enqueue_naming_the
                     }),
                 )));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());

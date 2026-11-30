@@ -256,6 +256,10 @@ pub enum InFlightPhase {
     /// its page waits for its domain's Politeness, and its handler timeout
     /// does not run meanwhile (ADR 0093).
     WaitingForPermit,
+    /// Its handler waits for the Resource governor's admission to open a
+    /// browser page; the wait still counts against the work item's lease so a
+    /// handler holding pages while asking for more cannot deadlock (ADR 0040).
+    WaitingForAdmission,
 }
 
 /// A crawl's concurrency (ADRs 0040 and 0102).

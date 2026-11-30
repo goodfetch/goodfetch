@@ -204,7 +204,7 @@ fn pitfall_u14_crawls_script_only_links_whole_escalating_from_http_under_auto() 
             } else {
                 push_room(inside, handle);
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
 
@@ -305,7 +305,7 @@ fn discovery_clicks_abort_unsafe_post_and_report_guard_refusal_without_navigatin
                 click_answer = answer["result"].clone();
                 received_during_clicks = site.snapshot();
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(attached.finished());
@@ -394,12 +394,161 @@ fn forced_http_tier_refuses_discovery_clicks_with_browser_required() {
         &mut |inside: &mut Inside<'_>, handle: &Value| {
             let answer = click_call(inside, handle, "button", "room");
             error_code = answer["error"]["data"]["code"].clone();
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(attached.finished());
     assert_eq!(
         (&finished["result"]["lifecycle"], error_code),
         (&json!("finished"), json!("browser_required"))
+    );
+}
+
+/// On the browser tier, `crawl_request.links`, `crawl_request.enqueue_links`,
+/// and `crawl_request.enqueue_links_by_clicking_elements` all honor composed
+/// `locator.steps` instead of silently falling back to the root selector, and
+/// reject malformed nested selectors with `invalid_params` (#2329).
+///
+/// Covers: operation:crawl_request.links, operation:crawl_request.enqueue_links, operation:crawl_request.enqueue_links_by_clicking_elements
+fn call_composed_link_ops(
+    inside: &mut Inside<'_>,
+    handle: &Value,
+) -> (Value, Value, Value, Value, Value) {
+    let call_with = |inside: &mut Inside<'_>, method: &str, locator: Value, label: Option<&str>| {
+        let mut params = json!({
+            "run_id": handle["run_id"],
+            "crawl_request_id": handle["crawl_request"]["id"],
+            "lease_epoch": handle["lease_epoch"],
+            "locator": locator,
+        });
+        if let Some(label) = label {
+            params["label"] = json!(label);
+        }
+        inside.call(method, &params)
+    };
+    let link_locator = json!({
+        "page_id": handle["page_id"],
+        "selector": "a",
+        "steps": [{ "kind": "filter", "has_text": "KeepLink" }],
+    });
+    let button_locator = json!({
+        "page_id": handle["page_id"],
+        "selector": "button",
+        "steps": [{ "kind": "filter", "has_text": "KeepButton" }],
+    });
+    let invalid_nested = json!({
+        "page_id": handle["page_id"],
+        "selector": "a",
+        "steps": [{ "kind": "filter", "has": { "selector": "div >> span" } }],
+    });
+    (
+        call_with(inside, "crawl_request.links", link_locator.clone(), None)["result"]["links"]
+            .clone(),
+        call_with(
+            inside,
+            "crawl_request.enqueue_links",
+            link_locator,
+            Some("found"),
+        )["result"]["links"]
+            .clone(),
+        call_with(
+            inside,
+            "crawl_request.enqueue_links_by_clicking_elements",
+            button_locator,
+            Some("found"),
+        )["result"]["links"]
+            .clone(),
+        call_with(inside, "crawl_request.links", invalid_nested.clone(), None)["error"]["data"]
+            ["code"]
+            .clone(),
+        call_with(
+            inside,
+            "crawl_request.enqueue_links_by_clicking_elements",
+            invalid_nested,
+            Some("found"),
+        )["error"]["data"]["code"]
+            .clone(),
+    )
+}
+
+fn added_urls(value: &Value) -> Vec<&str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["kind"] == "added")
+        .filter_map(|entry| entry["url"].as_str())
+        .collect()
+}
+
+#[test]
+fn browser_links_enqueue_links_and_discovery_clicks_honor_composed_locator_steps() {
+    let env = TestEnv::new();
+    let html = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Composed Links</title></head>
+<body>
+  <a href="/kept-link">KeepLink</a>
+  <a href="/skipped-link">SkipLink</a>
+  <button type="button" onclick="history.pushState(null, '', '/kept-click')">KeepButton</button>
+  <button type="button" onclick="history.pushState(null, '', '/skipped-click')">SkipButton</button>
+</body>
+</html>"#
+        .to_owned();
+    let site = LocalSite::start(html);
+    let mut attached = engine(&env);
+    let start = format!("{}/", site.origin);
+
+    let mut answers = None;
+    let finished = crawl_from(
+        &mut attached,
+        &json!({
+            "run_id": "composed-browser-links",
+            "seeds": [{ "url": start, "label": "home" }],
+            "labels": {
+                "home": {},
+                "found": {},
+            },
+            "settings": {
+                "fetch": { "tier": "browser" },
+                "timeout": { "action": 500 },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "egress": { "private_ranges": ["127.0.0.1"] },
+            },
+        }),
+        &mut |inside: &mut Inside<'_>, handle: &Value| {
+            if handle["crawl_request"]["label"].as_str() == Some("home") {
+                answers = Some(call_composed_link_ops(inside, handle));
+            }
+            json!({ "result": {} })
+        },
+    );
+    assert!(attached.finished());
+    let (read_links, enqueued_links, clicked_links, invalid_links_code, invalid_click_code) =
+        answers.expect("home handler ran");
+
+    let read_hrefs: Vec<&str> = read_links
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|link| link["href"].as_str())
+        .collect();
+    assert_eq!(
+        (
+            &finished["result"]["lifecycle"],
+            read_hrefs,
+            added_urls(&enqueued_links),
+            added_urls(&clicked_links),
+            invalid_links_code,
+            invalid_click_code,
+        ),
+        (
+            &json!("finished"),
+            vec!["/kept-link"],
+            vec![format!("{}/kept-link", site.origin).as_str()],
+            vec![format!("{}/kept-click", site.origin).as_str()],
+            json!("invalid_params"),
+            json!("invalid_params"),
+        )
     );
 }

@@ -42,6 +42,7 @@ Commands:
   schedule         Calls the catalog's `schedule` operations
   group            Calls the catalog's `group` operations
   crawl            Calls the catalog's `crawl` operations
+  crawl-request    Calls the catalog's `crawl_request` operations
   dataset          Calls the catalog's `dataset` operations
   sink             Calls the catalog's `sink` operations
   record           Calls the catalog's `record` operations
@@ -2727,6 +2728,36 @@ Options:
       --attached                     Runs the call on an Attached engine in this process, even when a Daemon runs
       --daemon                       Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
   -h, --help                         Print help
+
+$ goodfetch-foxhound crawl-request --help
+Calls the catalog's `crawl_request` operations
+
+Usage: goodfetch-foxhound crawl-request [OPTIONS] <COMMAND>
+
+Commands:
+  kept-responses  Lists the kept responses of the crawl request's own page kept so far, optionally filtered by `url`, in arrival order and without waiting (ADRs 0110 and 0121). Each response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Fails with `attempt_ended` once the attempt ends
+
+Options:
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-foxhound crawl-request kept-responses --help
+Lists the kept responses of the crawl request's own page kept so far, optionally filtered by `url`, in arrival order and without waiting (ADRs 0110 and 0121). Each response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Fails with `attempt_ended` once the attempt ends
+
+Usage: goodfetch-foxhound crawl-request kept-responses [OPTIONS] --lease-epoch <LEASE_EPOCH> --run-id <RUN_ID> <CRAWL_REQUEST_ID>
+
+Arguments:
+  <CRAWL_REQUEST_ID>  The ID of the crawl request whose attempt lists the responses
+
+Options:
+      --lease-epoch <LEASE_EPOCH>  The attempt's lease epoch, as `crawl_request.handle` gave it
+      --run-id <RUN_ID>            The crawl's Run
+      --url <URL>                  Optional URL matcher; when absent, every kept response so far is returned
+      --json                       Prints the result as JSON
+      --attached                   Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon                     Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>               When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                       Print help
 
 $ goodfetch-foxhound dataset --help
 Calls the catalog's `dataset` operations

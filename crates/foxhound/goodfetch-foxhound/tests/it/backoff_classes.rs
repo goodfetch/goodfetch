@@ -6,7 +6,9 @@
 //! `browser` tiers and through browser-fetch, and a 500 does not; the site's `Retry-After` holds the
 //! domain until the time it asks, and a request admitted meanwhile is never
 //! sent; and through a forward proxy, the site's 429 backs its domain off
-//! and lowers no proxy ceiling.
+//! and lowers no proxy ceiling, while the proxy's own 429 and 502 fail
+//! `proxy_unavailable`, lower the proxy's ceiling in `proxy_limits`, and
+//! back no domain off.
 #![cfg_attr(
     unix,
     expect(
@@ -275,7 +277,7 @@ fn crawled(engine: &mut Attached, params: &Value) -> Value {
             .expect("the engine closed before the Run ended");
         if message["method"] == "crawl_request.handle" {
             engine.send(&json!({
-                "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+                "jsonrpc": "2.0", "id": message["id"], "result": {},
             }));
         } else if message["id"] == "start" {
             assert_eq!(message["result"]["run_id"], run_id, "{message}");
@@ -477,7 +479,7 @@ fn crawled_until_held(engine: &mut Attached, params: &Value, file: &Path, key: &
             .expect("the engine closed before the Run ended");
         if message["method"] == "crawl_request.handle" {
             engine.send(&json!({
-                "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+                "jsonrpc": "2.0", "id": message["id"], "result": {},
             }));
         }
     };
@@ -497,10 +499,8 @@ fn crawled_until_held(engine: &mut Attached, params: &Value, file: &Path, key: &
 /// A crawl on the browser tier through the Proving ground's `open`
 /// forward proxy of `scope.test`'s page answering the site's own 429: it
 /// backs the site's domain off for the backoff's first wait and leaves the
-/// proxy's learned ceiling unset (ADR 0053). (The proxy's own 429 backing
-/// no domain off is the `backoff_classes` rule's, tested in process; its
-/// ceiling learning is #709's page interception, which Collie's proxy
-/// limit cases prove.)
+/// proxy's learned ceiling unset (ADR 0053). The proxy's own 429 and 502
+/// are covered in the forward-proxy refusal test below.
 ///
 /// Covers: story:5-133, setting:proxy.server, format:politeness-file
 #[cfg(unix)]
@@ -623,5 +623,218 @@ fn a_sites_429_on_a_bypassed_http_tier_fetch_backs_its_domain_off() {
             Duration::from_millis(BACKOFF_INITIAL_MS / 2)
         ),
         "a site's 429 on a proxy.bypass hop must back off its domain: {finished}"
+    );
+}
+
+/// Drives a browser-tier crawl through a forward proxy, releasing the
+/// `limited` proxy hold as soon as the proxy records a `too_many_requests`
+/// refusal so two concurrent navigations deterministically meet there.
+#[cfg(unix)]
+fn crawl_through_proxy(
+    engine: &mut Attached,
+    proving_ground: &ProvingGround,
+    params: &Value,
+    release_on_429: bool,
+) -> Value {
+    let run_id = params["run_id"].clone();
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": params,
+    }));
+    let started = std::time::Instant::now();
+    let mut released = !release_on_429;
+    let mut finish_sent = false;
+    loop {
+        if !released {
+            let saw_429 = proving_ground
+                .observations()
+                .ok()
+                .and_then(|obs| obs["relays"].as_array().cloned())
+                .is_some_and(|relays| {
+                    relays
+                        .iter()
+                        .any(|relay| relay["outcome"] == json!("too_many_requests"))
+                });
+            if saw_429 || started.elapsed() > Duration::from_secs(15) {
+                let _ = proving_ground.set_limited_proxy_hold(false);
+                released = true;
+            }
+        }
+        if !released && engine.is_quiet_for(Duration::from_millis(100)) {
+            continue;
+        }
+        let message = engine
+            .next()
+            .expect("the engine closed before the Run ended");
+        if message["method"] == "crawl_request.handle" {
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {},
+            }));
+        } else if message["id"] == "start" {
+            assert_eq!(message["result"]["run_id"], run_id, "{message}");
+            if !finish_sent {
+                finish_sent = true;
+                engine.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "finish",
+                    "method": "run.finish",
+                    "params": { "run_id": run_id },
+                }));
+            }
+        } else if message["id"] == "finish" {
+            return message;
+        }
+    }
+}
+
+/// The Proving ground seeds and expected outcomes for a forward proxy's
+/// own refusal case (`429` from two concurrent navigations on two domains
+/// meeting at `limited`, or `502` from `open` reaching the `down` port).
+#[cfg(unix)]
+fn proxy_refusal_case(
+    proving_ground: &ProvingGround,
+    is_429: bool,
+) -> (Vec<Value>, Vec<(Value, Value)>) {
+    if is_429 {
+        (
+            vec![
+                json!({ "url": proving_ground.url("scope.test", "/quiet?mark=first"), "label": "page" }),
+                json!({ "url": proving_ground.url("fetch-edge.test", "/target"), "label": "page" }),
+            ],
+            vec![
+                (json!("failed"), json!("proxy_unavailable")),
+                (json!("succeeded"), Value::Null),
+            ],
+        )
+    } else {
+        let down = refused_address(proving_ground);
+        (
+            vec![json!({
+                "url": format!("http://scope.test:{}/quiet?mark=refused-502", down.port()),
+                "label": "page",
+            })],
+            vec![(json!("failed"), json!("proxy_unavailable"))],
+        )
+    }
+}
+
+/// Through a forward proxy on the browser tier, the proxy's own 429 (two
+/// concurrent crawl navigations on two domains meeting at the `limited`
+/// proxy) and the proxy's own 502 (`open` proxy answering `Proxy-Status:
+/// proving-ground; error=connection_refused`) each fail the refused
+/// navigation with `proxy_unavailable` at once, learn a ceiling of 1 in
+/// `proxy_limits`, hold neither domain in `domain_limits`, and never hang
+/// a navigation on a paused request until `handler_lost` or past
+/// `timeout.navigation` (ADR 0053; tickets #1676 and #2383).
+///
+/// Covers: story:5-133, setting:proxy.server, setting:proxy.username, error:proxy_unavailable, format:politeness-file
+#[cfg(unix)]
+#[rstest]
+#[case::its_own_429(true)]
+#[case::its_own_502(false)]
+fn a_forward_proxy_own_429_and_502_lower_its_ceiling_and_never_hang_a_crawl_navigation(
+    #[case] is_429: bool,
+) {
+    const NAVIGATION_TIMEOUT_MS: u64 = 30_000;
+
+    let env = TestEnv::new();
+    // Ensure the Resource governor admits both concurrent browser pages at once.
+    env.user_configuration("governor.browser_page.floor = 2\ngovernor.browser_page.ceiling = 2\n");
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let file = env.home().join("politeness.sqlite");
+    let (proxy_name, username, run_id, expected_relay) = if is_429 {
+        ("limited", "crawl-429", "proxy-own-429", "too_many_requests")
+    } else {
+        ("open", "crawl-502", "proxy-own-502", "connection_refused")
+    };
+    let server = format!(
+        "http://{}",
+        proving_ground.description().fixtures.proxies[proxy_name]
+    );
+    let (seeds, expected_ended) = proxy_refusal_case(&proving_ground, is_429);
+    let settings = crawl_settings(
+        &proving_ground,
+        Tier::Browser,
+        &[],
+        &json!({
+            "crawl": { "retry": { "max": 0 }, "handler": { "concurrency": 2 } },
+            "politeness": {
+                "domain": { "concurrency": 1, "delay": 0 },
+                "backoff": { "initial": BACKOFF_INITIAL_MS },
+            },
+            "timeout": { "navigation": NAVIGATION_TIMEOUT_MS },
+            "proxy": { "server": server, "username": username },
+        }),
+    );
+
+    if is_429 {
+        proving_ground.set_limited_proxy_hold(true).unwrap();
+    }
+    let mut engine = engine(&env);
+    let started = std::time::Instant::now();
+    let finished = crawl_through_proxy(
+        &mut engine,
+        &proving_ground,
+        &json!({
+            "labels": { "page": {} },
+            "run_id": run_id,
+            "seeds": seeds,
+            "settings": settings,
+        }),
+        is_429,
+    );
+    if is_429 {
+        let _ = proving_ground.set_limited_proxy_hold(false);
+    }
+    let elapsed = started.elapsed();
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    let mut ended: Vec<(Value, Value)> = outcomes["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no outcomes: {outcomes}"))
+        .iter()
+        .map(|outcome| (outcome["kind"].clone(), outcome["error"]["code"].clone()))
+        .collect();
+    ended.sort_by_key(|(kind, code)| format!("{kind}{code}"));
+    let saw_refusal = proving_ground.observations().unwrap()["relays"]
+        .as_array()
+        .is_some_and(|relays| {
+            relays
+                .iter()
+                .any(|relay| relay["outcome"] == json!(expected_relay))
+        });
+
+    assert_eq!(
+        (
+            finished["result"]["lifecycle"].clone(),
+            saw_refusal,
+            ended,
+            ceilings(&file),
+            ready_at(&file, "scope.test").is_some(),
+            ready_at(&file, "fetch-edge.test").is_some(),
+        ),
+        (
+            json!("finished"),
+            true,
+            expected_ended,
+            BTreeSet::from([(format!("proxy {server} {username}"), Some(1))]),
+            false,
+            false,
+        ),
+        "elapsed={elapsed:?}\nfinished={finished}\noutcomes={outcomes}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(NAVIGATION_TIMEOUT_MS),
+        "crawl outlived timeout.navigation ({elapsed:?}): {outcomes}"
     );
 }

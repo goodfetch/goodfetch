@@ -37,13 +37,13 @@ fn records_match(cheaper: &[Value], browser: &[Value], removed: &[&str]) -> bool
     let none = BTreeSet::new();
     weigh(
         &StagedRun {
-            records: &cheaper,
+            pushed: &cheaper,
             enqueues: &none,
             ended_at: Some(PAGE),
             encoding: Some("UTF-8"),
         },
         &StagedRun {
-            records: &browser,
+            pushed: &browser,
             enqueues: &none,
             ended_at: Some(PAGE),
             encoding: Some("UTF-8"),
@@ -112,7 +112,7 @@ fn enqueues_match_as_sets_of_frontier_identities(
 ) {
     let (cheaper, browser) = (identities(cheaper), identities(browser));
     let staged = |enqueues| StagedRun {
-        records: &[],
+        pushed: &[],
         enqueues,
         ended_at: Some(PAGE),
         encoding: None,
@@ -146,7 +146,7 @@ fn a_browser_run_on_another_url_or_in_another_encoding_never_matches(
     let same = records(&[json!({ "n": 1 })]);
     let none = BTreeSet::new();
     let staged = |ended_at, encoding| StagedRun {
-        records: &same,
+        pushed: &same,
         enqueues: &none,
         ended_at,
         encoding,

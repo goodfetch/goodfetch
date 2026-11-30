@@ -333,7 +333,36 @@ pub(crate) struct RunsSetup {
     pub(crate) sampled_folders: Vec<(StorageHolds, SampledFolderResolver)>,
 }
 
-/// How a live action reaches the engine that owns a Run (ADR 0031).
+/// How long a forwarded call waits for the owner's answer once `hello`
+/// succeeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardDeadline {
+    /// Bound the wait by this engine's `timeout.close`.
+    Default,
+    /// Wait without a client-side answer deadline (until the owner answers,
+    /// closes the Connection, or this engine stops): used for `run.stop`,
+    /// where the owner enforces the Run's `timeout.close`, Effect settlement
+    /// (#3537), or explicit `StopTimeout`.
+    None,
+}
+
+/// What forwarding a call to a Run's owner came to.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ForwardedCall {
+    /// The owner answered the call: its result, or the failure it answered.
+    Answered(Result<Value, ErrorObject>),
+    /// The owner could not be reached or did not accept `hello` before the
+    /// call was sent.
+    Unreachable,
+    /// The owner accepted `hello` and received the call, then did not answer
+    /// it (its answer deadline passed or the Connection closed).
+    Unanswered,
+    /// This engine stopped while waiting for the owner's answer.
+    Cancelled,
+}
+
+/// How a live action or read reaches the engine that owns a Run (ADRs 0031
+/// and 0102).
 pub(crate) trait Forwarder: Send + Sync {
     /// Asks the engine at `owner` to abort `run_id` as its owner, for `by`,
     /// its blocking work under `tasks`, and answers the Run report it
@@ -347,24 +376,22 @@ pub(crate) trait Forwarder: Send + Sync {
         tasks: &'a TaskOwner,
     ) -> Pin<Box<dyn Future<Output = Option<RunReport>> + Send + 'a>>;
 
-    /// Asks the engine at `owner`, as a Client that needs `needs`, for the
-    /// read `method` with `params` of a Run it works (ADR 0102), its
-    /// blocking work under `tasks`, and answers what it answered: its
-    /// result, or the failure it answered; `None` when it did not answer.
-    fn read<'a>(
+    /// Forwards `method` with `params` to the engine at `owner`, as a Client
+    /// that needs `needs`, with answer deadline `deadline` and its blocking
+    /// work under `tasks`, and answers what the forwarded call came to.
+    fn forward<'a>(
         &'a self,
         owner: &'a RunOwner,
         needs: Product,
         method: &'static str,
         params: Value,
+        deadline: ForwardDeadline,
         tasks: &'a TaskOwner,
-    ) -> ReadAnswer<'a>;
+    ) -> ForwardAnswer<'a>;
 }
 
-/// What a read forwarded to a Run's owner answers: its result, or the
-/// failure it answered; `None` when it did not answer.
-pub(crate) type ReadAnswer<'a> =
-    Pin<Box<dyn Future<Output = Option<Result<Value, ErrorObject>>> + Send + 'a>>;
+/// What a call forwarded to a Run's owner answers.
+pub(crate) type ForwardAnswer<'a> = Pin<Box<dyn Future<Output = ForwardedCall> + Send + 'a>>;
 
 /// Writes a new Run's first rows, beside the engine's own, in the
 /// transaction that records the Run.
@@ -1263,8 +1290,8 @@ struct ReportSnapshot {
     clock: Clock,
 }
 
-/// Where a read of a Run this engine does not run looks for the engine
-/// that does (ADR 0102).
+/// Where a forwarded call on a Run this engine does not run looks for the
+/// engine that does (ADRs 0031 and 0102).
 struct Located {
     folder: PathBuf,
     index: RunIndex,
@@ -1278,6 +1305,75 @@ struct Located {
 enum Waiting {
     Report(watch::Receiver<Option<Ended>>),
     TakeOver(oneshot::Receiver<Result<RunReport, RunError>>),
+}
+
+/// A handle waiting for the ending report of a Run owned or ended by this
+/// engine.
+pub(crate) struct LocalReport(watch::Receiver<Option<Ended>>);
+
+impl LocalReport {
+    /// Waits for the local Run's ending report.
+    pub(crate) async fn wait(self) -> Result<RunReport, RunError> {
+        wait_for(self.0).await
+    }
+}
+
+/// What a queued [`Runs::stop_at_safe_point`] waits on once the registry has
+/// handled the command.
+pub(crate) enum SafeStop {
+    /// The Run is live or ended in this engine: default `run.stop` waits under
+    /// this Run's resolved `timeout.close` and stop-phase watch (#3537).
+    Local {
+        /// The local ending report watcher.
+        report: LocalReport,
+        /// Resolved settings of the local Run, if still running, for
+        /// `timeout.close`.
+        settings: Option<Resolved>,
+        /// Stop-phase watch of the local Run, if still running.
+        phase: Option<watch::Receiver<StopPhase>>,
+    },
+    /// The Run is not live or ended in this engine (forwarded to its live
+    /// owner or taken over locally): the owner enforces the Run's own
+    /// `timeout.close` and `#3537` Effect settlement.
+    Remote(oneshot::Receiver<Result<RunReport, RunError>>),
+}
+
+/// A safe-point stop queued synchronously by [`Runs::stop_at_safe_point`]
+/// (#1743).
+pub struct Stopping {
+    answered: oneshot::Receiver<Result<SafeStop, RunError>>,
+}
+
+impl Stopping {
+    /// Waits for the Run report without applying a default `timeout.close`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Runs::stop_at_safe_point`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future ends only the wait; the stop was already queued.
+    pub async fn wait(self) -> Result<RunReport, RunError> {
+        match self.resolve().await? {
+            SafeStop::Local { report, .. } => report.wait().await,
+            SafeStop::Remote(taken) => taken.await.map_err(|_| RunError::Stopped)?,
+        }
+    }
+
+    /// Resolves whether the queued stop is handled locally or remotely.
+    ///
+    /// # Errors
+    ///
+    /// `Stopped` when the registry has stopped, or any immediate registry
+    /// error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future ends only the wait; the stop was already queued.
+    pub(crate) async fn resolve(self) -> Result<SafeStop, RunError> {
+        self.answered.await.map_err(|_| RunError::Stopped)?
+    }
 }
 
 /// How a Run's driver ends it.
@@ -1453,8 +1549,9 @@ enum Command {
     SafeStop(
         RunId,
         StoppedBy,
+        StopTimeout,
         Option<RawMark>,
-        oneshot::Sender<Result<Waiting, RunError>>,
+        oneshot::Sender<Result<SafeStop, RunError>>,
     ),
     Reader(RunId, oneshot::Sender<Result<RunReader, RunError>>),
     Progress(RunId, oneshot::Sender<Result<Followed, RunError>>),
@@ -1924,6 +2021,73 @@ fn redaction(settings: Option<&RunSettings>) -> Redaction {
     } else {
         Redaction::Off
     }
+}
+
+/// What a check of the Run's writer lock and index found for a Run this
+/// engine does not run.
+enum RemoteWriter {
+    /// Another engine holds the writer lock, and the Run index names it as
+    /// `owner` (not this engine).
+    Owned(RunOwner),
+    /// Another engine holds the writer lock, but the Run index names no other
+    /// owner.
+    HeldUnowned,
+    /// No engine holds the writer lock.
+    Free,
+}
+
+/// What [`Runs::forward_to_owner`] does when another engine holds the Run's
+/// writer lock and its owner did not answer.
+#[derive(Clone, Copy)]
+enum OnLiveUnanswered {
+    /// Return `Ok(None)` so a read continues from committed state, or a
+    /// lock-taking fallback (such as `run.checkpoint`) checks the lock locally.
+    Fallback,
+    /// Return `Err(RunError::Busy)` while the writer lock stays held instead
+    /// of falling through to a local path that would answer `run_not_found`
+    /// for a live Run (such as `run.pause`).
+    Busy,
+}
+
+/// Checks whether another engine holds the writer lock of `run_id` in
+/// `folder` and, when it does, reads the owner the Run index names (excluding
+/// `reached_at`, this engine's own endpoint).
+async fn remote_writer(
+    folder: PathBuf,
+    run_id: &RunId,
+    index: &RunIndex,
+    reached_at: Option<&RunOwner>,
+    tasks: &TaskOwner,
+) -> RemoteWriter {
+    let live = tasks
+        .blocking(move || test_writer(&folder).ok() == Some(Writer::Live))
+        .await;
+    if !live {
+        return RemoteWriter::Free;
+    }
+    let owner = index
+        .read(run_id.clone())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.owner)
+        .filter(|owner| Some(owner) != reached_at);
+    match owner {
+        Some(owner) => RemoteWriter::Owned(owner),
+        None => RemoteWriter::HeldUnowned,
+    }
+}
+
+/// The explicit `timeout` argument on `run.stop`, forwarded to the Run's owner
+/// when another engine writes it (#1656).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopTimeout {
+    /// Absent: use the Run's `timeout.close`.
+    Default,
+    /// `null`: wait with no deadline.
+    None,
+    /// Explicit wait bound in milliseconds.
+    Millis(u64),
 }
 
 impl Runs {
@@ -2693,30 +2857,35 @@ impl Runs {
     /// Stops the Run `run_id` at its next safe point with a Checkpoint,
     /// `stopped` and `incomplete` as an abort by `by`, resumable by its Run
     /// ID, and answers its Run report once it ended (ADR 0102); an ended
-    /// Run's report is answered as it is, and a Run no engine runs is
-    /// stopped as [`Runs::abort`] stops it.
+    /// Run's report is answered as it is. A live Run another engine writes is
+    /// forwarded as `run.stop` with `timeout` to the owner the Run index
+    /// names (#1656); a Run with no reachable live owner falls back to local
+    /// takeover without forwarding `run.abort`.
     ///
     /// # Errors
     ///
-    /// As [`Runs::abort`].
+    /// As [`Runs::abort`], plus `Forwarded` with any failure the live owner
+    /// answered (such as `deadline_exceeded`).
     ///
     /// # Cancel safety
     ///
-    /// The stop is asked when this is called, before its future is first
-    /// polled: dropping the future ends only the wait (#1743).
+    /// The stop is asked when this is called, before its handle is first
+    /// awaited: dropping the future ends only the wait (#1743).
     pub fn stop_at_safe_point(
         &self,
         run_id: RunId,
         by: StoppedBy,
-    ) -> impl Future<Output = Result<RunReport, RunError>> + Send + use<> {
+        timeout: StopTimeout,
+    ) -> Stopping {
         let (answer, answered) = oneshot::channel();
-        self.send_now(Command::SafeStop(run_id, by, trace::raw_mark(), answer));
-        async move {
-            match answered.await.map_err(|_| RunError::Stopped)?? {
-                Waiting::Report(report) => wait_for(report).await,
-                Waiting::TakeOver(taken) => taken.await.map_err(|_| RunError::Stopped)?,
-            }
-        }
+        self.send_now(Command::SafeStop(
+            run_id,
+            by,
+            timeout,
+            trace::raw_mark(),
+            answer,
+        ));
+        Stopping { answered }
     }
 
     /// Registers `folder` as an additional essential folder for `run_id`
@@ -3351,26 +3520,67 @@ impl Runs {
             .ok_or(RunError::NotFound(run_id))
     }
 
-    /// Reads `method` with `params` of the Run `run_id` through the engine
-    /// that works it (ADR 0102), when that is another engine, the owner
-    /// the Run index names while a reader's test finds its writer lock
+    /// Forwards `method` with `params` of the Run `run_id` through the engine
+    /// that works it (ADRs 0031 and 0102), when that is another engine, the
+    /// owner the Run index names while a reader's test finds its writer lock
     /// held, reached as a Client that needs `needs`: its answer, or `None`
     /// when this engine runs the Run, no engine does, or the owner did not
-    /// answer, for the read to go on here, from the Run's committed state.
+    /// answer, so the caller can continue locally (from committed state for
+    /// reads, or lock-checked local handling for actions like `run.checkpoint`).
     ///
     /// # Errors
     ///
-    /// `Forwarded` with the failure the owner answered.
+    /// `Forwarded` with the failure the owner answered, `Stopped` when the
+    /// registry has stopped.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future only stops waiting.
+    /// Dropping the future stops waiting; when `method` is a live action
+    /// (such as `run.checkpoint`), the owner may still carry it out.
     pub async fn through_owner(
         &self,
         run_id: &RunId,
         needs: Product,
         method: &'static str,
         params: Value,
+    ) -> Result<Option<Value>, RunError> {
+        self.forward_to_owner(run_id, needs, method, params, OnLiveUnanswered::Fallback)
+            .await
+    }
+
+    /// As [`Self::through_owner`], for a live action (such as `run.pause`)
+    /// whose local fallback cannot distinguish a live Run owned elsewhere from
+    /// a missing Run: returns `RunError::Busy` when another engine keeps the
+    /// Run's writer lock and the owner did not answer.
+    ///
+    /// # Errors
+    ///
+    /// `Forwarded` with the failure the owner answered, `Busy` when another
+    /// engine holds the writer lock and did not answer, `Stopped` when the
+    /// registry has stopped.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; the owner may still carry out the
+    /// forwarded action.
+    pub async fn through_owner_or_busy(
+        &self,
+        run_id: &RunId,
+        needs: Product,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Option<Value>, RunError> {
+        self.forward_to_owner(run_id, needs, method, params, OnLiveUnanswered::Busy)
+            .await
+    }
+
+    async fn forward_to_owner(
+        &self,
+        run_id: &RunId,
+        needs: Product,
+        method: &'static str,
+        params: Value,
+        on_unanswered: OnLiveUnanswered,
     ) -> Result<Option<Value>, RunError> {
         let (answer, answered) = oneshot::channel();
         self.commands
@@ -3387,26 +3597,62 @@ impl Runs {
             forwarder,
             tasks,
         } = located;
-        let live = tasks
-            .blocking(move || test_writer(&folder).ok() == Some(Writer::Live))
-            .await;
-        let owner = if live {
-            index
-                .read(run_id.clone())
-                .await
-                .ok()
-                .flatten()
-                .and_then(|row| row.owner)
-        } else {
-            None
+        let owner = match remote_writer(folder.clone(), run_id, &index, reached_at.as_ref(), &tasks)
+            .await
+        {
+            RemoteWriter::Owned(owner) => owner,
+            RemoteWriter::HeldUnowned => {
+                return match on_unanswered {
+                    OnLiveUnanswered::Fallback => Ok(None),
+                    OnLiveUnanswered::Busy => Err(RunError::Busy {
+                        run_id: run_id.clone(),
+                        folder,
+                    }),
+                };
+            }
+            RemoteWriter::Free => return Ok(None),
         };
-        let Some(owner) = owner.filter(|owner| Some(owner) != reached_at.as_ref()) else {
-            return Ok(None);
-        };
-        match forwarder.read(&owner, needs, method, params, &tasks).await {
-            Some(Ok(answer)) => Ok(Some(answer)),
-            Some(Err(failure)) => Err(RunError::Forwarded(Box::new(failure))),
-            None => Ok(None),
+        match forwarder
+            .forward(
+                &owner,
+                needs,
+                method,
+                params,
+                ForwardDeadline::Default,
+                &tasks,
+            )
+            .await
+        {
+            ForwardedCall::Answered(Ok(answer)) => Ok(Some(answer)),
+            ForwardedCall::Answered(Err(failure)) => Err(RunError::Forwarded(Box::new(failure))),
+            ForwardedCall::Cancelled => Err(RunError::Stopped),
+            ForwardedCall::Unanswered => match on_unanswered {
+                OnLiveUnanswered::Fallback => Ok(None),
+                OnLiveUnanswered::Busy => Err(RunError::Busy {
+                    run_id: run_id.clone(),
+                    folder,
+                }),
+            },
+            ForwardedCall::Unreachable => match on_unanswered {
+                OnLiveUnanswered::Fallback => Ok(None),
+                OnLiveUnanswered::Busy => {
+                    // Re-check whether the writer lock is still held: if the
+                    // owner ended the Run meanwhile, fall back so the caller
+                    // can answer the ended Run's report.
+                    let check_folder = folder.clone();
+                    let still_live = tasks
+                        .blocking(move || test_writer(&check_folder).ok() == Some(Writer::Live))
+                        .await;
+                    if still_live {
+                        Err(RunError::Busy {
+                            run_id: run_id.clone(),
+                            folder,
+                        })
+                    } else {
+                        Ok(None)
+                    }
+                }
+            },
         }
     }
 
@@ -4514,8 +4760,8 @@ impl Registry {
                 self.resume(resume, connection, answer);
             }
             Command::Machine(answer) => self.machine(answer),
-            Command::SafeStop(run_id, by, raw, answer) => {
-                let stopped = self.safe_stop(&run_id, by, raw).await;
+            Command::SafeStop(run_id, by, timeout, raw, answer) => {
+                let stopped = self.safe_stop(&run_id, by, timeout, raw);
                 self.reply(&run_id, stopped, answer);
             }
             Command::Reader(run_id, answer) => _ = answer.send(Ok(self.reader(&run_id))),
@@ -5250,8 +5496,8 @@ impl Registry {
         }
     }
 
-    /// Where a read of the Run `run_id` that this engine does not run
-    /// looks for the engine that does; `None` when this engine runs it.
+    /// Where a forwarded call on the Run `run_id` that this engine does not
+    /// run looks for the engine that does; `None` when this engine runs it.
     fn locate(&self, run_id: &RunId) -> Option<Located> {
         if self.live.contains_key(run_id) {
             return None;
@@ -5389,7 +5635,10 @@ impl Registry {
             Command::Finish(_, _, _, answer) | Command::Stop(_, _, _, _, answer) => {
                 _ = answer.send(Err(refused()));
             }
-            Command::Abort(_, _, _, _, answer) | Command::SafeStop(_, _, _, answer) => {
+            Command::Abort(_, _, _, _, answer) => {
+                _ = answer.send(Err(refused()));
+            }
+            Command::SafeStop(_, _, _, _, answer) => {
                 _ = answer.send(Err(refused()));
             }
             Command::Checkpoint(_, _, answer) => _ = answer.send(Err(refused())),
@@ -6132,7 +6381,7 @@ impl Registry {
         let (Command::Finish(run_id, _, raw, _)
         | Command::Abort(run_id, _, _, raw, _)
         | Command::Stop(run_id, _, _, raw, _)
-        | Command::SafeStop(run_id, _, raw, _)) = command
+        | Command::SafeStop(run_id, _, _, raw, _)) = command
         else {
             return;
         };
@@ -6163,27 +6412,111 @@ impl Registry {
     }
 
     /// Asks a live Run of this engine's to stop at its next safe point as an
-    /// abort by `by`, answers the report of an ended one, and stops one no
-    /// engine of its own runs as an abort does.
-    async fn safe_stop(
+    /// abort by `by`, answers the report of an ended one, forwards `run.stop`
+    /// to the owner of one another engine writes (#1656), and takes over one
+    /// with no reachable live owner locally without forwarding `run.abort`.
+    fn safe_stop(
         &mut self,
         run_id: &RunId,
         by: StoppedBy,
+        timeout: StopTimeout,
         raw: Option<RawMark>,
-    ) -> Reply<Result<Waiting, RunError>> {
+    ) -> Reply<Result<SafeStop, RunError>> {
         if let Some(live) = self.live.get(run_id) {
-            if let Some(run) = &live.run {
+            let (settings, phase) = if let Some(run) = &live.run {
                 stop_at_safe_point(run, Aborter::by(by).reason());
-            }
-            return Reply::Now(Ok(Waiting::Report(live.report.subscribe())));
+                (
+                    run.identity
+                        .settings()
+                        .map(|settings| settings.resolved().clone()),
+                    Some(run.shared.end.stop_phase()),
+                )
+            } else {
+                (None, None)
+            };
+            return Reply::Now(Ok(SafeStop::Local {
+                report: LocalReport(live.report.subscribe()),
+                settings,
+                phase,
+            }));
         }
         if self.ended.contains(run_id) || self.found_ended.contains(run_id) {
-            return self
-                .ended_report(run_id)
-                .map(|report| report.map(Waiting::Report));
+            return self.ended_report(run_id).map(|report| {
+                report.map(|report| SafeStop::Local {
+                    report: LocalReport(report),
+                    settings: None,
+                    phase: None,
+                })
+            });
         }
-        self.abort(run_id, Aborter::by(by), Forwarded::No, raw)
-            .await
+        let take_over = self.take_over(run_id, Aborter::by(by));
+        let reached_at = self.setup.reached_at.clone();
+        let (answer, answered) = oneshot::channel();
+        self.ending_owner.spawn(async move {
+            let run_stop = async move {
+                if let RemoteWriter::Owned(owner) = remote_writer(
+                    take_over.folder.clone(),
+                    &take_over.run_id,
+                    &take_over.index,
+                    reached_at.as_ref(),
+                    &take_over.owner,
+                )
+                .await
+                {
+                    let params = serde_json::to_value(goodfetch_protocol::run::RunStopParams {
+                        run_id: take_over.run_id.clone(),
+                        timeout: match timeout {
+                            StopTimeout::Default => None,
+                            StopTimeout::None => Some(None),
+                            StopTimeout::Millis(millis) => Some(Some(millis)),
+                        },
+                    })
+                    .expect("invariant: `run.stop` params encode");
+                    match take_over
+                        .forwarder
+                        .forward(
+                            &owner,
+                            Product::Collie,
+                            goodfetch_protocol::run::RUN_STOP.name,
+                            params,
+                            ForwardDeadline::None,
+                            &take_over.owner,
+                        )
+                        .await
+                    {
+                        ForwardedCall::Answered(Ok(value)) => {
+                            return serde_json::from_value(value).map_err(|error| {
+                                RunError::Internal {
+                                    run_id: take_over.run_id.clone(),
+                                    message: format!(
+                                        "the Run's owner answered `{}` with no Run report: {error}",
+                                        goodfetch_protocol::run::RUN_STOP.name
+                                    ),
+                                }
+                            });
+                        }
+                        ForwardedCall::Answered(Err(failure)) => {
+                            return Err(RunError::Forwarded(Box::new(failure)));
+                        }
+                        ForwardedCall::Unanswered => {
+                            return Err(RunError::Busy {
+                                run_id: take_over.run_id,
+                                folder: take_over.folder,
+                            });
+                        }
+                        ForwardedCall::Cancelled => return Err(RunError::Stopped),
+                        ForwardedCall::Unreachable => {}
+                    }
+                }
+                Box::pin(take_over.abort_local()).await
+            };
+            let stopped = match raw {
+                Some(mark) => trace::raw_call(mark, run_stop).await,
+                None => run_stop.await,
+            };
+            let _ = answer.send(stopped);
+        });
+        Reply::Now(Ok(SafeStop::Remote(answered)))
     }
 
     /// Stops a live Run of this engine's, answers the report of one it
@@ -6208,8 +6541,22 @@ impl Registry {
         if forwarded == Forwarded::Yes {
             return Reply::Now(Err(RunError::NotOwned(run_id.clone())));
         }
+        let take_over = self.take_over(run_id, by);
+        let (answer, answered) = oneshot::channel();
+        self.ending_owner.spawn(async move {
+            let aborted = match raw {
+                Some(mark) => trace::raw_call(mark, Box::pin(take_over.abort())).await,
+                None => Box::pin(take_over.abort()).await,
+            };
+            let _ = answer.send(aborted);
+        });
+        Reply::Now(Ok(Waiting::TakeOver(answered)))
+    }
+
+    /// Builds the [`TakeOver`] for taking the writer role of `run_id` as `by`.
+    fn take_over(&mut self, run_id: &RunId, by: Aborter) -> TakeOver {
         let folder = self.folder(run_id);
-        let take_over = TakeOver {
+        TakeOver {
             run_id: run_id.clone(),
             location: self.location(&folder),
             folder,
@@ -6225,16 +6572,7 @@ impl Registry {
             owner: Arc::new(self.ending_owner.child()),
             parts: self.setup.report_parts.clone(),
             work: self.setup.metrics.counted_work().clone(),
-        };
-        let (answer, answered) = oneshot::channel();
-        self.ending_owner.spawn(async move {
-            let aborted = match raw {
-                Some(mark) => trace::raw_call(mark, Box::pin(take_over.abort())).await,
-                None => Box::pin(take_over.abort()).await,
-            };
-            let _ = answer.send(aborted);
-        });
-        Reply::Now(Ok(Waiting::TakeOver(answered)))
+        }
     }
 
     /// Writes a Checkpoint of `run_id` in a task of its own, which answers

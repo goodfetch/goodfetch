@@ -52,7 +52,6 @@ from goodfetch_foxhound.generated.errors import (
     LabelUnknownError,
     PayloadInvalidError,
     RecordInvalidError,
-    ResponseNotDocumentError,
 )
 from goodfetch_foxhound.generated.models import (
     CrawlRequestEnqueueLinksParams,
@@ -230,7 +229,7 @@ class HandlerAttempt:
     """The epoch of its lease, which each of its calls carries."""
     crawl: AsyncCrawl | Crawl
     """The crawl whose handler it runs."""
-    page_id: PageId | None
+    page_id: PageId
     """The page it was given, against whose document a relative `enqueue` resolves."""
 
     def lease(self) -> dict[str, object]:
@@ -257,10 +256,9 @@ class HandlerAttempt:
             PayloadInvalidError: `payload` is not JSON, or its Label's model
                 refuses it.
         """
-        on_page = {} if self.page_id is None else {"page_id": self.page_id}
         fields = {
             **self.lease(),
-            **on_page,
+            "page_id": self.page_id,
             "url": url,
             "label": declared_label(self.crawl, label),
             **_payload_field(label, payload),
@@ -904,7 +902,7 @@ class AsyncCrawlContext(Generic[P]):
         attempt: HandlerAttempt,
         run: AsyncAttemptRun,
         operations: AsyncFoxhoundOperations,
-        page: AsyncPage | None,
+        page: AsyncPage,
     ) -> None:
         """Takes the attempt's request, lease and Run, that Run's calls and its page."""
         self._request = request
@@ -941,8 +939,6 @@ class AsyncCrawlContext(Generic[P]):
             ResponseNotDocumentError: The response is not a document, such
                 as a PDF its Label's `crawl.content_types` lists.
         """
-        if self._page is None:
-            raise _no_page(self._request)
         return self._page
 
     @overload
@@ -1155,7 +1151,8 @@ class AsyncCrawlContext(Generic[P]):
         with them when the attempt ends any other way. Each Record is checked
         first. A push of no Record fails with `invalid_params`. A Dataset the
         crawl does not declare fails with `dataset_unknown`, and none of the
-        Records is staged. A Record that is no JSON object, fails its
+        Records is staged. A Record that is no JSON object, has a top-level
+        field whose name starts with `#` (reserved for the engine), fails its
         Dataset's JSON Schema or lacks one of its key's fields is not staged:
         its rejection is staged instead, entering the Dataset's rejection
         table (`run.rejected_records`) if the attempt commits, while the
@@ -1202,7 +1199,7 @@ class CrawlContext(Generic[P]):
         attempt: HandlerAttempt,
         run: AttemptRun,
         operations: FoxhoundOperations,
-        page: Page | None,
+        page: Page,
     ) -> None:
         """Takes the attempt's request, lease and Run, that Run's calls and its page."""
         self._request = request
@@ -1239,8 +1236,6 @@ class CrawlContext(Generic[P]):
             ResponseNotDocumentError: The response is not a document, such
                 as a PDF its Label's `crawl.content_types` lists.
         """
-        if self._page is None:
-            raise _no_page(self._request)
         return self._page
 
     @overload
@@ -1436,7 +1431,8 @@ class CrawlContext(Generic[P]):
         with them when the attempt ends any other way. Each Record is checked
         first. A push of no Record fails with `invalid_params`. A Dataset the
         crawl does not declare fails with `dataset_unknown`, and none of the
-        Records is staged. A Record that is no JSON object, fails its
+        Records is staged. A Record that is no JSON object, has a top-level
+        field whose name starts with `#` (reserved for the engine), fails its
         Dataset's JSON Schema or lacks one of its key's fields is not staged:
         its rejection is staged instead, entering the Dataset's rejection
         table (`run.rejected_records`) if the attempt commits, while the
@@ -1466,15 +1462,6 @@ class CrawlContext(Generic[P]):
                 raise push.refusal(engine) from engine
         if push.refused:
             raise push.refusal(None)
-
-
-def _no_page(request: CrawlRequest[Any]) -> ResponseNotDocumentError:
-    """The error of a handler's page read when its response is not a document."""
-    message = (
-        f"the crawl request {request.id}'s response is not a document, so its "
-        "handler has no page"
-    )
-    return ResponseNotDocumentError(message)
 
 
 @dataclass

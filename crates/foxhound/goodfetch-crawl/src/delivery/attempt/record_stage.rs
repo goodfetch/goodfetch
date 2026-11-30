@@ -1,11 +1,10 @@
 //! The Record stage of an attempt (ADR 0104): once its handler answered,
-//! each Record the attempt is about to commit, those it pushed in order and
-//! then those its answer gives, goes to each `before_record_commit` Hook in
-//! code its Label and Dataset reach, in the order the crawl declared them,
-//! one call at a time, under the attempt's lease ([`super::hook_call`]). A
-//! failed attempt commits none of what it staged, its enqueues, Records
-//! and Key-value writes discarded together (ADR 0003), and is retried as
-//! its failure says.
+//! each Record the attempt pushed, in order, goes to each
+//! `before_record_commit` Hook in code its Label and Dataset reach, in the
+//! order the crawl declared them, one call at a time, under the attempt's
+//! lease ([`super::hook_call`]). A failed attempt commits none of what it
+//! staged, its enqueues, Records and Key-value writes discarded together
+//! (ADR 0003), and is retried as its failure says.
 //!
 //! A Hook reads each Record where the attempt staged it, never copied: what
 //! the attempt pushed is set aside while its Hooks run and put back after,
@@ -25,10 +24,7 @@ use crate::staging::SetAside;
 pub(super) async fn passed(on: &On<'_>, handled: CrawlRequestHandled) -> Answer {
     let label = on.leased.crawl_request.label.as_str();
     let pushed = on.lease.set_aside();
-    let records = pushed
-        .iter()
-        .flat_map(SetAside::records)
-        .chain(&handled.records);
+    let records = pushed.iter().flat_map(SetAside::records);
     let mut ended = None;
     'records: for record in records {
         for hook in on.hooks.on_record(label, &record.dataset) {

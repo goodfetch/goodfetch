@@ -60,13 +60,15 @@ pub trait BlockClassifier: Send + Sync {
     fn classify(&self, response: &PageResponse, party: Party, markup: &str) -> Option<Block>;
 
     /// The markers, lowercase, its rules look for in the document of a
-    /// response with `status`, each once; none when no rule reads such a
-    /// document, which then needs no reading. Given as `markup` the markers
-    /// a document holds, each on a line of its own, it decides as on the
-    /// whole document, so a page's document is read for them alone (#711).
-    fn markers(&self, status: u16) -> Vec<&'static str> {
+    /// response with `status`, each once; empty when no rule reads such a
+    /// document, which then needs no reading. Borrowed from a table built
+    /// once so no navigation allocates or sorts a marker list (ADR 0140's C4,
+    /// case C4-6). Given as `markup` the markers a document holds, each on a
+    /// line of its own, it decides as on the whole document, so a page's
+    /// document is read for them alone (#711).
+    fn markers(&self, status: u16) -> &'static [&'static str] {
         let _ = status;
-        Vec::new()
+        &[]
     }
 }
 

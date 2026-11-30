@@ -21,4 +21,4 @@ pub use attached::Attached;
 pub use daemon_client::DaemonClient;
 pub use hello::{Hello, hello, newer_minor};
 pub use home::{HomeLayout, product_version};
-pub use run_trace::{robots_txt_read, robots_txt_readings};
+pub use run_trace::{contexts_created, robots_txt_read, robots_txt_readings};

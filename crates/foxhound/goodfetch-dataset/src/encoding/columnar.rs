@@ -16,7 +16,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 
-use super::columns::{Cell, Kind};
+use super::columns::{Cell, Columns, Kind};
 use super::written::Written;
 
 /// The most rows one batch holds.
@@ -72,14 +72,14 @@ impl std::fmt::Debug for Columnar {
 
 impl Columnar {
     /// An Arrow IPC writer, or a Parquet one with `parquet`'s codec.
-    pub(super) fn new(names: &[String], kinds: &[Kind], parquet: Option<ParquetCodec>) -> Self {
-        let schema: SchemaRef = Arc::new(Schema::new(
-            names
-                .iter()
-                .zip(kinds)
-                .map(|(name, kind)| Field::new(name, data_type(*kind), true))
-                .collect::<Vec<_>>(),
-        ));
+    pub(super) fn new(columns: &Columns, parquet: Option<ParquetCodec>) -> Self {
+        let mut fields = Vec::with_capacity(columns.schema().len());
+        let mut kinds = Vec::with_capacity(columns.schema().len());
+        for (name, kind) in columns.schema() {
+            fields.push(Field::new(name, data_type(kind), true));
+            kinds.push(kind);
+        }
+        let schema: SchemaRef = Arc::new(Schema::new(fields));
         let written = Written::default();
         let sink = match parquet {
             None => Sink::Arrow(
@@ -103,7 +103,7 @@ impl Columnar {
         };
         Self {
             schema,
-            kinds: kinds.to_vec(),
+            kinds,
             written,
             sink: Some(sink),
             rows: Vec::new(),

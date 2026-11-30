@@ -84,9 +84,7 @@ pub(crate) fn structure(markdown: &str, page: &Url, site: &str) -> Structure {
                     TagEnd::Image => Some(Reading::Image),
                     TagEnd::Link => {
                         if let Some((target, text)) = links.pop() {
-                            structure
-                                .links
-                                .push(format!("{} -> {target}", collapsed(&text)));
+                            structure.keep_link(&target, &text);
                         }
                         None
                     }
@@ -142,6 +140,10 @@ impl Structure {
         if !text.is_empty() {
             list.push(text);
         }
+    }
+
+    fn keep_link(&mut self, target: &str, text: &str) {
+        self.links.push(format!("{} -> {target}", collapsed(text)));
     }
 }
 

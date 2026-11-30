@@ -100,12 +100,12 @@ fn read_the_list(kind: &'static str) -> impl FnMut(&mut Inside<'_>, &Value) -> V
             .get("result")
             .map(|result| result["response"].clone())
         else {
-            return json!({ "result": { "records": [] } });
+            return json!({ "result": {} });
         };
         let mut items = Vec::new();
         for (id, _, _) in armed.iter().skip(1) {
             let Some(response) = replies[id].get("result").map(|result| &result["response"]) else {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             };
             let read = inside.call(
                 "response.body",
@@ -132,7 +132,7 @@ fn read_the_list(kind: &'static str) -> impl FnMut(&mut Inside<'_>, &Value) -> V
             }),
         );
         assert!(reply.get("result").is_some(), "{reply}");
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 }
 
@@ -319,7 +319,7 @@ fn read_the_second_call(inside: &mut Inside<'_>, handle: &Value) -> Value {
         }),
     );
     assert!(reply.get("result").is_some(), "{reply}");
-    json!({ "result": { "records": [] } })
+    json!({ "result": {} })
 }
 
 /// A replayed call whose answer nests past `network.max_json_depth` answers
@@ -817,12 +817,12 @@ mod linux {
             .get("result")
             .map(|result| result["response"].clone())
         else {
-            return json!({ "result": { "records": [] } });
+            return json!({ "result": {} });
         };
         let mut items = Vec::new();
         for id in ["finished-0", "finished-1"] {
             let Some(response) = replies[id].get("result").map(|result| &result["response"]) else {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             };
             let read = inside.call(
                 "response.body",
@@ -843,7 +843,7 @@ mod linux {
             }),
         );
         assert!(reply.get("result").is_some(), "{reply}");
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 
     #[ignore = "run as a child by discovered_api::linux::a_refused_replayed_call_on_discovered_api_answers_no_wait_and_reports_the_refusal"]
@@ -938,4 +938,62 @@ mod linux {
             "{finished}\n{outcomes_reply}\n{tiers_chosen:?}"
         );
     }
+}
+
+/// Forcing `fetch.tier: discovered_api` is accepted at crawl start, takes one
+/// blocking-off browser sample per Label on a domain to capture the replay
+/// plan (even under `consent.handling: off`), and serves later requests on
+/// forced `discovered_api` replaying that plan (ADRs 0020 and 0048; issue
+/// 1638).
+///
+/// Covers: story:5-119, story:5-118, setting:fetch.tier
+#[test]
+fn a_forced_discovered_api_tier_takes_one_browser_sample_and_replays_its_plan() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let seeds: Vec<Value> = (1..=4)
+        .map(|n| json!({ "url": proving_ground.url(HOST, &format!("/scroll/{n}")), "label": "scroll" }))
+        .collect();
+    let finished = crawl_declaring(
+        &mut engine,
+        "forced-api-scroll",
+        &seeds,
+        &json!({ "scroll": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "discovered_api" },
+                "consent": { "handling": "off" },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut read_the_list("scroll"),
+    );
+    assert!(engine.finished());
+
+    let records = committed(&env, "forced-api-scroll");
+    assert_eq!(
+        (
+            &finished["result"]["lifecycle"],
+            chosen(&env, "forced-api-scroll"),
+            records.len(),
+            records
+                .iter()
+                .all(|record| record["items"].as_array().unwrap().len() == 4),
+        ),
+        (
+            &json!("finished"),
+            vec![
+                "browser sample".to_owned(),
+                "discovered_api forced".to_owned(),
+                "discovered_api forced".to_owned(),
+                "discovered_api forced".to_owned(),
+            ],
+            4,
+            true,
+        )
+    );
 }

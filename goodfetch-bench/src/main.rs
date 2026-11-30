@@ -1,5 +1,8 @@
 //! Unified cross-platform `goodfetch-bench` CLI binary (ADRs 0025, 0071, 0087;
-//! spec #4142).
+//! spec #4142, #4143, #4144).
+//!
+//! Size: one concern — clap argument definitions and thin CLI entry-point
+//! dispatch across Layer 1, Layer 2, and Layer 3 benchmark subcommands.
 #![expect(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -20,10 +23,14 @@ use goodfetch_bench::ablation::{
     AblationProduct, AblationRequest, run_ablation, run_ablation_worker,
 };
 use goodfetch_bench::bricks::{BrickRunOptions, all_bricks, resolve_target};
-use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis};
+use goodfetch_bench::compare::{
+    CampaignTier, CompareRequest, DEFAULT_COMPARE_SEED, run_competitive_campaign,
+};
+use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use goodfetch_bench::extraction::{
     DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, ExtractionRequest, run_extraction,
 };
+use goodfetch_bench::first_party::{run_collie_competitor_cli, run_foxhound_competitor_cli};
 use goodfetch_bench::open_loop::{ArrivalSchedule, OpenLoopRequest, OpenLoopTarget, run_open_loop};
 use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_path};
 use goodfetch_bench::runner::{MicroRunRequest, run_micro};
@@ -66,6 +73,14 @@ enum Command {
     /// Evaluate the fail-closed ADR 0025 release-gate over a campaign JSON bundle or directory (Layer 3).
     #[command(name = "release-gate")]
     ReleaseGate(ReleaseGateArgs),
+    /// Run a Layer 3 orthogonal 2-axis competitive campaign (`Base | Peak` x `Default | Matched`).
+    Compare(CompareArgs),
+    /// Internal first-party Foxhound competitive adapter speaking symmetric `cold`/`warm` NDJSON.
+    #[command(name = "__competitor-foxhound", hide = true)]
+    CompetitorFoxhound(FirstPartyAdapterArgs),
+    /// Internal first-party Collie competitive adapter speaking symmetric `cold`/`warm` NDJSON.
+    #[command(name = "__competitor-collie", hide = true)]
+    CompetitorCollie(FirstPartyAdapterArgs),
     /// Internal isolated worker process spawned by `HostBackend` / Valgrind / `samply`.
     #[command(name = "__worker", hide = true)]
     Worker(WorkerArgs),
@@ -405,6 +420,80 @@ struct ReleaseGateArgs {
     json: Option<PathBuf>,
 }
 
+#[derive(Args)]
+struct FirstPartyAdapterArgs {
+    /// Input `AdapterTrialSpec` JSON path (`cold` lifecycle).
+    #[arg(long)]
+    spec: Option<PathBuf>,
+    /// Output `AdapterTrialOutput` JSON path (`cold` lifecycle).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Run persistent stdin/stdout NDJSON loop (`warm` lifecycle).
+    #[arg(long)]
+    warm: bool,
+}
+
+#[derive(Args)]
+struct CompareArgs {
+    /// Campaign name stamped onto every NDJSON trial record.
+    #[arg(long, default_value = "layer3-compare")]
+    campaign: String,
+    /// Competitor roster tier (`core` or `full`).
+    #[arg(long, value_enum, default_value_t = CampaignTier::Core)]
+    tier: CampaignTier,
+    /// Optional explicit competitor slugs (repeatable).
+    #[arg(long = "competitor")]
+    competitors: Vec<String>,
+    /// Scenarios to execute (repeatable; defaults to raw, polite, extraction).
+    #[arg(long = "scenario")]
+    scenarios: Vec<String>,
+    /// Number of interleaved paired blocks `B`.
+    #[arg(long, default_value_t = 5)]
+    blocks: u32,
+    /// Pages per crawl scenario trial.
+    #[arg(long, default_value_t = 10)]
+    pages: u64,
+    /// Worker concurrency per trial.
+    #[arg(long, default_value_t = 4)]
+    concurrency: u32,
+    /// Symmetric lifecycle (`cold` or `warm`).
+    #[arg(long, default_value = "warm")]
+    lifecycle: String,
+    /// Opt in to `Base x Default` alongside the 3 default orthogonal axis cells.
+    #[arg(long)]
+    include_base_default: bool,
+    /// Opt into `dev-isolated` execution class (`publishable = false`).
+    #[arg(long)]
+    allow_dev_slot: bool,
+    /// Allow invalidated artifact emission on dev host noise.
+    #[arg(long)]
+    allow_invalidated_artifact: bool,
+    /// Deterministic interleaving seed.
+    #[arg(long, default_value_t = DEFAULT_COMPARE_SEED)]
+    seed: u64,
+    /// Per-trial timeout in seconds.
+    #[arg(long, default_value_t = 60)]
+    timeout_secs: u64,
+    /// Existing NDJSON trial ledger to archive and update via interleaved `--redo`.
+    #[arg(long)]
+    redo: Option<PathBuf>,
+    /// Optional competitor registry directory override.
+    #[arg(long)]
+    registry: Option<PathBuf>,
+    /// Optional path to write raw NDJSON trial records.
+    #[arg(long)]
+    ndjson: Option<PathBuf>,
+    /// Optional path to write unified competitive report JSON.
+    #[arg(long)]
+    json: Option<PathBuf>,
+    /// Optional explicit `goodfetch-proving-ground` binary path.
+    #[arg(long, hide = true)]
+    proving_ground_bin: Option<PathBuf>,
+    /// Optional lock file override.
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -414,9 +503,77 @@ fn main() -> ExitCode {
         Command::Ablation(args) => run_ablation_cli(args),
         Command::Validate(args) => run_validate_cli(args),
         Command::ReleaseGate(args) => run_release_gate_cli(&args),
+        Command::Compare(args) => run_compare_cli(args),
+        Command::CompetitorFoxhound(args) => {
+            match run_foxhound_competitor_cli(args.spec.as_deref(), args.out.as_deref(), args.warm)
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::CompetitorCollie(args) => {
+            match run_collie_competitor_cli(args.spec.as_deref(), args.out.as_deref(), args.warm) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::Worker(args) => run_worker_cli(&args),
         Command::AblationWorker(args) => run_ablation_worker_cli(&args),
         Command::AblationAttachedEngine(args) => run_ablation_attached_engine_cli(&args),
+    }
+}
+
+fn run_compare_cli(args: CompareArgs) -> ExitCode {
+    let lifecycle = match args.lifecycle.as_str() {
+        "cold" => LifecycleKind::Cold,
+        "warm" => LifecycleKind::Warm,
+        other => {
+            eprintln!("error: invalid `--lifecycle {other}` (expected `cold` or `warm`)");
+            return ExitCode::from(2);
+        }
+    };
+    let req = CompareRequest {
+        campaign: args.campaign,
+        tier: args.tier,
+        competitors: args.competitors,
+        scenarios: args.scenarios,
+        blocks: args.blocks,
+        pages: args.pages,
+        concurrency: args.concurrency,
+        lifecycle,
+        include_base_default: args.include_base_default,
+        allow_dev_slot: args.allow_dev_slot,
+        allow_invalidated_artifact: args.allow_invalidated_artifact,
+        seed: args.seed,
+        trial_timeout: std::time::Duration::from_secs(args.timeout_secs.max(1)),
+        redo_ledger: args.redo,
+        registry_dir: args.registry,
+        workspace_root: None,
+        proving_ground_bin: args.proving_ground_bin,
+        lock_path: args.lock_path,
+        ndjson_out: args.ndjson,
+        json_out: args.json,
+        reproduction_command: std::env::args().collect::<Vec<_>>().join(" "),
+    };
+    match run_competitive_campaign(&req) {
+        Ok(report) => {
+            if req.json_out.is_none()
+                && let Ok(json) = serde_json::to_string_pretty(&report)
+            {
+                println!("{json}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

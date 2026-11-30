@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use anyhow::{Result, bail};
 use clap::Args;
 
-use crate::compare::training::{self, Executables, Workload};
+use super::training::{self, Executables, Workload};
 use crate::environment::Environment;
 use crate::output;
 use crate::test_tools::{Tool, ToolManifest};
@@ -37,8 +37,8 @@ pub(crate) fn validate(arguments: &Arguments, environment: &Environment) -> Resu
     let plain = ToolManifest::read(&environment.path(&arguments.plain))?;
     let guided = ToolManifest::read(&environment.path(&arguments.guided))?;
     let proving_ground = ToolManifest::read(&environment.path(&arguments.proving_ground))?;
-    let browser = training::browser()?;
-    let driver = training::collie_driver(&environment.root)?;
+    let browser = training::browser();
+    let driver = training::collie_driver(&environment.root);
     let proving_ground = proving_ground.path(Tool::ProvingGround)?;
     let builds = [&plain, &guided].map(|manifest| -> Result<Executables<'_>> {
         Ok(Executables {

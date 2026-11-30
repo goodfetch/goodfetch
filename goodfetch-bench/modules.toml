@@ -16,6 +16,21 @@ ablation = [
 adapter = ["backend", "competitor", "platform", "types"]
 backend = ["identity", "types"]
 bricks = ["schema", "telemetry", "workloads"]
+compare = [
+    "adapter",
+    "backend",
+    "competitor",
+    "identity",
+    "pgo",
+    "proving_ground",
+    "schema",
+    "session",
+    "stats",
+    "trial_schema",
+    "types",
+    "validate",
+    "views",
+]
 competitor = []
 extraction = [
     "backend",
@@ -28,6 +43,7 @@ extraction = [
     "telemetry",
     "types",
 ]
+first_party = ["ablation", "adapter", "bricks", "competitor", "proving_ground", "schema"]
 gate = ["identity", "types"]
 identity = ["types"]
 lock = ["types"]
@@ -41,6 +57,7 @@ open_loop = [
     "telemetry",
     "types",
 ]
+pgo = ["competitor", "types"]
 platform = ["backend", "identity", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["schema"]

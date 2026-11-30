@@ -1,0 +1,75 @@
+name = "foxhound"
+display_name = "Foxhound"
+ecosystem = "rust"
+tier = "core"
+version = "0.0.0"
+lockfile = "{workspace}/Cargo.lock"
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/goodfetch/goodfetch"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = ["{bench_bin}", "__competitor-foxhound"]
+
+[profiles.base_default]
+allocator = "system"
+row_class = "supplementary"
+pgo = "none"
+symbol_ordering = false
+notes = "Opt-in Base x Default (zero PGO, zero symbol ordering, default shipped allocator)."
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Base x Matched: zero PGO, zero symbol ordering, durability=off, A1-A5 fixed."
+
+[profiles.peak_default]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "held-out"
+symbol_ordering = true
+notes = "Peak x Default: strictly held-out PGO, linked to Layer 2 Foxhound ablation."
+
+[profiles.peak_matched]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "held-out"
+symbol_ordering = true
+notes = "Peak x Matched: strictly held-out PGO, durability=off, fetch.tier=http on handled (A3)."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.realistic]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.handled]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.auto]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.extraction]
+supported = true
+guarantees = ["no-browser-on-http", "extracts-main-content"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "Foxhound HTTP crawl adapter runs static HTTP tiers; rendered browser crawl routes through Collie."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Single-page browser benchmark belongs to the Collie Product adapter."

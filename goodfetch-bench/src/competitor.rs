@@ -851,10 +851,46 @@ fn substitute_tokens(
     workspace_root: &Path,
 ) -> String {
     let target_dir = workspace_root.join("target");
+    let bench_bin = resolve_bench_binary(os, &target_dir);
     raw.replace("{dir}", &competitor_dir.to_string_lossy())
         .replace("{workspace}", &workspace_root.to_string_lossy())
         .replace("{target_dir}", &target_dir.to_string_lossy())
+        .replace("{bench_bin}", &bench_bin.to_string_lossy())
         .replace("{exe_suffix}", os.exe_suffix())
+}
+
+fn resolve_bench_binary(os: TargetOs, target_dir: &Path) -> PathBuf {
+    let exe_name = format!("goodfetch-bench{}", os.exe_suffix());
+    if let Ok(current) = std::env::current_exe() {
+        if current
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == exe_name)
+        {
+            return current;
+        }
+        if let Some(dir) = current.parent() {
+            let direct = dir.join(&exe_name);
+            if direct.is_file() {
+                return direct;
+            }
+            if dir.file_name().is_some_and(|n| n == "deps")
+                && let Some(profile_dir) = dir.parent()
+            {
+                let sibling = profile_dir.join(&exe_name);
+                if sibling.is_file() {
+                    return sibling;
+                }
+            }
+        }
+    }
+    for profile in ["release", "debug"] {
+        let candidate = target_dir.join(profile).join(&exe_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    target_dir.join("debug").join(&exe_name)
 }
 
 #[cfg(test)]

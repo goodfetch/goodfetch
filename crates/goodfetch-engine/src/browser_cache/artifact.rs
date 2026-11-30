@@ -185,7 +185,14 @@ pub(crate) fn tree_digest(mut entries: Vec<(String, u8, Digest)>) -> Digest {
     Digest::from_hasher(tree)
 }
 
-fn collect(folder: &Path, prefix: &str, files: &mut Vec<(String, u8, Digest)>) -> io::Result<()> {
+/// Walks `folder` recursively, calling `visit(path, relative, is_symlink)` for
+/// every regular file and symbolic link with its `/`-separated UTF-8 relative
+/// path.
+pub(super) fn walk_tree(
+    folder: &Path,
+    prefix: &str,
+    visit: &mut impl FnMut(&Path, String, bool) -> io::Result<()>,
+) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -200,18 +207,29 @@ fn collect(folder: &Path, prefix: &str, files: &mut Vec<(String, u8, Digest)>) -
         let path = entry.path();
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
-            let target = fs::read_link(&path)?;
+            visit(&path, relative, true)?;
+        } else if file_type.is_dir() {
+            walk_tree(&path, &relative, visit)?;
+        } else {
+            visit(&path, relative, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect(folder: &Path, prefix: &str, files: &mut Vec<(String, u8, Digest)>) -> io::Result<()> {
+    walk_tree(folder, prefix, &mut |path, relative, is_symlink| {
+        if is_symlink {
+            let target = fs::read_link(path)?;
             let target = target.to_str().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "a link's target is not UTF-8")
             })?;
             files.push((relative, b'l', Digest::of(target.as_bytes())));
-        } else if file_type.is_dir() {
-            collect(&path, &relative, files)?;
         } else {
-            files.push((relative, FILE, file_digest(&path)?));
+            files.push((relative, FILE, file_digest(path)?));
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The digest of the file at `path`'s bytes, read in pieces.

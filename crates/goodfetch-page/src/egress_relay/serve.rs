@@ -219,6 +219,19 @@ pub(crate) enum Served {
     Failed,
 }
 
+/// The synthetic host of the engine's one-time relay authentication probe
+/// (ADR 0140, #1895): once the browser supplies valid `Proxy-Authorization`,
+/// the relay answers `200 OK` directly without DNS or any external connection
+/// so the browser context caches the relay's credentials for clean pages.
+pub(crate) const AUTH_PROBE_HOST: &str = "goodfetch-relay-auth.invalid";
+
+/// The URL the engine's one-time relay authentication priming page navigates
+/// to, matching [`AUTH_PROBE_HOST`].
+pub(crate) const AUTH_PROBE_URL: &str = "http://goodfetch-relay-auth.invalid/";
+
+/// The relay's direct answer to an authenticated [`AUTH_PROBE_HOST`] probe.
+const AUTH_PROBE_OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 /// Serves one connection of the browser's.
 ///
 /// # Cancel safety
@@ -255,7 +268,11 @@ where
         let _ = browser.write_all(AUTHENTICATE).await;
         return Served::Unauthenticated;
     }
-    if let Target::Absolute { .. } = head.target {
+    if let Target::Absolute { ref host, .. } = head.target {
+        if host.eq_ignore_ascii_case(AUTH_PROBE_HOST) {
+            let _ = browser.write_all(AUTH_PROBE_OK).await;
+            return Served::Relayed { up: 0, down: 0 };
+        }
         return plain(browser, head, rest, (relaying, network), observe).await;
     }
     tunnel(browser, &head, rest, (relaying, network), observe).await

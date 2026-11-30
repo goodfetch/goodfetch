@@ -1269,3 +1269,107 @@ fn the_light_browser_cell_keeps_parses_and_selector_compilations_from_its_docume
     let (_, _, planted_compilations) = run_crawl(Some(Row::PageSelectorCompilations));
     assert_eq!(planted_compilations - compilations, pages);
 }
+
+/// B1's `key_value_writes` cell (issue 2386, moved from 791): each handled
+/// attempt stages a `key_value_store.set`, reads back its own staged key, and
+/// reads an untouched key through the run file's read-only connections. Staged
+/// writes commit inside the attempt's outcome — never in a transaction of their
+/// own — holding `F2.transactions` (within Today 1.616) and `F2.batches` to
+/// the no-KV handler baseline at `batch`, `F2.transactions` to the no-KV
+/// baseline at `full`, `F2.page_waits` to 0, and `F2.writer_reads` to 0, while
+/// planted units still move each counter.
+#[test]
+fn the_key_value_writes_cell_commits_staged_writes_with_no_extra_transaction_or_writer_read() {
+    let run_crawl = |handler: Handler, durability: Option<&str>, planted: Option<&str>| {
+        let env = TestEnv::new();
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let vfs = CountingVfs::register();
+        let plant = planted.map(|row| {
+            run_state_plant(
+                row,
+                &Counted {
+                    work: &work,
+                    vfs: vfs.name(),
+                },
+            )
+        });
+        let mut settings = Map::new();
+        if let Some(level) = durability {
+            settings.insert("run_state".to_owned(), json!({ "durability": level }));
+        }
+        let crawled = crawl_with(
+            env.home(),
+            env.start_time(),
+            env.seed(),
+            Options {
+                metrics,
+                settings,
+                plant,
+                fields: Map::new(),
+                handler: Some(handler),
+                run_state_vfs: Some(vfs.name().to_owned()),
+                robots_txt: true,
+                ..Options::default()
+            },
+        );
+        let committed = crate::crawl_scenario::committed_key_values(env.home());
+        (
+            crawled,
+            committed,
+            work.read(Row::RunTransactions),
+            work.read(Row::WriterReads),
+            work.read(Row::RunBatches),
+            work.read(Row::RunPageWaits),
+        )
+    };
+
+    let pages = u64::try_from(PAGES.len() + 1).unwrap();
+    let (_, _, base_batch_tx, _, base_batch_early, _) = run_crawl(Handler::Waits, None, None);
+    let (crawled, committed, batch_tx, batch_writer_reads, batch_early, batch_waits) =
+        run_crawl(Handler::KeyValueWrites, None, None);
+    assert_eq!(crawled.handled, pages);
+    assert_eq!(crawled.body_bytes, body_bytes());
+    assert_eq!(
+        committed,
+        usize::try_from(pages).unwrap(),
+        "every page's staged Key-value write must commit into the run file"
+    );
+    assert_eq!(
+        batch_tx, base_batch_tx,
+        "in-attempt Key-value writes must ride the Run-state batch without adding a transaction"
+    );
+    assert!(
+        batch_tx * 1_000 <= pages * 1_616,
+        "F2.transactions on key_value_writes ({batch_tx} / {pages}) exceeded Today limit 1.616"
+    );
+    assert_eq!(batch_writer_reads, 0, "F2.writer_reads must stay 0");
+    assert_eq!(
+        batch_early, base_batch_early,
+        "in-attempt Key-value writes must not seal extra early batches"
+    );
+    assert_eq!(batch_waits, 0, "F2.page_waits must stay 0");
+
+    let (_, _, base_full_tx, _, _, _) = run_crawl(Handler::Waits, Some("full"), None);
+    let (_, full_committed, full_tx, full_writer_reads, _, _) =
+        run_crawl(Handler::KeyValueWrites, Some("full"), None);
+    assert_eq!(full_committed, usize::try_from(pages).unwrap());
+    assert_eq!(
+        full_tx, base_full_tx,
+        "in-attempt Key-value writes at full must commit in their attempt's outcome transaction"
+    );
+    assert_eq!(full_writer_reads, 0, "F2.writer_reads at full must stay 0");
+
+    let (_, _, planted_tx, _, _, _) =
+        run_crawl(Handler::KeyValueWrites, None, Some("F2.transactions"));
+    assert!(
+        planted_tx >= batch_tx + pages,
+        "planted F2.transactions ({planted_tx}) did not exceed unplanted ({batch_tx}) by at least {pages}"
+    );
+    let (_, _, _, planted_writer_reads, _, _) =
+        run_crawl(Handler::KeyValueWrites, None, Some("F2.writer_reads"));
+    assert!(
+        planted_writer_reads >= batch_writer_reads + pages,
+        "planted F2.writer_reads ({planted_writer_reads}) did not exceed unplanted ({batch_writer_reads}) by at least {pages}"
+    );
+}

@@ -57,6 +57,30 @@ fn each_row_on_each_tier_serves_what_the_specs_table_writes(
     true,
     Verdict::Serve(R)
 )]
+#[case::wait_for_request_replayed_when_forced(
+    "page.wait_for_request",
+    FetchTier::DiscoveredApi,
+    true,
+    Verdict::Serve(R)
+)]
+#[case::wait_for_request_finished_replayed_under_auto(
+    "page.wait_for_request_finished",
+    FetchTier::DiscoveredApi,
+    false,
+    Verdict::Serve(R)
+)]
+#[case::kept_response_replayed_when_forced(
+    "crawl_request.kept_response",
+    FetchTier::DiscoveredApi,
+    true,
+    Verdict::Serve(R)
+)]
+#[case::kept_responses_replayed_under_auto(
+    "crawl_request.kept_responses",
+    FetchTier::DiscoveredApi,
+    false,
+    Verdict::Serve(R)
+)]
 #[case::unserved_under_auto("page.evaluate", FetchTier::Http, false, Verdict::Escalate)]
 #[case::unserved_when_forced("page.evaluate", FetchTier::Http, true, Verdict::BrowserRequired)]
 #[case::on_the_browser_when_forced("page.evaluate", FetchTier::Browser, true, Verdict::Serve(S))]

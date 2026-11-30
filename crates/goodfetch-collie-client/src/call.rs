@@ -129,7 +129,8 @@ impl<T, P> Call<T, P> {
     /// that of `setting`, rather than keeping a timer of the client's (ADR
     /// 0080); until the call is sent, it bounds its wait for a place among
     /// the engine's calls in flight.
-    pub(crate) fn wire_timeout(mut self, setting: &'static str) -> Self {
+    #[doc(hidden)]
+    pub fn wire_timeout(mut self, setting: &'static str) -> Self {
         self.wire = Some(setting);
         self
     }

@@ -1,7 +1,9 @@
 //! Two-factor `code_sources` integration tests (ADRs 0006, 0059, 0060, 0076
-//! and 0092; ticket #734):
+//! and 0092; ticket #734) against pinned real Chrome for Testing on the local
+//! Proving ground:
 //! - all 6 kinds (`imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint`,
-//!   `twilio`) tested against local stand-in servers of their real shape;
+//!   `twilio`) tested against local stand-in servers of their real shape,
+//!   typing the retrieved code into a real Chromium `<input id="otp">`;
 //! - matching sender, pattern and time window returns a code used once, and a
 //!   second login with the same message finds no code;
 //! - messages outside `window` or from another sender are ignored, raising a
@@ -12,11 +14,11 @@
 //! - a Client acting for a model setting `code_sources` gets `setting_locked`.
 #![expect(
     clippy::disallowed_types,
-    reason = "integration test stand-in servers bind loopback sockets and record state outside production lock order (ADR 0060)"
+    reason = "integration test stand-in servers bind loopback sockets outside production lock order (ADR 0060)"
 )]
 #![expect(
     clippy::disallowed_methods,
-    reason = "integration test stand-in servers open loopback TCP listeners and read wall-clock timestamps (ADR 0060)"
+    reason = "integration test stand-in servers open loopback TCP listeners and real Chrome runs on wall clock (ADR 0060)"
 )]
 #![expect(
     clippy::doc_markdown,
@@ -32,99 +34,45 @@
 )]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use data_encoding::{BASE64, BASE64URL_NOPAD};
-use goodfetch_engine::Dependencies;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::metrics::Metrics;
-use goodfetch_engine::transport::{self, ConnectionReader, ConnectionWriter};
-use goodfetch_page::{Launcher, ScriptedBrowsers};
-use goodfetch_test_support::{TestEnv, runtime};
+use goodfetch_engine::transport::{self, ConnectionReader, ConnectionWriter, Network};
+use goodfetch_recording_gate::RecordingGate;
+use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
 use jiff::fmt::rfc2822;
 use jiff::{SignedDuration, Timestamp};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::session_counts::session::{Page, RUN, Wire, answered, dependencies, engine};
+use crate::handler_page::{dependencies, proving_ground_settings, real_collie_engine};
 
-const TOKEN: &str = "code-source-test-token";
+const RUN: &str = "code-sources";
+const OTP_HOST: &str = "2.navigation.test";
+const OTP_DOMAIN: &str = "navigation.test";
 
-/// Recorded `Input.insertText` values typed into the scripted browser.
-#[derive(Default, Clone)]
-struct Observed {
-    inserted_text: Arc<Mutex<Vec<String>>>,
-}
-
-async fn scripted_browser(mut launched: ScriptedBrowsers, observed: Observed) {
-    let Some(pipe) = launched.next().await else {
-        return;
-    };
-    let mut wire = Wire::pipe(pipe);
-    let mut page = Page::blank();
-    let frame_url = "https://login.test/2fa";
-    while let Some(text) = wire.next().await {
-        let command: Value = serde_json::from_str(&text).expect("a command is JSON");
-        let method = command["method"].as_str().expect("it names its method");
-        if method == "Input.insertText"
-            && let Some(t) = command["params"]["text"].as_str()
-        {
-            observed.inserted_text.lock().unwrap().push(t.to_owned());
-        }
-        let mut answer = if method == "Runtime.callFunctionOn" {
-            let decl = command["params"]["functionDeclaration"]
-                .as_str()
-                .unwrap_or("");
-            if decl.contains("async function check") {
-                json!({
-                    "result": {
-                        "result": {
-                            "type": "object",
-                            "value": {
-                                "state": "focused",
-                                "password": false,
-                                "frame_url": frame_url,
-                            }
-                        }
-                    }
-                })
-            } else {
-                match answered(method, &command["params"], &mut page) {
-                    Ok((result, _)) => json!({ "result": result }),
-                    Err(error) => json!({ "error": error }),
-                }
-            }
-        } else {
-            match answered(method, &command["params"], &mut page) {
-                Ok((result, _)) => json!({ "result": result }),
-                Err(error) => json!({ "error": error }),
-            }
-        };
-        answer["id"] = command["id"].clone();
-        if let Some(session) = command.get("sessionId") {
-            answer["sessionId"] = session.clone();
-        }
-        if !wire.send(answer.to_string()).await || method == "Browser.close" {
-            return;
-        }
-    }
+fn real_runtime() -> tokio::runtime::Runtime {
+    goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: the runtime starts")
 }
 
 struct Harness {
     writer: ConnectionWriter,
     lines: tokio::io::Lines<BufReader<ConnectionReader>>,
-    observed: Observed,
+    proving_ground: Option<ProvingGround>,
     engine_task: tokio::task::JoinHandle<()>,
-    browser_task: tokio::task::JoinHandle<()>,
     next_id: u64,
     ahead: BTreeMap<u64, Value>,
 }
 
 impl Harness {
     async fn start(env: &TestEnv, env_vars: BTreeMap<String, String>) -> Self {
-        Self::start_with_surface(env, env_vars, "rust").await
+        Self::start_with_options(env, env_vars, "rust", true).await
     }
 
     async fn start_with_surface(
@@ -132,22 +80,26 @@ impl Harness {
         env_vars: BTreeMap<String, String>,
         surface: &str,
     ) -> Self {
-        let mut deps = Dependencies {
-            clock: Clock::system(),
-            ..dependencies(env.folder())
-        };
+        Self::start_with_options(env, env_vars, surface, true).await
+    }
+
+    async fn start_with_options(
+        env: &TestEnv,
+        env_vars: BTreeMap<String, String>,
+        surface: &str,
+        with_pg: bool,
+    ) -> Self {
+        let proving_ground =
+            with_pg.then(|| ProvingGround::start(env, 734).expect("the Proving ground starts"));
+        let cache = browser_cache(env).expect("Chrome for Testing is installed");
+        let mut deps = dependencies(env.home(), &cache, Clock::system());
         for (k, v) in env_vars {
             deps.environment.insert(k.into(), v.into());
         }
-        let (launcher, browsers) = Launcher::scripted(None);
         let (network, dialer) = transport::in_memory();
-        let observed = Observed::default();
-        let browser_task = tokio::spawn(scripted_browser(browsers, observed.clone()));
-        let eng = engine(Metrics::none(), launcher);
+        let eng = real_collie_engine(RecordingGate::new());
         let engine_task = tokio::spawn(async move {
-            let _ = eng
-                .run_attached(transport::Network::InMemory(network), deps)
-                .await;
+            let _ = eng.run_attached(Network::InMemory(network), deps).await;
         });
         let (reader, writer) = dialer
             .connect()
@@ -157,9 +109,8 @@ impl Harness {
         let mut harness = Self {
             writer,
             lines: BufReader::new(reader).lines(),
-            observed,
+            proving_ground,
             engine_task,
-            browser_task,
             next_id: 1,
             ahead: BTreeMap::new(),
         };
@@ -171,12 +122,72 @@ impl Harness {
                     "surface": surface,
                     "needs": "collie",
                     "product_version": "0.0.0",
-                    "token": TOKEN,
                 }),
             )
             .await;
         assert!(hello.get("result").is_some(), "hello failed: {hello}");
         harness
+    }
+
+    fn settings_with_pg(&self, mut settings: Map<String, Value>) -> Map<String, Value> {
+        if let Some(pg) = &self.proving_ground {
+            settings = proving_ground_settings(pg, settings);
+        }
+        settings
+    }
+
+    async fn start_run(&mut self, settings: Value) -> Value {
+        let map = settings.as_object().cloned().unwrap_or_default();
+        let merged = self.settings_with_pg(map);
+        self.call("run.start", json!({ "run_id": RUN, "settings": merged }))
+            .await
+    }
+
+    async fn open_otp_page(&mut self) -> String {
+        let opened = self.call("run.new_page", json!({ "run_id": RUN })).await;
+        let page_id = opened["result"]["page_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("run.new_page failed: {opened}"))
+            .to_owned();
+        let url = self
+            .proving_ground
+            .as_ref()
+            .expect("proving ground started")
+            .url(OTP_HOST, "/");
+        let went = self
+            .call("page.goto", json!({ "page_id": page_id, "url": url }))
+            .await;
+        assert!(went.get("result").is_some(), "page.goto failed: {went}");
+        let mounted = self
+            .call(
+                "page.evaluate",
+                json!({
+                    "page_id": page_id,
+                    "function": "() => { document.body.innerHTML = '<input id=\"otp\" type=\"text\">'; }"
+                }),
+            )
+            .await;
+        assert!(
+            mounted.get("result").is_some(),
+            "mount otp failed: {mounted}"
+        );
+        page_id
+    }
+
+    async fn read_otp_value(&mut self, page_id: &str) -> String {
+        let read = self
+            .call(
+                "page.evaluate",
+                json!({
+                    "page_id": page_id,
+                    "function": "() => document.getElementById('otp').value"
+                }),
+            )
+            .await;
+        read["result"]["value"]
+            .as_str()
+            .unwrap_or_else(|| panic!("read otp value failed: {read}"))
+            .to_owned()
     }
 
     async fn send(&mut self, method: &str, params: Value) -> u64 {
@@ -227,7 +238,9 @@ impl Harness {
         drop(self.writer);
         drop(self.lines);
         let _ = self.engine_task.await;
-        self.browser_task.abort();
+        if let Some(pg) = self.proving_ground.take() {
+            let _ = pg.stop();
+        }
     }
 }
 
@@ -362,8 +375,14 @@ async fn spawn_imap_server(
                             if let Some((_, from, date, body)) =
                                 messages.iter().find(|(u, ..)| *u == uid)
                             {
+                                let date_hdr = if date.is_empty() {
+                                    rfc2822::to_string(&now_ts().to_zoned(jiff::tz::TimeZone::UTC))
+                                        .unwrap()
+                                } else {
+                                    date.clone()
+                                };
                                 let rfc822 =
-                                    format!("From: {from}\r\nDate: {date}\r\n\r\n{body}\r\n");
+                                    format!("From: {from}\r\nDate: {date_hdr}\r\n\r\n{body}\r\n");
                                 let reply = format!(
                                     "* 1 FETCH (UID {uid} BODY[] {{{}}}\r\n{rfc822})\r\n{tag} OK UID FETCH completed\r\n",
                                     rfc822.len()
@@ -407,33 +426,26 @@ async fn run_one_time_code_scenario(
 ) {
     let mut h = Harness::start(env, env_vars).await;
     let started = h
-        .call(
-            "run.start",
-            json!({
-                "run_id": RUN,
-                "settings": {
-                    "code_sources": { "inbox": code_source_cfg },
-                    "secrets": {
-                        "placeholders": {
-                            "otp": { "code_source": "inbox", "domains": ["login.test"] }
-                        }
-                    },
-                    "session": {
-                        "recovery": { "human_pause": false }
-                    }
+        .start_run(json!({
+            "code_sources": { "inbox": code_source_cfg },
+            "secrets": {
+                "placeholders": {
+                    "otp": { "code_source": "inbox", "domains": [OTP_DOMAIN] }
                 }
-            }),
-        )
+            },
+            "session": {
+                "recovery": { "human_pause": false }
+            }
+        }))
         .await;
     assert!(
         started.get("result").is_some(),
         "run.start failed: {started}"
     );
 
-    let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
-    let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+    let page_id = h.open_otp_page().await;
 
-    // First login: finds the matching code inside the window and types it.
+    // First login: finds the matching code inside the window and types it into real Chromium.
     let first = h
         .call(
             "locator.fill",
@@ -445,10 +457,7 @@ async fn run_one_time_code_scenario(
         )
         .await;
     assert!(first.get("result").is_some(), "first fill failed: {first}");
-    assert_eq!(
-        h.observed.inserted_text.lock().unwrap().as_slice(),
-        &[expected_code.to_owned()]
-    );
+    assert_eq!(h.read_otp_value(&page_id).await, expected_code);
 
     // Second login with the same message still on the server: used once, so no
     // code is found and with session.recovery.human_pause: false it ends with
@@ -484,10 +493,7 @@ async fn run_one_time_code_scenario(
 /// Covers: story:5-85, setting:code_sources, setting:session.recovery.human_pause, error:secret_unavailable
 #[test]
 fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
-    runtime().block_on(async {
-        let now = now_ts();
-        let now_rfc2822 = rfc2822::to_string(&now.to_zoned(jiff::tz::TimeZone::UTC)).unwrap();
-
+    real_runtime().block_on(async {
         // 1. IMAP
         {
             let env = TestEnv::new();
@@ -497,7 +503,7 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
                 vec![(
                     42,
                     "Security <noreply@login.test>".to_owned(),
-                    now_rfc2822.clone(),
+                    String::new(),
                     "Your verification code is 482910.".to_owned(),
                 )],
             )
@@ -698,8 +704,6 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
         {
             let env = TestEnv::new();
             let expected_basic = format!("Basic {}", BASE64.encode(b"AC12345:twilio-auth-tok"));
-            let date_sent =
-                rfc2822::to_string(&now_ts().to_zoned(jiff::tz::TimeZone::UTC)).unwrap();
             let (base, server) = spawn_http_server(move |_method, path, headers, _body| {
                 let auth = headers
                     .iter()
@@ -711,6 +715,8 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
                 if path.starts_with("/2010-04-01/Accounts/AC12345/Messages.json")
                     && path.contains("To=%2B15550001111")
                 {
+                    let date_sent =
+                        rfc2822::to_string(&now_ts().to_zoned(jiff::tz::TimeZone::UTC)).unwrap();
                     (
                         200,
                         json!({
@@ -763,36 +769,29 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
 
             let mut h = Harness::start(&env, BTreeMap::new()).await;
             let started = h
-                .call(
-                    "run.start",
-                    json!({
-                        "run_id": RUN,
-                        "settings": {
-                            "code_sources": {
-                                "hook": {
-                                    "kind": {
-                                        "type": "webhook",
-                                        "path": "/codes/2fa",
-                                        "listen": webhook_addr
-                                    },
-                                    "from": "sms@login.test",
-                                    "window": 300
-                                }
+                .start_run(json!({
+                    "code_sources": {
+                        "hook": {
+                            "kind": {
+                                "type": "webhook",
+                                "path": "/codes/2fa",
+                                "listen": webhook_addr
                             },
-                            "secrets": {
-                                "placeholders": {
-                                    "otp": { "code_source": "hook", "domains": ["login.test"] }
-                                }
-                            },
-                            "session": { "recovery": { "human_pause": false } }
+                            "from": "sms@login.test",
+                            "window": 300
                         }
-                    }),
-                )
+                    },
+                    "secrets": {
+                        "placeholders": {
+                            "otp": { "code_source": "hook", "domains": [OTP_DOMAIN] }
+                        }
+                    },
+                    "session": { "recovery": { "human_pause": false } }
+                }))
                 .await;
             assert!(started.get("result").is_some(), "run.start failed: {started}");
 
-            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
-            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let page_id = h.open_otp_page().await;
 
             // POST a code payload to the webhook listener.
             let payload = json!({
@@ -823,10 +822,7 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
                 )
                 .await;
             assert!(first.get("result").is_some(), "webhook fill failed: {first}");
-            assert_eq!(
-                h.observed.inserted_text.lock().unwrap().as_slice(),
-                &["654321".to_owned()]
-            );
+            assert_eq!(h.read_otp_value(&page_id).await, "654321");
 
             // Second login sees the message already consumed -> secret_unavailable.
             let second = h
@@ -856,7 +852,7 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
 /// Covers: story:5-85, setting:code_sources, setting:session.recovery.human_pause, error:secret_unavailable, operation:page.pause_answer
 #[test]
 fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
-    runtime().block_on(async {
+    real_runtime().block_on(async {
         let stale = now_ts()
             .checked_sub(SignedDuration::from_secs(60))
             .unwrap()
@@ -891,30 +887,23 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
             let env = TestEnv::new();
             let mut h = Harness::start(&env, BTreeMap::new()).await;
             let _ = h
-                .call(
-                    "run.start",
-                    json!({
-                        "run_id": RUN,
-                        "settings": {
-                            "code_sources": {
-                                "inbox": {
-                                    "kind": { "type": "endpoint", "url": format!("{base}/codes") },
-                                    "from": "noreply@login.test",
-                                    "window": 150
-                                }
-                            },
-                            "secrets": {
-                                "placeholders": {
-                                    "otp": { "code_source": "inbox", "domains": ["login.test"] }
-                                }
-                            },
-                            "session": { "recovery": { "human_pause": false } }
+                .start_run(json!({
+                    "code_sources": {
+                        "inbox": {
+                            "kind": { "type": "endpoint", "url": format!("{base}/codes") },
+                            "from": "noreply@login.test",
+                            "window": 150
                         }
-                    }),
-                )
+                    },
+                    "secrets": {
+                        "placeholders": {
+                            "otp": { "code_source": "inbox", "domains": [OTP_DOMAIN] }
+                        }
+                    },
+                    "session": { "recovery": { "human_pause": false } }
+                }))
                 .await;
-            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
-            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let page_id = h.open_otp_page().await;
 
             let reply = h
                 .call(
@@ -928,7 +917,7 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
                 .await;
             assert_eq!(reply["error"]["data"]["code"], json!("secret_unavailable"));
             assert_eq!(reply["error"]["data"]["failure"], json!("no_code"));
-            assert!(h.observed.inserted_text.lock().unwrap().is_empty());
+            assert_eq!(h.read_otp_value(&page_id).await, "");
             h.finish().await;
         }
 
@@ -937,30 +926,23 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
             let env = TestEnv::new();
             let mut h = Harness::start_with_surface(&env, BTreeMap::new(), "cli").await;
             let _ = h
-                .call(
-                    "run.start",
-                    json!({
-                        "run_id": RUN,
-                        "settings": {
-                            "code_sources": {
-                                "inbox": {
-                                    "kind": { "type": "endpoint", "url": format!("{base}/codes") },
-                                    "from": "noreply@login.test",
-                                    "window": 150
-                                }
-                            },
-                            "secrets": {
-                                "placeholders": {
-                                    "otp": { "code_source": "inbox", "domains": ["login.test"] }
-                                }
-                            },
-                            "timeout": { "human_pause": 5000 }
+                .start_run(json!({
+                    "code_sources": {
+                        "inbox": {
+                            "kind": { "type": "endpoint", "url": format!("{base}/codes") },
+                            "from": "noreply@login.test",
+                            "window": 150
                         }
-                    }),
-                )
+                    },
+                    "secrets": {
+                        "placeholders": {
+                            "otp": { "code_source": "inbox", "domains": [OTP_DOMAIN] }
+                        }
+                    },
+                    "timeout": { "human_pause": 5000 }
+                }))
                 .await;
-            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
-            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let page_id = h.open_otp_page().await;
 
             let fill_id = h
                 .send(
@@ -1015,7 +997,7 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
                 fill_reply.get("result").is_some(),
                 "expected locator.fill to complete after Human pause answered: {fill_reply}"
             );
-            assert!(h.observed.inserted_text.lock().unwrap().is_empty());
+            assert_eq!(h.read_otp_value(&page_id).await, "");
             h.finish().await;
         }
 
@@ -1025,30 +1007,23 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
             let env = TestEnv::new();
             let mut h = Harness::start_with_surface(&env, BTreeMap::new(), "cli").await;
             let _ = h
-                .call(
-                    "run.start",
-                    json!({
-                        "run_id": RUN,
-                        "settings": {
-                            "code_sources": {
-                                "inbox": {
-                                    "kind": { "type": "endpoint", "url": format!("{base}/codes") },
-                                    "from": "noreply@login.test",
-                                    "window": 80
-                                }
-                            },
-                            "secrets": {
-                                "placeholders": {
-                                    "otp": { "code_source": "inbox", "domains": ["login.test"] }
-                                }
-                            },
-                            "timeout": { "human_pause": 100 }
+                .start_run(json!({
+                    "code_sources": {
+                        "inbox": {
+                            "kind": { "type": "endpoint", "url": format!("{base}/codes") },
+                            "from": "noreply@login.test",
+                            "window": 80
                         }
-                    }),
-                )
+                    },
+                    "secrets": {
+                        "placeholders": {
+                            "otp": { "code_source": "inbox", "domains": [OTP_DOMAIN] }
+                        }
+                    },
+                    "timeout": { "human_pause": 100 }
+                }))
                 .await;
-            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
-            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let page_id = h.open_otp_page().await;
             let reply = h
                 .call(
                     "locator.fill",
@@ -1078,7 +1053,7 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
 /// Covers: story:5-85, setting:code_sources, setting:tls.trusted_cas
 #[test]
 fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
-    runtime().block_on(async {
+    real_runtime().block_on(async {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let cert_pem = cert.cert.pem();
         let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
@@ -1098,28 +1073,27 @@ fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
         let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let now_rfc3339 = Timestamp::try_from(SystemTime::now())
-            .unwrap()
-            .to_string();
-        let body = json!({
-            "messages": [{
-                "id": "tls-msg-1",
-                "from": "auth@login.test",
-                "text": "Your code is 654321",
-                "received_at": now_rfc3339,
-            }]
-        })
-        .to_string();
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
-                let body = body.clone();
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(stream).await else {
                         return;
                     };
                     let mut req_buf = [0u8; 2048];
                     let _ = tls.read(&mut req_buf).await;
+                    let now_rfc3339 = Timestamp::try_from(SystemTime::now())
+                        .unwrap()
+                        .to_string();
+                    let body = json!({
+                        "messages": [{
+                            "id": "tls-msg-1",
+                            "from": "auth@login.test",
+                            "text": "Your code is 654321",
+                            "received_at": now_rfc3339,
+                        }]
+                    })
+                    .to_string();
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -1137,29 +1111,25 @@ fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
             let env = TestEnv::new();
             let mut h = Harness::start(&env, BTreeMap::new()).await;
             let _ = h
-                .call(
-                    "run.start",
-                    json!({
-                        "run_id": RUN,
-                        "settings": {
-                            "code_sources": {
-                                "tls_box": {
-                                    "kind": { "type": "endpoint", "url": url },
-                                    "from": "auth@login.test",
-                                    "window": 2000
-                                }
-                            },
-                            "secrets": {
-                                "placeholders": {
-                                    "otp": { "code_source": "tls_box", "domains": ["login.test"] }
-                                }
-                            }
+                .start_run(json!({
+                    "code_sources": {
+                        "tls_box": {
+                            "kind": { "type": "endpoint", "url": url },
+                            "from": "auth@login.test",
+                            "window": 5_000
                         }
-                    }),
-                )
+                    },
+                    "secrets": {
+                        "placeholders": {
+                            "otp": { "code_source": "tls_box", "domains": [OTP_DOMAIN] }
+                        }
+                    },
+                    "session": {
+                        "recovery": { "human_pause": false }
+                    }
+                }))
                 .await;
-            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
-            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let page_id = h.open_otp_page().await;
             let reply = h
                 .call(
                     "locator.fill",
@@ -1178,9 +1148,9 @@ fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
         // 2. With tls.trusted_cas trusting our CA for localhost -> TLS succeeds and types code.
         {
             let env = TestEnv::new();
-            let ca_path = env.folder().join("code-source-ca.pem");
+            let ca_path = env.home().join("code-source-ca.pem");
             std::fs::write(&ca_path, &cert_pem).unwrap();
-            let config_dir = env.folder().join("0.0");
+            let config_dir = env.home().join("0.0");
             std::fs::create_dir_all(&config_dir).unwrap();
             std::fs::write(
                 config_dir.join("configuration.toml"),
@@ -1192,29 +1162,25 @@ fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
             .unwrap();
             let mut h = Harness::start(&env, BTreeMap::new()).await;
             let _ = h
-                .call(
-                    "run.start",
-                    json!({
-                        "run_id": RUN,
-                        "settings": {
-                            "code_sources": {
-                                "tls_box": {
-                                    "kind": { "type": "endpoint", "url": url },
-                                    "from": "auth@login.test",
-                                    "window": 2000
-                                }
-                            },
-                            "secrets": {
-                                "placeholders": {
-                                    "otp": { "code_source": "tls_box", "domains": ["login.test"] }
-                                }
-                            }
+                .start_run(json!({
+                    "code_sources": {
+                        "tls_box": {
+                            "kind": { "type": "endpoint", "url": url },
+                            "from": "auth@login.test",
+                            "window": 5_000
                         }
-                    }),
-                )
+                    },
+                    "secrets": {
+                        "placeholders": {
+                            "otp": { "code_source": "tls_box", "domains": [OTP_DOMAIN] }
+                        }
+                    },
+                    "session": {
+                        "recovery": { "human_pause": false }
+                    }
+                }))
                 .await;
-            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
-            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let page_id = h.open_otp_page().await;
             let reply = h
                 .call(
                     "locator.fill",
@@ -1229,10 +1195,7 @@ fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
                 reply.get("result").is_some(),
                 "expected TLS code_source to succeed with tls.trusted_cas: {reply}"
             );
-            assert_eq!(
-                h.observed.inserted_text.lock().unwrap().as_slice(),
-                &["654321".to_owned()]
-            );
+            assert_eq!(h.read_otp_value(&page_id).await, "654321");
             h.finish().await;
         }
 
@@ -1247,29 +1210,23 @@ fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
 /// Covers: story:5-85, setting:code_sources
 #[test]
 fn code_sources_reject_non_loopback_webhook_unmounted_webhook_and_crlf_injection() {
-    runtime().block_on(async {
+    real_runtime().block_on(async {
         // 1. Non-loopback webhook.listen ("0.0.0.0:12345") is refused with setting_invalid.
         {
             let env = TestEnv::new();
-            let mut h = Harness::start(&env, BTreeMap::new()).await;
+            let mut h = Harness::start_with_options(&env, BTreeMap::new(), "rust", false).await;
             let reply = h
-                .call(
-                    "run.start",
-                    json!({
-                        "run_id": RUN,
-                        "settings": {
-                            "code_sources": {
-                                "hook": {
-                                    "kind": {
-                                        "type": "webhook",
-                                        "path": "/codes",
-                                        "listen": "0.0.0.0:12345"
-                                    }
-                                }
+                .start_run(json!({
+                    "code_sources": {
+                        "hook": {
+                            "kind": {
+                                "type": "webhook",
+                                "path": "/codes",
+                                "listen": "0.0.0.0:12345"
                             }
                         }
-                    }),
-                )
+                    }
+                }))
                 .await;
             assert_eq!(
                 reply["error"]["data"]["code"],
@@ -1285,28 +1242,21 @@ fn code_sources_reject_non_loopback_webhook_unmounted_webhook_and_crlf_injection
             let env = TestEnv::new();
             let mut h = Harness::start(&env, BTreeMap::new()).await;
             let _ = h
-                .call(
-                    "run.start",
-                    json!({
-                        "run_id": RUN,
-                        "settings": {
-                            "code_sources": {
-                                "hook": {
-                                    "kind": { "type": "webhook", "path": "/codes" },
-                                    "window": 30_000
-                                }
-                            },
-                            "secrets": {
-                                "placeholders": {
-                                    "otp": { "code_source": "hook", "domains": ["login.test"] }
-                                }
-                            }
+                .start_run(json!({
+                    "code_sources": {
+                        "hook": {
+                            "kind": { "type": "webhook", "path": "/codes" },
+                            "window": 30_000
                         }
-                    }),
-                )
+                    },
+                    "secrets": {
+                        "placeholders": {
+                            "otp": { "code_source": "hook", "domains": [OTP_DOMAIN] }
+                        }
+                    }
+                }))
                 .await;
-            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
-            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let page_id = h.open_otp_page().await;
             let reply = h
                 .call(
                     "locator.fill",
@@ -1329,32 +1279,25 @@ fn code_sources_reject_non_loopback_webhook_unmounted_webhook_and_crlf_injection
             env_vars.insert("BAD_HDR".to_owned(), "tok\r\nX-Injected: 1".to_owned());
             let mut h = Harness::start(&env, env_vars).await;
             let _ = h
-                .call(
-                    "run.start",
-                    json!({
-                        "run_id": RUN,
-                        "settings": {
-                            "code_sources": {
-                                "ep": {
-                                    "kind": {
-                                        "type": "endpoint",
-                                        "url": "http://127.0.0.1:1/codes",
-                                        "headers": { "X-Api-Key": "env:BAD_HDR" }
-                                    },
-                                    "window": 500
-                                }
+                .start_run(json!({
+                    "code_sources": {
+                        "ep": {
+                            "kind": {
+                                "type": "endpoint",
+                                "url": "http://127.0.0.1:1/codes",
+                                "headers": { "X-Api-Key": "env:BAD_HDR" }
                             },
-                            "secrets": {
-                                "placeholders": {
-                                    "otp": { "code_source": "ep", "domains": ["login.test"] }
-                                }
-                            }
+                            "window": 500
                         }
-                    }),
-                )
+                    },
+                    "secrets": {
+                        "placeholders": {
+                            "otp": { "code_source": "ep", "domains": [OTP_DOMAIN] }
+                        }
+                    }
+                }))
                 .await;
-            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
-            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let page_id = h.open_otp_page().await;
             let reply = h
                 .call(
                     "locator.fill",
@@ -1383,24 +1326,18 @@ fn code_sources_reject_non_loopback_webhook_unmounted_webhook_and_crlf_injection
 /// Covers: story:5-85, setting:code_sources, error:setting_locked
 #[test]
 fn model_client_cannot_set_code_sources() {
-    runtime().block_on(async {
+    real_runtime().block_on(async {
         let env = TestEnv::new();
-        let mut h = Harness::start_with_surface(&env, BTreeMap::new(), "mcp").await;
+        let mut h = Harness::start_with_options(&env, BTreeMap::new(), "mcp", false).await;
         let reply = h
-            .call(
-                "run.start",
-                json!({
-                    "run_id": RUN,
-                    "settings": {
-                        "code_sources": {
-                            "inbox": {
-                                "kind": { "type": "webhook", "path": "/codes" },
-                                "window": 100
-                            }
-                        }
+            .start_run(json!({
+                "code_sources": {
+                    "inbox": {
+                        "kind": { "type": "webhook", "path": "/codes" },
+                        "window": 100
                     }
-                }),
-            )
+                }
+            }))
             .await;
         assert_eq!(
             reply["error"]["data"]["code"],

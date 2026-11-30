@@ -11,40 +11,119 @@
 
 use std::io::{self, ErrorKind};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use tungstenite::Message;
 
-use super::{CertifiedFakeCdp, RecordedCdpCommand};
+use super::{CdpPipeAction, CdpPipeHook, CertifiedFakeCdp, RecordedCdpCommand};
 
 /// Running loopback WebSocket server for [`CertifiedFakeCdp`], matching the
 /// transport surface of `chrome_for_testing_debugged`.
 pub struct CertifiedFakeCdpWs {
     url: String,
-    state: Arc<Mutex<CertifiedFakeCdp>>,
+    received: Arc<Mutex<Vec<RecordedCdpCommand>>>,
+    connections: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl CertifiedFakeCdpWs {
-    pub(super) fn start(cdp: CertifiedFakeCdp) -> io::Result<Self> {
+    pub(super) fn start(cdp: CertifiedFakeCdp, hook: Option<CdpPipeHook>) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         listener.set_nonblocking(true)?;
         let url = format!("ws://{address}/devtools/browser/certified-fake");
-        let state = Arc::new(Mutex::new(cdp));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let thread_state = Arc::clone(&state);
+        let thread_received = Arc::clone(&received);
+        let thread_conns = Arc::clone(&connections);
         let thread_stop = Arc::clone(&stop);
+        let state = Arc::new(Mutex::new((cdp, hook)));
         let handle = thread::Builder::new()
             .name("certified-fake-cdp-ws".to_owned())
-            .spawn(move || serve_ws_loop(&listener, &thread_state, &thread_stop))?;
+            .spawn(move || {
+                serve_ws_single(
+                    &listener,
+                    &state,
+                    &thread_received,
+                    &thread_conns,
+                    &thread_stop,
+                );
+            })?;
         Ok(Self {
             url,
-            state,
+            received,
+            connections,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub(super) fn start_factory<F>(mut factory: F) -> io::Result<Self>
+    where
+        F: FnMut(usize) -> (CertifiedFakeCdp, Option<CdpPipeHook>) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let url = format!("ws://{address}/devtools/browser/certified-fake");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_received = Arc::clone(&received);
+        let thread_conns = Arc::clone(&connections);
+        let thread_stop = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("certified-fake-cdp-ws-pool".to_owned())
+            .spawn(move || {
+                let mut children = Vec::new();
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let idx = thread_conns.fetch_add(1, Ordering::SeqCst);
+                            let (cdp, hook) = factory(idx);
+                            let child_received = Arc::clone(&thread_received);
+                            let child_stop = Arc::clone(&thread_stop);
+                            if let Ok(child) = thread::Builder::new()
+                                .name(format!("certified-fake-cdp-conn-{idx}"))
+                                .spawn(move || {
+                                    let _ = stream.set_nonblocking(false);
+                                    let _ =
+                                        stream.set_read_timeout(Some(Duration::from_millis(50)));
+                                    if let Ok(mut ws) = tungstenite::accept(stream) {
+                                        let mut cdp = cdp;
+                                        let mut hook = hook;
+                                        serve_ws_client(
+                                            &mut ws,
+                                            &mut cdp,
+                                            &mut hook,
+                                            &child_received,
+                                            &child_stop,
+                                        );
+                                    }
+                                })
+                            {
+                                children.push(child);
+                            }
+                        }
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for child in children {
+                    let _ = child.join();
+                }
+            })?;
+        Ok(Self {
+            url,
+            received,
+            connections,
             stop,
             handle: Some(handle),
         })
@@ -56,12 +135,18 @@ impl CertifiedFakeCdpWs {
         &self.url
     }
 
+    /// Number of client WebSocket connections accepted so far.
+    #[must_use]
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
     /// Snapshot of all commands received by the fake CDP server so far.
     #[must_use]
     pub fn received(&self) -> Vec<RecordedCdpCommand> {
-        self.state
+        self.received
             .lock()
-            .map(|guard| guard.received().to_vec())
+            .map(|guard| guard.clone())
             .unwrap_or_default()
     }
 
@@ -84,18 +169,24 @@ impl Drop for CertifiedFakeCdpWs {
     }
 }
 
-fn serve_ws_loop(
+fn serve_ws_single(
     listener: &TcpListener,
-    state: &Arc<Mutex<CertifiedFakeCdp>>,
+    state: &Arc<Mutex<(CertifiedFakeCdp, Option<CdpPipeHook>)>>,
+    received: &Arc<Mutex<Vec<RecordedCdpCommand>>>,
+    connections: &Arc<AtomicUsize>,
     stop: &Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                connections.fetch_add(1, Ordering::SeqCst);
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-                if let Ok(mut ws) = tungstenite::accept(stream) {
-                    serve_ws_client(&mut ws, state, stop);
+                if let Ok(mut ws) = tungstenite::accept(stream)
+                    && let Ok(mut guard) = state.lock()
+                {
+                    let (cdp, hook) = &mut *guard;
+                    serve_ws_client(&mut ws, cdp, hook, received, stop);
                 }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -108,24 +199,48 @@ fn serve_ws_loop(
 
 fn serve_ws_client(
     ws: &mut tungstenite::WebSocket<std::net::TcpStream>,
-    state: &Arc<Mutex<CertifiedFakeCdp>>,
+    cdp: &mut CertifiedFakeCdp,
+    hook: &mut Option<CdpPipeHook>,
+    received: &Arc<Mutex<Vec<RecordedCdpCommand>>>,
     stop: &Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::SeqCst) {
         match ws.read() {
             Ok(Message::Text(text)) => {
-                let exchange = {
-                    let Ok(mut guard) = state.lock() else {
-                        return;
-                    };
-                    guard.handle_raw(text.as_str())
+                let prev_len = cdp.received().len();
+                let handled = if let Some(action) = cdp.maybe_hook(text.as_str(), hook) {
+                    match action {
+                        CdpPipeAction::Forward => None,
+                        CdpPipeAction::Respond {
+                            messages,
+                            close_transport,
+                        } => Some((messages, close_transport)),
+                        CdpPipeAction::Disconnect => {
+                            record_new(cdp, prev_len, received);
+                            let _ = ws.close(None);
+                            return;
+                        }
+                        CdpPipeAction::Withhold => {
+                            record_new(cdp, prev_len, received);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
                 };
-                for message in exchange.messages {
+                let (messages, close_transport) = if let Some(pair) = handled {
+                    pair
+                } else {
+                    let exchange = cdp.handle_raw(text.as_str());
+                    (exchange.messages, exchange.close_transport)
+                };
+                record_new(cdp, prev_len, received);
+                for message in messages {
                     if ws.send(Message::Text(message.to_string().into())).is_err() {
                         return;
                     }
                 }
-                if exchange.close_transport {
+                if close_transport {
                     let _ = ws.close(None);
                     return;
                 }
@@ -146,4 +261,17 @@ fn serve_ws_client(
         }
     }
     let _ = ws.close(None);
+}
+
+fn record_new(
+    cdp: &CertifiedFakeCdp,
+    prev_len: usize,
+    received: &Arc<Mutex<Vec<RecordedCdpCommand>>>,
+) {
+    let all = cdp.received();
+    if all.len() > prev_len
+        && let Ok(mut out) = received.lock()
+    {
+        out.extend_from_slice(&all[prev_len..]);
+    }
 }

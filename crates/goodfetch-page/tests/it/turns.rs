@@ -1,5 +1,6 @@
 //! Live-driver turn-taking navigation watch (`TurnWatch::start` through
-//! `BrowserPages::start_turn_watch`, ADR 0114; ticket #752 AC1):
+//! `BrowserPages::start_turn_watch`, ADR 0114; ticket #752 AC1) against pinned
+//! real Chrome for Testing and the local Proving ground:
 //! - inactive on a page only the engine drives;
 //! - active on a page with an open CDP session (`page.new_cdp_session`) and on
 //!   a Lent page (`page.lend`), detecting real `Page.frameNavigated` events on
@@ -7,7 +8,7 @@
 //!   `Page.navigatedWithinDocument`, and disarming on `disarm_on_input()`.
 #![expect(
     clippy::disallowed_methods,
-    reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059; TESTING.md, Time)"
+    reason = "real Chrome for Testing runs in real time against the local Proving ground (ADR 0060)"
 )]
 #![expect(
     clippy::doc_markdown,
@@ -23,26 +24,29 @@
 )]
 
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant};
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::transport::{
     self, ConnectionReader, ConnectionWriter, InMemoryDialer, Network,
 };
-use goodfetch_engine::{Channel, Composition, Dependencies, Engine, Identity};
+use goodfetch_engine::{Channel, Composition, Engine, Identity};
 use goodfetch_page::Launcher;
 use goodfetch_page::page_value::{BrowserPages, HandlerPages, Observer, PageValue};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::RunId;
-use goodfetch_test_support::runtime;
-use serde_json::{Value, json};
+use goodfetch_test_client::Hello;
+use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-use crate::handler_page::NoBlocks;
-use crate::session_counts::session::{Page, RUN, Wire, answered, dependencies};
+use crate::handler_page::{NoBlocks, dependencies, pins, proving_ground_settings};
+
+const RUN: &str = "turns-browser";
+const HISTORY: &str = "2.navigation.test";
 
 struct CaptureBrowserPages(Arc<OnceLock<Arc<dyn BrowserPages>>>);
 
@@ -76,13 +80,10 @@ impl RpcClient {
         };
         let hello = client
             .call(
-                "hello",
-                json!({
-                    "protocol_version": "0.1",
-                    "surface": "rust",
-                    "needs": "collie",
-                    "product_version": "0.0.0",
-                }),
+                HELLO,
+                Hello::needing(Product::Collie)
+                    .surface(Surface::Rust)
+                    .params(),
             )
             .await;
         assert!(hello.get("result").is_some(), "hello failed: {hello}");
@@ -123,8 +124,9 @@ impl RpcClient {
 /// Covers: story:5-107, error:page_navigated_during_call
 #[test]
 fn live_turn_watch_activates_on_shared_pages_and_detects_cross_document_navigation() {
-    let home = tempfile::tempdir().unwrap();
-    let (launcher, mut browsers) = Launcher::scripted(None);
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 752).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
     let captured: Arc<OnceLock<Arc<dyn BrowserPages>>> = Arc::new(OnceLock::new());
     let identity = Identity {
         product: Product::Collie,
@@ -134,22 +136,38 @@ fn live_turn_watch_activates_on_shared_pages_and_detects_cross_document_navigati
     let composition = Composition::default()
         .with(goodfetch_engine::contribution())
         .with(goodfetch_page::contribution_with(
-            (Vec::new(), launcher),
+            (pins(), Launcher::Executable),
             CaptureBrowserPages(Arc::clone(&captured)),
             Arc::new(NoBlocks),
         ));
     let eng = Engine::new(identity, &composition)
         .unwrap()
         .with_metrics(Metrics::none());
+    let settings = proving_ground_settings(&proving_ground, Map::new());
+    let start_url = proving_ground.url(HISTORY, "/");
+    let other_url = proving_ground.url(HISTORY, "/b");
 
-    runtime().block_on(async {
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: the runtime starts");
+    runtime.block_on(async {
         let (network, dialer) = transport::in_memory();
         let driver = async {
             let mut rpc = RpcClient::connect(&dialer).await;
-            let started = rpc.call("run.start", json!({ "run_id": RUN })).await;
-            assert!(started.get("result").is_some());
+            let started = rpc
+                .call("run.start", json!({ "run_id": RUN, "settings": settings }))
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
             let opened = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
             let page_id = PageId(opened["result"]["page_id"].as_str().unwrap().to_owned());
+            let went = rpc
+                .call(
+                    "page.goto",
+                    json!({ "page_id": page_id.0, "url": start_url }),
+                )
+                .await;
+            assert!(went.get("result").is_some(), "goto failed: {went}");
             let browser_pages = Arc::clone(
                 captured
                     .get()
@@ -158,7 +176,7 @@ fn live_turn_watch_activates_on_shared_pages_and_detects_cross_document_navigati
 
             // 1. Engine-only page: TurnWatch must be inactive.
             let mut engine_only = browser_pages
-                .start_turn_watch(&page_id, "https://example.test/start")
+                .start_turn_watch(&page_id, &start_url)
                 .await
                 .unwrap();
             assert!(
@@ -167,15 +185,15 @@ fn live_turn_watch_activates_on_shared_pages_and_detects_cross_document_navigati
             );
             assert!(engine_only.take_navigation().is_none());
 
-            // 2. Open CDP session: TurnWatch activates and detects cross-document navigation
-            //    while ignoring same-document hash navigation.
+            // 2. Open CDP session: TurnWatch activates and detects real cross-document
+            //    navigation while ignoring real same-document hash navigation.
             let cdp = rpc
                 .call("page.new_cdp_session", json!({ "page_id": page_id.0 }))
                 .await;
             let cdp_session_id = cdp["result"]["cdp_session_id"].as_str().unwrap().to_owned();
 
             let mut watch_cdp = browser_pages
-                .start_turn_watch(&page_id, "https://example.test/start")
+                .start_turn_watch(&page_id, &start_url)
                 .await
                 .unwrap();
             assert!(
@@ -183,51 +201,52 @@ fn live_turn_watch_activates_on_shared_pages_and_detects_cross_document_navigati
                 "TurnWatch must be active while a CDP session is open"
             );
 
-            // Trigger a same-document navigation (must be ignored).
-            let _ = rpc
+            // Real same-document hash navigation in Chromium (must be ignored).
+            let same_doc = rpc
                 .call(
                     "cdp_session.send",
                     json!({
                         "cdp_session_id": cdp_session_id,
-                        "method": "Emulation.setCPUThrottlingRate",
-                        "params": { "rate": 1 }
+                        "method": "Runtime.evaluate",
+                        "params": { "expression": "location.hash = '#same'; location.hash" }
                     }),
                 )
                 .await;
-            for _ in 0..5 {
-                tokio::task::yield_now().await;
-            }
+            assert!(same_doc.get("result").is_some(), "{same_doc}");
+            tokio::time::sleep(Duration::from_millis(150)).await;
             assert!(
                 watch_cdp.take_navigation().is_none(),
                 "same-document navigation must not trigger TurnWatch"
             );
 
-            // Trigger a cross-document main-frame navigation (must be detected).
-            let _ = rpc
+            // Real cross-document main-frame navigation in Chromium (must be detected).
+            let nav_cmd = rpc
                 .call(
                     "cdp_session.send",
                     json!({
                         "cdp_session_id": cdp_session_id,
-                        "method": "Emulation.setCPUThrottlingRate",
-                        "params": { "rate": 2 }
+                        "method": "Page.navigate",
+                        "params": { "url": other_url }
                     }),
                 )
                 .await;
+            assert!(nav_cmd.get("result").is_some(), "{nav_cmd}");
+            let deadline = Instant::now() + Duration::from_secs(10);
             let mut detected = None;
-            for _ in 0..20 {
+            while Instant::now() < deadline {
                 if let Some(nav) = watch_cdp.take_navigation() {
                     detected = Some(nav);
                     break;
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
             let nav = detected.expect("TurnWatch must detect live Page.frameNavigated");
-            assert_eq!(nav.url, "https://example.test/start");
-            assert_eq!(nav.navigated_to, "https://example.test/other");
+            assert_eq!(nav.url, start_url);
+            assert_eq!(nav.navigated_to, other_url);
 
             // Disarming on input prevents further navigation reports.
             let mut disarmed = browser_pages
-                .start_turn_watch(&page_id, "https://example.test/other")
+                .start_turn_watch(&page_id, &other_url)
                 .await
                 .unwrap();
             assert!(disarmed.is_active());
@@ -249,7 +268,7 @@ fn live_turn_watch_activates_on_shared_pages_and_detects_cross_document_navigati
                 .unwrap()
                 .to_owned();
             let watch_lent = browser_pages
-                .start_turn_watch(&page_id, "https://example.test/lent")
+                .start_turn_watch(&page_id, &other_url)
                 .await
                 .unwrap();
             assert!(
@@ -262,7 +281,7 @@ fn live_turn_watch_activates_on_shared_pages_and_detects_cross_document_navigati
 
             // Back to engine-only after lend ends.
             let watch_after = browser_pages
-                .start_turn_watch(&page_id, "https://example.test/after")
+                .start_turn_watch(&page_id, &other_url)
                 .await
                 .unwrap();
             assert!(
@@ -273,85 +292,8 @@ fn live_turn_watch_activates_on_shared_pages_and_detects_cross_document_navigati
             let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
             rpc.close().await;
         };
-        let browser = async {
-            let Some(pipe) = browsers.next().await else {
-                return;
-            };
-            let mut wire = Wire::pipe(pipe);
-            let mut page = Page::blank();
-            let mut main_frame_id = String::new();
-            while let Some(text) = wire.next().await {
-                let command: Value = serde_json::from_str(&text).unwrap();
-                let method = command["method"].as_str().unwrap();
-                let session = command.get("sessionId").cloned();
-                let mut answer = if method == "Browser.getVersion" {
-                    json!({
-                        "result": {
-                            "protocolVersion": "1.3",
-                            "product": "HeadlessChrome/131.0.0.0",
-                            "revision": "0",
-                            "userAgent": "HeadlessChrome/131.0.0.0",
-                            "jsVersion": "0",
-                        }
-                    })
-                } else if method == "Emulation.setCPUThrottlingRate" {
-                    let rate = command["params"]["rate"].as_u64().unwrap_or(0);
-                    if let Some(sid) = &session {
-                        let evt = if rate == 1 {
-                            json!({
-                                "sessionId": sid,
-                                "method": "Page.navigatedWithinDocument",
-                                "params": {
-                                    "frameId": main_frame_id,
-                                    "url": "https://example.test/start#hash"
-                                }
-                            })
-                        } else {
-                            json!({
-                                "sessionId": sid,
-                                "method": "Page.frameNavigated",
-                                "params": {
-                                    "frame": {
-                                        "id": main_frame_id,
-                                        "url": "https://example.test/other"
-                                    }
-                                }
-                            })
-                        };
-                        let _ = wire.send(evt.to_string()).await;
-                    }
-                    json!({ "result": {} })
-                } else {
-                    match answered(method, &command["params"], &mut page) {
-                        Ok((result, _)) => {
-                            if method == "Target.createTarget"
-                                && let Some(tid) = result.get("targetId").and_then(Value::as_str)
-                            {
-                                main_frame_id = tid.to_owned();
-                            }
-                            json!({ "result": result })
-                        }
-                        Err(error) => json!({ "error": error }),
-                    }
-                };
-                answer["id"] = command["id"].clone();
-                if let Some(sid) = session {
-                    answer["sessionId"] = sid;
-                }
-                if !wire.send(answer.to_string()).await || method == "Browser.close" {
-                    return;
-                }
-            }
-        };
-        let deps = Dependencies {
-            clock: Clock::paused(SystemTime::UNIX_EPOCH),
-            ..dependencies(home.path())
-        };
-        let (ended, (), ()) = tokio::join!(
-            eng.run_attached(Network::InMemory(network), deps),
-            driver,
-            browser,
-        );
+        let deps = dependencies(env.home(), &cache, Clock::system());
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver,);
         ended.expect("the engine got its Connection");
     });
 }

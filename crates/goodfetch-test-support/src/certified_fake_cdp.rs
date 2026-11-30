@@ -8,6 +8,10 @@
 //! Its protocol semantics are certified by running one parameterized CDP
 //! conformance suite identically against both `CertifiedFakeCdp` (`hermetic`)
 //! and pinned real Chrome for Testing (`browser`) in `goodfetch-conformance`.
+//!
+//! Size: cohesive single-protocol CDP state machine and wire-framing dispatcher
+//! (browser-level and flat-session command routing, Target/Page/Fetch/Network/Emulation
+//! stubs, and NUL-delimited pipe framing).
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
@@ -197,7 +201,32 @@ impl CertifiedFakeCdp {
     ///
     /// When the loopback listener cannot bind.
     pub fn start_ws(self) -> io::Result<CertifiedFakeCdpWs> {
-        CertifiedFakeCdpWs::start(self)
+        CertifiedFakeCdpWs::start(self, None)
+    }
+
+    /// Starts a loopback WebSocket server backed by `self` with a
+    /// transport-level [`CdpPipeHook`] (for flooding events, withholding
+    /// frames, or forcing abrupt disconnects without faking JS evaluation).
+    ///
+    /// # Errors
+    ///
+    /// When the loopback listener cannot bind.
+    pub fn start_ws_with_hook(self, hook: CdpPipeHook) -> io::Result<CertifiedFakeCdpWs> {
+        CertifiedFakeCdpWs::start(self, Some(hook))
+    }
+
+    /// Starts a loopback WebSocket server that constructs a fresh
+    /// [`CertifiedFakeCdp`] (and optional [`CdpPipeHook`]) per accepted
+    /// browser connection, for multi-browser pool / recycle tests.
+    ///
+    /// # Errors
+    ///
+    /// When the loopback listener cannot bind.
+    pub fn start_ws_factory<F>(factory: F) -> io::Result<CertifiedFakeCdpWs>
+    where
+        F: FnMut(usize) -> (Self, Option<CdpPipeHook>) + Send + 'static,
+    {
+        CertifiedFakeCdpWs::start_factory(factory)
     }
 
     /// Serves NUL-delimited CDP frames over `stream` until EOF, transport
@@ -314,7 +343,11 @@ impl CertifiedFakeCdp {
         (CdpPipeControl { tx }, rx)
     }
 
-    fn maybe_hook(&mut self, text: &str, hook: &mut Option<CdpPipeHook>) -> Option<CdpPipeAction> {
+    pub(super) fn maybe_hook(
+        &mut self,
+        text: &str,
+        hook: &mut Option<CdpPipeHook>,
+    ) -> Option<CdpPipeAction> {
         let hook = hook.as_mut()?;
         let parsed: Value = serde_json::from_str(text).ok()?;
         let method = parsed.get("method")?.as_str()?.to_owned();
@@ -447,8 +480,20 @@ impl CertifiedFakeCdp {
             }
             "Target.getBrowserContexts" => {
                 let ids: Vec<&str> = self.browser_contexts.iter().map(String::as_str).collect();
-                ok_exchange(id, None, json!({ "browserContextIds": ids }))
+                ok_exchange(
+                    id,
+                    None,
+                    json!({
+                        "browserContextIds": ids,
+                        "defaultBrowserContextId": self.default_context_id,
+                    }),
+                )
             }
+            "Target.getTargetInfo" => self.get_target_info(id, None, params),
+            "Browser.setDownloadBehavior"
+            | "Browser.setPermission"
+            | "Fetch.enable"
+            | "Fetch.disable" => ok_exchange(id, None, json!({})),
             "Target.disposeBrowserContext" => self.dispose_browser_context(id, params),
             "Target.createTarget" => self.create_target(id, params),
             "Target.closeTarget" => self.close_target(id, params),
@@ -481,10 +526,22 @@ impl CertifiedFakeCdp {
         match method {
             "Page.enable"
             | "Page.disable"
+            | "Page.setBypassCSP"
+            | "Page.setDownloadBehavior"
+            | "Page.setInterceptFileChooserDialog"
+            | "Page.removeScriptToEvaluateOnNewDocument"
+            | "CSS.enable"
+            | "CSS.disable"
+            | "CSS.setStyleSheetText"
             | "Runtime.enable"
             | "Runtime.disable"
+            | "Runtime.addBinding"
+            | "Runtime.runIfWaitingForDebugger"
             | "Network.enable"
             | "Network.disable"
+            | "Network.setBypassServiceWorker"
+            | "Network.setExtraHTTPHeaders"
+            | "Network.setCacheDisabled"
             | "Fetch.enable"
             | "Fetch.disable"
             | "DOM.enable"
@@ -493,10 +550,37 @@ impl CertifiedFakeCdp {
             | "Security.disable"
             | "Log.enable"
             | "Log.disable"
+            | "Emulation.setFocusEmulationEnabled"
+            | "Emulation.setDeviceMetricsOverride"
+            | "Emulation.setTimezoneOverride"
+            | "Emulation.setLocaleOverride"
+            | "Emulation.setUserAgentOverride"
+            | "Emulation.setTouchEmulationEnabled"
+            | "Emulation.setGeolocationOverride"
+            | "Emulation.setEmulatedMedia"
             | "Runtime.releaseObject"
             | "Runtime.releaseObjectGroup"
             | "Page.setLifecycleEventsEnabled"
             | "Page.bringToFront" => ok_exchange(id, Some(session_id), json!({})),
+            "CSS.createStyleSheet" => {
+                let sheet_id = self.next_world;
+                self.next_world += 1;
+                ok_exchange(
+                    id,
+                    Some(session_id),
+                    json!({ "styleSheetId": format!("sheet-{sheet_id}") }),
+                )
+            }
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                let script_id = self.next_world;
+                self.next_world += 1;
+                ok_exchange(
+                    id,
+                    Some(session_id),
+                    json!({ "identifier": script_id.to_string() }),
+                )
+            }
+            "Target.getTargetInfo" => self.get_target_info(id, Some(session_id), params),
             "Target.setAutoAttach" => self.set_auto_attach(id, Some(session_id), params),
             "Page.getFrameTree" => self.page_get_frame_tree(id, session_id, &target_id),
             "Page.createIsolatedWorld" => {
@@ -602,6 +686,32 @@ impl CertifiedFakeCdp {
             );
         }
         ok_exchange(id, Some(session_id), json!({}))
+    }
+
+    fn get_target_info(
+        &self,
+        id: Option<u64>,
+        session_id: Option<&str>,
+        params: &Value,
+    ) -> CdpExchange {
+        let target_id = params
+            .get("targetId")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                session_id
+                    .and_then(|sid| self.sessions.get(sid))
+                    .map(|session| session.target_id.as_str())
+            })
+            .or_else(|| self.targets.keys().next().map(String::as_str));
+        let Some(target) = target_id.and_then(|tid| self.targets.get(tid)) else {
+            return err_exchange(
+                id,
+                session_id,
+                CODE_SERVER_ERROR,
+                "No target with given id found",
+            );
+        };
+        ok_exchange(id, session_id, json!({ "targetInfo": target.info() }))
     }
 
     fn dispose_browser_context(&mut self, id: Option<u64>, params: &Value) -> CdpExchange {

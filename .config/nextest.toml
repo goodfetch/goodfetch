@@ -77,7 +77,7 @@ and not (
     | test(/^ops::(daemon_health_answers_whether_the_foreground_daemon_is_ready_or_live|metrics_answer_the_ops_token|the_ops_listener_passes_its_endpoint_table_rows|the_probes_answer_whether_the_daemon_is_live_and_ready)/)
     | test(/^proxy::(a_failing_proxy_raises_a_proxy_error|two_sessions_of_one_run_reach_the_site|a_host_proxy_bypass_names_is_reached|the_credentials_of_a_socks5_proxy_reach_it)/)
   ))
-  | (binary_id(goodfetch-page::it) & (test(=installed_browser::chrome_for_testing_read_as_an_installed_browser_presents_its_pinned_request) | test(/^guard_isolation::/)))
+  | (binary_id(goodfetch-page::it) & (test(=installed_browser::chrome_for_testing_read_as_an_installed_browser_presents_its_pinned_request) | test(/^(cdp_session|code_sources|guard_isolation|human_pause|input_no_target|profile_directory|recovery_consent|run_only_imports|saved_identities|secrets_and_auth|turns|wall_allowance)::/)))
   | (binary_id(goodfetch-conformance::it) & test(/^cdp_conformance_browser::/))
   | (binary_id(goodfetch-conformance::it) & test(/^page::the_page_suite_proves_/))
   | (binary_id(goodfetch-conformance::it) & test(/^protocol::the_reset_gate_is_proved_against_collie_in_either_layout/))
@@ -224,7 +224,7 @@ test-group = "timing-sensitive"
 # that every top-level `mod` in every workspace `tests/it/main.rs` belongs to
 # exactly one of `hermetic`, `browser`, `container`, or `heavy`.
 
-# Cost tier: `hermetic` (554 modules across 21 integration binaries).
+# Cost tier: `hermetic` (546 modules across 21 integration binaries).
 [profile.hermetic]
 default-filter = """
 (binary_id(goodfetch-clean-up-rules::it) & test(/^(consent|hiding|matching|memory|page_load|removal|versions)::/))
@@ -240,7 +240,7 @@ default-filter = """
 | (binary_id(goodfetch-frontier::it) & test(/^seeds_in_memory::/))
 | (binary_id(goodfetch-identity-profile::it) & test(/^(drawing|narrowing)::/))
 | (binary_id(goodfetch-notification::it) & test(/^(chat|email|email_api|sns|subscriptions|webhook)::/))
-| (binary_id(goodfetch-page::it) & test(/^(borrow|code_sources|gesture_input|human_pause|input_no_target|lending|page_events_lost|profile_directory|robots_txt|root_events_lost|run_only_imports|saved_identities|secrets_and_auth|session_counts|session_end|url_pattern|wall_allowance)::/))
+| (binary_id(goodfetch-page::it) & test(/^(borrow|gesture_input|lending|page_events_lost|robots_txt|root_events_lost|session_counts|session_end|url_pattern)::/))
 | (binary_id(goodfetch-proving-ground::it) & test(/^(access|actionability|adversarial|agent|body_limits|browserless|cache_host|canaries|clients|connections|crawl_pages|crawler|dns|document_language|encodings|extra_loopback|extraction|extraction_content_modes|extraction_families|extraction_markdown|extraction_references|extraction_structured|facets|fake_model|fetch_edge|fields|files|firefox_profile|forward_proxy|google_hosts|hostile|identity|incidents|languages|limits|links|login|model_recordings|network|observations|oracle|pacing|page_load|pages|parameters|payments|plain_hosts|portal|protection|proving_ground|quotes|raw_clients|reading|relative_times|replay|scale|schedule|scope|search|sensor_solver|serve|service_worker_challenge|site_tools|sitemap_seed|sitemaps|solvers|statuses|stop|task_list|tiers|transport|traps)::/))
 | (binary_id(goodfetch-secret-providers::it) & test(/^(aws_access_keys|azure_access_tokens|gcp_access_tokens|group_secrets|providers|support)::/))
 | (binary_id(goodfetch-sink::it) & test(/^(bridge_sink|conformance|dead_letters|faults|files|model|outlive|plugin_conformance|retries|run_files|schema_drift|throughput|webhook|write_modes)::/))
@@ -258,7 +258,7 @@ leak-timeout = { period = "1s", result = "fail" }
 [profile.hermetic.junit]
 path = "junit.xml"
 
-# Cost tier: `browser` (136 modules across 8 integration binaries).
+# Cost tier: `browser` (144 modules across 8 integration binaries).
 [profile.browser]
 default-filter = """
 (binary_id(goodfetch-collie::it) & test(/^(advisories|background_traffic|block_classification|borrowed_browser|browser|browser_pool|canaries|clean_up_rules|cookies_and_storage|domain_bounds_and_approvals|domain_narrowing|egress_relay|extra_loopback|group_erasure|group_limits|hooks|huge_pages|human_input|identified|init|installed_browser_import|journeys|launch|launch_switches|lending|live_view|locator|log|navigation_egress|ops|page|page_ends|page_events|plugin_extractor|plugin_shim|plugin_test|private_ranges|profile_and_imports|proxy|proxy_limits|recovery_ladder|relay_fingerprint|renderer_sandbox|request_kinds|request_secrets|running_browser|saved_identities|sdk|sdk_handlers|secrets|session_emulation|session_permissions|sessions|settings_flags|shedding|signing_key|site_preferences|skill_examples|stealth_methods|storage|turns|virtual_display)::/))
@@ -266,7 +266,7 @@ default-filter = """
 | (binary_id(goodfetch-conformance::it) & test(/^(browser_host|cdp_conformance_browser|journey_run|page|protocol|smart_app_control)::/))
 | (binary_id(goodfetch-fetch-tier::it) & test(/^(fingerprint|light_browser)::/))
 | (binary_id(goodfetch-foxhound::it) & test(/^(backoff_classes|browser_fetch|browser_redirects|code_free|decoding|discovered_api|discovery_clicks|escalation|extra_loopback|fetch_backend|fetch_tiers|hooks|http_identity|in_memory_crawl|journeys|kept_responses|label_pools|light_browser|navigation_gate|pool_proxies|sample_comparison|sdk|served_calls|session_pool|staging|tier_race|trap_links|url_fragments|url_identity|warc)::/))
-| (binary_id(goodfetch-page::it) & test(/^(browser_recycle|cdp_session|effect_window|gesture_navigation|guard_isolation|guard_listener|handler_page|installed_browser|listener_arming|locator_fill|navigation_gate|page_navigation|page_request|proxy_challenge|recovery_consent|served_calls|turns|version_check)::/))
+| (binary_id(goodfetch-page::it) & test(/^(browser_recycle|cdp_session|code_sources|effect_window|gesture_navigation|guard_isolation|guard_listener|handler_page|human_pause|input_no_target|installed_browser|listener_arming|locator_fill|navigation_gate|page_navigation|page_request|profile_directory|proxy_challenge|recovery_consent|run_only_imports|saved_identities|secrets_and_auth|served_calls|turns|version_check|wall_allowance)::/))
 | (binary_id(goodfetch-proving-ground::it) & test(/^(browser|browser_builds|canvas|codecs|consistency|fake_model_vision|fonts|key_events|layout|live_updates|printing|rendered|rungs|sites)::/))
 | (binary_id(goodfetch-test-support::it) & test(/^(browser_cache|chromium_probe_pages|journey_run)::/))
 """
@@ -343,7 +343,7 @@ kind(lib) | kind(bin) | kind(proc-macro)
 | (binary_id(goodfetch-frontier::it) & test(/^seeds_in_memory::/))
 | (binary_id(goodfetch-identity-profile::it) & test(/^(drawing|narrowing)::/))
 | (binary_id(goodfetch-notification::it) & test(/^(chat|email|email_api|sns|subscriptions|webhook)::/))
-| (binary_id(goodfetch-page::it) & test(/^(borrow|code_sources|gesture_input|human_pause|input_no_target|lending|page_events_lost|profile_directory|robots_txt|root_events_lost|run_only_imports|saved_identities|secrets_and_auth|session_counts|session_end|url_pattern|wall_allowance)::/))
+| (binary_id(goodfetch-page::it) & test(/^(borrow|gesture_input|lending|page_events_lost|robots_txt|root_events_lost|session_counts|session_end|url_pattern)::/))
 | (binary_id(goodfetch-proving-ground::it) & test(/^(access|actionability|adversarial|agent|body_limits|browserless|cache_host|canaries|clients|connections|crawl_pages|crawler|dns|document_language|encodings|extra_loopback|extraction|extraction_content_modes|extraction_families|extraction_markdown|extraction_references|extraction_structured|facets|fake_model|fetch_edge|fields|files|firefox_profile|forward_proxy|google_hosts|hostile|identity|incidents|languages|limits|links|login|model_recordings|network|observations|oracle|pacing|page_load|pages|parameters|payments|plain_hosts|portal|protection|proving_ground|quotes|raw_clients|reading|relative_times|replay|scale|schedule|scope|search|sensor_solver|serve|service_worker_challenge|site_tools|sitemap_seed|sitemaps|solvers|statuses|stop|task_list|tiers|transport|traps)::/))
 | (binary_id(goodfetch-secret-providers::it) & test(/^(aws_access_keys|azure_access_tokens|gcp_access_tokens|group_secrets|providers|support)::/))
 | (binary_id(goodfetch-sink::it) & test(/^(bridge_sink|conformance|dead_letters|faults|files|model|outlive|plugin_conformance|retries|run_files|schema_drift|throughput|webhook|write_modes)::/))

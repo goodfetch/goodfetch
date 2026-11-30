@@ -63,7 +63,7 @@ const PINS: &str = include_str!("../../../goodfetch-collie/src/pins.json");
 
 /// The pinned Chrome for Testing build and its headless shell the Browser
 /// cache holds, for this platform, never downloaded.
-fn pins() -> Vec<PinnedArtifact> {
+pub(crate) fn pins() -> Vec<PinnedArtifact> {
     let platform = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         BuildPlatform::MacArm64
     } else if cfg!(target_os = "macos") {
@@ -115,7 +115,9 @@ pub(crate) struct Program {
     /// The page the test drives.
     pub(crate) page: String,
     /// The test's Goodfetch home.
-    home: PathBuf,
+    pub(crate) home: PathBuf,
+    /// The test's default Session ID.
+    pub(crate) session: String,
 }
 
 impl Program {
@@ -458,6 +460,7 @@ fn handler_page(
                 proving_ground,
                 page: String::new(),
                 home: env.home().to_owned(),
+                session: String::new(),
             };
             program
                 .call(
@@ -467,27 +470,7 @@ fn handler_page(
                         .params(),
                 )
                 .await;
-            let resolve: Map<String, Value> = program
-                .proving_ground
-                .description()
-                .resolve
-                .iter()
-                .map(|(host, address)| (host.clone(), json!([address])))
-                .collect();
-            let mut settings = settings;
-            // The egress relay judges a mapping's answers as any other, so
-            // the Run lists the mapped hosts in its private ranges.
-            settings.insert(
-                "egress".to_owned(),
-                json!({ "private_ranges": resolve.keys().collect::<Vec<_>>() }),
-            );
-            // The test's own `network` settings keep theirs beside it.
-            let network = settings
-                .entry("network".to_owned())
-                .or_insert_with(|| json!({}));
-            if let Some(network) = network.as_object_mut() {
-                network.insert("resolve".to_owned(), json!(resolve));
-            }
+            let settings = proving_ground_settings(&program.proving_ground, settings);
             let started = program
                 .call("run.start", &json!({ "run_id": RUN, "settings": settings }))
                 .await;
@@ -498,6 +481,10 @@ fn handler_page(
             program.page = opened["result"]["page_id"]
                 .as_str()
                 .unwrap_or_else(|| panic!("no page opened: {opened}"))
+                .to_owned();
+            program.session = opened["result"]["session_id"]
+                .as_str()
+                .unwrap_or_default()
                 .to_owned();
             // A failed test still closes its Connection, so the engine
             // stops its Run and its browser before the panic goes on.
@@ -538,13 +525,223 @@ impl<F: Future> Future for Unwinding<F> {
     }
 }
 
+/// Builds an in-process Collie engine backed by pinned Chrome for Testing
+/// (`Launcher::Executable`).
+pub(crate) fn real_collie_engine(
+    handler_pages: impl goodfetch_page::page_value::HandlerPages + 'static,
+) -> Engine {
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("0.0.0").expect("invariant: a literal version"),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_page::contribution_with(
+            (pins(), Launcher::Executable),
+            handler_pages,
+            Arc::new(NoBlocks),
+        ));
+    Engine::new(identity, &composition)
+        .expect("invariant: one handler each")
+        .with_metrics(goodfetch_engine::metrics::Metrics::none())
+}
+
+/// Shared JSON-RPC client for real-Chromium integration tests in `goodfetch-page`.
+pub(crate) struct RealRpcClient {
+    pub(crate) lines: Lines<BufReader<ConnectionReader>>,
+    pub(crate) writer: ConnectionWriter,
+    pub(crate) next_id: u64,
+    pub(crate) ahead: std::collections::BTreeMap<u64, Value>,
+    pub(crate) events: Vec<Value>,
+}
+
+impl RealRpcClient {
+    pub(crate) async fn connect(dialer: &transport::InMemoryDialer, surface: &str) -> Self {
+        Self::connect_with_hello(dialer, surface, Value::Null).await
+    }
+
+    pub(crate) async fn connect_with_hello(
+        dialer: &transport::InMemoryDialer,
+        surface: &str,
+        settings: Value,
+    ) -> Self {
+        let (reader, writer) = dialer
+            .connect()
+            .await
+            .expect("invariant: the engine listens")
+            .split();
+        let mut client = Self {
+            lines: BufReader::new(reader).lines(),
+            writer,
+            next_id: 0,
+            ahead: std::collections::BTreeMap::new(),
+            events: Vec::new(),
+        };
+        let mut hello = json!({
+            "protocol_version": "0.1",
+            "surface": surface,
+            "needs": "collie",
+            "product_version": "0.0.0",
+        });
+        if !settings.is_null() {
+            hello["settings"] = settings;
+        }
+        client.call(HELLO, &hello).await;
+        client
+    }
+
+    pub(crate) async fn write(&mut self, message: &Value) {
+        let mut line = message.to_string();
+        line.push('\n');
+        self.writer
+            .write_all(line.as_bytes())
+            .await
+            .expect("write JSON-RPC line");
+        self.writer.flush().await.expect("flush JSON-RPC line");
+    }
+
+    pub(crate) async fn start(&mut self, method: &str, params: &Value) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.write(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .await;
+        id
+    }
+
+    pub(crate) async fn answer(&mut self, id: u64) -> Value {
+        if let Some(reply) = self.ahead.remove(&id) {
+            return reply;
+        }
+        loop {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .expect("read line")
+                .expect("connection closed waiting for reply");
+            let message: Value = serde_json::from_str(&line).expect("JSON-RPC frame");
+            if message.get("method").is_some() {
+                self.events.push(message);
+                continue;
+            }
+            if let Some(got) = message.get("id").and_then(Value::as_u64) {
+                if got == id {
+                    return message;
+                }
+                self.ahead.insert(got, message);
+            }
+        }
+    }
+
+    pub(crate) async fn ask(&mut self, method: &str, params: &Value) -> Value {
+        let id = self.start(method, params).await;
+        self.answer(id).await
+    }
+
+    pub(crate) async fn call(&mut self, method: &str, params: &Value) -> Value {
+        let reply = self.ask(method, params).await;
+        assert!(reply.get("result").is_some(), "`{method}` failed: {reply}");
+        reply["result"].clone()
+    }
+
+    pub(crate) async fn reply(&mut self, id: &Value, result: Value) {
+        self.write(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            .await;
+    }
+
+    pub(crate) async fn next_request(&mut self, method: &str) -> Value {
+        if let Some(pos) = self
+            .events
+            .iter()
+            .position(|m| m.get("method").and_then(Value::as_str) == Some(method))
+        {
+            return self.events.remove(pos);
+        }
+        loop {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .expect("read line")
+                .expect("connection closed waiting for request");
+            let message: Value = serde_json::from_str(&line).expect("JSON-RPC frame");
+            if message.get("method").and_then(Value::as_str) == Some(method) {
+                return message;
+            }
+            if message.get("method").is_some() {
+                self.events.push(message);
+            } else if let Some(got) = message.get("id").and_then(Value::as_u64) {
+                self.ahead.insert(got, message);
+            }
+        }
+    }
+
+    pub(crate) async fn close(mut self) {
+        let _ = self.writer.shutdown().await;
+    }
+}
+
+/// Builds Run settings that map every Proving ground host to its local
+/// loopback address and allow those hosts in `egress.private_ranges`.
+pub(crate) fn proving_ground_settings(
+    proving_ground: &ProvingGround,
+    mut settings: Map<String, Value>,
+) -> Map<String, Value> {
+    let resolve: Map<String, Value> = proving_ground
+        .description()
+        .resolve
+        .iter()
+        .map(|(host, address)| (host.clone(), json!([address])))
+        .collect();
+    // The egress relay judges a mapping's answers as any other, so
+    // the Run lists the mapped hosts in its private ranges.
+    let egress = settings
+        .entry("egress".to_owned())
+        .or_insert_with(|| json!({}));
+    if let Some(egress) = egress.as_object_mut() {
+        let mut ranges: Vec<Value> = egress
+            .get("private_ranges")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for host in resolve.keys() {
+            let entry = json!(host);
+            if !ranges.contains(&entry) {
+                ranges.push(entry);
+            }
+        }
+        egress.insert("private_ranges".to_owned(), Value::Array(ranges));
+    }
+    // The test's own `network` settings keep theirs beside it.
+    let network = settings
+        .entry("network".to_owned())
+        .or_insert_with(|| json!({}));
+    if let Some(network) = network.as_object_mut() {
+        let merged = network
+            .entry("resolve".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(merged) = merged.as_object_mut() {
+            for (host, address) in resolve {
+                merged.entry(host).or_insert(address);
+            }
+        }
+    }
+    settings
+}
+
 /// What the engine runs on: the test's home, its Browser cache, `clock`
 /// and the OS's threads.
 #[expect(
     clippy::disallowed_methods,
     reason = "the engine's entropy is seeded from the test's own seed (ADR 0059)"
 )]
-fn dependencies(home: &Path, cache: &Path, clock: Clock) -> Dependencies {
+pub(crate) fn dependencies(home: &Path, cache: &Path, clock: Clock) -> Dependencies {
     Dependencies {
         environment: std::collections::BTreeMap::new(),
         keychain: goodfetch_engine::secrets::Keychain::absent(),

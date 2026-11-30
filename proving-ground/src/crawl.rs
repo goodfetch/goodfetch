@@ -76,7 +76,7 @@ use crate::task::{self, Entry, Expected, Finding, Kind, Record, Task};
 pub(crate) use limits::Held;
 
 /// The family host names, each with its family's name.
-const FAMILIES: [(&str, &str); 15] = [
+const FAMILIES: [(&str, &str); 16] = [
     (statuses::HOST, statuses::FAMILY),
     (traps::HOST, traps::FAMILY),
     (limits::HOST, limits::FAMILY),
@@ -91,6 +91,7 @@ const FAMILIES: [(&str, &str); 15] = [
     (learning::SHOP_HOST, learning::FAMILY),
     (learning::WWW_HOST, learning::FAMILY),
     (tiers::HOST, tiers::FAMILY),
+    (tiers::IDN_HOST, tiers::FAMILY),
     (rungs::HOST, rungs::FAMILY),
 ];
 
@@ -294,6 +295,31 @@ impl Families {
             _ => scale::respond(&visit),
         })
     }
+}
+
+/// Answers a `/url-identity/...` or `/api/url-identity/...` request on a
+/// host outside the named families, such as literal loopback IPv4
+/// (`127.0.0.1`), for URL identity conformance cases (ADR 0120).
+pub(crate) fn url_identity_page(
+    seed: u64,
+    host: &str,
+    request: &crate::exchange::Request<'_>,
+) -> Option<Reply> {
+    if !matches!(*request.method, Method::GET | Method::HEAD) {
+        return None;
+    }
+    let name = crate::observation::host_name(host);
+    let visit = Request {
+        method: request.method,
+        host: &name,
+        authority: host,
+        path: request.path,
+        query: request.query,
+        cookies: request.cookies,
+        peer: request.peer,
+        tls: request.tls,
+    };
+    tiers::url_identity_page(seed, &visit).map(|page| page.into_reply().0)
 }
 
 /// The right answer of each page of the comparison's article site of `size`

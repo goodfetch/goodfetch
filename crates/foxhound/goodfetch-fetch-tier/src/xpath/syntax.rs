@@ -6,7 +6,7 @@
 //! a value where nodes are due (`count(//a)`, `"a" | //b`), since a
 //! browser throws reading such a result as nodes.
 
-use super::tokens::{Token, tokens};
+use super::tokens::{Arithmetic, Axis, Comparison, NodeTest, Token, tokens};
 
 /// How deep expressions may nest (parentheses, predicates, arguments and
 /// unary minus), so neither reading nor evaluating one runs out of stack.
@@ -63,84 +63,6 @@ pub(super) struct Step {
     pub(super) axis: Axis,
     pub(super) test: NodeTest,
     pub(super) predicates: Vec<Expr>,
-}
-
-/// The thirteen axes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Axis {
-    Ancestor,
-    AncestorOrSelf,
-    Attribute,
-    Child,
-    Descendant,
-    DescendantOrSelf,
-    Following,
-    FollowingSibling,
-    Namespace,
-    Parent,
-    Preceding,
-    PrecedingSibling,
-    Itself,
-}
-
-impl Axis {
-    pub(super) fn named(name: &str) -> Option<Self> {
-        Some(match name {
-            "ancestor" => Self::Ancestor,
-            "ancestor-or-self" => Self::AncestorOrSelf,
-            "attribute" => Self::Attribute,
-            "child" => Self::Child,
-            "descendant" => Self::Descendant,
-            "descendant-or-self" => Self::DescendantOrSelf,
-            "following" => Self::Following,
-            "following-sibling" => Self::FollowingSibling,
-            "namespace" => Self::Namespace,
-            "parent" => Self::Parent,
-            "preceding" => Self::Preceding,
-            "preceding-sibling" => Self::PrecedingSibling,
-            "self" => Self::Itself,
-            _ => return None,
-        })
-    }
-}
-
-/// What a step's node must be.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum NodeTest {
-    /// A node of the axis's principal type with this local name and no
-    /// namespace prefix.
-    Name(String),
-    /// Any node of the axis's principal type, `*`.
-    Principal,
-    /// `node()`.
-    Node,
-    /// `text()`.
-    Text,
-    /// `comment()`.
-    Comment,
-    /// `processing-instruction()`, with the target its literal names.
-    Instruction(Option<String>),
-}
-
-/// An equality or relational operator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Comparison {
-    Equal,
-    NotEqual,
-    Less,
-    LessOrEqual,
-    Greater,
-    GreaterOrEqual,
-}
-
-/// An additive or multiplicative operator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Arithmetic {
-    Add,
-    Subtract,
-    Multiply,
-    Divide,
-    Modulo,
 }
 
 /// The core function library (§4).

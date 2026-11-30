@@ -137,8 +137,7 @@ fn a_read_through_a_number_answers_its_page_and_whether_it_committed_from_one_st
 fn a_commit_counts_each_records_work_and_a_commit_of_none_counts_nothing() {
     use goodfetch_counted_work::{CountedWork, Row};
     use goodfetch_engine::mask::Masks;
-    use goodfetch_protocol::foxhound::crawl::PushedRecord;
-    use goodfetch_protocol::foxhound::dataset::DatasetDeclaration;
+    use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
     use serde_json::json;
 
     let env = TestEnv::new();
@@ -151,13 +150,10 @@ fn a_commit_counts_each_records_work_and_a_commit_of_none_counts_nothing() {
     .unwrap();
     datasets.record(&connection).unwrap();
     let work = CountedWork::default();
-    let records: Vec<PushedRecord> = (0..2)
-        .map(|_| PushedRecord {
-            dataset: "pages".to_owned(),
-            data: serde_json::from_str(r#"{ "title": "Dune", "price": 9 }"#).unwrap(),
-        })
+    let records: Vec<RecordData> = (0..2)
+        .map(|_| serde_json::from_str(r#"{ "title": "Dune", "price": 9 }"#).unwrap())
         .collect();
-    let checked = datasets.check(records, &work).unwrap();
+    let checked = datasets.check_pushed("pages", records, &work).unwrap();
     let (at, masks) = (
         point_in_time::from_rfc3339("2026-01-05T09:00:00Z").unwrap(),
         Masks::new(),
@@ -223,7 +219,6 @@ fn a_commit_counts_each_records_work_and_a_commit_of_none_counts_nothing() {
 fn a_commit_indexes_each_records_words_only_while_indexing_is_on() {
     use goodfetch_counted_work::CountedWork;
     use goodfetch_engine::mask::Masks;
-    use goodfetch_protocol::foxhound::crawl::PushedRecord;
     use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
     use goodfetch_test_support::unicode_record;
     use serde_json::{Map, Value};
@@ -255,13 +250,7 @@ fn a_commit_indexes_each_records_words_only_while_indexing_is_on() {
         (serde_json::json!({ "title": "Dune", "pages": 412 }), false),
     ] {
         let checked = datasets
-            .check(
-                vec![PushedRecord {
-                    dataset: "pages".to_owned(),
-                    data: RecordData::of(&value).unwrap(),
-                }],
-                &work,
-            )
+            .check_pushed("pages", vec![RecordData::of(&value).unwrap()], &work)
             .unwrap();
         let committing = super::Committing {
             request_id: "9",
@@ -324,7 +313,6 @@ fn prune_acknowledged_removes_only_records_every_sink_acknowledged_past_retentio
 
     use goodfetch_counted_work::CountedWork;
     use goodfetch_engine::mask::Masks;
-    use goodfetch_protocol::foxhound::crawl::PushedRecord;
     use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
 
     let connection = Connection::open_in_memory().unwrap();
@@ -347,11 +335,9 @@ fn prune_acknowledged_removes_only_records_every_sink_acknowledged_past_retentio
     let provenance = provenance();
     let push = |req: &str, at: std::time::SystemTime, title: &str| {
         let checked = datasets
-            .check(
-                vec![PushedRecord {
-                    dataset: "pages".to_owned(),
-                    data: RecordData::of(&serde_json::json!({ "title": title })).unwrap(),
-                }],
+            .check_pushed(
+                "pages",
+                vec![RecordData::of(&serde_json::json!({ "title": title })).unwrap()],
                 &work,
             )
             .unwrap();

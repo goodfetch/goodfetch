@@ -24,7 +24,6 @@ use crate::interception::tests::{hold_serving, session_side};
 use crate::live_run::{LiveRun, Served, played_page};
 use crate::page_events::PageEvents;
 use crate::page_events::tests::started;
-use crate::page_worlds::PageWorlds;
 
 /// The parts of the page whose request's Page ID `page_id` holds, which
 /// `driver` drives for the test's Run: `events` and `interception`, read
@@ -40,7 +39,7 @@ pub(crate) fn parts(
         browser: BrowserPagePart {
             walls: Walls::default(),
             hiding: Hiding::new(None, Arc::new(Sheets::new(driver, run))),
-            worlds: PageWorlds::default(),
+            worlds: driver.worlds().clone(),
         },
         request: RequestPart {
             page_id: Arc::clone(page_id),

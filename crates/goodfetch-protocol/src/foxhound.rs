@@ -33,6 +33,7 @@ pub mod notifications;
 pub mod outcomes;
 pub mod progress;
 pub mod provenance;
+pub mod record;
 pub mod rejections;
 pub mod report;
 pub mod search;
@@ -166,6 +167,11 @@ pub const ENTRIES: Entries = Entries {
             result: schema_of::<SamplePageFilterAdmitResult>,
         }],
         chosen_by: None,
+        sdk_option: None,
+        sdk_builder: None,
+        sdk_stream: None,
+        handler_failed: None,
+        unavailable: None,
         stability: Stability::Experimental,
         arrived_in: ARRIVED_IN,
     }],

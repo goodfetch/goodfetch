@@ -94,3 +94,44 @@ fn an_actor_whose_job_panicked_runs_no_later_job(#[case] policy: BlockingPolicy)
     assert!(panicked.is_err(), "{panicked:?}");
     assert!(later.is_err(), "{later:?}");
 }
+
+/// `try_run` returns `false` when the mailbox is full (`MAILBOX`) or when the
+/// actor's owner has stopped, and drains all accepted jobs once unblocked.
+#[test]
+fn try_run_returns_false_when_mailbox_is_full_or_owner_stopped() {
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let actor = actor(&owner);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        assert!(actor.try_run(move |_| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        entered_rx.recv().unwrap();
+
+        for job in 0..super::MAILBOX {
+            let job = u32::try_from(job).unwrap();
+            assert!(actor.try_run(move |ran: &mut Ran| ran.push(job)));
+        }
+        assert!(!actor.try_run(|ran: &mut Ran| ran.push(u32::MAX)));
+
+        release_tx.send(()).unwrap();
+        let ran = actor.run(|ran: &mut Ran| ran.len()).await.unwrap();
+        assert_eq!(ran, super::MAILBOX);
+
+        owner.stop().await;
+        assert!(!actor.try_run(|ran: &mut Ran| ran.push(1)));
+    });
+}
+
+/// Calling `start` outside a Tokio runtime does not panic.
+#[rstest]
+#[case::on_threads(BlockingPolicy::Threads)]
+#[case::inline(BlockingPolicy::Inline)]
+fn start_outside_a_tokio_runtime_does_not_panic(#[case] policy: BlockingPolicy) {
+    let owner = Arc::new(TaskOwner::root(policy));
+    let actor = actor(&owner);
+    actor.start();
+}

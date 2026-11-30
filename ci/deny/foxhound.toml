@@ -44,3 +44,7 @@ reason = "test-only adapter: the Stub gateway, a stand-in of Goodfetch Cloud's g
 [[bans.deny]]
 crate = "goodfetch-dev-workspace-hack"
 reason = "dev/test-only workspace-hack: tests take it in [dev-dependencies], no Product ships it (ADR 0094)"
+
+[[bans.deny]]
+crate = "goodfetch-bench"
+reason = "non-product benchmarking harness: never shipped in Foxhound (ADR 0087)"

@@ -70,12 +70,13 @@ fn a_cookie_a_redirect_set_is_sent_by_its_sessions_later_hops_and_by_no_other_se
             &proving_ground,
             &json!({
                 "fetch": { "tier": "http" },
+                "consent": { "handling": "off" },
                 "session": { "pool": { "max_size": 1 } },
             }),
         ),
         &mut |_: &mut Inside<'_>, handle: &Value| {
             handed.push(handle["crawl_request"]["url"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());

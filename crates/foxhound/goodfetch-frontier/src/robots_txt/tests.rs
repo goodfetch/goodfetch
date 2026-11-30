@@ -86,6 +86,11 @@ fn no_copy_is_never_fresh() {
     Some(copy(5, 200, FILE)),
     Fetched::File(parse(FILE))
 )]
+#[case::a_302_is_no_rules(
+    response(302, b""),
+    Some(copy(5, 302, b"")),
+    Fetched::Unavailable("still redirecting after the 5-redirect limit".to_owned())
+)]
 #[case::a_404_is_no_rules(
     response(404, b"gone"),
     Some(copy(5, 404, b"gone")),
@@ -144,6 +149,7 @@ fn answers() -> impl Strategy<Value = Answer> {
     prop_oneof![
         Just(response(200, FILE)),
         Just(response(200, b"User-agent: *\nAllow: /\n")),
+        Just(response(302, b"")),
         Just(response(404, b"")),
         Just(response(403, b"")),
         Just(response(429, b"")),
@@ -193,10 +199,10 @@ proptest! {
                 };
                 prop_assert_eq!(&applied, &expected);
                 if !answer.usable() {
-                    let no_rules = matches!(applied, Fetched::NotFound(_));
-                    let last_no_rules = good
-                        .as_ref()
-                        .is_some_and(|(_, last)| matches!(last.fetched(), Fetched::NotFound(_)));
+                    let no_rules = matches!(applied, Fetched::NotFound(_) | Fetched::Unavailable(_));
+                    let last_no_rules = good.as_ref().is_some_and(|(_, last)| {
+                        matches!(last.fetched(), Fetched::NotFound(_) | Fetched::Unavailable(_))
+                    });
                     prop_assert!(!no_rules || last_no_rules);
                 }
                 copy = kept(copy, answer, now);

@@ -191,7 +191,6 @@ mod tests {
     use goodfetch_engine::mask::Masks;
     use goodfetch_engine::run_state::{RunState, RunStateOptions};
     use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
-    use goodfetch_protocol::foxhound::crawl::PushedRecord;
     use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
     use goodfetch_protocol::foxhound::provenance::RecordProvenance;
     use goodfetch_protocol::run::RunId;
@@ -212,11 +211,9 @@ mod tests {
         at: SystemTime,
     ) {
         let checked = datasets
-            .check(
-                vec![PushedRecord {
-                    dataset: dataset.to_owned(),
-                    data: RecordData::of(&json!({ "email": email })).unwrap(),
-                }],
+            .check_pushed(
+                dataset,
+                vec![RecordData::of(&json!({ "email": email })).unwrap()],
                 &CountedWork::default(),
             )
             .unwrap();

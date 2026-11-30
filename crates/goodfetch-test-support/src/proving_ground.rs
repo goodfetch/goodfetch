@@ -314,6 +314,22 @@ impl ProvingGround {
         &self.description
     }
 
+    /// User-configuration lines that route this Proving ground's hosts to its
+    /// loopback address.
+    pub fn reaching_configuration(&self) -> String {
+        self.description.reaching()
+    }
+
+    /// User-configuration lines that route this Proving ground's hosts and
+    /// configure `browser.mirror` to download builds from it.
+    pub fn mirroring_configuration(&self) -> String {
+        format!(
+            "{}{}",
+            self.description.reaching(),
+            self.description.mirroring()
+        )
+    }
+
     /// The address it answers on.
     pub fn address(&self) -> SocketAddr {
         self.address
@@ -397,6 +413,20 @@ impl ProvingGround {
     pub fn set_time_step(&self, step: u64) -> Result<(), ProvingGroundError> {
         ureq::put(format!("http://{}{}", self.address, ROUTES.time_step))
             .send_json(serde_json::json!({ "step": step }))
+            .map(drop)
+            .map_err(|error| ProvingGroundError::Oracle(error.to_string()))
+    }
+
+    /// `PUT /limited-proxy-hold` on its own address: holds the `limited`
+    /// forward proxy's first in-flight request while `held` is `true`, so two
+    /// concurrent requests deterministically meet at the proxy.
+    ///
+    /// # Errors
+    ///
+    /// `Oracle` when it gave no answer.
+    pub fn set_limited_proxy_hold(&self, held: bool) -> Result<(), ProvingGroundError> {
+        ureq::put(format!("http://{}/limited-proxy-hold", self.address))
+            .send_json(serde_json::json!({ "held": held }))
             .map(drop)
             .map_err(|error| ProvingGroundError::Oracle(error.to_string()))
     }

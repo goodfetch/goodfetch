@@ -116,10 +116,7 @@ fn on_the_start_page(
     let Some(url) = url else {
         return Ok(None);
     };
-    let Some(html) = checks.read(
-        "the task's start page is served",
-        site.proving_ground.page(&url),
-    ) else {
+    let Some(html) = checks.read("the task's start page is served", site.page_body(&url)) else {
         return Ok(None);
     };
     start_run(connection, site, run_id, &json!({}), checks)?;

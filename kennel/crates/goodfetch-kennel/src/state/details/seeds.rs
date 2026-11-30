@@ -48,6 +48,7 @@ impl SeedsOffer {
                     forefront: false,
                     method: HttpMethod::default(),
                     headers: std::collections::BTreeMap::new(),
+                    secret_headers: std::collections::BTreeMap::new(),
                     body: None,
                     key: None,
                 })

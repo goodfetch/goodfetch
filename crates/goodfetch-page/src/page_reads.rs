@@ -6,16 +6,19 @@
 //! `PageOwner::reads`), one round trip; the Page's own work, its
 //! navigations' judgements and its parts' reads, reads as the owner's own.
 
+use std::sync::Arc;
+
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::functions::World;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::cdp::{CdpPage, NotTaken, SerializedDocument};
 use crate::errors::{Call, Unanswered};
 use crate::gesture_order::GestureTurn;
-use crate::page_functions::Returned;
+use crate::page_functions::{self, Prepared, Returned};
 use crate::page_worlds::PageWorlds;
 
 /// The engine's reads of one Page's frames: the locator waits' checks,
@@ -41,59 +44,97 @@ impl Reads {
     }
 
     /// Calls `function`, a JavaScript function's source, with `argument` in
-    /// the guard's isolated world of the frame `frame`'s document, made or
-    /// found by its name, outside any gesture's turn: the reads engine
-    /// scripts make of a frame, such as live hiding's (ADR 0047). A
-    /// function that throws answers none.
+    /// the guard's isolated world of the frame `frame`'s document, made on
+    /// the frame's first read in that document and kept in [`PageWorlds`]
+    /// until `Page.frameNavigated` or detach, outside any gesture's turn:
+    /// the reads engine scripts make of a frame, such as live hiding's
+    /// (ADR 0047). Decodes `result.value` straight into `R` from the CDP
+    /// frame's bytes with no intermediate `serde_json::Value` (ADR 0140's C1).
+    /// A function that throws answers none. If Chromium dropped the kept
+    /// context, the world is made again and the read still answers.
     ///
     /// The one way an engine read reaches a frame, so it counts C2's work
-    /// (ADR 0140): each command it sends, and the world it makes, which,
-    /// with no registry of each frame's document yet, it makes on every read
-    /// and so counts as one past its document's first (X10).
+    /// (ADR 0140): each command it sends, each document's world creation,
+    /// and any creation past a document's first.
     ///
     /// # Errors
     ///
-    /// When the frame or its document went.
-    pub(crate) async fn in_frame(
+    /// When the frame or its document went, or the answer does not decode as
+    /// `R`.
+    pub(crate) async fn in_frame_typed<A: Serialize + Sync, R: DeserializeOwned>(
         &self,
         frame: &str,
         function: &str,
-        argument: Value,
-    ) -> Result<Option<Value>, NotTaken> {
+        argument: A,
+    ) -> Result<Option<R>, NotTaken> {
         let work = self.cdp.work();
-        for row in [
-            Row::PageReadCommands,
-            Row::PageReadDocumentWorlds,
-            Row::PageReadWorldCreations,
-        ] {
-            work.count(row);
+        let session = self.cdp.session().0.as_str();
+        let worlds = self.cdp.worlds();
+
+        let mut last_gone = None;
+        for _ in 0..2 {
+            let (context, already_created) = worlds
+                .get_or_create_guard(session, frame, || async {
+                    work.count(Row::PageReadCommands);
+                    work.count(Row::PageReadDocumentWorlds);
+                    self.cdp.guard_world(frame).await
+                })
+                .await?;
+            if already_created {
+                work.count(Row::PageReadWorldCreations);
+            }
+            work.count(Row::PageReadCommands);
+            match self
+                .cdp
+                .call_in_world::<A, R>(context, function, &argument)
+                .await
+            {
+                Ok(value) => return Ok(value.unwrap_or(None)),
+                Err(not_taken) if not_taken.context_gone() => {
+                    worlds.forget_guard(session, frame, context);
+                    last_gone = Some(not_taken);
+                }
+                Err(not_taken) => return Err(not_taken),
+            }
         }
-        let made = self.cdp.guard_world(frame).await?;
-        work.count(Row::PageReadCommands);
-        Ok(self
-            .cdp
-            .call_in_world(made, function, argument)
-            .await?
-            .unwrap_or(None))
+        Err(last_gone.expect("invariant: loop exits only after recording ContextGone"))
     }
 
     /// Calls `function` with `argument` in the guard's isolated world of the
     /// page's main frame, outside any gesture's turn, as
-    /// [`in_frame`](Self::in_frame) does: the locator waits' checks. A
-    /// document gone or not there yet, or a function that throws, answers
-    /// none.
+    /// [`in_frame_typed`](Self::in_frame_typed) does: the locator waits'
+    /// checks and a navigation's composed detection read. A document gone or
+    /// not there yet, or a function that throws, answers none.
     ///
     /// # Errors
     ///
     /// The browser's failure as the code of the operation `operation`.
-    pub(crate) async fn in_page(
+    pub(crate) async fn in_page<A: Serialize + Sync>(
         &self,
         function: &str,
-        argument: Value,
+        argument: A,
         operation: &'static str,
     ) -> Result<Option<Value>, CallError> {
+        self.in_page_typed(function, argument, operation).await
+    }
+
+    /// As [`in_page`](Self::in_page), decoding `result.value` straight into
+    /// `R` from the CDP frame's bytes with no intermediate `serde_json::Value`
+    /// (ADR 0140's C1). An answer that does not decode as `R` fails with
+    /// `operation`'s error code.
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure or an unreadable answer as the code of
+    /// `operation`.
+    pub(crate) async fn in_page_typed<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        function: &str,
+        argument: A,
+        operation: &'static str,
+    ) -> Result<Option<R>, CallError> {
         match self
-            .in_frame(self.cdp.main_frame(), function, argument)
+            .in_frame_typed::<A, R>(self.cdp.main_frame(), function, argument)
             .await
         {
             Ok(value) => Ok(value),
@@ -104,38 +145,174 @@ impl Reads {
                 .await),
         }
     }
+
+    /// As [`in_page_typed`](Self::in_page_typed), answering `Ok(None)` when
+    /// the document answered a shape that does not decode as `R`, for
+    /// best-effort reads such as navigation detectors and live hiding.
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of `operation`.
+    pub(crate) async fn in_page_if_readable<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        function: &str,
+        argument: A,
+        operation: &'static str,
+    ) -> Result<Option<R>, CallError> {
+        match self
+            .in_frame_typed::<A, R>(self.cdp.main_frame(), function, argument)
+            .await
+        {
+            Ok(value) => Ok(value),
+            Err(not_taken) if not_taken.context_gone() || not_taken.is_unreadable() => Ok(None),
+            Err(not_taken) => Err(self
+                .cdp
+                .raised(&Call::Action { operation }, &not_taken)
+                .await),
+        }
+    }
+
+    /// Evaluates a prepared page function `prepared` in the main frame of
+    /// this page: in the main world via `Runtime.evaluate`, or in the
+    /// page-functions isolated world kept per frame and document in
+    /// [`PageWorlds`], with its result walker installed once per context
+    /// and called by handle (`Runtime.callFunctionOn`).
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of the operation `operation`.
+    pub(crate) async fn evaluate(
+        &self,
+        prepared: &Prepared,
+        operation: &'static str,
+    ) -> Result<Returned, CallError> {
+        evaluate(&self.cdp, prepared, operation).await
+    }
 }
 
-/// Evaluates `expression`, a page function's, in the main frame of the page
-/// `cdp` drives: in its main world, or in the page functions' isolated
-/// world, made or found by its name; its promise awaited and its value
-/// answered by value, outside any gesture's turn (ADR 0085), for as long as
-/// it takes, as Playwright's `evaluate` has no timeout. A document replaced
-/// under it is tried once more in the next one.
+/// Evaluates `prepared`, a prepared page function, in the main frame of the
+/// page `cdp` drives: in its main world (`Runtime.evaluate`), or in the page
+/// functions' isolated world kept per frame and document in [`PageWorlds`]
+/// with its result walker installed once per context and invoked by
+/// remote-object handle (`Runtime.callFunctionOn`), outside any gesture's
+/// turn (ADR 0085), for as long as it takes, as Playwright's `evaluate` has
+/// no timeout. A document replaced under it is tried once more in the next
+/// one.
 ///
 /// # Errors
 ///
 /// The browser's failure as the code of the operation `operation`.
-pub(crate) async fn evaluate(
+async fn evaluate(
     cdp: &CdpPage,
-    expression: &str,
-    world: World,
+    prepared: &Prepared,
     operation: &'static str,
 ) -> Result<Returned, CallError> {
     let call = &Call::Action { operation };
-    let mut tries = 2;
-    loop {
-        tries -= 1;
-        let context = match world {
-            World::Main => None,
-            World::Isolated => Some(cdp.page_function_world(call).await?),
+    match prepared {
+        Prepared::Main(expression) => {
+            let mut tries = 2;
+            loop {
+                tries -= 1;
+                match cdp.evaluate(expression).await {
+                    Ok(returned) => return Ok(returned),
+                    Err(not_taken) if not_taken.context_gone() && tries > 0 => {}
+                    Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+                }
+            }
+        }
+        Prepared::Isolated(call_on_handle) => evaluate_isolated(cdp, call_on_handle, call).await,
+    }
+}
+
+/// Runs an isolated-world page function `call_on_handle` in the main frame's
+/// kept page-functions world, creating the world and installing the walker
+/// bundle at most once per frame and document and counting C2's work
+/// (ADR 0140).
+async fn evaluate_isolated(
+    cdp: &CdpPage,
+    call_on_handle: &str,
+    call: &Call,
+) -> Result<Returned, CallError> {
+    let work = cdp.work();
+    let session = cdp.session().0.as_str();
+    let frame = cdp.main_frame();
+    let worlds = cdp.worlds();
+
+    for attempt in 0..2 {
+        let (kept_context, kept_walker, generation) = worlds.page_function(session, frame);
+        let context = if let Some(context) = kept_context {
+            context
+        } else {
+            work.count(Row::PageReadCommands);
+            work.count(Row::PageReadDocumentWorlds);
+            let made = match cdp.page_function_world().await {
+                Ok(made) => made,
+                Err(not_taken) if not_taken.context_gone() && attempt == 0 => continue,
+                Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+            };
+            if worlds.keep_page_function_world(session, frame, made, generation) {
+                work.count(Row::PageReadWorldCreations);
+            }
+            made
         };
-        match cdp.evaluate(expression, context).await {
+        let walker = if let Some(walker) = kept_walker {
+            walker
+        } else {
+            work.count(Row::PageReadCommands);
+            match cdp
+                .install_page_function_walker(context, page_functions::walker_installer())
+                .await
+            {
+                Ok(Ok(Some(object_id))) => {
+                    let handle: Arc<str> = Arc::from(object_id);
+                    worlds.keep_page_function_walker(
+                        session,
+                        frame,
+                        context,
+                        Arc::clone(&handle),
+                        generation,
+                    );
+                    handle
+                }
+                Ok(Ok(None)) => {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "the browser returned no remote-object handle for the page-function walker",
+                    ));
+                }
+                Ok(Err(thrown)) => {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        format!(
+                            "installing the page-function walker threw in the page: {}",
+                            thrown.0
+                        ),
+                    ));
+                }
+                Err(not_taken) if not_taken.context_gone() => {
+                    worlds.forget_page_function(session, frame, context);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(cdp.raised(call, &not_taken).await);
+                }
+                Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+            }
+        };
+        work.count(Row::PageReadCommands);
+        match cdp.call_page_function(&walker, call_on_handle).await {
             Ok(returned) => return Ok(returned),
-            Err(not_taken) if not_taken.context_gone() && tries > 0 => {}
+            Err(not_taken) if not_taken.context_gone() => {
+                worlds.forget_page_function(session, frame, context);
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(cdp.raised(call, &not_taken).await);
+            }
             Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
         }
     }
+    unreachable!("invariant: loop always returns within two attempts")
 }
 
 /// The document of the page `cdp` drives as the DOM holds it now,
@@ -191,30 +368,43 @@ impl Turn {
 
     /// Calls `function`, a JavaScript function's source, with `argument` in
     /// the guard's isolated world of the page's main frame, made on first
-    /// use in each document, and answers its value.
-    pub(crate) async fn call(
+    /// use in each document, decoding its result straight into `R` from the
+    /// CDP frame's bytes (ADR 0140's C1).
+    pub(crate) async fn call_typed<A: Serialize + Sync, R: DeserializeOwned>(
         &mut self,
         function: &str,
-        argument: Value,
-    ) -> Result<Value, Unanswered> {
+        argument: &A,
+    ) -> Result<Option<R>, Unanswered> {
         let context = self.guard_world().await?;
-        self.called(function, argument, context).await
+        self.called_typed(function, argument, context, false).await
+    }
+
+    /// As [`call_typed`](Self::call_typed), answering `Ok(None)` when the
+    /// document answered a shape that does not decode as `R`.
+    pub(crate) async fn call_if_readable<A: Serialize + Sync, R: DeserializeOwned>(
+        &mut self,
+        function: &str,
+        argument: &A,
+    ) -> Result<Option<R>, Unanswered> {
+        let context = self.guard_world().await?;
+        self.called_typed(function, argument, context, true).await
     }
 
     /// Calls the guard's check `check`, a JavaScript function's source, with
-    /// `argument`, as [`call`](Self::call) does, counting the command it sends
-    /// and the source it carries (ADR 0140's C3). The world it may make
-    /// first is its document's, made once there, so no check's own.
-    pub(crate) async fn check(
+    /// `argument`, decoding its result straight into `R` from the CDP frame's
+    /// bytes, counting the command it sends and the source it carries
+    /// (ADR 0140's C1 and C3). The world it may make first is its document's,
+    /// made once there, so no check's own.
+    pub(crate) async fn check_typed<A: Serialize + Sync, R: DeserializeOwned>(
         &mut self,
         check: &str,
-        argument: Value,
-    ) -> Result<Value, Unanswered> {
+        argument: &A,
+    ) -> Result<Option<R>, Unanswered> {
         let context = self.guard_world().await?;
         let work = self.cdp.work();
         work.count(Row::ActionCheckCommands);
         work.count(Row::ActionScriptSends);
-        self.called(check, argument, context).await
+        self.called_typed(check, argument, context, false).await
     }
 
     /// The call its commands are sent for, whose deadline bounds them and
@@ -246,38 +436,49 @@ impl Turn {
     /// The context of the guard's world in the page's main frame, the one
     /// the Page keeps, or made and kept now, on first use in its document.
     async fn guard_world(&self) -> Result<i64, Unanswered> {
-        if let Some(context) = self.worlds.guard() {
-            return Ok(context);
-        }
-        match self.cdp.guard_world(self.cdp.main_frame()).await {
-            Ok(context) => {
-                self.worlds.keep_guard(context);
-                Ok(context)
-            }
+        let session = self.cdp.session().0.as_str();
+        let frame = self.cdp.main_frame();
+        match self
+            .worlds
+            .get_or_create_guard(session, frame, || self.cdp.guard_world(frame))
+            .await
+        {
+            Ok((context, _)) => Ok(context),
             Err(not_taken) => Err(self.unanswered(&not_taken).await),
         }
     }
 
     /// Calls `function` with `argument` in the guard's world, whose context
-    /// is `context`, and answers its value; a lost document is
-    /// [`Unanswered::WorldGone`], its world no longer kept.
-    async fn called(
+    /// is `context`, decoding its answer straight into `R` from the CDP
+    /// frame's bytes; a lost document is [`Unanswered::WorldGone`], its world
+    /// no longer kept.
+    async fn called_typed<A: Serialize + Sync, R: DeserializeOwned>(
         &self,
         function: &str,
-        argument: Value,
+        argument: &A,
         context: i64,
-    ) -> Result<Value, Unanswered> {
-        match self.cdp.call_in_world(context, function, argument).await {
-            Ok(Ok(value)) => Ok(value.unwrap_or(Value::Null)),
+        allow_unreadable: bool,
+    ) -> Result<Option<R>, Unanswered> {
+        match self
+            .cdp
+            .call_in_world::<A, R>(context, function, argument)
+            .await
+        {
+            Ok(Ok(value)) => Ok(value),
             Ok(Err(thrown)) => Err(Unanswered::Failed(CallError::protocol(
                 ProtocolFailure::InternalError,
                 format!("the guard's script threw in the page: {}", thrown.0),
             ))),
+            Err(not_taken) if allow_unreadable && not_taken.is_unreadable() => Ok(None),
             Err(not_taken) => {
                 let unanswered = self.unanswered(&not_taken).await;
                 if matches!(unanswered, Unanswered::WorldGone) {
                     // Another command may have made the next document's.
-                    self.worlds.forget_guard(context);
+                    self.worlds.forget_guard(
+                        self.cdp.session().0.as_str(),
+                        self.cdp.main_frame(),
+                        context,
+                    );
                 }
                 Err(unanswered)
             }
@@ -294,3 +495,6 @@ impl Turn {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

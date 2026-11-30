@@ -139,6 +139,15 @@ const REQUEST_REPLACED: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+/// Refuses an unsupported `session.page_check` pattern at Session open before
+/// claiming a borrowed browser, advancing Session positions, or writing run
+/// state, so a subsequent valid Session open succeeds cleanly.
+const UNSUPPORTED_PAGE_CHECK_OPEN: Operation = Operation {
+    name: "test.unsupported_page_check_open",
+    description: "Refuses unsupported session.page_check at Session open without leaking claims or rows.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -317,6 +326,7 @@ async fn session_ended(params: Value, context: CallContext) -> Result<Value, Cal
         _ => Opener::Pool {
             address_ordinal: None,
             proxy_kind: None,
+            local_cdp: None,
         },
     };
     let position = sessions
@@ -589,7 +599,15 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         // A world the engine keeps in the browser's page and a consent
         // prompt the runner found on its document, still to be judged,
         // which belong to its browser-page part.
-        first.owner.worlds().keep_guard(7);
+        let (sess, frame) = (&first.driver.session().0, first.driver.main_frame());
+        assert_eq!(
+            first
+                .owner
+                .worlds()
+                .get_or_create_guard(sess, frame, || async { Ok::<_, ()>(7) })
+                .await,
+            Ok((7, false))
+        );
         first.owner.consent_walls().detected();
         let before = *commands.borrow();
         let next = sessions
@@ -601,7 +619,7 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         let same_page = now
             .as_ref()
             .is_ok_and(|now| now.driver.main_frame() == first.driver.main_frame());
-        let kept_world = now.as_ref().ok().and_then(|now| now.owner.worlds().guard());
+        let kept_world = kept_guard_world(now.as_ref().ok(), sess, frame).await;
         let kept_wall_pending = now
             .as_ref()
             .is_ok_and(|now| now.owner.consent_walls().pending());
@@ -698,7 +716,11 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(&SESSION_PANICKED, session_panicked))
                 .with_handler(Handler::new(&BROWSER_PANICKED, browser_panicked))
                 .with_handler(Handler::new(&READER_TASK_PANICKED, reader_task_panicked))
-                .with_handler(Handler::new(&REQUEST_REPLACED, request_replaced)),
+                .with_handler(Handler::new(&REQUEST_REPLACED, request_replaced))
+                .with_handler(Handler::new(
+                    &UNSUPPORTED_PAGE_CHECK_OPEN,
+                    unsupported_page_check_open,
+                )),
         );
     Engine::new(identity, &composition).unwrap()
 }
@@ -1119,6 +1141,178 @@ fn a_run_whose_browser_reader_task_panics_ends_failed_within_the_deadline() {
             "lifecycle": "failed",
             "error_code": "engine_panicked",
             "error_ended": "run",
+        }),
+        "{reply}"
+    );
+}
+
+/// Reads the guard world currently cached on `page` without creating one.
+async fn kept_guard_world(page: Option<&super::OpenPage>, sess: &str, frame: &str) -> Option<i64> {
+    let page = page?;
+    page.owner
+        .worlds()
+        .get_or_create_guard(sess, frame, || async { Err(()) })
+        .await
+        .ok()
+        .map(|(context, _)| context)
+}
+
+/// Exclusive borrowed browser source used to verify failed opens leak no claim.
+fn exclusive_borrowed_source() -> ResolvedSource {
+    ResolvedSource {
+        opened: super::OpenedSource::Borrowed(super::BorrowedTarget {
+            cdp_url: CdpUrl {
+                url: "ws://127.0.0.1:9222/devtools/browser/test".to_owned(),
+                origin: CdpUrlOrigin {
+                    layer: SettingsLayer::Run,
+                    acting_for_model: false,
+                },
+            },
+            running_browser_key: None,
+            source_kind: "cdp_url",
+            exclusive: true,
+        }),
+        source_domains: None,
+        login_audit: None,
+        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: None,
+    }
+}
+
+fn page_check_settings(page_check: &Value) -> Map<String, Value> {
+    serde_json::from_value(json!({ "session": { "page_check": page_check } })).unwrap()
+}
+
+/// `test.unsupported_page_check_open`: opens Sessions with unsupported
+/// `session.page_check` patterns through both `open_held_with_settings` (on an
+/// exclusive borrowed browser) and `new_session`, verifying `pattern_unsupported`
+/// is returned before claiming the borrowed browser, advancing Session
+/// positions, or launching a browser so subsequent valid opens succeed cleanly.
+async fn unsupported_page_check_open(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let (launcher, mut browsers) = Launcher::scripted(None);
+    let sessions = Sessions::new(
+        (Vec::new(), launcher),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let browser = browser_run(&run, &context);
+    sessions.reach(&browser, &context).await?;
+
+    let borrowed_source = exclusive_borrowed_source();
+    let bad_regex_own = super::own_settings(
+        &page_check_settings(&json!({ "login_page": { "kind": "regex", "pattern": "a(?=b)" } })),
+        &browser,
+        &context,
+    )?;
+    let held_err = sessions
+        .open_held_with_settings(
+            &browser,
+            &borrowed_source,
+            (&STANDARD, &super::SessionEmulation::default()),
+            &bad_regex_own,
+            Opener::Default,
+            &context,
+        )
+        .await
+        .expect_err("unsupported regex page_check must fail at open_held_with_settings");
+
+    let valid_glob_map = page_check_settings(
+        &json!({ "login_page": { "kind": "glob", "pattern": "https://example.test/login" } }),
+    );
+    let valid_glob_own = super::own_settings(&valid_glob_map, &browser, &context)?;
+    let held_position = sessions
+        .open_held_with_settings(
+            &browser,
+            &borrowed_source,
+            (&STANDARD, &super::SessionEmulation::default()),
+            &valid_glob_own,
+            Opener::Default,
+            &context,
+        )
+        .await?;
+
+    let bad_glob_map = page_check_settings(
+        &json!({ "expected_page": { "kind": "glob", "pattern": "**/{a,{b}}" } }),
+    );
+    let new_err = sessions
+        .new_session(
+            goodfetch_protocol::page::session::NewSessionParams {
+                run_id: run_id.clone(),
+                source: None,
+                settings: bad_glob_map,
+            },
+            &context,
+        )
+        .await
+        .expect_err("unsupported glob page_check must fail at new_session");
+
+    let opened_next = sessions.new_session(
+        goodfetch_protocol::page::session::NewSessionParams {
+            run_id: run_id.clone(),
+            source: None,
+            settings: valid_glob_map,
+        },
+        &context,
+    );
+    let played = async {
+        if let Some(pipe) = browsers.next().await {
+            played_browser(pipe).await;
+        }
+    };
+    let (opened_next, ()) = tokio::join!(
+        async {
+            let result = opened_next.await;
+            let_go(&run).await;
+            result
+        },
+        played
+    );
+    Ok(json!({
+        "held_err": held_err.code(),
+        "held_position": held_position,
+        "new_err": new_err.code(),
+        "next_session": opened_next?.session_id,
+    }))
+}
+
+/// Opening a Session with an unsupported `session.page_check` regex or glob
+/// fails with `pattern_unsupported` before claiming a borrowed browser,
+/// incrementing Session positions, or writing run state, so a subsequent valid
+/// Session open succeeds cleanly (#3240).
+#[test]
+fn unsupported_page_check_fails_at_session_open_without_leaking_claims_or_positions() {
+    let env = TestEnv::new();
+
+    let reply = call(
+        &env,
+        "test.unsupported_page_check_open",
+        json!({ "run_id": "bad-page-check" }),
+    );
+
+    assert_eq!(
+        reply["result"],
+        json!({
+            "held_err": "pattern_unsupported",
+            "held_position": 1,
+            "new_err": "pattern_unsupported",
+            "next_session": "bad-page-check.session-2",
         }),
         "{reply}"
     );

@@ -25,6 +25,11 @@ static CHOSEN_BY_ONE_SETTING: PluginKind = PluginKind {
     description: "Gives a Session's proxy.",
     methods: &[],
     chosen_by: Some(&PROXY_PROVIDER),
+    sdk_option: None,
+    sdk_builder: None,
+    sdk_stream: None,
+    handler_failed: None,
+    unavailable: None,
     stability: Stability::Experimental,
     arrived_in: ProtocolVersion { major: 0, minor: 1 },
 };
@@ -35,6 +40,11 @@ static NAMED_BY_A_REFERENCE: PluginKind = PluginKind {
     description: "Answers a Model reference's calls.",
     methods: &[],
     chosen_by: None,
+    sdk_option: None,
+    sdk_builder: None,
+    sdk_stream: None,
+    handler_failed: None,
+    unavailable: None,
     stability: Stability::Experimental,
     arrived_in: ProtocolVersion { major: 0, minor: 1 },
 };
@@ -235,5 +245,48 @@ fn chosen_sdk_handler_key_detects_single_key_and_map_valued_handlers() {
         chosen_sdk_handler_key(&map_only, kinds, &Map::new(), &explicit_type, &Map::new())
             .as_deref(),
         Some("notifications.channels.alerts")
+    );
+
+    // Code source SDK handlers live under `secrets.placeholders.<name>.code_source`
+    // (both nested and flat dotted forms).
+    let code_only = handlers(&[("code", &["own-otp"])]);
+    let mut nested_placeholders = Map::new();
+    nested_placeholders.insert(
+        "secrets".to_owned(),
+        json!({
+            "placeholders": {
+                "otp": { "code_source": "own-otp", "domains": ["example.com"] }
+            }
+        }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &code_only,
+            kinds,
+            &Map::new(),
+            &nested_placeholders,
+            &Map::new()
+        )
+        .as_deref(),
+        Some("secrets.placeholders.otp.code_source")
+    );
+
+    let mut flat_placeholders = Map::new();
+    flat_placeholders.insert(
+        "secrets.placeholders".to_owned(),
+        json!({
+            "otp": { "code_source": "own-otp", "domains": ["example.com"] }
+        }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &code_only,
+            kinds,
+            &Map::new(),
+            &flat_placeholders,
+            &Map::new()
+        )
+        .as_deref(),
+        Some("secrets.placeholders.otp.code_source")
     );
 }

@@ -63,6 +63,7 @@ fn demand() -> UntouchedDemand {
             expected_page: Some(PageMatch::Css {
                 selector: "p.sku".to_owned(),
             }),
+            off: false,
         }),
         signs: true,
         keeps: false,
@@ -139,7 +140,8 @@ fn one_tree_reads_what_each_reader_read_of_its_own_parse(#[case] html: &str) {
         ),
         judge(check, URL, html, &headers, &alone)
     );
-    let canonical = crate::canonical::canonical(html, &[], &url, &url, &alone);
+    let canonical =
+        crate::canonical::canonical(html, &crate::headers::Headers::new(), &url, &url, &alone);
     assert_eq!(read.signed(), Some(([7; 32], canonical.as_ref())));
 }
 
@@ -253,6 +255,7 @@ fn streaming_demand() -> UntouchedDemand {
             expected_page: Some(PageMatch::Css {
                 selector: "h1, p.sku".to_owned(),
             }),
+            off: false,
         }),
         signs: false,
         keeps: false,

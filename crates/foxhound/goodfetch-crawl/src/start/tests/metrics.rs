@@ -410,6 +410,7 @@ fn a_work_item_left_with_no_domain_key_is_keyed_once_its_crawl_is_idle_and_its_k
                         method: &get,
                         body: None,
                         headers: None,
+                        secret_headers: None,
                         label: "page",
                         payload: None,
                         priority: 0,
@@ -659,12 +660,12 @@ fn titles() -> [Value; 3] {
 /// A handler's push asks the Run state's writer for nothing (ADR 0140's
 /// F4: a Record takes no transaction of its own): a page whose handler
 /// pushes three Records from inside its attempt costs the writer as many
-/// jobs as a page whose handler answers the three, and both commit them.
+/// jobs as a page whose handler pushes none, and commits all three.
 ///
 /// Covers: story:6-267, operation:crawl_request.push
 #[test]
 fn a_pushed_record_costs_the_run_states_writer_no_job_of_its_own() {
-    let answered = records_and_writer_jobs(|_| Reply::Records(titles().to_vec()));
+    let baseline = records_and_writer_jobs(|_| Reply::Records(Vec::new()));
     let pushed = records_and_writer_jobs(|params| {
         let pushes = titles()
             .into_iter()
@@ -684,8 +685,9 @@ fn a_pushed_record_costs_the_run_states_writer_no_job_of_its_own() {
         Reply::Calls(pushes, Box::new(Reply::Records(Vec::new())))
     });
 
-    assert_eq!(answered.0, 3);
-    assert_eq!(pushed, answered);
+    assert_eq!(baseline.0, 0);
+    assert_eq!(pushed.0, 3);
+    assert_eq!(pushed.1, baseline.1);
 }
 
 /// What `goodfetch.run_state.memory` and

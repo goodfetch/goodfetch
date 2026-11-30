@@ -114,7 +114,7 @@ fn crawl_together(
 
 /// A handler's answer with no Record.
 fn no_record() -> Value {
-    json!({ "result": { "records": [] } })
+    json!({ "result": {} })
 }
 
 /// A handler's answer that asks for its attempt to run again.

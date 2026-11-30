@@ -41,17 +41,31 @@ const SEED: u64 = 759;
 #[rstest]
 #[case::a_proxy_refusing_the_tunnel(
     "refusing_tunnels",
+    "https",
     PROXY_UNAVAILABLE.name,
     TransportFailure::TunnelRefused
 )]
 #[case::a_proxy_asking_for_credentials(
     "datacenter",
+    "https",
     PROXY_AUTH_FAILED.name,
     TransportFailure::ProxyAuthenticationRequired
 )]
-#[case::a_proxy_nothing_answers_on("down", PROXY_UNAVAILABLE.name, TransportFailure::ProxyUnreachable)]
+#[case::a_proxy_nothing_answers_on(
+    "down",
+    "https",
+    PROXY_UNAVAILABLE.name,
+    TransportFailure::ProxyUnreachable
+)]
+#[case::a_proxy_nothing_answers_on_over_plain_http(
+    "down",
+    "http",
+    PROXY_UNAVAILABLE.name,
+    TransportFailure::ProxyUnreachable
+)]
 fn a_fetch_its_proxy_failed_ends_with_the_proxy_s_error_code(
     #[case] proxy: &str,
+    #[case] scheme: &str,
     #[case] code: &str,
     #[case] met: TransportFailure,
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -62,7 +76,7 @@ fn a_fetch_its_proxy_failed_ends_with_the_proxy_s_error_code(
     let proxy_url = Url::parse(&format!("http://user:secret@{proxy_address}")).unwrap();
     let transport = transport(stack, &proving_ground, Some(proxy_url));
     let url = format!(
-        "https://catalog.test:{}/catalog/1",
+        "{scheme}://catalog.test:{}/catalog/1",
         proving_ground.address().port()
     );
     let hop = Hop::get(Url::parse(&url).unwrap());

@@ -99,7 +99,7 @@ fn handler<'a>(
             tier: handle["tier"].clone(),
             cookies,
         });
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 }
 

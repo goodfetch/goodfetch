@@ -154,12 +154,14 @@ impl Settings {
     }
 
     /// The value given `name`, as the wire carries it, if any.
+    #[cfg(feature = "test-util")]
     pub(crate) fn given(&self, name: &str) -> Option<&Value> {
         self.values.get(name).map(|given| &given.value)
     }
 
     /// Sets `setting` to `value` unless a value was given it before, which
     /// stays.
+    #[cfg(feature = "test-util")]
     #[must_use]
     pub(crate) fn or_set<T: SettingValue>(
         self,

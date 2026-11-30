@@ -9,7 +9,7 @@
 use std::io;
 use std::time::Duration;
 
-use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
+use goodfetch_protocol::home::{RUN_TRACE_CDP_COMMANDS, RUN_TRACE_PROVENANCE};
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 
@@ -77,6 +77,34 @@ pub fn robots_txt_read(env: &TestEnv, run_id: &str) {
             .run_trace(run_id, RUN_TRACE_PROVENANCE)
             .display()
     );
+}
+
+/// How many browser contexts the Run `run_id` asked Chromium to create, from
+/// its CDP command trace (`browser.cdp_command_log = true`).
+///
+/// # Panics
+///
+/// When the CDP command trace file cannot be read or contains a non-JSON line.
+pub fn contexts_created(env: &TestEnv, run_id: &str) -> usize {
+    let file = HomeLayout::of(env.home()).run_trace(run_id, RUN_TRACE_CDP_COMMANDS);
+    std::fs::read_to_string(&file)
+        .unwrap_or_else(|error| {
+            panic!(
+                "the Run's CDP trace {} is unreadable: {error}",
+                file.display()
+            )
+        })
+        .lines()
+        .filter(|line| {
+            serde_json::from_str::<Value>(line).unwrap_or_else(|error| {
+                panic!(
+                    "a line of the Run's CDP trace {} is not JSON ({error}): {line}",
+                    file.display()
+                )
+            })["method"]
+                == "Target.createBrowserContext"
+        })
+        .count()
 }
 
 #[cfg(test)]

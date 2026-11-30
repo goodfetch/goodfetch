@@ -1,38 +1,7 @@
 use rstest::rstest;
 use serde_json::json;
 
-use super::{GatewayAddress, collies_refusal_behind_the_gateway};
-
-#[rstest]
-#[case::an_https_origin("https://gateway.example", "wss://gateway.example/protocol", 443)]
-#[case::an_http_origin_with_a_port("http://127.0.0.1:4100", "ws://127.0.0.1:4100/protocol", 4100)]
-#[case::a_trailing_slash("http://127.0.0.1:4100/", "ws://127.0.0.1:4100/protocol", 4100)]
-#[case::a_path(
-    "https://cloud.example/gateway",
-    "wss://cloud.example/gateway/protocol",
-    443
-)]
-fn a_gateways_address_gives_its_websocket_and_port(
-    #[case] address: &str,
-    #[case] websocket: &str,
-    #[case] port: u16,
-) {
-    let address = GatewayAddress::parse(address).unwrap();
-
-    assert_eq!(
-        (address.websocket().as_str(), address.port()),
-        (websocket, port)
-    );
-}
-
-#[rstest]
-#[case::another_scheme("ftp://gateway.example")]
-#[case::credentials("https://user:secret@gateway.example")]
-#[case::a_query("https://gateway.example/?token=1")]
-#[case::no_url("gateway.example:443")]
-fn text_that_is_no_gateways_address_is_refused(#[case] address: &str) {
-    assert!(GatewayAddress::parse(address).is_err());
-}
+use super::collies_refusal_behind_the_gateway;
 
 /// Collie's engine names the install command in `install` wherever it is
 /// not behind the gateway, whatever its channel; the OCI channel's,

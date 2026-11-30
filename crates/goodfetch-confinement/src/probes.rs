@@ -34,7 +34,7 @@ pub fn committed_sandbox_baseline(host: Host) -> Option<&'static str> {
 pub fn check_calls_only(table: &ProbeTable, rules: &[Rule]) -> Vec<Mismatch> {
     let mut mismatches = Vec::new();
     for case in &table.call {
-        check_call_rule(case, rules, false, &mut mismatches);
+        case.check_rule(rules, false, &mut mismatches);
     }
     let probed: BTreeSet<&str> = table.call.iter().map(|case| case.rule.as_str()).collect();
     for rule in rules {
@@ -43,53 +43,6 @@ pub fn check_calls_only(table: &ProbeTable, rules: &[Rule]) -> Vec<Mismatch> {
         }
     }
     mismatches
-}
-
-/// Checks one `CallCase` against `rules` (and optionally its `pid_namespace`
-/// outcome when checking a full policy table).
-fn check_call_rule(
-    case: &CallCase,
-    rules: &[Rule],
-    check_pid_namespace: bool,
-    mismatches: &mut Vec<Mismatch>,
-) {
-    let Some(rule) = rules.iter().find(|rule| rule.name == case.rule) else {
-        mismatches.push(Mismatch::ProbeWithoutRule(case.rule.clone()));
-        return;
-    };
-    if rule.call != case.call {
-        mismatches.push(Mismatch::OtherCall {
-            rule: case.rule.clone(),
-            call: case.call,
-        });
-    }
-    let expected = match rule.verdict {
-        Verdict::Allow => case.unconfined,
-        Verdict::Refuse => Outcome::Errno(Errno::Eperm),
-        Verdict::NotImplemented => Outcome::Errno(Errno::Enosys),
-    };
-    if expected != case.confined {
-        mismatches.push(Mismatch::WrongOutcome {
-            rule: case.rule.clone(),
-            expected,
-            found: case.confined,
-        });
-    }
-    if check_pid_namespace
-        && let Some(found) = case.pid_namespace
-        && expected != found
-    {
-        mismatches.push(Mismatch::WrongOutcome {
-            rule: case.rule.clone(),
-            expected,
-            found,
-        });
-    }
-    if rule.verdict != Verdict::Allow && case.unconfined == expected {
-        mismatches.push(Mismatch::NoPositiveControl {
-            rule: case.rule.clone(),
-        });
-    }
 }
 
 /// The probe table of `level` on `host`, as committed; none where that
@@ -143,6 +96,79 @@ impl CallCase {
     /// The outcome under Linux's PID-namespace mechanism.
     pub fn in_pid_namespace(&self) -> Outcome {
         self.pid_namespace.unwrap_or(self.confined)
+    }
+
+    /// Checks this case against `rules` (and optionally its `pid_namespace`
+    /// outcome when checking a full policy table).
+    fn check_rule(
+        &self,
+        rules: &[Rule],
+        check_pid_namespace: bool,
+        mismatches: &mut Vec<Mismatch>,
+    ) {
+        let Some(rule) = rules.iter().find(|rule| rule.name == self.rule) else {
+            mismatches.push(Mismatch::ProbeWithoutRule(self.rule.clone()));
+            return;
+        };
+        if rule.call != self.call {
+            mismatches.push(Mismatch::OtherCall {
+                rule: self.rule.clone(),
+                call: self.call,
+            });
+        }
+        let expected = match rule.verdict {
+            Verdict::Allow => self.unconfined,
+            Verdict::Refuse => Outcome::Errno(Errno::Eperm),
+            Verdict::NotImplemented => Outcome::Errno(Errno::Enosys),
+        };
+        if expected != self.confined {
+            mismatches.push(Mismatch::WrongOutcome {
+                rule: self.rule.clone(),
+                expected,
+                found: self.confined,
+            });
+        }
+        if check_pid_namespace
+            && let Some(found) = self.pid_namespace
+            && expected != found
+        {
+            mismatches.push(Mismatch::WrongOutcome {
+                rule: self.rule.clone(),
+                expected,
+                found,
+            });
+        }
+        if rule.verdict != Verdict::Allow && self.unconfined == expected {
+            mismatches.push(Mismatch::NoPositiveControl {
+                rule: self.rule.clone(),
+            });
+        }
+    }
+
+    /// Checks a signal-to-runner case: Landlock refuses it and a PID
+    /// namespace has no process for it.
+    fn check_signal(&self, mismatches: &mut Vec<Mismatch>) {
+        let wrong = |expected: Outcome, found: Outcome| {
+            (expected != found).then(|| Mismatch::WrongOutcome {
+                rule: self.rule.clone(),
+                expected,
+                found,
+            })
+        };
+        if !matches!(self.call, Call::Kill | Call::Tgkill) {
+            mismatches.push(Mismatch::OtherCall {
+                rule: self.rule.clone(),
+                call: self.call,
+            });
+        }
+        let refused = Outcome::Errno(Errno::Eperm);
+        mismatches.extend(wrong(refused, self.confined));
+        mismatches.extend(wrong(Outcome::Errno(Errno::Esrch), self.in_pid_namespace()));
+        if self.unconfined == refused {
+            mismatches.push(Mismatch::NoPositiveControl {
+                rule: self.rule.clone(),
+            });
+        }
     }
 }
 
@@ -319,6 +345,17 @@ impl Layout {
         };
         base.join(&placed.rest)
     }
+
+    /// Resolves `placed` and checks that `entry` covers it; returns the
+    /// resolved path in `Err` when it falls outside `entry`.
+    pub(crate) fn check_covered(&self, entry: &Denied, placed: &Placed) -> Result<(), PathBuf> {
+        let path = self.resolve(placed);
+        if entry.covers(&path, &self.places) {
+            Ok(())
+        } else {
+            Err(path)
+        }
+    }
 }
 
 /// What a probe's call gives back.
@@ -478,38 +515,15 @@ pub fn check(table: &ProbeTable, rules: &[Rule], denied: &[&Denied]) -> Vec<Mism
     let mut mismatches = Vec::new();
     let layout = Layout::under(Path::new("/probe"));
     for case in &table.call {
-        let wrong = |expected: Outcome, found: Outcome| {
-            (expected != found).then(|| Mismatch::WrongOutcome {
-                rule: case.rule.clone(),
-                expected,
-                found,
-            })
-        };
         if case.rule == SIGNAL_RULE {
-            // A signal to the runner, which Landlock refuses and a PID
-            // namespace has no process for.
-            if !matches!(case.call, Call::Kill | Call::Tgkill) {
-                mismatches.push(Mismatch::OtherCall {
-                    rule: case.rule.clone(),
-                    call: case.call,
-                });
-            }
-            let refused = Outcome::Errno(Errno::Eperm);
-            mismatches.extend(wrong(refused, case.confined));
-            mismatches.extend(wrong(Outcome::Errno(Errno::Esrch), case.in_pid_namespace()));
-            if case.unconfined == refused {
-                mismatches.push(Mismatch::NoPositiveControl {
-                    rule: case.rule.clone(),
-                });
-            }
+            case.check_signal(&mut mismatches);
             continue;
         }
-        check_call_rule(case, rules, true, &mut mismatches);
+        case.check_rule(rules, true, &mut mismatches);
     }
     for case in &table.path {
         if let Some(entry) = denied.iter().find(|entry| entry.rule == case.rule) {
-            let path = layout.resolve(&case.path);
-            if !entry.covers(&path, &layout.places) {
+            if let Err(path) = layout.check_covered(entry, &case.path) {
                 mismatches.push(Mismatch::OutsideEntry {
                     rule: case.rule.clone(),
                     path,
@@ -635,8 +649,7 @@ pub(crate) fn check_os_table(
     }
     for case in path_cases {
         if let Some(entry) = denied.iter().find(|entry| entry.rule == case.rule) {
-            let path = layout.resolve(case.path);
-            if !entry.covers(&path, &layout.places) {
+            if let Err(path) = layout.check_covered(entry, case.path) {
                 mismatches.push(Mismatch::OutsideEntry {
                     rule: case.rule.to_owned(),
                     path,

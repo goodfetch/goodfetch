@@ -11,6 +11,10 @@
 //! forms (`handle_classes`) and the types of its scopes' `settings`
 //! (`settings`, ADR 0083), and Foxhound's those of a crawl and a Label.
 //! Foxhound's layer imports what Collie's client package defines.
+//!
+//! Size: one concern, emitting the generated Python modules (`operations`,
+//! `events`, `errors`, `plugins`, `connection`, `shared_types`) from one
+//! `Layer` alongside the shared docstring and import helpers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -945,44 +949,141 @@ fn errors(layer: &Layer) -> String {
     text
 }
 
-fn plugins(layer: &Layer) -> String {
+pub(super) fn plugins(layer: &Layer) -> String {
     let product = layer.product.name();
     let types: BTreeSet<String> = layer
         .plugin_kinds
         .iter()
+        .filter(|kind| kind.methods.len() == 1)
         .flat_map(|kind| &kind.methods)
         .flat_map(|method| [method.params.0.clone(), method.result.0.clone()])
         .collect();
     let mut text = header(&format!(
-        "The base classes of SDK handlers for each of {product}'s Plugin kinds (ADR 0033)."
+        "Generated SDK handler types, `connect()` options and dispatch metadata for each of {product}'s Plugin kinds (ADRs 0033 and 0104)."
     ));
     if layer.plugin_kinds.is_empty() {
         return text;
     }
-    text.push_str("\nfrom abc import ABC, abstractmethod\n");
+    if layer.product == Product::Collie {
+        text.push_str(
+            "\nfrom collections.abc import Awaitable, Callable, Mapping\nfrom dataclasses import dataclass\nfrom typing import Final, TypeAlias, TypedDict\n\nfrom pydantic import BaseModel\n",
+        );
+    } else {
+        text.push_str(
+            "\nfrom collections.abc import Awaitable, Callable, Mapping\nfrom typing import Final, TypeAlias\n",
+        );
+        let _ = writeln!(
+            text,
+            "\nfrom {CLIENT_PACKAGE}.plugins import AsyncSdkHandlerOptions, SdkHandlerOptions, SdkHandlerSpec"
+        );
+    }
     let imports = model_imports(layer, &types);
     if !imports.is_empty() {
         text.push('\n');
         text.push_str(&imports);
     }
+    if layer.product == Product::Collie {
+        text.push_str(
+            "\n\n@dataclass(frozen=True, slots=True)\nclass SdkHandlerSpec:\n    \"\"\"Generated dispatch metadata for one Plugin kind's SDK handler option.\"\"\"\n\n    option: str\n    kind: str\n    method: str\n    wire_method: str\n    params_type: type[BaseModel]\n    result_type: type[BaseModel]\n    handler_failed_code: str\n    unavailable_code: str\n    none_means_delivered: bool = False\n",
+        );
+    }
     for kind in &layer.plugin_kinds {
-        let _ = write!(text, "\n\nclass {}Handler(ABC):\n", pascal(&kind.name));
-        text.push_str(&docstring("    ", &kind.description, kind.stability, None));
-        for method in &kind.methods {
+        let stem = pascal(&kind.name);
+        if let [method] = kind.methods.as_slice() {
+            let result_ann = if kind.name == "notification" {
+                format!("{} | None", method.result.0)
+            } else {
+                method.result.0.clone()
+            };
             let _ = write!(
                 text,
-                "\n    @abstractmethod\n    async def {}(self, params: {}) -> {}:\n",
-                snake(&method.name),
+                "\nAsync{stem}Handler: TypeAlias = Callable[[{}], Awaitable[{result_ann}]]\n",
                 method.params.0,
-                method.result.0
             );
-            text.push_str(&docstring(
-                "        ",
-                &method.description,
-                Stability::Stable,
-                None,
-            ));
+            text.push_str(&docstring("", &kind.description, kind.stability, None));
+            let _ = write!(
+                text,
+                "\n{stem}Handler: TypeAlias = Callable[[{}], {result_ann}]\n",
+                method.params.0,
+            );
+            text.push_str(&docstring("", &kind.description, kind.stability, None));
         }
     }
+    push_plugin_options_and_specs(&mut text, layer, product);
     text
+}
+
+fn push_plugin_options_and_specs(text: &mut String, layer: &Layer, product: &str) {
+    let (async_opts, sync_opts, async_base, sync_base) = match layer.product {
+        Product::Collie => (
+            "AsyncSdkHandlerOptions",
+            "SdkHandlerOptions",
+            "TypedDict, total=False",
+            "TypedDict, total=False",
+        ),
+        Product::Foxhound => (
+            "FoxhoundAsyncSdkHandlerOptions",
+            "FoxhoundSdkHandlerOptions",
+            "AsyncSdkHandlerOptions, total=False",
+            "SdkHandlerOptions, total=False",
+        ),
+    };
+    let _ = write!(
+        text,
+        "\n\nclass {async_opts}({async_base}):\n    \"\"\"Generated `connect()` keyword options for {product}'s async SDK handlers (ADR 0104).\"\"\"\n\n"
+    );
+    for kind in &layer.plugin_kinds {
+        if kind.methods.len() == 1 {
+            let stem = pascal(&kind.name);
+            let _ = writeln!(
+                text,
+                "    {}: Mapping[str, Async{stem}Handler] | None",
+                kind.option_snake()
+            );
+        }
+    }
+    let _ = write!(
+        text,
+        "\n\nclass {sync_opts}({sync_base}):\n    \"\"\"Generated `connect()` keyword options for {product}'s sync SDK handlers (ADR 0104).\"\"\"\n\n"
+    );
+    for kind in &layer.plugin_kinds {
+        if kind.methods.len() == 1 {
+            let stem = pascal(&kind.name);
+            let _ = writeln!(
+                text,
+                "    {}: Mapping[str, {stem}Handler] | None",
+                kind.option_snake()
+            );
+        }
+    }
+    let specs_name = match layer.product {
+        Product::Collie => "SDK_HANDLER_SPECS",
+        Product::Foxhound => "FOXHOUND_SDK_HANDLER_SPECS",
+    };
+    let _ = write!(
+        text,
+        "\n\n{specs_name}: Final[tuple[SdkHandlerSpec, ...]] = (\n"
+    );
+    for kind in &layer.plugin_kinds {
+        if let [method] = kind.methods.as_slice() {
+            let wire_method = format!("{}.{}", kind.name, method.name);
+            let none_means_delivered = if kind.name == "notification" {
+                "True"
+            } else {
+                "False"
+            };
+            let _ = writeln!(
+                text,
+                "    SdkHandlerSpec(\n        option={:?},\n        kind={:?},\n        method={:?},\n        wire_method={wire_method:?},\n        params_type={},\n        result_type={},\n        handler_failed_code={:?},\n        unavailable_code={:?},\n        none_means_delivered={none_means_delivered},\n    ),",
+                kind.option_snake(),
+                kind.name,
+                snake(&method.name),
+                method.params.0,
+                method.result.0,
+                kind.handler_failed_code(),
+                kind.unavailable_code(),
+            );
+        }
+    }
+    text.push_str(")\n");
 }

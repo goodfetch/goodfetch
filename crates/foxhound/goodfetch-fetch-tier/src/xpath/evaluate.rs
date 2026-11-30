@@ -5,7 +5,8 @@
 //! HTML element likewise, and `xmlns` attributes are on no axis. Strings
 //! are measured in characters.
 
-use super::syntax::{Arithmetic, Axis, Comparison, Expr, Function, NodeTest, Path, Start, Step};
+use super::syntax::{Expr, Function, Path, Start, Step};
+use super::tokens::{Arithmetic, Axis, Comparison, NodeTest};
 use super::tree::{HTML, Kind, Tree, XML, XMLNS};
 
 /// `XPath`'s white space.

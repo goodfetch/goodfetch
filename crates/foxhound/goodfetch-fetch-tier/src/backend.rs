@@ -825,8 +825,8 @@ impl Transport for FetchBackendTransport {
                     .headers
                     .iter()
                     .map(|(name, value)| NetFetchHeader {
-                        name: name.clone(),
-                        value: value.clone(),
+                        name: name.to_owned(),
+                        value: value.to_owned(),
                     })
                     .collect(),
                 body: hop
@@ -869,7 +869,7 @@ impl Transport for FetchBackendTransport {
         })
     }
 
-    fn presents(&self, url: &url::Url) -> Vec<(String, String)> {
+    fn presents(&self, url: &url::Url) -> crate::headers::Headers {
         self.fallback.presents(url)
     }
 

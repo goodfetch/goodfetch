@@ -284,7 +284,8 @@ fn sessions_of_one_run_share_a_browser_process_up_to_its_contexts_and_never_anot
 
 /// A Session's browser recycled after its pages, or past its memory cap,
 /// opens no new page: the Session's next one opens in its replacement,
-/// which sends the cookie and finds the `localStorage` the Session kept,
+/// which sends the cookie and finds the `localStorage` and `IndexedDB` the
+/// Session kept without sending any request to the site during the move,
 /// while the page it left behind stays open there until the Session
 /// closes, when the recycled browser closes too.
 /// Covers: story:3-62, setting:governor.browser.recycle_pages, setting:governor.browser.memory_cap, operation:session.new_page, operation:session.close
@@ -312,20 +313,52 @@ fn a_recycled_browser_hands_its_session_over_with_its_cookies_and_storage(#[case
 
     let first = page_in(&mut engine, 3, &session);
     let stored = store(&mut engine, 4, &proving_ground, &first, "first");
+    let first_idb = engine.ask(
+        5,
+        "page.evaluate",
+        &json!({
+            "page_id": first.page_id,
+            "function": "async () => await window.indexedDbFound",
+        }),
+    )["result"]["value"]
+        .clone();
     if memory_cap {
         engine.wait_for_browser_sample("sample-recycled");
     }
-    let second = page_in(&mut engine, 5, &session);
-    let carried = store(&mut engine, 6, &proving_ground, &second, "second");
+    let before_move = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|request| request.host == "scope.test" && request.target != "/favicon.ico")
+        .count();
+    let second = page_in(&mut engine, 6, &session);
+    let after_move = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|request| request.host == "scope.test" && request.target != "/favicon.ico")
+        .count();
+    let carried = store(&mut engine, 7, &proving_ground, &second, "second");
+    let second_idb = engine.ask(
+        8,
+        "page.evaluate",
+        &json!({
+            "page_id": second.page_id,
+            "function": "async () => await window.indexedDbFound",
+        }),
+    )["result"]["value"]
+        .clone();
     let while_left_open = browsers_once(&env, 2);
-    let closed = engine.ask(7, "session.close", &json!({ "session_id": session }));
+    let closed = engine.ask(9, "session.close", &json!({ "session_id": session }));
     let once_closed = browsers_once(&env, 0);
-    let _ = engine.ask(8, "run.finish", &json!({ "run_id": "recycled" }));
+    let _ = engine.ask(10, "run.finish", &json!({ "run_id": "recycled" }));
     let _ = engine.finish();
 
     assert_eq!(
         (
             (stored, carried),
+            (first_idb, second_idb),
+            after_move - before_move,
             storage_requests(&proving_ground, "/storage?"),
             storage_requests(&proving_ground, "/storage/found")
                 .into_iter()
@@ -335,6 +368,8 @@ fn a_recycled_browser_hands_its_session_over_with_its_cookies_and_storage(#[case
         ),
         (
             (json!(200), json!(200)),
+            (json!("none"), json!("first")),
+            0,
             vec![
                 ("/storage?mark=first".to_owned(), json!([])),
                 (
@@ -348,6 +383,226 @@ fn a_recycled_browser_hands_its_session_over_with_its_cookies_and_storage(#[case
             ],
             (2, &json!({}), 0),
         )
+    );
+}
+
+const SEED_RICH_IDB: &str = r#"async () => {
+    await window.indexedDbFound;
+    sessionStorage.setItem("stay", "behind");
+    const openDb = (name, version, onUpgrade) => new Promise((resolve, reject) => {
+        const req = indexedDB.open(name, version);
+        req.onupgradeneeded = () => onUpgrade(req.result);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+    const emptyDb = await openDb("empty_v3", 3, () => {});
+    emptyDb.close();
+
+    const db = await openDb("rich_db", 2, (conn) => {
+        const articles = conn.createObjectStore("articles", { keyPath: "id" });
+        articles.createIndex("by_slug", "slug", { unique: true });
+        articles.createIndex("by_tag", "tags", { multiEntry: true });
+        const pairs = conn.createObjectStore("pairs", { keyPath: ["ns", "k"] });
+        pairs.createIndex("by_pair", ["kind", "rank"], { unique: false });
+        conn.createObjectStore("auto_seq", { autoIncrement: true });
+        conn.createObjectStore("typed_kv");
+    });
+    await new Promise((resolve, reject) => {
+        const tx = db.transaction(["articles", "pairs", "auto_seq", "typed_kv"], "readwrite");
+        tx.objectStore("articles").put({ id: "a1", slug: "hello", tags: ["rust", "idb"] });
+        tx.objectStore("pairs").put({ ns: "s", k: "x", kind: "p", rank: 7 });
+        tx.objectStore("auto_seq").put("first", 1);
+        tx.objectStore("auto_seq").put("fifth", 5);
+        tx.objectStore("typed_kv").put({
+            when: new Date(1700000000000),
+            pattern: /good\d+/gi,
+            bytes: new Uint8Array([1, 2, 255]),
+            ints: new Int32Array([-7, 42]),
+            raw: new Uint8Array([9, 8]).buffer,
+            map: new Map([["m", 3]]),
+            set: new Set(["s1", "s2"]),
+            big: 9007199254740993n,
+            blob: new Blob(["hello-blob"], { type: "text/plain" }),
+            undef: undefined,
+            nanVal: NaN,
+            infVal: Infinity,
+            negZero: -0,
+            escaped: { "$gfIdbType": "user-data", nested: 1 },
+        }, new Date(1700000001000));
+        tx.objectStore("typed_kv").put(undefined, new Uint8Array([4, 5]));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    return true;
+}"#;
+
+const VERIFY_RICH_IDB: &str = r#"async () => {
+    const storagePrev = await window.indexedDbFound;
+    const sessionLeftBehind = sessionStorage.getItem("stay") === null;
+    const dbs = (await indexedDB.databases()).map((d) => [d.name, d.version]).sort();
+    const openExisting = (name) => new Promise((resolve, reject) => {
+        const req = indexedDB.open(name);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+    const db = await openExisting("rich_db");
+    const tx = db.transaction(["articles", "pairs", "auto_seq", "typed_kv"], "readwrite");
+    const articles = tx.objectStore("articles");
+    const bySlug = articles.index("by_slug");
+    const byTag = articles.index("by_tag");
+    const pairs = tx.objectStore("pairs");
+    const byPair = pairs.index("by_pair");
+    const autoSeq = tx.objectStore("auto_seq");
+    const typedKv = tx.objectStore("typed_kv");
+    const schema = {
+        articlesKeyPath: articles.keyPath,
+        slugUnique: bySlug.unique,
+        tagMultiEntry: byTag.multiEntry,
+        pairsKeyPath: pairs.keyPath,
+        autoInc: autoSeq.autoIncrement,
+    };
+    const reqVal = (r) => new Promise((res, rej) => {
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+    });
+    const [slugRec, tagRec, pairRec, nextAutoKey, rich, undefRec, undefKey] = await Promise.all([
+        reqVal(bySlug.get("hello")),
+        reqVal(byTag.get("idb")),
+        reqVal(byPair.get(["p", 7])),
+        reqVal(autoSeq.add("sixth")),
+        reqVal(typedKv.get(new Date(1700000001000))),
+        reqVal(typedKv.get(new Uint8Array([4, 5]))),
+        reqVal(typedKv.getKey(new Uint8Array([4, 5]))),
+    ]);
+    db.close();
+    const blobText = rich.blob instanceof Blob ? await rich.blob.text() : null;
+    return {
+        storagePrev,
+        sessionLeftBehind,
+        dbs,
+        schema,
+        slugId: slugRec?.id,
+        tagId: tagRec?.id,
+        pairKey: pairRec?.k,
+        nextAutoKey,
+        dateMs: rich.when instanceof Date ? rich.when.getTime() : null,
+        regexp: rich.pattern instanceof RegExp ? [rich.pattern.source, rich.pattern.flags] : null,
+        bytes: rich.bytes instanceof Uint8Array ? Array.from(rich.bytes) : null,
+        ints: rich.ints instanceof Int32Array ? Array.from(rich.ints) : null,
+        raw: rich.raw instanceof ArrayBuffer ? Array.from(new Uint8Array(rich.raw)) : null,
+        mapVal: rich.map instanceof Map ? rich.map.get("m") : null,
+        setHas: rich.set instanceof Set ? [rich.set.has("s1"), rich.set.has("s2")] : null,
+        big: typeof rich.big === "bigint" ? rich.big.toString() : null,
+        blobText,
+        blobType: rich.blob instanceof Blob ? rich.blob.type : null,
+        hasUndefProp: Object.prototype.hasOwnProperty.call(rich, "undef") && rich.undef === undefined,
+        nanOk: Number.isNaN(rich.nanVal),
+        infOk: rich.infVal === Infinity,
+        negZeroOk: Object.is(rich.negZero, -0),
+        escaped: rich.escaped,
+        undefRecOk: undefKey !== undefined && undefRec === undefined,
+    };
+}"#;
+
+/// Across a recycle, a Session carries full `IndexedDB` structure and
+/// structured-clone value types (multiple databases, versions, keyPath,
+/// autoIncrement, unique and multiEntry indexes, binary/Date/RegExp/Map/Set/
+/// BigInt/Blob/undefined values) without any request reaching the site during
+/// the move, while leaving `sessionStorage` behind.
+/// Covers: story:3-62, setting:governor.browser.recycle_pages, operation:session.new_page
+#[cfg(unix)]
+#[test]
+fn a_recycled_browser_carries_indexed_db_schemas_and_types_while_leaving_session_storage_behind() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "idb-rich",
+        &pool(json!({ "recycle_pages": 1 })),
+        |_| {},
+    );
+    let session = new_session(&mut engine, 2, "idb-rich");
+
+    let first = page_in(&mut engine, 3, &session);
+    let first_status = store(&mut engine, 4, &proving_ground, &first, "seed");
+    let seed_written = engine.ask(
+        5,
+        "page.evaluate",
+        &json!({ "page_id": first.page_id, "function": SEED_RICH_IDB }),
+    );
+    let before_move = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|request| request.host == "scope.test" && request.target != "/favicon.ico")
+        .count();
+    let second = page_in(&mut engine, 6, &session);
+    let after_move = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|request| request.host == "scope.test" && request.target != "/favicon.ico")
+        .count();
+    let second_status = store(&mut engine, 7, &proving_ground, &second, "after");
+    let verified = engine.ask(
+        8,
+        "page.evaluate",
+        &json!({ "page_id": second.page_id, "function": VERIFY_RICH_IDB }),
+    );
+    let _ = engine.ask(9, "run.finish", &json!({ "run_id": "idb-rich" }));
+    let _ = engine.finish();
+
+    assert_eq!(
+        (
+            first_status,
+            &seed_written["result"]["value"],
+            after_move - before_move,
+            second_status,
+            &verified["result"]["value"],
+        ),
+        (
+            json!(200),
+            &json!(true),
+            0,
+            json!(200),
+            &json!({
+                "storagePrev": "seed",
+                "sessionLeftBehind": true,
+                "dbs": [["empty_v3", 3], ["rich_db", 2], ["storage", 1]],
+                "schema": {
+                    "articlesKeyPath": "id",
+                    "slugUnique": true,
+                    "tagMultiEntry": true,
+                    "pairsKeyPath": ["ns", "k"],
+                    "autoInc": true,
+                },
+                "slugId": "a1",
+                "tagId": "a1",
+                "pairKey": "x",
+                "nextAutoKey": 6,
+                "dateMs": 1_700_000_000_000_i64,
+                "regexp": ["good\\d+", "gi"],
+                "bytes": [1, 2, 255],
+                "ints": [-7, 42],
+                "raw": [9, 8],
+                "mapVal": 3,
+                "setHas": [true, true],
+                "big": "9007199254740993",
+                "blobText": "hello-blob",
+                "blobType": "text/plain",
+                "hasUndefProp": true,
+                "nanOk": true,
+                "infOk": true,
+                "negZeroOk": true,
+                "escaped": { "$gfIdbType": "user-data", "nested": 1 },
+                "undefRecOk": true,
+            }),
+        ),
+        "seed={seed_written} verified={verified}"
     );
 }
 

@@ -71,16 +71,17 @@ impl ConsentAcceptedItems {
 }
 
 impl Carried {
-    /// Builds [`Carried`] from cookies and `localStorage` captured from a live
-    /// browser context.
+    /// Builds [`Carried`] from cookies, `localStorage`, and `IndexedDB`
+    /// captured from a live browser context.
     pub(super) fn from_captured(
         cookies: Vec<network::CookieParam>,
         storage: Vec<(String, Vec<(String, String)>)>,
+        indexed_db: Vec<(String, Value)>,
     ) -> Self {
         Self {
             cookies,
             storage,
-            indexed_db: Vec::new(),
+            indexed_db,
             opfs: Vec::new(),
             virtual_authenticators: None,
         }
@@ -500,6 +501,7 @@ mod tests {
                 "https://consent.test".to_owned(),
                 vec![("auth_token".to_owned(), "keep_me".to_owned())],
             )],
+            Vec::new(),
         );
         let mut after = Carried::from_captured(
             vec![
@@ -513,6 +515,7 @@ mod tests {
                     ("consent_pref".to_owned(), "accepted".to_owned()),
                 ],
             )],
+            Vec::new(),
         );
 
         let diff = Carried::diff_consent_items(&before, &after);

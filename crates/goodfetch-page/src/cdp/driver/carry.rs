@@ -1,15 +1,16 @@
 //! What a Session carries from a browser being recycled to the one that
 //! replaces it (ADR 0040: a Session is not its browser): the cookies of its
-//! browser context and the `localStorage` of every origin its pages'
-//! documents came from. Each origin's storage is read, and written again,
-//! in a page of the Session's context that commits an empty document of
-//! that origin, answered by the engine itself through `Fetch`, so no request
-//! reaches the site; the script runs in the guard's isolated world, never
-//! through `Runtime.enable` (ADR 0019), and the page closes once done.
+//! browser context and the `localStorage` and `IndexedDB` databases of every
+//! origin its pages' documents came from (`sessionStorage` and caches stay
+//! behind). Each origin's storage is read, and written again, in a page of
+//! the Session's context that commits an empty document of that origin,
+//! answered by the engine itself through `Fetch`, so no request reaches the
+//! site; the script runs in the guard's isolated world, never through
+//! `Runtime.enable` (ADR 0019), and the page closes once done.
 //!
-//! Size: one concern — all CDP cookie and Web Storage access on a Session
-//! browser context and its pages (carry-over capture/restore plus the
-//! SDK-only cookie and `localStorage`/`sessionStorage` operations of ADR
+//! Size: one concern — all CDP cookie, Web Storage, and `IndexedDB` access on
+//! a Session browser context and its pages (carry-over capture/restore plus
+//! the SDK-only cookie and `localStorage`/`sessionStorage` operations of ADR
 //! 0092).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +24,7 @@ use goodfetch_cdp::generated::{browser, fetch, network, page, storage, target, w
 use goodfetch_cdp::{Failure, SessionId as TargetSession};
 use goodfetch_cdp::{RawEvent, Subscription};
 use goodfetch_engine::CallError;
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::storage::{Cookie, CookieSameSite, NewCookie};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -148,8 +150,172 @@ impl Origins {
     }
 }
 
-/// The function that answers an origin's `localStorage` as its entries.
-const READ_STORAGE: &str = "() => Object.entries(localStorage)";
+/// The function that answers an origin's `localStorage` entries and
+/// `IndexedDB` databases (schema, indexes, and records with structured-clone
+/// types preserved) in one isolated-world call.
+const READ_ORIGIN_STORAGE: &str = r#"async () => {
+  const localStorageItems = Object.entries(localStorage);
+  if (typeof indexedDB === "undefined" || typeof indexedDB.databases !== "function") {
+    throw new Error("indexedDB.databases is unavailable");
+  }
+  const TAG = "$gfIdbType";
+  const toBase64 = (bytes) => {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      out += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(out);
+  };
+  const encodeValue = async (v) => {
+    if (v === undefined) return { [TAG]: "undefined" };
+    if (v === null || typeof v === "boolean" || typeof v === "string") return v;
+    if (typeof v === "number") {
+      if (Number.isNaN(v)) return { [TAG]: "number", v: "NaN" };
+      if (v === Infinity) return { [TAG]: "number", v: "Infinity" };
+      if (v === -Infinity) return { [TAG]: "number", v: "-Infinity" };
+      if (Object.is(v, -0)) return { [TAG]: "number", v: "-0" };
+      return v;
+    }
+    if (typeof v === "bigint") return { [TAG]: "bigint", v: v.toString() };
+    if (v instanceof Date) {
+      const t = v.getTime();
+      return { [TAG]: "date", v: Number.isNaN(t) ? "NaN" : t };
+    }
+    if (v instanceof RegExp) return { [TAG]: "regexp", source: v.source, flags: v.flags };
+    if (v instanceof ArrayBuffer) return { [TAG]: "arraybuffer", v: toBase64(new Uint8Array(v)) };
+    if (ArrayBuffer.isView(v)) {
+      return {
+        [TAG]: "view",
+        ctor: v.constructor.name,
+        v: toBase64(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)),
+      };
+    }
+    if (typeof File !== "undefined" && v instanceof File) {
+      const buf = await v.arrayBuffer();
+      return {
+        [TAG]: "file",
+        name: v.name,
+        type: v.type,
+        lastModified: v.lastModified,
+        v: toBase64(new Uint8Array(buf)),
+      };
+    }
+    if (typeof Blob !== "undefined" && v instanceof Blob) {
+      const buf = await v.arrayBuffer();
+      return { [TAG]: "blob", type: v.type, v: toBase64(new Uint8Array(buf)) };
+    }
+    if (v instanceof Map) {
+      const entries = [];
+      for (const [k, val] of v.entries()) entries.push([await encodeValue(k), await encodeValue(val)]);
+      return { [TAG]: "map", v: entries };
+    }
+    if (v instanceof Set) {
+      const items = [];
+      for (const item of v.values()) items.push(await encodeValue(item));
+      return { [TAG]: "set", v: items };
+    }
+    if (Array.isArray(v)) {
+      const arr = [];
+      for (let i = 0; i < v.length; i++) arr.push(await encodeValue(v[i]));
+      return arr;
+    }
+    if (typeof v === "object") {
+      const keys = Object.keys(v);
+      if (Object.prototype.hasOwnProperty.call(v, TAG)) {
+        const entries = [];
+        for (const k of keys) entries.push([k, await encodeValue(v[k])]);
+        return { [TAG]: "object", v: entries };
+      }
+      const obj = {};
+      for (const k of keys) obj[k] = await encodeValue(v[k]);
+      return obj;
+    }
+    return v;
+  };
+
+  const infos = await indexedDB.databases();
+  const databases = [];
+  for (const info of infos) {
+    if (!info || !info.name) continue;
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open(info.name);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("failed to open IndexedDB database " + info.name));
+      req.onblocked = () => reject(new Error("blocked opening IndexedDB database " + info.name));
+    });
+    const rawStores = [];
+    const dbName = db.name;
+    const dbVersion = db.version;
+    try {
+      const storeNames = Array.from(db.objectStoreNames);
+      if (storeNames.length > 0) {
+        await new Promise((resolve, reject) => {
+          try {
+            const tx = db.transaction(storeNames, "readonly");
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error || new Error("IndexedDB read transaction failed"));
+            tx.onabort = () => reject(tx.error || new Error("IndexedDB read transaction aborted"));
+            for (const storeName of storeNames) {
+              const os = tx.objectStore(storeName);
+              const indexes = [];
+              for (const idxName of Array.from(os.indexNames)) {
+                const idx = os.index(idxName);
+                indexes.push({
+                  name: idx.name,
+                  keyPath: idx.keyPath,
+                  unique: !!idx.unique,
+                  multiEntry: !!idx.multiEntry,
+                });
+              }
+              const records = [];
+              rawStores.push({
+                name: os.name,
+                keyPath: os.keyPath,
+                autoIncrement: !!os.autoIncrement,
+                indexes,
+                records,
+              });
+              const cursorReq = os.openCursor();
+              cursorReq.onsuccess = () => {
+                try {
+                  const cursor = cursorReq.result;
+                  if (!cursor) return;
+                  records.push({ hasKey: os.keyPath === null, key: cursor.key, value: cursor.value });
+                  cursor.continue();
+                } catch (err) {
+                  reject(err);
+                }
+              };
+              cursorReq.onerror = () => reject(cursorReq.error || new Error("IndexedDB cursor failed"));
+            }
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    } finally {
+      db.close();
+    }
+    const stores = [];
+    for (const s of rawStores) {
+      const encodedRecords = [];
+      for (const rec of s.records) {
+        const out = { value: await encodeValue(rec.value) };
+        if (rec.hasKey) out.key = await encodeValue(rec.key);
+        encodedRecords.push(out);
+      }
+      stores.push({
+        name: s.name,
+        autoIncrement: s.autoIncrement,
+        keyPath: s.keyPath,
+        indexes: s.indexes,
+        records: encodedRecords,
+      });
+    }
+    databases.push({ name: dbName, version: dbVersion, stores });
+  }
+  return { localStorage: localStorageItems, indexedDB: databases };
+}"#;
 
 /// The function that answers the current document's origin and its
 /// `localStorage` entries, or `null` when the document has no web origin or
@@ -160,9 +326,111 @@ const READ_PAGE_STORAGE: &str = "() => { try { const o = location.origin; if (!o
 /// `localStorage`.
 const WRITE_STORAGE: &str = "(items) => { for (const [key, value] of items) localStorage.setItem(key, value); return true; }";
 
-/// The function that restores Playwright 1.64 `indexedDB` databases in an
-/// origin's isolated world.
-const WRITE_INDEXED_DB: &str = "async (dbs) => { if (!Array.isArray(dbs)) return true; for (const db of dbs) { await new Promise((resolve) => { const req = indexedDB.open(db.name, db.version || 1); req.onupgradeneeded = () => { const conn = req.result; for (const store of db.stores || []) { if (!conn.objectStoreNames.contains(store.name)) { const opts = {}; if (store.keyPath !== undefined && store.keyPath !== null) opts.keyPath = store.keyPath; if (store.autoIncrement) opts.autoIncrement = true; const os = conn.createObjectStore(store.name, opts); for (const idx of store.indexes || []) { os.createIndex(idx.name, idx.keyPath, { unique: !!idx.unique, multiEntry: !!idx.multiEntry }); } } } }; req.onsuccess = () => { const conn = req.result; const names = (db.stores || []).map((s) => s.name).filter((n) => conn.objectStoreNames.contains(n)); if (!names.length) { conn.close(); resolve(true); return; } const tx = conn.transaction(names, 'readwrite'); for (const store of db.stores || []) { if (!conn.objectStoreNames.contains(store.name)) continue; const os = tx.objectStore(store.name); for (const rec of store.records || []) { if (rec.key !== undefined && os.keyPath === null) os.put(rec.value, rec.key); else os.put(rec.value); } } tx.oncomplete = () => { conn.close(); resolve(true); }; tx.onerror = () => { conn.close(); resolve(false); }; }; req.onerror = () => resolve(false); }); } return true; }";
+/// The function that restores `IndexedDB` databases (both captured carry-over
+/// records with structured-clone type tags and plain Playwright 1.64
+/// `storageState` records) in an origin's isolated world.
+const WRITE_INDEXED_DB: &str = r#"async (dbs) => {
+  if (!Array.isArray(dbs)) return true;
+  const TAG = "$gfIdbType";
+  const VIEWS = {
+    Int8Array, Uint8Array, Uint8ClampedArray,
+    Int16Array, Uint16Array, Int32Array, Uint32Array,
+    Float32Array, Float64Array, BigInt64Array, BigUint64Array,
+    DataView,
+  };
+  if (typeof Float16Array !== "undefined") VIEWS.Float16Array = Float16Array;
+  const fromBase64 = (b64) => {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  };
+  const decodeValue = (v) => {
+    if (v === null || typeof v !== "object") return v;
+    if (Array.isArray(v)) return v.map(decodeValue);
+    if (Object.prototype.hasOwnProperty.call(v, TAG)) {
+      switch (v[TAG]) {
+        case "undefined": return undefined;
+        case "number":
+          if (v.v === "NaN") return NaN;
+          if (v.v === "Infinity") return Infinity;
+          if (v.v === "-Infinity") return -Infinity;
+          return -0;
+        case "bigint": return BigInt(v.v);
+        case "date": return new Date(v.v === "NaN" ? NaN : v.v);
+        case "regexp": return new RegExp(v.source, v.flags);
+        case "arraybuffer": return fromBase64(v.v).buffer;
+        case "view": {
+          const bytes = fromBase64(v.v);
+          if (v.ctor === "Uint8Array") return bytes;
+          const Ctor = VIEWS[v.ctor];
+          if (!Ctor) throw new Error("unsupported IndexedDB view type: " + v.ctor);
+          return new Ctor(bytes.buffer);
+        }
+        case "file": return new File([fromBase64(v.v)], v.name, { type: v.type, lastModified: v.lastModified });
+        case "blob": return new Blob([fromBase64(v.v)], { type: v.type });
+        case "map": return new Map(v.v.map(([k, val]) => [decodeValue(k), decodeValue(val)]));
+        case "set": return new Set(v.v.map(decodeValue));
+        case "object": {
+          const out = {};
+          for (const [k, val] of v.v) out[k] = decodeValue(val);
+          return out;
+        }
+      }
+    }
+    const obj = {};
+    for (const k of Object.keys(v)) obj[k] = decodeValue(v[k]);
+    return obj;
+  };
+  for (const db of dbs) {
+    await new Promise((resolve, reject) => {
+      const req = indexedDB.open(db.name, db.version || 1);
+      req.onupgradeneeded = () => {
+        const conn = req.result;
+        for (const store of db.stores || []) {
+          if (!conn.objectStoreNames.contains(store.name)) {
+            const opts = {};
+            if (store.keyPath !== undefined && store.keyPath !== null) opts.keyPath = store.keyPath;
+            if (store.autoIncrement) opts.autoIncrement = true;
+            const os = conn.createObjectStore(store.name, opts);
+            for (const idx of store.indexes || []) {
+              os.createIndex(idx.name, idx.keyPath, { unique: !!idx.unique, multiEntry: !!idx.multiEntry });
+            }
+          }
+        }
+      };
+      req.onblocked = () => reject(new Error("blocked opening IndexedDB database " + db.name));
+      req.onerror = () => reject(req.error || new Error("failed to open IndexedDB database " + db.name));
+      req.onsuccess = () => {
+        const conn = req.result;
+        try {
+          const names = (db.stores || []).map((s) => s.name).filter((n) => conn.objectStoreNames.contains(n));
+          if (!names.length) { conn.close(); resolve(true); return; }
+          const tx = conn.transaction(names, "readwrite");
+          for (const store of db.stores || []) {
+            if (!conn.objectStoreNames.contains(store.name)) continue;
+            const os = tx.objectStore(store.name);
+            for (const rec of store.records || []) {
+              const val = decodeValue(rec.value);
+              if (os.keyPath === null && Object.prototype.hasOwnProperty.call(rec, "key") && rec.key !== undefined) {
+                os.put(val, decodeValue(rec.key));
+              } else {
+                os.put(val);
+              }
+            }
+          }
+          tx.oncomplete = () => { conn.close(); resolve(true); };
+          tx.onerror = () => { const err = tx.error; conn.close(); reject(err || new Error("IndexedDB write transaction failed")); };
+          tx.onabort = () => { const err = tx.error; conn.close(); reject(err || new Error("IndexedDB write transaction aborted")); };
+        } catch (err) {
+          conn.close();
+          reject(err);
+        }
+      };
+    });
+  }
+  return true;
+}"#;
 
 /// The function that restores Playwright 1.64 `opfs` files in an origin's
 /// isolated world.
@@ -204,9 +472,20 @@ pub(crate) enum CookieOp<'a> {
     },
 }
 
+/// What [`READ_ORIGIN_STORAGE`] answers for one origin.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapturedOriginStorage {
+    #[serde(default)]
+    local_storage: Vec<(String, String)>,
+    #[serde(default, rename = "indexedDB")]
+    indexed_db: Vec<Value>,
+}
+
 impl<B: Connect> SessionDriver<B> {
-    /// The Session's cookies and the `localStorage` of each of `origins`,
-    /// as its browser context holds them now; nothing when it has none.
+    /// The Session's cookies and the `localStorage` and `IndexedDB` databases
+    /// of each of `origins`, as its browser context holds them now; nothing
+    /// when it has none.
     pub(crate) async fn capture(&self, origins: &Origins) -> Result<Carried, CallError> {
         let Some(context) = self.context.get() else {
             return Ok(Carried::default());
@@ -230,14 +509,45 @@ impl<B: Connect> SessionDriver<B> {
         // on the one connection: its watchers have those events to read.
         origins.caught_up().await;
         let mut stored = Vec::new();
+        let mut indexed_db = Vec::new();
         for origin in origins.list() {
-            let read = on_origin(&browser, context, &origin, READ_STORAGE, Value::Null).await?;
-            let items: Vec<(String, String)> = serde_json::from_value(read).unwrap_or_default();
-            if !items.is_empty() {
-                stored.push((origin, items));
+            let read = match on_origin(
+                &browser,
+                context,
+                &origin,
+                &[(READ_ORIGIN_STORAGE, Value::Null)],
+            )
+            .await
+            {
+                Ok(Some(mut values)) => values.pop().unwrap_or(Value::Null),
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        %origin,
+                        %error,
+                        "a Session's storage of this origin is not carried over"
+                    );
+                    return Err(error);
+                }
+            };
+            if read.is_null() {
+                continue;
+            }
+            let captured: CapturedOriginStorage =
+                serde_json::from_value(read).map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        format!("a Session's storage of {origin} had an unexpected shape: {error}"),
+                    )
+                })?;
+            if !captured.local_storage.is_empty() {
+                stored.push((origin.clone(), captured.local_storage));
+            }
+            if !captured.indexed_db.is_empty() {
+                indexed_db.push((origin, Value::Array(captured.indexed_db)));
             }
         }
-        Ok(Carried::from_captured(cookies, stored))
+        Ok(Carried::from_captured(cookies, stored, indexed_db))
     }
 
     /// Puts `carried` into the Session's browser context, made first when
@@ -258,14 +568,30 @@ impl<B: Connect> SessionDriver<B> {
                 )
                 .await?;
         }
+        // Group all writes for one origin onto a single committed empty
+        // document so restoring localStorage + IndexedDB opens one target per
+        // origin rather than one per storage layer.
+        let mut by_origin: BTreeMap<&str, Vec<(&str, Value)>> = BTreeMap::new();
         for (origin, items) in carried.storage() {
-            on_origin(&browser, &context, origin, WRITE_STORAGE, json!(items)).await?;
+            by_origin
+                .entry(origin.as_str())
+                .or_default()
+                .push((WRITE_STORAGE, json!(items)));
         }
         for (origin, dbs) in carried.indexed_db() {
-            on_origin(&browser, &context, origin, WRITE_INDEXED_DB, dbs.clone()).await?;
+            by_origin
+                .entry(origin.as_str())
+                .or_default()
+                .push((WRITE_INDEXED_DB, dbs.clone()));
         }
         for (origin, files) in carried.opfs() {
-            on_origin(&browser, &context, origin, WRITE_OPFS, files.clone()).await?;
+            by_origin
+                .entry(origin.as_str())
+                .or_default()
+                .push((WRITE_OPFS, files.clone()));
+        }
+        for (origin, calls) in by_origin {
+            on_origin(&browser, &context, origin, &calls).await?;
         }
         if let Some(authenticators) = carried.virtual_authenticators() {
             restore_virtual_authenticators(&browser, &context, authenticators, &call).await?;
@@ -534,6 +860,7 @@ impl PageDriver {
                 .iter()
                 .map(|(origin, items)| (origin.clone(), items.clone()))
                 .collect(),
+            Vec::new(),
         ))
     }
 
@@ -580,16 +907,16 @@ impl PageDriver {
     }
 }
 
-/// Calls `function` with `argument` in the guard's world of a page of
-/// `context` that holds an empty document of `origin`, and answers its
-/// value; the page closes whatever happens.
+/// Calls each `(function, argument)` pair in order in the guard's world of a
+/// single page of `context` that holds an empty document of `origin`, and
+/// answers their return values (`None` when the browser refused or timed out
+/// committing the empty document); the page closes whatever happens.
 async fn on_origin(
     browser: &Browser,
     context: &browser::BrowserContextID,
     origin: &str,
-    function: &str,
-    argument: Value,
-) -> Result<Value, CallError> {
+    calls: &[(&str, Value)],
+) -> Result<Option<Vec<Value>>, CallError> {
     let call = browser.opening();
     let created = browser
         .send(
@@ -612,14 +939,7 @@ async fn on_origin(
             &call,
         )
         .await?;
-    let answered = run_on(
-        browser,
-        &created.target_id,
-        origin,
-        (function, argument),
-        &call,
-    )
-    .await;
+    let answered = run_on(browser, &created.target_id, origin, calls, &call).await;
     if let Err(failure) = browser
         .try_send(
             None,
@@ -634,15 +954,16 @@ async fn on_origin(
     answered
 }
 
-/// Attaches to the page `page_target`, commits an empty document of
-/// `origin` in it and calls the function there.
+/// Attaches to the page `page_target`, commits an empty document of `origin`
+/// in it, and runs each `(function, argument)` call in the guard's isolated
+/// world.
 async fn run_on(
     browser: &Browser,
     page_target: &target::TargetID,
     origin: &str,
-    (function, argument): (&str, Value),
+    calls: &[(&str, Value)],
     call: &Call,
-) -> Result<Value, CallError> {
+) -> Result<Option<Vec<Value>>, CallError> {
     let session = browser.attach_own(page_target, call).await?;
     let mut events = browser.connection.subscribe(Some(&session));
     browser
@@ -673,21 +994,36 @@ async fn run_on(
         Ok(Ok(true)) => {}
         Ok(Ok(false)) | Err(_) => {
             tracing::warn!(%origin, "a Session's storage of this origin is not carried over");
-            return Ok(Value::Null);
+            return Ok(None);
         }
         Ok(Err(error)) => return Err(error),
     }
     let world = browser
         .send(Some(&session), &isolated_world(page_target.clone()), call)
         .await?;
-    let called = browser
-        .send(
-            Some(&session),
-            &world::call(function, argument, world.execution_context_id),
-            call,
-        )
-        .await?;
-    Ok(called.result.value.unwrap_or(Value::Null))
+    let mut results = Vec::with_capacity(calls.len());
+    for (function, argument) in calls {
+        let called = browser
+            .send(
+                Some(&session),
+                &world::call(function, argument.clone(), world.execution_context_id),
+                call,
+            )
+            .await?;
+        if let Some(thrown) = called.exception_details {
+            let reason = thrown
+                .exception
+                .as_ref()
+                .and_then(|exception| exception.description.as_deref())
+                .unwrap_or(&thrown.text);
+            return Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("a Session's storage of {origin} could not be carried: {reason}"),
+            ));
+        }
+        results.push(called.result.value.unwrap_or(Value::Null));
+    }
+    Ok(Some(results))
 }
 
 /// Restores Playwright 1.64 `virtualAuthenticators` in `context` using CDP

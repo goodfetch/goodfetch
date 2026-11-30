@@ -154,8 +154,8 @@ fn every_family_harness_is_one_of_the_gates_own_files() {
         .unwrap()
         .canonicalize()
         .unwrap();
-    let testing = std::fs::read_to_string(root.join(crate::register::document::FILE)).unwrap();
-    let register = crate::floor_guard::register::read(&testing)
+    let testing = std::fs::read_to_string(root.join(crate::register::TESTING_FILE)).unwrap();
+    let register = crate::floor_guard::register::read_testing_sections(&testing)
         .unwrap()
         .unwrap();
     let packages = crate::metadata::packages(OsStr::new("cargo"), &root).unwrap();

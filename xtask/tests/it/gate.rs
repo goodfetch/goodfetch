@@ -542,6 +542,7 @@ const SHUFFLED: [&str; 4] = [
 #[case::ci_known_failures("ci/known-failures.toml", &[], false)]
 #[case::ci_proof("ci/proofs/msrv/Cargo.toml", &[], false)]
 #[case::ci_perf("ci/perf.sh", &["counts", "perf"], false)]
+#[case::ci_quality_register("ci/quality-register.toml", &["counts", "perf"], false)]
 #[case::ci_linux("ci/linux.sh", &["linux"], false)]
 #[case::ci_visual("ci/visual/run.sh", &["visual"], false)]
 #[case::ci_container(
@@ -731,8 +732,8 @@ const TREE_ONLY: [&str; 6] = [
 fn gated_with_a_register(expires: &str) -> (Workspace, tempfile::TempDir, PathBuf) {
     let (workspace, folder, records) = gated_repository(&[]);
     workspace.write(
-        "TESTING.md",
-        crate::register::CLEAN_TESTING
+        "ci/quality-register.toml",
+        crate::register::CLEAN_MANIFEST
             .replace("2027-01-30", expires)
             .as_bytes(),
     );
@@ -1984,7 +1985,10 @@ const ISSUE: &str = "/repos/goodfetch/goodfetch/issues/1601";
 #[test]
 fn lint_reruns_on_the_same_tree_once_a_quarantined_tests_issue_is_closed() {
     let (workspace, _folder, records) = gated_repository(&[]);
-    workspace.write("TESTING.md", crate::register::CLEAN_TESTING.as_bytes());
+    workspace.write(
+        "ci/quality-register.toml",
+        crate::register::CLEAN_MANIFEST.as_bytes(),
+    );
     workspace.write(
         "quarantine.toml",
         b"[[test]]\nrunner = \"nextest\"\nid = \"goodfetch-engine tests::flaky\"\nissue = 1601\ndate = 2026-11-13\n",
@@ -2018,7 +2022,10 @@ fn lint_reruns_on_the_same_tree_once_a_quarantined_tests_issue_is_closed() {
 #[test]
 fn a_run_that_reruns_lint_reads_no_quarantined_tests_issue() {
     let (workspace, _folder, records) = gated_repository(&[]);
-    workspace.write("TESTING.md", crate::register::CLEAN_TESTING.as_bytes());
+    workspace.write(
+        "ci/quality-register.toml",
+        crate::register::CLEAN_MANIFEST.as_bytes(),
+    );
     workspace.write(
         "quarantine.toml",
         b"[[test]]\nrunner = \"nextest\"\nid = \"goodfetch-engine tests::flaky\"\nissue = 1601\ndate = 2026-11-13\n",

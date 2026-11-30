@@ -11,26 +11,98 @@ use rstest::rstest;
 
 use crate::workspace::{Workspace, finding};
 
+const MANIFEST: &str = "ci/quality-register.toml";
+
+/// Formats one `[[row]]` TOML table for `xtask counts` integration tests.
+fn row_toml(
+    id: &str,
+    family: &str,
+    contract_toml: &str,
+    today_toml: &str,
+    tier: &str,
+    tolerance: &str,
+) -> String {
+    let path = id.split('.').next().unwrap_or("meta");
+    let fam = if family.contains(',') {
+        let parts: Vec<String> = family
+            .split(',')
+            .map(|f| format!("\"{}\"", f.trim()))
+            .collect();
+        format!("[{}]", parts.join(", "))
+    } else {
+        format!("\"{family}\"")
+    };
+    format!(
+        "[[row]]\nid = \"{id}\"\npath = \"{path}\"\nfamily = {fam}\nunit = \"units\"\nmetric = \"test metric\"\ntier = \"{tier}\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = {contract_toml}\ntoday = {today_toml}\ntolerance = {tolerance}\n\n"
+    )
+}
+
+/// Converts compact `(id, family, contract_max, today)` tuples into TOML rows.
+fn rows_toml(entries: &[(&str, &str, Option<&str>, &str)]) -> String {
+    let mut out = String::new();
+    for (id, family, max, today) in entries {
+        let contract = match max {
+            Some(cap) => format!("{{ max = {cap} }}"),
+            None => "{ text = \"no cap\" }".to_owned(),
+        };
+        let today_toml = if today.starts_with('{') {
+            (*today).to_owned()
+        } else if let Some(rest) = today.strip_prefix("not run yet ") {
+            format!("{{ not_run_yet = \"{}\" }}", rest.trim_matches(['(', ')']))
+        } else if today.starts_with("after ") {
+            format!("{{ not_run_yet = \"{today}\" }}")
+        } else {
+            format!("{{ value = {today} }}")
+        };
+        out.push_str(&row_toml(
+            id,
+            family,
+            &contract,
+            &today_toml,
+            "telemetry",
+            "0",
+        ));
+    }
+    out
+}
+
 /// The rows of the paths whose code does not exist yet, as the register holds
 /// them.
-const NOT_RUN_YET: &str = "\
-| `F5.messages_no_hook` | messages per stage with no Hook on it | 0 | not run yet (#1481) | B1 | must not grow | `just counts --path F5` | implementer done |
-| `F5.calls` | requests out per Hook called | 1 each | not run yet (#1481) | B1 | must not grow | `just counts --path F5` | implementer done |
-| `F5.builds` | chain builds per stage | 0 | not run yet (#1481) | B1 | must not grow | `just counts --path F5` | implementer done |
-| `F6.opens` | store opens per delivered batch | 0 | not run yet (#1121) | B1 | must not grow | `just counts --path F6` | implementer done |
-| `F6.transactions` | transactions per delivered batch | 1 | not run yet (#1121) | B1 | must not grow | `just counts --path F6` | implementer done |
-| `F6.writer_reads` | writer reads per delivered batch | 0 | not run yet (#1121) | B1 | must not grow | `just counts --path F6` | implementer done |
-| `C6.seals` | seals per fragment of a relayed viewer's frame | 1 | not run yet (#1646) | B2 | must not grow | `just counts --path C6` | implementer done |
-";
+fn not_run_yet_toml() -> String {
+    rows_toml(&[
+        (
+            "F5.messages_no_hook",
+            "B1",
+            Some("0"),
+            "not run yet (#1481)",
+        ),
+        ("F5.calls", "B1", Some("1"), "not run yet (#1481)"),
+        ("F5.builds", "B1", Some("0"), "not run yet (#1481)"),
+        ("F6.opens", "B1", Some("0"), "not run yet (#1121)"),
+        ("F6.transactions", "B1", Some("1"), "not run yet (#1121)"),
+        ("F6.writer_reads", "B1", Some("0"), "not run yet (#1121)"),
+        ("C6.seals", "B2", Some("1"), "not run yet (#1646)"),
+    ])
+}
 
 /// A register whose `F1.parses` holds `today` under a contract of 1.
 fn register(today: &str) -> String {
+    let today_toml = if today.starts_with("after ") {
+        format!("{{ not_run_yet = \"{today}\" }}")
+    } else {
+        format!("{{ value = {today} }}")
+    };
     format!(
-        "# Testing\n\n## Quality register\n\n### Measured, not yet enforced\n\n\
-         | Row | Metric, per unit | Contract | Today | Benchmark | Direction | Checked by | Runs at |\n\
-         |---|---|---|---|---|---|---|---|\n\
-         | `F1.parses` | HTML parses per page | ≤ 1 (0 streaming) | {today} | B1 | must not grow | `xtask counts` | implementer done |\n\
-         {NOT_RUN_YET}"
+        "version = 1\n\n{}{}",
+        row_toml(
+            "F1.parses",
+            "B1",
+            "{ max = 1 }",
+            &today_toml,
+            "telemetry",
+            "0"
+        ),
+        not_run_yet_toml()
     )
 }
 
@@ -55,7 +127,7 @@ fn benchmark(cells: &[(&str, u64)], blind: bool) -> String {
 
 fn workspace(today: &str, script: &str) -> (Workspace, String) {
     let workspace = Workspace::from_fixture("empty");
-    workspace.write("TESTING.md", register(today).as_bytes());
+    workspace.write(MANIFEST, register(today).as_bytes());
     workspace.write("benchmark.sh", script.as_bytes());
     let path = workspace.path().join("benchmark.sh");
     let executable = format!("B1={}", path.display());
@@ -84,17 +156,15 @@ fn a_figure_at_its_limit_passes_and_is_printed() {
     );
 }
 
-/// The register is found by its heading line, the part `xtask affected`
-/// reads it as: prose that quotes the heading earlier in the file is no
-/// register.
+/// `xtask counts` reads strictly from `ci/quality-register.toml`, unaffected
+/// by any headings or quotes in `TESTING.md`.
 #[test]
 fn the_register_is_found_by_its_heading_line_not_a_quote_of_it() {
     let (workspace, executable) = workspace("8", &benchmark(&[("default", 104)], false));
-    let quoted = register("8").replace(
-        "# Testing\n\n",
-        "# Testing\n\n## Commands\n\nA reader names `\"## Quality register\"`.\n\n",
+    workspace.write(
+        "TESTING.md",
+        b"# Testing\n\n## Commands\n\nA reader names `\"## Quality register\"`.\n\n",
     );
-    workspace.write("TESTING.md", quoted.as_bytes());
 
     let outcome = workspace.xtask(&["counts", "--row", "F1.parses", "--executable", &executable]);
 
@@ -221,22 +291,19 @@ fn proving_fails_a_counter_blind_to_its_plant() {
     );
 }
 
-/// A register whose `F1.parses` was promoted to the Enforced section's table
-/// of counted work, with `today` as its figure.
+/// A register whose `F1.parses` is `tier = "enforced"`, with `today` as its figure.
 fn promoted_register(today: &str) -> String {
     format!(
-        "# Testing\n\n## Quality register\n\n### Enforced\n\n\
-         | Dimension | Rule | Checked by | Runs at |\n\
-         |---|---|---|---|\n\
-         | Rust lints | 0 warnings | `just lint` | merge gate |\n\n\
-         #### Counted work\n\n\
-         | Row | Metric, per unit | Contract | Today | Benchmark | Direction | Checked by | Runs at |\n\
-         |---|---|---|---|---|---|---|---|\n\
-         | `F1.parses` | HTML parses per page | ≤ 1 (0 streaming) | {today} | B1 | must not grow | `just counts` | implementer done, merge gate |\n\n\
-         ### Measured, not yet enforced\n\n\
-         | Row | Metric, per unit | Contract | Today | Benchmark | Direction | Checked by | Runs at |\n\
-         |---|---|---|---|---|---|---|---|\n\
-         {NOT_RUN_YET}"
+        "version = 1\n\n{}{}",
+        row_toml(
+            "F1.parses",
+            "B1",
+            "{ max = 1 }",
+            &format!("{{ value = {today} }}"),
+            "enforced",
+            "0"
+        ),
+        not_run_yet_toml()
     )
 }
 
@@ -246,7 +313,7 @@ fn promoted_register(today: &str) -> String {
 #[case::one_parse_over(105, 1)]
 fn a_row_promoted_to_enforced_is_held_to_its_figure(#[case] count: u64, #[case] code: i32) {
     let (workspace, executable) = workspace("8", &benchmark(&[("default", count)], false));
-    workspace.write("TESTING.md", promoted_register("8").as_bytes());
+    workspace.write(MANIFEST, promoted_register("8").as_bytes());
 
     let outcome = workspace.xtask(&["counts", "--row", "F1.parses", "--executable", &executable]);
 
@@ -259,11 +326,11 @@ fn a_row_promoted_to_enforced_is_held_to_its_figure(#[case] count: u64, #[case] 
     );
 }
 
-/// The rows left in the Measured table are read beside the promoted ones.
+/// The rows left in telemetry are read beside the promoted ones.
 #[test]
 fn a_row_left_in_the_measured_table_is_read_beside_the_promoted_ones() {
     let (workspace, _) = workspace("8", &benchmark(&[("default", 104)], false));
-    workspace.write("TESTING.md", promoted_register("8").as_bytes());
+    workspace.write(MANIFEST, promoted_register("8").as_bytes());
 
     let outcome = workspace.xtask(&["counts", "--path", "F5"]);
 
@@ -282,12 +349,19 @@ fn a_row_left_in_the_measured_table_is_read_beside_the_promoted_ones() {
 #[test]
 fn an_enforced_row_with_no_counter_fails_naming_it() {
     let (workspace, _) = workspace("8", &benchmark(&[("default", 104)], false));
-    let register = promoted_register("8").replace(
-        "| implementer done, merge gate |\n\n",
-        "| implementer done, merge gate |\n\
-         | `F1.uncounted` | parses no counter sees per page | 0 | 0 | B1 | must not grow | `just counts` | implementer done, merge gate |\n\n",
+    let register = format!(
+        "{}{}",
+        promoted_register("8"),
+        row_toml(
+            "F1.uncounted",
+            "B1",
+            "{ max = 0 }",
+            "{ value = 0 }",
+            "enforced",
+            "0"
+        )
     );
-    workspace.write("TESTING.md", register.as_bytes());
+    workspace.write(MANIFEST, register.as_bytes());
 
     let outcome = workspace.xtask(&["counts", "--row", "F1.uncounted"]);
 
@@ -304,8 +378,8 @@ fn an_enforced_row_with_no_counter_fails_naming_it() {
 #[test]
 fn a_counter_whose_row_the_register_lacks_fails_naming_it() {
     let (workspace, executable) = whole_b1(104, "");
-    let rows = OTHER_B1_ROWS.replace("| `F1.readability_runs` |", "| `F1.renamed` |");
-    workspace.write("TESTING.md", format!("{}{rows}", register("8")).as_bytes());
+    let rows = other_b1_rows().replace("\"F1.readability_runs\"", "\"F1.renamed\"");
+    workspace.write(MANIFEST, format!("{}{rows}", register("8")).as_bytes());
 
     let outcome = workspace.xtask(&["counts", "--executable", &executable]);
 
@@ -337,7 +411,7 @@ fn a_valgrind_counter_whose_row_the_register_lacks_fails_naming_it() {
 #[test]
 fn a_register_without_the_row_reaches_no_verdict() {
     let (workspace, executable) = workspace("8", &benchmark(&[("default", 104)], false));
-    workspace.write("TESTING.md", b"# Testing\n\n## Quality register\n");
+    workspace.write(MANIFEST, b"version = 1\n");
 
     let outcome = workspace.xtask(&["counts", "--row", "F1.parses", "--executable", &executable]);
 
@@ -365,28 +439,42 @@ fn an_executable_without_its_family_is_refused_naming_it() {
 }
 
 /// A register with B3's rows, its counted rows at their first figures.
-const B3_REGISTER: &str = "# Testing\n\n## Quality register\n\n### Measured, not yet enforced\n\n\
-     | Row | Metric, per unit | Contract | Today | Benchmark | Direction | Checked by | Runs at |\n\
-     |---|---|---|---|---|---|---|---|\n\
-     | `E1.deep_copies` | deep copies per incoming message | 0 | 1.1 | B3 | must not grow | `xtask counts` | implementer done |\n\
-     | `E1.encodes` | encodes per answer or event | 1 | 2 | B3 | must not grow | `xtask counts` | implementer done |\n\
-     | `E1.decodes` | decodes of its params per request | 1 | 2 | B3 | must not grow | `xtask counts` | implementer done |\n\
-     | `E1.store_reads` | store reads per incoming message | 0 | 0 | B3 | must not grow | `xtask counts` | implementer done |\n\
-     | `E1.instructions` | instructions per message, small params | 1.10 × the figure after #1577 (ADR 0134) | 1000 | B3 | must not grow (0.5 %) | `xtask counts --valgrind` | merge gate |\n\
-     | `E1.instructions_large` | instructions per message, large params | 1.10 × the figure after #1577 (ADR 0134) | 5000 | B3 | must not grow (0.5 %) | `xtask counts --valgrind` | merge gate |\n\
-     | `E1.allocations` | allocations per message, small params | 1.10 × the figure after #1577 (ADR 0134) | 1000 | B3 | must not grow (0.5 %) | `xtask counts --valgrind` | merge gate |\n\
-     | `E1.allocations_large` | allocations per message, large params | 1.10 × the figure after #1577 (ADR 0134) | 5000 | B3 | must not grow (0.5 %) | `xtask counts --valgrind` | merge gate |\n\
-     | `E1.bytes_allocated` | bytes per message, small params | 1.10 × the figure after #1577 (ADR 0134) | 1000 | B3 | must not grow (0.5 %) | `xtask counts --valgrind` | merge gate |\n\
-     | `E1.bytes_allocated_large` | bytes per message, large params | 1.10 × the figure after #1577 (ADR 0134) | 5000 | B3 | must not grow (0.5 %) | `xtask counts --valgrind` | merge gate |\n\
-     | `E2.configuration_reads` | configuration reads per Audit entry | 0 | 1 | B3 | must not grow | `xtask counts` | implementer done |\n\
-     | `E2.log_opens` | store opens per Audit log | 1 | 1 | B3 | must not grow | `xtask counts` | implementer done |\n\
-     | `E2.log_transactions` | transactions per Audit log | ≤ 2 | 2 | B3 | must not grow | `xtask counts` | implementer done |\n\
-     | `E2.log_prepares` | statement preparations per Audit log | 30 | 30 | B3 | must not grow | `xtask counts` | implementer done |\n\
-     | `E2.opens` | store opens per Audit entry | 0 | 1 | B3 | must not grow | `xtask counts` | implementer done |\n\
-     | `E2.prepares` | statement preparations per Audit entry | 0 | 14 | B3 | must not grow | `xtask counts` | implementer done |\n\
-     | `E2.prunes` | prune passes per Audit entry | 0 | 1 | B3 | must not grow | `xtask counts` | implementer done |\n\
-     | `E2.transactions` | transactions per Audit entry | 1 | 2.05 | B3 | must not grow | `xtask counts` | implementer done |\n\
-     | `E2.syncs` | syncs and head-file writes per Audit entry | no cap (ratchet) | 5.2 | B3 | must not grow | `xtask counts` | implementer done |\n";
+fn b3_register() -> String {
+    let mut out = String::from("version = 1\n\n");
+    out.push_str(&rows_toml(&[
+        ("E1.deep_copies", "B3", Some("0"), "1.1"),
+        ("E1.encodes", "B3", Some("1"), "2"),
+        ("E1.decodes", "B3", Some("1"), "2"),
+        ("E1.store_reads", "B3", Some("0"), "0"),
+        ("E2.configuration_reads", "B3", Some("0"), "1"),
+        ("E2.log_opens", "B3", Some("1"), "1"),
+        ("E2.log_transactions", "B3", Some("2"), "2"),
+        ("E2.log_prepares", "B3", Some("30"), "30"),
+        ("E2.opens", "B3", Some("0"), "1"),
+        ("E2.prepares", "B3", Some("0"), "14"),
+        ("E2.prunes", "B3", Some("0"), "1"),
+        ("E2.transactions", "B3", Some("1"), "2.05"),
+        ("E2.syncs", "B3", None, "5.2"),
+    ]));
+    for (id, value) in [
+        ("E1.instructions", "1000"),
+        ("E1.instructions_large", "5000"),
+        ("E1.allocations", "1000"),
+        ("E1.allocations_large", "5000"),
+        ("E1.bytes_allocated", "1000"),
+        ("E1.bytes_allocated_large", "5000"),
+    ] {
+        out.push_str(&row_toml(
+            id,
+            "B3",
+            "{ text = \"1.10 × the figure after #1577 (ADR 0134)\" }",
+            &format!("{{ value = {value} }}"),
+            "telemetry",
+            "0.005",
+        ));
+    }
+    out
+}
 
 fn executable_script(workspace: &Workspace, name: &str, script: &str) -> std::path::PathBuf {
     workspace.write(name, script.as_bytes());
@@ -416,7 +504,7 @@ fn each_b3_row_divides_by_the_outcome_that_did_its_work(
     #[case] over: &[&str],
 ) {
     let workspace = Workspace::from_fixture("empty");
-    workspace.write("TESTING.md", B3_REGISTER.as_bytes());
+    workspace.write(MANIFEST, b3_register().as_bytes());
     let path = executable_script(
         &workspace,
         "benchmark.sh",
@@ -465,18 +553,21 @@ fn a_b3_benchmark_that_counts_a_not_run_row_fails_its_row() {
     // The whole family runs, so the register holds B3's Usage charge and
     // governor sample rows too.
     let register = format!(
-        "{B3_REGISTER}\
-         | `E3.statements` | SQL statements per charge the held Slices cover | 0 | 1 | B3 | must not grow | `just counts` | implementer done |\n\
-         | `E3.slice_transactions` | transactions and syncs per Slice taken | 1 | 2.25 | B3 | must not grow | `just counts` | implementer done |\n\
-         | `E3.opens` | store opens per charge or Slice | 0 | 0.125 | B3 | must not grow | `just counts` | implementer done |\n\
-         | `E3.prepares` | statement preparations per Slice taken | 0 | 19.75 | B3 | must not grow | `just counts` | implementer done |\n\
-         | `E4.configuration_reads` | configuration reads per governor sample | 0 | 2 | B3 | must not grow | `just counts` | implementer done |\n\
-         | `E4.meminfo_opens` | `/proc/meminfo` opens per sample | ≤ 1 | 3 | B3 | must not grow | `just counts` | implementer done |\n\
-         | `E4.static_opens` | `self/cgroup` and `self/mountinfo` opens per sample | 0 | 2 | B3 | must not grow | `just counts` | implementer done |\n\
-         | `E4.cpu_stat_opens` | `cpu.stat` opens per sample | ≤ 1 | not run yet (#1306) | B3 | must not grow | `just counts --path E4` | implementer done |\n\
-         | `E4.process_reads` | memory reads per process per sample | 1 | 1.5 | B3 | must not grow | `just counts` | implementer done |\n"
+        "{}{}",
+        b3_register(),
+        rows_toml(&[
+            ("E3.statements", "B3", Some("0"), "1"),
+            ("E3.slice_transactions", "B3", Some("1"), "2.25"),
+            ("E3.opens", "B3", Some("0"), "0.125"),
+            ("E3.prepares", "B3", Some("0"), "19.75"),
+            ("E4.configuration_reads", "B3", Some("0"), "2"),
+            ("E4.meminfo_opens", "B3", Some("1"), "3"),
+            ("E4.static_opens", "B3", Some("0"), "2"),
+            ("E4.cpu_stat_opens", "B3", Some("1"), "not run yet (#1306)"),
+            ("E4.process_reads", "B3", Some("1"), "1.5"),
+        ])
     );
-    workspace.write("TESTING.md", register.as_bytes());
+    workspace.write(MANIFEST, register.as_bytes());
     let path = executable_script(
         &workspace,
         "benchmark.sh",
@@ -550,7 +641,7 @@ fn stand_in_cargo(small: u64, large: u64, planted: u64) -> String {
 
 fn valgrind_workspace(script: &str) -> (Workspace, std::path::PathBuf) {
     let workspace = Workspace::from_fixture("empty");
-    workspace.write("TESTING.md", B3_REGISTER.as_bytes());
+    workspace.write(MANIFEST, b3_register().as_bytes());
     let cargo = executable_script(&workspace, "cargo.sh", script);
     (workspace, cargo)
 }
@@ -600,11 +691,12 @@ fn a_valgrind_row_is_read_from_its_benchmark_within_its_tolerance(
 #[test]
 fn a_contract_with_no_plain_number_gives_no_limit_until_a_figure() {
     let (workspace, cargo) = valgrind_workspace(&stand_in_cargo(1, 1, 0));
-    let register = B3_REGISTER.replace(
-        "small params | 1.10 × the figure after #1577 (ADR 0134) | 1000 |",
-        "small params | 1.10 × the figure after #1577 (ADR 0134) | after #1583 |",
+    let register = b3_register().replacen(
+        "today = { value = 1000 }",
+        "today = { not_run_yet = \"#1583\" }",
+        1,
     );
-    workspace.write("TESTING.md", register.as_bytes());
+    workspace.write(MANIFEST, register.as_bytes());
 
     let outcome = workspace.xtask_with_env(
         &["counts", "--family", "B3", "--valgrind"],
@@ -613,7 +705,7 @@ fn a_contract_with_no_plain_number_gives_no_limit_until_a_figure() {
 
     assert_eq!(outcome.code, 2, "{}\n{}", outcome.stdout, outcome.stderr);
     assert!(
-        outcome.stderr.contains("no row E1.instructions"),
+        outcome.stderr.contains("no limit for E1.instructions"),
         "{}",
         outcome.stderr
     );
@@ -702,84 +794,91 @@ fn a_path_not_built_yet_reports_its_rows_as_not_run(#[case] path: &str) {
 
 /// B1's counted rows other than `F1.parses`, at the figures [`whole_b1`]'s
 /// benchmark gives them, so a run that names no row holds every counted row.
-const OTHER_B1_ROWS: &str = "\
-| `F1.selector_compilations` | selector compilations per page | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F1.readability_runs` | readability runs per page | ≤ 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F1.file_opens` | files opened per page | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F1.locale_form_builds` | locale-form builds per page | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F1.plugin_serializations` | serializations per page | ≤ 1 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F1.plugin_answer_parses` | answer parses per page | ≤ 1 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F1.tree_copies` | tree copies per page | ≤ 1 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F1.share_readability_runs` | share readability runs per page | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F1.block_classifications` | Block classifications per page | ≤ 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F1.analysis_handoffs` | analysis hand-offs per page | at most 1 | B1 2, B4 3 | B1, B4 | must not grow | `just counts` | implementer done |
-| `F1.analysis_handoffs.handler` | a handler's analysis hand-offs per page | one per read | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F4.declaration_reads` | declaration reads per Record | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F4.validator_builds` | validator builds per Record | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F4.validations` | validations per Record | ≤ 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F4.serializations` | serializations per Record | ≤ 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F4.deep_copies` | deep copies per Record | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F4.constant_lookups` | constant lookups per Record | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F4.transactions` | transactions per Record | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F2.transactions` | its work | 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F2.syncs` | its work | 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F2.prepares` | its work | 1 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F2.writer_reads` | its work | 1 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F2.page_waits` | its work | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F2.page_waits.full` | its work | ≤ 2 | 2 | B1 | must not grow | `just counts` | implementer done |
-| `F2.batches` | its work | ≤ 2 | 2 | B1 | must not grow | `just counts` | implementer done |
-| `F2.evidence_reads` | its work | 1 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F2.admission_evidence` | its work | 1 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F2.page_learning` | its work | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F2.learning_off_evidence` | its work | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F2.configuration_reads` | its work | 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F2.prunes` | its work | 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F2.effect_syncs` | its work | 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.invariant_reads` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.invariant_reads.hop` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.invariant_reads.sitemap` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.compilations` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.compilations.hop` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.compilations.sitemap` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.compilations.payload` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.prepares` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.prepares.hop` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.prepares.sitemap` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.transactions` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.transactions.hop` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.transactions.sitemap` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.payload_serializations` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.validations` | its work | 0 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.actor_round_trips` | its work | 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.second_copy_round_trips` | its work | 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.politeness_read_round_trips` | its work | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F3.hop_round_trips` | its work | 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.hop_round_trips.end` | its work | 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.in_flight_serializations` | its work | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F3.lease_reads` | its work | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F3.lease_reads.spilled` | its work | ≤ 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.state_reads` | its work | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F3.revisits_due_window_reads` | its work | ≤ 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `F3.counted_work_constructions` | its work | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `E5.file_opens` | folders created and files opened per entry | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `E5.spawns` | tasks spawned per entry | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `E5.run_file_opens` | folders created and files opened per Run | ≤ 4 | 2 | B1 | must not grow | `just counts` | implementer done |
-| `E5.run_spawns` | tasks spawned per Run | 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `E5.formatting_off` | entries formatted per entry of a kind off | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `E6.transactions` | Politeness-file transactions per attempt | ≤ 2 | 2 | B1 | must not grow | `just counts` | implementer done |
-| `E6.opens` | opens and statement preparations per permit | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `E6.script_sends` | script sends per permit | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `E6.robots_parses` | robots.txt parses per origin per Run | 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `E6.robots_reads` | reads of a robots.txt copy per origin per Run | 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `E6.off_work` | Politeness work per attempt with Politeness and robots.txt off | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `E6.private_transactions` | Politeness transactions and opens per attempt of a Run's own Politeness | 0 | 0 | B1 | must not grow | `just counts` | implementer done |
-| `E6.undelegated_transactions` | Politeness transactions per attempt at `politeness.delegation: false` | ≤ 3 | 6 | B1 | must not grow | `just counts` | implementer done |
-| `E6.delegations` | Delegations taken per Run | ≤ 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `E6.delegation_transactions` | transactions per Delegation taken | ≤ 1 | 1 | B1 | must not grow | `just counts` | implementer done |
-| `E6.run_transactions` | a Run's own Politeness transactions per Run | 4 | 4 | B1 | must not grow | `just counts` | implementer done |
-| `E6.origin_transactions` | an origin's Politeness transactions per origin | 2 | 2 | B1 | must not grow | `just counts` | implementer done |
-| `E6.shared_transactions` | Politeness transactions per attempt of two engines crawling one site | ≤ 3 | 3 | B1 | must not grow | `just counts` | implementer done |
-";
+fn other_b1_rows() -> String {
+    rows_toml(&[
+        ("F1.selector_compilations", "B1", Some("0"), "0"),
+        ("F1.readability_runs", "B1", Some("1"), "1"),
+        ("F1.file_opens", "B1", Some("0"), "0"),
+        ("F1.locale_form_builds", "B1", Some("0"), "0"),
+        ("F1.plugin_serializations", "B1", Some("1"), "0"),
+        ("F1.plugin_answer_parses", "B1", Some("1"), "0"),
+        ("F1.tree_copies", "B1", Some("1"), "0"),
+        ("F1.share_readability_runs", "B1", Some("0"), "0"),
+        ("F1.block_classifications", "B1", Some("1"), "1"),
+        (
+            "F1.analysis_handoffs",
+            "B1, B4",
+            Some("1"),
+            "{ by_family = { B1 = 2, B4 = 3 } }",
+        ),
+        ("F1.analysis_handoffs.handler", "B1", None, "0"),
+        ("F4.declaration_reads", "B1", Some("0"), "0"),
+        ("F4.validator_builds", "B1", Some("0"), "0"),
+        ("F4.validations", "B1", Some("1"), "1"),
+        ("F4.serializations", "B1", Some("1"), "1"),
+        ("F4.deep_copies", "B1", Some("0"), "0"),
+        ("F4.constant_lookups", "B1", Some("0"), "0"),
+        ("F4.transactions", "B1", Some("0"), "0"),
+        ("F2.transactions", "B1", Some("1"), "1"),
+        ("F2.syncs", "B1", Some("1"), "1"),
+        ("F2.prepares", "B1", Some("1"), "0"),
+        ("F2.writer_reads", "B1", Some("1"), "0"),
+        ("F2.page_waits", "B1", Some("0"), "0"),
+        ("F2.page_waits.full", "B1", Some("2"), "2"),
+        ("F2.batches", "B1", Some("2"), "2"),
+        ("F2.evidence_reads", "B1", Some("1"), "0"),
+        ("F2.admission_evidence", "B1", Some("1"), "0"),
+        ("F2.page_learning", "B1", Some("0"), "0"),
+        ("F2.learning_off_evidence", "B1", Some("0"), "0"),
+        ("F2.configuration_reads", "B1", Some("1"), "1"),
+        ("F2.prunes", "B1", Some("1"), "1"),
+        ("F2.effect_syncs", "B1", Some("1"), "1"),
+        ("F3.invariant_reads", "B1", Some("0"), "1"),
+        ("F3.invariant_reads.hop", "B1", Some("0"), "1"),
+        ("F3.invariant_reads.sitemap", "B1", Some("0"), "1"),
+        ("F3.compilations", "B1", Some("0"), "1"),
+        ("F3.compilations.hop", "B1", Some("0"), "1"),
+        ("F3.compilations.sitemap", "B1", Some("0"), "1"),
+        ("F3.compilations.payload", "B1", Some("0"), "1"),
+        ("F3.prepares", "B1", Some("0"), "1"),
+        ("F3.prepares.hop", "B1", Some("0"), "1"),
+        ("F3.prepares.sitemap", "B1", Some("0"), "1"),
+        ("F3.transactions", "B1", Some("0"), "1"),
+        ("F3.transactions.hop", "B1", Some("0"), "1"),
+        ("F3.transactions.sitemap", "B1", Some("0"), "1"),
+        ("F3.payload_serializations", "B1", Some("0"), "1"),
+        ("F3.validations", "B1", Some("0"), "1"),
+        ("F3.actor_round_trips", "B1", Some("1"), "1"),
+        ("F3.second_copy_round_trips", "B1", Some("1"), "1"),
+        ("F3.politeness_read_round_trips", "B1", Some("0"), "0"),
+        ("F3.hop_round_trips", "B1", Some("1"), "1"),
+        ("F3.hop_round_trips.end", "B1", Some("1"), "1"),
+        ("F3.in_flight_serializations", "B1", Some("0"), "0"),
+        ("F3.lease_reads", "B1", Some("0"), "0"),
+        ("F3.lease_reads.spilled", "B1", Some("1"), "1"),
+        ("F3.state_reads", "B1", Some("0"), "0"),
+        ("F3.revisits_due_window_reads", "B1", Some("1"), "1"),
+        ("F3.counted_work_constructions", "B1", Some("0"), "0"),
+        ("E5.file_opens", "B1", Some("0"), "0"),
+        ("E5.spawns", "B1", Some("0"), "0"),
+        ("E5.run_file_opens", "B1", Some("4"), "2"),
+        ("E5.run_spawns", "B1", Some("1"), "1"),
+        ("E5.formatting_off", "B1", Some("0"), "0"),
+        ("E6.transactions", "B1", Some("2"), "2"),
+        ("E6.opens", "B1", Some("0"), "0"),
+        ("E6.script_sends", "B1", Some("0"), "0"),
+        ("E6.robots_parses", "B1", Some("1"), "1"),
+        ("E6.robots_reads", "B1", Some("1"), "1"),
+        ("E6.off_work", "B1", Some("0"), "0"),
+        ("E6.private_transactions", "B1", Some("0"), "0"),
+        ("E6.undelegated_transactions", "B1", Some("3"), "6"),
+        ("E6.delegations", "B1", Some("1"), "1"),
+        ("E6.delegation_transactions", "B1", Some("1"), "1"),
+        ("E6.run_transactions", "B1", Some("4"), "4"),
+        ("E6.origin_transactions", "B1", Some("2"), "2"),
+        ("E6.shared_transactions", "B1", Some("3"), "3"),
+    ])
+}
 
 /// A workspace whose register holds every counted row of B1, and whose
 /// benchmark prints over 13 pages and their 13 Records `parses` parses, one
@@ -792,8 +891,8 @@ const OTHER_B1_ROWS: &str = "\
 fn whole_b1(parses: u64, extra: &str) -> (Workspace, String) {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(
-        "TESTING.md",
-        format!("{}{OTHER_B1_ROWS}", register("8")).as_bytes(),
+        MANIFEST,
+        format!("{}{}", register("8"), other_b1_rows()).as_bytes(),
     );
     let counts: Vec<String> = [
         ("F1.parses", parses),
@@ -916,8 +1015,8 @@ fn a_row_not_run_yet_cannot_be_planted() {
 #[test]
 fn a_row_not_run_yet_missing_from_the_register_reaches_no_verdict() {
     let (workspace, _) = workspace("8", &benchmark(&[("default", 104)], false));
-    let without = register("8").replace("| `F6.opens` |", "| `F6.renamed` |");
-    workspace.write("TESTING.md", without.as_bytes());
+    let without = register("8").replace("\"F6.opens\"", "\"F6.renamed\"");
+    workspace.write(MANIFEST, without.as_bytes());
 
     let outcome = workspace.xtask(&["counts", "--path", "F6"]);
 
@@ -961,47 +1060,64 @@ fn proving_leaves_a_row_not_run_yet_out() {
 /// per read or per document read, C2's two rows whose reads are not built yet,
 /// C7's walks, opening commands and tasks per page opened, C4's per navigation, and C5's
 /// per request, pause or refusal, and C6's per Live view frame.
-const B2_ROWS: &str = "\
-| `C1.encodes` | encodes per CDP command | 1 | after #1583 | B2 | must not grow | `just counts` | implementer done |
-| `C1.sends` | sends per CDP command | 1 | after #1583 | B2 | must not grow | `just counts` | implementer done |
-| `C1.file_opens` | opens per CDP command | 0 | 2 | B2 | must not grow | `just counts` | implementer done |
-| `C1.log_sends_off` | sends per CDP command | 0 | 1 | B2 | must not grow | `just counts` | implementer done |
-| `C1.event_visits` | readers visited per event | 1 | 1 | B2 | must not grow | `just counts` | implementer done |
-| `C1.pending_orphans` | orphaned commands per command | 0 | 0 | B2 | must not grow | `just counts` | implementer done |
-| `C1.event_decodes` | decodes per event | 1 | 1 | B2 | must not grow | `just counts` | implementer done |
-| `C2.commands` | CDP commands per page read | 1 | 2 | B2 | must not grow | `just counts` | implementer done |
-| `C2.world_creations` | worlds per page read, past a document's first | 0 | 1 | B2 | must not grow | `just counts` | implementer done |
-| `C2.document_worlds` | worlds per document and frame read | ≤ 1 | 2 | B2 | must not grow | `just counts` | implementer done |
-| `C2.serialization_commands` | CDP commands per serialization | 2 | 2 | B2 | must not grow | `just counts` | implementer done |
-| `C2.read_commands` | CDP commands per `page.read` | 1 | 2 | B2 | must not grow | `just counts` | implementer done |
-| `C2.owner_round_trips` | asks to the Page's owner per read | 1 | 1 | B2 | must not grow | `just counts` | implementer done |
-| `C2.closed_root_commands` | CDP commands per read in a closed root's document | ≤ 3 | not run yet (#726) | B2 | must not grow | `just counts --path C2` | implementer done |
-| `C2.live_view_commands` | CDP commands per Live view read | no cap (ratchet) | not run yet (#1683) | B2 | must not grow | `just counts --path C2` | implementer done |
-| `C7.pool_walks` | walks per page opened | 0 | after #1583 | B2 | must not grow | `just counts` | implementer done |
-| `C7.opening_commands` | CDP commands awaited per page opened | no cap (ratchet) | 12 | B2 | must not grow | `just counts` | implementer done |
-| `C7.contexts_created` | browser contexts created per Session opened | ≤ 1 | 1 | B2 | must not grow | `just counts` | implementer done |
-| `C7.page_tasks` | tasks a page's opening starts per page opened | no cap (ratchet) | 11 | B2 | must not grow | `just counts` | implementer done |
-| `C4.detection_reads` | detection reads per navigation | ≤ 1 | 4 | B2 | must not grow | `just counts` | implementer done |
-| `C4.compilations` | glob and regex compilations per navigation | 0 | 1 | B2 | must not grow | `just counts` | implementer done |
-| `C4.script_compilations` | script compilations per navigation | 0 | after #1583 | B2 | must not grow | `just counts` | implementer done |
-| `C4.provenance_entries` | Provenance entries per navigation | 1 | 1.334 | B2 | must not grow | `just counts` | implementer done |
-| `C5.fetch_messages_no_rule` | `Fetch` messages per request with no rule | 0 | 3.25 | B2 | must not grow | `xtask counts` | implementer done |
-| `C5.spawns` | tasks spawned per paused request or response whose verdict needs no wait | 0 | 0 | B2 | must not grow | `xtask counts` | implementer done |
-| `C5.file_opens` | files opened per refused request | 0 | 2 | B2 | must not grow | `xtask counts` | implementer done |
-| `C5.matches` | Filter-list matches per paused request | 1 | after #1583 | B2 | must not grow | `xtask counts` | implementer done |
-| `C5.answers` | CDP answers per paused request | 1 | after #1583 | B2 | must not grow | `xtask counts` | implementer done |
-| `C5.compilations` | compilations per paused request | 0 | after #1583 | B2 | must not grow | `xtask counts` | implementer done |
-| `C5.entries` | entries per refused request | 1 | after #1583 | B2 | must not grow | `xtask counts` | implementer done |
-| `C5.cache_lookups` | Response cache lookups per request | 1 | not run yet (#796) | B2 | must not grow | `xtask counts --path C5` | implementer done |
-| `C5.cache_file_opens` | body files opened per cache hit | 1 | not run yet (#796) | B2 | must not grow | `xtask counts --path C5` | implementer done |
-| `C5.cache_body_writes` | body files written per stored response | 1 | not run yet (#796) | B2 | must not grow | `xtask counts --path C5` | implementer done |
-| `C5.body_reads` | body reads per recorded response | 1 | not run yet (#1291) | B2 | must not grow | `xtask counts --path C5` | implementer done |
-| `C5.charset_refetches` | second GETs per document on the charset path | ≤ 1 | not run yet (#1783) | B2 | must not grow | `xtask counts --path C5` | implementer done |
-| `C6.file_opens` | files opened per Live view frame | 0 | 0 | B2 | must not grow | `just counts --path C6` | implementer done |
-| `C6.compilations` | compilations per Live view frame | 0 | 0 | B2 | must not grow | `just counts --path C6` | implementer done |
-| `C6.spawns` | tasks spawned per Live view frame | 0 | 0 | B2 | must not grow | `just counts --path C6` | implementer done |
-| `C6.acknowledgements` | acknowledgement commands per Live view frame | 1 | 1 | B2 | must not grow | `just counts --path C6` | implementer done |
-";
+fn b2_rows() -> String {
+    rows_toml(&[
+        ("C1.encodes", "B2", Some("1"), "after #1583"),
+        ("C1.sends", "B2", Some("1"), "after #1583"),
+        ("C1.file_opens", "B2", Some("0"), "2"),
+        ("C1.log_sends_off", "B2", Some("0"), "1"),
+        ("C1.event_visits", "B2", Some("1"), "1"),
+        ("C1.pending_orphans", "B2", Some("0"), "0"),
+        ("C1.event_decodes", "B2", Some("1"), "1"),
+        ("C2.commands", "B2", Some("1"), "2"),
+        ("C2.world_creations", "B2", Some("0"), "1"),
+        ("C2.document_worlds", "B2", Some("1"), "2"),
+        ("C2.serialization_commands", "B2", Some("2"), "2"),
+        ("C2.read_commands", "B2", Some("1"), "2"),
+        ("C2.owner_round_trips", "B2", Some("1"), "1"),
+        (
+            "C2.closed_root_commands",
+            "B2",
+            Some("3"),
+            "not run yet (#726)",
+        ),
+        ("C2.live_view_commands", "B2", None, "not run yet (#1683)"),
+        ("C7.pool_walks", "B2", Some("0"), "after #1583"),
+        ("C7.opening_commands", "B2", None, "12"),
+        ("C7.contexts_created", "B2", Some("1"), "1"),
+        ("C7.page_tasks", "B2", None, "11"),
+        ("C4.detection_reads", "B2", Some("1"), "4"),
+        ("C4.compilations", "B2", Some("0"), "1"),
+        ("C4.script_compilations", "B2", Some("0"), "after #1583"),
+        ("C4.provenance_entries", "B2", Some("1"), "1.334"),
+        ("C5.fetch_messages_no_rule", "B2", Some("0"), "3.25"),
+        ("C5.spawns", "B2", Some("0"), "0"),
+        ("C5.file_opens", "B2", Some("0"), "2"),
+        ("C5.matches", "B2", Some("1"), "after #1583"),
+        ("C5.answers", "B2", Some("1"), "after #1583"),
+        ("C5.compilations", "B2", Some("0"), "after #1583"),
+        ("C5.entries", "B2", Some("1"), "after #1583"),
+        ("C5.cache_lookups", "B2", Some("1"), "not run yet (#796)"),
+        ("C5.cache_file_opens", "B2", Some("1"), "not run yet (#796)"),
+        (
+            "C5.cache_body_writes",
+            "B2",
+            Some("1"),
+            "not run yet (#796)",
+        ),
+        ("C5.body_reads", "B2", Some("1"), "not run yet (#1291)"),
+        (
+            "C5.charset_refetches",
+            "B2",
+            Some("1"),
+            "not run yet (#1783)",
+        ),
+        ("C6.file_opens", "B2", Some("0"), "0"),
+        ("C6.compilations", "B2", Some("0"), "0"),
+        ("C6.spawns", "B2", Some("0"), "0"),
+        ("C6.acknowledgements", "B2", Some("1"), "1"),
+    ])
+}
 
 /// A stand-in of B2 over 20 commands, 4 reads, 2 documents, 2 serializations,
 /// 4 fields' reads, 1 page opened in 1 Session,
@@ -1092,18 +1208,11 @@ const FRONTIER_ROWS: [&str; 26] = [
 
 /// The register's F3 rows, each with the limit 1.
 fn frontier_register() -> String {
-    let rows = FRONTIER_ROWS
-        .map(|row| {
-            format!(
-                "| `{row}` | its work | 99 | 1 | B1 | must not grow | `xtask counts` | implementer done |"
-            )
-        })
-        .join("\n");
-    format!(
-        "# Testing\n\n## Quality register\n\n### Measured, not yet enforced\n\n\
-         | Row | Metric, per unit | Contract | Today | Benchmark | Direction | Checked by | Runs at |\n\
-         |---|---|---|---|---|---|---|---|\n{rows}"
-    )
+    let entries: Vec<(&str, &str, Option<&str>, &str)> = FRONTIER_ROWS
+        .iter()
+        .map(|row| (*row, "B1", Some("99"), "1"))
+        .collect();
+    format!("version = 1\n\n{}", rows_toml(&entries))
 }
 
 /// A benchmark that prints every F3 count, each outcome one unit and each
@@ -1124,7 +1233,7 @@ fn frontier_benchmark(counted: &str) -> String {
 #[test]
 fn a_hops_work_fails_its_own_row_divided_by_its_hops() {
     let (workspace, executable) = workspace("1", &frontier_benchmark("F3.compilations.hop"));
-    workspace.write("TESTING.md", frontier_register().as_bytes());
+    workspace.write(MANIFEST, frontier_register().as_bytes());
 
     let outcome = workspace.xtask(&["counts", "--path", "F3", "--executable", &executable]);
 
@@ -1153,7 +1262,7 @@ fn a_hops_work_fails_its_own_row_divided_by_its_hops() {
 #[test]
 fn the_frontiers_rows_pass_at_their_limit_and_each_is_printed() {
     let (workspace, executable) = workspace("1", &frontier_benchmark("none"));
-    workspace.write("TESTING.md", frontier_register().as_bytes());
+    workspace.write(MANIFEST, frontier_register().as_bytes());
 
     let outcome = workspace.xtask(&["counts", "--path", "F3", "--executable", &executable]);
 
@@ -1181,8 +1290,15 @@ fn the_frontiers_rows_pass_at_their_limit_and_each_is_printed() {
 fn a_plant_goes_to_the_family_of_its_row_alone() {
     let (workspace, _) = whole_b1(104, "");
     workspace.write(
-        "TESTING.md",
-        format!("{}{OTHER_B1_ROWS}{B2_ROWS}{C3_ROWS}", register("8")).as_bytes(),
+        MANIFEST,
+        format!(
+            "{}{}{}{}",
+            register("8"),
+            other_b1_rows(),
+            b2_rows(),
+            c3_rows()
+        )
+        .as_bytes(),
     );
     let b1 = "#!/bin/sh\n[ -n \"$1\" ] && exit 3\nexec \"$(dirname \"$0\")/benchmark.sh\"\n";
     let b2 = b2_benchmark("C1.sends", 20);
@@ -1229,8 +1345,8 @@ fn live_view_rows_divide_by_the_frames_its_viewer_got(
 ) {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(
-        "TESTING.md",
-        format!("{}{B2_ROWS}", register("8")).as_bytes(),
+        MANIFEST,
+        format!("{}{}", register("8"), b2_rows()).as_bytes(),
     );
     let b2 = executable_script(
         &workspace,
@@ -1275,15 +1391,7 @@ fn live_view_rows_divide_by_the_frames_its_viewer_got(
 #[test]
 fn page_read_rows_divide_by_their_reads_and_a_ratchet_not_run_yet_passes() {
     let workspace = Workspace::from_fixture("empty");
-    workspace.write(
-        "TESTING.md",
-        format!(
-            "# Testing\n\n## Quality register\n\n### Measured, not yet enforced\n\n\
-             | Row | Metric, per unit | Contract | Today | Benchmark | Direction | Checked by | Runs at |\n\
-             |---|---|---|---|---|---|---|---|\n{B2_ROWS}"
-        )
-        .as_bytes(),
-    );
+    workspace.write(MANIFEST, format!("version = 1\n\n{}", b2_rows()).as_bytes());
     let path = executable_script(&workspace, "B2.sh", &b2_benchmark("C2.document_worlds", 1));
     let executable = format!("B2={}", path.display());
 
@@ -1319,35 +1427,31 @@ fn page_read_rows_divide_by_their_reads_and_a_ratchet_not_run_yet_passes() {
 /// with no Effect, whose plant of `F2.effect_syncs` counts one each page.
 fn effectless() -> (Workspace, String) {
     let rows = [
-        "transactions",
-        "syncs",
-        "prepares",
-        "writer_reads",
-        "page_waits",
-        "page_waits.full",
-        "batches",
-        "evidence_reads",
-        "admission_evidence",
-        "page_learning",
-        "learning_off_evidence",
-        "configuration_reads",
-        "prunes",
-        "effect_syncs",
-    ]
-    .iter()
-    .map(|work| format!("| `F2.{work}` | it, per unit | 1 | after #1583 | B1 | must not grow | `xtask counts` | implementer done |"))
-    .collect::<Vec<_>>()
-    .join("\n");
-    let register = format!(
-        "# Testing\n\n## Quality register\n\n### Measured, not yet enforced\n\n\
-         | Row | Metric, per unit | Contract | Today | Benchmark | Direction | Checked by | Runs at |\n\
-         |---|---|---|---|---|---|---|---|\n{rows}"
-    );
+        "F2.transactions",
+        "F2.syncs",
+        "F2.prepares",
+        "F2.writer_reads",
+        "F2.page_waits",
+        "F2.page_waits.full",
+        "F2.batches",
+        "F2.evidence_reads",
+        "F2.admission_evidence",
+        "F2.page_learning",
+        "F2.learning_off_evidence",
+        "F2.configuration_reads",
+        "F2.prunes",
+        "F2.effect_syncs",
+    ];
+    let entries: Vec<(&str, &str, Option<&str>, &str)> = rows
+        .iter()
+        .map(|row| (*row, "B1", Some("1"), "after #1583"))
+        .collect();
+    let register = format!("version = 1\n\n{}", rows_toml(&entries));
     let line = "{\"cell\":\"default\",\"units\":{\"pages\":13,\"added_pages\":6,\"attempts\":13,\"runs\":1,\"effects\":0,\"batched_pages\":13,\"full_pages\":0,\"learning_off_pages\":0},\"counts\":{\"F2.transactions\":13,\"F2.syncs\":13,\"F2.prepares\":0,\"F2.writer_reads\":0,\"F2.page_waits\":0,\"F2.page_waits.full\":0,\"F2.batches\":1,\"F2.evidence_reads\":0,\"F2.admission_evidence\":0,\"F2.page_learning\":0,\"F2.learning_off_evidence\":0,\"F2.configuration_reads\":1,\"F2.prunes\":0,\"F2.effect_syncs\":'$extra'}}";
     let script =
         format!("#!/bin/sh\nextra=0\n[ \"$2\" = F2.effect_syncs ] && extra=13\necho '{line}'\n");
     let (workspace, executable) = workspace("8", &script);
-    workspace.write("TESTING.md", register.as_bytes());
+    workspace.write(MANIFEST, register.as_bytes());
     (workspace, executable)
 }
 
@@ -1424,12 +1528,19 @@ fn a_feature_off_that_removes_the_outcome_has_no_figure() {
 
 /// C3's rows as the register holds them: `C3.commands` carries a figure per
 /// action kind, each its own limit.
-const C3_ROWS: &str = "\
-| `C3.script_sends` | sends of `check.js`'s source per check | 0 | 1 | B2 | must not grow | `just counts` | implementer done |
-| `C3.check_commands` | CDP commands per check | 1 | after #1583 | B2 | must not grow | `just counts` | implementer done |
-| `C3.commands` | CDP commands per attempt, per action kind | no cap yet (ADR 0140, open question 2) | click 6, fill 2, press 4; human-like input and typing not run yet (#1018, #1022) | B2 | must not grow | `just counts` | implementer done |
-| `C3.owner_round_trips` | asks to the Page's owner per action attempt | 1 | 1 | B2 | must not grow | `just counts` | implementer done |
-";
+fn c3_rows() -> String {
+    rows_toml(&[
+        ("C3.script_sends", "B2", Some("0"), "1"),
+        ("C3.check_commands", "B2", Some("1"), "after #1583"),
+        (
+            "C3.commands",
+            "B2",
+            None,
+            "{ by_kind = { click = 6, fill = 2, press = 4 } }",
+        ),
+        ("C3.owner_round_trips", "B2", Some("1"), "1"),
+    ])
+}
 
 /// A B2 benchmark over 3 checks and one attempt of each kind, its click's
 /// commands `click`.
@@ -1456,8 +1567,8 @@ fn each_action_kind_is_held_to_its_own_figure(
 ) {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(
-        "TESTING.md",
-        format!("{}{C3_ROWS}", register("8")).as_bytes(),
+        MANIFEST,
+        format!("{}{}", register("8"), c3_rows()).as_bytes(),
     );
     let executable = c3_benchmark(&workspace, click);
 
@@ -1488,13 +1599,32 @@ fn each_action_kind_is_held_to_its_own_figure(
 /// The rows of the extraction path (spec #2164): its hand-offs, which the
 /// register puts on two families with a figure for each, its clean-up's
 /// instructions, its selectors' compilations' and its generic set's build's.
-const EXTRACTION_ROWS: &str = "\
-| `F1.analysis_handoffs` | hand-offs to the analysis pool per page | at most 1, and 0 when no reader needs a tree | B1 2, B4 3; until #2189 | B1, B4 | must not grow | `just counts` | implementer done |
-| `F1.analysis_handoffs.handler` | a handler's analysis hand-offs per page | one per read | 0 | B1 | must not grow | `just counts` | implementer done |
-| `F1.clean_up_instructions` | instructions in the clean-up's removal per page | no cap (ratchet) | 1000 | B4 | must not grow | `just counts --family B4` | implementer done |
-| `F1.selector_compilation_instructions` | instructions in a crawl's selector compilations per crawl | no cap (ratchet) | 1000 | B4 | must not grow | `just counts --family B4` | implementer done |
-| `F1.generic_set_instructions` | instructions in the generic set's build per crawl | no cap (ratchet) | 1000 | B4 | must not grow | `just counts --family B4` | implementer done |
-";
+fn extraction_rows() -> String {
+    let mut out = rows_toml(&[
+        (
+            "F1.analysis_handoffs",
+            "B1, B4",
+            Some("1"),
+            "{ by_family = { B1 = 2, B4 = 3 } }",
+        ),
+        ("F1.analysis_handoffs.handler", "B1", None, "0"),
+    ]);
+    for id in [
+        "F1.clean_up_instructions",
+        "F1.selector_compilation_instructions",
+        "F1.generic_set_instructions",
+    ] {
+        out.push_str(&row_toml(
+            id,
+            "B4",
+            "{ text = \"no cap (ratchet)\" }",
+            "{ value = 1000 }",
+            "telemetry",
+            "0.005",
+        ));
+    }
+    out
+}
 
 /// A benchmark of `family` whose default cell counts `handoffs` hand-offs
 /// over 13 pages, and `instructions` in the clean-up over one page and in
@@ -1535,8 +1665,8 @@ fn a_row_two_families_count_is_held_on_each_to_its_own_figure(
 ) {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(
-        "TESTING.md",
-        format!("{}{EXTRACTION_ROWS}", register("8")).as_bytes(),
+        MANIFEST,
+        format!("{}{}", register("8"), extraction_rows()).as_bytes(),
     );
     let on_b1 = extraction_benchmark(&workspace, "B1", b1, 0);
     let on_b4 = extraction_benchmark(&workspace, "B4", 39, 0);
@@ -1577,9 +1707,16 @@ fn a_row_two_families_count_is_held_on_each_to_its_own_figure(
 
 /// A row whose register figure names one cell of a family (#2639): B1 and
 /// B4 copy the tree once a page, and B4's `single_attempt` cell twice.
-const TREE_COPIES_ROW: &str = "\
-| `F1.tree_copies` | copies of the page's tree per page | ≤ 1 (2 in B4's `single_attempt` cell) | B1 1, B4 1, B4 single_attempt 2 | B1, B4 | must not grow | `just counts` | implementer done |
-";
+fn tree_copies_row() -> String {
+    row_toml(
+        "F1.tree_copies",
+        "B1, B4",
+        "{ max = 1 }",
+        "{ by_family = { B1 = 1, B4 = 1 }, by_cell = { \"B4/single_attempt\" = 2 } }",
+        "telemetry",
+        "0",
+    )
+}
 
 /// A benchmark of `family` that counts each `(cell, copies)` over 13 pages.
 fn tree_copies_benchmark(workspace: &Workspace, family: &str, cells: &[(&str, u64)]) -> String {
@@ -1613,8 +1750,8 @@ fn a_cell_the_register_names_is_held_to_its_own_figure(
 ) {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(
-        "TESTING.md",
-        format!("{}{TREE_COPIES_ROW}", register("8")).as_bytes(),
+        MANIFEST,
+        format!("{}{}", register("8"), tree_copies_row()).as_bytes(),
     );
     let on_b1 = tree_copies_benchmark(&workspace, "B1", &[("default", 13)]);
     let on_b4 = tree_copies_benchmark(
@@ -1673,8 +1810,8 @@ fn b4s_instructions_are_held_within_the_valgrind_tolerance(
 ) {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(
-        "TESTING.md",
-        format!("{}{EXTRACTION_ROWS}", register("8")).as_bytes(),
+        MANIFEST,
+        format!("{}{}", register("8"), extraction_rows()).as_bytes(),
     );
     let executable = extraction_benchmark(&workspace, "B4", 39, instructions);
 

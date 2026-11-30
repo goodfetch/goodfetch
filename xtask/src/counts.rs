@@ -30,7 +30,6 @@
     reason = "xtask is synchronous; the blocking-fs and process bans target async crates (STYLE.md)"
 )]
 
-mod register;
 mod strace;
 
 use std::collections::BTreeMap;
@@ -47,8 +46,7 @@ use crate::environment::{CALLGRIND_AT_ONCE_VARIABLE, Environment};
 use crate::output;
 use crate::perf::{self, Figure, Measured};
 use crate::products;
-
-use register::Limit;
+use crate::register::manifest::{Limit, QualityRegister, Row as RegisterRow, Tier};
 
 /// A benchmark family: the one target whose run reads every row it counts.
 struct Family {
@@ -1471,12 +1469,11 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         return strace::run(arguments, environment);
     }
     let root = environment.root.as_path();
-    let register = register::read(root)?;
+    let register = QualityRegister::read(root)?;
     let uncounted = uncounted(&register.rows, arguments);
     if !uncounted.is_empty() {
         return Ok(check::report(&uncounted));
     }
-    let limits = register.limits;
     let rows: Vec<&Row> = ROWS
         .iter()
         .filter(|row| row.valgrind.is_some() == arguments.valgrind)
@@ -1504,7 +1501,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         return Ok(check::report(&unheld));
     }
     for row in &not_run_yet {
-        let limit = match limits.get(row.name) {
+        let limit = match register.limit(row.name, row.family, DEFAULT_CELL) {
             Some(limit) => format!("limit {limit}"),
             None if !row.capped => "a ratchet with no figure yet".to_owned(),
             None => bail!("the Quality register has no row {}", row.name),
@@ -1516,7 +1513,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     }
     let executables = arguments.executables(environment, &rows)?;
     if arguments.prove {
-        return prove(&rows, &executables, &limits, arguments, environment);
+        return prove(&rows, &executables, &register, arguments, environment);
     }
     let mut findings = Vec::new();
     let mut families: Vec<&str> = rows.iter().map(|row| row.family).collect();
@@ -1542,7 +1539,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
             .as_deref()
             .filter(|planted| of_family.iter().any(|row| row.name == *planted));
         let cells = family_cells(family, &rows, &executables, plant, arguments, environment)?;
-        findings.extend(verdict(&of_family, &cells, &limits)?);
+        findings.extend(verdict(&of_family, &cells, &register)?);
         findings.extend(
             not_run_yet
                 .iter()
@@ -1556,23 +1553,24 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
 /// Each enforced row of the register's counted work, of a family and name
 /// this run asks for, that [`ROWS`] has no counter for: it would go uncounted
 /// and pass.
-fn uncounted(held: &[register::Held], arguments: &Arguments) -> Vec<Finding> {
+fn uncounted(held: &[RegisterRow], arguments: &Arguments) -> Vec<Finding> {
     held.iter()
-        .filter(|row| row.enforced)
+        .filter(|row| row.tier == Tier::Enforced && row.is_counts_family())
         .filter(|row| {
-            row.families
+            row.family
+                .as_slice()
                 .iter()
-                .any(|family| arguments.selects_row(family, &row.name))
+                .any(|family| arguments.selects_row(family, &row.id))
         })
         .filter(|row| {
-            !row.counted_as
+            !row.counted_as()
                 .iter()
                 .all(|name| ROWS.iter().any(|counter| counter.name == name))
         })
         .map(|row| {
             Finding::new(
                 "row-without-counter",
-                &row.name,
+                &row.id,
                 "the register enforces this row, and `xtask counts`' ROWS has no counter for it",
             )
         })
@@ -1581,12 +1579,12 @@ fn uncounted(held: &[register::Held], arguments: &Arguments) -> Vec<Finding> {
 
 /// Each of `rows`, the counters this run reads, that no row of the register
 /// holds.
-fn unheld(rows: &[&Row], held: &[register::Held]) -> Vec<Finding> {
+fn unheld(rows: &[&Row], held: &[RegisterRow]) -> Vec<Finding> {
     rows.iter()
         .filter(|counter| {
             !held
                 .iter()
-                .any(|row| row.counted_as.iter().any(|name| name == counter.name))
+                .any(|row| row.counted_as().iter().any(|name| name == counter.name))
         })
         .map(|counter| {
             Finding::new(
@@ -1603,7 +1601,7 @@ fn unheld(rows: &[&Row], held: &[register::Held]) -> Vec<Finding> {
 fn prove(
     rows: &[&Row],
     executables: &BTreeMap<&'static str, PathBuf>,
-    limits: &BTreeMap<String, Limit>,
+    register: &QualityRegister,
     arguments: &Arguments,
     environment: &Environment,
 ) -> Result<ExitCode> {
@@ -1623,7 +1621,7 @@ fn prove(
             )?;
             planted.insert(row.family, cells);
         }
-        let caught = verdict(&[row], &planted[row.family], limits)?
+        let caught = verdict(&[row], &planted[row.family], register)?
             .iter()
             .any(|finding| finding.kind == "over-limit" && finding.subject == row.name);
         output::line(&format!(
@@ -2040,16 +2038,16 @@ fn one_of(unit: &str) -> &str {
 }
 
 /// Prints each row's figure in each of `cells` and answers what fails.
-fn verdict(
-    rows: &[&Row],
-    cells: &[Cell],
-    limits: &BTreeMap<String, Limit>,
-) -> Result<Vec<Finding>> {
+fn verdict(rows: &[&Row], cells: &[Cell], register: &QualityRegister) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
     for row in rows {
         for cell in cells {
-            let limit = register::limit(limits, row.name, row.family, &cell.name)
+            let (reg_row, kind) = register
+                .resolve_counted(row.name)
                 .with_context(|| format!("the Quality register has no row {}", row.name))?;
+            let limit = reg_row
+                .limit_for(row.family, &cell.name, kind)
+                .with_context(|| format!("the Quality register has no limit for {}", row.name))?;
             let (Some(count), Some(units)) = (cell.counts.get(row.name), cell.units.get(row.unit))
             else {
                 findings.push(Finding::new(
@@ -2104,7 +2102,9 @@ fn verdict(
                 cell.name,
                 one_of(row.unit),
             ));
-            let limit_held = if row.valgrind.is_some()
+            let limit_held = if reg_row.tolerance > 0.0 {
+                limit.with_tolerance(reg_row.tolerance)
+            } else if row.valgrind.is_some()
                 || [
                     CLEAN_UP_INSTRUCTIONS,
                     SELECTOR_COMPILATION_INSTRUCTIONS,
@@ -2112,9 +2112,9 @@ fn verdict(
                 ]
                 .contains(&row.name)
             {
-                limit.with_valgrind_tolerance()
+                Limit::from_thousandths(perf::with_valgrind_tolerance(limit.thousandths()))
             } else {
-                *limit
+                limit
             };
             if limit_held.exceeded_by(*count, *units) {
                 findings.push(Finding::new(

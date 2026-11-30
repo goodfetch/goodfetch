@@ -72,7 +72,7 @@ const fn read_by(path: &'static str, steps: &'static [Step]) -> Narrowed {
 /// recipe or script names such a file with a root-relative path. A step that
 /// reads one any other way, by a sibling's relative path or from xtask's code,
 /// is out of the guard's sight, so naming a folder here rests on what it holds.
-const NARROWED: [Narrowed; 44] = [
+const NARROWED: [Narrowed; 45] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -83,6 +83,7 @@ const NARROWED: [Narrowed; 44] = [
     // What one step of those a run on another tree may reuse runs or reads.
     read_by("ci/perf.sh", &[Step::Perf, Step::Counts]),
     read_by("ci/perf-reference.toml", &[Step::Perf]),
+    read_by("ci/quality-register.toml", &[Step::Perf, Step::Counts]),
     read_by("ci/linux.sh", &[Step::Linux]),
     // ci/vm/common.sh, which ci/perf.sh and ci/linux.sh source, reads the pin.
     read_by(

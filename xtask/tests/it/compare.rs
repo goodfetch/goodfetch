@@ -2067,17 +2067,17 @@ fn collie(collie: u64) -> Value {
     json!({ "status": "measured", "trials": 2, "tools": ["collie", "playwright"], "trials_run": trials_run, "loads": loads })
 }
 
-/// TESTING.md's register, its Collie row's Today `today`.
+/// `ci/quality-register.toml`, its Collie row's Today `today`.
 fn register(today: &str) -> String {
     format!(
-        "# Testing\n\n## Quality register\n\n### Enforced\n\n| Dimension | Rule | Checked by |\n|---|---|---|\n| a | b | c |\n\n### Measured, not yet enforced\n\n| Row | Metric, per unit | Contract | Today | Benchmark | Ratchet | Checked by | Run by |\n|---|---|---|---|---|---|---|---|\n| `collie.playwright_command_ratio` | Collie's CDP commands per action over Playwright's | ≤ 1 | {today} | the Collie scenario | must not grow | `just compare` | owner's report |\n\n### Exceptions\n\n| ID | Rule | Expires |\n|---|---|---|\n| x | y | z |\n"
+        "version = 1\n\n[[row]]\nid = \"collie.playwright_command_ratio\"\npath = \"meta\"\nfamily = \"perf\"\nunit = \"actions\"\nmetric = \"Collie's CDP commands per action over Playwright's\"\ntier = \"telemetry\"\nruns_at = \"perf\"\nscaling = \"marginal_slope\"\ncontract = {{ max = 1 }}\ntoday = {{ value = {today} }}\ntolerance = 0\n"
     )
 }
 
 #[test]
 fn the_collie_scenario_reports_its_command_ratio_against_the_rows_today() {
     let workspace = Workspace::from_fixture("empty");
-    workspace.write("TESTING.md", register("1.000").as_bytes());
+    workspace.write("ci/quality-register.toml", register("1.0").as_bytes());
     let mut trials = trials();
     trials["collie"] = collie(2);
 

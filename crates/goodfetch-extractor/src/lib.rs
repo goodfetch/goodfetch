@@ -18,6 +18,8 @@ mod formats;
 mod light;
 mod main_content;
 mod markdown;
+#[cfg(test)]
+mod metamorphic;
 mod plan;
 mod references;
 mod shadow;

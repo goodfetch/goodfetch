@@ -211,6 +211,8 @@ mod learned_rules;
 mod light_browser;
 mod limits;
 mod mcp;
+mod metamorphic;
+mod metamorphic_browser;
 mod navigation_gate;
 mod needs_you;
 #[cfg(all(

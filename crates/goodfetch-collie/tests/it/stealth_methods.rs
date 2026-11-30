@@ -21,7 +21,9 @@ use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache, cli};
 use serde_json::{Map, Value, json};
 
 use crate::COLLIE;
-use crate::page::{browser_processes, opened, started_with};
+#[cfg(unix)]
+use crate::page::browser_processes;
+use crate::page::{opened, started_with};
 use crate::page_events::Exchange;
 use crate::sessions::{page_in, session_of};
 
@@ -324,15 +326,18 @@ fn stealth_methods_warn_once_mask_js_injection_and_share_one_browser_process() {
         }
     }
 
-    let browsers: Vec<(u32, String)> = browser_processes(&env)
-        .into_iter()
-        .filter(|(_, line)| !line.contains("--type="))
-        .collect();
-    assert_eq!(
-        browsers.len(),
-        1,
-        "none, js_injection and basic Sessions in one Run must share one browser process: {browsers:?}"
-    );
+    #[cfg(unix)]
+    {
+        let browsers: Vec<(u32, String)> = browser_processes(&env)
+            .into_iter()
+            .filter(|(_, line)| !line.contains("--type="))
+            .collect();
+        assert_eq!(
+            browsers.len(),
+            1,
+            "none, js_injection and basic Sessions in one Run must share one browser process: {browsers:?}"
+        );
+    }
 
     let finished = engine.ask(40, "run.finish", &json!({ "run_id": "methods" }));
     let _ = engine.finish();

@@ -661,6 +661,15 @@ issue = 1601
 date = 2026-10-18
 "#;
 
+const KNOWN_FAILURE: &str = r##"
+[[failure]]
+runner = "nextest"
+id = "goodfetch-engine::it dispatch::slow_path"
+issue = "#4201"
+recorded_at = "2026-11-30"
+reason = "Pre-existing baseline failure."
+"##;
+
 const UNTESTED: &str =
     r#"{"release_commit": "abc123", "gate": {"ready": false, "untested": ["story:1-7"]}}"#;
 
@@ -669,6 +678,11 @@ const UNTESTED: &str =
     "quarantine.toml",
     QUARANTINED,
     finding("quarantine-not-empty", "quarantine.toml")
+)]
+#[case::known_failures(
+    "ci/known-failures.toml",
+    KNOWN_FAILURE,
+    finding("known-failures-not-empty", "ci/known-failures.toml")
 )]
 #[case::untested("features.json", UNTESTED, finding("feature-untested", "story:1-7"))]
 #[case::no_release_run(
@@ -968,6 +982,11 @@ fn check_fails_a_patch_that_adds_a_format() {
     QUARANTINED,
     finding("quarantine-not-empty", "quarantine.toml")
 )]
+#[case::known_failures(
+    "ci/known-failures.toml",
+    KNOWN_FAILURE,
+    finding("known-failures-not-empty", "ci/known-failures.toml")
+)]
 #[case::untested("features.json", UNTESTED, finding("feature-untested", "story:1-7"))]
 fn check_refuses_a_patch_while_a_release_gate_is_closed(
     #[case] file: &str,
@@ -982,6 +1001,37 @@ fn check_refuses_a_patch_while_a_release_gate_is_closed(
 
     assert_eq!(outcome.code, 1, "{}", outcome.stderr);
     assert_eq!(outcome.findings(), [refusal]);
+}
+
+/// `xtask release check` refuses `0.1.0` (and its release candidates) when
+/// `ci/known-failures.toml` is non-empty, and passes when empty (spec #4185,
+/// issue 4199).
+#[test]
+fn check_refuses_0_1_0_when_known_failures_manifest_is_non_empty() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("quarantine.toml", b"");
+    workspace.write(
+        "features.json",
+        br#"{"release_commit": "abc123", "gate": {"ready": true, "untested": []}}"#,
+    );
+    workspace.write("ci/known-failures.toml", KNOWN_FAILURE.as_bytes());
+    workspace.commit_all();
+    let github = serving(&[]);
+
+    let red = check(&workspace, &github, "0.1.0-rc.1", MONDAY);
+    assert_eq!(red.code, 1, "{}", red.stderr);
+    assert_eq!(
+        red.findings(),
+        [finding(
+            "known-failures-not-empty",
+            "ci/known-failures.toml"
+        )]
+    );
+
+    workspace.write("ci/known-failures.toml", b"# Cleared for 0.1.0\n");
+    let green = check(&workspace, &github, "0.1.0-rc.1", MONDAY);
+    assert_eq!(green.code, 0, "{}{}", green.stdout, green.stderr);
+    assert_eq!(green.findings(), vec![]);
 }
 
 /// Commits `paths`, each written anew, and nothing else, with `message`.

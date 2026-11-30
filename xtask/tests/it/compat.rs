@@ -424,3 +424,124 @@ fn check_fails_on_incomplete_schema_coverage(
     assert_eq!(outcome.findings(), expected, "{}", outcome.stderr);
     assert_eq!(outcome.code, 1);
 }
+
+/// Replaces the fixture workspace's three per-format examples with a single
+/// consolidated `compat-writer` example binary supporting `--list` and
+/// `<format> <folder>`, leaving the committed fixture untouched.
+fn consolidate_fixture_writer(workspace: &Workspace, inject_nondeterminism: bool) {
+    let sample_store_body = if inject_nondeterminism {
+        r#"let mark = std::path::Path::new("second-run");
+            let dump = if mark.exists() {
+                format!("{STORE_DUMP}-- again\n")
+            } else {
+                STORE_DUMP.to_owned()
+            };
+            std::fs::write(mark, b"").expect("writing mark");
+            std::fs::write(folder.join("store.sql"), dump).expect("writing store.sql");"#
+    } else {
+        r#"std::fs::write(folder.join("store.sql"), STORE_DUMP).expect("writing store.sql");"#
+    };
+
+    for old in [
+        "compat-sample-protocol.rs",
+        "compat-sample-settings.rs",
+        "compat-sample-store.rs",
+    ] {
+        std::fs::remove_file(workspace.path().join(WRITERS).join(old)).unwrap();
+    }
+
+    let writer_source = format!(
+        r#"use std::path::PathBuf;
+
+const PROTOCOL_TRANSCRIPT: &str = "{protocol}";
+const SETTINGS_JSON: &str = "{settings}";
+const STORE_DUMP: &str = "{store}";
+
+fn main() {{
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next().expect("usage: compat-writer --list | <format> <folder>");
+    if first == "--list" {{
+        for format in ["sample-protocol", "sample-settings", "sample-store"] {{
+            println!("{{format}}");
+        }}
+        return;
+    }}
+    let format = first.into_string().expect("utf8 format");
+    let folder = PathBuf::from(args.next().expect("output folder"));
+    std::fs::create_dir_all(&folder).expect("creating output folder");
+    match format.as_str() {{
+        "sample-protocol" => {{
+            std::fs::create_dir_all(folder.join("transcripts")).expect("creating transcripts");
+            std::fs::write(folder.join("transcripts/echo.jsonl"), PROTOCOL_TRANSCRIPT).expect("writing echo.jsonl");
+        }}
+        "sample-settings" => {{
+            std::fs::write(folder.join("settings.json"), SETTINGS_JSON).expect("writing settings.json");
+        }}
+        "sample-store" => {{
+            {sample_store_body}
+        }}
+        other => panic!("unknown format {{other}}"),
+    }}
+}}
+"#,
+        protocol = workspace
+            .read_text("compat/sample-protocol/head/transcripts/echo.jsonl")
+            .escape_default(),
+        settings = workspace
+            .read_text("compat/sample-settings/head/settings.json")
+            .escape_default(),
+        store = workspace
+            .read_text("compat/sample-store/head/store.sql")
+            .escape_default(),
+    );
+    workspace.write(
+        &format!("{WRITERS}/compat-writer.rs"),
+        writer_source.as_bytes(),
+    );
+}
+
+/// A consolidated single `compat-writer` binary produces byte-identical `head/`
+/// corpora across two passes with matching SHA-256 notes (spec #4185, issue 4198).
+#[test]
+fn consolidated_compat_writer_produces_byte_identical_head_corpora_across_two_passes() {
+    let workspace = Workspace::from_fixture("compat");
+    consolidate_fixture_writer(&workspace, false);
+
+    let first = workspace.xtask(&["compat", "check"]);
+    let second = workspace.xtask(&["compat", "check"]);
+
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    assert_eq!(first.findings(), vec![], "{}", first.stdout);
+    assert_eq!(
+        first.notes(),
+        vec![
+            finding("identical", "compat/sample-protocol/head"),
+            finding("identical", "compat/sample-settings/head"),
+            finding("identical", "compat/sample-store/head"),
+        ],
+        "{}",
+        first.stdout
+    );
+    assert_eq!(first.stdout, second.stdout);
+}
+
+/// The consolidated single `compat-writer` binary still enforces the two-pass
+/// determinism invariant (#1924) and catches injected nondeterminism.
+#[test]
+fn consolidated_compat_writer_detects_injected_nondeterminism() {
+    let workspace = Workspace::from_fixture("compat");
+    consolidate_fixture_writer(&workspace, true);
+
+    let outcome = workspace.xtask(&["compat", "check"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "nondeterministic",
+            "compat/sample-store/head/store.sql"
+        )],
+        "{}",
+        outcome.stderr
+    );
+    assert_eq!(outcome.code, 1);
+}

@@ -279,3 +279,150 @@ fn a_timeout_given_at_a_crawls_start_bounds_it_and_zero_is_refused() {
         "zero={zero:#?}\nreport={report:#?}"
     );
 }
+
+/// Explicit `"timeout": null` overrides a short finite `timeout.run` setting,
+/// letting a slow crawl finish `complete` (ADR 0080).
+#[test]
+fn null_timeout_at_a_crawls_start_overrides_a_short_run_timeout_setting() {
+    let env = TestEnv::new();
+
+    let report = crawl(
+        || {
+            let deps = dependencies(&env, RunStateOptions::default());
+            env.append_user_configuration("timeout.run = 200");
+            deps
+        },
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "unbounded",
+                        "seeds": seeds(3),
+                        "labels": { "page": {} },
+                        "timeout": null,
+                        "settings": {
+                            "politeness": { "domain": { "delay": 500, "concurrency": 1 } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started:#?}");
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "unbounded" }),
+                    &mut one_record,
+                )
+                .await
+        },
+    );
+
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            &report["result"]["completeness"],
+        ),
+        (&json!("finished"), &json!("complete")),
+        "report={report:#?}"
+    );
+}
+
+/// `crawl.start` of a slow crawl with an explicit per-call `timeout` (`Some(ms)`
+/// for finite, `None` for `"timeout": null`).
+fn start_slow_with_timeout(run_id: &str, timeout: Option<u64>) -> Value {
+    json!({
+        "run_id": run_id,
+        "seeds": seeds(5),
+        "labels": { "page": {} },
+        "timeout": timeout,
+        "settings": { "politeness": { "domain": { "delay": 2_000 } } },
+    })
+}
+
+/// Resuming a timed-out crawl gives the resumed Run its own fresh `timeout`
+/// clock (ADR 0102): a short timeout stops it again after making progress, and
+/// `timeout: null` lets the resumed crawl finish `complete`.
+#[test]
+fn resuming_a_timed_out_crawl_uses_a_fresh_timeout_clock() {
+    let env = TestEnv::new();
+
+    let (first_report, resumed_short, second_report, resumed_null, final_report) = crawl(
+        || {
+            let deps = dependencies(&env, RunStateOptions::default());
+            env.append_user_configuration("timeout.run = 200");
+            deps
+        },
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    start_slow_with_timeout("bounded-resume", Some(500)),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started:#?}");
+            let finish = json!({ "run_id": "bounded-resume" });
+            let first_report = client
+                .call("run.finish", finish.clone(), &mut one_record)
+                .await;
+
+            // Resume with another 500 ms timeout on a fresh clock: stops again with timeout.
+            let resumed_short = client
+                .call(
+                    "crawl.start",
+                    start_slow_with_timeout("bounded-resume", Some(500)),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let second_report = client
+                .call("run.finish", finish.clone(), &mut one_record)
+                .await;
+
+            // Resume with `timeout: null` overriding the 200 ms `timeout.run`: completes.
+            let resumed_null = client
+                .call(
+                    "crawl.start",
+                    start_slow_with_timeout("bounded-resume", None),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let final_report = client.call("run.finish", finish, &mut one_record).await;
+
+            (
+                first_report,
+                resumed_short,
+                second_report,
+                resumed_null,
+                final_report,
+            )
+        },
+    );
+
+    assert_eq!(
+        (
+            &first_report["result"]["lifecycle"],
+            &first_report["result"]["stop_reason"],
+            &resumed_short["result"]["started_as"],
+            &second_report["result"]["lifecycle"],
+            &second_report["result"]["completeness"],
+            &second_report["result"]["stop_reason"],
+            &resumed_null["result"]["started_as"],
+            &final_report["result"]["lifecycle"],
+            &final_report["result"]["completeness"],
+        ),
+        (
+            &json!("stopped"),
+            &json!({ "kind": "timeout" }),
+            &json!("resumed"),
+            &json!("stopped"),
+            &json!("incomplete"),
+            &json!({ "kind": "timeout" }),
+            &json!("resumed"),
+            &json!("finished"),
+            &json!("complete"),
+        ),
+        "first={first_report:#?}\nshort={resumed_short:#?}\nsecond={second_report:#?}\nnull={resumed_null:#?}\nfinal={final_report:#?}"
+    );
+}

@@ -6,6 +6,7 @@
 // resources, per-call `timeout` and `limits`, and closing a Daemon connection
 // leaving the Daemon and its Runs alive while closing an Attached connection
 // stops the engine.
+import { execFileSync } from "node:child_process";
 import {
   ClosedError,
   Crawl,
@@ -23,6 +24,11 @@ import { crawlListing, type Product } from "./programs/catalog.ts";
 /** Echoed cookie page text observed per Run ID by the module-level service Crawl. */
 const cookieTextByRun = new Map<string, string[]>();
 
+/** Per-URL synchronization hooks for concurrent cookie isolation tests. */
+const cookieHooksByUrl = new Map<string, (text: string) => void>();
+/** Per-URL listing hold hooks keeping Call 1 live on `1.catalog.test` while Call 2 runs. */
+const listingHooksByUrl = new Map<string, () => Promise<void>>();
+
 /** Declared once at module load and shared across concurrent service calls (ADR 0093). */
 const serviceCrawl = new Crawl();
 const listingLabel = serviceCrawl.label("listing");
@@ -31,6 +37,10 @@ const cookieLabel = serviceCrawl.label("cookie");
 const productsDataset = serviceCrawl.dataset<Product>("products", { key: ["id"] });
 
 serviceCrawl.handle(listingLabel, async (context) => {
+  const hook = listingHooksByUrl.get(context.request.url);
+  if (hook !== undefined) {
+    await hook();
+  }
   await crawlListing(context, listingLabel, productsDataset);
 });
 
@@ -57,12 +67,25 @@ serviceCrawl.handle(cookieLabel, async (context) => {
   const seen = cookieTextByRun.get(context.run.id()) ?? [];
   seen.push(text);
   cookieTextByRun.set(context.run.id(), seen);
+  const hook = cookieHooksByUrl.get(context.request.url);
+  if (hook !== undefined) {
+    hook(text);
+  }
 });
+
+/** Browser processes tied to this test's `GOODFETCH_HOME` via `--user-data-dir=`. */
+function browserProcesses(home: string): string[] {
+  if (process.platform === "win32") return [];
+  const listed = execFileSync("ps", ["-axww", "-o", "pid=,args="], { encoding: "utf8" });
+  return listed
+    .split("\n")
+    .filter((line) => line.includes(home) && line.includes("--user-data-dir="));
+}
 
 /** Fast HTTP settings so concurrent `catalog` crawls finish without politeness waits. */
 const fastSettings: CrawlSettings = {
   fetch: { tier: "http" },
-  politeness: { domain: { delay: 0 } },
+  politeness: { domain: { delay: 0, concurrency: 2 } },
 };
 
 function cacheUrl(baseUrl: string, path: string): string {
@@ -132,25 +155,52 @@ describe("a crawl inside a service", () => {
 
       // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
+      let resolveCookieSet!: () => void;
+      const callOneCookieSet = new Promise<void>((resolve) => {
+        resolveCookieSet = resolve;
+      });
+      let resolveCallTwoDone!: () => void;
+      const callTwoDone = new Promise<void>((resolve) => {
+        resolveCallTwoDone = resolve;
+      });
+      cookieHooksByUrl.set(setCookieUrl, (text) => {
+        if (text.includes("Cookie: visitor=call-one.")) {
+          resolveCookieSet();
+        }
+      });
+      // Hold Call 1 live on `1.catalog.test` while Call 2 runs against `cache.test`,
+      // so `cache.test`'s domain permit is free immediately after Call 1 sets its cookie.
+      listingHooksByUrl.set(listingUrl, async () => {
+        await callTwoDone;
+      });
       try {
         const callOne = async () => {
-          await using run = await foxhound.startCrawl(serviceCrawl, {
-            seeds: [seed(listingUrl, listingLabel), seed(setCookieUrl, cookieLabel)],
-            settings: fastSettings,
-          });
-          const report = await run.finish();
-          const records = await collectProducts(run);
-          return { runId: run.id(), report, records };
+          try {
+            await using run = await foxhound.startCrawl(serviceCrawl, {
+              seeds: [seed(listingUrl, listingLabel), seed(setCookieUrl, cookieLabel)],
+              settings: fastSettings,
+            });
+            const report = await run.finish();
+            const records = await collectProducts(run);
+            return { runId: run.id(), report, records };
+          } finally {
+            resolveCookieSet();
+          }
         };
 
         const callTwo = async () => {
-          await using run = await foxhound.startCrawl(serviceCrawl, {
-            seeds: [seed(productUrl, productLabel), seed(checkCallTwoCookie, cookieLabel)],
-            settings: fastSettings,
-          });
-          const report = await run.finish();
-          const records = await collectProducts(run);
-          return { runId: run.id(), report, records };
+          try {
+            await callOneCookieSet;
+            await using run = await foxhound.startCrawl(serviceCrawl, {
+              seeds: [seed(productUrl, productLabel), seed(checkCallTwoCookie, cookieLabel)],
+              settings: fastSettings,
+            });
+            const report = await run.finish();
+            const records = await collectProducts(run);
+            return { runId: run.id(), report, records };
+          } finally {
+            resolveCallTwoDone();
+          }
         };
 
         const callThree = async () => {
@@ -164,6 +214,7 @@ describe("a crawl inside a service", () => {
         };
 
         const [first, second] = await Promise.all([callOne(), callTwo()]);
+        listingHooksByUrl.delete(listingUrl);
         const third = await callThree();
 
         expect(first.report.lifecycle).toBe("finished");
@@ -196,6 +247,9 @@ describe("a crawl inside a service", () => {
         expect(c3.some((text) => text.includes("Cookie: none."))).toBe(true);
         expect(await liveRunCount(foxhound)).toBe(0);
       } finally {
+        cookieHooksByUrl.delete(setCookieUrl);
+        listingHooksByUrl.delete(listingUrl);
+        resolveCallTwoDone();
         await foxhound.close();
       }
     },
@@ -206,6 +260,8 @@ describe("a crawl inside a service", () => {
     { tags: ["story:11-1121"] },
     async ({ env, provingGround }) => {
       const listingUrl = await taskStartUrl(provingGround, "catalog/1");
+      const home = env.GOODFETCH_HOME;
+      if (home === undefined) throw new Error("GOODFETCH_HOME must be set");
       const disconnectReason = new Error("caller disconnected");
       const controller = new AbortController();
 
@@ -213,9 +269,9 @@ describe("a crawl inside a service", () => {
       const pageTwoReady = new Promise<void>((resolve) => {
         enteredPageTwo = resolve;
       });
-      let releasePageTwo!: () => void;
-      const pageTwoRelease = new Promise<void>((resolve) => {
-        releasePageTwo = resolve;
+      let settlePageTwoHandler!: (outcome: unknown) => void;
+      const pageTwoHandlerOutcome = new Promise<unknown>((resolve) => {
+        settlePageTwoHandler = resolve;
       });
 
       const gatedCrawl = new Crawl();
@@ -224,11 +280,23 @@ describe("a crawl inside a service", () => {
       gatedCrawl.handle(gatedListing, async (context) => {
         if (context.request.url.endsWith("/catalog/2")) {
           enteredPageTwo();
-          await pageTwoRelease;
+          try {
+            await context.page.waitForFunction("() => false");
+            settlePageTwoHandler(undefined);
+          } catch (error) {
+            settlePageTwoHandler(error);
+            throw error;
+          }
           return;
         }
         await crawlListing(context, gatedListing, gatedProducts);
       });
+
+      const browserSettings: CrawlSettings = {
+        fetch: { tier: "browser" },
+        politeness: { domain: { delay: 0 } },
+        crawl: { handler: { concurrency: 1 } },
+      };
 
       // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
@@ -239,41 +307,47 @@ describe("a crawl inside a service", () => {
           await using run = await foxhound.startCrawl(gatedCrawl, {
             seeds: [seed(listingUrl, gatedListing)],
             runId,
-            settings: fastSettings,
+            settings: browserSettings,
           });
           const waiting = run.finish({ signal: controller.signal });
           await pageTwoReady;
+          const liveBrowsers = browserProcesses(home);
+          expect(process.platform === "win32" || liveBrowsers.length > 0).toBe(true);
           controller.abort(disconnectReason);
           await waiting;
         } catch (error) {
           caught = error;
-        } finally {
-          releasePageTwo();
         }
 
         expect(caught).toBe(disconnectReason);
+        expect(await pageTwoHandlerOutcome).toBeInstanceOf(ClosedError);
+        expect(browserProcesses(home)).toEqual([]);
 
         const view = await foxhound.openCrawlRun(runId);
         const stopped = await view.report();
         await view.close();
         expect(stopped.lifecycle).toBe("stopped");
         expect(stopped.completeness).toBe("incomplete");
+        expect(stopped.checkpoint).toBeDefined();
         expect(stopped.stopReason).toMatchObject({ kind: "abort", by: "client" });
 
-        // Prove the stopped Run is resumable from its Checkpoint.
+        // Prove the stopped Run resumes from its Checkpoint and completes the catalog.
         await using resumed = await foxhound.startCrawl(serviceCrawl, {
           seeds: [seed(listingUrl, listingLabel)],
           runId,
-          settings: fastSettings,
+          settings: { ...fastSettings, crawl: { keepAlive: true } },
         });
         expect(resumed.startedAs()).toBe("resumed");
+        await resumed.retryFailed();
         const completed = await resumed.finish();
         expect(completed.lifecycle).toBe("finished");
         expect(completed.completeness).toBe("complete");
+        expect(completed.requests?.succeeded).toBe(10);
         expect(await liveRunCount(foxhound)).toBe(0);
       } finally {
         await foxhound.close();
       }
+      expect(browserProcesses(home)).toEqual([]);
     },
   );
 
@@ -295,6 +369,45 @@ describe("a crawl inside a service", () => {
             settings: fastSettings,
           }),
         ).rejects.toThrow(SettingInvalidError);
+
+        // An already-aborted signal on startCrawl rejects with its reason and starts no Run.
+        const startAbortReason = new Error("start aborted before send");
+        const abortedController = new AbortController();
+        abortedController.abort(startAbortReason);
+        await expect(
+          foxhound.startCrawl(serviceCrawl, {
+            seeds: [seed(productUrl, productLabel)],
+            signal: abortedController.signal,
+            settings: fastSettings,
+          }),
+        ).rejects.toBe(startAbortReason);
+        expect(await liveRunCount(foxhound)).toBe(0);
+
+        // Explicit `timeout: null` overrides a short finite connection `timeout.run` setting.
+        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const shortTimeoutFoxhound = await Foxhound.connect({
+          env,
+          settings: { timeout: { run: 100 } },
+        });
+        try {
+          await using unboundedRun = await shortTimeoutFoxhound.startCrawl(serviceCrawl, {
+            seeds: [
+              seed(cacheUrl(listingUrl, "/vary/ts-null-1"), cookieLabel),
+              seed(cacheUrl(listingUrl, "/vary/ts-null-2"), cookieLabel),
+            ],
+            timeout: null,
+            settings: {
+              fetch: { tier: "http" },
+              politeness: { domain: { delay: 150, concurrency: 1 } },
+            },
+          });
+          const unboundedReport = await unboundedRun.finish();
+          expect(unboundedReport.lifecycle).toBe("finished");
+          expect(unboundedReport.completeness).toBe("complete");
+          expect(unboundedReport.requests?.succeeded).toBe(2);
+        } finally {
+          await shortTimeoutFoxhound.close();
+        }
 
         // Per-call timeout stops a slow multi-page crawl early (`catalog/1`
         // with a 200 ms domain delay takes ~2 s; 250 ms stops at a safe point).
@@ -340,11 +453,14 @@ describe("a crawl inside a service", () => {
       const foxhoundBin = toolPath(testEnv.tools, "foxhound");
 
       // 1. Daemon connection close leaves Daemon and its Runs running.
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const service = await Foxhound.connect({ env, engine: "daemon" });
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const observer = await Foxhound.connect({ env, engine: "daemon" });
+      let service: Foxhound | undefined;
+      let observer: Foxhound | undefined;
+      let stopExit: { readonly code: number | null } | undefined;
       try {
+        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        service = await Foxhound.connect({ env, engine: "daemon" });
+        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        observer = await Foxhound.connect({ env, engine: "daemon" });
         expect(service.engine().kind).toBe("daemon");
         expect(observer.engine().kind).toBe("daemon");
 
@@ -380,26 +496,33 @@ describe("a crawl inside a service", () => {
         const finalStatus = asObject(await observer.call("daemon.status", {}));
         expect(numberField(finalStatus, "live_runs")).toBe(0);
       } finally {
-        await service.close();
-        await observer.close();
-        const stop = processes.spawn(foxhoundBin, ["daemon", "stop"], { env });
-        stop.child.stdout.resume();
-        stop.child.stderr.resume();
-        expect(await stop.exit).toMatchObject({ code: 0 });
+        await service?.close();
+        await observer?.close();
+        if (service !== undefined) {
+          const stop = processes.spawn(foxhoundBin, ["daemon", "stop"], { env });
+          stop.child.stdout.resume();
+          stop.child.stderr.resume();
+          stopExit = await stop.exit;
+        }
       }
+      expect(stopExit).toMatchObject({ code: 0 });
 
       // 2. Attached connection close stops its Attached engine and its live Run.
       // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const attached = await Foxhound.connect({ env, engine: "attached" });
-      expect(attached.engine().kind).toBe("attached");
       const attachedRunId = "ts-service-attached-run";
-      await attached.startCrawl(serviceCrawl, {
-        seeds: [seed(productUrl, productLabel)],
-        runId: attachedRunId,
-        settings: { ...fastSettings, crawl: { keepAlive: true } },
-      });
-      await attached.close();
-      await expect(attached.start()).rejects.toThrow(ClosedError);
+      try {
+        expect(attached.engine().kind).toBe("attached");
+        await attached.startCrawl(serviceCrawl, {
+          seeds: [seed(productUrl, productLabel)],
+          runId: attachedRunId,
+          settings: { ...fastSettings, crawl: { keepAlive: true } },
+        });
+        await attached.close();
+        await expect(attached.start()).rejects.toThrow(ClosedError);
+      } finally {
+        await attached.close();
+      }
 
       // A fresh Attached engine reads the committed state of the closed engine's Run: stopped.
       // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.

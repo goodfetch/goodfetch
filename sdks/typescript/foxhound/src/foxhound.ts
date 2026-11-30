@@ -44,7 +44,6 @@ import { attachWorkers, CrawlRun, handleRequest, type CrawlHost } from "./crawl-
 import { CrawlRunView } from "./crawl-run-view.ts";
 import { CrawlNotImportableError } from "./generated/errors.ts";
 import {
-  FoxhoundOperations,
   foxhoundOperations,
   type CrawlDeclaration,
   type CrawlExtraction,
@@ -184,7 +183,6 @@ export class Foxhound implements Connection {
   }
 
   readonly #connection: ClientConnection;
-  readonly #operations: FoxhoundOperations;
   readonly #crawlHost: CrawlHost;
   /** The crawls' Runs started on this Connection and not closed, by Run ID. */
   readonly #crawlRuns = new Map<string, CrawlRun>();
@@ -207,7 +205,6 @@ export class Foxhound implements Connection {
     this.schedules = connection.schedules;
     this.identities = connection.identities;
     const calls = connection.caller<FoxhoundOperationTypes>(foxhoundWire);
-    this.#operations = new FoxhoundOperations(calls);
     this.#crawlHost = {
       connection,
       calls,
@@ -373,6 +370,7 @@ export class Foxhound implements Connection {
     options: StartCrawlOptions & StartCodeFreeCrawlOptions,
   ): Promise<CrawlRun> {
     warnEntry(foxhoundOperations, "crawl.start");
+    options.signal?.throwIfAborted();
     const crawl = target instanceof Crawl ? target : undefined;
     const workerPlan = await prepareWorkers(options.workers);
     if (crawl === undefined && workerPlan !== undefined) {
@@ -429,9 +427,12 @@ export class Foxhound implements Connection {
     const starting = this.#connection.startRun(
       "crawl.start",
       () => {
-        if (signal === undefined) return this.#operations.crawlStart(params);
         warnDeprecatedSettings(params.settings);
-        return this.#crawlHost.calls.call("crawl.start", params, { signal });
+        return this.#crawlHost.calls.call(
+          "crawl.start",
+          params,
+          signal === undefined ? {} : { signal },
+        );
       },
       (host, started) => {
         const run = new CrawlRun(host, started, crawl, this.#crawlHost, detached);

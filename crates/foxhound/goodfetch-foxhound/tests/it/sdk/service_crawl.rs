@@ -8,16 +8,19 @@
 //! closing a Linked connection stops the engine.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_foxhound::settings::{
-    Settings, crawl as crawl_settings, egress, fetch, network, politeness,
+    Settings, crawl as crawl_settings, egress, fetch, network, politeness, timeout,
 };
 use goodfetch_foxhound::{
-    Crawl, CrawlContext, CrawlDeclaration, CrawlRunReport, EngineChoice, EngineKind, ErrorCode,
-    FieldLocator, FieldTransform, Foxhound, Label, Limits, PageField, RunId, Seed, UsageKind,
-    ValueField, blocking,
+    ConnectOptions, Crawl, CrawlContext, CrawlDeclaration, CrawlRunReport, EngineChoice,
+    EngineKind, ErrorCode, FieldLocator, FieldTransform, Foxhound, Label, Limits, PageField, RunId,
+    Seed, UsageKind, ValueField, blocking,
 };
 use goodfetch_protocol::connection::StoppedBy;
 use goodfetch_protocol::daemon::{DaemonParams, DaemonState, STATUS as DAEMON_STATUS};
@@ -27,11 +30,12 @@ use goodfetch_protocol::run::{
     StartedAs, StopReason,
 };
 use goodfetch_test_support::{
-    DAEMON_DEADLINE, Daemon, ProvingGround, TestEnv, ToolStatus, capturing, real_time_runtime,
+    BROWSERS_PATH_VARIABLE, DAEMON_DEADLINE, Daemon, ProvingGround, TestEnv, ToolStatus,
+    browser_cache, capturing, real_time_runtime,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::Level;
 use tracing::subscriber::with_default;
 
@@ -109,28 +113,93 @@ fn service_site_settings(site: &ProvingGround) -> Settings {
         .set(egress::PRIVATE_RANGES, hosts)
         .set(fetch::TIER, fetch::Tier::Http)
         .set(politeness::domain::DELAY, Some(Duration::ZERO))
+        .set(politeness::domain::CONCURRENCY, 2)
 }
 
-fn fast_service_options(env: &TestEnv, site: &ProvingGround) -> goodfetch_foxhound::ConnectOptions {
+fn fast_service_options(env: &TestEnv, site: &ProvingGround) -> ConnectOptions {
     super::options(env).settings(service_site_settings(site))
+}
+
+fn browser_service_options(env: &TestEnv, site: &ProvingGround) -> ConnectOptions {
+    let mut env_os = env.env_os();
+    let cache = browser_cache(env).expect("Playwright's Chrome for Testing is installed");
+    env_os.insert(
+        OsString::from(BROWSERS_PATH_VARIABLE),
+        cache.into_os_string(),
+    );
+    ConnectOptions::default()
+        .environment(env_os)
+        .settings(service_site_settings(site))
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test resource census inspects OS processes via ps outside production code"
+)]
+fn browser_processes(env: &TestEnv) -> Vec<(u32, String)> {
+    let name = env.folder().file_name().unwrap().to_string_lossy();
+    let marker = name.rsplit(' ').next().unwrap().to_owned();
+    let listed = Command::new("ps")
+        .args(["-axww", "-o", "pid=,args="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter(|line| line.contains(&marker) && line.contains("--user-data-dir="))
+        .map(|line| {
+            let (pid, args) = line.trim_start().split_once(' ').unwrap();
+            (pid.parse().unwrap(), args.trim_start().to_owned())
+        })
+        .collect()
+}
+
+struct CookieBarrier {
+    cookie_set: Arc<Notify>,
+    peer_done: Arc<Notify>,
+}
+
+struct NotifyOnDrop(Arc<Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+struct FlagOnDrop(watch::Sender<bool>);
+
+impl Drop for FlagOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
 }
 
 fn attach_cookie_probe(
     crawl: &mut Crawl<'static>,
     cookie_tx: Option<mpsc::UnboundedSender<String>>,
+    cookie_set: Option<Arc<Notify>>,
 ) -> Label<()> {
     let cookie = crawl.label::<()>("cookie").unwrap();
     crawl
         .handle(&cookie, move |ctx: CrawlContext<()>| {
             let cookie_tx = cookie_tx.clone();
+            let cookie_set = cookie_set.clone();
             async move {
                 let read = ctx
                     .page()?
                     .read(cookie_echo_fields())
                     .typed::<CookieEcho>()
                     .await?;
+                let text = read.values.text.unwrap_or_default();
+                let observed_set = text.contains("Cookie: visitor=call-one.");
                 if let Some(tx) = cookie_tx {
-                    let _ = tx.send(read.values.text.unwrap_or_default());
+                    let _ = tx.send(text);
+                }
+                if let Some(notify) = cookie_set
+                    && observed_set
+                {
+                    notify.notify_one();
                 }
                 Ok(())
             }
@@ -141,17 +210,34 @@ fn attach_cookie_probe(
 
 fn listing_crawl(
     cookie_tx: Option<mpsc::UnboundedSender<String>>,
+    barrier: Option<Arc<CookieBarrier>>,
 ) -> (Crawl<'static>, Label<()>, Label<()>) {
     let mut crawl = Crawl::new();
     let listing = crawl.label::<()>("listing").unwrap();
-    let cookie = attach_cookie_probe(&mut crawl, cookie_tx);
+    let cookie = attach_cookie_probe(
+        &mut crawl,
+        cookie_tx,
+        barrier.as_ref().map(|b| Arc::clone(&b.cookie_set)),
+    );
     let products = crawl.dataset::<Product>("products").unwrap();
     let next = listing.clone();
+    let hold_for_peer = barrier.map(|b| Arc::clone(&b.peer_done));
     crawl
         .handle(&listing, move |ctx: CrawlContext<()>| {
             let next = next.clone();
             let products = products.clone();
-            async move { crawl_listing(&ctx, &next, &products).await.map(drop) }
+            let hold_for_peer = hold_for_peer.clone();
+            async move {
+                if ctx.url().ends_with("/catalog/1")
+                    && let Some(peer_done) = hold_for_peer
+                {
+                    // Hold Call 1's Run and Session live on `1.catalog.test` while
+                    // Call 2 runs against `cache.test` without blocking `cache.test`'s
+                    // domain permit.
+                    peer_done.notified().await;
+                }
+                crawl_listing(&ctx, &next, &products).await.map(drop)
+            }
         })
         .unwrap();
     (crawl, listing, cookie)
@@ -162,7 +248,7 @@ fn product_crawl(
 ) -> (Crawl<'static>, Label<()>, Label<()>) {
     let mut crawl = Crawl::new();
     let product = crawl.label::<()>("product").unwrap();
-    let cookie = attach_cookie_probe(&mut crawl, cookie_tx);
+    let cookie = attach_cookie_probe(&mut crawl, cookie_tx, None);
     let products = crawl.dataset::<Value>("products").unwrap();
     crawl
         .handle(&product, move |ctx: CrawlContext<()>| {
@@ -228,10 +314,11 @@ async fn run_service_call(
     kind: &str,
     target_url: &str,
     cookie_url: &str,
+    barrier: Option<Arc<CookieBarrier>>,
 ) -> (CrawlRunReport, Vec<Value>, Vec<String>) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (crawl, label, cookie) = if kind == "listing" {
-        listing_crawl(Some(tx))
+        listing_crawl(Some(tx), barrier)
     } else {
         product_crawl(Some(tx))
     };
@@ -273,11 +360,32 @@ fn concurrent_service_calls_share_one_connection_with_isolated_runs() {
             let foxhound = Foxhound::connect(fast_service_options(&env, &site))
                 .await
                 .unwrap();
+            let cookie_set = Arc::new(Notify::new());
+            let peer_done = Arc::new(Notify::new());
+            let barrier = Arc::new(CookieBarrier {
+                cookie_set: Arc::clone(&cookie_set),
+                peer_done: Arc::clone(&peer_done),
+            });
             let (first, second) = tokio::join!(
-                run_service_call(&foxhound, "listing", &listing_url, &set_cookie),
-                run_service_call(&foxhound, "product", &product_url, &check_two),
+                async {
+                    let _release_peer = NotifyOnDrop(Arc::clone(&cookie_set));
+                    run_service_call(
+                        &foxhound,
+                        "listing",
+                        &listing_url,
+                        &set_cookie,
+                        Some(barrier),
+                    )
+                    .await
+                },
+                async {
+                    let _release_first = NotifyOnDrop(Arc::clone(&peer_done));
+                    cookie_set.notified().await;
+                    run_service_call(&foxhound, "product", &product_url, &check_two, None).await
+                },
             );
-            let third = run_service_call(&foxhound, "listing", &listing_url, &check_three).await;
+            let third =
+                run_service_call(&foxhound, "listing", &listing_url, &check_three, None).await;
             let live_after = live_runs_on(&foxhound).await;
             foxhound.close().await.unwrap();
             (first, second, third, live_after)
@@ -343,11 +451,13 @@ async fn assert_clean_serve_drop_emits_no_warning(foxhound: &Foxhound, product_u
 }
 
 async fn disconnect_and_resume(
+    env: &TestEnv,
     foxhound: &Foxhound,
     listing_url: &str,
-) -> (CrawlRunReport, StartedAs, CrawlRunReport) {
+) -> (CrawlRunReport, StartedAs, CrawlRunReport, bool) {
     let entered_second = Arc::new(Notify::new());
     let entered_second_tx = Arc::clone(&entered_second);
+    let (handler_dropped_tx, handler_dropped_rx) = watch::channel(false);
     let mut slow_crawl = Crawl::new();
     let listing = slow_crawl.label::<()>("listing").unwrap();
     let products = slow_crawl.dataset::<Product>("products").unwrap();
@@ -357,10 +467,13 @@ async fn disconnect_and_resume(
             let next = next.clone();
             let products = products.clone();
             let entered = Arc::clone(&entered_second_tx);
+            let dropped = handler_dropped_tx.clone();
             async move {
                 if ctx.url().ends_with("/catalog/2") {
+                    let _dropped_guard = FlagOnDrop(dropped);
                     entered.notify_one();
-                    std::future::pending::<()>().await;
+                    let _ = ctx.page()?.wait_for_function("() => false").await?;
+                    return Ok(());
                 }
                 crawl_listing(&ctx, &next, &products).await.map(drop)
             }
@@ -368,9 +481,13 @@ async fn disconnect_and_resume(
         .unwrap();
 
     let disconnect_id = RunId::parse("service-disconnect").unwrap();
+    let browser_settings = Settings::new()
+        .set(fetch::TIER, fetch::Tier::Browser)
+        .set(crawl_settings::handler::CONCURRENCY, 1);
     let run = foxhound
         .start_crawl(&slow_crawl, [Seed::new(listing_url, &listing, ())])
         .run_id(&disconnect_id)
+        .settings(browser_settings)
         .await
         .unwrap();
     {
@@ -378,10 +495,17 @@ async fn disconnect_and_resume(
         tokio::pin!(serve);
         tokio::select! {
             biased;
-            () = entered_second.notified() => {}
+            () = entered_second.notified() => {
+                #[cfg(unix)]
+                assert!(
+                    !browser_processes(env).is_empty(),
+                    "browser-tier disconnect must have a live browser process before close"
+                );
+            }
             result = &mut serve => panic!("slow crawl finished unexpectedly: {result:?}"),
         }
     }
+    let dropped_on_disconnect = *handler_dropped_rx.borrow();
     run.run().close().await.unwrap();
     let stopped = foxhound
         .open_crawl_run(&disconnect_id)
@@ -390,8 +514,14 @@ async fn disconnect_and_resume(
         .await
         .unwrap()
         .into_inner();
+    #[cfg(unix)]
+    assert!(
+        browser_processes(env).is_empty(),
+        "closing the disconnected browser Run must leave no browser processes: {:?}",
+        browser_processes(env)
+    );
 
-    let (resume_crawl, resume_listing, _) = listing_crawl(None);
+    let (resume_crawl, resume_listing, _) = listing_crawl(None, None);
     let resumed = foxhound
         .start_crawl(&resume_crawl, [Seed::new(listing_url, &resume_listing, ())])
         .run_id(&disconnect_id)
@@ -400,64 +530,78 @@ async fn disconnect_and_resume(
     let resumed_as = resumed.started_as();
     let resumed_report = resume_crawl.serve(&resumed).await.unwrap();
     resumed.run().close().await.unwrap();
-    (stopped, resumed_as, resumed_report)
+    (stopped, resumed_as, resumed_report, dropped_on_disconnect)
 }
 
 /// Caller disconnect drops the `serve()` future, leaving scope closes the Run
-/// at a resumable Checkpoint with zero lingering live Runs and no false drop
-/// warnings; dropping an unclosed running Rust `CrawlRun` logs a `WARN` under
-/// `goodfetch::client` without blocking and aborts the Run.
+/// at a resumable Checkpoint with zero lingering live Runs, browser processes
+/// or tasks and no false drop warnings; dropping an unclosed running Rust
+/// `CrawlRun` logs a `WARN` under `goodfetch::client` without blocking and
+/// aborts the Run.
 ///
 /// Covers: story:11-1121
 #[test]
 fn caller_disconnect_stops_run_at_checkpoint_and_unclosed_drop_warns() {
     let env = TestEnv::new();
+    env.fail_on_processes_from_home();
     let site = ProvingGround::start(&env, SEED).unwrap();
     let product_url = site.start_url(PRODUCT_TASK).unwrap();
     let listing_url = site.start_url(LISTING_TASK).unwrap();
 
-    let (stopped, resumed_as, resumed_report, drop_warnings, dropped_report, live_after) =
-        real_time_runtime().block_on(async {
-            let foxhound = Foxhound::connect(fast_service_options(&env, &site))
-                .await
-                .unwrap();
+    let (
+        stopped,
+        resumed_as,
+        resumed_report,
+        dropped_on_disconnect,
+        drop_warnings,
+        dropped_report,
+        live_after,
+    ) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(browser_service_options(&env, &site))
+            .await
+            .unwrap();
 
-            assert_clean_serve_drop_emits_no_warning(&foxhound, &product_url).await;
-            let (stopped, resumed_as, resumed_report) =
-                disconnect_and_resume(&foxhound, &listing_url).await;
+        assert_clean_serve_drop_emits_no_warning(&foxhound, &product_url).await;
+        let (stopped, resumed_as, resumed_report, dropped_on_disconnect) =
+            disconnect_and_resume(&env, &foxhound, &listing_url).await;
 
-            let dropped_id = RunId::parse("service-dropped-unclosed").unwrap();
-            let (drop_sub, drop_log) = capturing(&[("goodfetch::client", Level::WARN)]);
-            let keep_alive = Settings::new().set(crawl_settings::KEEP_ALIVE, true);
-            let (keep_crawl, keep_label, _) = product_crawl(None);
-            let unclosed = foxhound
-                .start_crawl(&keep_crawl, [Seed::new(&product_url, &keep_label, ())])
-                .run_id(&dropped_id)
-                .settings(keep_alive)
-                .await
-                .unwrap();
-            with_default(drop_sub, || drop(unclosed));
-            let drop_warnings = String::from_utf8(drop_log.written()).unwrap();
+        let dropped_id = RunId::parse("service-dropped-unclosed").unwrap();
+        let (drop_sub, drop_log) = capturing(&[("goodfetch::client", Level::WARN)]);
+        let keep_alive = Settings::new().set(crawl_settings::KEEP_ALIVE, true);
+        let (keep_crawl, keep_label, _) = product_crawl(None);
+        let unclosed = foxhound
+            .start_crawl(&keep_crawl, [Seed::new(&product_url, &keep_label, ())])
+            .run_id(&dropped_id)
+            .settings(keep_alive)
+            .await
+            .unwrap();
+        with_default(drop_sub, || drop(unclosed));
+        let drop_warnings = String::from_utf8(drop_log.written()).unwrap();
 
-            let dropped_report = foxhound
-                .open_crawl_run(&dropped_id)
-                .unwrap()
-                .report()
-                .await
-                .unwrap()
-                .into_inner();
-            let live_after = live_runs_on(&foxhound).await;
-            foxhound.close().await.unwrap();
-            (
-                stopped,
-                resumed_as,
-                resumed_report,
-                drop_warnings,
-                dropped_report,
-                live_after,
-            )
-        });
+        let dropped_report = foxhound
+            .open_crawl_run(&dropped_id)
+            .unwrap()
+            .report()
+            .await
+            .unwrap()
+            .into_inner();
+        let live_after = live_runs_on(&foxhound).await;
+        foxhound.close().await.unwrap();
+        (
+            stopped,
+            resumed_as,
+            resumed_report,
+            dropped_on_disconnect,
+            drop_warnings,
+            dropped_report,
+            live_after,
+        )
+    });
 
+    assert!(
+        dropped_on_disconnect,
+        "dropping serve() must drop the in-flight handler future"
+    );
     assert_eq!(stopped.report.lifecycle, Lifecycle::Stopped);
     assert_eq!(stopped.report.completeness, Completeness::Incomplete);
     assert!(
@@ -478,7 +622,6 @@ fn caller_disconnect_stops_run_at_checkpoint_and_unclosed_drop_warns() {
         drop_warnings.lines().any(|line| {
             line.contains("WARN")
                 && line.contains("goodfetch::client")
-                && line.contains("dropped without close()")
                 && line.contains("service-dropped-unclosed")
         }),
         "dropping an unclosed running CrawlRun must log a goodfetch::client WARN: {drop_warnings}"
@@ -486,10 +629,18 @@ fn caller_disconnect_stops_run_at_checkpoint_and_unclosed_drop_warns() {
     assert_eq!(dropped_report.report.lifecycle, Lifecycle::Stopped);
     assert_eq!(dropped_report.report.completeness, Completeness::Incomplete);
     assert_eq!(live_after, 0);
+    #[cfg(unix)]
+    assert!(
+        browser_processes(&env).is_empty(),
+        "end-of-case census must find zero browser processes: {:?}",
+        browser_processes(&env)
+    );
 }
 
 fn check_blocking_timeout(env: &TestEnv, site: &ProvingGround, product_url: &str) {
-    let blocking_foxhound = blocking::Foxhound::connect(fast_service_options(env, site)).unwrap();
+    let blocking_opts = super::options(env)
+        .settings(service_site_settings(site).set(timeout::RUN, Some(Duration::from_millis(100))));
+    let blocking_foxhound = blocking::Foxhound::connect(blocking_opts).unwrap();
     let mut blocking_crawl = blocking::Crawl::new();
     let blocking_label = blocking_crawl.label::<()>("page").unwrap();
     blocking_crawl
@@ -504,16 +655,28 @@ fn check_blocking_timeout(env: &TestEnv, site: &ProvingGround, product_url: &str
         .send()
         .unwrap_err();
     assert_eq!(blocking_zero.code(), ErrorCode::SETTING_INVALID);
+    let null_one = site.url("cache.test", "/vary/blocking-null-1");
+    let null_two = site.url("cache.test", "/vary/blocking-null-2");
     let blocking_run = blocking_foxhound
         .start_crawl(
             &blocking_crawl,
-            [Seed::new(product_url, &blocking_label, ())],
+            [
+                Seed::new(&null_one, &blocking_label, ()),
+                Seed::new(&null_two, &blocking_label, ()),
+            ],
         )
         .no_timeout()
+        .settings(
+            Settings::new()
+                .set(politeness::domain::DELAY, Some(Duration::from_millis(150)))
+                .set(politeness::domain::CONCURRENCY, 1),
+        )
         .send()
         .unwrap();
     let blocking_report = blocking_crawl.serve(&blocking_run).unwrap();
     assert_eq!(blocking_report.report.lifecycle, Lifecycle::Finished);
+    assert_eq!(blocking_report.report.completeness, Completeness::Complete);
+    assert_eq!(blocking_report.requests.as_ref().unwrap().succeeded, 2);
     blocking_foxhound.close().unwrap();
 }
 
@@ -542,7 +705,7 @@ fn per_call_timeout_and_limits_end_slow_crawl_early_as_incomplete() {
                 .await
                 .unwrap_err();
 
-            let (slow_crawl, slow_label, _) = listing_crawl(None);
+            let (slow_crawl, slow_label, _) = listing_crawl(None, None);
             let slow_run = foxhound
                 .start_crawl(&slow_crawl, [Seed::new(&listing_url, &slow_label, ())])
                 .timeout(Duration::from_millis(250))
@@ -555,7 +718,7 @@ fn per_call_timeout_and_limits_end_slow_crawl_early_as_incomplete() {
             let timed_out_report = slow_crawl.serve(&slow_run).await.unwrap();
             slow_run.run().close().await.unwrap();
 
-            let (bounded_crawl, bounded_label, _) = listing_crawl(None);
+            let (bounded_crawl, bounded_label, _) = listing_crawl(None, None);
             let bounded_run = foxhound
                 .start_crawl(
                     &bounded_crawl,

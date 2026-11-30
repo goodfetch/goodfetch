@@ -18,6 +18,8 @@ Proves four service guarantees in Python (asyncio and Trio via AnyIO):
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit, urlunsplit
@@ -36,7 +38,7 @@ from goodfetch_test_support import Product as ToolProduct
 from goodfetch_test_support import judge_task
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     from goodfetch_collie_client.generated.models import PageRead
     from goodfetch_collie_client.json_values import JSONObject
@@ -73,6 +75,12 @@ COOKIE_FIELDS: dict[str, PageField] = {
 _COOKIE_TEXT_BY_RUN: dict[str, list[str]] = {}
 """Echoed cookie text observed per Run ID by the module-level service Crawl."""
 
+_COOKIE_HOOKS_BY_URL: dict[str, Callable[[str], None]] = {}
+"""Per-URL synchronization hooks for concurrent cookie isolation tests."""
+
+_LISTING_HOOKS_BY_URL: dict[str, Callable[[], Awaitable[None]]] = {}
+"""Listing hold hooks keeping Call 1 live on `1.catalog.test` while Call 2 runs."""
+
 SERVICE_CRAWL = AsyncCrawl()
 """Declared once at module load and shared across concurrent service calls."""
 LISTING_LABEL = SERVICE_CRAWL.label("listing")
@@ -103,6 +111,9 @@ def _extract_listing_products(read: PageRead) -> list[JSONObject]:
 
 @SERVICE_CRAWL.handle(LISTING_LABEL)
 async def _handle_listing(context: AsyncCrawlContext[None]) -> None:
+    hook = _LISTING_HOOKS_BY_URL.get(context.request.url)
+    if hook is not None:
+        await hook()
     read = await context.page.read(LISTING_FIELDS)
     for record in _extract_listing_products(read):
         await context.push(PRODUCTS_DATASET, record)
@@ -127,11 +138,31 @@ async def _handle_cookie(context: AsyncCrawlContext[None]) -> None:
     read = await context.page.read(COOKIE_FIELDS)
     text = str(read.values.get("text") or "")
     _COOKIE_TEXT_BY_RUN.setdefault(context.run.id, []).append(text)
+    hook = _COOKIE_HOOKS_BY_URL.get(context.request.url)
+    if hook is not None:
+        hook(text)
+
+
+def _browser_processes(home: str) -> list[str]:
+    """Return browser processes tied to `home` via `--user-data-dir=`."""
+    if sys.platform == "win32":
+        return []
+    listed = subprocess.run(
+        ["ps", "-axww", "-o", "pid=,args="],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return [
+        line
+        for line in listed.stdout.splitlines()
+        if home in line and "--user-data-dir=" in line
+    ]
 
 
 FAST_SETTINGS: CrawlSettings = {
     "fetch": {"tier": "http"},
-    "politeness": {"domain": {"delay": timedelta(0)}},
+    "politeness": {"domain": {"delay": timedelta(0), "concurrency": 2}},
 }
 """Plain HTTP settings with zero domain delay for fast service crawl tests."""
 
@@ -189,6 +220,15 @@ async def test_concurrent_service_calls_share_connection_with_isolated_runs(
     check_call_three_cookie = _cache_url(listing_url, "/vary/call-three")
 
     results: dict[str, tuple[str, CrawlRunReport, list[object]]] = {}
+    cookie_set = anyio.Event()
+    call_two_done = anyio.Event()
+
+    def _signal_cookie_set(text: str) -> None:
+        if "Cookie: visitor=call-one." in text:
+            cookie_set.set()
+
+    async def _hold_listing_until_call_two() -> None:
+        await call_two_done.wait()
 
     async def run_call(
         key: str,
@@ -205,16 +245,33 @@ async def test_concurrent_service_calls_share_connection_with_isolated_runs(
             records = await _collect_products(run)
             results[key] = (run.id, report, records)
 
-    async with await AsyncFoxhound.connect(env=env) as foxhound:
-        async with anyio.create_task_group() as group:
-            group.start_soon(
-                run_call, "first", listing_url, LISTING_LABEL, set_cookie_url
-            )
-            group.start_soon(
-                run_call, "second", product_url, PRODUCT_LABEL, check_call_two_cookie
-            )
-        await run_call("third", listing_url, LISTING_LABEL, check_call_three_cookie)
-        live_after = await _live_run_count(foxhound)
+    async def run_first() -> None:
+        try:
+            await run_call("first", listing_url, LISTING_LABEL, set_cookie_url)
+        finally:
+            cookie_set.set()
+
+    async def run_second() -> None:
+        try:
+            await cookie_set.wait()
+            await run_call("second", product_url, PRODUCT_LABEL, check_call_two_cookie)
+        finally:
+            call_two_done.set()
+
+    _COOKIE_HOOKS_BY_URL[set_cookie_url] = _signal_cookie_set
+    _LISTING_HOOKS_BY_URL[listing_url] = _hold_listing_until_call_two
+    try:
+        async with await AsyncFoxhound.connect(env=env) as foxhound:
+            async with anyio.create_task_group() as group:
+                group.start_soon(run_first)
+                group.start_soon(run_second)
+            _LISTING_HOOKS_BY_URL.pop(listing_url, None)
+            await run_call("third", listing_url, LISTING_LABEL, check_call_three_cookie)
+            live_after = await _live_run_count(foxhound)
+    finally:
+        _COOKIE_HOOKS_BY_URL.pop(set_cookie_url, None)
+        _LISTING_HOOKS_BY_URL.pop(listing_url, None)
+        call_two_done.set()
 
     id1, r1, recs1 = results["first"]
     id2, r2, recs2 = results["second"]
@@ -258,20 +315,24 @@ async def test_cancelled_caller_task_stops_run_at_checkpoint_with_zero_leaks(
     """Cancelling the caller task ends finish() and leaving scope stops the Run."""
     # Prove the stopped Run is resumable from its Checkpoint and completes any
     # remaining pending work without leaking live Runs.
-    product_url = await anyio.to_thread.run_sync(proving_ground.start_url, "catalog/2")
     listing_url = await anyio.to_thread.run_sync(proving_ground.start_url, "catalog/1")
+    home = env["GOODFETCH_HOME"]
     page_two_entered = anyio.Event()
+    handler_settled = anyio.Event()
 
     gated_crawl = AsyncCrawl()
     gated_listing = gated_crawl.label("listing")
-    gated_product = gated_crawl.label("product")
     gated_products = gated_crawl.dataset("products", key=["id"])
 
     @gated_crawl.handle(gated_listing)
     async def handle_gated(context: AsyncCrawlContext[None]) -> None:
         if context.request.url.endswith("/catalog/2"):
             page_two_entered.set()
-            await anyio.sleep_forever()
+            try:
+                await context.page.wait_for_function("() => false")
+            finally:
+                handler_settled.set()
+            return
         read = await context.page.read(LISTING_FIELDS)
         for record in _extract_listing_products(read):
             await context.push(gated_products, record)
@@ -279,15 +340,12 @@ async def test_cancelled_caller_task_stops_run_at_checkpoint_with_zero_leaks(
         if isinstance(next_page, str):
             await context.enqueue(next_page, gated_listing)
 
-    @gated_crawl.handle(gated_product)
-    async def handle_gated_product(context: AsyncCrawlContext[None]) -> None:
-        del context
-
-    del handle_gated, handle_gated_product
+    del handle_gated
 
     run_id = "py-service-disconnect"
     disconnect_settings: CrawlSettings = {
-        **FAST_SETTINGS,
+        "fetch": {"tier": "browser"},
+        "politeness": {"domain": {"delay": timedelta(0)}},
         "crawl": {"handler": {"concurrency": 1}},
     }
     async with await AsyncFoxhound.connect(env=env) as foxhound:
@@ -297,22 +355,23 @@ async def test_cancelled_caller_task_stops_run_at_checkpoint_with_zero_leaks(
             with cancelled_scope:
                 async with await foxhound.start_crawl(
                     gated_crawl,
-                    seeds=[
-                        seed(listing_url, gated_listing),
-                        seed(product_url, gated_product),
-                    ],
+                    seeds=[seed(listing_url, gated_listing)],
                     run_id=run_id,
                     settings=disconnect_settings,
                 ) as run:
                     await run.finish()
 
-        with anyio.fail_after(15):
+        with anyio.fail_after(30):
             async with anyio.create_task_group() as group:
                 group.start_soon(caller_request)
                 await page_two_entered.wait()
+                if sys.platform != "win32":
+                    assert await anyio.to_thread.run_sync(_browser_processes, home)
                 cancelled_scope.cancel()
 
         assert cancelled_scope.cancelled_caught
+        assert handler_settled.is_set()
+        assert await anyio.to_thread.run_sync(_browser_processes, home) == []
 
         view = await foxhound.open_crawl_run(run_id)
         try:
@@ -322,24 +381,27 @@ async def test_cancelled_caller_task_stops_run_at_checkpoint_with_zero_leaks(
             await view.close()
         assert stopped.lifecycle == "stopped"
         assert stopped.completeness == "incomplete"
+        assert stopped.checkpoint is not None
         assert stopped.stop_reason is not None
         assert stopped.stop_reason.root.kind == "abort"
         assert getattr(stopped.stop_reason.root, "by", None) == "client"
 
-        # Prove the stopped Run is resumable from its Checkpoint.
+        # Prove the stopped Run resumes from its Checkpoint and completes the catalog.
         async with await foxhound.start_crawl(
             SERVICE_CRAWL,
-            seeds=[
-                seed(listing_url, LISTING_LABEL),
-                seed(product_url, PRODUCT_LABEL),
-            ],
+            seeds=[seed(listing_url, LISTING_LABEL)],
             run_id=run_id,
-            settings=disconnect_settings,
+            settings={**FAST_SETTINGS, "crawl": {"keep_alive": True}},
         ) as resumed:
             assert resumed.started_as == "resumed"
+            await resumed.retry_failed()
             completed = await resumed.finish()
         assert completed.lifecycle == "finished"
+        assert completed.completeness == "complete"
+        assert completed.requests is not None and completed.requests.succeeded == 10
         assert await _live_run_count(foxhound) == 0
+
+    assert await anyio.to_thread.run_sync(_browser_processes, home) == []
 
 
 @pytest.mark.covers("story:11-1128")
@@ -402,7 +464,10 @@ async def test_per_call_timeout_and_limits_end_slow_crawl_early(
         def _noop(context: CrawlContext[None]) -> None:
             del context
 
-        with Foxhound.connect(env=env) as sync_foxhound:
+        with Foxhound.connect(
+            env=env,
+            settings={"timeout": {"run": timedelta(milliseconds=100)}},
+        ) as sync_foxhound:
             with pytest.raises(SettingInvalidError):
                 sync_foxhound.start_crawl(
                     sync_crawl,
@@ -410,14 +475,28 @@ async def test_per_call_timeout_and_limits_end_slow_crawl_early(
                     timeout=timedelta(0),
                     settings=FAST_SETTINGS,
                 )
+            null_override_settings: CrawlSettings = {
+                "fetch": {"tier": "http"},
+                "politeness": {
+                    "domain": {
+                        "delay": timedelta(milliseconds=150),
+                        "concurrency": 1,
+                    }
+                },
+            }
             with sync_foxhound.start_crawl(
                 sync_crawl,
-                seeds=[seed(product_url, page_label)],
+                seeds=[
+                    seed(_cache_url(listing_url, "/vary/py-null-1"), page_label),
+                    seed(_cache_url(listing_url, "/vary/py-null-2"), page_label),
+                ],
                 timeout=None,
-                settings=FAST_SETTINGS,
+                settings=null_override_settings,
             ) as run:
                 report = run.finish()
             assert report.lifecycle == "finished"
+            assert report.completeness == "complete"
+            assert report.requests is not None and report.requests.succeeded == 2
 
     await anyio.to_thread.run_sync(_sync_timeout_check)
 
@@ -434,9 +513,11 @@ async def test_closing_foxhound_leaves_daemon_alive_but_stops_attached_engine(
     foxhound_bin = str(test_env.tools.path(ToolProduct.FOXHOUND.tool))
 
     # 1. Daemon connection close leaves Daemon and its Runs running.
-    service = await AsyncFoxhound.connect(env=env, engine="daemon")
-    observer = await AsyncFoxhound.connect(env=env, engine="daemon")
+    service: AsyncFoxhound | None = None
+    observer: AsyncFoxhound | None = None
     try:
+        service = await AsyncFoxhound.connect(env=env, engine="daemon")
+        observer = await AsyncFoxhound.connect(env=env, engine="daemon")
         assert service.engine.kind == "daemon"
         assert observer.engine.kind == "daemon"
 
@@ -473,25 +554,31 @@ async def test_closing_foxhound_leaves_daemon_alive_but_stops_attached_engine(
         final_status = await _daemon_status(observer)
         assert final_status["live_runs"] == 0
     finally:
-        await service.close()
-        await observer.close()
-        stop = test_env.start([foxhound_bin, "daemon", "stop"], env=env)
-        stopped_code = await exit_code(lambda: stop.wait(30))
-        assert stopped_code == 0
+        if service is not None:
+            await service.close()
+        if observer is not None:
+            await observer.close()
+        if service is not None:
+            stop = test_env.start([foxhound_bin, "daemon", "stop"], env=env)
+            stopped_code = await exit_code(lambda: stop.wait(30))
+            assert stopped_code == 0
 
     # 2. Attached connection close stops its engine and its live Run.
     attached = await AsyncFoxhound.connect(env=env, engine="attached")
-    assert attached.engine.kind == "attached"
     attached_run_id = "py-service-attached-run"
-    await attached.start_crawl(
-        SERVICE_CRAWL,
-        seeds=[seed(product_url, PRODUCT_LABEL)],
-        run_id=attached_run_id,
-        settings={**FAST_SETTINGS, "crawl": {"keep_alive": True}},
-    )
-    await attached.close()
-    with pytest.raises(ClosedError):
-        await attached.start()
+    try:
+        assert attached.engine.kind == "attached"
+        await attached.start_crawl(
+            SERVICE_CRAWL,
+            seeds=[seed(product_url, PRODUCT_LABEL)],
+            run_id=attached_run_id,
+            settings={**FAST_SETTINGS, "crawl": {"keep_alive": True}},
+        )
+        await attached.close()
+        with pytest.raises(ClosedError):
+            await attached.start()
+    finally:
+        await attached.close()
 
     async with await AsyncFoxhound.connect(env=env, engine="attached") as inspector:
         view = await inspector.open_crawl_run(attached_run_id)

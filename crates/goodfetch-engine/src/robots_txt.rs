@@ -359,7 +359,9 @@ pub enum Fetched {
 }
 
 impl Fetched {
-    /// What a response with `status` and `body` gives.
+    /// What a response with `status` and `body` gives: a `3xx` denotes a
+    /// robots.txt still redirecting past [`MAX_REDIRECTS`] (fetchers answer
+    /// [`Answer::Unreachable`] for a `3xx` naming no valid `Location`).
     pub fn of_response(status: u16, body: &[u8]) -> Self {
         match status {
             200..=299 => Self::File(parse(body)),

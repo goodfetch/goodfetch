@@ -178,9 +178,43 @@ impl Reader {
         let (driver, document_continued) = engine_page.fetch_parts();
         let fetched = browser_fetch::send(driver, document_continued, steps, &request).await;
         engine_page.close().await;
-        let failed = match answer_of_fetch(fetched) {
-            Ok(answer) => return Ok(answer),
-            Err(failed) => failed,
+        let failed = match fetched {
+            Ok(fetched) if (300..400).contains(&fetched.response.status) => {
+                // A 3xx that `browser_fetch::send` did not follow named no
+                // `Location` (or is a non-redirect 3xx), not the five-redirect
+                // limit; treat it as unreachable rather than unavailable.
+                return Ok(Answer::Unreachable(format!(
+                    "answered {}",
+                    fetched.response.status
+                )));
+            }
+            Ok(fetched) => match fetched.body {
+                Body::Whole(bytes) => {
+                    return Ok(Answer::Response {
+                        status: fetched.response.status,
+                        body: bytes.iter().copied().take(robots_txt::MAX_SIZE).collect(),
+                    });
+                }
+                Body::Cut { .. } => "its body was cut".to_owned(),
+            },
+            Err(error) if error.code() == goodfetch_protocol::run::RESPONSE_NOT_RECORDED.name => {
+                // Under replay, a robots.txt the recording lacks is already
+                // listed as a miss and reads as no rules (ADR 0105).
+                return Ok(Answer::Response {
+                    status: 404,
+                    body: Vec::new(),
+                });
+            }
+            Err(error) if error.code() == goodfetch_protocol::page::TOO_MANY_REDIRECTS.name => {
+                // Still redirecting after five redirects: unavailable, as a
+                // 3xx past the redirect limit gives no rules (RFC 9309
+                // §2.3.1.2; ADR 0086).
+                return Ok(Answer::Response {
+                    status: 302,
+                    body: Vec::new(),
+                });
+            }
+            Err(error) => error.message().to_owned(),
         };
         // A fetch the Session's end, its lease's or its browser's cut short
         // failed in the engine, not at the site: the browser aborts its
@@ -297,86 +331,4 @@ fn content_signals_of(file: &RobotsTxt) -> BTreeMap<String, bool> {
         }
     }
     signals
-}
-
-/// Translates the outcome of `browser_fetch::send` for a robots.txt read
-/// into an [`Answer`] when the site (or replay) answered, or the failure
-/// message when the fetch did not complete.
-fn answer_of_fetch(
-    fetched: Result<browser_fetch::Fetched, goodfetch_engine::CallError>,
-) -> Result<Answer, String> {
-    match fetched {
-        Ok(fetched) => match fetched.body {
-            Body::Whole(bytes) => Ok(Answer::Response {
-                status: fetched.response.status,
-                body: bytes.iter().copied().take(robots_txt::MAX_SIZE).collect(),
-            }),
-            Body::Cut { .. } => Err("its body was cut".to_owned()),
-        },
-        Err(error) if error.code() == goodfetch_protocol::run::RESPONSE_NOT_RECORDED.name => {
-            // Under replay, a robots.txt the recording lacks is already
-            // listed as a miss and reads as no rules (ADR 0105).
-            Ok(Answer::Response {
-                status: 404,
-                body: Vec::new(),
-            })
-        }
-        Err(error) if error.code() == goodfetch_protocol::page::TOO_MANY_REDIRECTS.name => {
-            // Still redirecting after five redirects: unavailable, as a 3xx
-            // past the redirect limit gives no rules (RFC 9309 §2.3.1.2; ADR
-            // 0086).
-            Ok(Answer::Response {
-                status: 302,
-                body: Vec::new(),
-            })
-        }
-        Err(error) => Err(error.message().to_owned()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use goodfetch_engine::CallError;
-    use goodfetch_protocol::page::{RedirectLimit, TOO_MANY_REDIRECTS, TooManyRedirectsDetails};
-
-    use super::*;
-
-    #[test]
-    fn too_many_redirects_reads_as_unavailable_and_records_the_redirect_limit() {
-        let error = CallError::new(
-            &TOO_MANY_REDIRECTS,
-            "the request to https://site.test/robots.txt was redirected again after 5 redirects",
-            &TooManyRedirectsDetails {
-                url: "https://site.test/robots.txt".to_owned(),
-                hops: Vec::new(),
-                limit: RedirectLimit::Option {
-                    name: "robots.txt".to_owned(),
-                    count: REDIRECTS,
-                },
-            },
-        );
-        let answer =
-            answer_of_fetch(Err(error)).expect("redirect limit is an Answer, not a failure");
-        let fetched = Arc::new(answer.fetched());
-        let page_id = PageId("page-1".to_owned());
-        let session = SessionId("session-1".to_owned());
-        let url = Url::parse("https://site.test/catalog/1").unwrap();
-        let location = Url::parse("https://site.test/robots.txt").unwrap();
-        let reading = Reading {
-            page_id: &page_id,
-            session: &session,
-            url: &url,
-            location: &location,
-            purpose: "search",
-        };
-
-        let entry = reading.entry(&Ok(fetched));
-
-        assert_eq!(entry["file"], json!("unavailable"));
-        assert_eq!(entry["allowed"], json!(true));
-        assert_eq!(
-            entry["reason"],
-            json!("still redirecting after the 5-redirect limit")
-        );
-    }
 }

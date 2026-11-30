@@ -1,3 +1,7 @@
+//! Size: one concern, the CLI orchestration, plan rendering, and record
+//! writing for `xtask gate` (ADR 0135), delegating pure planning, record
+//! signing, and history walkback to its submodules.
+//!
 //! `xtask gate`, the incremental local gate (ADR 0135): `just pre-merge all` on
 //! a head that descends from a head whose gate already ran reruns only the
 //! steps, and the members' tests, that the change since then reaches, by `xtask
@@ -18,7 +22,7 @@
 //!   and the `just` command of each step (`steps`), which `ci/pre-merge.sh`
 //!   follows.
 //! - **plan**: prints the `previous`, `head`, `members` and `unowned` lines,
-//!   the `stress.base` line, then each step's `<step>.action` (`run`, `part`,
+//!   the `stress.base` and `perf.base` lines, then each step's `<step>.action` (`run`, `part`,
 //!   `reuse`, `covered` for the Quick suite and the codegen tests, whose
 //!   tests the Pre-merge suite's units hold, `left` for a step a hosted job
 //!   leaves to the layer that owns it, or the Release cell to its own steps,
@@ -85,7 +89,7 @@ use anyhow::{Context as _, Result, bail};
 use crate::affected::{self, Job, Range, RepoPath, WorkspaceMembers};
 use crate::environment::Environment;
 use crate::{git, github, metadata, output};
-use earlier::{Previous, StressBase};
+use earlier::{PerfBase, Previous, StressBase};
 use evidence::RustInputs;
 use plan::{
     Action, GateRun, Head, Layer, LintReads, Outcome, Pin, Planned, Touched, UNOWNED, short, unit,
@@ -388,9 +392,11 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
     );
     let previous_head = previous.map(|record| record.head.as_str());
     let stress_base = earlier::stress_base(root, &members_read, records, &head, &base, &key)?;
+    let perf_base = earlier::perf_base(root, records, &head, &base, &key)?;
     let machine = render(
         previous_head,
         stress_base.last_full_gate(),
+        perf_base.last_green_perf(),
         &head,
         &members,
         &unowned,
@@ -402,6 +408,7 @@ fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {
         &hosted,
         &planned,
         &stress_base,
+        &perf_base,
         &beyond,
     ));
     output::line(machine.trim_end());
@@ -505,6 +512,7 @@ fn plan_log(
     hosted: &[GateRun],
     planned: &[Planned],
     stress_base: &StressBase,
+    perf_base: &PerfBase,
     beyond: &[String],
 ) -> String {
     let mut log = String::new();
@@ -533,6 +541,7 @@ fn plan_log(
         planned,
     ));
     log.push_str(&describe_stress_base(stress_base));
+    log.push_str(&describe_perf_base(perf_base));
     if !beyond.is_empty() {
         log.push_str(
             "Evidence reaches these members, which `xtask affected` does not select (they rerun):\n",
@@ -577,7 +586,7 @@ fn plan_dirty(plan_file: &Path, form: steps::Form) -> Result<()> {
             })
         })
         .collect();
-    let machine = render(None, None, NO_HEAD, &BTreeSet::new(), &[], &planned);
+    let machine = render(None, None, None, NO_HEAD, &BTreeSet::new(), &[], &planned);
     output::line(machine.trim_end());
     Ok(())
 }
@@ -837,6 +846,7 @@ const NO_HEAD: &str = "none";
 fn render(
     previous: Option<&str>,
     stress_base: Option<&str>,
+    perf_base: Option<&str>,
     head: &str,
     members: &BTreeSet<String>,
     unowned: &[String],
@@ -865,6 +875,7 @@ fn render(
         },
     );
     line("stress.base", stress_base.unwrap_or("-"));
+    line("perf.base", perf_base.unwrap_or("-"));
     for Planned {
         step,
         action,
@@ -923,6 +934,17 @@ fn describe_stress_base(stress_base: &StressBase) -> String {
         ),
         StressBase::NoFullGateRecorded => "The stress run compares the head with its own base: no record of an earlier full gate whose stress run passed is on the base's history, so the tests merged on the quick gate since are not run their 20 times here.\n".to_owned(),
         StressBase::RunOnTheBase | StressBase::NoTestReadsWhatMerged => String::new(),
+    }
+}
+
+fn describe_perf_base(perf_base: &PerfBase) -> String {
+    match perf_base {
+        PerfBase::LastGreenPerf(last_green) => format!(
+            "The perf step compares the head with {}, the head of the last gate whose perf step passed, so cumulative regressions merged via quick gates are caught (amended ADR 0071).\n",
+            short(last_green)
+        ),
+        PerfBase::NoPerfRecorded => "The perf step compares the head with its own base: no record of an earlier gate whose perf step passed is on the base's history.\n".to_owned(),
+        PerfBase::RunOnTheBase | PerfBase::BaseAlreadyGreen => String::new(),
     }
 }
 

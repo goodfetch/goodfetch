@@ -23,6 +23,7 @@ mod measure;
 mod protocol;
 mod pull_request;
 mod reference;
+mod reference_cache;
 mod table;
 
 use std::fmt::Write as _;
@@ -80,6 +81,17 @@ pub(crate) enum Command {
         /// affected` prints them in `bench-targets`.
         #[arg(long, default_value = "")]
         bench_targets: String,
+        /// Optional gate records directory for `perf.base` walkback to the
+        /// last green full/T3 commit (amended ADR 0071).
+        #[arg(long)]
+        records: Option<PathBuf>,
+        /// Optional path to the strictly host-local drift-reference cache JSON
+        /// (defaults to `<target_dir>/perf-reference-cache.json`).
+        #[arg(long)]
+        reference_cache: Option<PathBuf>,
+        /// Optional host fingerprint JSON override (for deterministic tests).
+        #[arg(long, hide = true)]
+        host_fingerprint: Option<String>,
     },
     /// Under the deny: measures the base's bench targets at once, then the
     /// head's, as `build` planned, then compares them like `compare`, saving
@@ -91,6 +103,12 @@ pub(crate) enum Command {
         /// The job's summary page (`GITHUB_STEP_SUMMARY`).
         #[arg(long)]
         summary: Option<PathBuf>,
+        /// Optional path to the strictly host-local drift-reference cache JSON.
+        #[arg(long)]
+        reference_cache: Option<PathBuf>,
+        /// Optional host fingerprint JSON override (for deterministic tests).
+        #[arg(long, hide = true)]
+        host_fingerprint: Option<String>,
     },
     /// Holds the measured figures to their thresholds over the base's and to
     /// their ceilings, and writes the table.
@@ -182,19 +200,52 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::Build {
             base,
             bench_targets,
+            records,
+            reference_cache,
+            host_fingerprint,
         } => {
             let targets: Vec<String> = bench_targets
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect();
-            measure::build(cargo, root, &base, &targets)?;
+            let fingerprint = host_fingerprint
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            let records = records.map(|path| environment.path(&path));
+            let reference_cache = reference_cache.map(|path| environment.path(&path));
+            measure::build(
+                cargo,
+                root,
+                &measure::BuildOptions {
+                    base: &base,
+                    targets: &targets,
+                    records: records.as_deref(),
+                    reference_cache: reference_cache.as_deref(),
+                    fingerprint,
+                },
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Run {
             pull_request,
             summary,
+            reference_cache,
+            host_fingerprint,
         } => {
-            let measured = measure::run(cargo, root)?;
+            let fingerprint = host_fingerprint
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            let reference_cache = reference_cache.map(|path| environment.path(&path));
+            let measured = measure::run(
+                cargo,
+                root,
+                &measure::RunOptions {
+                    reference_cache: reference_cache.as_deref(),
+                    fingerprint,
+                },
+            )?;
             let reports = Reports {
                 gungraun: vec![measured.head],
                 gungraun_base: vec![measured.base],

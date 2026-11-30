@@ -168,7 +168,7 @@ fn plan(
     actions: &[(&str, &str, &str, &str)],
 ) -> String {
     let mut text = format!(
-        "previous={previous}\nhead={head}\nmembers={members}\nunowned={unowned}\nstress.base=-\n"
+        "previous={previous}\nhead={head}\nmembers={members}\nunowned={unowned}\nstress.base=-\nperf.base=-\n"
     );
     let mut seen = std::collections::BTreeSet::new();
     for step in listed(workspace, "all")
@@ -1015,6 +1015,7 @@ fn a_plan_without_a_key_or_with_it_twice_ends_the_gate_at_the_step_that_needs_it
 #[case::no_previous("previous=none\n", "`previous=`")]
 #[case::no_head("head=none\n", "`head=`")]
 #[case::no_stress_base("stress.base=-\n", "`stress.base=`")]
+#[case::no_perf_base("perf.base=-\n", "`perf.base=`")]
 fn a_plan_without_its_earlier_run_or_head_starts_no_step(#[case] line: &str, #[case] key: &str) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = stand_in_just(&workspace);
@@ -1498,6 +1499,29 @@ fn a_part_of_the_stress_run_compares_its_head_with_the_last_full_gates_too() {
     assert_eq!(
         stress_calls(&run),
         ["stress full-gated earlier records/planned.earned  a :unowned"]
+    );
+}
+
+/// When the gate plan emits `perf.base=<sha>`, `ci/pre-merge.sh` passes that
+/// walkback base commit to `just perf <sha>`.
+#[test]
+fn perf_step_receives_perf_base_from_the_gate_plan() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_in = stand_in_just(&workspace);
+    let plan = no_earlier_run(&workspace, "planned").replacen(
+        "perf.base=-",
+        "perf.base=last-green-perf",
+        1,
+    );
+    std::fs::write(stand_in.join("plan"), plan).unwrap();
+
+    let run = pre_merge(&workspace, &stand_in, &["all"]);
+
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.calls.iter().any(|call| call == "perf last-green-perf"),
+        "expected `perf last-green-perf` in {:?}",
+        run.calls
     );
 }
 

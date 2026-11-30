@@ -28,7 +28,12 @@
 //! A reference build `ci/perf-reference.toml` pins (`drift.reference`, ADR
 //! 0140) goes through the same steps as the base, in its own worktree and
 //! target folder: the selected targets it has, and size-limit when it has a
-//! `.size-limit.json`, so its figures come from this job and this runner.
+//! `.size-limit.json`, so its figures come from this job and this runner, or
+//! reuses a strictly host-local fingerprinted cache (`reference_cache`).
+//!
+//! Size: one concern, the paired base/head/reference build-and-run
+//! orchestrator for `xtask perf` (ADR 0071), sharing the plan schema, worktree
+//! management, and parallel process coordination across `build` and `run`.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-process, blocking-fs and thread bans target async crates (STYLE.md)"
@@ -56,6 +61,7 @@ use super::budget;
 use super::gungraun;
 use super::protocol;
 use super::reference;
+use super::reference_cache::{self, CacheEntry, HostFingerprint, Lookup};
 
 /// The output folder, under the workspace's `target/`.
 pub(crate) const OUT: &str = "target/perf";
@@ -73,11 +79,28 @@ const REFERENCE_TARGET: &str = "perf-reference";
 /// The gungraun baseline the base is saved as.
 const BASELINE: &str = "base";
 
+/// Options controlling `xtask perf build` walkback and host-local reference
+/// caching (amended ADR 0071, #4161).
+pub(crate) struct BuildOptions<'a> {
+    pub(crate) base: &'a str,
+    pub(crate) targets: &'a [String],
+    pub(crate) records: Option<&'a Path>,
+    pub(crate) reference_cache: Option<&'a Path>,
+    pub(crate) fingerprint: Option<HostFingerprint>,
+}
+
+/// Options controlling `xtask perf run` host-local reference caching.
+pub(crate) struct RunOptions<'a> {
+    pub(crate) reference_cache: Option<&'a Path>,
+    pub(crate) fingerprint: Option<HostFingerprint>,
+}
+
 /// What `build` prepared, for `run`.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
-    /// The base commit.
+    /// The resolved base commit (walked back to `perf.base` when gate records
+    /// show an earlier last-green `perf` checkpoint).
     base: String,
     /// `<crate>/<bench target>`, as `xtask affected` selects them.
     head_targets: Vec<String>,
@@ -87,15 +110,26 @@ struct Plan {
     /// The pinned reference build, when one is pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reference: Option<Reference>,
+    /// Host-local cache path used for `drift.reference`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reference_cache: Option<PathBuf>,
+    /// Host fingerprint observed during `build`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<HostFingerprint>,
 }
 
-/// The pinned reference build, as `build` checked it out.
+/// The pinned reference build, as `build` checked it out (or matched in the
+/// host-local cache).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reference {
     commit: String,
     /// The selected targets it has too.
     targets: Vec<String>,
+    /// True when `build` found a valid host-local cache entry and skipped
+    /// checking out and compiling the reference build.
+    #[serde(default)]
+    cached: bool,
 }
 
 impl Plan {
@@ -139,10 +173,54 @@ fn reference_tree(root: &Path) -> PathBuf {
     out(root).join("reference")
 }
 
-/// Checks out `base`, and the reference build when one is pinned, and builds
-/// their and the head's `targets`.
-pub(crate) fn build(cargo: &OsStr, root: &Path, base: &str, targets: &[String]) -> Result<()> {
-    let commit = git::commit(root, base)?;
+/// Resolves `base` against optional gate `records`, walking back to `perf.base`
+/// (the last green full/T3 `perf` checkpoint) when earlier quick merges landed
+/// between the last green `perf` run and `base` (amended ADR 0071, #4161).
+pub(crate) fn resolve_perf_base(root: &Path, base: &str, records: Option<&Path>) -> Result<String> {
+    let base_commit = git::commit(root, base)?;
+    let Some(records) = records else {
+        return Ok(base_commit);
+    };
+    if let Ok(head) = git::commit(root, "HEAD") {
+        let plan_path = records.join(format!("{head}.plan"));
+        if let Ok(plan) = std::fs::read_to_string(&plan_path)
+            && let Some(walkback) = plan
+                .lines()
+                .find_map(|line| line.strip_prefix("perf.base="))
+                .filter(|value| !value.is_empty() && *value != "-")
+        {
+            return Ok(git::commit(root, walkback)?);
+        }
+    }
+    let history = git::text(root, &["rev-list", "--first-parent", &base_commit])?;
+    for ancestor in history.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if record_has_green_perf(records, ancestor) {
+            return Ok(ancestor.to_owned());
+        }
+    }
+    Ok(base_commit)
+}
+
+fn record_has_green_perf(records: &Path, commit: &str) -> bool {
+    let Ok(tsv) = std::fs::read_to_string(records.join(format!("{commit}.tsv"))) else {
+        return false;
+    };
+    let mut latest_perf = None;
+    for line in tsv.lines() {
+        let mut fields = line.split('\t');
+        if fields.next() == Some("perf") {
+            latest_perf = fields.next();
+        }
+    }
+    latest_perf == Some("pass")
+}
+
+/// Checks out `base` (walked back to `perf.base` when `options.records` is
+/// given), and the reference build when one is pinned and not cached locally,
+/// and builds their and the head's `targets`.
+pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> Result<()> {
+    let commit = resolve_perf_base(root, options.base, options.records)?;
+    let targets = options.targets;
     let reference = reference::pinned(root)?
         .map(|revision| {
             git::commit(root, &revision)
@@ -158,6 +236,14 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, base: &str, targets: &[String]) 
     let tree = base_tree(root);
     move_tree(root, &tree, &commit)?;
     let target_directory = metadata::target_directory(cargo, root)?;
+    let cache_path = options.reference_cache.map_or_else(
+        || reference_cache::default_path(&target_directory),
+        Path::to_path_buf,
+    );
+    let fingerprint = options
+        .fingerprint
+        .clone()
+        .unwrap_or_else(|| HostFingerprint::detect(root));
     // Every bench target the base has in a selected crate, so a target the
     // change renamed or removed is still measured on the base, and its
     // ceilings find their figures missing from the head (ADR 0134).
@@ -177,10 +263,6 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, base: &str, targets: &[String]) 
             })
             .collect()
     };
-    // The base's list of targets is ready above, so
-    // the base's build (then the reference's) and the head's run at the same
-    // time: each side runs its own commands, in its own folder and target
-    // folder, in the order it ran them alone, so only their overlap is new.
     let (reference, ()) = at_once(
         |builds| {
             build_side(
@@ -194,26 +276,17 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, base: &str, targets: &[String]) 
                 &base_targets,
             )?;
             reference
-                .map(|commit| -> Result<Reference> {
-                    let tree = reference_tree(root);
-                    check_out(root, &tree, &commit)?;
-                    let has = bench_targets(cargo, &tree)?;
-                    let targets: Vec<String> = targets
-                        .iter()
-                        .filter(|target| has.contains(*target))
-                        .cloned()
-                        .collect();
-                    build_side(
+                .map(|ref_commit| {
+                    prepare_reference(
                         cargo,
+                        root,
                         builds,
-                        &Side {
-                            name: "reference",
-                            tree: &tree,
-                            target_directory: &target_directory.join(REFERENCE_TARGET),
-                        },
-                        &targets,
-                    )?;
-                    Ok(Reference { commit, targets })
+                        &target_directory,
+                        &ref_commit,
+                        targets,
+                        &cache_path,
+                        &fingerprint,
+                    )
                 })
                 .transpose()
         },
@@ -234,10 +307,71 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, base: &str, targets: &[String]) 
         base_targets,
         target_directory,
         reference,
+        reference_cache: Some(cache_path),
+        fingerprint: Some(fingerprint),
     };
     std::fs::write(out.join("plan.json"), serde_json::to_vec_pretty(&plan)?)
         .context("writing the plan")?;
     Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reference-build helper threading build context and host-local cache parameters"
+)]
+fn prepare_reference(
+    cargo: &OsStr,
+    root: &Path,
+    builds: &AtOnce,
+    target_directory: &Path,
+    ref_commit: &str,
+    targets: &[String],
+    cache_path: &Path,
+    fingerprint: &HostFingerprint,
+) -> Result<Reference> {
+    let short = &ref_commit[..ref_commit.len().min(9)];
+    match reference_cache::lookup(cache_path, ref_commit, targets, fingerprint) {
+        Lookup::Hit(entry) => {
+            output::error(&format!(
+                "drift.reference: reusing host-local cache {} for {short} ({})",
+                cache_path.display(),
+                fingerprint.cpu_model
+            ));
+            return Ok(Reference {
+                commit: ref_commit.to_owned(),
+                targets: entry.targets,
+                cached: true,
+            });
+        }
+        Lookup::Miss(reason) => {
+            output::error(&format!(
+                "drift.reference: cache miss ({reason}); building reference {short}"
+            ));
+        }
+    }
+    let tree = reference_tree(root);
+    check_out(root, &tree, ref_commit)?;
+    let has = bench_targets(cargo, &tree)?;
+    let ref_targets: Vec<String> = targets
+        .iter()
+        .filter(|target| has.contains(*target))
+        .cloned()
+        .collect();
+    build_side(
+        cargo,
+        builds,
+        &Side {
+            name: "reference",
+            tree: &tree,
+            target_directory: &target_directory.join(REFERENCE_TARGET),
+        },
+        &ref_targets,
+    )?;
+    Ok(Reference {
+        commit: ref_commit.to_owned(),
+        targets: ref_targets,
+        cached: false,
+    })
 }
 
 /// Moves the kept worktree at `tree` to `commit`, leaving none of an
@@ -417,7 +551,7 @@ fn relay(from: impl Read, side: &str, write: fn(&str)) -> std::io::Result<()> {
 }
 
 /// Measures the base, then the head, as `build` planned.
-pub(crate) fn run(cargo: &OsStr, root: &Path) -> Result<Reports> {
+pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Result<Reports> {
     let out = out(root);
     let plan: Plan = serde_json::from_slice(
         &std::fs::read(out.join("plan.json"))
@@ -447,23 +581,8 @@ pub(crate) fn run(cargo: &OsStr, root: &Path) -> Result<Reports> {
         command
     })?;
     let admission = admit(cargo, root, &plan, &head_report)?;
-    let reference_report = plan
-        .reference
-        .as_ref()
-        .map(|reference| measure_reference(cargo, root, &plan, reference))
-        .transpose()?;
-    let size_reference = if plan.reference.is_some()
-        && root.join(SIZE_LIMIT_CONFIG).is_file()
-        && reference_tree(root).join(SIZE_LIMIT_CONFIG).is_file()
-    {
-        Some(size_limit(
-            root,
-            &reference_tree(root),
-            &out.join("size-reference.json"),
-        )?)
-    } else {
-        None
-    };
+    let (reference_report, size_reference, protocol_reference) =
+        resolve_reference_reports(cargo, root, &plan, options)?;
     let (size_base, size_head) = if root.join(SIZE_LIMIT_CONFIG).is_file() {
         let size_base = tree
             .join(SIZE_LIMIT_CONFIG)
@@ -474,17 +593,6 @@ pub(crate) fn run(cargo: &OsStr, root: &Path) -> Result<Reports> {
         (size_base, Some(size_head))
     } else {
         (None, None)
-    };
-    let protocol_reference = if plan.reference.is_some()
-        && protocol::has_snapshots(root)
-        && protocol::has_snapshots(&reference_tree(root))
-    {
-        Some(protocol::extract_tree(
-            &reference_tree(root),
-            &out.join("protocol-reference.json"),
-        )?)
-    } else {
-        None
     };
     let (protocol_base, protocol_head) = if protocol::has_snapshots(root) {
         let protocol_base = protocol::has_snapshots(&tree)
@@ -510,6 +618,99 @@ pub(crate) fn run(cargo: &OsStr, root: &Path) -> Result<Reports> {
         size_reference: size_reference.as_deref().map(relative),
         protocol_reference: protocol_reference.as_deref().map(relative),
     })
+}
+
+fn resolve_reference_reports(
+    cargo: &OsStr,
+    root: &Path,
+    plan: &Plan,
+    options: &RunOptions<'_>,
+) -> Result<(Option<PathBuf>, Option<PathBuf>, Option<PathBuf>)> {
+    let Some(reference) = plan.reference.as_ref() else {
+        return Ok((None, None, None));
+    };
+    let out = out(root);
+    let cache_path = options
+        .reference_cache
+        .map(Path::to_path_buf)
+        .or_else(|| plan.reference_cache.clone())
+        .unwrap_or_else(|| reference_cache::default_path(&plan.target_directory));
+    let fingerprint = options
+        .fingerprint
+        .clone()
+        .or_else(|| plan.fingerprint.clone())
+        .unwrap_or_else(|| HostFingerprint::detect(root));
+    if reference.cached
+        && let Lookup::Hit(entry) = reference_cache::lookup(
+            &cache_path,
+            &reference.commit,
+            &reference.targets,
+            &fingerprint,
+        )
+    {
+        let report = out.join("reference.jsonl");
+        std::fs::write(&report, &entry.gungraun_jsonl).context("writing cached reference.jsonl")?;
+        let size_ref = entry
+            .size_json
+            .as_deref()
+            .map(|json| -> Result<PathBuf> {
+                let path = out.join("size-reference.json");
+                std::fs::write(&path, json).context("writing cached size-reference.json")?;
+                Ok(path)
+            })
+            .transpose()?;
+        let protocol_ref = entry
+            .protocol_json
+            .as_deref()
+            .map(|json| -> Result<PathBuf> {
+                let path = out.join("protocol-reference.json");
+                std::fs::write(&path, json).context("writing cached protocol-reference.json")?;
+                Ok(path)
+            })
+            .transpose()?;
+        return Ok((Some(report), size_ref, protocol_ref));
+    }
+    let reference_report = measure_reference(cargo, root, plan, reference)?;
+    let size_reference = if root.join(SIZE_LIMIT_CONFIG).is_file()
+        && reference_tree(root).join(SIZE_LIMIT_CONFIG).is_file()
+    {
+        Some(size_limit(
+            root,
+            &reference_tree(root),
+            &out.join("size-reference.json"),
+        )?)
+    } else {
+        None
+    };
+    let protocol_reference =
+        if protocol::has_snapshots(root) && protocol::has_snapshots(&reference_tree(root)) {
+            Some(protocol::extract_tree(
+                &reference_tree(root),
+                &out.join("protocol-reference.json"),
+            )?)
+        } else {
+            None
+        };
+    let entry = CacheEntry {
+        schema_version: reference_cache::SCHEMA_VERSION,
+        commit: reference.commit.clone(),
+        targets: reference.targets.clone(),
+        fingerprint,
+        gungraun_jsonl: std::fs::read_to_string(&reference_report)
+            .context("reading reference.jsonl for cache")?,
+        size_json: size_reference
+            .as_deref()
+            .map(std::fs::read_to_string)
+            .transpose()
+            .context("reading size-reference.json for cache")?,
+        protocol_json: protocol_reference
+            .as_deref()
+            .map(std::fs::read_to_string)
+            .transpose()
+            .context("reading protocol-reference.json for cache")?,
+    };
+    reference_cache::save(&cache_path, &entry)?;
+    Ok((Some(reference_report), size_reference, protocol_reference))
 }
 
 /// Measures the `side`'s `targets` as many at once as the host has cores, each

@@ -279,10 +279,11 @@ drift = ["budget", "figure", "figures", "gungraun"]
 figure = []
 figures = ["compare", "figure"]
 gungraun = ["figure"]
-measure = ["budget", "gungraun", "protocol", "reference"]
+measure = ["budget", "gungraun", "protocol", "reference", "reference_cache"]
 protocol = ["figure"]
 pull_request = ["compare"]
 reference = ["budget", "compare", "figure", "table"]
+reference_cache = []
 table = ["compare", "figure"]
 
 # Which of `notices`'s own modules may import which.

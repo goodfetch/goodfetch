@@ -341,6 +341,7 @@ plan=""
 previous=""
 planned=""
 stress_base=""
+perf_base=""
 if [[ -n $planning ]]; then
   [[ $form != preflight ]] || echo "Preflight: the full gate's units only the gate host runs, the counted rows and the stress run, recorded by the layer preflight in $records, so the full gate on the same tree reuses them (ADR 0135)."
   [[ $form != quick ]] || echo "The quick gate: no test reads this change, so perf, the Linux-only and visual tests, the Pre-merge suite, the stress run, TLC, the MSRV build, Miri, loom, the Simulation and the Windows build under Wine do not run (xtask affected's gate=quick, ADR 0135)."
@@ -349,6 +350,8 @@ if [[ -n $planning ]]; then
   planned=$(output_value head "$plan")
   stress_base=$(output_value stress.base "$plan")
   [[ $stress_base != - ]] || stress_base=""
+  perf_base=$(output_value perf.base "$plan")
+  [[ $perf_base != - ]] || perf_base=""
 fi
 # A step's action in the plan: `run` without one.
 action() {
@@ -550,7 +553,13 @@ start_beside() {
     reuse) reused "$1" ;;
     covered | left) not_run "$1" ;;
     red) red_elsewhere "$1" ;;
-    *) beside "$@" ;;
+    *)
+      if [[ $1 == perf && -n $perf_base ]]; then
+        beside "$@" "$perf_base"
+      else
+        beside "$@"
+      fi
+      ;;
   esac
 }
 # Waits for each step started beside the host's and records it: they run

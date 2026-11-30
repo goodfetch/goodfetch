@@ -34,6 +34,7 @@ struct Plan {
     head: String,
     head_members: BTreeSet<String>,
     stress_base: String,
+    perf_base: String,
     steps: BTreeMap<String, (String, String)>,
     covered: BTreeSet<String>,
     why: BTreeMap<String, String>,
@@ -122,6 +123,7 @@ fn parse(outcome: &Outcome) -> Plan {
         head: String::new(),
         head_members: BTreeSet::new(),
         stress_base: String::new(),
+        perf_base: String::new(),
         steps: BTreeMap::new(),
         covered: BTreeSet::new(),
         why: BTreeMap::new(),
@@ -141,6 +143,7 @@ fn parse(outcome: &Outcome) -> Plan {
                 _ => panic!("an unexpected plan line: {line:?}"),
             },
             Some(("stress", "base")) => value.clone_into(&mut plan.stress_base),
+            Some(("perf", "base")) => value.clone_into(&mut plan.perf_base),
             Some((step, "action")) if value == "covered" => {
                 plan.covered.insert(step.to_owned());
             }
@@ -3434,6 +3437,8 @@ fn a_run_on_the_pull_requests_own_earlier_head_is_not_where_its_stress_run_start
     assert_eq!(second.previous, first.head);
     assert_eq!(first.stress_base, full_gate);
     assert_eq!(second.stress_base, full_gate);
+    assert_eq!(first.perf_base, full_gate);
+    assert_eq!(second.perf_base, full_gate);
 }
 
 /// A full gate covers the tests up to its head only when its stress run

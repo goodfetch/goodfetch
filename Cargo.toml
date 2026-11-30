@@ -15,6 +15,7 @@ members = [
   "crates/goodfetch-*",
   "crates/foxhound/goodfetch-*",
   "conformance/mcp/fixture-server",
+  "goodfetch-bench",
   "proving-ground",
   "xtask",
 ]

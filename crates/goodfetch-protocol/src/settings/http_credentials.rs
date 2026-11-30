@@ -9,7 +9,7 @@ use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::catalog::ValueShape;
+use crate::catalog::{SettingJson, ValueShape};
 use crate::secret_reference::SecretReference;
 
 /// One entry of `session.http_credentials` (ADR 0092).
@@ -27,6 +27,12 @@ pub struct HttpCredential {
     /// on an HTTP 401 challenge; required and non-empty.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub domains: Vec<String>,
+}
+
+impl SettingJson for HttpCredential {
+    fn into_setting_json(self) -> serde_json::Value {
+        serde_json::to_value(self).expect("invariant: HttpCredential always serializes as JSON")
+    }
 }
 
 /// Validates a list of [`HttpCredential`] entries.

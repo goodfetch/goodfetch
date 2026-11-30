@@ -38,6 +38,7 @@ pub mod extractor;
 mod fuzz;
 pub mod hook;
 pub mod index;
+pub mod kinds;
 pub mod lockfile;
 pub mod manage;
 mod manifest;

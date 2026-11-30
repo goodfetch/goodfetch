@@ -31,7 +31,6 @@ import {
   RecordingInvalidError,
   type CollieOperationTypes,
   type DaemonEndpoint,
-  type ExtractHandler,
   type HelloParams,
   type HelloResult,
   type LogLevel,
@@ -44,6 +43,8 @@ import {
   type RunLimit,
   type RunStartParams,
   type RunStarted,
+  type SdkHandlerOptions,
+  type SdkHandlerSpec,
   type SettingsExplanation,
   type UsageSetParams,
 } from "./generated/index.ts";
@@ -75,7 +76,7 @@ import {
   type TransportEnd,
 } from "./rpc.ts";
 import { resumable } from "./resumed-stream.ts";
-import { declaredHandlers, serveExtractors } from "./sdk-handlers.ts";
+import { declaredHandlers, serveSdkHandlers } from "./sdk-handlers.ts";
 import {
   carry,
   extractTraceContext,
@@ -88,7 +89,7 @@ import { batchOf, type LastRead } from "./stream.ts";
 import { normalizeRedirectUrl } from "./remote-address.ts";
 import { openWebSocket } from "./websocket-transport.ts";
 import { WEBSOCKET_SUBPROTOCOL } from "./generated/connection.ts";
-import { fromWire, toWire, type Wire } from "./wire.ts";
+import { fromWire, toWire, type Wire, type WireTypes } from "./wire.ts";
 
 /** How long opening waits for `hello`'s answer when `connect()`'s `timeout` is left out: `timeout.connect`'s default (ADR 0083). */
 const CONNECT_TIMEOUT = 30_000;
@@ -246,7 +247,7 @@ export type WorkerTarget =
   | { readonly kind: "remote"; readonly url: string; readonly token: string };
 
 /** What opening a Connection takes. */
-export interface ClientConnectionOptions {
+export interface ClientConnectionOptions extends SdkHandlerOptions {
   /** The bytes to the engine. */
   readonly transport: Transport;
   /** The Attached engine whose stdio `transport` is, when the Connection started one. */
@@ -302,14 +303,16 @@ export interface ClientConnectionOptions {
    * starts.
    */
   readonly logger?: Logger | undefined;
-  /** The program's Extractor SDK handlers, keyed by name (ADR 0104). */
-  readonly extractors?: Readonly<Record<string, ExtractHandler>> | undefined;
   /** Additional Plugin-kind SDK handler names declared in `hello.handlers` (e.g. Foxhound's `fetch` and `sink`). */
   readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
   /** Additional incoming method servers registered before `hello` (e.g. Foxhound's `fetch.request` and `sink.*`). */
   readonly extraServed?: Readonly<Record<string, Served>> | undefined;
   /** Answers `caller:<name>` Secret references at the moment of use (ADR 0092). */
   readonly resolveSecret?: SecretResolver | undefined;
+  /** Product-specific SDK handler specs (defaults to Collie's `SDK_HANDLER_SPECS`). */
+  readonly handlerSpecs?: readonly SdkHandlerSpec[] | undefined;
+  /** Product-specific wire types for handler params/results (defaults to `collieWire.types`). */
+  readonly wireTypes?: WireTypes | undefined;
 }
 
 /** What serves one kind of the engine's requests: it answers the result, or throws the error to answer. */
@@ -417,11 +420,14 @@ export class ClientConnection implements AsyncDisposable {
         this.#openOrThrow(operation);
       },
     });
-    if (options.extractors !== undefined && Object.keys(options.extractors).length > 0) {
-      this.serve(
-        "extract.content",
-        serveExtractors(options.extractors, () => this.#traceRunner),
-      );
+    for (const [wireMethod, served] of serveSdkHandlers(
+      options,
+      errorClasses,
+      () => this.#traceRunner,
+      options.wireTypes ?? collieWire.types,
+      options.handlerSpecs,
+    )) {
+      this.serve(wireMethod, served);
     }
     if (options.extraServed !== undefined) {
       for (const [method, handler] of Object.entries(options.extraServed)) {
@@ -1160,14 +1166,9 @@ export class ClientConnection implements AsyncDisposable {
   }
 
   /** `hello`'s params in the wire's form, naming the log level the engine was last told. */
-  #helloParams({
-    needs,
-    daemon,
-    settings,
-    extractors,
-    extraHandlers,
-  }: ClientConnectionOptions): unknown {
-    const handlers = declaredHandlers(extractors, extraHandlers);
+  #helloParams(options: ClientConnectionOptions): unknown {
+    const { needs, daemon, settings, handlerSpecs, extraHandlers } = options;
+    const handlers = declaredHandlers(options, handlerSpecs, extraHandlers);
     const params: HelloParams = {
       protocolVersion: PROTOCOL_VERSION,
       surface: "sdk_typescript",

@@ -1809,9 +1809,31 @@
       ]
     },
     {
+      "id": "error:browser_backend_unavailable",
+      "kind": "error",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:browser_borrowed",
       "kind": "error",
       "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:browser_handler_failed",
+      "kind": "error",
+      "area": 7,
       "milestone": null,
       "status": "active",
       "products": [
@@ -2006,6 +2028,28 @@
       ]
     },
     {
+      "id": "error:challenge_handler_failed",
+      "kind": "error",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:challenge_solver_unavailable",
+      "kind": "error",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:challenge_unsolved",
       "kind": "error",
       "area": 8,
@@ -2041,6 +2085,28 @@
       "id": "error:closed",
       "kind": "error",
       "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:code_handler_failed",
+      "kind": "error",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:code_source_unavailable",
+      "kind": "error",
+      "area": 7,
       "milestone": null,
       "status": "active",
       "products": [
@@ -2158,6 +2224,28 @@
       "id": "error:deadline_exceeded",
       "kind": "error",
       "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:decision_handler_failed",
+      "kind": "error",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:decision_provider_unavailable",
+      "kind": "error",
+      "area": 7,
       "milestone": null,
       "status": "active",
       "products": [
@@ -2759,6 +2847,17 @@
       ]
     },
     {
+      "id": "error:model_handler_failed",
+      "kind": "error",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:model_unavailable",
       "kind": "error",
       "area": 9,
@@ -3349,6 +3448,17 @@
       ]
     },
     {
+      "id": "error:proxy_handler_failed",
+      "kind": "error",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:proxy_provider_unavailable",
       "kind": "error",
       "area": 5,
@@ -3845,7 +3955,40 @@
       ]
     },
     {
+      "id": "error:search_handler_failed",
+      "kind": "error",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:search_provider_unavailable",
+      "kind": "error",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:secret_domain_not_allowed",
+      "kind": "error",
+      "area": 4,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:secret_handler_failed",
       "kind": "error",
       "area": 4,
       "milestone": null,
@@ -7329,6 +7472,50 @@
       ]
     },
     {
+      "id": "plugin-kind:browser",
+      "kind": "plugin-kind",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "plugin-kind:challenge",
+      "kind": "plugin-kind",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "plugin-kind:code",
+      "kind": "plugin-kind",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "plugin-kind:decision",
+      "kind": "plugin-kind",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "plugin-kind:extract",
       "kind": "plugin-kind",
       "area": 7,
@@ -7350,7 +7537,29 @@
       ]
     },
     {
+      "id": "plugin-kind:model",
+      "kind": "plugin-kind",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "plugin-kind:notification",
+      "kind": "plugin-kind",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "plugin-kind:proxy",
       "kind": "plugin-kind",
       "area": 7,
       "milestone": null,
@@ -7374,6 +7583,17 @@
       "id": "plugin-kind:sample_store",
       "kind": "plugin-kind",
       "area": 1,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "plugin-kind:search",
+      "kind": "plugin-kind",
+      "area": 7,
       "milestone": null,
       "status": "active",
       "products": [
@@ -11308,6 +11528,28 @@
       ]
     },
     {
+      "id": "setting:browser.backend",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:browser.block_classification",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:browser.block_resources",
       "kind": "setting",
       "area": 5,
@@ -11553,6 +11795,17 @@
       "id": "setting:cache.mode",
       "kind": "setting",
       "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:challenge.solver",
+      "kind": "setting",
+      "area": 7,
       "milestone": null,
       "status": "active",
       "products": [
@@ -14358,6 +14611,17 @@
       "id": "setting:schedule.wake_threshold",
       "kind": "setting",
       "area": 10,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:search.provider",
+      "kind": "setting",
+      "area": 7,
       "milestone": null,
       "status": "active",
       "products": [

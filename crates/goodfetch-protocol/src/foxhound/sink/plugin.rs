@@ -281,6 +281,11 @@ pub const SINK_PLUGIN_KIND: PluginKind = PluginKind {
         },
     ],
     chosen_by: Some(&SINKS),
+    sdk_option: Some("sinks"),
+    sdk_builder: Some("sink"),
+    sdk_stream: None,
+    handler_failed: Some(&SINK_HANDLER_FAILED),
+    unavailable: Some(&SINK_UNAVAILABLE),
     stability: Stability::Experimental,
     arrived_in: ARRIVED_IN,
 };

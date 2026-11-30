@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 90] = [
+pub const MODULES: [&Entries; 91] = [
     &connection::ENTRIES,
     &log::ENTRIES,
     &mcp::ENTRIES,
@@ -78,6 +78,7 @@ pub const MODULES: [&Entries; 90] = [
     &group::ENTRIES,
     &plugin::hook::ENTRIES,
     &plugin::index::ENTRIES,
+    &plugin::kinds::ENTRIES,
     &plugin::manage::ENTRIES,
     &plugin::net::ENTRIES,
     &plugin::notification::ENTRIES,

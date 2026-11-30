@@ -14,12 +14,14 @@ use std::time::Duration;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::plugin_host::instance::UncertainReporter;
-use goodfetch_engine::plugin_kinds::Accounts;
 use goodfetch_engine::plugin_kinds::notification::{
     NotificationDriver, NotificationPrimitives, NotificationSendFailure,
 };
+use goodfetch_engine::plugin_kinds::{Accounts, Failure as PluginFailure};
 use goodfetch_protocol::notifications::NotificationEvent;
-use goodfetch_protocol::plugin::notification::NotificationSendParams;
+use goodfetch_protocol::plugin::notification::{
+    NOTIFICATION_HANDLER_FAILED, NotificationSendParams,
+};
 use url::Url;
 
 use crate::driver::Channel;
@@ -176,11 +178,22 @@ impl<P: NotificationPrimitives> NotificationCall for PluginNotificationCall<P> {
             event: params.event,
             text: params.text.to_owned(),
             link: params.link.map(|url| url.as_str().to_owned()),
+            handler: None,
         };
         match driver.send(&wire).await {
             Ok(()) => Ok(()),
             Err(NotificationSendFailure::Uncertain(_)) => Err(CallFailure::Uncertain),
             Err(NotificationSendFailure::Failed(failure)) => {
+                if let PluginFailure::Answered(error) = &failure
+                    && error.code() == NOTIFICATION_HANDLER_FAILED.name
+                    && error
+                        .details()
+                        .and_then(|details| details.get("exception_type"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                {
+                    return Err(CallFailure::Other(ChannelText::new(error.message())));
+                }
                 let error = failure.into_error();
                 let retry_after = error
                     .details()

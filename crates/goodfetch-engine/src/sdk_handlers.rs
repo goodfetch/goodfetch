@@ -46,12 +46,20 @@ fn single_key_setting(kind: &PluginKind) -> Option<&'static Setting> {
         .filter(|setting| !matches!(setting.kind, goodfetch_protocol::catalog::ValueKind::Map(_)))
 }
 
+/// Built-in browser backend names that no Browser backend handler may shadow.
+const BUILT_IN_BROWSER_BACKENDS: &[&str] = &["chromium"];
+
+/// Built-in Proxy provider names that no Proxy provider handler may shadow.
+const BUILT_IN_PROXY_PROVIDERS: &[&str] = &["bright_data", "oxylabs", "apify", "list"];
+
 /// The built-in names reserved for `kind`, which no SDK handler of `kind`
 /// may shadow (ADR 0104).
 fn built_in_names(kind: &str) -> &'static [&'static str] {
     match kind {
+        "browser" => BUILT_IN_BROWSER_BACKENDS,
         "extract" => CONTENT_EXTRACTORS,
         "notification" => &BUILT_IN_TYPES,
+        "proxy" => BUILT_IN_PROXY_PROVIDERS,
         "secret" => BUILT_IN_SECRET_SCHEMES,
         _ => &[],
     }
@@ -316,6 +324,38 @@ pub(crate) fn chosen_sdk_handler_key(
                         && secrets.contains(scheme)
                     {
                         return Some(format!("secrets.{secret_name}"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(code_sources) = handlers.get("code") {
+        for map in [run_settings, connection_settings] {
+            if let Some(Value::Object(entries)) = lookup_dotted(map, "secrets.placeholders") {
+                for (placeholder_name, entry) in entries {
+                    if let Some(source) = entry
+                        .as_object()
+                        .and_then(|obj| obj.get("code_source"))
+                        .and_then(Value::as_str)
+                        && code_sources.contains(source)
+                    {
+                        return Some(format!(
+                            "secrets.placeholders.{placeholder_name}.code_source"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(models) = handlers.get("model") {
+        for map in [run_settings, connection_settings] {
+            if let Some(Value::Object(entries)) = lookup_dotted(map, "model") {
+                for (field, value) in entries {
+                    if let Some(reference) = value.as_str()
+                        && let Some((provider, _)) = reference.split_once('/')
+                        && models.contains(provider)
+                    {
+                        return Some(format!("model.{field}"));
                     }
                 }
             }

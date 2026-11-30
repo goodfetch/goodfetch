@@ -572,6 +572,13 @@ pub const FILTER_LIST_EXTRA_SCRIPTLETS: SharedTypeValue = kind(
     "Extra Filter-list scriptlets from `filter_lists.extra` ran on a page, recorded under the configuration layer that set the list rather than as the engine's own acceptance (ADR 0047).",
 );
 
+/// A Run switched off a costly per-page feature that is on by default
+/// (ADR 0138), recorded once per run per key.
+pub const FEATURE_SWITCHED_OFF: SharedTypeValue = kind(
+    "feature_switched_off",
+    "A run switched off a per-page feature that is on by default (`browser.block_classification`, or in Foxhound `provenance.log`, `dataset.records`, `fetch.block_classification`, `crawl.trap_links.avoid` or `fetch.http_from: transport`), once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0138): no page of the run does that feature's work.",
+);
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -608,5 +615,6 @@ pub const ENTRIES: Entries = Entries {
         HUMAN_PAUSE_ENDED,
         CONSENT_WALL_ACCEPTED,
         FILTER_LIST_EXTRA_SCRIPTLETS,
+        FEATURE_SWITCHED_OFF,
     ],
 };

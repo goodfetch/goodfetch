@@ -239,7 +239,8 @@ struct Load<'a> {
     /// The URL of each hop, the first included.
     chain: Vec<String>,
     /// Whether the Session's proxy was asked for its credentials already.
-    authenticated: bool,
+    authenticated_proxy: bool,
+    authenticated_server: bool,
     /// Where the Session's egress relay's refusals stood as the load
     /// began, if it has a relay.
     relay_mark: Option<u64>,
@@ -270,7 +271,8 @@ impl<'a> Load<'a> {
             request,
             network_id: None,
             chain: Vec::new(),
-            authenticated: false,
+            authenticated_proxy: false,
+            authenticated_server: false,
             relay_mark: driver.relay().map(crate::egress_relay::EgressRelay::mark),
             answered: None,
             from_the_network: true,
@@ -1007,10 +1009,13 @@ impl<'a> Load<'a> {
     /// `proxy_auth_failed`, which ends the load, when the Session's proxy
     /// refused them or asked for some it does not have (ADR 0053).
     async fn authenticate(&mut self, challenge: AuthChallenge) -> Option<CallError> {
-        let challenged = authentication::answer(self.driver, &challenge, || {
-            std::mem::replace(&mut self.authenticated, true)
-        })
-        .await;
+        let flag = if challenge.by_proxy() {
+            &mut self.authenticated_proxy
+        } else {
+            &mut self.authenticated_server
+        };
+        let challenged =
+            authentication::answer(self.driver, &challenge, || std::mem::replace(flag, true)).await;
         went(
             self.page
                 .continue_with_auth(challenge.id(), challenged.response)

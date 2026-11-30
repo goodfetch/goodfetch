@@ -62,6 +62,8 @@ async def reaches_a_run_it_does_not_drive(
     assert_type(sync_connection.start_catalog_run(replay), Run)
     assert_type(sync_connection.open_run("checkout-replay"), RunView)
     await connection.start_catalog_run("plans/checkout.json")  # type: ignore[arg-type]
+    await connection.start(detached=True)  # type: ignore[call-arg]
+    sync_connection.start(detached=True)  # type: ignore[call-arg]
 
 
 async def reaches_the_schedules(

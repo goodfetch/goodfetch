@@ -5,8 +5,8 @@
 //! reaches a Daemon ([`crate::EngineChoice`]).
 
 use goodfetch_collie_client::{
-    ClientConnection, Connection, Error, EventStream, HandlerCall, HandlerlessStart, Identities,
-    Query, RawCall, RunView, Schedules, SecretRequest, Start,
+    ClientConnection, Connection, Error, EventStream, HandlerlessStart, Identities, Query, RawCall,
+    RunView, Schedules, SecretRequest, Start,
 };
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
@@ -311,50 +311,6 @@ impl Collie {
         self.linked.connection().explain_settings()
     }
 
-    /// Opens the [`EventStream`] of `extract.content` calls for the Extractor
-    /// SDK handler `name` declared in [`ConnectOptions::extractor`] (ADRs
-    /// 0081 and 0104). Spawns no task; a second stream or an undeclared name
-    /// fails with `setting_invalid`; a call dropped unanswered fails with
-    /// `extractor_unavailable` (retryable).
-    ///
-    /// # Errors
-    ///
-    /// `setting_invalid` when `name` was not declared or another stream is
-    /// open for `name`, and `closed` once the connection is closed.
-    pub fn extract_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
-        self.linked.connection().extract_requests(name)
-    }
-
-    /// Opens the [`EventStream`] of `notification.send` calls for the
-    /// Notification channel SDK handler `name` declared in
-    /// [`ConnectOptions::notification_channel`] (ADRs 0081 and 0104). Spawns
-    /// no task; a second stream or an undeclared name fails with
-    /// `setting_invalid`; a call dropped unanswered fails with
-    /// `notification_channel_unavailable` (retryable).
-    ///
-    /// # Errors
-    ///
-    /// `setting_invalid` when `name` was not declared or another stream is
-    /// open for `name`, and `closed` once the connection is closed.
-    pub fn notification_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
-        self.linked.connection().notification_requests(name)
-    }
-
-    /// Opens the [`EventStream`] of `secret.resolve` calls for the Secret
-    /// provider SDK handler `name` declared in
-    /// [`ConnectOptions::secret_provider`] (ADRs 0081 and 0104). Spawns no
-    /// task; a second stream or an undeclared name fails with
-    /// `setting_invalid`; a call dropped unanswered fails with
-    /// `secret_unavailable`.
-    ///
-    /// # Errors
-    ///
-    /// `setting_invalid` when `name` was not declared or another stream is
-    /// open for `name`, and `closed` once the connection is closed.
-    pub fn secret_provider_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
-        self.linked.connection().secret_provider_requests(name)
-    }
-
     /// Closes the connection for every clone: first every Run it started
     /// that still runs, then the linked engine, which checkpoints and stops;
     /// returns once it has stopped, or once `timeout.close` has run out.
@@ -395,6 +351,8 @@ impl Collie {
         Ok(Self { linked })
     }
 }
+
+goodfetch_collie_client::impl_collie_plugin_streams!(Collie);
 
 /// The Connection both Products' connections implement (ADRs 0095 and
 /// 0099), so a helper taking `&impl Connection` takes a `Collie`; its

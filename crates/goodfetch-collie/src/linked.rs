@@ -79,6 +79,7 @@ pub struct ConnectOptions {
     settings: Settings,
     project: ProjectChoice,
     handlers: BTreeMap<String, BTreeSet<String>>,
+    duplicate_handlers: Vec<(&'static str, String)>,
     resolve_secret: bool,
 }
 
@@ -97,6 +98,7 @@ impl fmt::Debug for ConnectOptions {
             .field("settings", &self.settings)
             .field("project", &self.project)
             .field("handlers", &self.handlers)
+            .field("duplicate_handlers", &self.duplicate_handlers)
             .field("resolve_secret", &self.resolve_secret)
             .finish()
     }
@@ -199,53 +201,15 @@ impl ConnectOptions {
         self
     }
 
-    /// Declares an Extractor SDK handler named `name` on this connection
-    /// (ADR 0104): sent in `hello` so Runs started by this connection route
-    /// `extract.content` calls for `name` back to this Client.
-    #[must_use]
-    pub fn extractor(mut self, name: impl Into<String>) -> Self {
-        self.handlers
-            .entry(
-                goodfetch_protocol::plugin::extractor::EXTRACTOR
-                    .name
-                    .to_owned(),
-            )
+    pub(crate) fn register_handler(&mut self, kind: &'static str, name: String) {
+        if !self
+            .handlers
+            .entry(kind.to_owned())
             .or_default()
-            .insert(name.into());
-        self
-    }
-
-    /// Declares a Notification channel SDK handler named `name` on this
-    /// connection (ADR 0104): sent in `hello` so Runs started by this
-    /// connection route `notification.send` calls for `name` back to this
-    /// Client.
-    #[must_use]
-    pub fn notification_channel(mut self, name: impl Into<String>) -> Self {
-        self.handlers
-            .entry(
-                goodfetch_protocol::plugin::notification::NOTIFICATION_CHANNEL
-                    .name
-                    .to_owned(),
-            )
-            .or_default()
-            .insert(name.into());
-        self
-    }
-
-    /// Declares a Secret provider SDK handler named `name` on this connection
-    /// (ADR 0104): sent in `hello` so Runs started by this connection route
-    /// `secret.resolve` calls for `name` back to this Client.
-    #[must_use]
-    pub fn secret_provider(mut self, name: impl Into<String>) -> Self {
-        self.handlers
-            .entry(
-                goodfetch_protocol::plugin::secret::SECRET_PROVIDER
-                    .name
-                    .to_owned(),
-            )
-            .or_default()
-            .insert(name.into());
-        self
+            .insert(name.clone())
+        {
+            self.duplicate_handlers.push((kind, name));
+        }
     }
 
     /// Declares a Plugin-kind SDK handler named `name` under `kind` on this
@@ -287,6 +251,25 @@ impl ConnectOptions {
         reason = "the SDK's connect(), given no environment map, reads the process environment once, the one reader besides main (ADR 0083)"
     )]
     fn into_parts(self) -> Result<Parts, Error> {
+        if let Some((kind, name)) = self.duplicate_handlers.first() {
+            let key = goodfetch_collie_client::plugins::PLUGIN_KIND_SPECS
+                .iter()
+                .find(|spec| spec.kind == *kind)
+                .and_then(|spec| spec.chosen_by)
+                .map_or_else(|| format!("handlers.{kind}"), str::to_owned);
+            return Err(Error::setting_invalid(
+                format!("SDK handler `{name}` of kind `{kind}` was registered more than once"),
+                &SettingInvalidDetails {
+                    key: key.clone(),
+                    layer: None,
+                    reason: format!("duplicate `{kind}` handler `{name}`"),
+                    limit: None,
+                    fix: Some(format!(
+                        "Register each `{kind}` handler name once on `ConnectOptions` (for `{key}`)."
+                    )),
+                },
+            ));
+        }
         self.timeout.check()?;
         let listener_queue = self
             .max_listener_queue
@@ -315,6 +298,8 @@ impl ConnectOptions {
         })
     }
 }
+
+goodfetch_collie_client::impl_connect_options_plugin_builders!(ConnectOptions);
 
 /// The connect's error for a deployment variable `check_environment`
 /// refused, as the TypeScript and Python SDKs raise it.

@@ -1232,6 +1232,20 @@
       ],
       "type": "object"
     },
+    "BrowserBackendUnavailableDetails": {
+      "description": "What `browser_backend_unavailable` details.",
+      "properties": {
+        "backend": {
+          "arrived_in": "0.1",
+          "description": "The Browser backend's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "backend"
+      ],
+      "type": "object"
+    },
     "BrowserCacheEntry": {
       "additionalProperties": false,
       "description": "One Pinned artifact's entry in the Browser cache, `entry.json` beside its\nfiles: what it is, the digest its files have, and when it was installed\nand last used, which the clean-up reads (ADR 0098).",
@@ -1380,6 +1394,47 @@
       },
       "required": [
         "executable"
+      ],
+      "type": "object"
+    },
+    "BrowserLaunchParams": {
+      "description": "What `browser.launch` sends a Browser backend Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "arrived_in": "0.1",
+          "description": "The Session ID requesting a browser.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "BrowserLaunchResult": {
+      "additionalProperties": false,
+      "description": "What a Browser backend Plugin or SDK handler answers to `browser.launch`.",
+      "properties": {
+        "cdp_url": {
+          "arrived_in": "0.1",
+          "description": "The CDP WebSocket URL of the supplied browser.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cdp_url"
       ],
       "type": "object"
     },
@@ -3080,6 +3135,75 @@
       ],
       "type": "object"
     },
+    "ChallengeSolveParams": {
+      "description": "What `challenge.solve` sends a Challenge solver Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "arrived_in": "0.1",
+          "description": "The challenge kind identifier.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL where the challenge appeared.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ChallengeSolveResult": {
+      "additionalProperties": false,
+      "description": "What a Challenge solver Plugin or SDK handler answers to `challenge.solve`.",
+      "properties": {
+        "solved": {
+          "arrived_in": "0.1",
+          "description": "Whether the challenge was solved.",
+          "type": "boolean"
+        },
+        "token": {
+          "arrived_in": "0.1",
+          "description": "Optional token produced by solving the challenge.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "solved"
+      ],
+      "type": "object"
+    },
+    "ChallengeSolverUnavailableDetails": {
+      "description": "What `challenge_solver_unavailable` details.",
+      "properties": {
+        "solver": {
+          "arrived_in": "0.1",
+          "description": "The Challenge solver's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "solver"
+      ],
+      "type": "object"
+    },
     "Check": {
       "additionalProperties": false,
       "description": "One check of a Journey's outcome.",
@@ -3663,6 +3787,77 @@
         }
       ],
       "open": true
+    },
+    "CodeReadParams": {
+      "description": "What `code.read` sends a Code source Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "Optional domain requesting the one-time code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "Optional extra filter metadata.",
+          "type": "object"
+        },
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The code source name from `secrets.placeholders.<name>.code_source`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    },
+    "CodeReadResult": {
+      "additionalProperties": false,
+      "description": "What a Code source Plugin or SDK handler answers to `code.read`.\nIts `Debug` redacts `code`.",
+      "properties": {
+        "code": {
+          "arrived_in": "0.1",
+          "description": "The one-time code value; held as a zeroizing secret by the engine.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
+    "CodeSourceUnavailableDetails": {
+      "description": "What `code_source_unavailable` details.",
+      "properties": {
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The Code source's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
     },
     "CommandError": {
       "additionalProperties": true,
@@ -7229,6 +7424,78 @@
       ],
       "type": "object"
     },
+    "DecisionDecideParams": {
+      "description": "What `decision.decide` sends a Decision provider Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "arrived_in": "0.1",
+          "description": "The candidate options to choose from.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "prompt": {
+          "arrived_in": "0.1",
+          "description": "The decision prompt.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "prompt",
+        "options"
+      ],
+      "type": "object"
+    },
+    "DecisionDecideResult": {
+      "additionalProperties": false,
+      "description": "What a Decision provider Plugin or SDK handler answers to `decision.decide`.",
+      "properties": {
+        "choice": {
+          "arrived_in": "0.1",
+          "description": "The chosen option.",
+          "type": "string"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Optional explanation of the choice.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "choice"
+      ],
+      "type": "object"
+    },
+    "DecisionProviderUnavailableDetails": {
+      "description": "What `decision_provider_unavailable` details.",
+      "properties": {
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The Decision provider's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
     "Declared": {
       "description": "The rows a list declares: a count, or `unknown` for `-1`.",
       "oneOf": [
@@ -7705,6 +7972,49 @@
         "unchanged",
         "gone",
         "changed"
+      ],
+      "type": "object"
+    },
+    "DomainNotAllowedDetails": {
+      "description": "What `domain_not_allowed` details (ADRs 0056 and 0092; tickets #745 and #746).",
+      "properties": {
+        "allowed": {
+          "arrived_in": "0.1",
+          "description": "The registrable domains allowed by the Session's source.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The registrable domain that was outside the Session source's allowed `domains`.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Suggested fix.",
+          "type": "string"
+        },
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The `session.source` kind that bound the Session (`running_browser`,\n`cdp_url`, `profile_directory`, etc.).",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The target URL when a navigation was refused; absent for cookie operations.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "domain",
+        "allowed",
+        "source",
+        "fix"
       ],
       "type": "object"
     },
@@ -12065,6 +12375,28 @@
         "raised_by",
         "since"
       ],
+      "type": "object"
+    },
+    "HumanPauseDeclinedDetails": {
+      "description": "What `human_pause_declined` details.",
+      "properties": {
+        "note": {
+          "arrived_in": "0.1",
+          "description": "The note the person gave when declining.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "person": {
+          "arrived_in": "0.1",
+          "description": "Who declined the pause, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "HumanPauseResult": {
@@ -16976,6 +17308,73 @@
       ],
       "type": "object"
     },
+    "ModelCompleteParams": {
+      "description": "What `model.complete` sends a Model provider Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "arrived_in": "0.1",
+          "description": "The model name within this provider (the `<model>` part of `<provider>/<model>`).",
+          "type": "string"
+        },
+        "prompt": {
+          "arrived_in": "0.1",
+          "description": "The prompt text for the model call.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "prompt"
+      ],
+      "type": "object"
+    },
+    "ModelCompleteResult": {
+      "additionalProperties": false,
+      "description": "What a Model provider Plugin or SDK handler answers to `model.complete`.",
+      "properties": {
+        "input_tokens": {
+          "arrived_in": "0.1",
+          "description": "Input token count, when reported.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "arrived_in": "0.1",
+          "description": "Output token count, when reported.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "The generated response text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
     "ModelContent": {
       "description": "One part of what the model is shown.",
       "oneOf": [
@@ -19240,6 +19639,38 @@
           "arrived_in": "0.1",
           "description": "The event ID of the Notification that was being sent.",
           "type": "string"
+        },
+        "exception_message": {
+          "arrived_in": "0.1",
+          "description": "The exception's message when an SDK handler raised.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_stack": {
+          "arrived_in": "0.1",
+          "description": "The stack trace frames in the program's code; empty from Rust.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_type": {
+          "arrived_in": "0.1",
+          "description": "The exception's type name when an SDK handler raised; `BoxError` or\n`panic` from Rust (ADR 0109).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The SDK handler's name when an SDK handler failed; absent for a\nprocess Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -19296,6 +19727,14 @@
           "arrived_in": "0.1",
           "description": "The event ID, the channel's idempotency key.",
           "type": "string"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK\nhandler; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "link": {
           "arrived_in": "0.1",
@@ -22496,6 +22935,44 @@
         }
       ]
     },
+    "PluginHandlerFailedDetails": {
+      "description": "Shared detail payload for a Plugin kind's `<kind>_handler_failed` Error\ncode when an SDK handler raises a non-`GoodfetchError` (ADR 0104).",
+      "properties": {
+        "exception_message": {
+          "arrived_in": "0.1",
+          "description": "The exception's message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_stack": {
+          "arrived_in": "0.1",
+          "description": "The stack trace frames in the program's code; empty from Rust.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_type": {
+          "arrived_in": "0.1",
+          "description": "The exception's type name (`BoxError` or `panic` from Rust, ADR 0109).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "handler"
+      ],
+      "type": "object"
+    },
     "PluginHelloParams": {
       "description": "What the starter of a Plugin says in its `hello`. A field a newer\nstarter adds is read as absent.",
       "properties": {
@@ -24457,6 +24934,79 @@
       "required": [
         "version",
         "seed"
+      ],
+      "type": "object"
+    },
+    "ProxyAcquireParams": {
+      "description": "What `proxy.acquire` sends a Proxy provider Plugin or SDK handler\n(ADRs 0021, 0104 and 0129; issue 1354): `{ session_id, domain, replacing }`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The target domain, when known before opening the Session.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "replacing": {
+          "arrived_in": "0.1",
+          "description": "The proxy server URL being replaced on escalation, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "arrived_in": "0.1",
+          "description": "The Session ID receiving the proxy.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "ProxyAcquireResult": {
+      "additionalProperties": false,
+      "description": "What a Proxy provider Plugin or SDK handler answers to `proxy.acquire`:\n`{ server, username?, password? }`. Its `Debug` redacts `password`.",
+      "properties": {
+        "password": {
+          "arrived_in": "0.1",
+          "description": "Optional proxy password; held as a zeroizing secret by the engine and\nnever logged.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "server": {
+          "arrived_in": "0.1",
+          "description": "The proxy server URL (`http://`, `socks5://`, or `socks5h://`).",
+          "type": "string"
+        },
+        "username": {
+          "arrived_in": "0.1",
+          "description": "Optional proxy username.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "server"
       ],
       "type": "object"
     },
@@ -31824,6 +32374,105 @@
       ],
       "type": "object"
     },
+    "SearchHit": {
+      "additionalProperties": false,
+      "description": "One search hit returned by a Search provider.",
+      "properties": {
+        "snippet": {
+          "arrived_in": "0.1",
+          "description": "Optional snippet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "arrived_in": "0.1",
+          "description": "Optional title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The hit's URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "SearchProviderUnavailableDetails": {
+      "description": "What `search_provider_unavailable` details.",
+      "properties": {
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The Search provider's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
+    "SearchQueryParams": {
+      "description": "What `search.query` sends a Search provider Plugin or SDK handler.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Optional maximum number of hits requested.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "query": {
+          "arrived_in": "0.1",
+          "description": "The search query text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "SearchQueryResult": {
+      "additionalProperties": false,
+      "description": "What a Search provider Plugin or SDK handler answers to `search.query`.",
+      "properties": {
+        "results": {
+          "arrived_in": "0.1",
+          "description": "The ordered search hits.",
+          "items": {
+            "$ref": "#/$defs/SearchHit"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "results"
+      ],
+      "type": "object"
+    },
     "SecretDomainNotAllowedDetails": {
       "description": "What `secret_domain_not_allowed` details.",
       "properties": {
@@ -32043,6 +32692,14 @@
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK\nhandler; absent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "reference": {
           "arrived_in": "0.1",
@@ -32557,6 +33214,26 @@
     },
     "SessionLoginHandled": {
       "description": "What the Client replies to `session.login` once its `login` function ends;\nan error reply chains the exception onto `logged_out` if later steps do\nnot recover, or records it in the Run trace and Provenance if they do.",
+      "type": "object"
+    },
+    "SessionNotSavableDetails": {
+      "description": "What `session_not_savable` details (ADR 0092; ticket #737).",
+      "properties": {
+        "alternative": {
+          "arrived_in": "0.1",
+          "description": "The import kind that works instead (e.g. `state_file` or `installed_browser`).",
+          "type": "string"
+        },
+        "source": {
+          "arrived_in": "0.1",
+          "description": "The Session source kind that cannot be saved directly.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "alternative"
+      ],
       "type": "object"
     },
     "SessionOnEnded": {
@@ -40345,6 +41022,21 @@
                       "stealth"
                     ]
                   },
+                  "backend": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`)."
+                  },
+                  "block_classification": {
+                    "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+                    "type": "boolean"
+                  },
                   "block_resources": {
                     "description": "The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.",
                     "items": {
@@ -40655,6 +41347,23 @@
                       "revalidate",
                       "replay"
                     ]
+                  }
+                },
+                "type": "object"
+              },
+              "challenge": {
+                "additionalProperties": false,
+                "properties": {
+                  "solver": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default."
                   }
                 },
                 "type": "object"
@@ -45090,6 +45799,23 @@
                     "description": "Wall-clock advance beyond monotonic time, in milliseconds, that the scheduler treats as a machine wake from sleep: 2 minutes by default. Set only in user configuration or an Operator policy.",
                     "minimum": 0,
                     "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "search": {
+                "additionalProperties": false,
+                "properties": {
+                  "provider": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default."
                   }
                 },
                 "type": "object"
@@ -47455,6 +48181,21 @@
                       "stealth"
                     ]
                   },
+                  "backend": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`)."
+                  },
+                  "block_classification": {
+                    "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+                    "type": "boolean"
+                  },
                   "block_resources": {
                     "description": "The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.",
                     "items": {
@@ -47765,6 +48506,23 @@
                       "revalidate",
                       "replay"
                     ]
+                  }
+                },
+                "type": "object"
+              },
+              "challenge": {
+                "additionalProperties": false,
+                "properties": {
+                  "solver": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default."
                   }
                 },
                 "type": "object"
@@ -52200,6 +52958,23 @@
                     "description": "Wall-clock advance beyond monotonic time, in milliseconds, that the scheduler treats as a machine wake from sleep: 2 minutes by default. Set only in user configuration or an Operator policy.",
                     "minimum": 0,
                     "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "search": {
+                "additionalProperties": false,
+                "properties": {
+                  "provider": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default."
                   }
                 },
                 "type": "object"
@@ -55161,6 +55936,21 @@
                       "stealth"
                     ]
                   },
+                  "backend": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`)."
+                  },
+                  "block_classification": {
+                    "description": "Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).",
+                    "type": "boolean"
+                  },
                   "block_resources": {
                     "description": "The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.",
                     "items": {
@@ -55471,6 +56261,23 @@
                       "revalidate",
                       "replay"
                     ]
+                  }
+                },
+                "type": "object"
+              },
+              "challenge": {
+                "additionalProperties": false,
+                "properties": {
+                  "solver": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default."
                   }
                 },
                 "type": "object"
@@ -59906,6 +60713,23 @@
                     "description": "Wall-clock advance beyond monotonic time, in milliseconds, that the scheduler treats as a machine wake from sleep: 2 minutes by default. Set only in user configuration or an Operator policy.",
                     "minimum": 0,
                     "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "search": {
+                "additionalProperties": false,
+                "properties": {
+                  "provider": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default."
                   }
                 },
                 "type": "object"

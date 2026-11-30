@@ -10,6 +10,7 @@ delivered twice."""
 area = 3
 product = "foxhound"
 status = "active"
+smoke = true
 covers = ["row:RT-10", "row:RT-11", "row:durability-resume", "story:3-23", "story:11-1088"]
 
 [proving_ground]

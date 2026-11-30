@@ -380,8 +380,9 @@ conformance *arguments:
     cargo run --quiet --bin xtask -- test-slice --conformance "$@"
 
 # Runs chosen Journey variants through `just test pre-merge` (ADRs 0063 and
-# 0066): `--id J-001`, `--surface cli`, `--milestone M1`, `--area 3` and
-# `--product collie`, each repeatable; values of one flag add variants,
+# 0066): `--id J-001`, `--surface cli`, `--milestone M1`, `--area 3`,
+# `--product collie`, `--test J-001@cli`, and `--smoke` (the 8 Smoke journeys),
+# each repeatable where applicable; values of one flag add variants,
 # different flags intersect. `--exclude J-001@cli`, repeatable, removes one.
 # `--engine <path>` runs them against that executable, for both Products.
 # `--tag <tag>` (with `--engine`) runs the tag's own Journey tests and helpers,

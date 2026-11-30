@@ -51,6 +51,7 @@ pub(super) struct Choice {
     pub(super) areas: Vec<u8>,
     pub(super) products: Vec<Product>,
     pub(super) excluded: Vec<VariantId>,
+    pub(super) smoke_only: bool,
 }
 
 impl Choice {
@@ -63,7 +64,8 @@ impl Choice {
 
     fn chooses(&self, variant: &Variant<'_>) -> bool {
         let journey = variant.journey;
-        (self.ids.is_empty() || self.ids.contains(&journey.id))
+        (!self.smoke_only || journey.smoke)
+            && (self.ids.is_empty() || self.ids.contains(&journey.id))
             && (self.surfaces.is_empty() || self.surfaces.contains(&variant.surface))
             && (self.milestones.is_empty() || self.milestones.contains(&variant.milestone))
             && (self.areas.is_empty() || self.areas.contains(&journey.area))

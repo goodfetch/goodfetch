@@ -11,6 +11,7 @@ Record with every field."""
 area = 6
 product = "foxhound"
 status = "active"
+smoke = true
 covers = [
   "row:SA-01",
   "row:CO-18",

@@ -205,6 +205,10 @@ pub(crate) struct Select {
     /// `just test-slice --test`.
     #[arg(long = "test")]
     test: Option<String>,
+    /// Select only Smoke journeys (`smoke = true` in the Journey catalog;
+    /// spec `#4187`, `#4209`).
+    #[arg(long)]
+    smoke: bool,
     /// A variant to leave out, `J-NNN@<surface>`, of an active Journey.
     #[arg(long = "exclude")]
     excluded: Vec<VariantId>,
@@ -249,6 +253,7 @@ pub(crate) fn select_filters(
         areas: areas.to_vec(),
         products: products.to_vec(),
         excluded: Vec::new(),
+        smoke_only: false,
     };
     let active: Vec<variants::Variant<'_>> = journeys
         .iter()
@@ -878,6 +883,7 @@ fn select_command(arguments: &Select, environment: &Environment) -> Result<ExitC
         areas: arguments.areas.clone(),
         products: arguments.products.clone(),
         excluded: arguments.excluded.clone(),
+        smoke_only: arguments.smoke,
     };
     let active: Vec<variants::Variant<'_>> = journeys
         .iter()
@@ -890,7 +896,7 @@ fn select_command(arguments: &Select, environment: &Environment) -> Result<ExitC
         ));
         return Ok(ExitCode::from(1));
     }
-    let chosen = select::chosen(active, &choice);
+    let mut chosen = select::chosen(active, &choice);
     if chosen.is_empty() {
         output::error("error: no variant of an active Journey matches the flags");
         return Ok(ExitCode::from(1));
@@ -910,6 +916,12 @@ fn select_command(arguments: &Select, environment: &Environment) -> Result<ExitC
         if untested.len() == chosen.len() {
             output::error("error: no chosen variant has a test, so nothing would run");
             return Ok(ExitCode::from(1));
+        }
+        // In `--smoke` mode, emit filters only for currently-implemented
+        // variants so M2/M3 variants expand automatically as their tests land
+        // without invoking runners with empty tag/marker filters.
+        if arguments.smoke {
+            chosen.retain(|variant| carried.contains_key(&variant.id()));
         }
     }
     let (filters, unrun) = select::filters(&chosen);

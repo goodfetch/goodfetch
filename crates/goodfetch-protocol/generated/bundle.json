@@ -13569,6 +13569,10 @@
           },
           "type": "array"
         },
+        "smoke": {
+          "description": "Whether this Journey belongs to the E2E Smoke Core run in T2 (`just\njourneys --smoke`, spec `#4187`).",
+          "type": "boolean"
+        },
         "status": {
           "$ref": "#/$defs/Status",
           "description": "Whether the Journey is still run."

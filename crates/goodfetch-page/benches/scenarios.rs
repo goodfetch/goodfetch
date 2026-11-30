@@ -90,6 +90,10 @@ pub(crate) mod steps;
 )]
 pub(crate) mod terminate;
 #[path = "../src/cdp/driver/world.rs"]
+#[expect(
+    dead_code,
+    reason = "the check-and-arm microbenchmark calls world::call, not the guard-bundle handle helpers"
+)]
 mod world;
 
 use std::sync::Arc;

@@ -67,6 +67,10 @@ impl FakeBrowser {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single scripted CDP command dispatcher for world-cache and guard-handle tests"
+    )]
     fn handle(&mut self, command: &Value) -> Value {
         let method = command["method"].as_str().unwrap_or_default();
         let session = command["sessionId"].as_str().unwrap_or_default().to_owned();
@@ -1047,7 +1051,7 @@ fn guard_bundle_evaluates_once_per_document_and_once_more_after_navigation() {
         // Cross-document navigation drops the guard world and its handle.
         let nav = frame_navigated(replay::SESSION, replay::FRAME, "http://192.0.2.1/next");
         played.send(&[nav]).await;
-        let _ = drive(
+        drive(
             &mut played,
             &mut connection,
             driver.after_events(async {}),

@@ -18,7 +18,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::artifact::{FILE, file_digest, tree_digest};
+use super::artifact::{FILE, file_digest, tree_digest, walk_tree};
 use crate::pinned_download::Digest;
 
 /// The record file inside an entry folder, beside `entry.json`.
@@ -89,7 +89,10 @@ enum FileIdentity {
 /// file name or link target is not UTF-8.
 pub(super) fn walk_stats(root: &Path) -> io::Result<Vec<FileStat>> {
     let mut entries = Vec::new();
-    collect_stats(root, "", &mut entries)?;
+    walk_tree(root, "", &mut |path, relative, is_symlink| {
+        entries.push(stat_entry(path, relative, is_symlink)?);
+        Ok(())
+    })?;
     entries.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(entries)
 }
@@ -107,7 +110,25 @@ pub(super) fn digest_with_stats(root: &Path) -> io::Result<(Digest, Option<Vec<F
     let mut digested = Vec::new();
     let mut stats = Vec::new();
     let mut stable = true;
-    collect_digest_and_stats(root, "", &mut digested, &mut stats, &mut stable)?;
+    walk_tree(root, "", &mut |path, relative, is_symlink| {
+        let before = stat_entry(path, relative.clone(), is_symlink)?;
+        let (kind, digest) = if is_symlink {
+            let target = before
+                .link_target
+                .as_deref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing link target"))?;
+            (b'l', Digest::of(target.as_bytes()))
+        } else {
+            (FILE, file_digest(path)?)
+        };
+        let after = stat_entry(path, relative.clone(), is_symlink)?;
+        if before != after {
+            stable = false;
+        }
+        digested.push((relative, kind, digest));
+        stats.push(before);
+        Ok(())
+    })?;
     stats.sort_by(|left, right| left.path.cmp(&right.path));
     Ok((tree_digest(digested), stable.then_some(stats)))
 }
@@ -136,80 +157,6 @@ pub(super) fn write(folder: &Path, digest: &str, entries: Vec<FileStat>) -> io::
         file.sync_all()?;
     }
     fs::rename(staged, folder.join(DIGEST_RECORD))
-}
-
-fn collect_stats(folder: &Path, prefix: &str, out: &mut Vec<FileStat>) -> io::Result<()> {
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_str().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "a file name is not UTF-8")
-        })?;
-        let relative = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            out.push(stat_entry(&path, relative, true)?);
-        } else if file_type.is_dir() {
-            collect_stats(&path, &relative, out)?;
-        } else {
-            out.push(stat_entry(&path, relative, false)?);
-        }
-    }
-    Ok(())
-}
-
-fn collect_digest_and_stats(
-    folder: &Path,
-    prefix: &str,
-    digested: &mut Vec<(String, u8, Digest)>,
-    stats: &mut Vec<FileStat>,
-    stable: &mut bool,
-) -> io::Result<()> {
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_str().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "a file name is not UTF-8")
-        })?;
-        let relative = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            let before = stat_entry(&path, relative.clone(), true)?;
-            let target = before
-                .link_target
-                .as_deref()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing link target"))?;
-            let digest = Digest::of(target.as_bytes());
-            let after = stat_entry(&path, relative.clone(), true)?;
-            if before != after {
-                *stable = false;
-            }
-            digested.push((relative, b'l', digest));
-            stats.push(before);
-        } else if file_type.is_dir() {
-            collect_digest_and_stats(&path, &relative, digested, stats, stable)?;
-        } else {
-            let before = stat_entry(&path, relative.clone(), false)?;
-            let digest = file_digest(&path)?;
-            let after = stat_entry(&path, relative.clone(), false)?;
-            if before != after {
-                *stable = false;
-            }
-            digested.push((relative, FILE, digest));
-            stats.push(before);
-        }
-    }
-    Ok(())
 }
 
 fn stat_entry(path: &Path, relative: String, is_symlink: bool) -> io::Result<FileStat> {

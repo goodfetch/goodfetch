@@ -233,6 +233,11 @@ count = 2
 how = "holds no value: `entries` names each entry's Secret reference and placeholder (never a value, ADR 0016), and `member_progress` holds only Group member names and integer sequence numbers for peer-link deduplication (ADR 0055)"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/browser_cache/record.rs"
+count = 1
+how = "holds no value: file metadata (paths, sizes, timestamps, inodes/file IDs) and SHA-256 digest of a pinned Browser cache build"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/browser_cache/store.rs"
 count = 4
 how = "holds no value: pinned browser builds and their markers"

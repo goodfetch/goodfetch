@@ -39,7 +39,7 @@ use goodfetch_protocol::browser_cache::{
     ARTIFACT_DOWNLOAD_FAILED, ARTIFACT_UNAVAILABLE_OFFLINE, ArtifactDownloadFailedDetails,
     ArtifactId, ArtifactKind, ArtifactUnavailableOfflineDetails, BROWSER_NOT_INSTALLED,
     BrowserCacheEntry, BrowserNotInstalledDetails, DownloadFailure, DownloadProgress,
-    InstallOutcome, MissingBrowser, PinnedBy, READ_ONLY, VERIFY,
+    InstallOutcome, MissingBrowser, PinnedBy, READ_ONLY,
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::egress::EGRESS_OFFLINE;
@@ -308,13 +308,6 @@ impl VerifyMode {
             "every_launch" => Self::EveryLaunch,
             _ => Self::Changed,
         }
-    }
-
-    /// The mode configured in `resolved`, or [`VerifyMode::Changed`] when
-    /// settings are absent.
-    #[must_use]
-    pub fn from_settings(resolved: Option<&crate::settings::Resolved>) -> Self {
-        resolved.map_or(Self::Changed, |resolved| Self::of(resolved.get(&VERIFY)))
     }
 }
 

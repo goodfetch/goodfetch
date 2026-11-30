@@ -53,7 +53,7 @@ use goodfetch_engine::settings::{Resolved, RunSettings, get_or_default};
 use goodfetch_engine::transport;
 use goodfetch_protocol::browser_cache::{
     ArtifactKind, BROWSER_EXECUTABLE_PATH, BROWSER_NOT_INSTALLED, BrowserNotInstalledDetails,
-    MissingBrowser, READ_ONLY,
+    MissingBrowser, READ_ONLY, VERIFY,
 };
 #[cfg(target_os = "linux")]
 use goodfetch_protocol::page::BROWSER_HEADLESS;
@@ -300,12 +300,13 @@ pub(crate) async fn is_installed(
 fn browser_cache(on: &RunIdentity, home: &Home) -> BrowserCache {
     let settings = on.settings().map(RunSettings::resolved);
     let read_only = get_or_default(settings, &READ_ONLY);
+    let verify: &str = get_or_default(settings, &VERIFY);
     BrowserCache::new(
         &CacheLocation::new(home.root(), home.browsers_path().map(Path::to_path_buf)),
         on.owner().blocking_threads(),
     )
     .in_mode(CacheMode::of(read_only))
-    .with_verify(VerifyMode::from_settings(settings))
+    .with_verify(VerifyMode::of(verify))
     .with_work(on.metrics().counted_work().clone())
 }
 
@@ -1328,7 +1329,7 @@ mod tests {
                         stop_driver,
                     ),
                     stopping.clone(),
-                    (exits, released.clone()),
+                    (exits, released.clone(), None),
                 ),
                 async move {
                     // Queue a command the browser will never answer, then ask to stop.

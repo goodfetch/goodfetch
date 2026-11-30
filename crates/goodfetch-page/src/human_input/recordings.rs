@@ -123,9 +123,10 @@ pub(crate) async fn load(home: &Home, run: &RunIdentity, pinned_by: &PinnedBy) -
     }
     let settings = run.settings().map(RunSettings::resolved);
     let read_only = get_or_default(settings, &READ_ONLY);
+    let verify: &str = get_or_default(settings, &goodfetch_protocol::browser_cache::VERIFY);
     let cache = BrowserCache::new(&location, blocking.clone())
         .in_mode(CacheMode::of(read_only))
-        .with_verify(VerifyMode::from_settings(settings));
+        .with_verify(VerifyMode::of(verify));
     let fetching = match run.settings() {
         Some(settings) => Fetching::of(settings.resolved(), run.clock(), run.owner()).await,
         None => Fetching::new(run.clock()),

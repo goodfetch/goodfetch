@@ -670,6 +670,128 @@ struct DeferredFetch {
     approvals: Option<(Approvals, Arc<BrowserRun>, String)>,
 }
 
+impl DeferredFetch {
+    fn into_context(self, state: Arc<PageState>) -> PageContext {
+        PageContext::new(
+            self.driver,
+            Sender::Page(self.page_id),
+            state,
+            self.answers,
+            self.policy,
+            self.blocking,
+            self.refusals,
+            self.run,
+        )
+        .with_lookups(self.lookups)
+        .with_source_domains(self.session_id, self.source_domains, self.approvals)
+    }
+}
+
+/// Whether a page needs CDP `Fetch.enable` upfront or can skip it on a clean
+/// relayed Session (#1895).
+fn page_needs_fetch(
+    session: &SessionInterception,
+    driver: &PageDriver,
+    blocking: &steps::Blocking,
+    page_scriptlets: bool,
+    hooks: &PageHooks,
+) -> bool {
+    let relay_enforces = driver.relay().is_some_and(|relay| !relay.has_exceptions());
+    !relay_enforces
+        || blocking.lists.is_some()
+        || !blocking.choices.block_resources.is_empty()
+        || page_scriptlets
+        || !session.routes.is_empty()
+        || session.signing.is_some()
+        || session.send_gpc_header
+        || session.caching.is_some()
+        || session.source_domains.is_some()
+        || driver.value().gate().is_some()
+        || driver.reader().is_some()
+        || driver.proxy().is_some()
+        || driver.egress_handle().http_credentials.is_some()
+        || hooks.on_document.is_some()
+        || hooks.charset_refetch.is_some()
+}
+
+fn scriptlets_state(
+    resolved: Option<&goodfetch_engine::settings::Resolved>,
+    session: &SessionInterception,
+    extra_layer: Option<SettingsLayer>,
+    page_scriptlets: bool,
+) -> Option<ScriptletsState> {
+    let exposed = resolved.is_some_and(goodfetch_engine::settings::Resolved::on_an_exposed_daemon);
+    let accounts_enabled = goodfetch_engine::accounts::enabled(resolved, exposed);
+    let extra_for_model = resolved
+        .and_then(|r| r.effective(&goodfetch_protocol::settings::FILTER_LISTS_EXTRA))
+        .is_some_and(|effective| effective.for_model);
+    page_scriptlets.then(|| ScriptletsState {
+        session_id: session.id.clone(),
+        extra_layer,
+        extra_for_model,
+        accounts_enabled,
+        installed: Mutex::new(None),
+        pending_record: Mutex::new(None),
+    })
+}
+
+/// Builds the [`PageState`] owned by a service or shared worker target.
+fn worker_page_state(
+    shared: &Shared,
+    session: &SessionInterception,
+    run: &RunPowers,
+    policy: &Policy,
+    blocking: &steps::Blocking,
+) -> Arc<PageState> {
+    let owner = run.identity().owner().state_owner();
+    Arc::new(PageState {
+        routes: Arc::new(RouteTable::owned(owner.clone())),
+        session: Arc::clone(&session.routes),
+        own_settings: session.own_settings.clone(),
+        pending: Arc::clone(&session.pending),
+        navigation: PendingNavigation::default(),
+        navigating: None,
+        failure: Arc::clone(&session.failure),
+        session_failure: Arc::clone(&session.failure),
+        files: Mutex::owned(None, owner.clone()),
+        own: Mutex::owned(None, owner.clone()),
+        lists_on: blocking.lists.is_some(),
+        filter_lists_off: AtomicBool::new(false),
+        lists_version: None,
+        scriptlets: None,
+        retrying: AtomicBool::new(false),
+        lists_blocked: AtomicU64::new(0),
+        lists_blocked_wall: AtomicU64::new(0),
+        removed_fields: AtomicU16::new(0),
+        learned: shared.learned(run.identity().id()),
+        cosmetic: None,
+        engine_requests: EngineRequests {
+            policy: policy.clone(),
+            blocking: blocking.clone(),
+            signing: session.signing.clone(),
+            send_gpc_header: session.send_gpc_header,
+            caching: session.caching.clone(),
+            trace: Some(run.lists.trace.clone()),
+        },
+        hook_blocked: Mutex::new(Vec::new()),
+        has_hook_blocks: AtomicBool::new(false),
+        on_document: None,
+        charset_refetch: None,
+        bodies: PageBodies::default(),
+        discovery: Mutex::owned(None, owner.clone()),
+        caching: session.caching.clone(),
+        pending_cache: Mutex::owned(None, owner.clone()),
+        wall_refetch_domain: Mutex::owned(None, owner.clone()),
+        set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner.clone()),
+        blocks: shared.blocks(),
+        navigation_cache_hit: AtomicBool::new(false),
+        fetch_wanted: AtomicBool::new(true),
+        fetch_active: tokio::sync::OnceCell::new(),
+        deferred_fetch: Mutex::owned(None, owner.clone()),
+        deferred_frames: Mutex::owned(Vec::new(), owner),
+    })
+}
+
 /// A main-frame navigation response waiting for post-load checks (Block
 /// classification, Page check, consent wall) before entering the Response
 /// cache (ADR 0046).
@@ -1550,37 +1672,9 @@ impl Interception {
         if page_scriptlets {
             Self::warn_of_page_scriptlets(session, run).await;
         }
-        let exposed =
-            resolved.is_some_and(goodfetch_engine::settings::Resolved::on_an_exposed_daemon);
-        let accounts_enabled = goodfetch_engine::accounts::enabled(resolved, exposed);
-        let extra_for_model = resolved
-            .and_then(|r| r.effective(&goodfetch_protocol::settings::FILTER_LISTS_EXTRA))
-            .is_some_and(|effective| effective.for_model);
-        let scriptlets = page_scriptlets.then(|| ScriptletsState {
-            session_id: session.id.clone(),
-            extra_layer,
-            extra_for_model,
-            accounts_enabled,
-            installed: Mutex::new(None),
-            pending_record: Mutex::new(None),
-        });
+        let scriptlets = scriptlets_state(resolved, session, extra_layer, page_scriptlets);
         let refusals = hooks.refusals.clone();
-        let relay_enforces = driver.relay().is_some_and(|relay| !relay.has_exceptions());
-        let needs_fetch = !relay_enforces
-            || blocking.lists.is_some()
-            || !blocking.choices.block_resources.is_empty()
-            || page_scriptlets
-            || !session.routes.is_empty()
-            || session.signing.is_some()
-            || session.send_gpc_header
-            || session.caching.is_some()
-            || session.source_domains.is_some()
-            || driver.value().gate().is_some()
-            || driver.reader().is_some()
-            || driver.proxy().is_some()
-            || driver.egress_handle().http_credentials.is_some()
-            || hooks.on_document.is_some()
-            || hooks.charset_refetch.is_some();
+        let needs_fetch = page_needs_fetch(session, driver, &blocking, page_scriptlets, &hooks);
         let (state, lookups) = self.page_state(
             session,
             NavigatingPage {
@@ -1618,12 +1712,8 @@ impl Interception {
             blocking.clone(),
         )
         .await?;
-        // The page's own requests and its frames' are counted while a route
-        // handler holds them; a worker's are not the page's.
         let routed = Arc::new(watch::Sender::new(0));
         let answers = self.shared.answers.counting(Arc::clone(&routed));
-        // The page's and its frames' requests are answered on the page's
-        // owner, its workers' on their browser's.
         let run = &run.of_page(page_tasks);
         let children = Self::children_of(
             &page.page_id,
@@ -1633,41 +1723,25 @@ impl Interception {
             (policy.clone(), lookups.clone()),
             blocking.clone(),
         );
+        let deferred = DeferredFetch {
+            driver: driver.clone(),
+            page_id: page.page_id.clone(),
+            answers,
+            policy,
+            blocking,
+            refusals,
+            run: run.clone(),
+            lookups,
+            session_id: session.id.clone(),
+            source_domains: session.source_domains.clone(),
+            approvals: session.approvals.clone(),
+        };
         if let Some(events) = events {
             let _ = state.fetch_active.set(());
-            let context = Arc::new(
-                PageContext::new(
-                    driver.clone(),
-                    Sender::Page(page.page_id.clone()),
-                    state,
-                    answers,
-                    policy,
-                    blocking,
-                    refusals,
-                    run.clone(),
-                )
-                .with_lookups(lookups)
-                .with_source_domains(
-                    session.id.clone(),
-                    session.source_domains.clone(),
-                    session.approvals.clone(),
-                ),
-            );
+            let context = Arc::new(deferred.into_context(state));
             run.identity().spawn(pipeline::dispatch(events, context));
         } else {
-            *lock(&state.deferred_fetch) = Some(DeferredFetch {
-                driver: driver.clone(),
-                page_id: page.page_id.clone(),
-                answers,
-                policy,
-                blocking,
-                refusals,
-                run: run.clone(),
-                lookups,
-                session_id: session.id.clone(),
-                source_domains: session.source_domains.clone(),
-                approvals: session.approvals.clone(),
-            });
+            *lock(&state.deferred_fetch) = Some(deferred);
         }
         Ok(HeldPage {
             page,
@@ -1919,58 +1993,7 @@ impl Interception {
                         tracing::warn!(%error, ?worker, "a worker's requests could not be paused, so it does not run");
                         return false;
                     }
-                    let owner = run.identity().owner().state_owner();
-                    let state = Arc::new(PageState {
-                        routes: Arc::new(RouteTable::owned(owner.clone())),
-                        session: Arc::clone(&session.routes),
-                        own_settings: session.own_settings.clone(),
-                        pending: Arc::clone(&session.pending),
-                        navigation: PendingNavigation::default(),
-                        navigating: None,
-                        // A worker belongs to no page: its handlers' failures
-                        // wait on its Session.
-                        failure: Arc::clone(&session.failure),
-                        session_failure: Arc::clone(&session.failure),
-                        files: Mutex::owned(None, owner.clone()),
-                        own: Mutex::owned(None, owner.clone()),
-                        lists_on: blocking.lists.is_some(),
-                        filter_lists_off: AtomicBool::new(false),
-                        lists_version: None,
-                        scriptlets: None,
-                        retrying: AtomicBool::new(false),
-                        lists_blocked: AtomicU64::new(0),
-                        lists_blocked_wall: AtomicU64::new(0),
-                        removed_fields: AtomicU16::new(0),
-                        learned: shared.learned(run.identity().id()),
-                        cosmetic: None,
-                        engine_requests: EngineRequests {
-                            policy: policy.clone(),
-                            blocking: blocking.clone(),
-                            signing: session.signing.clone(),
-                            send_gpc_header: session.send_gpc_header,
-                            caching: session.caching.clone(),
-                            trace: Some(run.lists.trace.clone()),
-                        },
-                        hook_blocked: Mutex::new(Vec::new()),
-                        has_hook_blocks: AtomicBool::new(false),
-                        on_document: None,
-                        charset_refetch: None,
-                        bodies: PageBodies::default(),
-                        discovery: Mutex::owned(None, owner.clone()),
-                        caching: session.caching.clone(),
-                        pending_cache: Mutex::owned(None, owner.clone()),
-                        wall_refetch_domain: Mutex::owned(None, owner.clone()),
-                        set_cookie_headers: Mutex::owned(
-                            std::collections::BTreeMap::new(),
-                            owner.clone(),
-                        ),
-                        blocks: shared.blocks(),
-                        navigation_cache_hit: AtomicBool::new(false),
-                        fetch_wanted: AtomicBool::new(true),
-                        fetch_active: tokio::sync::OnceCell::new(),
-                        deferred_fetch: Mutex::owned(None, owner.clone()),
-                        deferred_frames: Mutex::owned(Vec::new(), owner),
-                    });
+                    let state = worker_page_state(&shared, &session, &run, &policy, &blocking);
                     let context = Arc::new(
                         PageContext::new(
                             driver,

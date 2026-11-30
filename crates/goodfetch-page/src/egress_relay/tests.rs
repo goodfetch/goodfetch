@@ -2282,7 +2282,7 @@ async fn auth_probe_challenges_without_credentials_and_answers_ok_with_credentia
         answer.starts_with("HTTP/1.1 407"),
         "expected 407 challenge, got {answer:?}"
     );
-    assert!(network.connections().is_empty());
+    assert_eq!(network.connections().len(), 0);
 
     let authenticated = format!(
         "GET {probe_url} HTTP/1.1\r\nHost: {probe_host}\r\nProxy-Authorization: {}\r\n\r\n",

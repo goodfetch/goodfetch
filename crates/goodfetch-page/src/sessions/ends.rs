@@ -263,7 +263,7 @@ impl Sessions {
     /// Session is seated there. Once its Run stops, or the engine closes
     /// its browser, its calls in flight end with the Run's close (ADR
     /// 0113), with no wait for an end that never comes.
-    pub(super) fn watch(&self, page: OpenPage, open: Arc<Session>, browser: u64) {
+    pub(super) fn watch(&self, page: &OpenPage, open: Arc<Session>, browser: u64) {
         let sessions = self.clone();
         let (driver, owner, life, run, session) = (
             page.driver.clone(),

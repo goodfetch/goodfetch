@@ -791,6 +791,10 @@ fn a_session_makes_its_browser_context_once(#[case] browsers: Browsers, #[case] 
 /// (#2180).
 ///
 /// Covers: setting:browser_cache.verify
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous test setup writes configuration.toml before the engine runtime starts"
+)]
 #[test]
 fn pool_launch_counts_zero_cache_digests_with_matching_record_and_one_under_every_launch() {
     let Counted { launches, work, .. } = run_in(Browsers::Pool, Map::new(), None);

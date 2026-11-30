@@ -9,6 +9,9 @@
 //! An answer longer than one message the framing reads fails its own
 //! command alone, with [`Failure::TooLarge`], and the connection goes on.
 //!
+//! Size: one concern, the single-browser CDP connection actor, its command
+//! queue, event fan-out, and per-session subscription lifecycle.
+//!
 //! Nothing waits on the driver without a bound: a command's whole wait,
 //! for the driver and for its answer, is under its timeout, a subscription
 //! starts without the driver, and the driver never waits on a subscriber,
@@ -302,7 +305,7 @@ impl Connection {
             Some(owner) => (
                 Arc::new(crate::sync::Mutex::owned(
                     readers::Joining::default(),
-                    owner.clone(),
+                    Arc::clone(&owner),
                 )),
                 Arc::new(crate::sync::Mutex::owned(BTreeSet::new(), owner)),
             ),

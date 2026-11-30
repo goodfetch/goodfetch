@@ -268,8 +268,9 @@ fn prepare_for_cli(
     let pins = proving_ground_pins(&identity.product_version);
     let owner = TaskOwner::root(BlockingPolicy::Threads);
     let blocking = owner.blocking_threads();
-    let cache = BrowserCache::new(&machine.cache_location(), blocking.clone())
-        .with_verify(VerifyMode::from_settings(Some(settings)));
+    let cache = BrowserCache::new(&machine.cache_location(), blocking.clone()).with_verify(
+        VerifyMode::of(settings.get(&goodfetch_protocol::browser_cache::VERIFY)),
+    );
     let now = machine.clock.timestamp();
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()

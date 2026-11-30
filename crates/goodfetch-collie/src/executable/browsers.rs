@@ -114,8 +114,9 @@ pub(super) fn install(
     };
     let pinned_by = pinned_by(identity);
     let owner = TaskOwner::root(BlockingPolicy::Threads);
-    let cache = BrowserCache::new(&machine.cache_location(), owner.blocking_threads())
-        .with_verify(VerifyMode::from_settings(Some(settings)));
+    let cache = BrowserCache::new(&machine.cache_location(), owner.blocking_threads()).with_verify(
+        VerifyMode::of(settings.get(&goodfetch_protocol::browser_cache::VERIFY)),
+    );
     let pins = Pins {
         pinned_by,
         artifacts: crate::pinned_artifacts(),
@@ -201,8 +202,9 @@ pub(super) fn clean(
     };
     let pinned_by = pinned_by(identity);
     let owner = TaskOwner::root(BlockingPolicy::Threads);
-    let cache = BrowserCache::new(&machine.cache_location(), owner.blocking_threads())
-        .with_verify(VerifyMode::from_settings(Some(settings)));
+    let cache = BrowserCache::new(&machine.cache_location(), owner.blocking_threads()).with_verify(
+        VerifyMode::of(settings.get(&goodfetch_protocol::browser_cache::VERIFY)),
+    );
     let pins = Pins {
         pinned_by,
         artifacts: crate::pinned_artifacts(),

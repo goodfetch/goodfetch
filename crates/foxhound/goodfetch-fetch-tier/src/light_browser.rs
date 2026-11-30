@@ -45,7 +45,7 @@ use goodfetch_engine::pinned_download::Fetching;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::tls::ExceptionUsed;
-use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, PinnedBy, READ_ONLY};
+use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, PinnedBy, READ_ONLY, VERIFY};
 use goodfetch_protocol::foxhound::crawl::CrawlRequest;
 use goodfetch_protocol::page::{NAVIGATION_FAILED, NavigationFailedDetails, SessionId};
 use goodfetch_protocol::run::RunId;
@@ -315,6 +315,9 @@ impl LightBrowser {
                 })?;
                 let settings = run.settings().map(RunSettings::resolved);
                 let read_only = settings.is_some_and(|resolved| resolved.get(&READ_ONLY));
+                let verify = settings.map_or(VerifyMode::Changed, |resolved| {
+                    VerifyMode::of(resolved.get(&VERIFY))
+                });
                 let cache = BrowserCache::new(
                     &CacheLocation::new(
                         home.root(),
@@ -323,7 +326,7 @@ impl LightBrowser {
                     run.owner().blocking_threads(),
                 )
                 .in_mode(CacheMode::of(read_only))
-                .with_verify(VerifyMode::from_settings(settings))
+                .with_verify(verify)
                 .with_work(run.metrics().counted_work().clone());
                 let fetching = match run.settings() {
                     Some(settings) => {

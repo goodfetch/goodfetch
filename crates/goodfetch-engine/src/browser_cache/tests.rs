@@ -1250,7 +1250,9 @@ fn a_matching_record_reads_no_file_content_and_unreadable_file_keeps_build() {
 
     // Root bypasses mode 0o000 read checks on Unix.
     #[expect(unsafe_code, reason = "geteuid has no invariants")]
-    if unsafe { libc::geteuid() } == 0 {
+    // SAFETY: `libc::geteuid` is always safe to call and has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
         return;
     }
 
@@ -1307,250 +1309,234 @@ fn a_matching_record_reads_no_file_content_and_unreadable_file_keeps_build() {
     fs::set_permissions(&chrome, fs::Permissions::from_mode(0o644)).unwrap();
 }
 
-/// Any metadata/tree change or missing/corrupt record triggers a re-digest;
-/// tampered bytes fail with `browser_not_installed` (removing the build when
-/// writable); `browser_cache.verify: every_launch` digests at every launch
-/// (#2180).
+fn prepare_digests(
+    env: &TestEnv,
+    runtime: &tokio::runtime::Runtime,
+    pinned: &PinnedArtifact,
+    mode: CacheMode,
+    verify: super::VerifyMode,
+) -> (Result<(), CacheError>, u64) {
+    use goodfetch_counted_work::{CountedWork, Row};
+
+    let work = CountedWork::default();
+    let cache = cache_in(env)
+        .in_mode(mode)
+        .with_verify(verify)
+        .with_work(work.clone());
+    let outcome = runtime
+        .block_on(cache.prepare(
+            pinned,
+            &pinned_by(),
+            &offline(),
+            now(env),
+            &mut no_progress(),
+        ))
+        .map(|_| ());
+    (outcome, work.read(Row::CacheDigests))
+}
+
+/// Missing or corrupt digest records and `browser_cache.verify: every_launch`
+/// all trigger a content digest (#2180).
 ///
 /// Covers: setting:browser_cache.verify
 #[test]
-fn stat_changes_missing_record_tampered_bytes_and_every_launch_behave_as_specified() {
-    use goodfetch_counted_work::{CountedWork, Row};
+fn missing_corrupt_record_and_every_launch_trigger_redigest() {
+    let env = TestEnv::new();
+    let runtime = goodfetch_test_support::runtime();
+    let id = browser("141.0.7390.54-linux64");
+    let cache = cache_in(&env);
+    let folder = lay_out(&cache, &id, now(&env));
+    let pinned = pin(id);
+    let record_path = folder.join(super::record::DIGEST_RECORD);
 
+    let (ok, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    );
+    ok.unwrap();
+    assert_eq!(digests, 1);
+
+    // 1. Missing record digests again and recreates it.
+    fs::remove_file(&record_path).unwrap();
+    let (ok, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    );
+    ok.unwrap();
+    assert_eq!(digests, 1);
+    assert!(record_path.is_file());
+
+    // 2. Corrupt record digests again.
+    fs::write(&record_path, b"{corrupt").unwrap();
+    let (ok, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    );
+    ok.unwrap();
+    assert_eq!(digests, 1);
+
+    // 3. `VerifyMode::EveryLaunch` digests even with a fresh matching record.
+    let (ok, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::EveryLaunch,
+    );
+    ok.unwrap();
+    assert_eq!(digests, 1);
+}
+
+/// Changed mtime, ctime, size, or file identity triggers a re-digest; added,
+/// removed, or tampered files fail with mismatch errors (#2180).
+///
+/// Covers: setting:browser_cache.verify
+#[test]
+fn stat_field_identity_and_tree_changes_trigger_redigest_and_catch_tampering() {
     let env = TestEnv::new();
     let runtime = goodfetch_test_support::runtime();
     let id = browser("141.0.7390.54-linux64");
     let cache = cache_in(&env);
     let folder = lay_out(&cache, &id, now(&env));
     let pinned = pin(id.clone());
-
-    // Initial launch creates the record.
-    let held = runtime
-        .block_on(cache.prepare(
-            &pinned,
-            &pinned_by(),
-            &offline(),
-            now(&env),
-            &mut no_progress(),
-        ))
-        .unwrap();
-    drop(held);
-
-    // 1. Missing record digests again and recreates it.
-    fs::remove_file(folder.join(super::record::DIGEST_RECORD)).unwrap();
-    let work = CountedWork::default();
-    let c = cache_in(&env).with_work(work.clone());
-    drop(
-        runtime
-            .block_on(c.prepare(
-                &pinned,
-                &pinned_by(),
-                &offline(),
-                now(&env),
-                &mut no_progress(),
-            ))
-            .unwrap(),
-    );
-    assert_eq!(work.read(Row::CacheDigests), 1);
-    assert!(folder.join(super::record::DIGEST_RECORD).is_file());
-
-    // 2. Corrupt record digests again.
-    fs::write(folder.join(super::record::DIGEST_RECORD), b"{corrupt").unwrap();
-    let work = CountedWork::default();
-    let c = cache_in(&env).with_work(work.clone());
-    drop(
-        runtime
-            .block_on(c.prepare(
-                &pinned,
-                &pinned_by(),
-                &offline(),
-                now(&env),
-                &mut no_progress(),
-            ))
-            .unwrap(),
-    );
-    assert_eq!(work.read(Row::CacheDigests), 1);
-
-    // 3. `VerifyMode::EveryLaunch` digests even with a fresh matching record.
-    let work = CountedWork::default();
-    let c = cache_in(&env)
-        .with_verify(super::VerifyMode::EveryLaunch)
-        .with_work(work.clone());
-    drop(
-        runtime
-            .block_on(c.prepare(
-                &pinned,
-                &pinned_by(),
-                &offline(),
-                now(&env),
-                &mut no_progress(),
-            ))
-            .unwrap(),
-    );
-    assert_eq!(work.read(Row::CacheDigests), 1);
-
-    // 4. Changed mtime (by mutating the saved record's mtime) digests again.
     let record_path = folder.join(super::record::DIGEST_RECORD);
+
+    prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    )
+    .0
+    .unwrap();
     let original: serde_json::Value =
         serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
-    let mut altered = original.clone();
-    altered["entries"][0]["mtime"]["secs"] = serde_json::json!(1234);
-    fs::write(&record_path, serde_json::to_vec(&altered).unwrap()).unwrap();
-    let work = CountedWork::default();
-    let c = cache_in(&env).with_work(work.clone());
-    drop(
-        runtime
-            .block_on(c.prepare(
-                &pinned,
-                &pinned_by(),
-                &offline(),
-                now(&env),
-                &mut no_progress(),
-            ))
-            .unwrap(),
-    );
-    assert_eq!(work.read(Row::CacheDigests), 1);
 
-    // 5. Changed ctime (by mutating the saved record's ctime) digests again.
-    let mut altered = original.clone();
-    altered["entries"][0]["ctime"]["secs"] = serde_json::json!(1234);
-    fs::write(&record_path, serde_json::to_vec(&altered).unwrap()).unwrap();
-    let work = CountedWork::default();
-    let c = cache_in(&env).with_work(work.clone());
-    drop(
-        runtime
-            .block_on(c.prepare(
-                &pinned,
-                &pinned_by(),
-                &offline(),
-                now(&env),
-                &mut no_progress(),
-            ))
-            .unwrap(),
-    );
-    assert_eq!(work.read(Row::CacheDigests), 1);
+    // Mutate mtime, ctime, and size in the saved record: each triggers a re-digest.
+    for mutate in [
+        |v: &mut serde_json::Value| v["entries"][0]["mtime"]["secs"] = serde_json::json!(1234),
+        |v: &mut serde_json::Value| v["entries"][0]["ctime"]["secs"] = serde_json::json!(1234),
+        |v: &mut serde_json::Value| v["entries"][0]["size"] = serde_json::json!(999_999),
+    ] {
+        let mut altered = original.clone();
+        mutate(&mut altered);
+        fs::write(&record_path, serde_json::to_vec(&altered).unwrap()).unwrap();
+        let (ok, digests) = prepare_digests(
+            &env,
+            &runtime,
+            &pinned,
+            CacheMode::ReadWrite,
+            super::VerifyMode::Changed,
+        );
+        ok.unwrap();
+        assert_eq!(digests, 1);
+    }
 
-    // 6. Changed size (by mutating the saved record's size) digests again.
-    let mut altered = original.clone();
-    altered["entries"][0]["size"] = serde_json::json!(999_999);
-    fs::write(&record_path, serde_json::to_vec(&altered).unwrap()).unwrap();
-    let work = CountedWork::default();
-    let c = cache_in(&env).with_work(work.clone());
-    drop(
-        runtime
-            .block_on(c.prepare(
-                &pinned,
-                &pinned_by(),
-                &offline(),
-                now(&env),
-                &mut no_progress(),
-            ))
-            .unwrap(),
-    );
-    assert_eq!(work.read(Row::CacheDigests), 1);
-
-    // 7. Changed file identity (replace file with a new inode holding the same
-    // bytes) digests again.
+    // Replace file with a new inode holding the same bytes -> identity change re-digests.
     let chrome = folder.join("files/chrome");
     let bytes = fs::read(&chrome).unwrap();
     let replacement = folder.join("files/chrome.tmp");
     fs::write(&replacement, &bytes).unwrap();
     fs::rename(&replacement, &chrome).unwrap();
-    let work = CountedWork::default();
-    let c = cache_in(&env).with_work(work.clone());
-    drop(
-        runtime
-            .block_on(c.prepare(
-                &pinned,
-                &pinned_by(),
-                &offline(),
-                now(&env),
-                &mut no_progress(),
-            ))
-            .unwrap(),
+    let (ok, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
     );
-    assert_eq!(work.read(Row::CacheDigests), 1);
+    ok.unwrap();
+    assert_eq!(digests, 1);
+}
 
-    // 8. Added file digests again and fails with mismatch (removing build).
-    let added = folder.join("files/extra");
-    fs::write(&added, b"extra").unwrap();
-    let work = CountedWork::default();
-    let c = cache_in(&env).with_work(work.clone());
-    let err = runtime
-        .block_on(c.prepare(
-            &pinned,
-            &pinned_by(),
-            &offline(),
-            now(&env),
-            &mut no_progress(),
-        ))
-        .err()
-        .unwrap();
-    assert_eq!(err.code(), "artifact_unavailable_offline");
-    assert_eq!(work.read(Row::CacheDigests), 1);
+/// Added, removed, or tampered files fail with mismatch errors (#2180).
+///
+/// Covers: setting:browser_cache.verify
+#[test]
+fn tree_and_byte_changes_fail_with_mismatch() {
+    let env = TestEnv::new();
+    let runtime = goodfetch_test_support::runtime();
+    let id = browser("141.0.7390.54-linux64");
+    let cache = cache_in(&env);
+    let pinned = pin(id.clone());
+
+    // Added file triggers re-digest and fails with mismatch, removing the build.
+    let folder = lay_out(&cache, &id, now(&env));
+    prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    )
+    .0
+    .unwrap();
+    fs::write(folder.join("files/extra"), b"extra").unwrap();
+    let (err, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    );
+    assert_eq!(err.unwrap_err().code(), "artifact_unavailable_offline");
+    assert_eq!(digests, 1);
     assert!(
         !folder.exists(),
         "mismatched build must be removed when writable"
     );
 
-    // 9. Removed file digests again and fails with mismatch.
+    // Removed file triggers re-digest and fails with mismatch.
     let folder = lay_out(&cache, &id, now(&env));
-    drop(
-        runtime
-            .block_on(cache.prepare(
-                &pinned,
-                &pinned_by(),
-                &offline(),
-                now(&env),
-                &mut no_progress(),
-            ))
-            .unwrap(),
-    );
+    prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    )
+    .0
+    .unwrap();
     fs::remove_file(folder.join("files/chrome")).unwrap();
-    let work = CountedWork::default();
-    let c = cache_in(&env).with_work(work.clone());
-    let err = runtime
-        .block_on(c.prepare(
-            &pinned,
-            &pinned_by(),
-            &offline(),
-            now(&env),
-            &mut no_progress(),
-        ))
-        .err()
-        .unwrap();
-    assert_eq!(err.code(), "artifact_unavailable_offline");
-    assert_eq!(work.read(Row::CacheDigests), 1);
-
-    // 10. Changed byte under changed time fails with mismatch (`browser_not_installed`
-    // in read-only mode, keeping the build).
-    let folder = lay_out(&cache, &id, now(&env));
-    drop(
-        runtime
-            .block_on(cache.prepare(
-                &pinned,
-                &pinned_by(),
-                &offline(),
-                now(&env),
-                &mut no_progress(),
-            ))
-            .unwrap(),
+    let (err, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
     );
+    assert_eq!(err.unwrap_err().code(), "artifact_unavailable_offline");
+    assert_eq!(digests, 1);
+
+    // Changed byte under changed time fails with `browser_not_installed` in read-only mode.
+    let folder = lay_out(&cache, &id, now(&env));
+    prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadWrite,
+        super::VerifyMode::Changed,
+    )
+    .0
+    .unwrap();
     fs::write(folder.join("files/chrome"), b"#!tampered\n").unwrap();
-    let work = CountedWork::default();
-    let ro = cache_in(&env)
-        .in_mode(CacheMode::ReadOnly)
-        .with_work(work.clone());
-    let err = runtime
-        .block_on(ro.prepare(
-            &pinned,
-            &pinned_by(),
-            &offline(),
-            now(&env),
-            &mut no_progress(),
-        ))
-        .err()
-        .unwrap();
-    assert_eq!(err.code(), "browser_not_installed");
-    assert_eq!(work.read(Row::CacheDigests), 1);
+    let (err, digests) = prepare_digests(
+        &env,
+        &runtime,
+        &pinned,
+        CacheMode::ReadOnly,
+        super::VerifyMode::Changed,
+    );
+    assert_eq!(err.unwrap_err().code(), "browser_not_installed");
+    assert_eq!(digests, 1);
 }

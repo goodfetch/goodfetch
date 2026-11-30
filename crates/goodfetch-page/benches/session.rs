@@ -309,7 +309,7 @@ const ALLOWED_IMAGE: &str = "http://192.0.2.1/img/photo.gif";
 /// when `cache.mode` is `revalidate` or `replay` (ADR 0140, #796).
 const CACHED_SUBRESOURCE: &str = "http://192.0.2.1/js/cached.js";
 
-/// The guard's check, disarm, and set_value source markers, so the scripted
+/// The guard's check, disarm, and `set_value` source markers, so the scripted
 /// browser verifies that none are sent outside the one-time per-document
 /// guard bundle evaluation (ADR 0140's C3, #1893).
 const CHECK_MARKER: &str = "async function check(";
@@ -722,6 +722,36 @@ impl Requests {
         events
     }
 
+    /// Events for the relay-auth priming probe request (#1895).
+    fn auth_probe_events(method: &str, id: &str, url: &str, network_id: &str) -> Vec<Value> {
+        match method {
+            "Fetch.continueRequest" => vec![json!({
+                "method": "Fetch.authRequired",
+                "sessionId": SESSION,
+                "params": {
+                    "requestId": id,
+                    "request": {
+                        "url": url,
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "VeryHigh",
+                        "referrerPolicy": "strict-origin-when-cross-origin",
+                    },
+                    "frameId": FRAME,
+                    "resourceType": "Document",
+                    "authChallenge": {
+                        "source": "Proxy",
+                        "origin": "http://127.0.0.1:1",
+                        "scheme": "basic",
+                        "realm": "goodfetch",
+                    },
+                },
+            })],
+            "Fetch.continueWithAuth" => navigated(url, network_id),
+            _ => Vec::new(),
+        }
+    }
+
     /// The events of the answer `method` to the request paused at `id`.
     fn answered(
         &mut self,
@@ -735,32 +765,7 @@ impl Requests {
             .get_mut(id)
             .unwrap_or_else(|| panic!("`{method}` answers no paused request: {id}"));
         if request.url == AUTH_PROBE_URL {
-            return match method {
-                "Fetch.continueRequest" => vec![json!({
-                    "method": "Fetch.authRequired",
-                    "sessionId": SESSION,
-                    "params": {
-                        "requestId": id,
-                        "request": {
-                            "url": request.url,
-                            "method": "GET",
-                            "headers": {},
-                            "initialPriority": "VeryHigh",
-                            "referrerPolicy": "strict-origin-when-cross-origin",
-                        },
-                        "frameId": FRAME,
-                        "resourceType": "Document",
-                        "authChallenge": {
-                            "source": "Proxy",
-                            "origin": "http://127.0.0.1:1",
-                            "scheme": "basic",
-                            "realm": "goodfetch",
-                        },
-                    },
-                })],
-                "Fetch.continueWithAuth" => navigated(&request.url, &request.network_id),
-                _ => Vec::new(),
-            };
+            return Self::auth_probe_events(method, id, &request.url, &request.network_id);
         }
         match method {
             // A document's response pauses too, as does a subresource continued
@@ -880,6 +885,32 @@ impl BlockClassifier for ReadsMarkers {
     }
 }
 
+fn evaluate_in_world(params: &Value, page: &mut Page) -> Result<(Value, Vec<Value>), Value> {
+    gone(page, &params["contextId"])?;
+    if params["returnByValue"] == json!(false) {
+        let context = params["contextId"].as_u64().unwrap_or(0);
+        let (frame, loader) = page
+            .worlds
+            .get(&context)
+            .cloned()
+            .unwrap_or_else(|| (FRAME.to_owned(), page.loader.clone()));
+        let handle = format!("guard-{}", page.guards.len() + 1);
+        page.guards.insert(handle.clone(), (frame, loader, context));
+        return Ok((
+            json!({ "result": { "type": "object", "objectId": handle } }),
+            Vec::new(),
+        ));
+    }
+    let expression = params["expression"].as_str().unwrap_or_default();
+    if expression.contains("navigator.userAgentData") {
+        return Ok((
+            json!({ "result": { "type": "object", "value": client_hints() } }),
+            Vec::new(),
+        ));
+    }
+    Ok((json!({ "result": { "type": "undefined" } }), Vec::new()))
+}
+
 /// The `result` of `method` as the browser answers it on `page`, and the
 /// events it sends right after.
 pub(crate) fn answered(
@@ -937,31 +968,7 @@ pub(crate) fn answered(
         }
         "Page.addScriptToEvaluateOnNewDocument" => (json!({ "identifier": "script" }), Vec::new()),
         "Runtime.callFunctionOn" => call_function_on(params, page)?,
-        "Runtime.evaluate" => {
-            gone(page, &params["contextId"])?;
-            if params["returnByValue"] == json!(false) {
-                let context = params["contextId"].as_u64().unwrap_or(0);
-                let (frame, loader) = page
-                    .worlds
-                    .get(&context)
-                    .cloned()
-                    .unwrap_or_else(|| (FRAME.to_owned(), page.loader.clone()));
-                let handle = format!("guard-{}", page.guards.len() + 1);
-                page.guards.insert(handle.clone(), (frame, loader, context));
-                return Ok((
-                    json!({ "result": { "type": "object", "objectId": handle } }),
-                    Vec::new(),
-                ));
-            }
-            let expression = params["expression"].as_str().unwrap_or_default();
-            if expression.contains("navigator.userAgentData") {
-                return Ok((
-                    json!({ "result": { "type": "object", "value": client_hints() } }),
-                    Vec::new(),
-                ));
-            }
-            (json!({ "result": { "type": "undefined" } }), Vec::new())
-        }
+        "Runtime.evaluate" => evaluate_in_world(params, page)?,
         "Page.navigate" => {
             let url = params["url"].as_str().unwrap_or_default();
             if url == AUTH_PROBE_URL {
@@ -2067,24 +2074,12 @@ type ByFields = BTreeMap<usize, (u64, u64)>;
 /// [`READ_ROWS`] counted meanwhile to `during_reads`, then its formats once,
 /// adding what [`SERIALIZATION_ROWS`] counted, then its fields once at each
 /// of [`FIELD_COUNTS`], adding what [`FIELD_READ_ROWS`] counted to
-/// `during_reads` and, by the number of fields, to `by_fields`, then, on each
-/// page but the Consent prompt's, clicks, fills and presses, adding each
-/// to `attempts`: the prompt's page is C4's, and its runner's work no
-/// action's.
-async fn on_page(
+async fn warmup_worlds(
     client: &mut Client,
-    (page_id, url): (&Value, &str),
+    page_id: &Value,
     (heard, work): (&Heard, &CountedWork),
-    (during_reads, by_fields, attempts): (
-        &mut BTreeMap<&'static str, u64>,
-        &mut ByFields,
-        &mut BTreeMap<&'static str, u64>,
-    ),
+    during_reads: &mut BTreeMap<&'static str, u64>,
 ) {
-    // First isolated `page.evaluate` and first `locator.wait_for` in this
-    // document: create the page-functions world with its walker handle (C2-4)
-    // and evaluate the guard helper bundle once in the guard world (C3, #1893)
-    // before the steady-state read and action windows begin.
     evaluate_isolated(client, page_id).await;
     let warmup_actions_before = ACTION_ROWS.map(|row| work.read(row));
     let warmup_checks_before = heard.checks.load(Ordering::Relaxed);
@@ -2102,6 +2097,24 @@ async fn on_page(
         *during_reads.entry(row.name()).or_default() += work.read(row) - before;
     }
     heard.checks.store(warmup_checks_before, Ordering::Relaxed);
+}
+
+/// Reads `page_id`'s document, its formats and its fields, adding what each
+/// counted to `during_reads` and, by the number of fields, to `by_fields`,
+/// then, on each page but the Consent prompt's, clicks, fills and presses,
+/// adding each to `attempts`: the prompt's page is C4's, and its runner's work
+/// no action's.
+async fn on_page(
+    client: &mut Client,
+    (page_id, url): (&Value, &str),
+    (heard, work): (&Heard, &CountedWork),
+    (during_reads, by_fields, attempts): (
+        &mut BTreeMap<&'static str, u64>,
+        &mut ByFields,
+        &mut BTreeMap<&'static str, u64>,
+    ),
+) {
+    warmup_worlds(client, page_id, (heard, work), during_reads).await;
     let locator = json!({ "page_id": page_id, "selector": FIELD });
     let before = READ_ROWS.map(|row| work.read(row));
     let actions_before = ACTION_ROWS.map(|row| work.read(row));
@@ -2586,6 +2599,25 @@ pub(crate) fn counted(
         };
         programmed
     });
+    build_counted(
+        &heard,
+        work,
+        (attempts, sessions_opened, frames, encodings),
+        (during_reads, by_fields),
+    )
+}
+
+fn build_counted(
+    heard: &Heard,
+    work: CountedWork,
+    (attempts, sessions_opened, frames, encodings): (
+        BTreeMap<&'static str, u64>,
+        u64,
+        u64,
+        Vec<Option<String>>,
+    ),
+    (during_reads, by_fields): (BTreeMap<&'static str, u64>, ByFields),
+) -> Counted {
     let reading = &heard.reading;
     let [commands, requests, paused, refused] = heard.units.reading();
     Counted {

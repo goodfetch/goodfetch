@@ -10,6 +10,9 @@
 //! at the network layer too, with no relaunch. The domain policy is judged
 //! there again, for the connections no interception sees.
 //!
+//! Size: one concern, the per-Session loopback egress relay lifecycle,
+//! credentials, TLS termination handle, and refusal/outcome recording.
+//!
 //! [`EgressRelay::endpoint`] is `relay_for(session)`: a loopback address
 //! and the Session's own credentials, which the engine's interception
 //! gives the browser when it asks (Chromium's `Fetch.authRequired`), so no
@@ -367,6 +370,36 @@ pub(crate) fn relayed(settings: &ResolvedSettings) -> bool {
     settings.get(&SECURITY_RAW_CDP_EGRESS_PROXY)
 }
 
+struct UnpackedChain {
+    upstream: Upstream,
+    address: Option<(String, u16)>,
+    bypasses: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    met: Option<MetTold>,
+    judged: Option<EndpointPolicy>,
+    upstream_in_tls: bool,
+}
+
+fn unpack_chain(chain: Option<Chain>) -> UnpackedChain {
+    match chain {
+        None => UnpackedChain {
+            upstream: Upstream::Direct,
+            address: None,
+            bypasses: Box::new(|_| false),
+            met: None,
+            judged: None,
+            upstream_in_tls: false,
+        },
+        Some(c) => UnpackedChain {
+            upstream: c.upstream,
+            address: Some(c.address),
+            bypasses: c.bypasses,
+            met: Some(c.met),
+            judged: c.judged,
+            upstream_in_tls: c.tls,
+        },
+    }
+}
+
 impl EgressRelay {
     /// Opens the relay of a Session of `run`'s Run, chained through `chain`
     /// when the Session has an upstream proxy, its connections leaving from
@@ -383,25 +416,14 @@ impl EgressRelay {
         tls: RelayTls,
         local: Option<Local>,
     ) -> io::Result<Self> {
-        type Bypasses = Box<dyn Fn(&str) -> bool + Send + Sync>;
-        let (upstream, address, bypasses, met, judged, upstream_in_tls) = match chain {
-            None => (
-                Upstream::Direct,
-                None,
-                Box::new(|_: &str| false) as Bypasses,
-                None,
-                None,
-                false,
-            ),
-            Some(chain) => (
-                chain.upstream,
-                Some(chain.address),
-                chain.bypasses,
-                Some(chain.met),
-                chain.judged,
-                chain.tls,
-            ),
-        };
+        let UnpackedChain {
+            upstream,
+            address,
+            bypasses,
+            met,
+            judged,
+            upstream_in_tls,
+        } = unpack_chain(chain);
         let password = new_token().map_err(io::Error::other)?;
         let authorization = format!(
             "Basic {}",

@@ -94,8 +94,8 @@ const FILTER_LISTS_OFF: &str = "filter_lists_off";
 /// clean pages skip `Fetch.enable` and pause nothing (#1895).
 const CLEAN_POOL: &str = "clean_pool";
 
-fn cells() -> [Cell; 12] {
-    [
+fn cells() -> Vec<Cell> {
+    let mut cells = vec![
         // The cell with a viewer: a person watches its Session through a
         // Live view channel (C6).
         Cell {
@@ -195,6 +195,13 @@ fn cells() -> [Cell; 12] {
             removes: &[],
             counts_none_of: &[],
         },
+    ];
+    cells.extend(pool_cells());
+    cells
+}
+
+fn pool_cells() -> [Cell; 3] {
+    [
         // The same documents on pages of a browser pool (C7), as Foxhound's
         // crawl opens them for its handlers.
         Cell {
@@ -518,92 +525,96 @@ fn main() {
     });
     let default = &counted[0].session;
     for cell in &counted {
-        let session = &cell.session;
+        check_and_print_cell(cell, default, planted);
+    }
+}
+
+fn check_and_print_cell(cell: &Counted, default: &session::Counted, planted: Option<&str>) {
+    let session = &cell.session;
+    assert!(
+        session.commands > 0,
+        "the cell {} sent no command",
+        cell.name
+    );
+    assert!(
+        session.reads > 0 && session.documents > 0,
+        "the cell {} read no document",
+        cell.name
+    );
+    assert!(
+        session.read_commands >= session.reads,
+        "the cell {} read without a command",
+        cell.name
+    );
+    isolated_evaluated(cell.name, session);
+    assert!(
+        session.serializations > 0 && session.serialization_commands >= session.serializations,
+        "the cell {} serialized {} pages with {} commands",
+        cell.name,
+        session.serializations,
+        session.serialization_commands
+    );
+    fields_read(cell, planted);
+    assert!(
+        session.pages_opened > 0,
+        "the cell {} opened no page",
+        cell.name
+    );
+    requests_sent(cell, default.refused);
+    assert!(
+        session.navigations > 0,
+        "the cell {} navigated nowhere",
+        cell.name
+    );
+    encodings_read(cell.name, session);
+    assert_eq!(
+        session.frames > 0,
+        cell.viewer == session::Viewer::On,
+        "the cell {} sent its viewer {} frames",
+        cell.name,
+        session.frames
+    );
+    for row in cell.removes {
         assert!(
-            session.commands > 0,
-            "the cell {} sent no command",
-            cell.name
-        );
-        assert!(
-            session.reads > 0 && session.documents > 0,
-            "the cell {} read no document",
-            cell.name
-        );
-        assert!(
-            session.read_commands >= session.reads,
-            "the cell {} read without a command",
-            cell.name
-        );
-        isolated_evaluated(cell.name, session);
-        assert!(
-            session.serializations > 0 && session.serialization_commands >= session.serializations,
-            "the cell {} serialized {} pages with {} commands",
+            session.count(*row) < default.count(*row),
+            "the cell {} leaves {} as it is",
             cell.name,
-            session.serializations,
-            session.serialization_commands
-        );
-        fields_read(cell, planted);
-        assert!(
-            session.pages_opened > 0,
-            "the cell {} opened no page",
-            cell.name
-        );
-        requests_sent(cell, default.refused);
-        assert!(
-            session.navigations > 0,
-            "the cell {} navigated nowhere",
-            cell.name
-        );
-        encodings_read(cell.name, session);
-        assert_eq!(
-            session.frames > 0,
-            cell.viewer == session::Viewer::On,
-            "the cell {} sent its viewer {} frames",
-            cell.name,
-            session.frames
-        );
-        for row in cell.removes {
-            assert!(
-                session.count(*row) < default.count(*row),
-                "the cell {} leaves {} as it is",
-                cell.name,
-                row.name()
-            );
-        }
-        // A planted row is counted in every cell, by its plant.
-        for row in cell
-            .counts_none_of
-            .iter()
-            .filter(|row| Some(row.name()) != planted)
-        {
-            assert_eq!(
-                session.work.read(*row),
-                0,
-                "the cell {} counts {}",
-                cell.name,
-                row.name()
-            );
-        }
-        let mut counts: Map<String, Value> = Row::ALL
-            .iter()
-            .map(|row| (row.name().to_owned(), json!(session.count(*row))))
-            .collect();
-        // `C5.fetch_messages_no_rule` applies to the clean relayed cell alone;
-        // `C5.pauses_at_defaults` applies to the default-settings cells alone
-        // (#1895). A planted run still reports the planted count in every cell.
-        if cell.name != CLEAN_POOL && planted != Some(Row::InterceptedFetchMessages.name()) {
-            counts.insert(Row::InterceptedFetchMessages.name().to_owned(), json!(0));
-        }
-        if cell.name != "default"
-            && cell.name != "pool"
-            && planted != Some(Row::InterceptedPausesAtDefaults.name())
-        {
-            counts.insert(Row::InterceptedPausesAtDefaults.name().to_owned(), json!(0));
-        }
-        let units = units(cell.name, session);
-        println!(
-            "{}",
-            json!({ "cell": cell.name, "units": units, "counts": counts })
+            row.name()
         );
     }
+    // A planted row is counted in every cell, by its plant.
+    for row in cell
+        .counts_none_of
+        .iter()
+        .filter(|row| Some(row.name()) != planted)
+    {
+        assert_eq!(
+            session.work.read(*row),
+            0,
+            "the cell {} counts {}",
+            cell.name,
+            row.name()
+        );
+    }
+    let mut counts: Map<String, Value> = Row::ALL
+        .iter()
+        .map(|row| (row.name().to_owned(), json!(session.count(*row))))
+        .collect();
+    // `C5.fetch_messages_no_rule` applies to the clean relayed cell alone;
+    // `C5.pauses_at_defaults` applies to the default-settings cells alone
+    // (#1895). A planted run still reports the planted count in every cell.
+    if cell.name != CLEAN_POOL && planted != Some(Row::InterceptedFetchMessages.name()) {
+        counts.insert(Row::InterceptedFetchMessages.name().to_owned(), json!(0));
+    }
+    if cell.name != "default"
+        && cell.name != "pool"
+        && planted != Some(Row::InterceptedPausesAtDefaults.name())
+    {
+        counts.insert(Row::InterceptedPausesAtDefaults.name().to_owned(), json!(0));
+    }
+    let units = units(cell.name, session);
+    println!(
+        "{}",
+        json!({ "cell": cell.name, "units": units, "counts": counts })
+    );
 }

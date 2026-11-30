@@ -1364,8 +1364,9 @@ impl RunPlugins {
         if let Some(helper) = self.sandbox_helper_for(probe, network_level).await {
             return Ok((helper, true));
         }
-        let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads())
-            .with_verify(VerifyMode::from_settings(Some(resolved)));
+        let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads()).with_verify(
+            VerifyMode::of(resolved.get(&goodfetch_protocol::browser_cache::VERIFY)),
+        );
         let fetching = if self.shim.needs_cache() {
             Some(Fetching::of(resolved, self.clock, &self.owner).await)
         } else {
@@ -1786,8 +1787,9 @@ impl RunPlugins {
             .effective(&EGRESS_OFFLINE)
             .filter(|effective| effective.value == Value::Bool(true))
             .map(|effective| effective.layer);
-        let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads())
-            .with_verify(VerifyMode::from_settings(Some(resolved)));
+        let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads()).with_verify(
+            VerifyMode::of(resolved.get(&goodfetch_protocol::browser_cache::VERIFY)),
+        );
         let catalog = RuntimeCatalog::built_in();
         let resolved_rt = plugin_runtime::resolve_for_start(
             runtime,

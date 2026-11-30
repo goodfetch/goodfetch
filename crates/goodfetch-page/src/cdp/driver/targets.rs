@@ -56,27 +56,11 @@ impl PageDriver {
         function: &str,
         argument: serde_json::Value,
     ) -> Result<serde_json::Value, Unanswered> {
-        match self
-            .browser
-            .try_send(Some(session), &world::call(function, argument, context))
-            .await
-        {
-            Ok(called) => match called.exception_details {
-                Some(thrown) => Err(Unanswered::Failed(CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!("an engine script threw in the page: {}", thrown.text),
-                ))),
-                None => Ok(called.result.value.unwrap_or(serde_json::Value::Null)),
-            },
-            Err(Failure::Refused {
-                refusal: Refusal::ContextGone,
-                ..
-            }) => Err(Unanswered::WorldGone),
-            Err(failure) => Err(Unanswered::Failed(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("an engine script's call failed: {failure}"),
-            ))),
-        }
+        unwrap_call_outcome(
+            self.browser
+                .try_send(Some(session), &world::call(function, argument, context))
+                .await,
+        )
     }
 
     /// Evaluates `expression` once in `context` on `session`
@@ -129,30 +113,14 @@ impl PageDriver {
         argument: &A,
         await_promise: bool,
     ) -> Result<serde_json::Value, Unanswered> {
-        match self
-            .browser
-            .try_send(
-                Some(session),
-                &world::call_handle(object_id, function, argument, await_promise),
-            )
-            .await
-        {
-            Ok(called) => match called.exception_details {
-                Some(thrown) => Err(Unanswered::Failed(CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!("an engine script threw in the page: {}", thrown.text),
-                ))),
-                None => Ok(called.result.value.unwrap_or(serde_json::Value::Null)),
-            },
-            Err(Failure::Refused {
-                refusal: Refusal::ContextGone,
-                ..
-            }) => Err(Unanswered::WorldGone),
-            Err(failure) => Err(Unanswered::Failed(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("an engine script's call failed: {failure}"),
-            ))),
-        }
+        unwrap_call_outcome(
+            self.browser
+                .try_send(
+                    Some(session),
+                    &world::call_handle(object_id, function, argument, await_promise),
+                )
+                .await,
+        )
     }
 
     /// Invokes the zero-argument `function` on `object_id` on `session`.
@@ -163,30 +131,14 @@ impl PageDriver {
         function: &str,
         await_promise: bool,
     ) -> Result<serde_json::Value, Unanswered> {
-        match self
-            .browser
-            .try_send(
-                Some(session),
-                &world::call_handle_no_args(object_id, function, await_promise),
-            )
-            .await
-        {
-            Ok(called) => match called.exception_details {
-                Some(thrown) => Err(Unanswered::Failed(CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!("an engine script threw in the page: {}", thrown.text),
-                ))),
-                None => Ok(called.result.value.unwrap_or(serde_json::Value::Null)),
-            },
-            Err(Failure::Refused {
-                refusal: Refusal::ContextGone,
-                ..
-            }) => Err(Unanswered::WorldGone),
-            Err(failure) => Err(Unanswered::Failed(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("an engine script's call failed: {failure}"),
-            ))),
-        }
+        unwrap_call_outcome(
+            self.browser
+                .try_send(
+                    Some(session),
+                    &world::call_handle_no_args(object_id, function, await_promise),
+                )
+                .await,
+        )
     }
 
     /// Clicks at (`x`, `y`) in the page's viewport with the left button, as
@@ -264,5 +216,29 @@ pub(crate) fn mouse_event(
         delta_x: delta.map(|(dx, _)| dx),
         delta_y: delta.map(|(_, dy)| dy),
         pointer_type: None,
+    }
+}
+
+/// Unwraps the result of a `Runtime.callFunctionOn` engine-script call into
+/// its JSON return value or an [`Unanswered`] failure.
+fn unwrap_call_outcome(
+    outcome: Result<runtime::CallFunctionOnReturns, Failure>,
+) -> Result<serde_json::Value, Unanswered> {
+    match outcome {
+        Ok(called) => match called.exception_details {
+            Some(thrown) => Err(Unanswered::Failed(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("an engine script threw in the page: {}", thrown.text),
+            ))),
+            None => Ok(called.result.value.unwrap_or(serde_json::Value::Null)),
+        },
+        Err(Failure::Refused {
+            refusal: Refusal::ContextGone,
+            ..
+        }) => Err(Unanswered::WorldGone),
+        Err(failure) => Err(Unanswered::Failed(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("an engine script's call failed: {failure}"),
+        ))),
     }
 }

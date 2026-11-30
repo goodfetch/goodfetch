@@ -859,6 +859,13 @@ fn with_route_handlers(
                 }
             },
         ));
+    with_route_answer_handlers(contribution, interception)
+}
+
+fn with_route_answer_handlers(
+    contribution: Contribution,
+    interception: &Interception,
+) -> Contribution {
     let (continuing, falling_back, fulfilling, aborting, fetching) = (
         interception.clone(),
         interception.clone(),

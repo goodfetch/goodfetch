@@ -430,7 +430,7 @@ impl Sessions {
         // the Sessions is held across the Session's frames' lock
         // (STYLE.md); a popup it opens finds its opener there.
         self.follow_popups(session, &open, &opened.driver).await;
-        self.watch(opened, Arc::clone(&open), browser);
+        self.watch(&opened, Arc::clone(&open), browser);
         if open.page_listeners.any() {
             let opened = PageOpened {
                 page_id: page.clone(),

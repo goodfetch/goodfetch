@@ -157,6 +157,21 @@ impl Invariants {
         )
     }
 
+    /// Checks a route- or Hook-rewritten URL against the Run's scope and
+    /// domain policy without checking duplicate visits (ADR 0104).
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be read.
+    pub fn admit_rewrite(
+        &self,
+        connection: &Connection,
+        policy: &Policy,
+        url: &Url,
+    ) -> rusqlite::Result<Option<goodfetch_protocol::foxhound::outcomes::SkipReason>> {
+        identity::rewrite(connection, &self.scope, policy, url)
+    }
+
     /// The core statements this Run's invariants prepare once on each writer
     /// connection (Scope lookup, learned rules, visited identities, and
     /// unwritten memory queries).

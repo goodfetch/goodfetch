@@ -19,7 +19,7 @@ use super::clean_up::{self, FormatsRead, ShareMeasure};
 use crate::cdp::SerializedDocument;
 use crate::extractor;
 use crate::interception::Cosmetic;
-use crate::page_value::{FormatsReadAhead, ServedFormatsAhead};
+use crate::page_value::{FormatsReadAhead, RemovedFields, ServedFormatsAhead};
 
 /// How the formats of a Run's served documents are read ahead, as
 /// `page.formats` reads them: the request, the main-content step, the
@@ -95,5 +95,11 @@ impl FormatsReadAhead for ServedFormats {
 
     fn entry(&self, page_id: &PageId) -> Option<Value> {
         self.read.as_ref().map(|read| read.entry(page_id, None))
+    }
+
+    fn removed_fields(&self) -> RemovedFields {
+        self.read
+            .as_ref()
+            .map_or(RemovedFields::EMPTY, FormatsRead::removed_fields)
     }
 }

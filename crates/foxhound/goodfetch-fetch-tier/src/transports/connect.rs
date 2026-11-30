@@ -84,6 +84,16 @@ impl Connect {
         }
     }
 
+    /// The Session's local address source, if configured (`egress.local_addresses`).
+    pub(crate) fn local(&self) -> Option<&LocalSource> {
+        self.local.as_ref()
+    }
+
+    /// The interface device bound on each outgoing socket, if any.
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
     /// The families its connections may reach: the one the Session holds a
     /// local address of alone, else both.
     fn families(&self) -> Families {
@@ -192,7 +202,7 @@ impl tower_service::Service<http::Uri> for Connect {
 
 /// One connection attempt to `address`, from `local` when the Session
 /// holds a local address of its family, bound to `device`.
-async fn attempt(
+pub(crate) async fn attempt(
     address: SocketAddr,
     local: Option<IpAddr>,
     device: &Device,

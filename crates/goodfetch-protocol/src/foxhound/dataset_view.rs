@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::catalog::{
     Entries, Operation, OperationClass, OperationKind, ProtocolVersion, Reach, Stability, schema_of,
 };
-use crate::foxhound::dataset::DatasetRecord;
+use crate::foxhound::record::DatasetRecord;
 use crate::run::RunId;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };

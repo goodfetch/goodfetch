@@ -17,6 +17,8 @@
 //! not declare is never reached, nor is any case once the Plugin closed the
 //! Connection, which leaves their capabilities `unproved`.
 
+use std::path::PathBuf;
+
 use goodfetch_protocol::case_log::CaseLogEntry;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::plugin::{
@@ -24,21 +26,19 @@ use goodfetch_protocol::plugin::{
     PluginManifest, check_hello,
 };
 use goodfetch_protocol::result_document::{
-    CaseCheck, ConformanceDocument, ConformanceHeader, Evidence, Target, TargetIdentity,
+    CaseCheck, ConformanceDocument, ConformanceHeader, Target, TargetIdentity,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::sample::SampleStorePutResult;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use super::SuiteError;
 use super::connection::{Connection, Gone};
-use super::target::{StartError, Started};
+use super::target::{PluginTarget, StartError, Started};
 use crate::case_list::{CaseList, DeclaredCapability};
 use crate::host::{RUNTIME, platform};
-use crate::proving_ground::{ProvingGround, ProvingGroundError};
+use crate::proving_ground::{HarnessAnswer, HarnessCall, ProvingGround, ProvingGroundError};
 use crate::writer::{WriteError, write_document};
 
 mod extract;
@@ -68,23 +68,6 @@ const NOTIFICATION_CASES: &str = include_str!("../../../../conformance/notificat
 
 /// The run ID the harness's `hello` names.
 const RUN_ID: &str = "conformance";
-
-/// A process Plugin: an executable taken by path, started with these
-/// arguments and exactly this environment, to which the harness adds the
-/// plugin protocol's cookie, and held to its approved manifest.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginTarget {
-    /// The manifest approved for it, which its `hello` must match.
-    pub manifest: PluginManifest,
-    /// The executable.
-    pub executable: PathBuf,
-    /// Its arguments.
-    pub arguments: Vec<String>,
-    /// The environment it runs with.
-    pub environment: BTreeMap<String, String>,
-    /// The folder it runs in.
-    pub folder: PathBuf,
-}
 
 /// A Plugin kind's suite: its declared case list, the kind it proves, and
 /// the Product whose executable runs it.
@@ -351,7 +334,14 @@ pub fn run_plugin_suite(
 ) -> Result<ConformanceDocument, PluginSuiteError> {
     let task_list = proving_ground.task_list()?;
     let (launch_target, _temp_ca) = if suite.kind == fetch::KIND {
-        let ca = proving_ground.certificate_authority()?;
+        let HarnessAnswer::CertificateAuthority(ca) =
+            proving_ground.harness(HarnessCall::CertificateAuthority)?
+        else {
+            unreachable!("invariant: CertificateAuthority answers CertificateAuthority");
+        };
+        let HarnessAnswer::Address(address) = proving_ground.harness(HarnessCall::Address)? else {
+            unreachable!("invariant: Address answers Address");
+        };
         let temp_ca = TempCaFile::write(&ca).map_err(|source| {
             PluginSuiteError::Start(StartError::Spawn {
                 executable: target.executable.clone(),
@@ -363,7 +353,7 @@ pub fn run_plugin_suite(
         target
             .environment
             .entry("GOODFETCH_PROVING_GROUND_ADDRESS".to_owned())
-            .or_insert_with(|| proving_ground.address().to_owned());
+            .or_insert(address);
         target
             .environment
             .entry("GOODFETCH_PROVING_GROUND_CA_FILE".to_owned())
@@ -384,7 +374,6 @@ pub fn run_plugin_suite(
             return Err(refused);
         }
     };
-    let mut opening = connection.take_exchanged();
     let mut log = Vec::new();
     let mut gone = None;
     for capability in &suite.cases.capabilities {
@@ -405,8 +394,8 @@ pub fn run_plugin_suite(
                 });
                 gone = Some(why);
             }
-            let mut messages = std::mem::take(&mut opening);
-            messages.extend(connection.take_exchanged());
+            let (unanswered, evidence) = connection.finish_case(false, Vec::new());
+            checks.extend(unanswered);
             log.push(CaseLogEntry {
                 case: declared_case.id.clone(),
                 capability: capability.name.clone(),
@@ -416,10 +405,7 @@ pub fn run_plugin_suite(
                 platform: platform(),
                 runtime: RUNTIME.to_owned(),
                 checks,
-                evidence: Evidence {
-                    messages,
-                    ..Evidence::default()
-                },
+                evidence,
             });
         }
     }

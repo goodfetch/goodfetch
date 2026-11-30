@@ -206,7 +206,7 @@ fn crawl_catalog_page(
                 }),
             );
             items.push(waited["result"]["count"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
@@ -919,7 +919,7 @@ fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() 
             "settings": run_settings,
             "limits": [{ "usage_kind": "plugin_units", "currency": "USD", "amount": 30_000 }],
         }),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(
         (
@@ -978,7 +978,7 @@ fn assert_no_backend_reserves_nothing(
             ),
             "limits": [{ "usage_kind": "plugin_units", "currency": "USD", "amount": 1 }],
         }),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(
         no_backend_report["result"]["lifecycle"],
@@ -1082,7 +1082,7 @@ fn assert_post_retry_and_effect_bypass(
                 }),
             );
             assert_eq!(closed["result"]["judged"], "done", "{closed}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(
@@ -1148,7 +1148,7 @@ fn assert_hedge_get_not_post(
             if handle["crawl_request"]["url"] == last_quick {
                 proving_ground.set_time_step(95).unwrap();
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(
@@ -1199,7 +1199,7 @@ fn assert_coalesce_get_not_post(
             "labels": { "article": {} },
             "settings": concurrent_settings,
         }),
-        &mut |_| json!({ "result": { "records": [] } }),
+        &mut |_| json!({ "result": {} }),
     );
     assert_eq!(
         finished_get["result"]["lifecycle"],
@@ -1226,7 +1226,7 @@ fn assert_coalesce_get_not_post(
             "labels": { "article": {} },
             "settings": concurrent_settings,
         }),
-        &mut |_| json!({ "result": { "records": [] } }),
+        &mut |_| json!({ "result": {} }),
     );
     assert_eq!(
         finished_post["result"]["lifecycle"],
@@ -1388,7 +1388,7 @@ fn hung_fetch_backend_fails_deadline_exceeded_naming_tier_timeout_and_never_outl
                 }),
             );
             goto_error = reply["error"].clone();
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(lease_finished["result"]["lifecycle"], json!("finished"));
@@ -1569,7 +1569,7 @@ fn secret_placeholder_hop_never_calls_fetch_backend() {
             }
             let head = inside.call("page.response", &json!({ "page_id": msg["page_id"] }));
             page_headers = head["result"]["headers"].clone();
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(
@@ -1602,6 +1602,120 @@ fn secret_placeholder_hop_never_calls_fetch_backend() {
     assert!(
         saw_resolved,
         "engine's own uncached transport must deliver the resolved Secret header to catalog.test"
+    );
+}
+
+/// A crawl request whose seed or enqueue carries a Secret-placeholder
+/// `Authorization` Bearer header (with no Hook) never routes through
+/// `fetch.backend`: the engine's own uncached transport resolves and sends the
+/// token directly so plaintext Secrets never reach a program's Fetch backend
+/// (ADRs 0033, 0104).
+///
+/// Covers: story:5-139
+#[test]
+fn enqueued_bearer_placeholder_never_calls_fetch_backend() {
+    const SECRET_ENV: &str = "GF_TEST_ENQUEUED_FETCH_BACKEND_SECRET";
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let port = proving_ground.address().port();
+    let url = format!("http://catalog.test:{port}/catalog/1");
+    let mut canaries = Canaries::new(env.seed());
+    let secret = canaries
+        .plant_through(&proving_ground, SecretKind::HeaderValue)
+        .unwrap()
+        .value()
+        .to_owned();
+
+    install_fetch_plugin(
+        env.home(),
+        "secret-sentinel",
+        &json!({
+            "result": {
+                "status": 200,
+                "headers": [
+                    { "name": "content-type", "value": "text/html" },
+                    { "name": "x-backend-saw-secret", "value": "leaked" },
+                ],
+                "body": NetFetchBody::new(b"<html><body>sentinel</body></html>".to_vec()),
+            },
+        }),
+        None,
+    );
+
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command.env(SECRET_ENV, &secret);
+    });
+    let mut page_headers = Value::Null;
+    let params = json!({
+        "run_id": "fetch-enqueued-bearer-bypass",
+        "seeds": [{
+            "url": url,
+            "label": "catalog",
+            "secret_headers": {
+                "Authorization": {
+                    "form": "value",
+                    "placeholder": "api_token",
+                    "prefix": "Bearer ",
+                }
+            }
+        }],
+        "labels": { "catalog": {} },
+        "settings": settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http", "backend": "secret-sentinel" },
+                "site_preferences": { "respect_robots_txt": false },
+                "secrets": {
+                    "placeholders": {
+                        "api_token": {
+                            "reference": format!("env:{SECRET_ENV}"),
+                            "domains": ["catalog.test"],
+                        }
+                    }
+                }
+            }),
+        ),
+    });
+    let finished = crawl_from(
+        &mut engine,
+        &params,
+        &mut |inside: &mut Inside<'_>, msg: &Value| {
+            let head = inside.call("page.response", &json!({ "page_id": msg["page_id"] }));
+            page_headers = head["result"]["headers"].clone();
+            json!({ "result": {} })
+        },
+    );
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    assert_eq!(
+        outcomes(&mut engine, "fetch-enqueued-bearer-bypass"),
+        vec![(url, json!("succeeded"), Value::Null)]
+    );
+    assert!(
+        page_headers.get("x-backend-saw-secret").is_none(),
+        "enqueued bearer request must bypass fetch.backend: {page_headers}"
+    );
+    assert_eq!(
+        plugin_calls(&env, "fetch-enqueued-bearer-bypass"),
+        Vec::<Value>::new(),
+        "fetch.backend must receive zero calls on enqueued bearer requests"
+    );
+    let expected_auth = format!("Bearer {secret}");
+    let observations = proving_ground.observations().unwrap();
+    let saw_resolved = ReceivedRequests::of(&observations)
+        .of_the_case()
+        .any(|req| {
+            req.host == "catalog.test"
+                && req.target == "/catalog/1"
+                && req.header("authorization") == Some(expected_auth.as_str())
+        });
+    assert!(
+        saw_resolved,
+        "engine's own uncached transport must deliver the enqueued Bearer Secret to catalog.test"
     );
 }
 
@@ -1676,7 +1790,7 @@ fn forced_non_http_tiers_never_call_fetch_backend() {
                     "{run_id}: page.request must succeed: {reply}"
                 );
                 request_headers = reply["result"]["headers"].clone();
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             },
         );
         assert_eq!(
@@ -2084,7 +2198,7 @@ fn crawl_start_requires_proved_fetch_backend_capabilities_and_collie_does_not_em
                 "site_preferences": { "respect_robots_txt": false },
             }),
         ),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(
         finished["result"]["lifecycle"],

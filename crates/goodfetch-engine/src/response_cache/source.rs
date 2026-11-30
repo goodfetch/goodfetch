@@ -192,6 +192,15 @@ enum Keeping {
 }
 
 impl ResponseSource {
+    /// Starts the Response cache's writer actor once when this source uses the
+    /// cache, outside any per-request path (`C5.spawns`, ADR 0140).
+    pub(super) fn warm(&self) {
+        match &self.cache {
+            Keeping::Off => {}
+            Keeping::Revalidate(cache) | Keeping::Replay(cache) => cache.warm(),
+        }
+    }
+
     /// The source of a Run whose `cache.mode` is `mode`, `cache` the
     /// user's: with `off` it never reads nor writes the cache.
     pub fn of(cache: &ResponseCache, mode: CacheMode) -> Self {

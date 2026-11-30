@@ -349,7 +349,7 @@ fn partitions_isolate(
         return Ok(());
     };
     let run_id = "conformance-response-cache-partitions";
-    let mapped = site.mapped(&settings(), connection.acts_for_model());
+    let mapped = site.mapped(&settings(), connection);
     let started = connection.call(
         RUN_START.name,
         &json!({

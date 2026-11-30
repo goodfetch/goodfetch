@@ -7,19 +7,22 @@ const UNSORTED: &str = r#"{"title":"Café","price":3,"author":{"name":"Zoé","bo
 
 #[test]
 fn a_records_data_keeps_its_fields_in_the_order_its_program_wrote_them() {
-    let handled: CrawlRequestHandled = serde_json::from_str(&format!(
-        r#"{{"records":[{{"dataset":"books","data":{UNSORTED}}}]}}"#
-    ))
-    .unwrap();
     let pushed: CrawlRequestPushParams = serde_json::from_str(&format!(
         r#"{{"run_id":"run-1","crawl_request_id":"r1","lease_epoch":1,"dataset":"books","records":[{UNSORTED}]}}"#
     ))
     .unwrap();
 
-    assert_eq!(
-        (handled.records[0].data.json(), pushed.records[0].json()),
-        (UNSORTED, UNSORTED)
-    );
+    assert_eq!(pushed.records[0].json(), UNSORTED);
+}
+
+/// `crawl_request.handle`'s answer carries no `records` field: Records reach
+/// the engine through `crawl_request.push` alone (ADR 0103 S2, issue 1626).
+#[test]
+fn crawl_request_handle_answer_refuses_records_field() {
+    let refused = serde_json::from_str::<CrawlRequestHandled>(&format!(
+        r#"{{"records":[{{"dataset":"books","data":{UNSORTED}}}]}}"#
+    ));
+    assert!(refused.is_err(), "expected unknown field `records` to fail");
 }
 
 /// A Record nested past `serde_json`'s own limit of 128, as a code-free

@@ -97,8 +97,15 @@ pub fn read_only_mounted(env: &TestEnv, folder: &Path, program: &str) -> Command
     command
 }
 
-/// The `unshare` that maps the test's user to root.
-fn allowed_unshare(env: &TestEnv) -> &'static str {
+/// The `unshare` that maps the test's user to root in a user namespace of its
+/// own: [`TEST_UNSHARE`] when `ci/os-services.sh setup` installed it, else
+/// `unshare` on `PATH`.
+///
+/// # Panics
+///
+/// At once, naming the restriction, when that `unshare` cannot run or cannot
+/// map the test's user to root.
+pub fn allowed_unshare(env: &TestEnv) -> &'static str {
     let unshare = if Path::new(TEST_UNSHARE).exists() {
         TEST_UNSHARE
     } else {
@@ -112,9 +119,10 @@ fn allowed_unshare(env: &TestEnv) -> &'static str {
         .unwrap_or_else(|error| panic!("`{unshare}` did not run: {error}"));
     assert!(
         probe.status.success(),
-        "`{unshare}` cannot map the test's user to root in a user namespace of its own ({}): run \
-         `ci/os-services.sh setup`, which installs `{TEST_UNSHARE}` with an AppArmor profile that \
-         allows it",
+        "`{unshare}` cannot map the test's user to root in a user namespace of its own ({}). \
+         On Ubuntu, `kernel.apparmor_restrict_unprivileged_userns=1` refuses it to every \
+         program that no AppArmor profile gives `userns`: run `ci/os-services.sh setup`, which \
+         installs `{TEST_UNSHARE}` with such a profile",
         String::from_utf8_lossy(&probe.stderr).trim()
     );
     unshare

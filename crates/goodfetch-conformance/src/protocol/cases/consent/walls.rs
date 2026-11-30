@@ -270,7 +270,7 @@ where
         .and_then(|home| major_of(home, probe_run));
     let authority = checks.needs(
         "the Proving ground serves its certificate authority",
-        site.proving_ground.certificate_authority(),
+        site.certificate_authority(),
     );
     let (Some(major), Some(authority)) = (major, authority) else {
         checks.check(
@@ -476,7 +476,7 @@ pub(super) fn settings(
         RUN_START.name,
         &json!({
             "run_id": "conformance-consent-widened",
-            "settings": site.mapped(&json!({ "consent": { "domains": [HOST] } }), false),
+            "settings": site.mapped(&json!({ "consent": { "domains": [HOST] } }), connection),
         }),
     )?;
     let widened = connection.answer(id)?.message;

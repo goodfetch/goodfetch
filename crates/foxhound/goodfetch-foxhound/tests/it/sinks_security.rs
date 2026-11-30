@@ -432,8 +432,11 @@ fn run_epoch1_until_delivery_then_kill(
         },
     }));
     let mut handled_first = false;
+    let mut pending = std::collections::VecDeque::new();
     loop {
-        let message = engine1.next().expect("engine1 closed before seed 1");
+        let message = pending
+            .pop_front()
+            .unwrap_or_else(|| engine1.next().expect("engine1 closed before seed 1"));
         if message.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
             if handled_first {
                 assert!(
@@ -444,13 +447,16 @@ fn run_epoch1_until_delivery_then_kill(
             }
             handled_first = true;
             let url = message["params"]["crawl_request"]["url"].clone();
-            engine1.send(&json!({
-                "jsonrpc": "2.0",
-                "id": message["id"],
-                "result": {
-                    "records": [{ "dataset": "pages", "data": { "phase": 1, "url": url } }],
-                },
-            }));
+            let mut interleaved = Vec::new();
+            crate::site::push_and_reply(
+                &mut engine1,
+                &message,
+                "push-phase-1",
+                "pages",
+                json!({ "phase": 1, "url": url }),
+                &mut interleaved,
+            );
+            pending.extend(interleaved);
         }
     }
     engine1.kill();
@@ -471,17 +477,25 @@ fn resume_run_and_finish(env: &TestEnv, webhook_url: &str, secret: &str, crawl_s
         },
     }));
     let mut finish_sent = false;
+    let mut pushes = 0usize;
+    let mut pending = std::collections::VecDeque::new();
     loop {
-        let message = engine2.next().expect("engine2 closed before finish");
+        let message = pending
+            .pop_front()
+            .unwrap_or_else(|| engine2.next().expect("engine2 closed before finish"));
         if message.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
+            pushes += 1;
             let url = message["params"]["crawl_request"]["url"].clone();
-            engine2.send(&json!({
-                "jsonrpc": "2.0",
-                "id": message["id"],
-                "result": {
-                    "records": [{ "dataset": "pages", "data": { "phase": 2, "url": url } }],
-                },
-            }));
+            let mut interleaved = Vec::new();
+            crate::site::push_and_reply(
+                &mut engine2,
+                &message,
+                &format!("push-phase-2-{pushes}"),
+                "pages",
+                json!({ "phase": 2, "url": url }),
+                &mut interleaved,
+            );
+            pending.extend(interleaved);
         } else if message["id"] == "resume-2" {
             assert_eq!(
                 message["result"]["started_as"],
@@ -563,7 +577,10 @@ fn assert_blocked_under_no_private_endpoints(page1: &str, v1_secret: &str, crawl
             "datasets": [{ "name": "pages" }],
             "settings": crawl_settings,
         }),
-        &mut |_, _| json!({ "result": { "records": [{ "dataset": "pages", "data": { "x": 1 } }] } }),
+        &mut |inside, handle| {
+            inside.push(handle, "pages", json!({ "x": 1 }));
+            json!({ "result": {} })
+        },
     );
     assert!(blocked_engine.finished());
     assert_eq!(
@@ -904,7 +921,7 @@ fn url_with_token(base: &str, token: &str) -> String {
     parsed.to_string()
 }
 
-fn answer_canary_request(params: &Value) -> Value {
+fn answer_canary_request(inside: &mut crate::frontier::Inside<'_>, params: &Value) -> Value {
     if params.get("hook").is_some() {
         return json!({
             "result": {
@@ -918,14 +935,12 @@ fn answer_canary_request(params: &Value) -> Value {
             }
         });
     }
-    json!({
-        "result": {
-            "records": [{
-                "dataset": "pages",
-                "data": { "url": params["crawl_request"]["url"], "ok": true },
-            }]
-        }
-    })
+    inside.push(
+        params,
+        "pages",
+        json!({ "url": params["crawl_request"]["url"], "ok": true }),
+    );
+    json!({ "result": {} })
 }
 
 fn assert_no_canary_leaks(
@@ -1002,9 +1017,9 @@ fn sink_credential_and_hook_header_canaries_leak_nowhere_across_datasets_exports
     let finished = crawl_from(
         &mut engine,
         &canary_crawl_params(&proving_ground, &target_url),
-        &mut |_, params| {
+        &mut |inside, params| {
             replies.push(params.clone());
-            answer_canary_request(params)
+            answer_canary_request(inside, params)
         },
     );
     replies.push(finished);
@@ -1087,12 +1102,13 @@ fn v2a_webhook_signing_key_delivers_and_verifies_with_sink_endpoint_id() {
             "datasets": [{ "name": "pages" }],
             "settings": crawl_settings,
         }),
-        &mut |_, params| {
-            json!({
-                "result": {
-                    "records": [{ "dataset": "pages", "data": { "url": params["crawl_request"]["url"] } }],
-                }
-            })
+        &mut |inside, params| {
+            inside.push(
+                params,
+                "pages",
+                json!({ "url": params["crawl_request"]["url"] }),
+            );
+            json!({ "result": {} })
         },
     );
     let (_, stderr) = engine.finish_with_stderr();

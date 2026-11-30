@@ -119,7 +119,7 @@ fn handler(seen: &mut Vec<Handled>) -> impl FnMut(&mut Inside<'_>, &Value) -> Va
         let answer = if let Some(error) = waited.get("error") {
             json!({ "error": error })
         } else {
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         };
         seen.push(Handled {
             url: handle["crawl_request"]["url"].as_str().unwrap().to_owned(),
@@ -308,7 +308,13 @@ fn the_same_handler_under_a_forced_http_tier_fails_the_scripted_page_with_browse
             json!({ "url": feed, "label": "page" }),
         ],
         &json!({ "page": {} }),
-        &settings(&proving_ground, &json!({ "fetch": { "tier": "http" } })),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "consent": { "handling": "off" },
+            }),
+        ),
         &mut handler(&mut seen),
     );
     let ended = outcomes(&mut engine, "tiers-forced");
@@ -432,7 +438,13 @@ fn page_request_on_a_document_tier_goes_through_the_gate_and_never_escalates() {
         "tiers-request",
         &[json!({ "url": seed, "label": "page" })],
         &json!({ "page": {} }),
-        &settings(&proving_ground, &json!({ "fetch": { "tier": "http" } })),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "consent": { "handling": "off" },
+            }),
+        ),
         &mut |inside, handle| {
             tiers_seen.push(handle["tier"].clone());
             let page_id = handle["page_id"].clone();
@@ -449,7 +461,7 @@ fn page_request_on_a_document_tier_goes_through_the_gate_and_never_escalates() {
                 &json!({ "page_id": page_id, "url": disallowed }),
             );
             answers.push((got, body, refused));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = outcomes(&mut engine, "tiers-request");
@@ -577,7 +589,7 @@ fn page_request_on_a_document_tier_drops_authorization_across_origins_and_body_h
                 let got = inside.call("page.request", &params);
                 statuses.push(got["result"]["status"].clone());
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -642,7 +654,7 @@ fn a_served_pages_request_waiting_for_its_permit_holds_its_attempts_lease() {
                 &json!({ "page_id": handle["page_id"], "url": url("/catalog/2") }),
             );
             statuses.push(got["result"]["status"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = outcomes(&mut engine, "tiers-lease");
@@ -710,7 +722,7 @@ pub(crate) fn ordering(
             return json!({ "error": error });
         }
         seen.push((handle["tier"].clone(), reply["result"]["value"].clone()));
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 }
 
@@ -782,7 +794,7 @@ fn a_crawl_request_on_a_forced_browser_tier_is_charged_one_request() {
                 "site_preferences": { "respect_robots_txt": false },
             }),
         ),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     let ended = outcomes(&mut engine, "tiers-charged-once");
     assert!(engine.finished());
@@ -891,12 +903,15 @@ fn counting(seen: &mut Vec<(String, Value)>) -> impl FnMut(&mut Inside<'_>, &Val
         );
         let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
         seen.push((path_of(&url), handle["tier"].clone()));
-        match waited.get("error") {
-            Some(error) => json!({ "error": error }),
-            None => json!({ "result": { "records": [{
-                "dataset": "pages",
-                "data": { "url": url, "count": waited["result"]["count"] },
-            }] } }),
+        if let Some(error) = waited.get("error") {
+            json!({ "error": error })
+        } else {
+            inside.push(
+                handle,
+                "pages",
+                json!({ "url": url, "count": waited["result"]["count"] }),
+            );
+            json!({ "result": {} })
         }
     }
 }
@@ -1069,7 +1084,7 @@ fn a_sample_compares_the_records_each_run_pushed() {
                     "records": [{ "url": url, "tier": handle["tier"] }],
                 }),
             );
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -1190,13 +1205,15 @@ fn a_label_whose_segments_disagree_is_split_by_first_segment_and_a_segment_that_
     );
 }
 
-/// A crawl request's answer that pushes one Record naming its URL, the
-/// same on every tier.
-fn same_everywhere(params: &Value) -> Value {
-    json!({ "result": { "records": [{
-        "dataset": "pages",
-        "data": { "url": params["crawl_request"]["url"] },
-    }] } })
+/// A crawl request's handler that pushes one Record naming its URL via
+/// `crawl_request.push` and replies `{}`, the same on every tier.
+fn same_everywhere(ctx: &mut crate::site::HandlerContext<'_>, params: &Value) -> Value {
+    ctx.push(
+        params,
+        "pages",
+        json!({ "url": params["crawl_request"]["url"] }),
+    );
+    json!({ "result": {} })
 }
 
 /// What a Label learned survives a resume: a crawl whose static Label was
@@ -1242,10 +1259,15 @@ fn the_tier_a_label_learned_survives_a_resume() {
                 params["tier"].clone(),
             ));
             if before.len() < 7 {
-                let mut reply = same_everywhere(params);
-                reply["jsonrpc"] = json!("2.0");
-                reply["id"] = message["id"].clone();
-                killed.send(&reply);
+                let mut ignored = Vec::new();
+                crate::site::push_and_reply(
+                    &mut killed,
+                    &message,
+                    &format!("push-before-{}", before.len()),
+                    "pages",
+                    json!({ "url": params["crawl_request"]["url"] }),
+                    &mut ignored,
+                );
             }
         }
     }
@@ -1253,20 +1275,22 @@ fn the_tier_a_label_learned_survives_a_resume() {
     let mut resuming = engine_on(&env, &cache);
 
     let mut after = Vec::new();
-    let mut answer = |params: &Value| {
+    let mut answer = |ctx: &mut crate::site::HandlerContext<'_>, params: &Value| {
         after.push((
             path_of(params["crawl_request"]["url"].as_str().unwrap()),
             params["tier"].clone(),
         ));
-        Some(same_everywhere(params))
+        Some(same_everywhere(ctx, params))
     };
-    let resumed = resuming.call(
+    let resumed = crate::site::call_handling(
+        &mut resuming,
         "resume",
         "run.resume",
         &json!({ "run_id": "tiers-kept", "settings": settings }),
         &mut answer,
     );
-    let finished = resuming.call(
+    let finished = crate::site::call_handling(
+        &mut resuming,
         "finish",
         "run.finish",
         &json!({ "run_id": "tiers-kept" }),
@@ -1333,7 +1357,7 @@ pub(crate) fn recording(
             handle["crawl_request"]["url"].as_str().unwrap().to_owned(),
             handle["tier"].clone(),
         ));
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 }
 
@@ -1474,7 +1498,7 @@ fn reading_answers(seen: &mut Vec<String>) -> impl FnMut(&mut Inside<'_>, &Value
                 .clone()
         };
         seen.push(read.as_str().unwrap_or_default().to_owned());
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 }
 
@@ -1506,6 +1530,7 @@ fn a_response_one_tier_kept_is_served_to_the_other_where_its_key_matches() {
                 &proving_ground,
                 &json!({
                     "fetch": { "tier": tier },
+                    "consent": { "handling": "off" },
                     "cache": { "mode": "revalidate" },
                     "site_preferences": { "respect_robots_txt": false },
                 }),

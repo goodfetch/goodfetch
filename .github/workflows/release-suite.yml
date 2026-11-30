@@ -254,6 +254,11 @@ jobs:
         run: ci/host/lazyfs.sh
       - name: Set up the OS services the tests use
         run: ci/os-services.sh setup
+      # Issue #2556: install the distribution's Chromium on linux-x64-musl
+      # before the deny so the distribution-Chromium identity test can read it.
+      - name: Install the distribution's Chromium
+        if: matrix.cell == 'linux-x64-musl'
+        run: ci/host/distribution-chromium.sh
       # The pinned Alpine image the wheels install into on Linux
       # (goodfetch_test_support.install), pulled by its digest before the deny.
       - name: Pull the install harness's Alpine image
@@ -519,6 +524,11 @@ jobs:
         run: ci/release/perf.sh pull-request
       - name: Set up the OS services the tests use
         run: ci/os-services.sh setup
+      # Issue #2556: install the distribution's Chromium on linux-arm64-gnu
+      # and linux-arm64-musl before the deny so the distribution-Chromium
+      # identity test can launch it.
+      - name: Install the distribution's Chromium
+        run: ci/host/distribution-chromium.sh
       # The pinned Alpine image the wheels install into on Linux
       # (goodfetch_test_support.install), pulled by its digest before the deny.
       - name: Pull the install harness's Alpine image

@@ -97,36 +97,15 @@ fn page_of(params: &Value) -> u64 {
     url.rsplit('/').next().unwrap().parse().unwrap()
 }
 
-/// The answer of a handler that pushes `value` into `books`.
-fn pushing(value: &Value) -> Value {
-    json!({ "result": { "records": [{ "dataset": "books", "data": value }] } })
-}
-
 /// Finishes `run_id`, each request answered by pushing `record(page)`.
 pub(crate) fn finish(engine: &mut Attached, run_id: &str, record: impl Fn(u64) -> Value) {
-    finish_sending(engine, run_id, Sending::InItsReply, |page| {
-        record(page).to_string()
-    });
-}
-
-/// How a handler sends the Record it pushes into `books`.
-#[derive(Clone, Copy)]
-enum Sending {
-    /// In its answer to `crawl_request.handle`.
-    InItsReply,
-    /// By its own `crawl_request.push`, then an answer with no Record.
-    ByPush,
+    finish_sending(engine, run_id, |page| record(page).to_string());
 }
 
 /// [`finish`], each request's handler pushing the Record whose JSON text is
-/// `record(page)` as `sending` says, sent as written so its fields keep
+/// `record(page)` via `crawl_request.push`, sent as written so its fields keep
 /// their order.
-fn finish_sending(
-    engine: &mut Attached,
-    run_id: &str,
-    sending: Sending,
-    record: impl Fn(u64) -> String,
-) {
+fn finish_sending(engine: &mut Attached, run_id: &str, record: impl Fn(u64) -> String) {
     engine.send(&json!({
         "jsonrpc": "2.0", "id": "finish", "method": "run.finish", "params": { "run_id": run_id },
     }));
@@ -137,23 +116,16 @@ fn finish_sending(
         if message["method"] == "crawl_request.handle" {
             let (id, params) = (&message["id"], &message["params"]);
             let data = record(page_of(params));
-            match sending {
-                Sending::InItsReply => engine.send_text(&format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"records":[{{"dataset":"books","data":{data}}}]}}}}"#
-                )),
-                Sending::ByPush => {
-                    let push = format!("push-{sent}");
-                    sent += 1;
-                    engine.send_text(&format!(
-                        r#"{{"jsonrpc":"2.0","id":"{push}","method":"crawl_request.push","params":{{"run_id":{},"crawl_request_id":{},"lease_epoch":{},"dataset":"books","records":[{data}]}}}}"#,
-                        params["run_id"], params["crawl_request"]["id"], params["lease_epoch"]
-                    ));
-                    pushes.insert(push, id.clone());
-                }
-            }
+            let push = format!("push-{sent}");
+            sent += 1;
+            engine.send_text(&format!(
+                r#"{{"jsonrpc":"2.0","id":"{push}","method":"crawl_request.push","params":{{"run_id":{},"crawl_request_id":{},"lease_epoch":{},"dataset":"books","records":[{data}]}}}}"#,
+                params["run_id"], params["crawl_request"]["id"], params["lease_epoch"]
+            ));
+            pushes.insert(push, id.clone());
         } else if let Some(handled) = message["id"].as_str().and_then(|id| pushes.remove(id)) {
             assert!(message.get("result").is_some(), "{message}");
-            engine.send(&json!({ "jsonrpc": "2.0", "id": handled, "result": { "records": [] } }));
+            engine.send(&json!({ "jsonrpc": "2.0", "id": handled, "result": {} }));
         } else if message["id"] == "finish" {
             assert_eq!(
                 message["result"]["lifecycle"],
@@ -353,12 +325,20 @@ fn next_request(engine: &mut Attached) -> Value {
     }
 }
 
-/// Answers the crawl request `request` by pushing its page's book.
+/// Answers the crawl request `request` by pushing its page's book via
+/// `crawl_request.push` and replying `{}`.
 fn answer(engine: &mut Attached, request: &Value) {
-    let mut reply = pushing(&book(page_of(&request["params"])));
-    reply["jsonrpc"] = json!("2.0");
-    reply["id"] = request["id"].clone();
-    engine.send(&reply);
+    let params = &request["params"];
+    let push_id = format!("push-book-{}", params["crawl_request"]["id"]);
+    let mut ignored = Vec::new();
+    crate::site::push_and_reply(
+        engine,
+        request,
+        &push_id,
+        "books",
+        book(page_of(params)),
+        &mut ignored,
+    );
 }
 
 /// The values of a JSONL Export's `bytes`, in order.
@@ -1015,7 +995,7 @@ fn table_exports_carry_a_records_columns_in_the_order_it_was_pushed() {
     let site = Site::start(&env);
     let mut engine = site.engine(&env);
     crawl((&mut engine, &site), "ordered", 1);
-    finish_sending(&mut engine, "ordered", Sending::ByPush, |_| {
+    finish_sending(&mut engine, "ordered", |_| {
         r#"{"title":"Dune","price":9}"#.to_owned()
     });
     let none = json!({});
@@ -1082,16 +1062,11 @@ fn csv_xlsx_html_and_markdown_exports_carry_every_field_seen_in_first_seen_order
     let site = Site::start(&env);
     let mut engine = site.engine(&env);
     crawl((&mut engine, &site), "tables", 3);
-    finish_sending(
-        &mut engine,
-        "tables",
-        Sending::InItsReply,
-        |page| match page {
-            1 => r#"{"title":"Café 1","page":1}"#.to_owned(),
-            2 => unicode_value().to_string(),
-            _ => third_book().to_string(),
-        },
-    );
+    finish_sending(&mut engine, "tables", |page| match page {
+        1 => r#"{"title":"Café 1","page":1}"#.to_owned(),
+        2 => unicode_value().to_string(),
+        _ => third_book().to_string(),
+    });
     let none = json!({});
     let csv = export_under(&mut engine, "tables", "csv", &none);
     let xlsx = export_under(&mut engine, "tables", "xlsx", &none);
@@ -1387,14 +1362,12 @@ fn an_export_of_a_logged_in_crawl_carries_no_session_cookie_or_storage() {
             );
             account_status = status;
             saw_storage = stored;
-            json!({
-                "result": {
-                    "records": [{
-                        "dataset": "pages",
-                        "data": { "url": account_url, "title": title },
-                    }],
-                },
-            })
+            inside.push(
+                handle,
+                "pages",
+                json!({ "url": account_url, "title": title }),
+            );
+            json!({ "result": {} })
         },
     );
     assert_eq!(

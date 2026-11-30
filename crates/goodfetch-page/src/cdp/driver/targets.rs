@@ -56,9 +56,29 @@ impl PageDriver {
         function: &str,
         argument: serde_json::Value,
     ) -> Result<serde_json::Value, Unanswered> {
+        self.call_in_typed::<_, serde_json::Value>(session, context, function, &argument)
+            .await
+            .map(Option::unwrap_or_default)
+    }
+
+    /// As [`Self::call_in`], decoding `result.value` straight into `R` from
+    /// the CDP frame's bytes without an intermediate `serde_json::Value`.
+    pub(crate) async fn call_in_typed<
+        A: serde::Serialize + Sync,
+        R: serde::de::DeserializeOwned,
+    >(
+        &self,
+        session: &TargetSession,
+        context: runtime::ExecutionContextId,
+        function: &str,
+        argument: &A,
+    ) -> Result<Option<R>, Unanswered> {
         match self
             .browser
-            .try_send(Some(session), &world::call(function, argument, context))
+            .try_send(
+                Some(session),
+                &world::call_typed::<_, R>(function, argument, context),
+            )
             .await
         {
             Ok(called) => match called.exception_details {
@@ -66,7 +86,7 @@ impl PageDriver {
                     ProtocolFailure::InternalError,
                     format!("an engine script threw in the page: {}", thrown.text),
                 ))),
-                None => Ok(called.result.value.unwrap_or(serde_json::Value::Null)),
+                None => Ok(called.result.value),
             },
             Err(Failure::Refused {
                 refusal: Refusal::ContextGone,

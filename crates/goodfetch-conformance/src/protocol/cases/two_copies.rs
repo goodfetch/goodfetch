@@ -18,7 +18,9 @@ use serde_json::{Value, json};
 use super::delivery::{PLAIN_HOST, is};
 use super::{Checks, Site};
 use crate::protocol::connection::{Connection, Gone};
-use crate::protocol::foxhound::{CRAWL_REQUEST_HANDLE, CRAWL_START, RUN_EXPORT};
+use crate::protocol::foxhound::{
+    CRAWL_REQUEST_HANDLE, CRAWL_REQUEST_PUSH, CRAWL_START, RUN_EXPORT,
+};
 use crate::protocol::hello_as;
 use crate::protocol::target::{DEADLINE, EngineMode, EngineTarget};
 
@@ -122,7 +124,7 @@ fn fenced(
     } else {
         None
     };
-    connection.keep(other.take_exchanged());
+    connection.absorb(&mut other);
     let resumed = match resumed {
         Some(Ok(resumed)) => resumed,
         Some(Err(gone)) => {
@@ -139,7 +141,7 @@ fn fenced(
     store.offer(Written::Export, &export(connection)?);
     let finished = served(connection, RUN_FINISH.name, &json!({ "run_id": RUN_ID }))?;
     let other_finished = served(&mut other, RUN_FINISH.name, &json!({ "run_id": RUN_ID }));
-    connection.keep(other.take_exchanged());
+    connection.absorb(&mut other);
     other.close();
     let other_finished = other_finished?;
 
@@ -228,10 +230,7 @@ fn crawl(connection: &mut Connection, site: &Site) -> Result<Value, Gone> {
 /// The crawl's settings: the `http` tier, and the Proving ground's hosts
 /// mapped to its address.
 fn settings(connection: &Connection, site: &Site) -> Value {
-    site.mapped(
-        &json!({ "fetch": { "tier": "http" } }),
-        connection.acts_for_model(),
-    )
+    site.mapped(&json!({ "fetch": { "tier": "http" } }), connection)
 }
 
 /// `run.checkpoint` of the Run, at `location` when given.
@@ -252,20 +251,41 @@ fn export(connection: &mut Connection) -> Result<Value, Gone> {
     )
 }
 
-/// The response to `operation` with `params`, the harness answering each
-/// handler request meanwhile with one Record of `pages`.
+/// The response to `operation` with `params`, the harness pushing one Record of
+/// `pages` for each handler request meanwhile and answering `{}`.
 fn served(connection: &mut Connection, operation: &str, params: &Value) -> Result<Value, Gone> {
     let id = connection.request(operation, params)?;
+    let mut queued = Vec::new();
     loop {
-        let message = connection.next_within(DEADLINE)?;
+        let message = if queued.is_empty() {
+            connection.next_within(DEADLINE)?
+        } else {
+            queued.remove(0)
+        };
         if message.get("method").is_none() && message.get("id") == Some(&json!(id)) {
             return Ok(message);
         }
         if is(&message, CRAWL_REQUEST_HANDLE) {
-            connection.reply(
-                &message["id"],
-                &json!({ "records": [{ "dataset": "pages", "data": { "page": 1 } }] }),
+            let handle = &message["params"];
+            let push_id = connection.request(
+                CRAWL_REQUEST_PUSH,
+                &json!({
+                    "run_id": handle["run_id"],
+                    "crawl_request_id": handle["crawl_request"]["id"],
+                    "lease_epoch": handle["lease_epoch"],
+                    "dataset": "pages",
+                    "records": [{ "page": 1 }],
+                }),
             )?;
+            let pushed = connection.answer(push_id)?;
+            if pushed.message.get("result").is_none() {
+                return Err(Gone::Failed(format!(
+                    "crawl_request.push failed: {}",
+                    pushed.message
+                )));
+            }
+            queued.extend(pushed.others);
+            connection.reply(&message["id"], &json!({}))?;
         }
     }
 }

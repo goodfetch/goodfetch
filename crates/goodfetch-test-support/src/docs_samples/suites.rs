@@ -44,7 +44,7 @@ fn setup_proving_ground_with_browser(env: &TestEnv) -> Result<ProvingGround, Doc
     browser_cache_in_home(env).map_err(|err| DocsSamplesError::Setup {
         message: format!("preparing browser cache: {err}"),
     })?;
-    env.user_configuration(&pg.description().reaching());
+    env.user_configuration(&pg.reaching_configuration());
     Ok(pg)
 }
 
@@ -477,7 +477,7 @@ pub fn run_rustdoc_proving_ground_fixture() -> Result<(), DocsSamplesError> {
     let pg = ProvingGround::start(&env, 1).map_err(|err| DocsSamplesError::Setup {
         message: format!("starting Proving ground: {err}"),
     })?;
-    let origin = format!("http://{}", pg.description().address);
+    let origin = format!("http://{}", pg.address());
     let obs_before = observation_count(&pg)?;
 
     let fixture_md = env.folder().join("rustdoc-fixture.md");

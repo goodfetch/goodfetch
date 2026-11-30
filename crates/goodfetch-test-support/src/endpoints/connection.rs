@@ -194,3 +194,43 @@ pub(super) fn is_silent(error: &io::Error) -> bool {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
     )
 }
+
+/// What the listener did with an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Observed {
+    /// A JSON-RPC stream listener replied with a `result`, or a Live view
+    /// channel with `opened`.
+    Replied,
+    /// The listener closed the connection without answering.
+    Closed,
+    /// The listener neither answered nor closed before the deadline.
+    StayedOpen,
+    /// An HTTP listener answered with this status and body length.
+    Answered {
+        /// The status.
+        status: u16,
+        /// The body's length in bytes.
+        body_length: usize,
+    },
+    /// The listener refused a post-`hello` request with `setup_required`.
+    SetupRequired,
+    /// The answer was no JSON-RPC line or HTTP response.
+    Malformed,
+    /// The runner could not reach the listener.
+    Unreachable {
+        /// The connection's error.
+        error: std::io::ErrorKind,
+    },
+}
+
+impl Observed {
+    /// Whether this answer accepts the valid `hello` or request.
+    pub(super) fn accepts(self) -> bool {
+        match self {
+            Self::Replied => true,
+            Self::Answered { status, .. } => (200..300).contains(&status),
+            _ => false,
+        }
+    }
+}

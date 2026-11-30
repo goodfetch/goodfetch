@@ -91,6 +91,9 @@ pub(crate) fn judge_with(
     url: &str,
     mut css: impl FnMut(&str) -> Option<bool>,
 ) -> Verdict {
+    if check.off {
+        return Verdict::Expected;
+    }
     let mut found = |matcher: &PageMatch| found(matcher, url, &mut css);
     match check.login_page.as_ref().map(&mut found) {
         Some(None) => return Verdict::Unjudged,
@@ -106,16 +109,20 @@ pub(crate) fn judge_with(
 
 /// Each CSS selector `check` names, in its order: what its markup reads.
 pub(crate) fn selectors(check: &PageCheck) -> impl Iterator<Item = &str> {
-    [check.login_page.as_ref(), check.expected_page.as_ref()]
-        .into_iter()
-        .flatten()
-        .filter_map(|matcher| match matcher {
-            PageMatch::Css { selector } => Some(selector.as_str()),
-            PageMatch::Glob { .. }
-            | PageMatch::Regex { .. }
-            | PageMatch::Xpath { .. }
-            | PageMatch::Text { .. } => None,
-        })
+    let active = !check.off;
+    [
+        active.then_some(check.login_page.as_ref()).flatten(),
+        active.then_some(check.expected_page.as_ref()).flatten(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|matcher| match matcher {
+        PageMatch::Css { selector } => Some(selector.as_str()),
+        PageMatch::Glob { .. }
+        | PageMatch::Regex { .. }
+        | PageMatch::Xpath { .. }
+        | PageMatch::Text { .. } => None,
+    })
 }
 
 /// Whether `matcher` finds the document reached at `url`, whose markup

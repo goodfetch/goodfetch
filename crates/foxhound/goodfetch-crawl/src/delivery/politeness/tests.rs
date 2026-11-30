@@ -78,10 +78,7 @@ fn document(url: &str, status: u16, headers: &[(&str, &str)], forwarded: bool) -
 
 /// A handler that handled its page and committed nothing.
 fn handled() -> Answer {
-    Answer::Handled(CrawlRequestHandled {
-        records: Vec::new(),
-        skipped: None,
-    })
+    Answer::Handled(CrawlRequestHandled::default())
 }
 
 /// An attempt whose fetch failed with `error`, Chrome's network error.

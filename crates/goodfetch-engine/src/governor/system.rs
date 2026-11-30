@@ -77,8 +77,8 @@ pub(crate) struct SystemReading {
     /// The CPUs the engine may use: its affinity, within its cgroup's CPU
     /// quota, as `available_parallelism` counts them; at least one.
     pub(crate) parallelism: usize,
-    /// The memory of each browser asked for, in its order, as
-    /// [`footprint_of`] counts it.
+    /// The memory of each browser asked for, in its order (PSS on Linux, the
+    /// platform's own footprint elsewhere).
     pub(crate) browsers: Vec<u64>,
 }
 
@@ -165,10 +165,10 @@ impl System {
 /// The memory of the process `process` and every descendant, in bytes,
 /// as the governor counts the engine's: PSS on Linux, the platform's own
 /// footprint elsewhere; nothing for a process that is gone. Blocking.
-pub fn footprint_of(process: u32) -> u64 {
+#[cfg(any(target_os = "macos", windows, test))]
+fn footprint_of(process: u32) -> u64 {
     #[cfg(target_os = "linux")]
     {
-        // Uncounted: the pool counts its walk where it asks for one.
         linux::Proc {
             folder: Path::new("/proc"),
             work: &CountedWork::default(),

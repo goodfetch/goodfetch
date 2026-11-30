@@ -5,37 +5,9 @@
 // The cases play on the Scripted engine started as the Attached engine, which
 // fails on any message its script does not expect, `hello` included.
 import { join } from "node:path";
-import { Collie, type Logger } from "@goodfetch/collie";
-import { scriptedEngineEnv, test } from "@goodfetch/test-support";
+import { Collie } from "@goodfetch/collie";
+import { capturingLogger, scriptedEngineEnv, test, type Logged } from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
-
-/** One call the logger got: its method, message and fields. */
-interface Logged {
-  readonly method: "debug" | "info" | "warn" | "error";
-  readonly message: string;
-  readonly fields: Readonly<Record<string, unknown>> | undefined;
-}
-
-/** A logger at `level` that records each call, and the calls it recorded. */
-function recordingLogger(level: string): {
-  readonly logger: Logger & { level: string };
-  readonly logged: Logged[];
-} {
-  const logged: Logged[] = [];
-  const record =
-    (method: Logged["method"]) =>
-    (message: string, fields?: Readonly<Record<string, unknown>>): void => {
-      logged.push({ method, message, fields });
-    };
-  const logger = {
-    level,
-    debug: record("debug"),
-    info: record("info"),
-    warn: record("warn"),
-    error: record("error"),
-  };
-  return { logger, logged };
-}
 
 /** What the logger got from the engine's `$/log` events, without the Scripted engine's own stderr lines. */
 function fromEngineLog(logged: readonly Logged[]): Logged[] {
@@ -48,7 +20,7 @@ describe("the host's logger on the Scripted engine as the Attached engine", () =
     { tags: ["client_case/log-level-follows-the-logger", "attached", "story:11-26"] },
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/log-level-follows-the-logger.json");
-      const { logger, logged } = recordingLogger("debug");
+      const { logger, logged } = capturingLogger("debug");
       // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
 
@@ -70,7 +42,7 @@ describe("the host's logger on the Scripted engine as the Attached engine", () =
     { tags: ["attached", "story:11-26"] },
     async ({ testEnv }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/log-level-refused.json");
-      const { logger, logged } = recordingLogger("debug");
+      const { logger, logged } = capturingLogger("debug");
       // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
 
@@ -92,7 +64,7 @@ describe("the host's logger on the Scripted engine as the Attached engine", () =
     { tags: ["client_case/engine-logs-reach-the-logger", "attached", "story:11-25"] },
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "connect/engine-logs-reach-the-logger.json");
-      const { logger, logged } = recordingLogger("trace");
+      const { logger, logged } = capturingLogger("trace");
       // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
       await collie.close();

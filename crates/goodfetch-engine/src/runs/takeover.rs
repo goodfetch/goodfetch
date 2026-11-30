@@ -71,11 +71,33 @@ enum Taken {
     Busy,
 }
 
+/// Whether a held writer lock should be forwarded as `run.abort` before
+/// retrying the lock locally.
+#[derive(Clone, Copy)]
+enum OnHeldLock {
+    /// Forward `run.abort` to the owner the Run index names (`run.abort`).
+    ForwardAbort,
+    /// Retry the lock locally without forwarding `run.abort` (`run.stop`,
+    /// which already tried forwarding `run.stop` to any live owner).
+    RetryOnly,
+}
+
 impl TakeOver {
     /// Aborts the Run: answers the report of one that ended, has its owner
     /// stop one another engine writes, or takes its writer role and stops
     /// it.
-    pub(super) async fn abort(mut self) -> Result<RunReport, RunError> {
+    pub(super) async fn abort(self) -> Result<RunReport, RunError> {
+        self.abort_with(OnHeldLock::ForwardAbort).await
+    }
+
+    /// As [`Self::abort`], without forwarding `run.abort` when the writer
+    /// lock is held: used by `run.stop` after trying to forward `run.stop`,
+    /// so a safe-point stop never escalates into a hard abort on a live owner.
+    pub(super) async fn abort_local(self) -> Result<RunReport, RunError> {
+        self.abort_with(OnHeldLock::RetryOnly).await
+    }
+
+    async fn abort_with(mut self, on_held: OnHeldLock) -> Result<RunReport, RunError> {
         let Some(recorded) = self.recorded().await? else {
             return Err(RunError::NotFound(self.run_id));
         };
@@ -89,7 +111,7 @@ impl TakeOver {
                 needs: recorded.needs,
             });
         }
-        let lock = match self.take_lock().await? {
+        let lock = match self.take_lock(on_held).await? {
             Taken::Lock(lock) => lock,
             Taken::Forwarded(report) => return Ok(*report),
             Taken::Busy => {
@@ -178,13 +200,15 @@ impl TakeOver {
             .map_err(|error| self.unavailable(&error))
     }
 
-    /// Takes the writer's lock; when it is held, asks the owner the Run
-    /// index names, then retries it with backoff.
-    async fn take_lock(&mut self) -> Result<Taken, RunError> {
+    /// Takes the writer's lock; when it is held and `on_held` asks to forward,
+    /// asks the owner the Run index names, then retries it with backoff.
+    async fn take_lock(&mut self, on_held: OnHeldLock) -> Result<Taken, RunError> {
         if let Some(lock) = self.try_lock().await? {
             return Ok(Taken::Lock(lock));
         }
-        if let Some(report) = self.forward().await {
+        if matches!(on_held, OnHeldLock::ForwardAbort)
+            && let Some(report) = self.forward().await
+        {
             return Ok(Taken::Forwarded(Box::new(report)));
         }
         let (owner, folder) = (&self.owner, &self.folder);

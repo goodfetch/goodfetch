@@ -131,6 +131,20 @@ impl Popups {
         lock(&self.own).sessions.remove(&session.0);
     }
 
+    /// As [`Self::forget`], for `Drop` clean-up that must not double-panic
+    /// while unwinding.
+    pub(super) fn forget_on_drop(&self, session: &TargetSession) {
+        if let Some(mut own) = self.own.lock_on_drop() {
+            own.sessions.remove(&session.0);
+        }
+    }
+
+    /// How many in-flight own attaches are tracked across all targets.
+    #[cfg(test)]
+    pub(super) fn attaching_count(&self) -> usize {
+        lock(&self.own).attaching.values().sum()
+    }
+
     fn begin_engine_creating(&self, context: &browser::BrowserContextID) -> EngineCreatingGuard {
         *lock(&self.engine_creating)
             .entry(context.clone())
@@ -165,19 +179,69 @@ impl Popups {
     }
 }
 
+/// Decrements `own.attaching` for `target_id` if [`Browser::attach_own`] is
+/// dropped before completing, so cancelled attaches never leak entries.
+struct OwnAttachingGuard<'a> {
+    own: &'a Mutex<Own>,
+    target_id: Option<target::TargetID>,
+}
+
+impl<'a> OwnAttachingGuard<'a> {
+    fn begin(own: &'a Mutex<Own>, target_id: &target::TargetID) -> Self {
+        *lock(own).attaching.entry(target_id.clone()).or_default() += 1;
+        Self {
+            own,
+            target_id: Some(target_id.clone()),
+        }
+    }
+
+    fn finish(mut self, session_id: Option<&str>) {
+        let Some(target_id) = self.target_id.take() else {
+            return;
+        };
+        let mut own = lock(self.own);
+        if let Some(session_id) = session_id {
+            own.sessions.insert(session_id.to_owned());
+        }
+        decrement_attaching(&mut own, &target_id);
+    }
+}
+
+impl Drop for OwnAttachingGuard<'_> {
+    fn drop(&mut self) {
+        let Some(target_id) = self.target_id.take() else {
+            return;
+        };
+        if let Some(mut own) = self.own.lock_on_drop() {
+            decrement_attaching(&mut own, &target_id);
+        }
+    }
+}
+
+fn decrement_attaching(own: &mut Own, target_id: &target::TargetID) {
+    if let Some(count) = own.attaching.get_mut(target_id) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            own.attaching.remove(target_id);
+        }
+    }
+}
+
 impl Browser {
     /// Attaches the engine to the page target `target_id` itself, a
     /// session it drives the page through, which is never let go of; a
     /// failure raises the code of `call`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future decrements its in-flight attach entry so no
+    /// target stays recorded in `popups.own.attaching`.
     pub(super) async fn attach_own(
         &self,
         target_id: &target::TargetID,
         call: &Call,
     ) -> Result<TargetSession, goodfetch_engine::CallError> {
-        *lock(&self.state.popups.own)
-            .attaching
-            .entry(target_id.clone())
-            .or_default() += 1;
+        let guard = OwnAttachingGuard::begin(&self.state.popups.own, target_id);
         let attached = self
             .send(
                 None,
@@ -188,16 +252,12 @@ impl Browser {
                 call,
             )
             .await;
-        let mut own = lock(&self.state.popups.own);
-        if let Ok(attached) = &attached {
-            own.sessions.insert(attached.session_id.clone());
-        }
-        if let Some(count) = own.attaching.get_mut(target_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                own.attaching.remove(target_id);
-            }
-        }
+        guard.finish(
+            attached
+                .as_ref()
+                .ok()
+                .map(|attached| attached.session_id.as_str()),
+        );
         attached.map(|attached| TargetSession(attached.session_id))
     }
     /// Marks `context` as creating a page target initiated by the engine so

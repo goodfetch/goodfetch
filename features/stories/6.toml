@@ -1348,6 +1348,14 @@ status = "active"
 product = "foxhound"
 
 [[story]]
+id = 302
+title = "As a user, I want `warc.enabled` to write WARC 1.1 files from every tier, the browser tier recording every resource response, holding only whole committed records cut back on resume, so that a crawl archives what it fetched and replays as a recording (CO-30, CO-23, ADRs 0105, 0122)."
+milestone = "M2 Client surfaces"
+journey = true
+status = "active"
+product = "foxhound"
+
+[[story]]
 id = 303
 title = "As a user, I want a failed WARC write, or WARC's filesystem at `critical`, to stop the Run resumably, so that the archive never has a silent gap (ADR 0122)."
 milestone = "M1 Core"

@@ -695,6 +695,7 @@ fn frame_navigated_does_not_race_waiter_or_observer_and_waiter_evicts_staged() {
             let observer = Observer::new(RecordingObserver {
                 kept: Kept {
                     urls: vec![UrlPattern::glob("https://site.test/**").expect("valid glob")],
+                    documents: false,
                     byte_cap: 1024,
                 },
                 seen: seen_tx,
@@ -801,6 +802,7 @@ fn wants_response_body_tracks_observers_listeners_and_open_waiters() {
         let observer = Observer::new(RecordingObserver {
             kept: Kept {
                 urls: vec![UrlPattern::glob("**/observed/*").expect("valid glob")],
+                documents: false,
                 byte_cap: 128,
             },
             seen: seen_tx,
@@ -1531,6 +1533,244 @@ fn redirect_hop_with_request_finished_listener_only_emits_prior_hop() {
         tokio::select! {
             biased;
             () = ran => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+#[derive(Debug)]
+struct DetailedObserved {
+    url: String,
+    method: String,
+    is_main_document: bool,
+    status: u16,
+    body: Option<Vec<u8>>,
+    truncated: bool,
+}
+
+#[derive(Debug)]
+struct DetailedObserver {
+    kept: Kept,
+    seen: mpsc::UnboundedSender<DetailedObserved>,
+}
+
+impl ResponseObserver for DetailedObserver {
+    fn kept(&self) -> Kept {
+        self.kept.clone()
+    }
+
+    fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
+        let _ = self.seen.send(DetailedObserved {
+            url: response.url.to_owned(),
+            method: response.method.to_owned(),
+            is_main_document: response.is_main_document,
+            status: response.status,
+            body: body.map(<[u8]>::to_vec),
+            truncated: response.truncated,
+        });
+    }
+}
+
+/// A `documents`-only response observer (used by `warc.content: documents`)
+/// asks for no subresource response-stage bodies (`wants_response_body` is
+/// false), still receives main-frame document responses and their redirect
+/// hops with method/document metadata, and `drain_observer` flushes queued
+/// observer deliveries before page close.
+fn image_subresource_events() -> [Value; 3] {
+    let img_request = event(
+        "Network.requestWillBeSent",
+        json!({
+            "requestId": "req-img",
+            "loaderId": "loader-doc",
+            "documentURL": "https://site.test/final",
+            "request": {
+                "url": "https://site.test/logo.png",
+                "method": "GET",
+                "headers": {},
+                "initialPriority": "Low",
+                "referrerPolicy": "no-referrer"
+            },
+            "timestamp": 2.0,
+            "wallTime": 2.0,
+            "initiator": { "type": "parser" },
+            "redirectHasExtraInfo": false,
+            "type": "Image",
+            "frameId": replay::FRAME
+        }),
+    );
+    let img_response = event(
+        "Network.responseReceived",
+        json!({
+            "requestId": "req-img",
+            "loaderId": "loader-doc",
+            "timestamp": 2.1,
+            "type": "Image",
+            "hasExtraInfo": false,
+            "response": {
+                "url": "https://site.test/logo.png",
+                "status": 200,
+                "statusText": "OK",
+                "headers": { "content-type": "image/png" },
+                "mimeType": "image/png",
+                "charset": "",
+                "connectionReused": false,
+                "connectionId": 2,
+                "encodedDataLength": 4,
+                "securityState": "secure"
+            },
+            "frameId": replay::FRAME
+        }),
+    );
+    let img_finished = event(
+        "Network.loadingFinished",
+        json!({
+            "requestId": "req-img",
+            "timestamp": 2.2,
+            "encodedDataLength": 4
+        }),
+    );
+    [img_request, img_response, img_finished]
+}
+
+fn final_document_events() -> [Value; 2] {
+    let doc_response = event(
+        "Network.responseReceived",
+        json!({
+            "requestId": "req-doc",
+            "loaderId": "loader-doc",
+            "timestamp": 1.5,
+            "type": "Document",
+            "hasExtraInfo": false,
+            "response": {
+                "url": "https://site.test/final",
+                "status": 200,
+                "statusText": "OK",
+                "headers": { "content-type": "text/html" },
+                "mimeType": "text/html",
+                "charset": "utf-8",
+                "connectionReused": false,
+                "connectionId": 1,
+                "encodedDataLength": 15,
+                "securityState": "secure"
+            },
+            "frameId": replay::FRAME
+        }),
+    );
+    let doc_finished = event(
+        "Network.loadingFinished",
+        json!({
+            "requestId": "req-doc",
+            "timestamp": 1.6,
+            "encodedDataLength": 15
+        }),
+    );
+    [doc_response, doc_finished]
+}
+
+#[test]
+fn documents_only_observer_skips_subresources_and_drains_on_close() {
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-docs".to_owned()));
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let observer = Observer::new(DetailedObserver {
+            kept: Kept {
+                urls: Vec::new(),
+                documents: true,
+                byte_cap: usize::MAX,
+            },
+            seen: seen_tx,
+        });
+        let events = started_with_observer(cell.subscribe(), &driver, &live, Some(observer));
+        let bodies = events.bodies();
+
+        assert!(
+            !bodies.wants_response_body("https://site.test/logo.png"),
+            "documents-only observer must not pause subresources at response stage"
+        );
+
+        let check = async {
+            let [mut redir_from, mut redir_to] = redirect_events(
+                replay::FRAME,
+                "req-doc",
+                "https://site.test/start",
+                "https://site.test/final",
+            );
+            redir_from["params"]["type"] = json!("Document");
+            redir_to["params"]["type"] = json!("Document");
+            bodies.stage(
+                "req-doc".to_owned(),
+                StagedBody::Whole(Bytes::from_static(b"<html>ok</html>")),
+            );
+            bodies.stage(
+                "req-img".to_owned(),
+                StagedBody::Whole(Bytes::from_static(b"\x89PNG")),
+            );
+            let [doc_response, doc_finished] = final_document_events();
+            let [img_request, img_response, img_finished] = image_subresource_events();
+            assert!(
+                played
+                    .send(&[
+                        redir_from,
+                        redir_to,
+                        doc_response,
+                        doc_finished,
+                        img_request,
+                        img_response,
+                        img_finished,
+                        main_frame_navigated("loader-doc", "https://site.test/final"),
+                        lifecycle_event(replay::FRAME, "loader-doc", "DOMContentLoaded", 2.3),
+                    ])
+                    .await
+            );
+
+            let deadline = events
+                .wait_deadline(Some(Some(5_000)))
+                .expect("invariant: five seconds is a valid wait");
+            events
+                .wait_for_url(
+                    UrlPattern::glob("https://site.test/final").expect("valid glob"),
+                    LoadState::DomContentLoaded,
+                    deadline,
+                )
+                .await
+                .expect("navigation settles");
+
+            events.drain_observer().await;
+            let mut items = Vec::new();
+            while let Ok(item) = seen_rx.try_recv() {
+                items.push(item);
+            }
+            assert_eq!(
+                items.len(),
+                2,
+                "expected redirect + final doc only: {items:?}"
+            );
+            assert_eq!(items[0].url, "https://site.test/start");
+            assert_eq!(items[0].method, "GET");
+            assert_eq!(items[0].status, 302);
+            assert!(items[0].is_main_document);
+            assert!(!items[0].truncated);
+            assert_eq!(items[1].url, "https://site.test/final");
+            assert_eq!(items[1].method, "GET");
+            assert_eq!(items[1].status, 200);
+            assert!(items[1].is_main_document);
+            assert_eq!(
+                items[1].body.as_deref(),
+                Some(b"<html>ok</html>".as_slice())
+            );
+            assert!(!items[1].truncated);
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
             () = &mut engine => panic!("the engine ended before the test"),
             () = &mut connection => panic!("the page's connection ended before the test"),
         }

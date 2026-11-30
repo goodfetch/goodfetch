@@ -198,6 +198,12 @@ impl RequestSent {
         is_navigation(self.0.r#type)
     }
 
+    /// Whether this request belongs to the page's main frame (or has no frame
+    /// ID, as synthetic test events may omit it).
+    pub(crate) fn is_main_frame(&self, main: &str) -> bool {
+        self.0.frame_id.as_deref().is_none_or(|id| id == main)
+    }
+
     /// Whether it is a stream that stays open, a WebSocket's or a
     /// server-sent-event stream's connection.
     pub(crate) fn streams(&self) -> bool {

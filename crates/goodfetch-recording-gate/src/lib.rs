@@ -313,6 +313,7 @@ impl ResponseObserver for RecordingGate {
     fn kept(&self) -> Kept {
         lock(&self.shared.rules).kept.clone().unwrap_or(Kept {
             urls: Vec::new(),
+            documents: false,
             byte_cap: 0,
         })
     }

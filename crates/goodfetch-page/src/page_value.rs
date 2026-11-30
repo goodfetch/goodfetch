@@ -1042,6 +1042,15 @@ pub struct ObservedResponse<'a> {
     pub request_id: &'a str,
     /// The URL that answered.
     pub url: &'a str,
+    /// Its HTTP request method.
+    pub method: &'a str,
+    /// The request headers sent on this hop.
+    pub request_headers: &'a [(String, String)],
+    /// The request body bytes sent on this hop (empty when none).
+    pub request_body: &'a [u8],
+    /// Whether this response answered a main-frame document navigation (or one
+    /// of its redirect hops).
+    pub is_main_document: bool,
     /// The length of its whole body, after any content coding: more than
     /// the observer receives when its byte cap cut it; 0 for a body
     /// unavailable.
@@ -1055,6 +1064,8 @@ pub struct ObservedResponse<'a> {
     /// Whether a service worker's fetch handler answered it, from its cache
     /// or its own fetch, as the browser marks it (`fromServiceWorker()`).
     pub from_service_worker: bool,
+    /// Whether the response body was cut before completion (ADR 0118).
+    pub truncated: bool,
 }
 
 /// What a response observer keeps: the responses whose URLs its patterns
@@ -1062,8 +1073,12 @@ pub struct ObservedResponse<'a> {
 /// byte cap.
 #[derive(Clone, Debug)]
 pub struct Kept {
-    /// The URL patterns.
+    /// The URL patterns matching subresource and document responses.
     pub urls: Vec<UrlPattern>,
+    /// Whether main-frame document navigations (and their redirect hops) are
+    /// kept even when `urls` does not match them, without pausing or reading
+    /// subresource bodies on C5.
+    pub documents: bool,
     /// The most bytes of each body it receives.
     pub byte_cap: usize,
 }

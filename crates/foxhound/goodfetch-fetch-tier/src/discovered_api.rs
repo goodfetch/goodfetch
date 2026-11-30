@@ -81,11 +81,15 @@ impl ResponseObserver for Capture {
     fn kept(&self) -> Kept {
         Kept {
             urls: vec![UrlPattern::glob("").expect("invariant: the empty glob compiles")],
+            documents: false,
             byte_cap: MAX_ANSWER,
         }
     }
 
     fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
+        if response.truncated {
+            return;
+        }
         let json = response.headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("content-type") && value.to_ascii_lowercase().contains("json")
         });

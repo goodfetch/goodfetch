@@ -1966,6 +1966,7 @@ impl Fetching<'_> {
         ),
         site_files: Option<&HttpTier>,
         conditional_revisit: Option<ConditionalRevisit>,
+        warc: Option<goodfetch_fetch_tier::WarcCapture>,
     ) -> std::sync::Arc<HandOver> {
         let label = leased.crawl_request.label.as_str();
         std::sync::Arc::new(HandOver {
@@ -2000,6 +2001,7 @@ impl Fetching<'_> {
             conditional_revisit,
             label_settings: self.labels.settings.session_values(label),
             secret_headers: BTreeMap::new(),
+            warc,
             browser_stop: goodfetch_fetch_tier::BrowserStop::default(),
             browser_chain: goodfetch_fetch_tier::BrowserChain::default(),
         })
@@ -2191,13 +2193,17 @@ fn attach_warc(
     run: &CrawlRun,
     tiering: Tiering,
     reader: Option<HttpTier>,
-) -> (Tiering, Option<HttpTier>) {
+) -> (
+    Tiering,
+    Option<HttpTier>,
+    Option<goodfetch_fetch_tier::WarcCapture>,
+) {
     let Some(capture) = run.warc_capture() else {
-        return (tiering, reader);
+        return (tiering, reader, None);
     };
     let tiering = tiering.with_warc(capture.clone());
-    let reader = reader.map(|r| r.with_warc_capture(capture));
-    (tiering, reader)
+    let reader = reader.map(|r| r.with_warc_capture(capture.clone()));
+    (tiering, reader, Some(capture))
 }
 
 async fn lease_to_servers(
@@ -2265,7 +2271,7 @@ async fn lease_to_servers(
                 (transport, site_files),
                 (&copies, pooled.settings, admission.permits_after_hooks()),
             );
-            let (tiering, reader) = attach_warc(run, tiering, reader);
+            let (tiering, reader, warc_capture) = attach_warc(run, tiering, reader);
             let (tiering, conditional_revisit) =
                 plan_revisit_for_lease(run, fetching, pooled.state, &leased, tiering).await;
             let permit = permits
@@ -2279,6 +2285,7 @@ async fn lease_to_servers(
                 (copies, admission.clone(), reserved_send),
                 reader.as_ref(),
                 conditional_revisit,
+                warc_capture,
             );
             let fetches = tiering
                 .tier()

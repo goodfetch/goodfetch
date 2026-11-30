@@ -3169,10 +3169,11 @@ impl HandlerPages for FetchTiers {
     }
 
     /// The response observer of the attempt opening its own crawl page
-    /// (`OPENING` scope): its kept-responses collector (ADR 0110) and/or a
-    /// sample's `discovered_api` capture. A page opened by a handler
+    /// (`OPENING` scope): its kept-responses collector (ADR 0110), a sample's
+    /// `discovered_api` capture, and/or its per-attempt WARC capture observer
+    /// (ADRs 0105, 0122 and 0140 D9). A page opened by a handler
     /// (`session.new_page` / `run.new_page`) is outside `OPENING` and gets no
-    /// kept-responses observer (ADR 0110).
+    /// kept-responses observer (ADR 0110), while still recording WARC output.
     fn observer(&self, run: &RunId, session: &SessionId) -> Option<Observer> {
         let opening = OPENING
             .try_with(Arc::clone)
@@ -3181,16 +3182,27 @@ impl HandlerPages for FetchTiers {
         let kept = opening
             .as_ref()
             .and_then(|hand_over| hand_over.kept_responses.clone());
-        let capture = opening
-            .or_else(|| self.handed_over(run))
+        let active = opening.or_else(|| self.handed_over(run));
+        let capture = active
+            .as_ref()
             .and_then(|hand_over| hand_over.capture.clone());
-        match (capture, kept) {
-            (Some(capture), Some(kept)) => Some(Observer::new(
-                crate::kept_responses::CombinedObserver::new(capture, kept),
-            )),
-            (Some(capture), None) => Some(Observer::new(capture)),
-            (None, Some(kept)) => Some(Observer::new(kept)),
-            (None, None) => ProgramPages.observer(run, session),
+        let warc = active.and_then(|hand_over| hand_over.warc.clone());
+        let mut observers: Vec<Arc<dyn goodfetch_page::page_value::ResponseObserver>> =
+            Vec::with_capacity(3);
+        if let Some(capture) = capture {
+            observers.push(Arc::new(capture));
+        }
+        if let Some(kept) = kept {
+            observers.push(Arc::new(kept));
+        }
+        if let Some(warc) = warc {
+            observers.push(Arc::new(warc));
+        }
+        match observers.len() {
+            0 => ProgramPages.observer(run, session),
+            _ => Some(Observer::new(crate::kept_responses::CombinedObserver::new(
+                observers,
+            ))),
         }
     }
 

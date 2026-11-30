@@ -25,11 +25,16 @@ fn observed<'a>(
         page_id,
         request_id,
         url,
+        method: "GET",
+        request_headers: &[],
+        request_body: &[],
+        is_main_document: false,
         body_length,
         status: 200,
         status_text: "OK",
         headers,
         from_service_worker,
+        truncated: false,
     }
 }
 

@@ -34,11 +34,13 @@ use goodfetch_protocol::home::DaemonFile;
 use goodfetch_test_client::{Attached, HomeLayout};
 #[cfg(target_os = "linux")]
 use goodfetch_test_client::{DaemonClient, Hello};
-use goodfetch_test_support::{Canaries, Output, SecretKind, TestEnv};
+use goodfetch_test_support::{
+    BROWSERS_PATH_VARIABLE, Canaries, Output, ProvingGround, SecretKind, TestEnv, browser_cache,
+};
 #[cfg(target_os = "linux")]
 use goodfetch_test_support::{
-    Foreground, MESSAGE_DEADLINE, StorageMetrics, browser_cache, fill_filesystem, free_filesystem,
-    inside_mount, ops_get, tmpfs_mounted, tmpfs_mounted_home, wait_storage_metrics_at,
+    Foreground, MESSAGE_DEADLINE, StorageMetrics, fill_filesystem, free_filesystem, inside_mount,
+    ops_get, tmpfs_mounted, tmpfs_mounted_home, wait_storage_metrics_at,
 };
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -1279,4 +1281,483 @@ fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state(
 
     drop(client);
     assert!(daemon.terminate());
+}
+
+/// An Attached Foxhound engine with Chrome for Testing from the test cache.
+fn browser_attached(env: &TestEnv) -> Attached {
+    let cache = browser_cache(env).expect("Playwright's Chrome for Testing is installed");
+    attached_with(env, Some(std::time::Duration::from_secs(60)), |command| {
+        command.env(BROWSERS_PATH_VARIABLE, &cache);
+    })
+}
+
+/// Minimal valid 1x1 transparent PNG (67 bytes).
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+/// Minimal non-empty font payload served with `font/woff2` so Chrome fetches it
+/// when referenced by an active `@font-face` rule.
+const TINY_WOFF2: &[u8] = b"wOF2\x00\x01\x00\x00\x00\x00\x00\x30\x00\x00\x00\x00\x00\x00\x00\x00";
+
+/// Multi-page site with subresources (CSS, JS, PNG image, WOFF2 font, redirect
+/// and `robots.txt`) for browser-tier WARC tests.
+fn browser_subresource_site() -> LocalHttpSite {
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/robots.txt".to_owned(),
+        Route::text("User-agent: *\nAllow: /\n"),
+    );
+    routes.insert(
+        "/".to_owned(),
+        Route::html(
+            "<!doctype html><html><head><title>Browser Home</title>\
+             <link rel=\"stylesheet\" href=\"/style.css\">\
+             <script src=\"/app.js\"></script>\
+             </head><body><main>\
+             <h1 class=\"fancy\">Browser Home</h1>\
+             <p>Browser home content for WARC archiving and offline replay.</p>\
+             <img src=\"/logo.png\" alt=\"Logo\" width=\"1\" height=\"1\">\
+             <a href=\"/redirect\">Follow redirect</a>\
+             </main></body></html>",
+        ),
+    );
+    routes.insert("/redirect".to_owned(), Route::redirect("/page2"));
+    routes.insert(
+        "/page2".to_owned(),
+        Route::html(
+            "<!doctype html><html><head><title>Browser Two</title></head>\
+             <body><main><h1>Browser Two</h1>\
+             <p>Second browser page reached through a redirect hop.</p>\
+             </main></body></html>",
+        ),
+    );
+    routes.insert(
+        "/style.css".to_owned(),
+        Route {
+            status: 200,
+            reason: "OK",
+            headers: vec![("Content-Type".to_owned(), "text/css".to_owned())],
+            body: b"@font-face { font-family: 'WarcFont'; src: url('/font.woff2') format('woff2'); }\n\
+                    h1.fancy { font-family: 'WarcFont', sans-serif; }\n"
+                .to_vec(),
+        },
+    );
+    routes.insert(
+        "/app.js".to_owned(),
+        Route {
+            status: 200,
+            reason: "OK",
+            headers: vec![(
+                "Content-Type".to_owned(),
+                "application/javascript".to_owned(),
+            )],
+            body: b"document.documentElement.dataset.warcScript = 'ok';\n".to_vec(),
+        },
+    );
+    routes.insert(
+        "/logo.png".to_owned(),
+        Route {
+            status: 200,
+            reason: "OK",
+            headers: vec![("Content-Type".to_owned(), "image/png".to_owned())],
+            body: TINY_PNG.to_vec(),
+        },
+    );
+    routes.insert(
+        "/font.woff2".to_owned(),
+        Route {
+            status: 200,
+            reason: "OK",
+            headers: vec![("Content-Type".to_owned(), "font/woff2".to_owned())],
+            body: TINY_WOFF2.to_vec(),
+        },
+    );
+    LocalHttpSite::start(routes)
+}
+
+fn all_warc_response_uris(dir: &Path) -> Vec<String> {
+    let mut uris = Vec::new();
+    for file in warc_files_in(dir) {
+        let bytes = std::fs::read(&file).expect("read WARC file");
+        let records =
+            warc::read(&Bytes::from(bytes), 100).expect("WARC file must parse cleanly as WARC 1.1");
+        assert!(
+            records
+                .iter()
+                .any(|r| r.record_type() == RecordType::Warcinfo),
+            "every WARC file must carry warcinfo: {}",
+            file.display()
+        );
+        for record in records {
+            if record.record_type() == RecordType::Response
+                && let Some(uri) = record.target_uri()
+            {
+                uris.push(uri.to_owned());
+            }
+        }
+    }
+    uris
+}
+
+/// Browser-tier crawl with `warc.enabled: true` and `warc.content: all`
+/// archives the documents, redirect hop, stylesheet, script, image and font
+/// into WARC 1.1, and replays offline to the exact same Records after the
+/// origin server is shut down (ADRs 0105, 0122; #1037).
+///
+/// Covers: story:6-302, setting:warc.enabled, setting:warc.content
+#[test]
+fn browser_crawl_writes_warc_1_1_with_images_and_fonts_and_replays_offline() {
+    let site = browser_subresource_site();
+    let seed_url = site.url("/");
+    let env = TestEnv::new();
+    let warc_dir = env.folder().join("warc-browser-all");
+    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+
+    let live_settings = crawl_settings(
+        &LocalHttpSite::resolve_map(),
+        &json!({
+            "fetch": { "tier": "browser" },
+            "warc": {
+                "enabled": true,
+                "content": "all",
+                "compression": "gzip",
+            },
+        }),
+    );
+
+    let mut engine = browser_attached(&env);
+    let (live_report, live_records) = run_code_free(
+        &mut engine,
+        "warc-browser-live",
+        &[seed(&seed_url)],
+        &live_settings,
+        None,
+    );
+    assert_eq!(
+        live_report["result"]["lifecycle"], "finished",
+        "{live_report}"
+    );
+    assert_eq!(
+        live_records.len(),
+        2,
+        "expected 2 crawled pages: {live_records:?}"
+    );
+
+    let response_uris = all_warc_response_uris(&warc_dir);
+    for expected in [
+        "/",
+        "/redirect",
+        "/page2",
+        "/style.css",
+        "/app.js",
+        "/logo.png",
+        "/font.woff2",
+    ] {
+        assert!(
+            response_uris.iter().any(|u| u.ends_with(expected)),
+            "warc.content=all on browser tier must record `{expected}`; got {response_uris:?}"
+        );
+    }
+
+    // Shut down the server completely so replay cannot reach any network endpoint.
+    drop(site);
+
+    let replay_settings = json!({
+        "fetch": { "tier": "browser" },
+        "politeness": { "domain": { "delay": 0 } },
+    });
+    let (replay_report, replay_records) = run_code_free(
+        &mut engine,
+        "warc-browser-replay",
+        &[seed(&seed_url)],
+        &replay_settings,
+        Some(&json!({
+            "mode": "replay",
+            "path": warc_dir.to_string_lossy(),
+        })),
+    );
+    assert_eq!(
+        replay_report["result"]["lifecycle"], "finished",
+        "browser-tier replay from WARC must finish cleanly: {replay_report}"
+    );
+    assert_eq!(
+        replay_report["result"]["recording"]["mode"], "replay",
+        "{replay_report}"
+    );
+    assert!(
+        replay_report["result"]["recording"]["responses_used"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2,
+        "{replay_report}"
+    );
+    assert_eq!(
+        canonical_pages(&replay_records),
+        canonical_pages(&live_records),
+        "replayed browser-tier crawl must commit the same Records as the live crawl"
+    );
+}
+
+/// On the browser tier, `warc.content: documents` records documents and their
+/// redirect hops while excluding subresources such as images and fonts (#1037).
+///
+/// Covers: story:6-302, setting:warc.content
+#[test]
+fn browser_warc_content_documents_excludes_images_and_fonts() {
+    let site = browser_subresource_site();
+    let seed_url = site.url("/");
+    let env = TestEnv::new();
+    let warc_dir = env.folder().join("warc-browser-docs");
+    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+
+    let settings = crawl_settings(
+        &LocalHttpSite::resolve_map(),
+        &json!({
+            "fetch": { "tier": "browser" },
+            "warc": {
+                "enabled": true,
+                "content": "documents",
+                "compression": "none",
+            },
+        }),
+    );
+
+    let mut engine = browser_attached(&env);
+    let (report, records) = run_code_free(
+        &mut engine,
+        "warc-browser-docs",
+        &[seed(&seed_url)],
+        &settings,
+        None,
+    );
+    assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
+    assert_eq!(records.len(), 2, "expected 2 crawled pages: {records:?}");
+
+    let response_uris = all_warc_response_uris(&warc_dir);
+    for expected in ["/", "/redirect", "/page2"] {
+        assert!(
+            response_uris.iter().any(|u| u.ends_with(expected)),
+            "warc.content=documents must include `{expected}`; got {response_uris:?}"
+        );
+    }
+    for excluded in [
+        "/logo.png",
+        "/font.woff2",
+        "/style.css",
+        "/app.js",
+        "/robots.txt",
+    ] {
+        assert!(
+            !response_uris.iter().any(|u| u.ends_with(excluded)),
+            "warc.content=documents must exclude `{excluded}`; got {response_uris:?}"
+        );
+    }
+}
+
+/// A browser-tier crawl against the Proving ground with `warc.enabled: true`
+/// replays from its own WARC and commits the exact same Records while the
+/// Proving ground receives zero requests during replay (#1037).
+///
+/// Covers: story:6-302, setting:warc.enabled
+#[test]
+fn browser_crawl_against_proving_ground_replays_from_warc_with_zero_proving_ground_requests() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 1037).expect("Proving ground starts");
+    let warc_dir = env.folder().join("warc-pg-browser");
+    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+
+    let resolve: serde_json::Map<String, Value> = proving_ground
+        .description()
+        .resolve
+        .iter()
+        .map(|(host, address)| (host.clone(), json!([address])))
+        .collect();
+    let private_ranges: Vec<Value> = resolve.keys().map(|k| json!(k)).collect();
+    let start_url = proving_ground.url("shop.test", "/");
+
+    let live_settings = json!({
+        "fetch": { "tier": "browser" },
+        "crawl": { "max_requests": 3 },
+        "network": { "resolve": resolve },
+        "egress": { "private_ranges": private_ranges },
+        "politeness": { "domain": { "delay": 0 } },
+        "warc": {
+            "enabled": true,
+            "content": "all",
+            "compression": "gzip",
+        },
+    });
+
+    let mut engine = browser_attached(&env);
+    let (live_report, live_records) = run_code_free(
+        &mut engine,
+        "warc-pg-live",
+        &[seed(&start_url)],
+        &live_settings,
+        None,
+    );
+    assert_eq!(
+        live_report["result"]["lifecycle"], "finished",
+        "{live_report}"
+    );
+    assert!(
+        !live_records.is_empty(),
+        "live browser-tier crawl must commit Records"
+    );
+    let hits_after_live = proving_ground
+        .received_requests()
+        .expect("read received requests")
+        .of_the_case()
+        .count();
+    assert!(
+        hits_after_live > 0,
+        "live crawl must have sent requests to the Proving ground"
+    );
+
+    // Replay with no `network.resolve` so every Proving ground host is answered
+    // solely from the WARC recording while the Proving ground stays running.
+    let replay_settings = json!({
+        "fetch": { "tier": "browser" },
+        "crawl": { "max_requests": 3 },
+        "politeness": { "domain": { "delay": 0 } },
+    });
+    let (replay_report, replay_records) = run_code_free(
+        &mut engine,
+        "warc-pg-replay",
+        &[seed(&start_url)],
+        &replay_settings,
+        Some(&json!({
+            "mode": "replay",
+            "path": warc_dir.to_string_lossy(),
+        })),
+    );
+    assert_eq!(
+        replay_report["result"]["lifecycle"], "finished",
+        "{replay_report}"
+    );
+    assert_eq!(
+        proving_ground
+            .received_requests()
+            .expect("read received requests after replay")
+            .of_the_case()
+            .count(),
+        hits_after_live,
+        "Proving ground must receive zero requests during WARC replay"
+    );
+    assert_eq!(
+        canonical_pages(&replay_records),
+        canonical_pages(&live_records),
+        "replayed browser-tier crawl must visit the same pages and commit the same Records"
+    );
+}
+
+/// The `browser_fetch` tier writes WARC 1.1 (stripping stale `Content-Encoding`
+/// headers on browser-decoded bodies) that replays offline cleanly (#1037).
+///
+/// Covers: story:6-302, setting:warc.enabled
+#[test]
+fn browser_fetch_crawl_writes_warc_1_1_that_replays_offline() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let compress = |html: &str| -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(html.as_bytes()).unwrap();
+        encoder.finish().unwrap()
+    };
+
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/robots.txt".to_owned(),
+        Route::text("User-agent: *\nAllow: /\n"),
+    );
+    routes.insert(
+        "/".to_owned(),
+        Route {
+            status: 200,
+            reason: "OK",
+            headers: vec![
+                (
+                    "Content-Type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                ),
+                ("Content-Encoding".to_owned(), "gzip".to_owned()),
+            ],
+            body: compress(
+                "<!doctype html><html><head><title>BF Home</title></head>\
+                 <body><main><h1>BF Home</h1>\
+                 <p>Gzipped browser-fetch page archived to WARC.</p>\
+                 <a href=\"/next\">Next</a></main></body></html>",
+            ),
+        },
+    );
+    routes.insert(
+        "/next".to_owned(),
+        Route::html(
+            "<!doctype html><html><head><title>BF Next</title></head>\
+             <body><main><h1>BF Next</h1><p>Second browser-fetch page.</p></main></body></html>",
+        ),
+    );
+    let site = LocalHttpSite::start(routes);
+    let seed_url = site.url("/");
+    let env = TestEnv::new();
+    let warc_dir = env.folder().join("warc-browser-fetch");
+    env.user_configuration(&format!("warc.folder = \"{}\"\n", warc_dir.display()));
+
+    let live_settings = crawl_settings(
+        &LocalHttpSite::resolve_map(),
+        &json!({
+            "fetch": { "tier": "browser_fetch" },
+            "warc": {
+                "enabled": true,
+                "content": "all",
+                "compression": "gzip",
+            },
+        }),
+    );
+
+    let mut engine = browser_attached(&env);
+    let (live_report, live_records) = run_code_free(
+        &mut engine,
+        "warc-bf-live",
+        &[seed(&seed_url)],
+        &live_settings,
+        None,
+    );
+    assert_eq!(
+        live_report["result"]["lifecycle"], "finished",
+        "{live_report}"
+    );
+    assert_eq!(live_records.len(), 2, "{live_records:?}");
+
+    drop(site);
+
+    let replay_settings = json!({
+        "fetch": { "tier": "browser_fetch" },
+        "politeness": { "domain": { "delay": 0 } },
+    });
+    let (replay_report, replay_records) = run_code_free(
+        &mut engine,
+        "warc-bf-replay",
+        &[seed(&seed_url)],
+        &replay_settings,
+        Some(&json!({
+            "mode": "replay",
+            "path": warc_dir.to_string_lossy(),
+        })),
+    );
+    assert_eq!(
+        replay_report["result"]["lifecycle"], "finished",
+        "browser_fetch replay from WARC must finish cleanly: {replay_report}"
+    );
+    assert_eq!(
+        canonical_pages(&replay_records),
+        canonical_pages(&live_records),
+        "replayed browser_fetch crawl must commit the same Records"
+    );
 }

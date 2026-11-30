@@ -234,6 +234,9 @@ pub struct HandOver {
     /// Hooks (ADRs 0092 and 0104), bound and checked at every hop.
     pub secret_headers:
         std::collections::BTreeMap<String, goodfetch_protocol::page::request::SecretHeader>,
+    /// Per-attempt WARC capture observer attached to browser/`light_browser`
+    /// pages when `warc.enabled` is true (ADRs 0105, 0122 and 0140 D9).
+    pub warc: Option<crate::warc::WarcCapture>,
     /// Crawl-level stop reason recorded when the browser tier's navigation
     /// gate refuses a crawl request's own document fetch (such as a route
     /// rewrite leaving scope or hitting robots.txt, ADR 0104).

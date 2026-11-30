@@ -572,6 +572,7 @@ fn the_response_observer_receives_each_kept_response_with_its_body_a_service_wor
             UrlPattern::glob("**/cached.json*").unwrap(),
             UrlPattern::glob("**/network.json*").unwrap(),
         ],
+        documents: false,
         byte_cap: 8,
     });
     with_handler_page(&gate, Map::new(), async |program| {
@@ -649,6 +650,7 @@ fn an_observed_response_past_network_max_body_size_is_passed_as_unavailable() {
             UrlPattern::glob("**/page-events/large.json").unwrap(),
             UrlPattern::glob("**/page-events/data.json").unwrap(),
         ],
+        documents: false,
         byte_cap: 8,
     });
     let mut settings = Map::new();

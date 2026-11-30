@@ -78,6 +78,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
+use data_encoding::BASE64;
+use futures_util::FutureExt as _;
 
 use crate::sync::{Mutex, MutexGuard};
 
@@ -127,7 +129,7 @@ use self::latest::{BoundedBytes, Latest};
 use self::requests::Requests;
 use self::waiters::{Armed, answer_armed};
 use crate::cdp::driver::cdp_response::{
-    PastAMessage, cut_by, cut_though_finished, declared_length, short_of_declared,
+    PastAMessage, bodiless, cut_by, cut_though_finished, declared_length, short_of_declared,
 };
 use crate::cdp::driver::{PageDriver, browser_id, hop_id};
 use crate::cdp::{
@@ -370,14 +372,21 @@ struct Observing {
     sender: Mutex<Option<mpsc::Sender<ObserveJob>>>,
     staged_budget: Arc<Semaphore>,
     staged_limit: usize,
+    draining: watch::Sender<bool>,
+    drained: watch::Sender<bool>,
 }
 
 /// One matching response queued for the page's single observer reader task.
 struct ObserveJob {
+    method: String,
+    request_headers: Vec<(String, String)>,
+    request_body: Vec<u8>,
+    is_main_document: bool,
     response: PageResponse,
     received: Option<u64>,
     staged: Option<StagedBody>,
     staged_permit: Option<OwnedSemaphorePermit>,
+    truncated: bool,
 }
 
 impl Shared {
@@ -487,6 +496,9 @@ struct State {
 /// One request, at its latest hop.
 struct Tracked {
     request: PageRequest,
+    /// Whether this request is a main-frame document navigation (or one of its
+    /// redirect hops).
+    is_main_document: bool,
     /// The session its events came on: an out-of-process frame's, where
     /// the browser holds its body; none for the page's own.
     session: Option<TargetSession>,
@@ -749,6 +761,8 @@ impl PageEvents {
                         sender: Mutex::owned(Some(tx), state_owner.clone()),
                         staged_budget: Arc::new(Semaphore::new(observer_staged_limit)),
                         staged_limit: observer_staged_limit,
+                        draining: watch::Sender::new(false),
+                        drained: watch::Sender::new(false),
                     }),
                     Some((observer, byte_cap, rx)),
                 )
@@ -992,6 +1006,73 @@ impl PageEvents {
         // Closed first, so a listener armed from now arms nothing.
         self.shared.closed.send_replace(true);
         answer_every_waiter(&self.shared);
+    }
+
+    /// Drains any buffered CDP events and queued observer jobs before the page
+    /// closes so a response observer (such as browser-tier WARC capture) never
+    /// drops trailing subresource responses on close. Returns immediately when
+    /// no observer is registered.
+    pub(crate) async fn drain_observer(&self) {
+        let Some(observing) = &self.shared.observing else {
+            return;
+        };
+        let mut drained = observing.drained.subscribe();
+        observing.draining.send_replace(true);
+        if *drained.borrow() {
+            return;
+        }
+        let owner = self.shared.run.identity.owner();
+        let clock = self.shared.clock;
+        tokio::select! {
+            biased;
+            _ = drained.wait_for(|done| *done) => {}
+            () = owner.cancelled() => {}
+            () = clock.sleep(Duration::from_secs(5)) => {}
+        }
+    }
+
+    /// Hands a directly fetched response (such as `page.request`) to the
+    /// page's single response observer task when the observer matches its URL,
+    /// reusing the already-fetched bytes with zero extra body reads.
+    pub(crate) async fn observe_direct(
+        &self,
+        method: &str,
+        request_headers: Vec<(String, String)>,
+        request_body: Vec<u8>,
+        response: PageResponse,
+        body: Option<Bytes>,
+        truncated: bool,
+    ) {
+        let Some(observing) = &self.shared.observing else {
+            return;
+        };
+        if !observing
+            .kept
+            .urls
+            .iter()
+            .any(|pattern| pattern.matches(&response.url))
+        {
+            return;
+        }
+        let (received, staged) = match body {
+            Some(bytes) if !truncated => {
+                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                (Some(len), Some(StagedBody::Whole(bytes)))
+            }
+            _ => (None, None),
+        };
+        let job = ObserveJob {
+            method: method.to_owned(),
+            request_headers,
+            request_body,
+            is_main_document: false,
+            response,
+            received,
+            staged,
+            staged_permit: None,
+            truncated,
+        };
+        enqueue_observer(&self.shared, job).await;
     }
 
     /// The page's request part was replaced: it serves the request `next`
@@ -1274,29 +1355,63 @@ async fn body_bytes(shared: &Shared, request_id: &str) -> Result<Option<Vec<u8>>
 }
 
 /// Builds a job for the page's response observer when it keeps `response`'s
-/// URL (ADR 0110), carrying any `staged` wire bytes; enqueued onto the bounded
-/// observer channel after the page's state lock is dropped.
+/// URL or main-frame document (ADRs 0110 and 0122), carrying any `staged` wire
+/// bytes; enqueued onto the bounded observer channel after the page's state
+/// lock is dropped.
 fn observe_job(
     shared: &Shared,
+    request: &PageRequest,
+    is_main_document: bool,
     response: &PageResponse,
     received: Option<u64>,
     staged: Option<StagedBody>,
+    truncated: bool,
 ) -> Option<ObserveJob> {
     let observing = shared.observing.as_ref()?;
-    if !observing
-        .kept
-        .urls
-        .iter()
-        .any(|pattern| pattern.matches(&response.url))
-    {
+    let matches = (observing.kept.documents && is_main_document)
+        || observing
+            .kept
+            .urls
+            .iter()
+            .any(|pattern| pattern.matches(&response.url));
+    if !matches {
         return None;
     }
+    let request_headers: Vec<(String, String)> = request
+        .headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let request_body = request
+        .post_data
+        .as_deref()
+        .and_then(|encoded| BASE64.decode(encoded.as_bytes()).ok())
+        .unwrap_or_default();
     Some(ObserveJob {
+        method: request.method.clone(),
+        request_headers,
+        request_body,
+        is_main_document,
         response: response.clone(),
         received,
         staged,
         staged_permit: None,
+        truncated,
     })
+}
+
+/// Signals `drained` on drop (even if cancelled or unwinding) without taking
+/// any lock (ADR 0148).
+struct ObserverDrainedGuard(Option<Arc<Shared>>);
+
+impl Drop for ObserverDrainedGuard {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.take()
+            && let Some(observing) = &shared.observing
+        {
+            observing.drained.send_replace(true);
+        }
+    }
 }
 
 /// Enqueues `job` onto the page's bounded observer channel, bounding both
@@ -1344,27 +1459,37 @@ async fn run_observer(
     byte_cap: usize,
     mut rx: mpsc::Receiver<ObserveJob>,
 ) {
+    let _drained = ObserverDrainedGuard(Some(Arc::clone(&shared)));
     while let Some(ObserveJob {
+        method,
+        request_headers,
+        request_body,
+        is_main_document,
         response,
         received,
         staged,
         staged_permit: _staged_permit,
+        truncated,
     }) = rx.recv().await
     {
-        let body = match received {
-            Some(received) => {
-                let counted = (received, declared_length(&response.headers));
-                judged_body(
-                    &shared,
-                    &response.request_id,
-                    &response.url,
-                    counted,
-                    staged,
-                )
-                .await
-                .ok()
+        let body = if truncated {
+            None
+        } else {
+            match received {
+                Some(received) => {
+                    let counted = (received, declared_length(&response.headers));
+                    judged_body(
+                        &shared,
+                        &response.request_id,
+                        &response.url,
+                        counted,
+                        staged,
+                    )
+                    .await
+                    .ok()
+                }
+                None => Some(Bytes::new()),
             }
-            None => Some(Bytes::new()),
         };
         let headers: Vec<(String, String)> = response
             .headers
@@ -1376,11 +1501,16 @@ async fn run_observer(
             page_id: &page_id,
             request_id: &response.request_id,
             url: &response.url,
+            method: &method,
+            request_headers: &request_headers,
+            request_body: &request_body,
+            is_main_document,
             body_length: body.as_ref().map_or(0, Bytes::len),
             status: response.status,
             status_text: &response.status_text,
             headers: &headers,
             from_service_worker: response.from_service_worker,
+            truncated,
         };
         let cut = body
             .as_deref()
@@ -1514,17 +1644,43 @@ fn millis_since_epoch(wall: SystemTime) -> f64 {
 /// and listeners raise `page_events_lost`, as the page's close, which the
 /// Run trace records, makes every call on it do.
 async fn read(mut followed: FollowedEvents, shared: Arc<Shared>) {
+    enum ReadNext {
+        Closed,
+        Draining,
+        Event(Box<FollowedEvent>),
+    }
+
     let mut closed = shared.closed.subscribe();
+    let mut draining = shared.observing.as_ref().map(|o| o.draining.subscribe());
     loop {
-        let event = tokio::select! {
+        let next = tokio::select! {
             biased;
-            _ = closed.wait_for(|closed| *closed) => break,
-            event = followed.next() => event,
+            _ = closed.wait_for(|closed| *closed) => ReadNext::Closed,
+            () = async {
+                match &mut draining {
+                    Some(rx) => {
+                        let _ = rx.wait_for(|draining| *draining).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => ReadNext::Draining,
+            event = followed.next() => match event {
+                Some(event) => ReadNext::Event(Box::new(event)),
+                None => ReadNext::Closed,
+            },
         };
-        let Some(event) = event else {
-            break;
-        };
-        take_in(&shared, event, None).await;
+        match next {
+            ReadNext::Closed => break,
+            ReadNext::Draining => {
+                // Drain already-buffered CDP events before closing the observer
+                // channel so trailing responses are not dropped on page close.
+                while let Some(Some(event)) = followed.next().now_or_never() {
+                    take_in(&shared, event, None).await;
+                }
+                break;
+            }
+            ReadNext::Event(event) => take_in(&shared, *event, None).await,
+        }
     }
     if let Some(observing) = &shared.observing {
         lock(&observing.sender).take();
@@ -1795,6 +1951,19 @@ fn finished_request(
         state.staged.remove(network_id);
         if let Some(tracked) = state.requests.get_mut(network_id) {
             tracked.ended = Some(Ended::Cut);
+            if shared.observing.is_some()
+                && let Some(response) = &tracked.response
+            {
+                job = observe_job(
+                    shared,
+                    &tracked.request,
+                    tracked.is_main_document,
+                    response,
+                    None,
+                    None,
+                    true,
+                );
+            }
         }
     } else if let Some(tracked) = state.requests.get_mut(network_id) {
         tracked.ended = Some(Ended::Finished);
@@ -1807,8 +1976,9 @@ fn finished_request(
                 .requests
                 .get(network_id)
                 .expect("invariant: request just marked finished");
-            let (request, response, received) = (
+            let (request, is_main_document, response, received) = (
                 tracked.request.clone(),
+                tracked.is_main_document,
                 tracked.response.clone(),
                 tracked.received,
             );
@@ -1820,7 +1990,17 @@ fn finished_request(
                 // main-frame `FrameNavigated` arriving before spawned tasks
                 // run cannot evict them out from under `observe` / waiters.
                 let staged = state.staged.get(network_id).cloned();
-                job = observe_job(shared, &response, Some(received), staged.clone());
+                let observer_received =
+                    (!bodiless(Some(&request.method), response.status)).then_some(received);
+                job = observe_job(
+                    shared,
+                    &request,
+                    is_main_document,
+                    &response,
+                    observer_received,
+                    staged.clone(),
+                    false,
+                );
                 answer_waiters(shared, state, request, response, Some(received), staged);
             }
         }
@@ -1858,18 +2038,26 @@ fn sent_request(
             || !state.response_waiters.is_empty()
             || !state.waiters.is_empty();
         if needs_exchange || emit_finished.is_some() {
-            let prior_request = state
+            let prior_tracked = state
                 .requests
                 .get(sent.network_id())
-                .expect("invariant: redirected request is tracked")
-                .request
-                .clone();
+                .expect("invariant: redirected request is tracked");
+            let prior_request = prior_tracked.request.clone();
+            let prior_is_main_document = prior_tracked.is_main_document;
             if needs_exchange {
                 let exchange = PageExchange {
                     request: prior_request,
                     response: redirect.of(&prior_id),
                 };
-                job = observe_job(shared, &exchange.response, None, None);
+                job = observe_job(
+                    shared,
+                    &exchange.request,
+                    prior_is_main_document,
+                    &exchange.response,
+                    None,
+                    None,
+                    false,
+                );
                 answer_armed(
                     &mut state.response_waiters,
                     &exchange.request.url,
@@ -1913,10 +2101,14 @@ fn sent_request(
     if let Some(permit) = will_emit(state, PageEventName::Request) {
         send_encoded(state, permit, &PAGE_REQUEST, &request);
     }
+    let is_main_document = session.is_none()
+        && sent.is_navigation()
+        && sent.is_main_frame(shared.driver.main_frame().as_str());
     state.requests.insert(
         sent.into_network_id(),
         Tracked {
             request,
+            is_main_document,
             session: session.cloned(),
             response: None,
             answered_at: None,

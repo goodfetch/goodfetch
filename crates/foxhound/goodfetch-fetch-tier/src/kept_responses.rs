@@ -38,7 +38,6 @@ use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::{BodyHandle, PageId, PageResponse};
 use tokio::sync::Notify;
 
-use crate::discovered_api::Capture;
 use crate::sync::Mutex;
 
 /// Compiled kept-response settings for a scope (Run or Label), compiled once
@@ -324,11 +323,15 @@ impl ResponseObserver for KeptResponses {
     fn kept(&self) -> Kept {
         Kept {
             urls: self.0.config.urls.to_vec(),
+            documents: false,
             byte_cap: usize::try_from(self.0.config.max_size).unwrap_or(usize::MAX),
         }
     }
 
     fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
+        if response.truncated {
+            return;
+        }
         if !self
             .0
             .config
@@ -408,37 +411,50 @@ impl ResponseObserver for KeptResponses {
     }
 }
 
-/// Combines a browser sample's [`Capture`] with an attempt's [`KeptResponses`]
-/// so both observe responses on the same page.
+/// Combines multiple [`ResponseObserver`]s (such as `discovered_api`
+/// [`Capture`](crate::discovered_api::Capture), [`KeptResponses`], and
+/// [`WarcCapture`](crate::warc::WarcCapture)) onto one page's single observer
+/// task without recompiling URL patterns per response.
 #[derive(Clone, Debug)]
 pub(crate) struct CombinedObserver {
-    capture: Capture,
-    kept: KeptResponses,
+    observers: Vec<(Arc<dyn ResponseObserver>, usize)>,
 }
 
 impl CombinedObserver {
-    pub(crate) fn new(capture: Capture, kept: KeptResponses) -> Self {
-        Self { capture, kept }
+    pub(crate) fn new(observers: Vec<Arc<dyn ResponseObserver>>) -> Self {
+        let observers = observers
+            .into_iter()
+            .map(|observer| {
+                let cap = observer.kept().byte_cap;
+                (observer, cap)
+            })
+            .collect();
+        Self { observers }
     }
 }
 
 impl ResponseObserver for CombinedObserver {
     fn kept(&self) -> Kept {
-        let capture_kept = self.capture.kept();
-        let kept_kept = self.kept.kept();
+        let mut urls = Vec::new();
+        let mut documents = false;
+        let mut byte_cap = 0_usize;
+        for (observer, _) in &self.observers {
+            let kept = observer.kept();
+            urls.extend(kept.urls);
+            documents |= kept.documents;
+            byte_cap = byte_cap.max(kept.byte_cap);
+        }
         Kept {
-            urls: capture_kept.urls,
-            byte_cap: capture_kept.byte_cap.max(kept_kept.byte_cap),
+            urls,
+            documents,
+            byte_cap,
         }
     }
 
     fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
-        let capture_cap = self.capture.kept().byte_cap;
-        let kept_cap = self.kept.kept().byte_cap;
-        self.capture
-            .on_response(response, body.map(|b| &b[..b.len().min(capture_cap)]));
-        self.kept
-            .on_response(response, body.map(|b| &b[..b.len().min(kept_cap)]));
+        for (observer, cap) in &self.observers {
+            observer.on_response(response, body.map(|b| &b[..b.len().min(*cap)]));
+        }
     }
 }
 

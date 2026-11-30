@@ -3,23 +3,33 @@
 //! the page's reader so cross-document navigations and detaches drop stale
 //! entries without enabling `Runtime` (ADR 0019).
 //!
-//! Each `(session, frame)` holds its own guard isolated world context ID,
-//! created on first read in that frame's document (including a navigation's
-//! composed detection read) and dropped when the browser reports
+//! Each `(session, frame)` holds independent slots for:
+//! - the guard's isolated world (`goodfetch-guard`), created on first engine
+//!   read in that frame's document (including a navigation's composed
+//!   detection read); and
+//! - the page-functions isolated world (`goodfetch-page-functions`) along with
+//!   the remote-object handle of its installed result walker (`walk.js`),
+//!   created and installed once per frame and document.
+//!
+//! Both slots are dropped together when the browser reports
 //! `Page.frameNavigated`, `Page.frameDetached`, or
 //! `Target.detachedFromTarget`. Out-of-process frames have their own
 //! sessions and therefore hold independent entries.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
+
+use tokio::sync::watch;
 
 use crate::sync::Mutex;
 
-/// Opaque per-frame generation token returned by [`PageWorlds::guard`] and
-/// checked by [`PageWorlds::keep_guard`] so an in-flight
-/// `Page.createIsolatedWorld` never caches a context ID after that frame
-/// navigated or detached (or its session detached), while unrelated frames
-/// and sessions remain unaffected.
+/// Opaque per-frame generation token returned by
+/// [`PageWorlds::page_function`] and held internally by
+/// [`PageWorlds::get_or_create_guard`] so an in-flight
+/// `Page.createIsolatedWorld` or walker install never caches a context ID or
+/// handle after that frame navigated or detached (or its session detached),
+/// while unrelated frames and sessions remain unaffected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WorldGeneration(u64);
 
@@ -32,7 +42,7 @@ pub(crate) struct PageWorlds(Arc<Mutex<State>>);
 struct State {
     /// Monotonic counter supplying distinct generation tokens per frame entry.
     next_generation: u64,
-    /// Kept guard worlds keyed by `session_id -> frame_id`.
+    /// Kept worlds keyed by `session_id -> frame_id`.
     sessions: BTreeMap<String, BTreeMap<String, FrameWorld>>,
 }
 
@@ -41,51 +51,277 @@ struct FrameWorld {
     /// Generation token for this `(session, frame)` entry; dropped when the
     /// frame navigates or detaches, or when its session detaches.
     generation: WorldGeneration,
-    /// The execution context ID of the guard's isolated world in this
-    /// frame's current document, once created.
+    /// The guard's isolated world in this frame's current document.
+    guard: GuardWorld,
+    /// The page-functions isolated world and its installed walker handle in
+    /// this frame's current document.
+    page_function: PageFunctionWorld,
+}
+
+/// State of a single-flight `Page.createIsolatedWorld` request for a frame's
+/// guard world.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GuardWaitState {
+    Pending,
+    Ready(i64),
+    Retry,
+}
+
+type GuardWaitTx = watch::Sender<GuardWaitState>;
+
+/// Handle held by a peer task waiting for an in-flight guard world creation on
+/// the same `(session, frame)` document.
+struct GuardWaiter(watch::Receiver<GuardWaitState>);
+
+impl GuardWaiter {
+    /// Awaits the in-flight creator: returns `Some(context)` on success, or
+    /// `None` if the creator failed/dropped or the frame navigated and the
+    /// caller should retry.
+    async fn wait(mut self) -> Option<i64> {
+        let state = *self
+            .0
+            .wait_for(|state| !matches!(state, GuardWaitState::Pending))
+            .await
+            .ok()?;
+        match state {
+            GuardWaitState::Ready(context) => Some(context),
+            GuardWaitState::Pending | GuardWaitState::Retry => None,
+        }
+    }
+}
+
+/// Outcome of asking [`PageWorlds`] for a frame's guard isolated world:
+/// already cached, currently being created by a peer task (wait on the
+/// waiter), or unclaimed (this caller creates it once and calls
+/// [`GuardCreator::finish`]).
+enum GuardAcquire {
+    /// A guard world context is already cached for this `(session, frame)`.
+    Ready(i64),
+    /// Another task is creating the guard world for this `(session, frame)`.
+    Wait(GuardWaiter),
+    /// No guard world is cached or in flight; this caller owns creation.
+    Create(GuardCreator),
+}
+
+/// Single-flight token for creating a `(session, frame)` guard world.
+/// Dropping without calling [`Self::finish`] (e.g. on CDP error or task
+/// cancellation) clears the in-flight slot and wakes any waiting callers so
+/// none ever stalls.
+struct GuardCreator {
+    worlds: PageWorlds,
+    session: String,
+    frame: String,
+    generation: WorldGeneration,
+    tx: Option<GuardWaitTx>,
+}
+
+impl GuardCreator {
+    /// Caches `context` in [`PageWorlds`] (unless the frame navigated or
+    /// detached since acquisition) and wakes all waiting callers.
+    ///
+    /// Returns `true` if a guard world had already been created in this
+    /// frame's current document before this call (`C2.world_creations`).
+    fn finish(mut self, context: i64) -> bool {
+        let tx = self.tx.take();
+        let (already_created, kept) = {
+            let mut state = self.worlds.0.lock();
+            if let Some(entry) = state
+                .sessions
+                .get_mut(&self.session)
+                .and_then(|frames| frames.get_mut(&self.frame))
+                && entry.generation == self.generation
+            {
+                entry.guard.in_flight = None;
+                let already = entry.guard.created_in_document;
+                entry.guard.context = Some(context);
+                entry.guard.created_in_document = true;
+                (already, true)
+            } else {
+                (false, false)
+            }
+        };
+        if let Some(tx) = tx {
+            let next = if kept {
+                GuardWaitState::Ready(context)
+            } else {
+                GuardWaitState::Retry
+            };
+            let _ = tx.send(next);
+        }
+        already_created
+    }
+}
+
+impl Drop for GuardCreator {
+    fn drop(&mut self) {
+        let Some(tx) = self.tx.take() else {
+            return;
+        };
+        if let Some(mut state) = self.worlds.0.lock_on_drop()
+            && let Some(entry) = state
+                .sessions
+                .get_mut(&self.session)
+                .and_then(|frames| frames.get_mut(&self.frame))
+            && entry.generation == self.generation
+        {
+            entry.guard.in_flight = None;
+        }
+        let _ = tx.send(GuardWaitState::Retry);
+    }
+}
+
+#[derive(Debug, Default)]
+struct GuardWorld {
+    /// The execution context ID of the guard's isolated world once created.
     context: Option<i64>,
     /// Whether a guard world has already been created in this frame's
     /// current document (cleared when the frame navigates or detaches).
     created_in_document: bool,
+    /// Single-flight creation channel shared while one task is awaiting
+    /// `Page.createIsolatedWorld` for this `(session, frame)` document.
+    in_flight: Option<(GuardWaitTx, watch::Receiver<GuardWaitState>)>,
+}
+
+#[derive(Debug, Default)]
+struct PageFunctionWorld {
+    /// The execution context ID of the page-functions isolated world once
+    /// created.
+    context: Option<i64>,
+    /// The `Runtime.RemoteObjectId` of the walker helper bundle installed in
+    /// `context`, cleared whenever `context` changes or is dropped.
+    walker: Option<Arc<str>>,
+    /// Whether a page-functions isolated world has already been created in
+    /// this frame's current document (cleared when the frame navigates or
+    /// detaches).
+    created_in_document: bool,
+}
+
+impl State {
+    fn entry_mut(&mut self, session: &str, frame: &str) -> &mut FrameWorld {
+        if let Some(frames) = self.sessions.get(session)
+            && frames.contains_key(frame)
+        {
+            return self
+                .sessions
+                .get_mut(session)
+                .and_then(|frames| frames.get_mut(frame))
+                .expect("invariant: checked frame presence above");
+        }
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = WorldGeneration(self.next_generation);
+        self.sessions
+            .entry(session.to_owned())
+            .or_default()
+            .entry(frame.to_owned())
+            .or_insert_with(|| FrameWorld {
+                generation,
+                guard: GuardWorld::default(),
+                page_function: PageFunctionWorld::default(),
+            })
+    }
 }
 
 impl PageWorlds {
-    /// The context of the guard's world in `frame` on `session`, when one
-    /// is kept, paired with that frame's current generation token.
-    pub(crate) fn guard(&self, session: &str, frame: &str) -> (Option<i64>, WorldGeneration) {
-        let mut state = self.0.lock();
-        if let Some(world) = state
-            .sessions
-            .get(session)
-            .and_then(|frames| frames.get(frame))
-        {
-            return (world.context, world.generation);
+    /// Returns the guard world context for `frame` on `session`, creating it
+    /// once via `create` with single-flight deduplication across concurrent
+    /// callers (ADR 0140's C4, case C4-2).
+    ///
+    /// Returns `(context, already_created)`, where `already_created` is `true`
+    /// only when this call created the world and a guard world had already been
+    /// created for this frame's current document (`C2.world_creations`).
+    pub(crate) async fn get_or_create_guard<F, Fut, E>(
+        &self,
+        session: &str,
+        frame: &str,
+        mut create: F,
+    ) -> Result<(i64, bool), E>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<i64, E>>,
+    {
+        loop {
+            match self.acquire_guard(session, frame) {
+                GuardAcquire::Ready(context) => return Ok((context, false)),
+                GuardAcquire::Wait(waiter) => {
+                    if let Some(context) = waiter.wait().await {
+                        return Ok((context, false));
+                    }
+                }
+                GuardAcquire::Create(creator) => {
+                    let context = create().await?;
+                    let already_created = creator.finish(context);
+                    return Ok((context, already_created));
+                }
+            }
         }
-        state.next_generation = state.next_generation.wrapping_add(1);
-        let generation = WorldGeneration(state.next_generation);
-        state
-            .sessions
-            .entry(session.to_owned())
-            .or_default()
-            .insert(
-                frame.to_owned(),
-                FrameWorld {
-                    generation,
-                    context: None,
-                    created_in_document: false,
-                },
-            );
-        (None, generation)
     }
 
-    /// Keeps `context` as the guard's world in `frame` on `session`, unless
-    /// that frame navigated or detached (or its session detached) since
-    /// `generation` was read.
+    /// Acquires the guard world for `frame` on `session` with single-flight
+    /// deduplication: returns [`GuardAcquire::Ready`] if cached,
+    /// [`GuardAcquire::Wait`] if a peer task is already creating it, or
+    /// [`GuardAcquire::Create`] for the one caller that should send
+    /// `Page.createIsolatedWorld` (ADR 0140's C4, case C4-2).
+    fn acquire_guard(&self, session: &str, frame: &str) -> GuardAcquire {
+        let mut state = self.0.lock();
+        let entry = state.entry_mut(session, frame);
+        if let Some(context) = entry.guard.context {
+            return GuardAcquire::Ready(context);
+        }
+        if let Some((_, rx)) = &entry.guard.in_flight {
+            return GuardAcquire::Wait(GuardWaiter(rx.clone()));
+        }
+        let generation = entry.generation;
+        let (tx, rx) = watch::channel(GuardWaitState::Pending);
+        entry.guard.in_flight = Some((tx.clone(), rx));
+        GuardAcquire::Create(GuardCreator {
+            worlds: self.clone(),
+            session: session.to_owned(),
+            frame: frame.to_owned(),
+            generation,
+            tx: Some(tx),
+        })
+    }
+
+    /// Forgets the guard's world `context` in `frame` on `session` (e.g.
+    /// after Chromium dropped it), unless another call has kept a newer
+    /// context since.
+    pub(crate) fn forget_guard(&self, session: &str, frame: &str, context: i64) {
+        let mut state = self.0.lock();
+        if let Some(entry) = state
+            .sessions
+            .get_mut(session)
+            .and_then(|frames| frames.get_mut(frame))
+            && entry.guard.context == Some(context)
+        {
+            entry.guard.context = None;
+        }
+    }
+
+    /// The page-functions isolated world context and installed walker handle
+    /// in `frame` on `session`, when kept, paired with that frame's current
+    /// generation token.
+    pub(crate) fn page_function(
+        &self,
+        session: &str,
+        frame: &str,
+    ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
+        let mut state = self.0.lock();
+        let entry = state.entry_mut(session, frame);
+        (
+            entry.page_function.context,
+            entry.page_function.walker.clone(),
+            entry.generation,
+        )
+    }
+
+    /// Keeps `context` as the page-functions isolated world in `frame` on
+    /// `session`, unless that frame navigated or detached (or its session
+    /// detached) since `generation` was read.
     ///
-    /// Returns `true` if a guard world had already been created for this
-    /// frame's current document before this call (i.e. this creation is
-    /// past the document's first, counted on `C2.world_creations`).
-    pub(crate) fn keep_guard(
+    /// Returns `true` if a page-functions world had already been created for
+    /// this frame's current document before this call (counted on
+    /// `C2.world_creations`).
+    pub(crate) fn keep_page_function_world(
         &self,
         session: &str,
         frame: &str,
@@ -103,34 +339,64 @@ impl PageWorlds {
         if entry.generation != generation {
             return false;
         }
-        let already_created = entry.created_in_document;
-        entry.context = Some(context);
-        entry.created_in_document = true;
+        let already_created = entry.page_function.created_in_document;
+        if entry.page_function.context != Some(context) {
+            entry.page_function.context = Some(context);
+            entry.page_function.walker = None;
+        }
+        entry.page_function.created_in_document = true;
         already_created
     }
 
-    /// Forgets the guard's world `context` in `frame` on `session` (e.g.
-    /// after Chromium dropped it), unless another call has kept a newer
-    /// context since.
-    pub(crate) fn forget_guard(&self, session: &str, frame: &str, context: i64) {
+    /// Keeps `walker`, the remote-object handle of the installed walker
+    /// bundle, for `context` in `frame` on `session`, unless that frame
+    /// navigated/detached or `context` was replaced since `generation`.
+    pub(crate) fn keep_page_function_walker(
+        &self,
+        session: &str,
+        frame: &str,
+        context: i64,
+        walker: Arc<str>,
+        generation: WorldGeneration,
+    ) -> bool {
+        let mut state = self.0.lock();
+        let Some(entry) = state
+            .sessions
+            .get_mut(session)
+            .and_then(|frames| frames.get_mut(frame))
+        else {
+            return false;
+        };
+        if entry.generation != generation || entry.page_function.context != Some(context) {
+            return false;
+        }
+        entry.page_function.walker = Some(walker);
+        true
+    }
+
+    /// Forgets the page-functions world `context` and its walker handle in
+    /// `frame` on `session` (e.g. after Chromium dropped it), unless another
+    /// call has kept a newer context since.
+    pub(crate) fn forget_page_function(&self, session: &str, frame: &str, context: i64) {
         let mut state = self.0.lock();
         if let Some(entry) = state
             .sessions
             .get_mut(session)
             .and_then(|frames| frames.get_mut(frame))
-            && entry.context == Some(context)
+            && entry.page_function.context == Some(context)
         {
-            entry.context = None;
+            entry.page_function.context = None;
+            entry.page_function.walker = None;
         }
     }
 
-    /// Drops the world kept for `frame` on `session` after a cross-document
+    /// Drops the worlds kept for `frame` on `session` after a cross-document
     /// `Page.frameNavigated`.
     pub(crate) fn frame_navigated(&self, session: &str, frame: &str) {
         self.drop_frame(session, frame);
     }
 
-    /// Drops the world kept for `frame` on `session` after
+    /// Drops the worlds kept for `frame` on `session` after
     /// `Page.frameDetached`.
     pub(crate) fn frame_detached(&self, session: &str, frame: &str) {
         self.drop_frame(session, frame);
@@ -138,75 +404,387 @@ impl PageWorlds {
 
     /// Drops all worlds kept on `session` after `Target.detachedFromTarget`.
     pub(crate) fn session_detached(&self, session: &str) {
-        let mut state = self.0.lock();
-        state.sessions.remove(session);
+        let waiters: Vec<GuardWaitTx> = {
+            let mut state = self.0.lock();
+            state
+                .sessions
+                .remove(session)
+                .into_iter()
+                .flat_map(BTreeMap::into_values)
+                .filter_map(|mut entry| entry.guard.in_flight.take().map(|(tx, _)| tx))
+                .collect()
+        };
+        for tx in waiters {
+            let _ = tx.send(GuardWaitState::Retry);
+        }
     }
 
     fn drop_frame(&self, session: &str, frame: &str) {
-        let mut state = self.0.lock();
-        if let Some(frames) = state.sessions.get_mut(session) {
-            frames.remove(frame);
-            if frames.is_empty() {
-                state.sessions.remove(session);
+        let waiter = {
+            let mut state = self.0.lock();
+            let mut removed = None;
+            if let Some(frames) = state.sessions.get_mut(session) {
+                removed = frames.remove(frame);
+                if frames.is_empty() {
+                    state.sessions.remove(session);
+                }
             }
+            removed.and_then(|mut entry| entry.guard.in_flight.take().map(|(tx, _)| tx))
+        };
+        if let Some(tx) = waiter {
+            let _ = tx.send(GuardWaitState::Retry);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::{Notify, oneshot};
+
     use super::PageWorlds;
+
+    async fn cached_guard(worlds: &PageWorlds, session: &str, frame: &str) -> Option<i64> {
+        worlds
+            .get_or_create_guard(session, frame, || async { Err(()) })
+            .await
+            .ok()
+            .map(|(context, _)| context)
+    }
+
+    /// Concurrent callers acquiring the guard world for the same `(session,
+    /// frame)` coalesce so only one creates it.
+    #[test]
+    fn get_or_create_guard_coalesces_concurrent_creators() {
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let worlds = PageWorlds::default();
+            let started = Arc::new(Notify::new());
+            let (release_tx, release_rx) = oneshot::channel::<i64>();
+            let mut release_rx = Some(release_rx);
+            let started_c = Arc::clone(&started);
+            let first = {
+                let worlds = worlds.clone();
+                async move {
+                    worlds
+                        .get_or_create_guard("page", "main", || {
+                            let started = Arc::clone(&started_c);
+                            let rx = release_rx.take().expect("creator called once");
+                            async move {
+                                started.notify_one();
+                                Ok::<_, ()>(rx.await.expect("released"))
+                            }
+                        })
+                        .await
+                }
+            };
+            let second_invoked = Arc::new(crate::sync::Mutex::new(false));
+            let second_invoked_c = Arc::clone(&second_invoked);
+            let second = {
+                let worlds = worlds.clone();
+                async move {
+                    started.notified().await;
+                    worlds
+                        .get_or_create_guard("page", "main", || {
+                            let invoked = Arc::clone(&second_invoked_c);
+                            async move {
+                                *invoked.lock() = true;
+                                Ok::<i64, ()>(999)
+                            }
+                        })
+                        .await
+                }
+            };
+            let driver = async move {
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                let _ = release_tx.send(77);
+            };
+            let (r1, r2, ()) = tokio::join!(first, second, driver);
+            assert_eq!(r1, Ok((77, false)));
+            assert_eq!(r2, Ok((77, false)));
+            assert!(
+                !*second_invoked.lock(),
+                "coalesced peer must not invoke create"
+            );
+            assert_eq!(cached_guard(&worlds, "page", "main").await, Some(77));
+        });
+    }
+
+    /// A failing creator wakes waiting peers to retry, and a navigation while
+    /// a creator is in flight wakes waiters and rejects the stale creator.
+    #[test]
+    fn get_or_create_guard_wakes_waiters_on_failure_or_navigation() {
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let worlds = PageWorlds::default();
+
+            let fail_started = Arc::new(Notify::new());
+            let (fail_tx, fail_rx) = oneshot::channel::<()>();
+            let mut fail_rx = Some(fail_rx);
+            let fail_started_c = Arc::clone(&fail_started);
+            let failing = {
+                let worlds = worlds.clone();
+                async move {
+                    worlds
+                        .get_or_create_guard("page", "main", || {
+                            let started = Arc::clone(&fail_started_c);
+                            let rx = fail_rx.take().expect("failing creator called once");
+                            async move {
+                                started.notify_one();
+                                let _ = rx.await;
+                                Err::<i64, _>("cdp_failed")
+                            }
+                        })
+                        .await
+                }
+            };
+            let retrying = {
+                let worlds = worlds.clone();
+                async move {
+                    fail_started.notified().await;
+                    worlds
+                        .get_or_create_guard("page", "main", || async { Ok::<_, ()>(78) })
+                        .await
+                }
+            };
+            let fail_driver = async move {
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                let _ = fail_tx.send(());
+            };
+            let (rf, rr, ()) = tokio::join!(failing, retrying, fail_driver);
+            assert_eq!(rf, Err("cdp_failed"));
+            assert_eq!(rr, Ok((78, false)));
+            assert_eq!(cached_guard(&worlds, "page", "main").await, Some(78));
+
+            // Navigation while a creator is in flight wakes a waiter immediately
+            // and rejects the stale creator's completion.
+            worlds.frame_navigated("page", "main");
+            let stale_started = Arc::new(Notify::new());
+            let (stale_tx, stale_rx) = oneshot::channel::<i64>();
+            let mut stale_rx = Some(stale_rx);
+            let stale_started_c = Arc::clone(&stale_started);
+            let stale = {
+                let worlds = worlds.clone();
+                async move {
+                    worlds
+                        .get_or_create_guard("page", "main", || {
+                            let started = Arc::clone(&stale_started_c);
+                            let rx = stale_rx.take().expect("stale creator called once");
+                            async move {
+                                started.notify_one();
+                                Ok::<_, ()>(rx.await.expect("stale released"))
+                            }
+                        })
+                        .await
+                }
+            };
+            let peer = {
+                let worlds = worlds.clone();
+                async move {
+                    stale_started.notified().await;
+                    worlds
+                        .get_or_create_guard("page", "main", || async { Ok::<_, ()>(99) })
+                        .await
+                }
+            };
+            let nav_driver = {
+                let worlds = worlds.clone();
+                async move {
+                    tokio::task::yield_now().await;
+                    tokio::task::yield_now().await;
+                    worlds.frame_navigated("page", "main");
+                    tokio::task::yield_now().await;
+                    tokio::task::yield_now().await;
+                    let _ = stale_tx.send(88);
+                }
+            };
+            let (rs, rp, ()) = tokio::join!(stale, peer, nav_driver);
+            assert_eq!(rs, Ok((88, false)));
+            assert_eq!(rp, Ok((99, false)));
+            assert_eq!(cached_guard(&worlds, "page", "main").await, Some(99));
+        });
+    }
 
     /// Unrelated subframe navigations/detaches and other-session detaches
     /// must not discard an in-flight world creation on another frame.
     #[test]
     fn unrelated_frame_or_session_events_do_not_drop_in_flight_keep_guard() {
-        let worlds = PageWorlds::default();
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let worlds = PageWorlds::default();
+            assert_eq!(cached_guard(&worlds, "page", "main").await, None);
 
-        let (kept, main_gen) = worlds.guard("page", "main");
-        assert_eq!(kept, None);
+            let (tx, rx) = oneshot::channel::<i64>();
+            let mut rx = Some(rx);
+            let create = worlds.get_or_create_guard("page", "main", || {
+                let rx = rx.take().expect("creator called once");
+                async move { Ok::<_, ()>(rx.await.expect("released")) }
+            });
+            let (created, ()) = tokio::join!(create, async {
+                tokio::task::yield_now().await;
+                // Unrelated subframe navigates and detaches, and an unrelated OOPIF
+                // session detaches, all while `main`'s world creation is in flight.
+                worlds.frame_navigated("page", "ad-frame");
+                worlds.frame_detached("page", "ad-frame");
+                worlds.session_detached("oopif-1");
+                let _ = tx.send(11);
+            });
+            // `main`'s in-flight creation still caches cleanly as its first world.
+            assert_eq!(created, Ok((11, false)));
+            assert_eq!(cached_guard(&worlds, "page", "main").await, Some(11));
 
-        // Unrelated subframe navigates and detaches, and an unrelated OOPIF
-        // session detaches, all while `main`'s world creation is in flight.
-        worlds.frame_navigated("page", "ad-frame");
-        worlds.frame_detached("page", "ad-frame");
-        worlds.session_detached("oopif-1");
-
-        // `main`'s in-flight creation still caches cleanly as its first world.
-        assert!(!worlds.keep_guard("page", "main", 11, main_gen));
-        assert_eq!(worlds.guard("page", "main").0, Some(11));
-
-        // A second keep in the same document reports `already_created = true`.
-        let (_, same_gen) = worlds.guard("page", "main");
-        assert!(worlds.keep_guard("page", "main", 12, same_gen));
-        assert_eq!(worlds.guard("page", "main").0, Some(12));
+            // Forgetting and recreating in the same document reports `already_created = true`.
+            worlds.forget_guard("page", "main", 11);
+            let recreated = worlds
+                .get_or_create_guard("page", "main", || async { Ok::<_, ()>(12) })
+                .await;
+            assert_eq!(recreated, Ok((12, true)));
+            assert_eq!(cached_guard(&worlds, "page", "main").await, Some(12));
+        });
     }
 
     /// Navigation or detach of the same frame, or detach of its session,
-    /// rejects a stale in-flight `keep_guard` even after a newer read starts.
+    /// rejects a stale in-flight guard creation even after a newer read starts.
     #[test]
     fn same_frame_or_session_invalidation_rejects_stale_in_flight_keep_guard() {
-        let worlds = PageWorlds::default();
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let worlds = PageWorlds::default();
 
-        // Same-frame navigation while in flight, with a newer read started.
-        let (_, old_gen) = worlds.guard("page", "main");
-        worlds.frame_navigated("page", "main");
-        let (_, new_gen) = worlds.guard("page", "main");
-        assert!(!worlds.keep_guard("page", "main", 1, old_gen));
-        assert_eq!(worlds.guard("page", "main").0, None);
-        assert!(!worlds.keep_guard("page", "main", 2, new_gen));
-        assert_eq!(worlds.guard("page", "main").0, Some(2));
+            // Same-frame navigation while in flight, with a newer creation completing first.
+            let (old_tx, old_rx) = oneshot::channel::<i64>();
+            let mut old_rx = Some(old_rx);
+            let stale_nav = worlds.get_or_create_guard("page", "main", || {
+                let rx = old_rx.take().expect("old creator called once");
+                async move { Ok::<_, ()>(rx.await.expect("released")) }
+            });
+            let (old_res, ()) = tokio::join!(stale_nav, async {
+                tokio::task::yield_now().await;
+                worlds.frame_navigated("page", "main");
+                let newer = worlds
+                    .get_or_create_guard("page", "main", || async { Ok::<_, ()>(2) })
+                    .await;
+                assert_eq!(newer, Ok((2, false)));
+                let _ = old_tx.send(1);
+            });
+            assert_eq!(old_res, Ok((1, false)));
+            assert_eq!(cached_guard(&worlds, "page", "main").await, Some(2));
 
-        // Same-frame detach while in flight.
-        let (_, sub_gen) = worlds.guard("page", "sub");
-        worlds.frame_detached("page", "sub");
-        assert!(!worlds.keep_guard("page", "sub", 3, sub_gen));
-        assert_eq!(worlds.guard("page", "sub").0, None);
+            // Same-frame detach while in flight.
+            let (sub_tx, sub_rx) = oneshot::channel::<i64>();
+            let mut sub_rx = Some(sub_rx);
+            let stale_detach = worlds.get_or_create_guard("page", "sub", || {
+                let rx = sub_rx.take().expect("sub creator called once");
+                async move { Ok::<_, ()>(rx.await.expect("released")) }
+            });
+            let (sub_res, ()) = tokio::join!(stale_detach, async {
+                tokio::task::yield_now().await;
+                worlds.frame_detached("page", "sub");
+                let _ = sub_tx.send(3);
+            });
+            assert_eq!(sub_res, Ok((3, false)));
+            assert_eq!(cached_guard(&worlds, "page", "sub").await, None);
 
-        // Same-session detach while in flight.
-        let (_, oopif_gen) = worlds.guard("oopif-2", "child");
-        worlds.session_detached("oopif-2");
-        assert!(!worlds.keep_guard("oopif-2", "child", 4, oopif_gen));
-        assert_eq!(worlds.guard("oopif-2", "child").0, None);
+            // Same-session detach while in flight.
+            let (oopif_tx, oopif_rx) = oneshot::channel::<i64>();
+            let mut oopif_rx = Some(oopif_rx);
+            let stale_session = worlds.get_or_create_guard("oopif-2", "child", || {
+                let rx = oopif_rx.take().expect("oopif creator called once");
+                async move { Ok::<_, ()>(rx.await.expect("released")) }
+            });
+            let (oopif_res, ()) = tokio::join!(stale_session, async {
+                tokio::task::yield_now().await;
+                worlds.session_detached("oopif-2");
+                let _ = oopif_tx.send(4);
+            });
+            assert_eq!(oopif_res, Ok((4, false)));
+            assert_eq!(cached_guard(&worlds, "oopif-2", "child").await, None);
+        });
+    }
+
+    /// The page-functions world and its walker handle live independently of
+    /// the guard world, share the frame's generation, and drop together on
+    /// navigation (including reused-page navigations) and detach.
+    #[test]
+    fn page_function_world_and_walker_stay_independent_and_drop_on_navigation() {
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let worlds = PageWorlds::default();
+
+            // Guard world creation does not mark page-functions world created.
+            assert_eq!(
+                worlds
+                    .get_or_create_guard("page", "main", || async { Ok::<_, ()>(10) })
+                    .await,
+                Ok((10, false))
+            );
+
+            let (pf_ctx, pf_walker, pf_gen) = worlds.page_function("page", "main");
+            assert_eq!(pf_ctx, None);
+            assert!(pf_walker.is_none());
+
+            assert!(!worlds.keep_page_function_world("page", "main", 20, pf_gen));
+            assert!(worlds.keep_page_function_walker(
+                "page",
+                "main",
+                20,
+                Arc::from("walker-20"),
+                pf_gen
+            ));
+
+            let (kept_ctx, kept_walker, _) = worlds.page_function("page", "main");
+            assert_eq!(kept_ctx, Some(20));
+            assert_eq!(kept_walker.as_deref(), Some("walker-20"));
+            // Guard world stays intact.
+            assert_eq!(cached_guard(&worlds, "page", "main").await, Some(10));
+
+            // Forgetting the page-functions context clears its walker too, without touching guard.
+            worlds.forget_page_function("page", "main", 20);
+            assert_eq!(worlds.page_function("page", "main").0, None);
+            assert!(worlds.page_function("page", "main").1.is_none());
+            assert_eq!(cached_guard(&worlds, "page", "main").await, Some(10));
+
+            // Recreating within the same document reports `already_created = true`.
+            let (_, _, same_gen) = worlds.page_function("page", "main");
+            assert!(worlds.keep_page_function_world("page", "main", 21, same_gen));
+            // Stale walker for old context 20 is rejected.
+            assert!(!worlds.keep_page_function_walker(
+                "page",
+                "main",
+                20,
+                Arc::from("walker-20"),
+                same_gen
+            ));
+            assert!(worlds.keep_page_function_walker(
+                "page",
+                "main",
+                21,
+                Arc::from("walker-21"),
+                same_gen
+            ));
+
+            // Navigation (e.g. a reused page loading its next document) drops both worlds
+            // and resets `created_in_document` so the next document starts clean.
+            worlds.frame_navigated("page", "main");
+            assert_eq!(cached_guard(&worlds, "page", "main").await, None);
+            let (next_ctx, next_walker, next_gen) = worlds.page_function("page", "main");
+            assert_eq!(next_ctx, None);
+            assert!(next_walker.is_none());
+            assert_ne!(next_gen, same_gen);
+            // Stale in-flight keeps from old generation are rejected.
+            assert!(!worlds.keep_page_function_world("page", "main", 22, same_gen));
+            assert!(!worlds.keep_page_function_walker(
+                "page",
+                "main",
+                21,
+                Arc::from("walker-21"),
+                same_gen
+            ));
+            // First creation on the new document reports `already_created = false`.
+            assert!(!worlds.keep_page_function_world("page", "main", 30, next_gen));
+        });
     }
 }

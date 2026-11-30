@@ -72,7 +72,7 @@ fn a_redirect_to_a_name_that_resolves_to_a_private_address_ends_skipped_with_dom
         &settings,
         &mut |_, handle| {
             handled.push(handle["crawl_request"]["url"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let read = engine.call(
@@ -142,7 +142,7 @@ fn a_browser_tier_seed_whose_name_resolves_to_a_private_address_ends_skipped_uns
         &settings,
         &mut |_, handle| {
             handled.push(handle["crawl_request"]["url"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let read = engine.call(
@@ -207,7 +207,7 @@ fn a_seed_whose_name_resolves_to_a_private_address_ends_skipped_with_domain_poli
         &settings,
         &mut |_, handle| {
             handled.push(handle["crawl_request"]["url"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let read = engine.call(
@@ -300,7 +300,7 @@ fn served_calls(calls: &dyn Fn(&str) -> Vec<(&'static str, Value)>) -> (Vec<Valu
                     |error| json!([error["data"]["code"], error["data"]["url"]]),
                 ));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let observations = proving_ground.observations().unwrap();
@@ -398,7 +398,7 @@ fn a_sitemap_seed_whose_name_resolves_to_a_private_address_ends_skipped_unsent()
         "sitemap",
         &[json!({ "sitemap": refused, "rules": [{ "pattern": "**", "label": "page" }] })],
         &settings,
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     let observations = proving_ground.observations().unwrap();
     assert!(engine.finished());
@@ -468,7 +468,7 @@ fn a_domain_policy_refusal_does_not_back_its_domain_off() {
         &settings,
         &mut |_, handle| {
             handled.push(handle["crawl_request"]["url"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let read = engine.call(
@@ -554,7 +554,7 @@ fn a_robots_txt_sitemap_whose_name_resolves_to_a_private_address_ends_skipped_un
             "rules": [{ "pattern": "**/books/*", "label": "book" }],
         })],
         &settings,
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     let observations = proving_ground.observations().unwrap();
     assert!(engine.finished());
@@ -702,7 +702,7 @@ fn run_frontier_group(
         run_id,
         &seeds,
         &settings,
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
     let seeds_answer = engine.call(
@@ -812,7 +812,7 @@ fn assert_frontier_enqueue_and_sitemap_refuse_ssrf(
                     answer["reason"].as_str().unwrap_or_default().to_owned(),
                 ));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
@@ -871,7 +871,7 @@ fn assert_frontier_sitemap_refuses_ssrf(
             "crawl": { "retry": { "max": 0 }, "scope": { "strategy": "all" } },
             "site_preferences": { "respect_robots_txt": false },
         }),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(
         sitemap_report["result"]["lifecycle"], "finished",
@@ -1053,7 +1053,7 @@ fn run_redirect_case(
         run_id,
         &[json!({ "url": url, "label": "page" })],
         settings,
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
     let read = engine.call(
@@ -1274,7 +1274,7 @@ mod linux {
             &settings,
             &mut |_, handle| {
                 handled.push(handle["crawl_request"]["url"].clone());
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             },
         );
         let read = engine.call(

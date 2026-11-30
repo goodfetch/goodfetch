@@ -45,12 +45,14 @@ fn both_parts_of_a_document_share_one_sheet_made_once() {
         (
             Write {
                 key: main.clone(),
+                loader: Some("loader-1".to_owned()),
                 enable: true,
                 sheet: None,
                 text: ".ad { display: none }".to_owned(),
             },
             Write {
                 key: main.clone(),
+                loader: Some("loader-1".to_owned()),
                 enable: false,
                 sheet: Some("s1".to_owned()),
                 text: ".ad { display: none }\n#cmp { opacity: 0 }".to_owned(),
@@ -135,6 +137,7 @@ fn a_click_in_a_frame_lifts_every_other_document_until_it_ends() {
         (
             vec![Write {
                 key: main.clone(),
+                loader: None,
                 enable: false,
                 sheet: Some("s1".to_owned()),
                 text: String::new(),
@@ -144,6 +147,7 @@ fn a_click_in_a_frame_lifts_every_other_document_until_it_ends() {
             None,
             vec![Write {
                 key: main,
+                loader: None,
                 enable: false,
                 sheet: Some("s1".to_owned()),
                 text: ".ad {}\n#a {}".to_owned(),

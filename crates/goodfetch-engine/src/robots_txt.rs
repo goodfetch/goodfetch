@@ -48,6 +48,10 @@ mod tests;
 /// How much of a file is read: RFC 9309 §2.5's least, 500 KiB.
 pub const MAX_SIZE: usize = 500 * 1024;
 
+/// How many consecutive redirects a robots.txt fetch follows before the
+/// file is taken as unavailable: RFC 9309 §2.3.1.2's five.
+pub const MAX_REDIRECTS: usize = 5;
+
 /// A robots.txt file, as [`parse`] reads it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RobotsTxt {
@@ -345,16 +349,25 @@ pub enum Fetched {
     File(RobotsTxt),
     /// A `4xx` other than `429`: no rules (RFC 9309 §2.3.1.3).
     NotFound(u16),
+    /// Still redirecting after [`MAX_REDIRECTS`] redirects (`3xx`):
+    /// unavailable, so no rules apply, with the reason recorded (RFC 9309
+    /// §2.3.1.2; ADR 0086).
+    Unavailable(String),
     /// A `429`, a `5xx`, no answer or no file: RFC 9309 §2.3.1.4 has a
     /// crawler assume complete disallow.
     Unreachable(String),
 }
 
 impl Fetched {
-    /// What a response with `status` and `body` gives.
+    /// What a response with `status` and `body` gives: a `3xx` denotes a
+    /// robots.txt still redirecting past [`MAX_REDIRECTS`] (fetchers answer
+    /// [`Answer::Unreachable`] for a `3xx` naming no valid `Location`).
     pub fn of_response(status: u16, body: &[u8]) -> Self {
         match status {
             200..=299 => Self::File(parse(body)),
+            300..=399 => Self::Unavailable(format!(
+                "still redirecting after the {MAX_REDIRECTS}-redirect limit"
+            )),
             429 => Self::Unreachable(format!("answered {status}")),
             400..=499 => Self::NotFound(status),
             _ => Self::Unreachable(format!("answered {status}")),
@@ -387,12 +400,12 @@ impl Answer {
         }
     }
 
-    /// Whether it applies as it is, a `2xx` file or a `4xx` other than
-    /// `429` read as no rules, rather than leaving the last copy applying
-    /// (ADR 0086).
+    /// Whether it applies as it is, a `2xx` file, a `3xx` past the redirect
+    /// limit or a `4xx` other than `429` read as no rules, rather than
+    /// leaving the last copy applying (ADR 0086).
     pub fn usable(&self) -> bool {
         matches!(self, Self::Response { status, .. }
-            if (200..=299).contains(status) || ((400..=499).contains(status) && *status != 429))
+            if (200..=399).contains(status) || ((400..=499).contains(status) && *status != 429))
     }
 }
 

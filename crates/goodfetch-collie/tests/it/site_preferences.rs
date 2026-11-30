@@ -17,6 +17,10 @@ use crate::page::{opened, started_with};
 /// Proving ground host whose `/robots.txt` declares `Content-Signal: … ai-train=no`.
 const CONTENT_SIGNAL_HOST: &str = "3.access-policy.test";
 
+/// Proving ground host whose `/robots.txt` redirects six times, past RFC 9309's
+/// five-redirect limit.
+const REDIRECTING_ROBOTS_HOST: &str = "redirecting-robots.access-policy.test";
+
 const SEED: u64 = 643;
 
 /// A run with no Purpose records `search`, a run declaring `ai-train` records
@@ -97,6 +101,56 @@ fn a_run_records_its_purpose_and_site_preferences_in_provenance() {
             ),
         ),
         "{default_readings:?} {train_readings:?}"
+    );
+}
+
+/// A Collie Run with `site_preferences.read_robots_txt_for_navigation` on
+/// records a host whose `/robots.txt` still redirects after five redirects as
+/// `unavailable` (allowed, naming the five-redirect limit) in its Provenance
+/// (RFC 9309 §2.3.1.2; ADR 0086; ticket 2449).
+///
+/// Covers: story:4-77, setting:site_preferences.read_robots_txt_for_navigation
+#[test]
+fn a_navigation_records_robots_txt_past_five_redirects_as_unavailable_in_provenance() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let url = proving_ground.url(REDIRECTING_ROBOTS_HOST, "/catalog/1");
+    let run_id = "redirecting-robots";
+
+    let mut settings = Map::new();
+    settings.insert(
+        "site_preferences".to_owned(),
+        json!({ "read_robots_txt_for_navigation": true }),
+    );
+    let mut engine = started_with(&env, &cache, &proving_ground, run_id, &settings, |_| {});
+    let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": run_id })));
+    let goto = engine.ask(
+        3,
+        "page.goto",
+        &json!({ "page_id": page.page_id.0, "url": url }),
+    );
+    assert!(goto.get("result").is_some(), "{goto}");
+    robots_txt_read(&env, run_id);
+    let _ = engine.ask(4, "run.finish", &json!({ "run_id": run_id }));
+    let _ = engine.finish();
+
+    let readings = robots_txt_readings(&env, run_id);
+    let first = readings.first().cloned().unwrap_or(Value::Null);
+    assert_eq!(
+        (
+            &first["robots_txt"],
+            &first["file"],
+            &first["allowed"],
+            &first["reason"],
+        ),
+        (
+            &json!(proving_ground.url(REDIRECTING_ROBOTS_HOST, "/robots.txt")),
+            &json!("unavailable"),
+            &json!(true),
+            &json!("still redirecting after the 5-redirect limit"),
+        ),
+        "{readings:?}"
     );
 }
 

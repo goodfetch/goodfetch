@@ -5,15 +5,10 @@
 // shadow roots it sits in, and that element's computed `display` is `none`.
 // None unless exactly one element matches `selector`, as the guard acts on.
 // eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
-function hiddenBy({ selector, rules }) {
-  const found = [];
-  const visit = (root) => {
-    found.push(...root.querySelectorAll(selector));
-    for (const element of root.querySelectorAll("*"))
-      if (element.shadowRoot) visit(element.shadowRoot);
-  };
+function hiddenBy({ selector, steps, rules }, resolveLocator) {
+  let found;
   try {
-    visit(document);
+    found = resolveLocator(document, selector, steps);
   } catch {
     return [];
   }

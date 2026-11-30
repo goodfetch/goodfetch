@@ -15,6 +15,7 @@ from goodfetch_foxhound.generated.settings import (
     LabelFetchSettings,
     RunFetchSettings,
 )
+from pydantic import ValidationError
 
 
 @pytest.mark.covers("story:11-1085")
@@ -35,9 +36,11 @@ def test_unknown_reported_fetch_tier_reads_as_string() -> None:
             "lease_epoch": 1,
             "session": {"id": "sess-1", "proxy_tier": "none", "revalidate": False},
             "tier": "future_tier",
+            "page_id": "page-1",
         }
     )
     assert handle.tier == "future_tier"
+    assert handle.page_id.root == "page-1"
 
     provenance = TierProvenance.model_validate(
         {
@@ -87,3 +90,34 @@ def test_fetch_tier_setting_remains_closed_literal() -> None:
         assert tier_hint is not str
         assert str not in args
         assert args == expected_tiers
+
+
+def test_crawl_request_handle_params_requires_tier_and_page_id() -> None:
+    """`CrawlRequestHandleParams` refuses missing `tier` or `page_id` (#2511)."""
+    base: dict[str, object] = {
+        "run_id": "r-1",
+        "crawl_request": {
+            "id": "req-1",
+            "url": "https://example.test/",
+            "label": "page",
+            "depth": 0,
+            "method": "GET",
+            "headers": {},
+        },
+        "attempt": 1,
+        "lease_epoch": 1,
+        "session": {"id": "sess-1", "proxy_tier": "none", "revalidate": False},
+        "tier": "http",
+        "page_id": "page-1",
+    }
+    parsed = CrawlRequestHandleParams.model_validate(base)
+    assert parsed.tier == "http"
+    assert parsed.page_id.root == "page-1"
+
+    no_tier = {k: v for k, v in base.items() if k != "tier"}
+    with pytest.raises(ValidationError):
+        CrawlRequestHandleParams.model_validate(no_tier)
+
+    no_page = {k: v for k, v in base.items() if k != "page_id"}
+    with pytest.raises(ValidationError):
+        CrawlRequestHandleParams.model_validate(no_page)

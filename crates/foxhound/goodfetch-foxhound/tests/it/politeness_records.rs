@@ -96,7 +96,7 @@ pub(crate) fn crawl(
             let url = handle["crawl_request"]["url"].clone();
             let pushed = push(inside, handle, &json!({ "url": url }));
             assert!(pushed.get("result").is_some(), "{pushed}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");

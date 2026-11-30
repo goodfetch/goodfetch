@@ -146,7 +146,8 @@ fn a_label_whose_sample_matches_chromes_runs_on_lightpanda_and_one_that_differs_
                 handle["tier"].clone(),
                 data.clone(),
             ));
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "read": data } }] } })
+            inside.push(handle, "pages", json!({ "read": data }));
+            json!({ "result": {} })
         },
     );
     let observations = proving_ground.observations().unwrap();
@@ -206,12 +207,13 @@ fn a_label_whose_sample_matches_chromes_runs_on_lightpanda_and_one_that_differs_
     );
 }
 
-/// A call the light-browser tier cannot serve exactly, `page.evaluate`, a
-/// script of the handler's, escalates its request to the browser under
-/// `auto`, where it is served; under a forced `light_browser`, a gesture
-/// fails with `browser_required` naming `fetch.tier` and the call, and
-/// nothing escalates (ADR 0093). Under `auto`, its HTTP leaves from the
-/// browser (`fetch.http_from: browser`).
+/// A call the light-browser tier cannot serve exactly, `locator.click`, a
+/// gesture, escalates its request to the browser under `auto`, where it is
+/// served; under a forced `light_browser`, `page.evaluate` is served live
+/// without `browser_required` (issue 1653), while `locator.click` fails with
+/// `browser_required` naming `fetch.tier` and the call, and nothing
+/// escalates (ADR 0093). Under `auto`, its HTTP leaves from the browser
+/// (`fetch.http_from: browser`).
 ///
 /// Covers: story:5-120, story:5-115, error:browser_required, operation:page.evaluate, operation:locator.click
 #[test]
@@ -224,7 +226,7 @@ fn a_call_the_light_browser_cannot_serve_escalates_under_auto_and_fails_when_for
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
 
-    let mut evaluated = Vec::new();
+    let mut auto_clicks = Vec::new();
     let learned = crawl_declaring(
         &mut engine,
         "light-auto",
@@ -250,25 +252,29 @@ fn a_call_the_light_browser_cannot_serve_escalates_under_auto_and_fails_when_for
                 .ends_with("/blog/4")
             {
                 let reply = inside.call(
-                    "page.evaluate",
-                    &json!({ "page_id": handle["page_id"], "function": "() => document.querySelectorAll('li.item').length" }),
+                    "locator.click",
+                    &json!({ "locator": { "page_id": handle["page_id"], "selector": "h1" } }),
                 );
-                evaluated.push((
+                auto_clicks.push((
                     handle["tier"].clone(),
-                    reply.get("error").map_or_else(
-                        || reply["result"].clone(),
-                        |error| error["data"]["code"].clone(),
-                    ),
+                    reply
+                        .get("error")
+                        .map_or_else(|| json!("served"), |error| error["data"]["code"].clone()),
                 ));
                 if reply.get("error").is_some() {
                     return json!({ "error": reply["error"] });
                 }
             }
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "items": texts(&html, "<li class=\"item\">") } }] } })
+            inside.push(
+                handle,
+                "pages",
+                json!({ "items": texts(&html, "<li class=\"item\">") }),
+            );
+            json!({ "result": {} })
         },
     );
 
-    let mut clicked = Vec::new();
+    let mut forced_calls = Vec::new();
     let forced = crawl_declaring(
         &mut engine,
         "light-forced",
@@ -279,18 +285,21 @@ fn a_call_the_light_browser_cannot_serve_escalates_under_auto_and_fails_when_for
             &json!({ "fetch": { "tier": "light_browser", "light_browser": true } }),
         ),
         &mut |inside, handle| {
-            let html = raw_html(inside, handle);
-            let reply = inside.call(
+            let eval = inside.call(
+                "page.evaluate",
+                &json!({ "page_id": handle["page_id"], "function": "() => document.querySelectorAll('li.item').length" }),
+            );
+            let click = inside.call(
                 "locator.click",
                 &json!({ "locator": { "page_id": handle["page_id"], "selector": "li.item" } }),
             );
-            clicked.push((
+            forced_calls.push((
                 handle["tier"].clone(),
-                texts(&html, "<li class=\"item\">").len(),
-                reply["error"]["data"]["code"].clone(),
-                reply["error"]["data"]["call"].clone(),
+                eval["result"]["value"].clone(),
+                click["error"]["data"]["code"].clone(),
+                click["error"]["data"]["call"].clone(),
             ));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -300,25 +309,25 @@ fn a_call_the_light_browser_cannot_serve_escalates_under_auto_and_fails_when_for
         (
             &learned["result"]["lifecycle"],
             learned_lines[9..].to_vec(),
-            evaluated.len(),
-            evaluated.last().cloned(),
+            auto_clicks.len(),
+            auto_clicks.last().cloned(),
             &forced["result"]["lifecycle"],
             chosen(&env, "light-forced", &["listing"]),
-            clicked,
+            forced_calls,
         ),
         (
             &json!("finished"),
             vec![
                 "listing light_browser compared".to_owned(),
-                "listing browser escalation page.evaluate".to_owned(),
+                "listing browser escalation locator.click".to_owned(),
             ],
             2,
-            Some((json!("browser"), json!({ "value": 3 }))),
+            Some((json!("browser"), json!("served"))),
             &json!("finished"),
             vec!["listing light_browser forced".to_owned()],
             vec![(
                 json!("light_browser"),
-                3,
+                json!(3),
                 json!("browser_required"),
                 json!("locator.click")
             )],
@@ -448,7 +457,12 @@ fn a_post_crawl_request_on_a_label_learned_onto_the_light_browser_escalates_to_t
                 path_of(handle["crawl_request"]["url"].as_str().unwrap()),
                 handle["tier"].clone(),
             ));
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "items": texts(&html, "<li class=\"item\">") } }] } })
+            inside.push(
+                handle,
+                "pages",
+                json!({ "items": texts(&html, "<li class=\"item\">") }),
+            );
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -569,7 +583,8 @@ fn rows_handler(
         let number: usize = url.rsplit('/').next().unwrap().parse().unwrap();
         let Some(row) = number.checked_sub(first).and_then(|index| ROWS.get(index)) else {
             let items = texts(&raw_html(inside, handle), "<li class=\"item\">");
-            return json!({ "result": { "records": [{ "dataset": "pages", "data": { "items": items } }] } });
+            inside.push(handle, "pages", json!({ "items": items }));
+            return json!({ "result": {} });
         };
         let products = url.replace(&format!("/blog/{number}"), "/products/1");
         let (method, params, part) = row_call(row, &handle["page_id"], &products);
@@ -581,7 +596,7 @@ fn rows_handler(
         if answer == "browser_required" || answer == "attempt_ended" {
             json!({ "error": reply["error"] })
         } else {
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         }
     }
 }
@@ -634,22 +649,22 @@ fn under_a_forced_light_browser_each_row_is_served_as_the_table_says_or_refused(
     let expected_seen = ByRow::from([
         ("formats".to_owned(), light(json!("found"))),
         ("rendered".to_owned(), light(json!(3))),
-        ("absent".to_owned(), light(json!("browser_required"))),
-        ("response".to_owned(), light(json!("browser_required"))),
-        ("script".to_owned(), light(json!("browser_required"))),
+        ("absent".to_owned(), light(json!("deadline_exceeded"))),
+        ("response".to_owned(), light(json!("deadline_exceeded"))),
+        ("script".to_owned(), light(json!(3))),
         ("click".to_owned(), light(json!("browser_required"))),
-        ("goto".to_owned(), light(json!("browser_required"))),
+        ("goto".to_owned(), light(json!(200))),
         ("request".to_owned(), light(json!(200))),
         ("close".to_owned(), light(json!("served"))),
     ]);
     let mut expected_ended = vec![
         json!(["/blog/11", "succeeded", null, 1]),
         json!(["/blog/12", "succeeded", null, 1]),
-        json!(["/blog/13", "failed", "browser_required", 1]),
-        json!(["/blog/14", "failed", "browser_required", 1]),
-        json!(["/blog/15", "failed", "browser_required", 1]),
+        json!(["/blog/13", "succeeded", null, 1]),
+        json!(["/blog/14", "succeeded", null, 1]),
+        json!(["/blog/15", "succeeded", null, 1]),
         json!(["/blog/16", "failed", "browser_required", 1]),
-        json!(["/blog/17", "failed", "browser_required", 1]),
+        json!(["/blog/17", "succeeded", null, 1]),
         json!(["/blog/18", "succeeded", null, 1]),
         json!(["/blog/19", "succeeded", null, 1]),
     ];
@@ -700,11 +715,11 @@ fn under_auto_a_call_the_light_browser_cannot_serve_escalates_its_request_once()
     let expected_seen = ByRow::from([
         ("formats".to_owned(), light(json!("found"))),
         ("rendered".to_owned(), light(json!(3))),
-        ("absent".to_owned(), escalated(json!("deadline_exceeded"))),
-        ("response".to_owned(), escalated(json!("deadline_exceeded"))),
-        ("script".to_owned(), escalated(json!(3))),
+        ("absent".to_owned(), light(json!("deadline_exceeded"))),
+        ("response".to_owned(), light(json!("deadline_exceeded"))),
+        ("script".to_owned(), light(json!(3))),
         ("click".to_owned(), escalated(json!("served"))),
-        ("goto".to_owned(), escalated(json!(200))),
+        ("goto".to_owned(), light(json!(200))),
         ("request".to_owned(), light(json!(200))),
         ("close".to_owned(), light(json!("served"))),
     ]);
@@ -712,15 +727,11 @@ fn under_auto_a_call_the_light_browser_cannot_serve_escalates_its_request_once()
         "listing light_browser compared",
         "listing light_browser compared",
         "listing light_browser compared",
-        "listing browser escalation locator.wait_for",
         "listing light_browser compared",
-        "listing browser escalation page.wait_for_response",
         "listing light_browser compared",
-        "listing browser escalation page.evaluate",
         "listing light_browser compared",
         "listing browser escalation locator.click",
         "listing light_browser compared",
-        "listing browser escalation page.goto",
         "listing light_browser compared",
         "listing light_browser compared",
     ]
@@ -776,7 +787,7 @@ fn a_run_allowing_the_light_browser_beside_a_proxy_fails_its_start() {
             .expect("the engine closed before the Run ended");
         if message["method"] == "crawl_request.handle" {
             engine.send(&json!({
-                "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+                "jsonrpc": "2.0", "id": message["id"], "result": {},
             }));
         } else if message["id"] == "start" {
             if message.get("error").is_some() {
@@ -822,5 +833,443 @@ fn a_run_allowing_the_light_browser_beside_a_proxy_fails_its_start() {
             0
         ),
         "the requests Lightpanda sent reached the site past the proxy when the start was not refused"
+    );
+}
+
+/// Runs a single forced `light_browser` HTTPS request to `host` on `pg` and
+/// returns `(outcome.kind, first error code)`.
+fn run_light_https(
+    engine: &mut Attached,
+    pg: &ProvingGround,
+    run_id: &str,
+    host: &str,
+    accept_invalid: bool,
+) -> (Value, Option<Value>) {
+    let mut settings = json!({
+        "fetch": { "tier": "light_browser", "light_browser": true },
+        "site_preferences": { "respect_robots_txt": false },
+        "egress": { "private_ranges": [host] },
+        "network": { "resolve": { host: [pg.address().ip().to_string()] } },
+    });
+    if accept_invalid {
+        settings["tls"] = json!({ "accept_invalid_certs": { host: null } });
+    }
+    let seeds = [json!({
+        "url": format!("https://{host}:{}/", pg.address().port()),
+        "label": "page",
+    })];
+    let _ = crawl_declaring(
+        engine,
+        run_id,
+        &seeds,
+        &json!({ "page": {} }),
+        &settings,
+        &mut |_, _| json!({ "result": {} }),
+    );
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    let outcome = &outcomes["result"]["outcomes"][0];
+    (
+        outcome["kind"].clone(),
+        outcome["errors"]
+            .as_array()
+            .and_then(|errors| errors.first())
+            .and_then(|error| error.get("code"))
+            .cloned(),
+    )
+}
+
+/// The light-browser bridge applies the same per-host TLS decisions as the
+/// reqwest tier (`tls::SharedTrust`): an exception host (`expired.certificates.test`),
+/// a pinned key (`trust_on_first_use` + key change -> `certificate_changed`),
+/// and a client certificate (`client-certificate.certificates.test`) (issue 1657).
+///
+/// Covers: story:5-120, story:4-34, setting:tls.accept_invalid_certs, setting:tls.client_certificates
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "sync test setup removes Chrome from the test's cache so forced light_browser runs directly"
+)]
+fn the_light_browser_bridge_applies_per_host_tls_exceptions_pins_and_client_certificates() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let other_ground = ProvingGround::start(&env, SEED + 1).unwrap();
+    let (expired, mutual) = (
+        "expired.certificates.test",
+        "client-certificate.certificates.test",
+    );
+    let client_cert = proving_ground.client_certificate().unwrap();
+    let cache = browser_cache_with_lightpanda(&env)
+        .expect("Playwright's Chrome for Testing and the tests' Lightpanda are installed");
+    for entry in std::fs::read_dir(cache.join("browser")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().and_then(|name| name.to_str()) != Some("lightpanda") {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+    let ca = proving_ground.description().ca.display();
+    let start_engine = |config_toml: String| {
+        env.user_configuration(&config_toml);
+        crate::attached_with(&env, None, |command| {
+            command
+                .env(goodfetch_test_support::BROWSERS_PATH_VARIABLE, &cache)
+                .env("LIGHT_CLIENT_KEY", &client_cert.key);
+        })
+    };
+
+    let mut plain = start_engine(format!("tls.trusted_cas.\"{mutual}\" = ['{ca}']\n"));
+    let without_exception = run_light_https(
+        &mut plain,
+        &proving_ground,
+        "tls-expired-no",
+        expired,
+        false,
+    );
+    let _ = run_light_https(&mut plain, &proving_ground, "tls-mtls-no", mutual, false);
+    let client_certs_without = proving_ground.observations().unwrap()["client_certificates"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert!(plain.finished());
+
+    let cert_path = client_cert.certificate.display();
+    let mut configured = start_engine(format!(
+        "tls.trusted_cas.\"{mutual}\" = ['{ca}']\n\
+         tls.client_certificates.\"{mutual}\" = {{ certificate = '{cert_path}', key = 'env:LIGHT_CLIENT_KEY' }}\n"
+    ));
+    let with_tofu = run_light_https(
+        &mut configured,
+        &proving_ground,
+        "tls-expired-tofu",
+        expired,
+        true,
+    );
+    let key_changed = run_light_https(
+        &mut configured,
+        &other_ground,
+        "tls-expired-changed",
+        expired,
+        true,
+    );
+    let with_client_cert = run_light_https(
+        &mut configured,
+        &proving_ground,
+        "tls-mtls-ok",
+        mutual,
+        false,
+    );
+    let client_certs_with = proving_ground.observations().unwrap()["client_certificates"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert!(configured.finished());
+
+    assert_eq!(
+        (
+            without_exception,
+            with_tofu,
+            key_changed,
+            with_client_cert,
+            client_certs_without,
+            client_certs_with >= 1,
+        ),
+        (
+            (json!("failed"), Some(json!("certificate_invalid"))),
+            (json!("succeeded"), None),
+            (json!("failed"), Some(json!("certificate_changed"))),
+            (json!("succeeded"), None),
+            0,
+            true,
+        )
+    );
+}
+
+/// Crawling `tiers.test/cross-host-refused` on `light_browser` drives the
+/// real Lightpanda process through the egress bridge: the page itself is
+/// served, while its inline script's cross-host fetch to the Proving ground's
+/// loopback watched target is refused by the bridge and the target accepts no
+/// connection (#1776).
+///
+/// Covers: story:5-120, setting:fetch.light_browser
+#[test]
+fn the_light_browser_bridge_refuses_a_scripts_cross_host_fetch_while_serving_the_page() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let mut handled: Vec<(Value, String)> = Vec::new();
+    let report = crawl_declaring(
+        &mut engine,
+        "light-bridge-cross-host",
+        &seeds(&proving_ground, &[("/cross-host-refused", "page")]),
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({ "fetch": { "tier": "light_browser", "light_browser": true } }),
+        ),
+        &mut |inside, handle| {
+            let html = raw_html(inside, handle);
+            handled.push((handle["tier"].clone(), html));
+            json!({ "result": {} })
+        },
+    );
+    let observations = proving_ground.observations().unwrap();
+    assert!(engine.finished());
+
+    let target_connections = observations["connections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|connection| connection["listener"] == "target")
+        .count();
+    let lightpanda_served_page = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .any(|request| {
+            request.target == "/cross-host-refused"
+                && request
+                    .header("user-agent")
+                    .is_some_and(|ua| ua.contains("Lightpanda/"))
+        });
+    assert_eq!(handled.len(), 1, "expected one handled page: {report}");
+    let (tier, html) = &handled[0];
+    let result = html
+        .split("class=\"fetch-result\"")
+        .nth(1)
+        .and_then(|rest| rest.split_once('>'))
+        .and_then(|(_, after)| after.split('<').next())
+        .unwrap_or_default();
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            tier,
+            html.contains("<h1>cross-host-refused</h1>"),
+            lightpanda_served_page,
+            target_connections,
+        ),
+        (&json!("finished"), &json!("light_browser"), true, true, 0),
+        "html={html}"
+    );
+    assert!(
+        result == "refused" || result == "status 403",
+        "expected the script's cross-host fetch to be refused (got `{result}`, html={html})"
+    );
+}
+
+/// On a forced `light_browser` tier, `lightpanda serve` runs as a live CDP
+/// server (one process per Session, reused across its pages) through
+/// `goodfetch-cdp` and `goodfetch-page`: `page.evaluate`,
+/// `page.wait_for_function` and `page.reload` all answer without
+/// `browser_required` (issue 1653).
+///
+/// Covers: story:5-120, setting:fetch.light_browser, operation:page.evaluate, operation:page.wait_for_function, operation:page.reload
+#[test]
+fn a_forced_light_browser_serves_evaluate_wait_for_function_and_reload_on_one_process_per_session()
+{
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let mut sessions = std::collections::BTreeSet::new();
+    let mut summary = Vec::new();
+    let report = crawl_declaring(
+        &mut engine,
+        "light-live-cdp",
+        &seeds(
+            &proving_ground,
+            &[("/blog/1", "listing"), ("/blog/2", "listing")],
+        ),
+        &json!({ "listing": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "light_browser", "light_browser": true },
+                "politeness": { "domain": { "delay": 0, "concurrency": 1 } },
+            }),
+        ),
+        &mut |inside, handle| {
+            let page_id = &handle["page_id"];
+            let eval_before = inside.call(
+                "page.evaluate",
+                &json!({
+                    "page_id": page_id,
+                    "function": "() => { window.__light_marker = 'set'; return document.querySelectorAll('li.item').length; }",
+                }),
+            );
+            let waited = inside.call(
+                "page.wait_for_function",
+                &json!({ "page_id": page_id, "function": "() => window.__light_marker === 'set'" }),
+            );
+            let reloaded = inside.call("page.reload", &json!({ "page_id": page_id }));
+            let eval_after = inside.call(
+                "page.evaluate",
+                &json!({
+                    "page_id": page_id,
+                    "function": "() => ({ cleared: window.__light_marker === undefined, items: document.querySelectorAll('li.item').length })",
+                }),
+            );
+            sessions.insert(handle["session_id"].as_str().unwrap_or_default().to_owned());
+            summary.push((
+                path_of(handle["crawl_request"]["url"].as_str().unwrap()),
+                handle["tier"].clone(),
+                eval_before["result"]["value"].clone(),
+                waited["result"]["value"].clone(),
+                reloaded["result"]["response"]["status"].clone(),
+                eval_after["result"]["value"].clone(),
+            ));
+            json!({ "result": {} })
+        },
+    );
+    let received = proving_ground.received_requests().unwrap();
+    assert!(engine.finished());
+
+    let lightpanda_requests = received
+        .of_the_case()
+        .filter(|request| {
+            matches!(request.target.as_str(), "/blog/1" | "/blog/2")
+                && request
+                    .header("user-agent")
+                    .is_some_and(|ua| ua.contains("Lightpanda/"))
+        })
+        .count();
+    let expected = |path: &str| {
+        (
+            path.to_owned(),
+            json!("light_browser"),
+            json!(3),
+            json!(true),
+            json!(200),
+            json!({ "cleared": true, "items": 3 }),
+        )
+    };
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            sessions.len(),
+            lightpanda_requests,
+            summary
+        ),
+        (
+            &json!("finished"),
+            1,
+            4,
+            vec![expected("/blog/1"), expected("/blog/2")]
+        )
+    );
+}
+
+/// On forced `light_browser`, `on_light` enforces the browser navigation gate
+/// (`browser_stop` -> `skipped` with `out_of_scope`, never generic
+/// `navigation_failed`) and detaches its `LightPage` via its drop guard when
+/// an attempt's lease expires mid-handler, so Lightpanda's single open-page
+/// slot never leaks and the retry on the same Session succeeds (issues 1604
+/// and 1653).
+///
+/// Covers: story:5-120, story:5-124
+#[test]
+fn light_browser_gates_redirects_and_recovers_its_page_slot_after_lease_cancellation() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let out_of_scope_url = proving_ground.url("fetch-edge.test", "/redirect/cross-origin");
+    let target_url = proving_ground.url("fetch-edge.test", "/target");
+
+    engine.send(&json!({
+        "jsonrpc": "2.0", "id": "start", "method": "crawl.start",
+        "params": {
+            "run_id": "light-gate-and-cancel",
+            "seeds": [
+                { "url": out_of_scope_url, "label": "page" },
+                { "url": target_url, "label": "page" },
+            ],
+            "labels": { "page": {} },
+            "settings": settings(&proving_ground, &json!({
+                "fetch": { "tier": "light_browser", "light_browser": true },
+                "crawl": {
+                    "scope": { "strategy": "same_hostname" },
+                    "handler": { "concurrency": 1 },
+                    "retry": { "max": 1 },
+                },
+                "politeness": { "domain": { "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+                "timeout": { "handler": 500 },
+            })),
+        },
+    }));
+
+    let mut target_attempts = 0_u32;
+    let mut handled_sessions = Vec::new();
+    loop {
+        let message = engine.next().expect("engine closed before crawl finished");
+        if message["id"] == "start" {
+            assert!(message.get("result").is_some(), "{message}");
+            engine.send(&json!({
+                "jsonrpc": "2.0", "id": "finish", "method": "run.finish",
+                "params": { "run_id": "light-gate-and-cancel" },
+            }));
+        } else if message["id"] == "finish" {
+            assert!(message.get("result").is_some(), "{message}");
+            break;
+        } else if message["method"] == "crawl_request.handle" {
+            target_attempts += 1;
+            handled_sessions.push(
+                message["params"]["session_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+            if target_attempts == 1 {
+                // Leave attempt 1 unanswered until `timeout.handler` cancels
+                // `on_light` mid-await; the drop guard releases the 1-permit slot.
+                continue;
+            }
+            engine.send(&json!({
+                "jsonrpc": "2.0", "id": message["id"], "result": {},
+            }));
+        }
+    }
+
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": "light-gate-and-cancel" }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    let by_path: std::collections::BTreeMap<String, Value> = outcomes["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no outcomes: {outcomes}"))
+        .iter()
+        .map(|outcome| {
+            let url = outcome["request"]["url"].as_str().unwrap_or_default();
+            (path_of(url), outcome.clone())
+        })
+        .collect();
+
+    assert_eq!(
+        (
+            &by_path["/redirect/cross-origin"]["kind"],
+            &by_path["/redirect/cross-origin"]["reason"],
+            &by_path["/target"]["kind"],
+            target_attempts,
+            handled_sessions.len(),
+        ),
+        (
+            &json!("skipped"),
+            &json!("out_of_scope"),
+            &json!("succeeded"),
+            2,
+            2
+        ),
+        "{by_path:?}"
+    );
+    assert_eq!(
+        handled_sessions[0], handled_sessions[1],
+        "retry must reuse the same Lightpanda Session without deadlocking its 1-permit slot"
     );
 }

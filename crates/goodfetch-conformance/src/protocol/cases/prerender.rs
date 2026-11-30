@@ -15,7 +15,6 @@
 
 use std::time::Duration;
 
-use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::page::functions::PAGE_EVALUATE;
 use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_NEW_PAGE};
 use goodfetch_protocol::page::waits::PAGE_WAIT_FOR_URL;
@@ -27,7 +26,6 @@ use super::consent::walls;
 use super::{Checks, Site, finish_run, new_page, poll, start_run};
 use crate::protocol::connection::{Connection, Gone, code_of};
 use crate::protocol::target::EngineTarget;
-use crate::proving_ground::Submission;
 
 /// The hand-made `navigation/8` task host whose `/` declares a Speculation
 /// Rules prerender of `/next`.
@@ -80,7 +78,7 @@ fn next_request_count(site: &Site, checks: &mut Checks) -> Option<usize> {
     checks
         .needs(
             "the Proving ground's observations list requests for the prerender host",
-            site.proving_ground.received_requests(),
+            site.try_received_requests(),
         )
         .map(|requests| {
             requests
@@ -165,17 +163,11 @@ fn verify_wait_and_normal_navigation(
         activation["result"]["value"] == json!("0"),
     );
 
-    let id = TaskId::try_from(TASK.to_owned()).expect("invariant: valid task ID");
     let verified = poll::try_until(
         EFFECT_WAIT,
         Duration::from_millis(100),
         || {
-            site.proving_ground
-                .judge::<Value>(&Submission {
-                    task: &id,
-                    status: "success",
-                    records: &[],
-                })
+            site.judge::<Value>(TASK, "success", &[])
                 .map(|answer| answer.outcome)
         },
         |outcome| *outcome == OracleOutcome::Verified,

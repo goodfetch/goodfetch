@@ -5,7 +5,6 @@
 //! and the Markdown come after; the defaults; and an option the request
 //! does not know refused as any invalid parameter is.
 
-use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::functions::PAGE_EVALUATE;
 use goodfetch_protocol::page::{PAGE_FORMATS, PageId};
@@ -16,7 +15,6 @@ use super::super::navigation::{answered, call};
 use super::super::{Checks, Site, clean_up, finish_run, new_page, refused_as, start_run};
 use super::{formats, goto, origin_of, task_pages};
 use crate::protocol::connection::{Connection, Gone};
-use crate::proving_ground::Submission;
 
 /// The task whose pages and oracle judge every form.
 const TASK: &str = "extraction/8";
@@ -89,7 +87,7 @@ pub(in crate::protocol::cases) fn every_form_matches_the_oracle(
         connection,
         site,
         run_id,
-        &super::extractor::run_settings(extractor),
+        &super::run_settings(extractor),
         checks,
     )?;
     if let Some(page) = new_page(connection, run_id, checks)? {
@@ -131,13 +129,7 @@ pub(in crate::protocol::cases) fn every_form_matches_the_oracle(
             }
             records.push(Value::Object(record));
         }
-        let task = TaskId::try_from(TASK.to_owned())
-            .expect("invariant: the content-mode task's ID is one");
-        let answer = site.proving_ground.judge(&Submission {
-            task: &task,
-            status: "success",
-            records: &records,
-        });
+        let answer = site.judge(TASK, "success", &records);
         checks.check(
             format!(
                 "the oracle verifies every form of every page ({:?})",

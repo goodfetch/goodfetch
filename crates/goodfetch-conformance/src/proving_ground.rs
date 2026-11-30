@@ -22,7 +22,67 @@ use self::interface::ROUTES;
 pub(crate) use self::interface::{ObservedRequest, ReceivedRequests};
 use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::result_document::{OracleAnswer, ProvingGroundCopy};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+/// A protocol-suite harness operation against a running Proving ground.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HarnessCall<'a> {
+    /// Returns the `host:port` address the Proving ground serves on.
+    Address,
+    /// Reads the address parts and optional network fixtures needed to set up
+    /// a [`Site`](crate::protocol::cases::Site).
+    Bootstrap,
+    /// Reads `GET /observations`; when `fresh` is true, opens a fresh HTTP
+    /// client so the server records a current accepted-connection timestamp.
+    Observations { fresh: bool },
+    /// Reads `GET /observations` and parses the requests its page hosts
+    /// received.
+    ReceivedRequests,
+    /// Reads the seed's certificate authority as PEM (`GET
+    /// /certificate-authority`), which signs every host name's leaf.
+    CertificateAuthority,
+    /// Sets the Proving ground's time step (`PUT /time-step`), which its
+    /// `pacing` pages follow.
+    TimeStep(u64),
+    /// Turns the `limited` proxy's first-request hold on or off (`PUT
+    /// /limited-proxy-hold`).
+    LimitedProxyHold(bool),
+    /// Plants a Secret canary of `kind` (`POST /canaries`, ADR 0067): the
+    /// Proving ground draws the value and records every request that carries
+    /// it.
+    PlantCanary(&'a str),
+}
+
+/// Static address parts and optional fixture data read when setting up a
+/// [`Site`](crate::protocol::cases::Site).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SiteBootstrap {
+    /// The Proving ground's IP or host part (unbracketed).
+    pub(crate) ip: String,
+    /// The Proving ground's port part.
+    pub(crate) port: String,
+    /// The network fixtures it serves beside its pages, when served.
+    pub(crate) fixtures: Option<NetworkFixtures>,
+}
+
+/// The Proving ground's answer to a [`HarnessCall`].
+pub(crate) enum HarnessAnswer {
+    /// Answer to [`HarnessCall::Address`].
+    Address(String),
+    /// Answer to [`HarnessCall::Bootstrap`].
+    Bootstrap(SiteBootstrap),
+    /// Answer to [`HarnessCall::Observations`].
+    Observations(serde_json::Value),
+    /// Answer to [`HarnessCall::ReceivedRequests`].
+    ReceivedRequests(ReceivedRequests),
+    /// Answer to [`HarnessCall::CertificateAuthority`].
+    CertificateAuthority(String),
+    /// Answer to [`HarnessCall::TimeStep`] and [`HarnessCall::LimitedProxyHold`].
+    Applied,
+    /// Answer to [`HarnessCall::PlantCanary`].
+    Canary(PlantedCanary),
+}
 
 /// A running Proving ground.
 #[derive(Clone, Debug)]
@@ -73,38 +133,38 @@ pub struct TaskAccount {
 /// The network fixtures a local copy serves beside its pages, as far as the
 /// harness reaches them.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct NetworkFixtures {
+pub(crate) struct NetworkFixtures {
     /// Each forward proxy's address (`host:port`), by name: `open`,
     /// `refusing_tunnels`, `down`, `socks5` and one per proxy kind.
-    pub proxies: std::collections::BTreeMap<String, String>,
+    pub(crate) proxies: std::collections::BTreeMap<String, String>,
     /// The credentials its proxies that ask for them take, when it serves
     /// any.
     #[serde(default)]
-    pub proxy_credentials: Option<ProxyCredentials>,
+    pub(crate) proxy_credentials: Option<ProxyCredentials>,
 }
 
 /// A Secret canary the Proving ground planted (ADR 0067): its value, the
 /// task whose login flow uses it, and the account that logs in there.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct PlantedCanary {
+pub(crate) struct PlantedCanary {
     /// Its ID among the Proving ground's plants.
-    pub id: String,
+    pub(crate) id: String,
     /// The task of its login flow, such as `canaries/3`.
-    pub task: String,
+    pub(crate) task: String,
     /// The fake secret.
-    pub value: String,
+    pub(crate) value: String,
     /// The account its flow logs in with, when it has one.
     #[serde(default)]
-    pub account: Option<CanaryAccount>,
+    pub(crate) account: Option<CanaryAccount>,
 }
 
 /// The account a canary's login flow logs in with.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct CanaryAccount {
+pub(crate) struct CanaryAccount {
     /// Its username.
-    pub username: String,
+    pub(crate) username: String,
     /// Its password.
-    pub password: String,
+    pub(crate) password: String,
 }
 
 /// A result submitted to the oracle: the task, the status the tool reported
@@ -122,21 +182,14 @@ pub struct Submission<'a, R> {
 impl ProvingGround {
     /// The local copy `serve` reported at `address` (`host:port`).
     pub fn local(address: &str) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .build()
-            .into();
         Self {
             address: address.to_owned(),
             online: false,
-            agent,
+            agent: ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into(),
         }
-    }
-
-    /// The address it answers on (`host:port`), to which a target maps the
-    /// host names of its pages (the `resolve` setting, ADR 0059).
-    pub fn address(&self) -> &str {
-        &self.address
     }
 
     /// Whether it is the online copy, whose results report and never block
@@ -152,9 +205,7 @@ impl ProvingGround {
     /// When the Proving ground cannot be reached, answers another status
     /// than 200 or serves no task list.
     pub fn task_list(&self) -> Result<TaskList, ProvingGroundError> {
-        let url = format!("http://{}{}", self.address, ROUTES.tasks);
-        let body = Self::answer(&url, self.agent.get(&url).call())?;
-        serde_json::from_str(&body).map_err(|source| ProvingGroundError::Unreadable { url, source })
+        self.get_json(ROUTES.tasks)
     }
 
     /// A page's body, for a URL on one of the Proving ground's host names.
@@ -170,126 +221,8 @@ impl ProvingGround {
                 url: url.to_owned(),
             })?;
         let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        let response = self
-            .agent
-            .get(format!("http://{}{path}", self.address))
-            .header("host", host)
-            .call();
+        let response = self.agent.get(self.url(path)).header("host", host).call();
         Self::answer(url, response)
-    }
-
-    /// Its own observations (`GET /observations`): every request its page
-    /// hosts received and what their pages' scripts reported.
-    ///
-    /// # Errors
-    ///
-    /// When the Proving ground cannot be reached, answers another status
-    /// than 200 or serves no JSON.
-    pub fn observations(&self) -> Result<serde_json::Value, ProvingGroundError> {
-        let url = format!("http://{}{}", self.address, ROUTES.observations);
-        let body = Self::answer(&url, self.agent.get(&url).call())?;
-        serde_json::from_str(&body).map_err(|source| ProvingGroundError::Unreadable { url, source })
-    }
-
-    /// Its seed's certificate authority as PEM (`GET
-    /// /certificate-authority`), which signs every host name's leaf: a
-    /// client that trusts it reaches the host names over TLS.
-    ///
-    /// # Errors
-    ///
-    /// When the Proving ground cannot be reached or answers another status
-    /// than 200.
-    pub fn certificate_authority(&self) -> Result<String, ProvingGroundError> {
-        let url = format!("http://{}/certificate-authority", self.address);
-        Self::answer(&url, self.agent.get(&url).call())
-    }
-
-    /// The requests of its [`observations`](Self::observations).
-    ///
-    /// # Errors
-    ///
-    /// As [`observations`](Self::observations), and when they hold no list
-    /// of requests the Proving ground's format describes.
-    pub(crate) fn received_requests(&self) -> Result<ReceivedRequests, ProvingGroundError> {
-        let observations = self.observations()?;
-        ReceivedRequests::read(&observations).map_err(|source| ProvingGroundError::Unreadable {
-            url: format!("http://{}{}", self.address, ROUTES.observations),
-            source,
-        })
-    }
-
-    /// Its network fixtures (`GET /network-fixtures`): each forward proxy's
-    /// address by name; none for a copy that serves none, such as the
-    /// online one.
-    ///
-    /// # Errors
-    ///
-    /// When the Proving ground cannot be reached, answers another status
-    /// than 200 or 404, or serves no JSON.
-    pub fn network_fixtures(&self) -> Result<Option<NetworkFixtures>, ProvingGroundError> {
-        let url = format!("http://{}/network-fixtures", self.address);
-        let body = match Self::answer(&url, self.agent.get(&url).call()) {
-            Ok(body) => body,
-            Err(ProvingGroundError::Status { status: 404, .. }) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        serde_json::from_str(&body)
-            .map(Some)
-            .map_err(|source| ProvingGroundError::Unreadable { url, source })
-    }
-
-    /// Sets the Proving ground's time step, which its time-dependent pages
-    /// follow: the `pacing` family holds each answer longer at each step.
-    ///
-    /// # Errors
-    ///
-    /// When the Proving ground cannot be reached or refuses the step.
-    pub fn set_time_step(&self, step: u64) -> Result<(), ProvingGroundError> {
-        let url = format!("http://{}{}", self.address, ROUTES.time_step);
-        Self::answer(
-            &url,
-            self.agent
-                .put(&url)
-                .send_json(serde_json::json!({ "step": step })),
-        )
-        .map(drop)
-    }
-
-    /// Turns the `limited` proxy's hold on or off: while it is on, the
-    /// proxy holds the first request it counts until it is turned off, so
-    /// two requests sent at once meet there however late the second comes.
-    ///
-    /// # Errors
-    ///
-    /// When the Proving ground cannot be reached or refuses the hold.
-    pub fn set_limited_proxy_hold(&self, held: bool) -> Result<(), ProvingGroundError> {
-        let url = format!("http://{}/limited-proxy-hold", self.address);
-        Self::answer(
-            &url,
-            self.agent
-                .put(&url)
-                .send_json(serde_json::json!({ "held": held })),
-        )
-        .map(drop)
-    }
-
-    /// Plants a Secret canary of `kind`, such as `session_cookie`, through
-    /// its login flow (`POST /canaries`, ADR 0067): the Proving ground draws
-    /// the value and records every request that carries it.
-    ///
-    /// # Errors
-    ///
-    /// When the Proving ground cannot be reached, refuses the kind or
-    /// answers no plant.
-    pub fn plant_canary(&self, kind: &str) -> Result<PlantedCanary, ProvingGroundError> {
-        let url = format!("http://{}/canaries", self.address);
-        let body = Self::answer(
-            &url,
-            self.agent
-                .post(&url)
-                .send_json(serde_json::json!({ "kind": kind })),
-        )?;
-        serde_json::from_str(&body).map_err(|source| ProvingGroundError::Unreadable { url, source })
     }
 
     /// The oracle's answer for a submitted result.
@@ -302,19 +235,114 @@ impl ProvingGround {
         &self,
         submission: &Submission<'_, R>,
     ) -> Result<OracleAnswer, ProvingGroundError> {
-        let url = format!("http://{}{}", self.address, ROUTES.oracle);
-        let body = Self::answer(&url, self.agent.post(&url).send_json(submission))?;
-        serde_json::from_str(&body).map_err(|source| ProvingGroundError::Unreadable { url, source })
+        self.post_json(ROUTES.oracle, submission)
+    }
+
+    /// Performs a protocol-suite [`HarnessCall`] against the Proving ground.
+    ///
+    /// # Errors
+    ///
+    /// When the Proving ground cannot be reached, answers an unexpected
+    /// status or serves unreadable JSON.
+    pub(crate) fn harness(
+        &self,
+        call: HarnessCall<'_>,
+    ) -> Result<HarnessAnswer, ProvingGroundError> {
+        match call {
+            HarnessCall::Address => Ok(HarnessAnswer::Address(self.address.clone())),
+            HarnessCall::Bootstrap => {
+                let url = self.url("/network-fixtures");
+                let fixtures = match Self::answer(&url, self.agent.get(&url).call()) {
+                    Ok(body) => Some(Self::parse_json(&url, &body)?),
+                    Err(ProvingGroundError::Status { status: 404, .. }) => None,
+                    Err(error) => return Err(error),
+                };
+                let (ip, port) = self
+                    .address
+                    .rsplit_once(':')
+                    .map_or((self.address.as_str(), "80"), |(ip, port)| (ip, port));
+                let ip = ip.trim_start_matches('[').trim_end_matches(']').to_owned();
+                Ok(HarnessAnswer::Bootstrap(SiteBootstrap {
+                    ip,
+                    port: port.to_owned(),
+                    fixtures,
+                }))
+            }
+            HarnessCall::Observations { fresh } => {
+                let value = if fresh {
+                    Self::local(&self.address).get_json(ROUTES.observations)?
+                } else {
+                    self.get_json(ROUTES.observations)?
+                };
+                Ok(HarnessAnswer::Observations(value))
+            }
+            HarnessCall::ReceivedRequests => {
+                let observations: serde_json::Value = self.get_json(ROUTES.observations)?;
+                let requests = ReceivedRequests::read(&observations).map_err(|source| {
+                    ProvingGroundError::Unreadable {
+                        url: self.url(ROUTES.observations),
+                        source,
+                    }
+                })?;
+                Ok(HarnessAnswer::ReceivedRequests(requests))
+            }
+            HarnessCall::CertificateAuthority => {
+                let url = self.url("/certificate-authority");
+                let pem = Self::answer(&url, self.agent.get(&url).call())?;
+                Ok(HarnessAnswer::CertificateAuthority(pem))
+            }
+            HarnessCall::TimeStep(step) => {
+                self.put_json(ROUTES.time_step, &serde_json::json!({ "step": step }))?;
+                Ok(HarnessAnswer::Applied)
+            }
+            HarnessCall::LimitedProxyHold(held) => {
+                self.put_json("/limited-proxy-hold", &serde_json::json!({ "held": held }))?;
+                Ok(HarnessAnswer::Applied)
+            }
+            HarnessCall::PlantCanary(kind) => {
+                let canary = self.post_json("/canaries", &serde_json::json!({ "kind": kind }))?;
+                Ok(HarnessAnswer::Canary(canary))
+            }
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ProvingGroundError> {
+        let url = self.url(path);
+        let body = Self::answer(&url, self.agent.get(&url).call())?;
+        Self::parse_json(&url, &body)
+    }
+
+    fn put_json<B: Serialize>(&self, path: &str, body: &B) -> Result<(), ProvingGroundError> {
+        let url = self.url(path);
+        Self::answer(&url, self.agent.put(&url).send_json(body)).map(drop)
+    }
+
+    fn post_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ProvingGroundError> {
+        let url = self.url(path);
+        let response = Self::answer(&url, self.agent.post(&url).send_json(body))?;
+        Self::parse_json(&url, &response)
+    }
+
+    fn parse_json<T: DeserializeOwned>(url: &str, body: &str) -> Result<T, ProvingGroundError> {
+        serde_json::from_str(body).map_err(|source| ProvingGroundError::Unreadable {
+            url: url.to_owned(),
+            source,
+        })
     }
 
     fn answer(
         url: &str,
         response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<String, ProvingGroundError> {
-        let mut response = response.map_err(|source| ProvingGroundError::Unreachable {
-            url: url.to_owned(),
-            source: Box::new(source),
-        })?;
+        let mut response = response.map_err(|source| unreachable(url, source))?;
         let status = response.status().as_u16();
         if status != 200 {
             return Err(ProvingGroundError::Status {
@@ -325,35 +353,16 @@ impl ProvingGround {
         response
             .body_mut()
             .read_to_string()
-            .map_err(|source| ProvingGroundError::Unreachable {
-                url: url.to_owned(),
-                source: Box::new(source),
-            })
+            .map_err(|source| unreachable(url, source))
     }
 }
 
-/// The vendors whose verdict an online copy's oracle judged by in
-/// `answers` was inconclusive, each as `<vendor> (<reason>)`: the vendor
-/// could not say, being unreachable or out of quota, so the case neither
-/// passes nor fails (ADR 0064). An answer that carries no verdict, or a
-/// verdict that passed or failed, names none.
-pub(crate) fn inconclusive_vendors(answers: &[OracleAnswer]) -> Vec<String> {
-    answers
-        .iter()
-        .filter_map(|answer| {
-            let verdict = answer.details.get("verdict")?;
-            if verdict.get("outcome")?.as_str()? != "inconclusive" {
-                return None;
-            }
-            let vendor = verdict.get("vendor")?.as_str()?;
-            Some(
-                match verdict.get("reason").and_then(|reason| reason.as_str()) {
-                    Some(reason) => format!("{vendor} ({reason})"),
-                    None => vendor.to_owned(),
-                },
-            )
-        })
-        .collect()
+/// Wraps a transport or body-read error from `ureq`.
+fn unreachable(url: &str, source: ureq::Error) -> ProvingGroundError {
+    ProvingGroundError::Unreachable {
+        url: url.to_owned(),
+        source: Box::new(source),
+    }
 }
 
 /// Why the Proving ground gave no usable answer.

@@ -1121,3 +1121,151 @@ fn a_planted_unit_per_page_moves_its_politeness_row_by_a_page_each(
         default.read(row)
     );
 }
+
+/// B1's `auto_tier` cell (issue 2513): leaves `fetch.tier` unset (`auto`),
+/// drives the browser side from an in-memory stand-in (no browser process, no
+/// socket), records engine-chosen tiers (`sample` and `compared`, zero
+/// `forced`), stays within `F2.transactions`'s limit, and sees a planted extra
+/// transaction per page.
+#[test]
+fn the_auto_tier_cell_chooses_tiers_in_memory_and_sees_a_planted_transaction() {
+    let run_crawl = |auto_tier: bool, planted: Option<&str>| {
+        let env = TestEnv::new();
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let vfs = CountingVfs::register();
+        let plant = planted.map(|row| {
+            run_state_plant(
+                row,
+                &Counted {
+                    work: &work,
+                    vfs: vfs.name(),
+                },
+            )
+        });
+        let crawled = crawl_with(
+            env.home(),
+            env.start_time(),
+            env.seed(),
+            Options {
+                metrics,
+                plant,
+                run_state_vfs: Some(vfs.name().to_owned()),
+                robots_txt: true,
+                tier_mode: if auto_tier {
+                    crate::crawl_scenario::TierMode::Auto
+                } else {
+                    crate::crawl_scenario::TierMode::ForcedHttp
+                },
+                ..Options::default()
+            },
+        );
+        let chosen = crate::crawl_scenario::tier_choices_chosen(env.home());
+        (crawled, work.read(Row::RunTransactions), chosen)
+    };
+
+    let (forced_crawled, _, (forced_sampled, forced_compared, forced_count)) =
+        run_crawl(false, None);
+    assert_eq!(forced_crawled.records.len(), PAGES.len() + 1);
+    assert_eq!(
+        (forced_sampled, forced_compared),
+        (0, 0),
+        "forced http must not record engine-chosen tiers"
+    );
+    assert!(
+        forced_count > 0,
+        "forced http must record forced tier entries"
+    );
+
+    let (crawled, transactions, (sampled, compared, forced)) = run_crawl(true, None);
+    let pages = u64::try_from(PAGES.len() + 1).unwrap();
+    assert_eq!(crawled.records.len(), PAGES.len() + 1);
+    assert_eq!(crawled.body_bytes, body_bytes());
+    assert_eq!(
+        crawled.attempts, pages,
+        "expected every page served over http (samples + learned http): attempts={}, sampled={sampled}, compared={compared}, forced={forced}, transactions={transactions}",
+        crawled.attempts
+    );
+    assert!(
+        sampled > 0 && compared > 0 && forced == 0,
+        "expected engine-chosen tiers under auto: sampled={sampled}, compared={compared}, forced={forced}"
+    );
+    assert!(
+        transactions * 1_000 <= crawled.attempts * 1_616,
+        "F2.transactions on auto_tier ({transactions} / {}) exceeded Today limit 1.616",
+        crawled.attempts,
+    );
+
+    let (_, planted_transactions, _) = run_crawl(true, Some("F2.transactions"));
+    assert!(
+        planted_transactions >= transactions + pages,
+        "planted F2.transactions ({planted_transactions}) did not exceed unplanted ({transactions}) by at least {pages}"
+    );
+}
+
+/// B1's `light_browser` cell (issues 936 and 1653): serves each page from its
+/// document on `fetch.tier: light_browser` (`fetch.light_browser: true`)
+/// through the handler that runs served waits and reads its heading from the
+/// page's one analysis, holding `F1.parses` to 1 per page and
+/// `F1.selector_compilations` to 1 across the crawl (0.077 per page).
+#[test]
+fn the_light_browser_cell_keeps_parses_and_selector_compilations_from_its_document() {
+    let run_crawl = |plant_row: Option<Row>| {
+        let env = TestEnv::new();
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let started = Arc::new(std::sync::OnceLock::new());
+        let inner = plant_row.and_then(|row| page_analysis_plant(row, &work));
+        let plant: Plant = {
+            let (work, started) = (work.clone(), Arc::clone(&started));
+            Arc::new(move |head: &str| {
+                started.get_or_init(|| work.read(Row::PageSelectorCompilations));
+                if let Some(inner) = &inner {
+                    inner(head);
+                }
+            })
+        };
+        let mut settings = Map::new();
+        settings.insert(
+            "fetch".to_owned(),
+            json!({ "tier": "light_browser", "light_browser": true }),
+        );
+        let crawled = crawl_with(
+            env.home(),
+            env.start_time(),
+            env.seed(),
+            Options {
+                metrics,
+                settings,
+                plant: Some(plant),
+                fields: Map::new(),
+                handler: Some(Handler::Waits),
+                robots_txt: true,
+                ..Options::default()
+            },
+        );
+        let compilations_from_first_page =
+            work.read(Row::PageSelectorCompilations) - started.get().copied().unwrap_or(0);
+        (
+            crawled,
+            work.read(Row::PageParses),
+            compilations_from_first_page,
+        )
+    };
+
+    let (crawled, parses, compilations) = run_crawl(None);
+    let pages = u64::try_from(PAGES.len() + 1).unwrap();
+    assert_eq!(crawled.attempts, pages);
+    assert_eq!(crawled.body_bytes, body_bytes());
+    assert_eq!(
+        parses, pages,
+        "F1.parses on light_browser must stay at 1 per page"
+    );
+    assert_eq!(
+        compilations, 1,
+        "F1.selector_compilations on light_browser ({compilations} / {pages}) must compile once for the crawl (0.077)"
+    );
+
+    let (_, _, planted_compilations) = run_crawl(Some(Row::PageSelectorCompilations));
+    assert_eq!(planted_compilations - compilations, pages);
+}

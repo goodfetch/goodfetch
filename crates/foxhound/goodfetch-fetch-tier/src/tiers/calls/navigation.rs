@@ -32,7 +32,7 @@ use goodfetch_protocol::page::{
 };
 use url::Url;
 
-use super::super::{FetchTiers, History, Opened, ServedPage};
+use super::super::{History, Opened, Served, ServedPage};
 use super::{answered, leased, page_response, refused};
 use crate::chain::{Following, Gating, HopGate, Skip, Stop, follow};
 use crate::driver::{Fetched, Hop, fetch};
@@ -81,7 +81,7 @@ fn resolve_step(page: &ServedPage, step: Step) -> Option<(String, History)> {
 }
 
 pub(super) async fn navigate(
-    tiers: &FetchTiers,
+    tiers: &Served,
     page_id: &PageId,
     page: Arc<ServedPage>,
     step: Step,
@@ -143,7 +143,7 @@ pub(super) async fn navigate(
         .judge_document(&DocumentResponse {
             url: fetched.url.as_str(),
             status: fetched.status,
-            headers: &fetched.headers,
+            headers: fetched.headers.as_pairs(),
             body: &fetched.body,
         })
         .await
@@ -223,10 +223,9 @@ fn blank(
     let empty = Fetched {
         url: url.clone(),
         status: 200,
-        headers: vec![(
-            "content-type".to_owned(),
-            "text/html; charset=utf-8".to_owned(),
-        )],
+        headers: [("content-type", "text/html; charset=utf-8")]
+            .into_iter()
+            .collect(),
         body: Bytes::new(),
         unaccepted: None,
         certificate_exception: None,

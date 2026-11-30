@@ -75,7 +75,7 @@ fn crawl_shop(settings: &Value) -> Crawled {
                     .to_owned();
                 *answers.entry(answered).or_insert(0) += 1;
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let observations = proving_ground.observations().unwrap();

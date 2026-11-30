@@ -86,10 +86,9 @@ impl Page {
     }
 
     fn sent(self) -> Sent {
-        let mut headers = vec![
-            ("content-type".to_owned(), self.content_type.to_owned()),
-            ("content-length".to_owned(), self.body.len().to_string()),
-        ];
+        let mut headers = goodfetch_fetch_tier::Headers::with_capacity(self.headers.len() + 2);
+        headers.push("content-type", self.content_type);
+        headers.push("content-length", self.body.len().to_string());
         headers.extend(self.headers);
         Sent {
             status: self.status,

@@ -181,3 +181,76 @@ fn a_guarded_lists_api_answers_only_the_pinned_browser() {
         ((403, false), (403, false), 6)
     );
 }
+
+/// `/cross-host-refused` serves a page whose inline script fetches the
+/// Proving ground's watched target on loopback (a refused cross-host
+/// address) and writes the fetch outcome into `p.fetch-result` (#1776).
+#[test]
+fn the_cross_host_refused_page_fetches_the_watched_target() {
+    let proving_ground = ProvingGround::start(SEED);
+    let target = proving_ground.target();
+    let answer = proving_ground.get(&proving_ground.url("tiers.test", "/cross-host-refused"));
+
+    assert_eq!(
+        (
+            answer.status,
+            answer.body.contains("<h1>cross-host-refused</h1>"),
+            answer
+                .body
+                .contains(&format!("data-target=\"http://{target}/cross-host\"")),
+            answer.body.contains("fetch("),
+        ),
+        (200, true, true, true)
+    );
+}
+
+/// `/url-identity/...` and `/api/url-identity/...` are served on `tiers.test`,
+/// on the IDNA host `xn--bcher-kva.tiers.test`, and on literal loopback IPv4
+/// (which is observed while control routes such as `/tasks` stay unobserved).
+#[test]
+fn url_identity_routes_serve_named_idna_and_loopback_hosts_and_observe_them() {
+    let proving_ground = ProvingGround::start(SEED);
+    let idna = proving_ground
+        .get(&proving_ground.url("xn--bcher-kva.tiers.test", "/url-identity/a%2Fb?q=x%20y"));
+    let loopback = proving_ground.get(&format!(
+        "http://{}/url-identity/ipv4?p=1+2",
+        proving_ground.address()
+    ));
+    let api = proving_ground
+        .get(&proving_ground.url("tiers.test", "/api/url-identity/list/1?q=caf%C3%A9&page=1"));
+    let _tasks = proving_ground.tasks();
+    let observations = proving_ground.observations();
+    let observed: Vec<(&str, &str)> = observations["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["host"].as_str().unwrap(),
+                entry["target"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let api_json: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+
+    assert_eq!(
+        (
+            idna.status,
+            loopback.status,
+            api.status,
+            api_json["next"].as_u64(),
+            observed,
+        ),
+        (
+            200,
+            200,
+            200,
+            Some(2),
+            vec![
+                ("xn--bcher-kva.tiers.test", "/url-identity/a%2Fb?q=x%20y"),
+                ("127.0.0.1", "/url-identity/ipv4?p=1+2"),
+                ("tiers.test", "/api/url-identity/list/1?q=caf%C3%A9&page=1"),
+            ],
+        )
+    );
+}

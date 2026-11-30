@@ -442,6 +442,18 @@ fn dispatch_paused(context: &Arc<PageContext>, paused: PausedRequest, answering:
     });
 }
 
+/// Outcome of Step 6 ([`PageContext::admit_gate`]) needed when sending the
+/// request on.
+enum GateAdmitted {
+    /// Normal navigation or non-carried request.
+    None,
+    /// First main-frame request of a crawl request's own fetch, whose
+    /// `NavigationGate::admit` already settled the lead send (#1621).
+    OwnDocument,
+    /// Service worker request carrying a page's navigation.
+    Carried(Arc<PageState>),
+}
+
 /// A paused request as it goes: as the page sent it, with the overrides of
 /// the routes it passed.
 struct Held {
@@ -874,39 +886,45 @@ impl PageContext {
                     () = self.run.identity().owner().cancelled() => None,
                 };
                 lock(&self.responses).remove(&id);
-                match paused {
-                    Some(paused) => {
-                        // The gate judges a main-frame document before the
-                        // route gets it.
-                        let status = paused.status();
-                        // A document the gate judges is read whole, as the
-                        // gate reads it, and goes on as it came; one whose
-                        // gate reads no body is read as the route reads it.
-                        let judged = held.navigation
-                            && self
-                                .driver
-                                .value()
-                                .gate()
-                                .is_some_and(|gate| gate.reads_document_body())
-                            && !cdp_response::redirects(status);
-                        let read = if judged {
-                            Some(self.read_paused_body(paused.id()).await)
-                        } else {
-                            None
-                        };
-                        let judged_slice = read.as_ref().map(ReadBody::as_slice);
-                        if held.navigation
-                            && let DocumentJudgment::Refused(refused) = self
-                                .refused_document(&paused, status, None, judged_slice)
-                                .await
-                        {
-                            return (Err(refused), Some(Routed::Ended));
-                        }
-                        let (reply, taken) = self.fetched(&paused, read).await;
-                        *stage = Stage::Fetched(taken);
-                        (reply, None)
+                if let Some(paused) = paused {
+                    let carried = lock(&self.carried)
+                        .remove(paused.id())
+                        .and_then(|page| page.upgrade());
+                    self.record_answered(&paused, held.navigation, carried.as_deref())
+                        .await;
+                    // The gate judges a main-frame document before the
+                    // route gets it.
+                    let status = paused.status();
+                    // A document the gate judges is read whole, as the
+                    // gate reads it, and goes on as it came; one whose
+                    // gate reads no body is read as the route reads it.
+                    let judged = held.navigation
+                        && self
+                            .driver
+                            .value()
+                            .gate()
+                            .is_some_and(|gate| gate.reads_document_body())
+                        && !cdp_response::redirects(status);
+                    let read = if judged {
+                        Some(self.read_paused_body(paused.id()).await)
+                    } else {
+                        None
+                    };
+                    let judged_slice = read.as_ref().map(ReadBody::as_slice);
+                    if held.navigation
+                        && let DocumentJudgment::Refused(refused) = self
+                            .refused_document(&paused, status, None, judged_slice)
+                            .await
+                    {
+                        return (Err(refused), Some(Routed::Ended));
                     }
-                    None => (Err(gone(held.url())), Some(Routed::Ended)),
+                    let (reply, taken) = self.fetched(&paused, read).await;
+                    *stage = Stage::Fetched(taken);
+                    (reply, None)
+                } else {
+                    lock(&self.sent_at).remove(&id);
+                    lock(&self.carried).remove(&id);
+                    (Err(gone(held.url())), Some(Routed::Ended))
                 }
             }
             (Answer::Fulfill(fulfillment), _) => {
@@ -1266,7 +1284,7 @@ impl PageContext {
         {
             command.intercept_response = true;
         }
-        self.sent_on(held, command, fetch, gated.as_deref()).await
+        self.sent_on(held, command, fetch, &gated).await
     }
 
     /// Runs post-egress guards on a request cleared to continue: step 3's
@@ -1491,32 +1509,40 @@ impl PageContext {
     }
 
     /// Runs Step 6 (the page's or carried service worker's navigation gate)
-    /// for `held`, returning the carried page when a service worker's response
-    /// must also be intercepted.
+    /// for `held`, returning whether `OwnDocument` already settled the send
+    /// or a carried service worker page's response must also be intercepted.
     async fn admit_gate(
         &self,
         held: &Held,
         command: &mut ContinueRequest,
-    ) -> Result<Option<Arc<PageState>>, CallError> {
+    ) -> Result<GateAdmitted, CallError> {
         let admitted = if held.navigation {
             self.admit(held)
                 .await
-                .map(|()| None)
+                .map(|own_document| {
+                    if own_document {
+                        GateAdmitted::OwnDocument
+                    } else {
+                        GateAdmitted::None
+                    }
+                })
                 .map_err(|refusal| (refusal, None))
         } else {
-            self.admit_for_worker(held).await
+            self.admit_for_worker(held)
+                .await
+                .map(|carried| carried.map_or(GateAdmitted::None, GateAdmitted::Carried))
         };
         match admitted {
             Err((refusal, carried)) => {
                 Err(self.gate_refused(held, &refusal, carried.as_deref()).await)
             }
             // The document it brings back is judged when it arrives.
-            Ok(Some(carried)) => {
+            Ok(GateAdmitted::Carried(carried)) => {
                 lock(&self.carried).insert(held.paused.id().clone(), Arc::downgrade(&carried));
                 command.intercept_response = true;
-                Ok(Some(carried))
+                Ok(GateAdmitted::Carried(carried))
             }
-            Ok(None) => Ok(None),
+            Ok(other) => Ok(other),
         }
     }
 
@@ -1551,7 +1577,10 @@ impl PageContext {
         let existing_net = sent.get(id).and_then(|(net, _)| net.clone());
         if !sent.contains_key(id)
             && sent.len() >= 64
-            && let Some(oldest) = sent.keys().next().cloned()
+            && let Some(oldest) = sent
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(key, _)| key.clone())
         {
             sent.remove(&oldest);
         }
@@ -1564,12 +1593,39 @@ impl PageContext {
         );
     }
 
+    /// Removes `paused`'s send instant and, when the site answered, reports
+    /// send-to-response latency through the navigation gate (#1621).
+    async fn record_answered(
+        &self,
+        paused: &PausedRequest,
+        document: bool,
+        carried: Option<&PageState>,
+    ) {
+        let sent_at = lock(&self.sent_at).remove(paused.id()).map(|(_, at)| at);
+        if paused.responded()
+            && let Some(sent) = sent_at
+        {
+            let latency = self.run.identity().clock().now().duration_since(sent);
+            if document {
+                self.driver.answered(paused.url(), latency).await;
+            } else if let Some(carried) = carried {
+                carried
+                    .navigating
+                    .as_ref()
+                    .map_or(&self.driver, |navigating| &navigating.driver)
+                    .answered(paused.url(), latency)
+                    .await;
+            }
+        }
+    }
+
     /// Sends `held` on with `command`, a main-frame navigation's URL
     /// becoming the page's document, then tells the gate that admitted it
     /// that the browser took the command, so a delay counts from its send
     /// (ADR 0086): the page's own for a hop of its main frame's
-    /// navigation, the page's whose navigation it carries, `carried`, for a
-    /// service worker's.
+    /// navigation (unless `OwnDocument` admission already settled the lead
+    /// send), or the page's whose navigation it carries for a service
+    /// worker's.
     ///
     /// # Errors
     ///
@@ -1579,7 +1635,7 @@ impl PageContext {
         held: &Held,
         command: ContinueRequest,
         fetch: bool,
-        carried: Option<&PageState>,
+        gated: &GateAdmitted,
     ) -> Result<(), CallError> {
         if held.navigation {
             *lock(&self.document) = Arc::from(held.url());
@@ -1587,6 +1643,10 @@ impl PageContext {
                 .prepare_page_scriptlets(&self.cdp, held.url())
                 .await;
         }
+        let carried = match gated {
+            GateAdmitted::Carried(page) => Some(page.as_ref()),
+            GateAdmitted::None | GateAdmitted::OwnDocument => None,
+        };
         let track_latency = if held.navigation {
             self.driver.value().gate().is_some()
         } else {
@@ -1614,7 +1674,9 @@ impl PageContext {
             return Ok(());
         }
         if held.navigation {
-            self.driver.sent(held.url()).await;
+            if !matches!(gated, GateAdmitted::OwnDocument) {
+                self.driver.sent(held.url()).await;
+            }
         } else if let Some(carried) = carried {
             carried
                 .navigating
@@ -1728,10 +1790,10 @@ impl PageContext {
 
     /// Admits `held`, a hop of the main frame's navigation: by the page's
     /// navigation gate, then by its Session's proxy's limits.
-    async fn admit(&self, held: &Held) -> Result<(), Refusal> {
-        self.admit_by_gate(held).await?;
+    async fn admit(&self, held: &Held) -> Result<bool, Refusal> {
+        let own_document = self.admit_by_gate(held).await?;
         self.admit_through_proxy(held).await;
-        Ok(())
+        Ok(own_document)
     }
 
     /// Takes a Permit of the Session's proxy's limits for `held`, a hop of
@@ -1861,9 +1923,9 @@ impl PageContext {
     /// refresh stub ended it. The wait counts against no deadline of the
     /// page, and its lease check holds the lease through it. A page with no
     /// gate admits it at once.
-    async fn admit_by_gate(&self, held: &Held) -> Result<(), Refusal> {
+    async fn admit_by_gate(&self, held: &Held) -> Result<bool, Refusal> {
         if self.driver.value().gate().is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let network_id = held.paused.network_id().cloned();
         let before = lock(&self.permit).take();
@@ -1887,10 +1949,11 @@ impl PageContext {
                 NavigationKind::Document
             },
         };
+        let own_document = navigation.kind == NavigationKind::OwnDocument;
         if let Some(permit) = self.driver.admit(&navigation).await? {
             *lock(&self.permit) = Some((network_id, permit));
         }
-        Ok(())
+        Ok(own_document)
     }
 
     /// Asks the navigation gate to admit `held`, a service worker's request,
@@ -2048,23 +2111,9 @@ impl PageContext {
             .remove(paused.id())
             .and_then(|page| page.upgrade());
         let storing = lock(&self.storing).remove(paused.id());
-        let sent_at = lock(&self.sent_at).remove(paused.id()).map(|(_, at)| at);
         let status = paused.status();
-        if paused.responded()
-            && let Some(sent) = sent_at
-        {
-            let latency = self.run.identity().clock().now().duration_since(sent);
-            if document {
-                self.driver.answered(paused.url(), latency).await;
-            } else if let Some(carried) = carried.as_deref() {
-                carried
-                    .navigating
-                    .as_ref()
-                    .map_or(&self.driver, |navigating| &navigating.driver)
-                    .answered(paused.url(), latency)
-                    .await;
-            }
-        }
+        self.record_answered(paused, document, carried.as_deref())
+            .await;
         if document {
             self.proxy_answered(paused, status).await;
         }

@@ -1,16 +1,18 @@
-//! Pacing cases (spec #582's Testing Decisions; the protocol against the
-//! Proving ground): crawls under `fetch.tier: http` on Foxhound's
-//! executable against the `pacing` family's host, whose latency rises with
-//! the Proving ground's time step, judged on when the host received each
-//! page. The adaptive delay lengthens a domain's delay as its responses
-//! slow, never below `politeness.domain.delay` and never past
-//! `politeness.backoff.max`; and `politeness.domain.rate` holds two runs
-//! sharing the domain key, each in an engine of its own under one
-//! Goodfetch home, to the rate together. A Run whose Politeness is its own
-//! (`politeness.sharing: run`), held in memory, keeps the same delay and
-//! rate (#2171). Eight handlers and eight HTTP
-//! fetches run at once, and eight requests may be in flight on the domain,
-//! so only the pacing under test spaces the pages, not their answers.
+//! Pacing cases (spec #582's Testing Decisions and #1621; the protocol
+//! against the Proving ground): crawls under `fetch.tier: http` and
+//! `fetch.tier: browser` on Foxhound's executable against the `pacing`
+//! family's host, whose latency rises with the Proving ground's time step,
+//! and against the `statuses` family's host (`statuses.test`) for multi-hop
+//! redirect chains, judged on when the host received each request. The
+//! adaptive delay lengthens a domain's delay as its responses slow, never
+//! below `politeness.domain.delay` and never past `politeness.backoff.max`;
+//! and `politeness.domain.rate` holds two runs sharing the domain key, each
+//! in an engine of its own under one Goodfetch home, and redirect hops on
+//! HTTP and browser tiers alike, to the rate together. A Run whose
+//! Politeness is its own (`politeness.sharing: run`), held in memory, keeps
+//! the same delay and rate (#2171). Eight handlers and eight fetches/pages
+//! run at once, and eight requests may be in flight on the domain, so only
+//! the pacing under test spaces the pages, not their answers.
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"

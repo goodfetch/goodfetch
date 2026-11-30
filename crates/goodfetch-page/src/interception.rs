@@ -908,7 +908,7 @@ impl PageState {
 
     /// Returns `true` once for the first main-frame request matching `own.url`
     /// of a crawl request's own document fetch (#1621).
-    pub(super) fn take_own_lead(&self, url: &str) -> bool {
+    fn take_own_lead(&self, url: &str) -> bool {
         let mut own = lock(&self.own);
         let Some(own) = own.as_mut() else {
             return false;
@@ -929,11 +929,7 @@ impl PageState {
 
     /// Sets the crawl request's own document fetch state for this page's main
     /// frame (issue 2471).
-    pub(super) fn set_own(
-        &self,
-        own: OwnFetch<'_>,
-        secret_headers: Option<HeaderPlaceholders>,
-    ) -> bool {
+    fn set_own(&self, own: OwnFetch<'_>, secret_headers: Option<HeaderPlaceholders>) -> bool {
         let Ok(mut url) = url::Url::parse(own.url) else {
             return false;
         };

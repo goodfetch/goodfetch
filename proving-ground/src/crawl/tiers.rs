@@ -1,6 +1,7 @@
-//! The `tiers` family on `tiers.test` (ADRs 0020 and 0093; CO-15; no
-//! task): one host whose pages need a browser on some paths and not on
-//! others, so a crawl learns a tier per Label and per path segment.
+//! The `tiers` family on `tiers.test` and its IDNA twin
+//! `xn--bcher-kva.tiers.test` (`bücher.tiers.test`, ADR 0120) (ADRs 0020 and
+//! 0093; CO-15; no task): one host whose pages need a browser on some paths
+//! and not on others, so a crawl learns a tier per Label and per path segment.
 //!
 //! - `/products/<n>`: a static listing, its products in its own markup as
 //!   `li.product`, the same on every tier.
@@ -55,6 +56,12 @@
 //!   engine's `network.max_json_depth`: a plan learned on the first lists
 //!   meets it when it replays a later one (ADR 0067).
 //!
+//! - `/url-identity/...`, `/url-identity/list/...`, and `/api/url-identity/...`:
+//!   static pages, list shells, and a paginated JSON API for URL identity
+//!   conformance (ADR 0120; story:6-211), served on `tiers.test`,
+//!   `xn--bcher-kva.tiers.test`, and literal loopback IPv4 addresses so every
+//!   fetch tier's wire request target and `Host` header can be observed.
+//!
 //! `n` runs from 1 to 99, written without leading zeros; each listing holds
 //! three entries named from the seed and `n`. A query `hold=<ms>`, from 1
 //! to [`MAX_HOLD_MS`], holds the answer that long and names the hold in
@@ -70,6 +77,7 @@ use hyper::StatusCode;
 use super::rungs::of_the_pinned_browser;
 use super::{Held, Page, Visit, canonical_number, document, name};
 use crate::generator;
+use crate::observation::{URL_IDENTITY_API_PREFIX, URL_IDENTITY_PREFIX};
 use crate::sync::Mutex;
 
 pub(super) const HOST: &str = "tiers.test";
@@ -78,12 +86,8 @@ pub(super) const HOST: &str = "tiers.test";
 pub(super) const IDN_HOST: &str = "xn--bcher-kva.tiers.test";
 pub(super) const FAMILY: &str = "tiers";
 
-/// Path prefix for static and list pages of the URL identity conformance cases.
-const URL_IDENTITY_PREFIX: &str = "/url-identity/";
 /// Path prefix for list shells whose script calls the URL identity JSON API.
 const URL_IDENTITY_LIST_PREFIX: &str = "/url-identity/list/";
-/// Path prefix for the URL identity JSON API.
-const URL_IDENTITY_API_PREFIX: &str = "/api/url-identity/";
 
 /// The generator place of the family's values.
 const FAMILY_PLACE: u64 = 40;
@@ -411,7 +415,8 @@ for (let page = 1; page !== null; ) {
 const URL_IDENTITY_LIST_PAGES: u64 = 2;
 
 /// Answers a `/url-identity/...` or `/api/url-identity/...` request on any
-/// host (including literal loopback IPv4 via `Site::control`).
+/// host (including literal loopback IPv4, routed by `Site::route` before
+/// `Site::control`).
 pub(super) fn url_identity_page(seed: u64, request: &super::Request<'_>) -> Option<Page> {
     let path = request.path;
     if path.starts_with(URL_IDENTITY_API_PREFIX) {

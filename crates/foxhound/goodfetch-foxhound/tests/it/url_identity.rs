@@ -6,10 +6,6 @@
 //! `browser`, `light_browser`, and `discovered_api` where it replays a call)
 //! requests that exact admitted URL unchanged.
 #![expect(
-    clippy::disallowed_methods,
-    reason = "the test's own forward proxy and body reads run outside the engine, on no async worker (ADR 0060)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "the test's own local port-80 forward proxy binds a loopback listener outside the engine (ADR 0060)"
 )]
@@ -24,7 +20,6 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use goodfetch_test_client::Attached;
 #[cfg(not(windows))]
@@ -117,7 +112,8 @@ fn received_under(proving_ground: &ProvingGround, prefix: &str) -> Vec<(String, 
         .map(|request| {
             let host_header = request
                 .header("host")
-                .map_or_else(|| request.host.clone(), str::to_owned);
+                .expect("HTTP/1.1 request carries a Host header")
+                .to_owned();
             (host_header, request.target.clone())
         })
         .collect()
@@ -135,29 +131,26 @@ struct Port80Proxy {
 }
 
 impl Port80Proxy {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test's local port-80 forward proxy runs on dedicated OS threads outside any async worker (ADR 0060)"
+    )]
     fn start(upstream: SocketAddr) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let targets = Arc::new(Mutex::new(Vec::new()));
         let stop_loop = Arc::clone(&stop);
         let targets_loop = Arc::clone(&targets);
         let thread = thread::spawn(move || {
-            while !stop_loop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let targets = Arc::clone(&targets_loop);
-                        thread::spawn(move || {
-                            let _ = relay_one(stream, upstream, &targets);
-                        });
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
+            while let Ok((stream, _)) = listener.accept() {
+                if stop_loop.load(Ordering::Acquire) {
+                    break;
                 }
+                let targets = Arc::clone(&targets_loop);
+                thread::spawn(move || {
+                    let _ = relay_one(stream, upstream, &targets);
+                });
             }
         });
         Self {
@@ -179,7 +172,7 @@ impl Port80Proxy {
 
 impl Drop for Port80Proxy {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.address);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -471,6 +464,7 @@ fn explicit_default_port_is_dropped_on_the_wire(#[case] tier: Tier) {
     );
     let received = received_under(&proving_ground, "/url-identity/");
     let proxy_targets = proxy.targets();
+    let recorded_tiers = tiers(&env, &run_id);
     assert!(attached.finished());
 
     assert_eq!(
@@ -481,6 +475,10 @@ fn explicit_default_port_is_dropped_on_the_wire(#[case] tier: Tier) {
             enqueue_answer,
             received,
             proxy_targets,
+            recorded_tiers
+                .iter()
+                .all(|entry| entry[1] == json!(tier.as_str())),
+            recorded_tiers.len(),
         ),
         (
             &json!("finished"),
@@ -499,8 +497,10 @@ fn explicit_default_port_is_dropped_on_the_wire(#[case] tier: Tier) {
                 ),
             ],
             vec![seed_admitted.to_owned(), enqueue_admitted.to_owned()],
+            true,
+            2,
         ),
-        "{report}"
+        "{report}\n{recorded_tiers:?}"
     );
 }
 
@@ -655,10 +655,18 @@ fn origin_api_case(
     }
 }
 
-fn discovered_api_case(kind: &str, port: u16) -> DiscoveredApiCase {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscoveredApiKind {
+    PercentAndDots,
+    Idna,
+    Ipv4,
+    DefaultPort,
+}
+
+fn discovered_api_case(kind: DiscoveredApiKind, port: u16) -> DiscoveredApiCase {
     match kind {
-        "percent_and_dots" => percent_and_dots_api_case(port),
-        "idna" => origin_api_case(
+        DiscoveredApiKind::PercentAndDots => percent_and_dots_api_case(port),
+        DiscoveredApiKind::Idna => origin_api_case(
             "url-identity-api-idna",
             false,
             [
@@ -668,7 +676,7 @@ fn discovered_api_case(kind: &str, port: u16) -> DiscoveredApiCase {
             ],
             &format!("xn--bcher-kva.tiers.test:{port}"),
         ),
-        "ipv4" => origin_api_case(
+        DiscoveredApiKind::Ipv4 => origin_api_case(
             "url-identity-api-ipv4",
             false,
             [
@@ -678,13 +686,12 @@ fn discovered_api_case(kind: &str, port: u16) -> DiscoveredApiCase {
             ],
             &format!("127.0.0.1:{port}"),
         ),
-        "default_port" => origin_api_case(
+        DiscoveredApiKind::DefaultPort => origin_api_case(
             "url-identity-api-default-port",
             true,
             ["tiers.test:80", "tiers.test:80", "tiers.test:80"],
             "tiers.test",
         ),
-        other => panic!("unknown discovered_api case: {other}"),
     }
 }
 
@@ -694,11 +701,11 @@ fn discovered_api_case(kind: &str, port: u16) -> DiscoveredApiCase {
 ///
 /// Covers: story:6-211, operation:run.seeds, operation:crawl.start, operation:crawl_request.enqueue
 #[rstest]
-#[case::percent_encoding_and_dot_segments("percent_and_dots")]
-#[case::idna_host("idna")]
-#[case::ipv4_forms("ipv4")]
-#[case::explicit_default_port("default_port")]
-fn discovered_api_replays_at_the_admitted_url_unchanged(#[case] kind: &str) {
+#[case::percent_encoding_and_dot_segments(DiscoveredApiKind::PercentAndDots)]
+#[case::idna_host(DiscoveredApiKind::Idna)]
+#[case::ipv4_forms(DiscoveredApiKind::Ipv4)]
+#[case::explicit_default_port(DiscoveredApiKind::DefaultPort)]
+fn discovered_api_replays_at_the_admitted_url_unchanged(#[case] kind: DiscoveredApiKind) {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let case = discovered_api_case(kind, proving_ground.address().port());
@@ -756,6 +763,7 @@ fn discovered_api_replays_at_the_admitted_url_unchanged(#[case] kind: &str) {
         .into_iter()
         .map(|entry| (entry[1].clone(), entry[2].clone()))
         .collect();
+    let proxy_targets = proxy.as_ref().map(Port80Proxy::targets);
     assert!(attached.finished());
 
     let expected_docs: BTreeSet<(String, String)> = [
@@ -775,6 +783,29 @@ fn discovered_api_replays_at_the_admitted_url_unchanged(#[case] kind: &str) {
         .iter()
         .filter(|expected| !received_api.contains(expected))
         .collect();
+    if let Some(proxy_targets) = &proxy_targets {
+        let leaked_default_port: Vec<&String> = proxy_targets
+            .iter()
+            .filter(|target| {
+                (target.contains("/url-identity/") || target.contains("/api/url-identity/"))
+                    && target.contains(":80")
+            })
+            .collect();
+        let expected_proxy_targets: Vec<&String> = case
+            .expected_admitted_seeds
+            .iter()
+            .chain(std::iter::once(&case.expected_admitted_enqueue))
+            .chain(expected_replayed_urls.iter())
+            .collect();
+        let missing_proxy_targets: Vec<&&String> = expected_proxy_targets
+            .iter()
+            .filter(|expected| !proxy_targets.contains(*expected))
+            .collect();
+        assert!(
+            leaked_default_port.is_empty() && missing_proxy_targets.is_empty(),
+            "proxy_targets={proxy_targets:?}\nleaked_default_port={leaked_default_port:?}\nmissing_proxy_targets={missing_proxy_targets:?}"
+        );
+    }
     assert_eq!(
         (
             &report["result"]["lifecycle"],
@@ -812,25 +843,23 @@ mod linux {
     use std::collections::BTreeSet;
     use std::io;
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
-    use std::time::Duration;
 
     use goodfetch_test_support::{
-        BROWSERS_PATH_VARIABLE, ProvingGround, TestEnv, browser_cache_with_lightpanda,
+        BROWSERS_PATH_VARIABLE, ProvingGround, TOOLS_VARIABLE, TestEnv, Variables, allowed_unshare,
+        browser_cache_with_lightpanda,
     };
     use serde_json::{Value, json};
 
     use super::{SEED, received_under, tier_settings};
-    use crate::fetch_tiers::engine_on;
+    use crate::fetch_tiers::{engine_on, tiers};
     use crate::frontier::{Inside, added, crawl_declaring};
 
     const CHILD: &str =
         "url_identity::linux::in_the_namespace_light_browser_drops_explicit_default_port";
-    const TEST_UNSHARE: &str = "/usr/local/libexec/goodfetch-test-tools/unshare";
 
     /// Raw TCP forwarder on `127.0.0.1:80` inside the user+network namespace,
     /// piping bytes verbatim to `upstream` (the Proving ground) so `light_browser`
@@ -841,42 +870,39 @@ mod linux {
     }
 
     impl RawPort80Relay {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test's local port-80 TCP relay runs on dedicated OS threads outside any async worker (ADR 0060)"
+        )]
         fn start(upstream: SocketAddr) -> Self {
             let listener = TcpListener::bind("127.0.0.1:80").unwrap();
-            listener.set_nonblocking(true).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_loop = Arc::clone(&stop);
             let thread = thread::spawn(move || {
-                while !stop_loop.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((client, _)) => {
-                            let _ = client.set_nonblocking(false);
-                            thread::spawn(move || {
-                                let Ok(server) = TcpStream::connect(upstream) else {
-                                    return;
-                                };
-                                let Ok(mut client_read) = client.try_clone() else {
-                                    return;
-                                };
-                                let Ok(mut server_write) = server.try_clone() else {
-                                    return;
-                                };
-                                let up = thread::spawn(move || {
-                                    let _ = io::copy(&mut client_read, &mut server_write);
-                                    let _ = server_write.shutdown(std::net::Shutdown::Write);
-                                });
-                                let mut server_read = server;
-                                let mut client_write = client;
-                                let _ = io::copy(&mut server_read, &mut client_write);
-                                let _ = client_write.shutdown(std::net::Shutdown::Write);
-                                let _ = up.join();
-                            });
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => break,
+                while let Ok((client, _)) = listener.accept() {
+                    if stop_loop.load(Ordering::Acquire) {
+                        break;
                     }
+                    thread::spawn(move || {
+                        let Ok(server) = TcpStream::connect(upstream) else {
+                            return;
+                        };
+                        let Ok(mut client_read) = client.try_clone() else {
+                            return;
+                        };
+                        let Ok(mut server_write) = server.try_clone() else {
+                            return;
+                        };
+                        let up = thread::spawn(move || {
+                            let _ = io::copy(&mut client_read, &mut server_write);
+                            let _ = server_write.shutdown(std::net::Shutdown::Write);
+                        });
+                        let mut server_read = server;
+                        let mut client_write = client;
+                        let _ = io::copy(&mut server_read, &mut client_write);
+                        let _ = client_write.shutdown(std::net::Shutdown::Write);
+                        let _ = up.join();
+                    });
                 }
             });
             Self {
@@ -888,7 +914,7 @@ mod linux {
 
     impl Drop for RawPort80Relay {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
+            self.stop.store(true, Ordering::Release);
             let _ = TcpStream::connect("127.0.0.1:80");
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
@@ -907,13 +933,12 @@ mod linux {
         let env = TestEnv::new();
         let cache = browser_cache_with_lightpanda(&env)
             .expect("Chrome for Testing and Lightpanda are installed");
-        let unshare = if Path::new(TEST_UNSHARE).exists() {
-            TEST_UNSHARE
-        } else {
-            "unshare"
-        };
+        let unshare = allowed_unshare(&env);
         let exe = std::env::current_exe().unwrap();
-        let output = Command::new(unshare)
+        let mut command = env.process_command(unshare);
+        command
+            .env("PATH", "/usr/sbin:/sbin:/usr/bin:/bin")
+            .env(BROWSERS_PATH_VARIABLE, &cache)
             .args([
                 "-r",
                 "-n",
@@ -924,19 +949,24 @@ mod linux {
                 "--",
             ])
             .arg(&exe)
-            .args(["--exact", "--ignored", "--nocapture", CHILD])
-            .env(BROWSERS_PATH_VARIABLE, &cache)
-            .output()
-            .unwrap();
+            .args(["--exact", "--ignored", "--nocapture", CHILD]);
+        if let Some(tools) = Variables::from_process().get(TOOLS_VARIABLE) {
+            command.env(TOOLS_VARIABLE, tools);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            output.status.success(),
-            "child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.success() && !stdout.contains("running 0 tests"),
+            "child failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
             output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
         );
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the child test reads the browser cache path passed by its parent process"
+    )]
     #[ignore = "run as a child by url_identity::linux::light_browser_drops_explicit_default_port_on_the_wire"]
     #[test]
     fn in_the_namespace_light_browser_drops_explicit_default_port() {
@@ -981,6 +1011,7 @@ mod linux {
             received_under(&proving_ground, "/url-identity/")
                 .into_iter()
                 .collect();
+        let recorded_tiers = tiers(&env, run_id);
         assert!(attached.finished());
 
         assert_eq!(
@@ -990,6 +1021,10 @@ mod linux {
                 &seed_answers["result"]["seeds"],
                 enqueue_answer,
                 received,
+                recorded_tiers
+                    .iter()
+                    .all(|entry| entry[1] == json!("light_browser")),
+                recorded_tiers.len(),
             ),
             (
                 &json!("finished"),
@@ -1007,8 +1042,10 @@ mod linux {
                             .to_owned(),
                     ),
                 ]),
+                true,
+                2,
             ),
-            "{report}"
+            "{report}\n{recorded_tiers:?}"
         );
     }
 }

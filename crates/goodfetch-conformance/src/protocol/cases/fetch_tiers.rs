@@ -299,7 +299,7 @@ fn http_tier(connection: &mut Connection, site: &Site, checks: &mut Checks) -> R
         "`page.formats` reads the page's decoded document",
         formats["result"]["url"] == json!(url) && markdown.contains(TEXT),
     );
-    connection.reply(&handle["id"], &json!({ "records": [] }))?;
+    connection.reply(&handle["id"], &json!({}))?;
     let finish = connection.request(RUN_FINISH.name, &json!({ "run_id": run_id }))?;
     let finished = connection.answer(finish)?.message;
     checks.check(

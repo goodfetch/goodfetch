@@ -361,7 +361,7 @@ fn admitted_url_reaches_the_site_unchanged_on_each_tier(#[case] tier: Tier) {
                     enqueued_answers.push(inside.enqueue(handle, &case.input, "page", None));
                 }
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let seed_answers = attached.call(
@@ -453,7 +453,7 @@ fn explicit_default_port_is_dropped_on_the_wire(#[case] tier: Tier) {
                 did_enqueue = true;
                 enqueue_answer = inside.enqueue(handle, enqueue_input, "page", None);
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let seed_answers = attached.call(
@@ -745,7 +745,7 @@ fn discovered_api_replays_at_the_admitted_url_unchanged(#[case] kind: Discovered
                 did_enqueue = true;
                 enqueue_answer = inside.enqueue(handle, &case.replay_enqueue_input, "list", None);
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let seed_answers = attached.call(
@@ -998,7 +998,7 @@ mod linux {
                     did_enqueue = true;
                     enqueue_answer = inside.enqueue(handle, enqueue_input, "page", None);
                 }
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             },
         );
         let seed_answers = attached.call(

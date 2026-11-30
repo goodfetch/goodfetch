@@ -132,7 +132,7 @@ fn every_session_of_a_runs_pools_leaves_from_a_proxy_of_the_runs_kind_and_provid
         ),
         &mut |_, handle| {
             sessions.push(handle["session"]["id"].as_str().unwrap().to_owned());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -206,7 +206,7 @@ fn a_crawl_at_the_default_tier_reads_its_site_files_through_the_runs_proxy() {
                 "proxy": { "provider": "list", "kind": "isp" },
             }),
         ),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert!(engine.finished());
 
@@ -323,7 +323,7 @@ fn crawl_beside_a_proxy(
         &[seed(&proving_ground)],
         &json!({ "page": { "settings": label } }),
         &through_the_open_proxy(&proving_ground, run),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert!(engine.finished());
 
@@ -445,7 +445,7 @@ fn a_hop_the_proxy_answered_or_failed_on_the_http_tier_ends_with_its_error(
         &run,
         &mut |_, handle| {
             handled.push(handle.clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let outcomes = engine.call(
@@ -494,7 +494,7 @@ fn a_sitemap_seed_added_to_a_live_run_that_sets_a_proxy_is_fetched_through_it() 
             "labels": { "page": {} },
             "settings": through_the_open_proxy(&proving_ground, &run),
         }),
-        &mut |_| Some(json!({ "result": { "records": [] } })),
+        &mut |_| Some(json!({ "result": {} })),
     );
     assert_eq!(started["result"]["run_id"], "live", "{started}");
 
@@ -502,7 +502,7 @@ fn a_sitemap_seed_added_to_a_live_run_that_sets_a_proxy_is_fetched_through_it() 
         "add",
         "run.add_seed",
         &json!({ "run_id": "live", "seed": sitemap_seed(&proving_ground) }),
-        &mut |_| Some(json!({ "result": { "records": [] } })),
+        &mut |_| Some(json!({ "result": {} })),
     );
     assert!(added.get("result").is_some(), "{added}");
     // `run.finish` ends the Run once its work, the added seed's included,
@@ -511,7 +511,7 @@ fn a_sitemap_seed_added_to_a_live_run_that_sets_a_proxy_is_fetched_through_it() 
         "finish",
         "run.finish",
         &json!({ "run_id": "live" }),
-        &mut |_| Some(json!({ "result": { "records": [] } })),
+        &mut |_| Some(json!({ "result": {} })),
     );
     assert!(finished.get("result").is_some(), "{finished}");
     assert!(engine.finished());
@@ -599,7 +599,7 @@ fn a_403_escalates_within_escalation_proxy_kinds_and_survives_resume() {
                 engine.send(&json!({
                     "jsonrpc": "2.0",
                     "id": message["id"],
-                    "result": { "records": [] },
+                    "result": {},
                 }));
             }
         }
@@ -611,7 +611,7 @@ fn a_403_escalates_within_escalation_proxy_kinds_and_survives_resume() {
     let mut resumed_engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
         command.env(PASSWORD_VARIABLE, &password);
     });
-    let mut answer = |_: &Value| Some(json!({ "result": { "records": [] } }));
+    let mut answer = |_: &Value| Some(json!({ "result": {} }));
     let resumed = resumed_engine.call(
         "resume",
         "run.resume",
@@ -714,7 +714,7 @@ fn rotation_within_a_provider_uses_fresh_sticky_exits_and_ends_blocked_when_budg
         &run_settings,
         &mut |_, _| {
             handled_limits += 1;
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(finished_limits["result"]["lifecycle"], "finished");
@@ -743,7 +743,7 @@ fn rotation_within_a_provider_uses_fresh_sticky_exits_and_ends_blocked_when_budg
         })],
         &json!({ "page": {} }),
         &run_settings,
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(finished_blocked["result"]["lifecycle"], "finished");
     let outcomes = engine.call(
@@ -814,7 +814,7 @@ fn run_trial_case(
             {
                 std::thread::sleep(Duration::from_millis(200));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(finished["result"]["lifecycle"], "finished");
@@ -1015,7 +1015,7 @@ fn stopping_causes_never_escalate_or_retry_and_report_counts_by_block_cause() {
             match handle["crawl_request"]["url"].as_str().unwrap_or_default() {
                 url if url.contains("/corpus/payment") => blocked("payment_required"),
                 url if url.contains("case=consent") => blocked("consent_required"),
-                _ => json!({ "result": { "records": [] } }),
+                _ => json!({ "result": {} }),
             }
         },
     );
@@ -1113,7 +1113,7 @@ fn escalating_twice_keeps_full_crawl_retry_max_for_the_request() {
             &quota_seeds(prefix),
             &json!({ "page": {} }),
             &s,
-            &mut |_, _| json!({ "result": { "records": [] } }),
+            &mut |_, _| json!({ "result": {} }),
         );
         assert_eq!(fin["result"]["lifecycle"], "finished");
     }
@@ -1149,7 +1149,7 @@ fn escalating_twice_keeps_full_crawl_retry_max_for_the_request() {
                     }
                 })
             } else {
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             }
         },
     );
@@ -1231,7 +1231,7 @@ fn usage_tracks_proxy_bytes_per_kind_and_money_limit_stops_escalation_with_limit
         })],
         &json!({ "page": {} }),
         &run_settings,
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(uncapped["result"]["lifecycle"], "finished");
     let usage = engine.call(
@@ -1277,7 +1277,7 @@ fn usage_tracks_proxy_bytes_per_kind_and_money_limit_stops_escalation_with_limit
         &json!({ "run_id": "money-limited" }),
         &mut |msg| {
             (msg.get("method").and_then(Value::as_str) == Some("crawl_request.handle"))
-                .then(|| json!({ "result": { "records": [] } }))
+                .then(|| json!({ "result": {} }))
         },
     );
     assert!(engine.finished());
@@ -1300,7 +1300,7 @@ fn usage_tracks_proxy_bytes_per_kind_and_money_limit_stops_escalation_with_limit
 fn mid_attempt_escalation_response(handle: &Value, esc_calls: &mut Vec<(String, String)>) -> Value {
     let url = handle["crawl_request"]["url"].as_str().unwrap_or_default();
     if !url.contains("mark=esc") {
-        return json!({ "result": { "records": [] } });
+        return json!({ "result": {} });
     }
     let tier = handle["tier"].as_str().unwrap_or_default().to_owned();
     let proxy_tier = handle["session"]["proxy_tier"]
@@ -1326,7 +1326,7 @@ fn mid_attempt_escalation_response(handle: &Value, esc_calls: &mut Vec<(String, 
             }
         }),
         // 3) Replacement Session at isp succeeds.
-        _ => json!({ "result": { "records": [] } }),
+        _ => json!({ "result": {} }),
     }
 }
 
@@ -1474,7 +1474,7 @@ fn transport_refusal_resample_release_preserves_crawl_retry_max() {
         &mut |_, handle| {
             let url = handle["crawl_request"]["url"].as_str().unwrap_or_default();
             if !url.contains("mark=resample") {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             }
             let tier = handle["tier"].as_str().unwrap_or_default();
             if tier == "http" && !refused_once {
@@ -1497,7 +1497,7 @@ fn transport_refusal_resample_release_preserves_crawl_retry_max() {
                     }
                 });
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(finished["result"]["lifecycle"], "finished");
@@ -1576,7 +1576,7 @@ fn typed_transport_and_proxy_failures_never_trigger_escalation() {
         })],
         &json!({ "page": {} }),
         &run_settings,
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(finished["result"]["lifecycle"], "finished");
     let outcomes = engine.call(

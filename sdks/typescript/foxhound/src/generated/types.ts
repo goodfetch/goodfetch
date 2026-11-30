@@ -1640,8 +1640,10 @@ export interface ServingSession {
   revalidate: boolean;
 }
 /**
- * What a handler answers once its attempt returned: the outputs it staged,
- * which commit once, under the attempt's lease (ADR 0003), or its skip.
+ * What a handler answers once its attempt returned: its skip, or its
+ * declared expected Record total (ADR 0020); Records reach the engine
+ * through `crawl_request.push` (ADR 0103) and commit once with the
+ * attempt under its lease (ADR 0003).
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlRequestHandled".
@@ -1649,15 +1651,11 @@ export interface ServingSession {
 export interface CrawlRequestHandled {
   /**
    * The total number of Records this page declared, when the handler read
-   * one (ADR 0020): when the Records the attempt staged (pushed plus
-   * `records`) do not match it on a learned tier, the Label's tier choice
-   * on the domain is invalidated so the next request samples again.
+   * one (ADR 0020): when the Records the attempt pushed do not match it on
+   * a learned tier, the Label's tier choice on the domain is invalidated so
+   * the next request samples again.
    */
   expectedRecords?: number | null;
-  /**
-   * The Records it pushed, in order.
-   */
-  records?: PushedRecord[];
   /**
    * Its handler's skip: the request ends `skipped` with the reason
    * `handler`, and the attempt's Records are discarded.
@@ -3891,8 +3889,7 @@ export interface InvalidRecord {
    */
   issues: RecordIssue[];
   /**
-   * Its position, from 0, among the Records pushed together, or among
-   * those of the handler's answer.
+   * Its position, from 0, among the Records pushed together.
    */
   position: number;
 }
@@ -4034,7 +4031,7 @@ export interface RecordInvalidDetails {
   /**
    * The Record's number in its Dataset when an SDK reading it from
    * `run.records` could not parse it, which `records` then holds at
-   * position 0; absent when a push or a handler's answer is refused.
+   * position 0; absent when a push is refused.
    */
   number?: number | null;
   /**

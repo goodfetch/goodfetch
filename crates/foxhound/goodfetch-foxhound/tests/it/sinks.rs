@@ -781,28 +781,35 @@ fn drive_handler_crawl(
     }));
     let finish_id = format!("finish-{run_id}");
     let mut handled = 0usize;
-    let mut handle_msg = |engine: &mut goodfetch_test_client::Attached, message: &Value| {
+    let mut pending = std::collections::VecDeque::new();
+    let mut handle_msg = |engine: &mut goodfetch_test_client::Attached,
+                          pending: &mut std::collections::VecDeque<Value>,
+                          message: &Value| {
         if message.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
             handled += 1;
-            let req_id = message["id"].clone();
             let params = &message["params"];
             let record = on_handle(handled, params);
-            engine.send(&json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "records": [{ "dataset": "pages", "data": record }],
-                },
-            }));
+            let mut interleaved = Vec::new();
+            crate::site::push_and_reply(
+                engine,
+                message,
+                &format!("push-{run_id}-{handled}"),
+                "pages",
+                record,
+                &mut interleaved,
+            );
+            pending.extend(interleaved);
             return true;
         }
         false
     };
     loop {
-        let message = engine
-            .next()
-            .expect("engine closed before crawl.start replied");
-        if handle_msg(engine, &message) {
+        let message = pending.pop_front().unwrap_or_else(|| {
+            engine
+                .next()
+                .expect("engine closed before crawl.start replied")
+        });
+        if handle_msg(engine, &mut pending, &message) {
             continue;
         }
         if message["id"] == start_id {
@@ -817,8 +824,10 @@ fn drive_handler_crawl(
         "params": { "run_id": run_id },
     }));
     loop {
-        let message = engine.next().expect("engine closed before Run ended");
-        if handle_msg(engine, &message) {
+        let message = pending
+            .pop_front()
+            .unwrap_or_else(|| engine.next().expect("engine closed before Run ended"));
+        if handle_msg(engine, &mut pending, &message) {
             continue;
         }
         if message["id"] == finish_id {

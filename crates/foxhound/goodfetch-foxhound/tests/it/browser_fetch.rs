@@ -94,7 +94,7 @@ fn handler(set: &mut bool) -> impl FnMut(&mut Inside<'_>, &Value) -> Value + '_ 
                 }),
             );
         }
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     }
 }
 
@@ -188,7 +188,7 @@ fn a_session_on_the_browser_fetch_tier_moves_off_its_recycled_browser(#[case] li
                     .engine()
                     .wait_for_governor_samples(&format!("sample-{handled}"), 2);
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -352,7 +352,7 @@ fn browser_fetch_passes_the_transport_conformance_gate() {
         &settings,
         &mut |inside, handle| {
             if handle["tier"] != "http" {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             }
             let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
             let read = inside.call(
@@ -371,7 +371,7 @@ fn browser_fetch_passes_the_transport_conformance_gate() {
                     requests_for(&proving_ground, "fetch-edge.test", "/target"),
                 ));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
@@ -386,7 +386,7 @@ fn browser_fetch_passes_the_transport_conformance_gate() {
         &[json!({ "url": slow_url, "label": "page" })],
         &json!({ "page": {} }),
         &slow,
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
     let timed_out = failures(&mut engine, "slow");
@@ -460,7 +460,7 @@ fn reach_over_tls(
                 &json!({ "page_id": handle["page_id"], "url": https_url }),
             );
             assert!(reached.get("error").is_some(), "{reached}");
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
@@ -648,7 +648,7 @@ fn a_body_cut_once_the_browser_read_it_fails_each_attempt_on_the_browser_tiers(#
         &settings,
         &mut |_, handle| {
             handled.push(handle["crawl_request"]["url"].clone());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, "late-cuts");
@@ -722,7 +722,7 @@ fn browser_fetch_skips_an_endless_refused_type_before_reading_its_body() {
                     .to_owned();
                 handled.insert(url, text);
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let outcomes = engine.call(
@@ -852,7 +852,7 @@ fn a_charset_sniffed_late_cut_fails_on_the_browser_tier() {
                     .unwrap_or_default()
                     .to_owned(),
             );
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let outcomes = ended(&mut engine, "charset-late-cuts");

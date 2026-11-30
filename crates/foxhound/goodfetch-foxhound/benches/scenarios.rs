@@ -176,6 +176,12 @@ pub(crate) fn body_bytes() -> u64 {
         .sum()
 }
 
+/// Body bytes of `/page-0`, which [`Escalation::FirstPage403`] answers with
+/// HTTP 403 so that cell climbs proxy tiers without serving `/page-0`'s body.
+pub(crate) fn page_zero_bytes() -> u64 {
+    page("/page-0", PAGES.len()).map_or(0, |page| u64::try_from(page.len()).unwrap_or(u64::MAX))
+}
+
 /// The site, served from memory, counting the body bytes it sends.
 struct Site {
     sent: Arc<AtomicU64>,
@@ -567,6 +573,9 @@ pub(crate) struct Crawled {
     pub(crate) unchanged_outcomes: u64,
     /// Outcomes ending `succeeded` (changed or first visit) in the Run report.
     pub(crate) changed_outcomes: u64,
+    /// Machine settings reads performed by engine startup before `crawl.start`
+    /// (`F2.configuration_reads.engine`, Spec #4141 / #4159).
+    pub(crate) engine_configuration_reads: u64,
 }
 
 /// The entries the Run traces under `home` hold once its crawl ended: one
@@ -1461,13 +1470,15 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         driven,
         replay.replay_plant.as_ref(),
     );
+    let engine_configuration_reads = if second_engine { 2_u64 } else { 1_u64 }
+        * engine_startup_configuration_reads(home, start, seed);
     finish_crawled(
         &site,
         recording_replay,
         records,
         handled,
-        unchanged_outcomes,
-        changed_outcomes,
+        (unchanged_outcomes, changed_outcomes),
+        engine_configuration_reads,
     )
 }
 
@@ -1530,8 +1541,8 @@ fn finish_crawled(
     recording_replay: bool,
     records: Vec<Value>,
     handled: u64,
-    unchanged_outcomes: u64,
-    changed_outcomes: u64,
+    (unchanged_outcomes, changed_outcomes): (u64, u64),
+    engine_configuration_reads: u64,
 ) -> Crawled {
     Crawled {
         records,
@@ -1548,7 +1559,60 @@ fn finish_crawled(
         besides: site.besides.load(Ordering::Relaxed),
         unchanged_outcomes,
         changed_outcomes,
+        engine_configuration_reads,
     }
+}
+
+/// Measures the machine-settings reads performed by a single engine startup
+/// (`hello` without starting any Run): the zero-run baseline
+/// `F2.configuration_reads.engine` (Spec #4141 / #4159).
+fn engine_startup_configuration_reads(home: &Path, start: SystemTime, seed: u64) -> u64 {
+    let metrics = Metrics::default();
+    let work = metrics.counted_work().clone();
+    let site: Arc<dyn Transport> = Arc::new(Site {
+        sent: Arc::default(),
+        attempts: Arc::default(),
+        plant: None,
+        frontier: None,
+        second_hop: false,
+        small_pages: true,
+        hops: Arc::default(),
+        sitemaps: Arc::default(),
+        largest: None,
+        robots_txt: false,
+        requests: Arc::default(),
+        linked: 0,
+        besides: Arc::default(),
+        escalating_403: None,
+    });
+    let engine = foxhound(FetchTiers::serving(site), metrics);
+    let (network, dialer) = transport::in_memory();
+    let client = async {
+        let (reader, mut writer) = dialer
+            .connect()
+            .await
+            .expect("invariant: the engine listens")
+            .split();
+        let mut lines = BufReader::new(reader).lines();
+        send(&mut writer, &hello()).await;
+        let reply = next_line(&mut lines)
+            .await
+            .expect("invariant: hello is answered");
+        assert!(decode(&reply).get("result").is_some(), "{reply}");
+        writer.shutdown().await.expect("invariant: in memory");
+        while let Ok(Some(_)) = lines.next_line().await {}
+    };
+    goodfetch_test_support::runtime().block_on(async {
+        let (served, ()) = tokio::join!(
+            engine.run_attached(
+                Network::InMemory(network),
+                dependencies(home, start, seed, None)
+            ),
+            client
+        );
+        served.expect("invariant: the engine got its Connection");
+    });
+    work.read(goodfetch_counted_work::Row::ConfigurationReads)
 }
 
 fn run_site<'a>(

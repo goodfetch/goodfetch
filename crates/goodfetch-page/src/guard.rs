@@ -335,6 +335,11 @@ async fn attempt(
         if left.is_zero() {
             return Err(deadline_error(&request, last, left));
         }
+        tokio::select! {
+            biased;
+            () = &mut expired => return Err(deadline_error(&request, last, left)),
+            () = std::future::ready(()) => {}
+        }
         let target = request
             .handle
             .map_or(Target::Selector(request.selector), Target::Handle);
@@ -343,11 +348,9 @@ async fn attempt(
             && !matches!(request.action, Action::Scroll);
         let argument =
             check::argument(target, request.action.kind(), left.min(SLICE), human_scroll);
-        let check_result = tokio::select! {
-            biased;
-            res = turn.check(CHECK, argument) => res,
-            () = &mut expired => return Err(deadline_error(&request, last, left)),
-        };
+        // Let the slice finish so `check.js` returns its last observation;
+        // `act`'s outer `left + SLICE` timer bounds a hung page.
+        let check_result = turn.check(CHECK, argument).await;
         let seen = match check_result {
             Ok(value) => Seen::read(&value).map_err(|error| unreadable(&value, &error))?,
             Err(Unanswered::WorldGone) => continue,

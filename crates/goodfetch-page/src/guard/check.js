@@ -149,7 +149,6 @@ async function check({ selector, handle, action, events, slice, min, max, human_
       };
     const element = found[0];
     if (!shown(element)) return waiting("visible", `${describe(element)} is not visible`);
-    let box = element.getBoundingClientRect();
     if (disabled(element)) return waiting("enabled", `${describe(element)} is disabled`);
     if (action === "fill" && !editable(element))
       return waiting("editable", `${describe(element)} is not editable`);
@@ -175,8 +174,18 @@ async function check({ selector, handle, action, events, slice, min, max, human_
       }
       return { state: "focused", frame_url };
     }
-    const centre = () => ({ x: box.left + box.width / 2, y: box.top + box.height / 2 });
-    let { x, y } = centre();
+    const firstBox = () => {
+      for (const rect of element.getClientRects()) {
+        if (rect.width > 0 && rect.height > 0) return rect;
+      }
+      return element.getBoundingClientRect();
+    };
+    const centreOf = (rect) => ({
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+    });
+    let box = firstBox();
+    let { x, y } = centreOf(box);
     if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
       if (human_scroll) {
         return {
@@ -188,8 +197,8 @@ async function check({ selector, handle, action, events, slice, min, max, human_
         };
       }
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      box = element.getBoundingClientRect();
-      ({ x, y } = centre());
+      box = firstBox();
+      ({ x, y } = centreOf(box));
     }
     // Stability is waited for only while an animation or a transition runs.
     const at = [box.left, box.top, box.width, box.height].join();
@@ -199,11 +208,20 @@ async function check({ selector, handle, action, events, slice, min, max, human_
     }
     previous = at;
     const root = element.getRootNode();
-    const hit = (typeof root.elementFromPoint === "function" ? root : document).elementFromPoint(
-      x,
-      y,
-    );
-    if (hit === null || !(hit === element || element.contains(hit))) {
+    const hitAt = (px, py) =>
+      (typeof root.elementFromPoint === "function" ? root : document).elementFromPoint(px, py);
+    const hitsTarget = (hit) => hit !== null && (hit === element || element.contains(hit));
+    let hit = hitAt(x, y);
+    if (!hitsTarget(hit)) {
+      for (const align of ["start", "end", "center"]) {
+        element.scrollIntoView({ block: align, inline: align, behavior: "instant" });
+        box = firstBox();
+        ({ x, y } = centreOf(box));
+        hit = hitAt(x, y);
+        if (hitsTarget(hit)) break;
+      }
+    }
+    if (!hitsTarget(hit)) {
       return waiting("receives_events", `${describe(hit)} would receive the event`);
     }
     const state = { intercepted: null, reached: false };

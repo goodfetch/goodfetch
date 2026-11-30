@@ -7,6 +7,7 @@
     reason = "goodfetch-bench is a synchronous host harness invoking valgrind or container CLIs and reading their output files (STYLE.md)"
 )]
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -16,6 +17,10 @@ use crate::schema::{
     CallgrindAggregation, CallgrindMetrics, DhatMetrics, MicroError, ValgrindStatus,
 };
 use crate::types::HostError;
+
+const CONTAINER_BIN_MOUNT: &str = "/work/bin";
+const CONTAINER_OUT_MOUNT: &str = "/work/out";
+const WORKER_VALGRIND_OUT_FILE: &str = "worker-valgrind.json";
 
 /// Policy controlling Valgrind Callgrind/DHAT execution on counted runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,8 +86,8 @@ pub struct ValgrindOutcome {
 /// # Errors
 ///
 /// Returns [`HostError::UnsupportedOnOs`] (`unsupported_on_os("valgrind")`) when
-/// `config.require_valgrind` is `true` and neither native Valgrind nor container
-/// routing is available.
+/// `config.policy` is [`ValgrindPolicy::Require`] and neither native Valgrind
+/// nor container routing is available.
 pub fn resolve_transport(
     config: &ValgrindConfig,
 ) -> Result<Result<ValgrindTransport, ValgrindStatus>, MicroError> {
@@ -136,21 +141,23 @@ pub fn resolve_transport(
 }
 
 /// Executes Callgrind (1 run, or median-of-3 when `config.adblock_seeded`) and
-/// DHAT against `worker_program` + `worker_args` in the unified `bench` profile.
+/// DHAT against `worker_program` + `worker_args_without_out` in the unified
+/// `bench` profile.
+///
+/// `worker_args_without_out` must omit `--out <path>`: this function appends
+/// `--out` pointing inside its mounted scratch directory (using POSIX container
+/// paths under [`ValgrindTransport::ContainerLinux`]).
 ///
 /// # Errors
 ///
 /// Returns [`MicroError::Host`] (`UnsupportedOnOs`) if `--require-valgrind` is
-/// set without an available transport, or [`MicroError::WorkerFailed`] if
-/// Valgrind exits non-zero or produces unparsable output.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "allocation bytes per unit are floating-point ratios for reporting"
-)]
+/// set without an available transport or when container routing is given a
+/// non-ELF worker binary, or [`MicroError::WorkerFailed`] if Valgrind exits
+/// non-zero or produces unparsable output.
 pub fn run_callgrind_and_dhat(
     brick_id: &str,
     worker_program: &Path,
-    worker_args: &[String],
+    worker_args_without_out: &[String],
     units_completed: u64,
     config: &ValgrindConfig,
 ) -> Result<ValgrindOutcome, MicroError> {
@@ -165,89 +172,49 @@ pub fn run_callgrind_and_dhat(
         }
     };
 
+    if matches!(transport, ValgrindTransport::ContainerLinux { .. })
+        && !is_linux_elf_binary(worker_program)
+    {
+        let os = std::env::consts::OS.to_owned();
+        let detail = format!(
+            "container Valgrind requires a Linux ELF worker binary, but `{}` is not an ELF executable (supply a Linux ELF binary via `--counted-worker-bin`)",
+            worker_program.display()
+        );
+        if config.policy == ValgrindPolicy::Require {
+            return Err(MicroError::Host(HostError::UnsupportedOnOs {
+                capability: "valgrind".to_owned(),
+                os,
+                detail,
+            }));
+        }
+        return Ok(ValgrindOutcome {
+            callgrind: None,
+            dhat: None,
+            status: ValgrindStatus::UnsupportedOnOs { os, reason: detail },
+        });
+    }
+
     let tmp = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temporary directory for Valgrind Callgrind/DHAT outputs".to_owned(),
         source,
     })?;
 
-    let (runs, aggregation) = if config.adblock_seeded {
-        (3u32, CallgrindAggregation::MedianOf3)
-    } else {
-        (1u32, CallgrindAggregation::Single)
-    };
-
-    let mut samples = Vec::with_capacity(usize::try_from(runs).unwrap_or(1));
-    for run_index in 0..runs {
-        let out_file = tmp.path().join(format!("callgrind-{run_index}.out"));
-        let cg_args = vec![
-            "--tool=callgrind".to_owned(),
-            "--cache-sim=no".to_owned(),
-            "--branch-sim=no".to_owned(),
-            format!("--callgrind-out-file={}", out_file.display()),
-        ];
-        run_valgrind_command(
-            brick_id,
-            &transport,
-            &cg_args,
-            worker_program,
-            worker_args,
-            tmp.path(),
-        )?;
-        let raw = std::fs::read_to_string(&out_file).map_err(|source| MicroError::Io {
-            context: format!("reading Callgrind output `{}`", out_file.display()),
-            source,
-        })?;
-        let ir = parse_callgrind_summary_ir(&raw).ok_or_else(|| MicroError::WorkerFailed {
-            brick: brick_id.to_owned(),
-            detail: format!(
-                "failed to parse Callgrind `summary:` Ir from `{}`",
-                out_file.display()
-            ),
-        })?;
-        samples.push(ir);
-    }
-
-    let ir = median_u64(&samples);
-    let callgrind = CallgrindMetrics {
-        ir,
-        runs,
-        aggregation,
-        raw_ir_samples: samples,
-        build_profile: config.build_profile.clone(),
-    };
-
-    let dhat_file = tmp.path().join("dhat.json");
-    let dhat_args = vec![
-        "--tool=dhat".to_owned(),
-        format!("--dhat-out-file={}", dhat_file.display()),
-    ];
-    run_valgrind_command(
+    let callgrind = run_callgrind_samples(
         brick_id,
         &transport,
-        &dhat_args,
         worker_program,
-        worker_args,
+        worker_args_without_out,
         tmp.path(),
+        config,
     )?;
-    let dhat_raw = std::fs::read_to_string(&dhat_file).map_err(|source| MicroError::Io {
-        context: format!("reading DHAT output `{}`", dhat_file.display()),
-        source,
-    })?;
-    let (allocs, total_bytes, peak_bytes) =
-        parse_dhat_summary(&dhat_raw).ok_or_else(|| MicroError::WorkerFailed {
-            brick: brick_id.to_owned(),
-            detail: format!(
-                "failed to parse DHAT JSON summary from `{}`",
-                dhat_file.display()
-            ),
-        })?;
-    let divisor = units_completed.max(1) as f64;
-    let dhat = DhatMetrics {
-        allocs,
-        total_bytes,
-        peak_bytes,
-        bytes_per_unit: total_bytes as f64 / divisor,
-    };
+    let dhat = run_dhat_sample(
+        brick_id,
+        &transport,
+        worker_program,
+        worker_args_without_out,
+        tmp.path(),
+        units_completed,
+    )?;
 
     let status = match transport {
         ValgrindTransport::NativeLinux { version, .. } => ValgrindStatus::NativeLinux { version },
@@ -263,43 +230,202 @@ pub fn run_callgrind_and_dhat(
     })
 }
 
+fn run_callgrind_samples(
+    brick_id: &str,
+    transport: &ValgrindTransport,
+    worker_program: &Path,
+    worker_args_without_out: &[String],
+    scratch_dir: &Path,
+    config: &ValgrindConfig,
+) -> Result<CallgrindMetrics, MicroError> {
+    let (runs, aggregation) = if config.adblock_seeded {
+        (3u32, CallgrindAggregation::MedianOf3)
+    } else {
+        (1u32, CallgrindAggregation::Single)
+    };
+
+    let mut samples = Vec::with_capacity(usize::try_from(runs).unwrap_or(1));
+    for run_index in 0..runs {
+        let out_name = format!("callgrind-{run_index}.out");
+        let host_out_file = scratch_dir.join(&out_name);
+        let tool_out_path = tool_output_path(transport, scratch_dir, &out_name);
+        let cg_args = vec![
+            "--tool=callgrind".to_owned(),
+            "--cache-sim=no".to_owned(),
+            "--branch-sim=no".to_owned(),
+            format!("--callgrind-out-file={tool_out_path}"),
+        ];
+        run_valgrind_command(
+            brick_id,
+            transport,
+            &cg_args,
+            worker_program,
+            worker_args_without_out,
+            scratch_dir,
+        )?;
+        let raw = std::fs::read_to_string(&host_out_file).map_err(|source| MicroError::Io {
+            context: format!("reading Callgrind output `{}`", host_out_file.display()),
+            source,
+        })?;
+        let ir = parse_callgrind_summary_ir(&raw).ok_or_else(|| MicroError::WorkerFailed {
+            brick: brick_id.to_owned(),
+            detail: format!(
+                "failed to parse Callgrind `summary:` Ir from `{}`",
+                host_out_file.display()
+            ),
+        })?;
+        samples.push(ir);
+    }
+
+    let ir = median_u64(&samples);
+    Ok(CallgrindMetrics {
+        ir,
+        runs,
+        aggregation,
+        raw_ir_samples: samples,
+        build_profile: config.build_profile.clone(),
+    })
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "allocation bytes per unit are floating-point ratios for reporting"
+)]
+fn run_dhat_sample(
+    brick_id: &str,
+    transport: &ValgrindTransport,
+    worker_program: &Path,
+    worker_args_without_out: &[String],
+    scratch_dir: &Path,
+    units_completed: u64,
+) -> Result<DhatMetrics, MicroError> {
+    let dhat_name = "dhat.json";
+    let host_dhat_file = scratch_dir.join(dhat_name);
+    let tool_dhat_path = tool_output_path(transport, scratch_dir, dhat_name);
+    let dhat_args = vec![
+        "--tool=dhat".to_owned(),
+        format!("--dhat-out-file={tool_dhat_path}"),
+    ];
+    run_valgrind_command(
+        brick_id,
+        transport,
+        &dhat_args,
+        worker_program,
+        worker_args_without_out,
+        scratch_dir,
+    )?;
+    let dhat_raw = std::fs::read_to_string(&host_dhat_file).map_err(|source| MicroError::Io {
+        context: format!("reading DHAT output `{}`", host_dhat_file.display()),
+        source,
+    })?;
+    let (allocs, total_bytes, peak_bytes) =
+        parse_dhat_summary(&dhat_raw).ok_or_else(|| MicroError::WorkerFailed {
+            brick: brick_id.to_owned(),
+            detail: format!(
+                "failed to parse DHAT JSON summary from `{}`",
+                host_dhat_file.display()
+            ),
+        })?;
+    let divisor = units_completed.max(1) as f64;
+    Ok(DhatMetrics {
+        allocs,
+        total_bytes,
+        peak_bytes,
+        bytes_per_unit: total_bytes as f64 / divisor,
+    })
+}
+
+/// Checks whether `path` begins with the 4-byte Linux ELF magic header (`\x7fELF`).
+#[must_use]
+pub fn is_linux_elf_binary(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
+}
+
+fn tool_output_path(transport: &ValgrindTransport, scratch_dir: &Path, filename: &str) -> String {
+    match transport {
+        ValgrindTransport::NativeLinux { .. } => scratch_dir.join(filename).display().to_string(),
+        ValgrindTransport::ContainerLinux { .. } => format!("{CONTAINER_OUT_MOUNT}/{filename}"),
+    }
+}
+
+fn build_valgrind_invocation(
+    transport: &ValgrindTransport,
+    valgrind_args: &[String],
+    worker_program: &Path,
+    worker_args_without_out: &[String],
+    scratch_dir: &Path,
+) -> Result<Command, MicroError> {
+    let worker_out = tool_output_path(transport, scratch_dir, WORKER_VALGRIND_OUT_FILE);
+    match transport {
+        ValgrindTransport::NativeLinux { binary, .. } => {
+            let mut c = Command::new(binary);
+            c.args(valgrind_args);
+            c.arg(worker_program);
+            c.args(worker_args_without_out);
+            c.args(["--out", &worker_out]);
+            Ok(c)
+        }
+        ValgrindTransport::ContainerLinux { runtime, image } => {
+            let exe_name = worker_program
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .ok_or_else(|| {
+                    MicroError::InvalidArgument(format!(
+                        "worker program `{}` has no valid UTF-8 file name for container mount",
+                        worker_program.display()
+                    ))
+                })?;
+            let bin_parent = worker_program.parent().ok_or_else(|| {
+                MicroError::InvalidArgument(format!(
+                    "worker program `{}` has no parent directory for container mount",
+                    worker_program.display()
+                ))
+            })?;
+            let mut c = Command::new(runtime);
+            c.args([
+                "run",
+                "--rm",
+                "--mount",
+                &format!(
+                    "type=bind,source={},target={CONTAINER_BIN_MOUNT},readonly",
+                    bin_parent.display()
+                ),
+                "--mount",
+                &format!(
+                    "type=bind,source={},target={CONTAINER_OUT_MOUNT}",
+                    scratch_dir.display()
+                ),
+            ]);
+            c.arg(image);
+            c.arg("valgrind");
+            c.args(valgrind_args);
+            c.arg(format!("{CONTAINER_BIN_MOUNT}/{exe_name}"));
+            c.args(worker_args_without_out);
+            c.args(["--out", &worker_out]);
+            Ok(c)
+        }
+    }
+}
+
 fn run_valgrind_command(
     brick_id: &str,
     transport: &ValgrindTransport,
     valgrind_args: &[String],
     worker_program: &Path,
-    worker_args: &[String],
+    worker_args_without_out: &[String],
     scratch_dir: &Path,
 ) -> Result<(), MicroError> {
-    let mut cmd = match transport {
-        ValgrindTransport::NativeLinux { binary, .. } => {
-            let mut c = Command::new(binary);
-            c.args(valgrind_args);
-            c.arg(worker_program);
-            c.args(worker_args);
-            c
-        }
-        ValgrindTransport::ContainerLinux { runtime, image } => {
-            let mut c = Command::new(runtime);
-            c.args(["run", "--rm"]);
-            if let Some(parent) = worker_program.parent() {
-                c.args([
-                    "-v",
-                    &format!("{}:{}:ro", parent.display(), parent.display()),
-                ]);
-            }
-            c.args([
-                "-v",
-                &format!("{}:{}", scratch_dir.display(), scratch_dir.display()),
-            ]);
-            c.arg(image);
-            c.arg("valgrind");
-            c.args(valgrind_args);
-            c.arg(worker_program);
-            c.args(worker_args);
-            c
-        }
-    };
+    let mut cmd = build_valgrind_invocation(
+        transport,
+        valgrind_args,
+        worker_program,
+        worker_args_without_out,
+        scratch_dir,
+    )?;
 
     let output = cmd
         .stdin(Stdio::null())
@@ -454,5 +580,55 @@ mod tests {
             }
             other => panic!("expected UnsupportedOnOs(valgrind), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn container_invocation_uses_fixed_posix_mounts_and_rewritten_out_path() {
+        let transport = ValgrindTransport::ContainerLinux {
+            runtime: "docker".to_owned(),
+            image: "ghcr.io/goodfetch/valgrind:latest".to_owned(),
+        };
+        let scratch = Path::new("/tmp/valgrind-scratch");
+        let worker = Path::new("/opt/bench/goodfetch-bench");
+        let cg_out = tool_output_path(&transport, scratch, "callgrind-0.out");
+        assert_eq!(cg_out, "/work/out/callgrind-0.out");
+
+        let cmd = build_valgrind_invocation(
+            &transport,
+            &[
+                "--tool=callgrind".to_owned(),
+                format!("--callgrind-out-file={cg_out}"),
+            ],
+            worker,
+            &[
+                "__worker".to_owned(),
+                "--brick".to_owned(),
+                "synthetic/cpu-bound".to_owned(),
+                "--mode".to_owned(),
+                "counted".to_owned(),
+            ],
+            scratch,
+        )
+        .expect("build container command");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a.contains("target=/work/bin,readonly")));
+        assert!(args.iter().any(|a| a.contains("target=/work/out")));
+        assert!(args.contains(&"/work/bin/goodfetch-bench".to_owned()));
+        assert!(args.contains(&"/work/out/worker-valgrind.json".to_owned()));
+    }
+
+    #[test]
+    fn detects_linux_elf_magic_bytes() {
+        let dir = TempDir::new().expect("temp dir");
+        let elf = dir.path().join("worker-elf");
+        std::fs::write(&elf, b"\x7fELF\x02\x01\x01\x00").expect("write elf");
+        assert!(is_linux_elf_binary(&elf));
+
+        let pe = dir.path().join("worker.exe");
+        std::fs::write(&pe, b"MZ\x90\x00\x03\x00").expect("write pe");
+        assert!(!is_linux_elf_binary(&pe));
     }
 }

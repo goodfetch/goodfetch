@@ -1,18 +1,14 @@
-//! End-to-end CLI and invariant tests for the `goodfetch-bench micro` core
-//! runner, shared trial schema, sync-vs-async attribution, fail-closed
-//! `--require-valgrind`, and Layer 1 vs Layer 3 workload disjointness (#4163).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "integration tests spawn the goodfetch-bench CLI and read workspace source files synchronously"
-)]
+//! Core runner, fail-closed host contract, sync-vs-async calibration, schema
+//! invariant validation, and Layer 1 vs Layer 3 disjointness tests (#4163).
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::time::Instant;
 
 use goodfetch_bench::bricks::all_bricks;
+use goodfetch_bench::lock::HostLockManager;
 use goodfetch_bench::schema::{
-    BenchmarkLayer, MeasurementMode, TRIAL_SCHEMA_VERSION, TrialArtifact, TrialMode, ValgrindStatus,
+    BenchmarkLayer, MeasurementMode, ProfileArtifact, ProfileStatus, TRIAL_SCHEMA_VERSION,
+    TrialArtifact, TrialMode, ValgrindStatus,
 };
 use goodfetch_bench::types::ExecutionClass;
 use goodfetch_bench::workloads::{
@@ -22,52 +18,34 @@ use goodfetch_bench::workloads::{
 };
 use tempfile::TempDir;
 
-fn bench_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_goodfetch-bench"))
-}
-
-fn run_cli(args: &[&str]) -> std::process::Output {
-    Command::new(bench_bin())
-        .args(args)
-        .output()
-        .expect("goodfetch-bench binary must launch")
-}
+use crate::{run_and_parse, run_cli};
 
 #[test]
 fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
-    let dir = TempDir::new().expect("temp dir");
-    let json_path = dir.path().join("cpu-bound.json");
     let started = Instant::now();
-    let out = run_cli(&[
+    let artifact = run_and_parse(&[
         "micro",
         "synthetic/cpu-bound",
         "--mode",
         "wall",
         "--allow-dev-slot",
-        "--json",
-        json_path.to_str().expect("utf-8 path"),
+        "--quiet-cores",
+        "0,1",
+        "--allow-invalidated-artifact",
     ]);
     let elapsed = started.elapsed();
-    assert!(
-        out.status.success(),
-        "CLI failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     assert!(
         elapsed.as_secs() < 30,
         "single brick took {}s (>= 30s)",
         elapsed.as_secs()
     );
 
-    let raw = std::fs::read_to_string(&json_path).expect("json artifact");
-    let artifact: TrialArtifact = serde_json::from_str(&raw).expect("valid TrialArtifact JSON");
-    artifact.validate().expect("artifact invariants hold");
-
     assert_eq!(artifact.schema_version, TRIAL_SCHEMA_VERSION);
     assert_eq!(artifact.layer, BenchmarkLayer::Layer1Micro);
     assert_eq!(artifact.mode, MeasurementMode::Wall);
     assert_eq!(artifact.execution_class, ExecutionClass::DevIsolated);
     assert!(!artifact.publishable);
+    assert_eq!(artifact.host_identity.allocator, "system");
     assert_eq!(artifact.workload.namespace, DEV_WORKLOAD_NAMESPACE);
     assert_eq!(artifact.trials.len(), 1);
 
@@ -84,44 +62,32 @@ fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
         wall.cpu_total_ns
     );
     assert!(wall.memory_peak_bytes > 0, "expected non-zero memory.peak");
-    assert!(
-        wall.tokio_runtime.is_some(),
-        "expected Tokio RuntimeMetrics"
-    );
+    let tokio_metrics = wall
+        .tokio_runtime
+        .as_ref()
+        .expect("expected Tokio RuntimeMetrics");
+    assert_eq!(tokio_metrics.blocking_queue_depth, None);
 }
 
 #[test]
 fn synthetic_async_wait_reports_high_off_cpu_and_nonzero_worker_parks() {
-    let dir = TempDir::new().expect("temp dir");
-    let json_path = dir.path().join("async-wait.json");
     let started = Instant::now();
-    let out = run_cli(&[
+    let artifact = run_and_parse(&[
         "micro",
         "synthetic/async-wait",
         "--mode",
         "wall",
         "--allow-dev-slot",
-        "--json",
-        json_path.to_str().expect("utf-8 path"),
+        "--quiet-cores",
+        "0,1",
+        "--allow-invalidated-artifact",
     ]);
-    let elapsed = started.elapsed();
-    assert!(
-        out.status.success(),
-        "CLI failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        elapsed.as_secs() < 30,
-        "single brick took {}s (>= 30s)",
-        elapsed.as_secs()
-    );
+    assert!(started.elapsed().as_secs() < 30);
 
-    let raw = std::fs::read_to_string(&json_path).expect("json artifact");
-    let artifact: TrialArtifact = serde_json::from_str(&raw).expect("valid TrialArtifact JSON");
-    artifact.validate().expect("artifact invariants hold");
-
-    let trial = &artifact.trials[0];
-    let wall = trial.wall.as_ref().expect("wall metrics present");
+    let wall = artifact.trials[0]
+        .wall
+        .as_ref()
+        .expect("wall metrics present");
     let min_off_cpu = (wall.wall_ns * 8) / 10;
     assert!(
         wall.off_cpu_ns > min_off_cpu,
@@ -141,11 +107,59 @@ fn synthetic_async_wait_reports_high_off_cpu_and_nonzero_worker_parks() {
 }
 
 #[test]
-fn counted_mode_skips_quiet_sleep_and_require_valgrind_fails_closed_when_absent() {
+fn dev_isolated_wall_run_fails_closed_without_quiet_cores_and_acquires_host_lock() {
     let dir = TempDir::new().expect("temp dir");
-    let json_path = dir.path().join("counted.json");
+    let lock_path = dir.path().join("contended.lock");
+    let lock_str = lock_path.to_str().expect("utf-8 path");
+
+    // 1. Omitting --quiet-cores on a dev-isolated timed wall run must fail closed (no core fabrication).
+    let no_cores = run_cli(&[
+        "micro",
+        "synthetic/cpu-bound",
+        "--mode",
+        "wall",
+        "--allow-dev-slot",
+        "--scale",
+        "1000",
+        "--lock-path",
+        lock_str,
+    ]);
+    assert!(
+        !no_cores.status.success(),
+        "dev-isolated wall run without --quiet-cores must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&no_cores.stderr);
+    assert!(
+        stderr.contains("reserved quiet-share cores"),
+        "expected missing quiet-cores breach diagnostic, got: {stderr}"
+    );
+
+    // 2. Holding the exclusive host lock must reject a dev-isolated wall run (lock required for timed wall runs).
+    let _held = HostLockManager::acquire(&lock_path, "test-holder").expect("acquire lock");
+    let blocked = run_cli(&[
+        "micro",
+        "synthetic/cpu-bound",
+        "--mode",
+        "wall",
+        "--allow-dev-slot",
+        "--quiet-cores",
+        "0,1",
+        "--allow-invalidated-artifact",
+        "--scale",
+        "1000",
+        "--lock-path",
+        lock_str,
+    ]);
+    assert!(
+        !blocked.status.success(),
+        "dev-isolated wall run must fail closed when host lock is held"
+    );
+}
+
+#[test]
+fn counted_mode_skips_quiet_sleep_and_require_valgrind_fails_closed_when_absent() {
     let started = Instant::now();
-    let out = run_cli(&[
+    let artifact = run_and_parse(&[
         "micro",
         "synthetic/cpu-bound",
         "--mode",
@@ -153,22 +167,12 @@ fn counted_mode_skips_quiet_sleep_and_require_valgrind_fails_closed_when_absent(
         "--allow-dev-slot",
         "--valgrind-bin",
         "/nonexistent-goodfetch-valgrind",
-        "--json",
-        json_path.to_str().expect("utf-8 path"),
     ]);
-    assert!(
-        out.status.success(),
-        "counted mode without --require-valgrind must succeed cleanly: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     assert!(
         started.elapsed().as_secs() < 15,
         "counted mode must have 0s quiet wait"
     );
 
-    let raw = std::fs::read_to_string(&json_path).expect("json artifact");
-    let artifact: TrialArtifact = serde_json::from_str(&raw).expect("valid TrialArtifact JSON");
-    artifact.validate().expect("artifact invariants hold");
     let counted = artifact.trials[0]
         .counted
         .as_ref()
@@ -179,7 +183,6 @@ fn counted_mode_skips_quiet_sleep_and_require_valgrind_fails_closed_when_absent(
         ValgrindStatus::UnsupportedOnOs { .. }
     ));
 
-    // With --require-valgrind and absent binary, CLI must fail closed with unsupported_on_os.
     let fail = run_cli(&[
         "micro",
         "synthetic/cpu-bound",
@@ -202,33 +205,96 @@ fn counted_mode_skips_quiet_sleep_and_require_valgrind_fails_closed_when_absent(
 }
 
 #[test]
-fn both_mode_emits_counted_and_wall_trials_in_one_artifact() {
-    let dir = TempDir::new().expect("temp dir");
-    let json_path = dir.path().join("both.json");
-    let out = run_cli(&[
+fn both_mode_emits_counted_and_wall_trials_and_validates_invariants() {
+    let mut artifact = run_and_parse(&[
         "micro",
         "synthetic/cpu-bound",
         "--mode",
         "both",
         "--allow-dev-slot",
+        "--quiet-cores",
+        "0,1",
+        "--allow-invalidated-artifact",
         "--skip-valgrind",
         "--scale",
         "5000000",
-        "--json",
-        json_path.to_str().expect("utf-8 path"),
     ]);
-    assert!(
-        out.status.success(),
-        "CLI failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let raw = std::fs::read_to_string(&json_path).expect("json artifact");
-    let artifact: TrialArtifact = serde_json::from_str(&raw).expect("valid TrialArtifact JSON");
-    artifact.validate().expect("artifact invariants hold");
     assert_eq!(artifact.mode, MeasurementMode::Both);
     assert_eq!(artifact.trials.len(), 2);
     assert_eq!(artifact.trials[0].mode, TrialMode::Counted);
     assert_eq!(artifact.trials[1].mode, TrialMode::Wall);
+
+    // Mutating a counted trial to drop its counted payload must fail `validate()`.
+    artifact.trials[0].counted = None;
+    assert!(
+        artifact.validate().is_err(),
+        "counted trial without counted metrics must fail validate()"
+    );
+
+    // Closed ProfileArtifact enum must reject invalid status/missing path on deserialization.
+    let bad_profile =
+        serde_json::from_str::<ProfileArtifact>(r#"{"profiler":"samply","status":"captured"}"#);
+    assert!(
+        bad_profile.is_err(),
+        "captured without path must be rejected"
+    );
+    let good_profile: ProfileArtifact = serde_json::from_str(
+        r#"{"profiler":"samply","status":"unavailable","detail":"no perf permission"}"#,
+    )
+    .expect("valid unavailable profile");
+    assert!(matches!(
+        good_profile.outcome,
+        ProfileStatus::Unavailable { .. }
+    ));
+}
+
+#[test]
+fn profile_flag_writes_persistent_path_when_captured_or_honest_unavailable() {
+    let dir = TempDir::new().expect("temp dir");
+    let json_path = dir.path().join("profiled.json");
+    let lock_path = dir.path().join("profiled.lock");
+    let out = run_cli(&[
+        "micro",
+        "synthetic/cpu-bound",
+        "--mode",
+        "wall",
+        "--allow-dev-slot",
+        "--quiet-cores",
+        "0,1",
+        "--allow-invalidated-artifact",
+        "--scale",
+        "5000000",
+        "--profile",
+        "--json",
+        json_path.to_str().expect("utf-8"),
+        "--lock-path",
+        lock_path.to_str().expect("utf-8"),
+    ]);
+    assert!(
+        out.status.success(),
+        "profiled run failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = std::fs::read_to_string(&json_path).expect("json");
+    let artifact: TrialArtifact = serde_json::from_str(&raw).expect("valid TrialArtifact");
+    let profile = artifact.trials[0]
+        .wall
+        .as_ref()
+        .expect("wall")
+        .profile_artifact
+        .as_ref()
+        .expect("profile_artifact present when --profile is set");
+    match &profile.outcome {
+        ProfileStatus::Captured { path } => {
+            assert!(
+                Path::new(path).exists(),
+                "captured profile path `{path}` must persist after run_micro returns"
+            );
+        }
+        ProfileStatus::Unavailable { detail } => {
+            assert_ne!(detail, "");
+        }
+    }
 }
 
 #[test]
@@ -253,32 +319,17 @@ fn layer1_dev_workloads_are_strictly_disjoint_from_layer3_proving_ground_manifes
         combined_layer3.push('\n');
     }
 
-    // Confirm the reserved Layer 3 hosts/paths/markers we guard against actually appear in Layer 3 sources.
     for host in ["rendered.localhost", "article.localhost", "page-load.test"] {
         assert!(
             combined_layer3.contains(host),
             "expected Layer 3 source to contain `{host}`"
         );
     }
-    assert!(
-        !combined_layer3.contains(DEV_HOST_SUFFIX),
-        "Layer 3 source must never share Layer 1 host suffix `{DEV_HOST_SUFFIX}`"
-    );
-    assert!(
-        !combined_layer3.contains(DEV_PATH_PREFIX),
-        "Layer 3 source must never share Layer 1 path prefix `{DEV_PATH_PREFIX}`"
-    );
-    assert!(
-        !combined_layer3.contains(DEV_PAGE_MARKER),
-        "Layer 3 source must never share Layer 1 page marker `{DEV_PAGE_MARKER}`"
-    );
-    assert!(
-        !combined_layer3.contains(&format!("{DEV_SEED_BASE:#x}")),
-        "Layer 3 source must never share Layer 1 seed base"
-    );
+    assert!(!combined_layer3.contains(DEV_HOST_SUFFIX));
+    assert!(!combined_layer3.contains(DEV_PATH_PREFIX));
+    assert!(!combined_layer3.contains(DEV_PAGE_MARKER));
+    assert!(!combined_layer3.contains(&format!("{DEV_SEED_BASE:#x}")));
 
-    // Verify every registered Layer 1 brick's descriptor, sample URLs, and sample HTML specimen
-    // have zero overlap with Layer 3 reserved hosts, paths, seeds, or page markers.
     for brick in all_bricks() {
         let descriptor = brick.workload_descriptor(None);
         let sample_urls: Vec<String> = (0..8)

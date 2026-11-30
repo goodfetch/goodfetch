@@ -1,20 +1,38 @@
 //! Layer 1 `frontier` atomic microbenchmark brick family (#4165):
-//! URL normalization and canonical keying, fair per-domain admission throughput,
-//! and exact deduplication in RAM vs disk spill (`10k`, `100k`, `1M`, and
-//! opt-in `10M` scale mode) with zero lossy Bloom filters (ADR 0142).
+//! real `goodfetch-frontier` URL canonical keying (`url_key` + `DomainKeys`),
+//! fair per-domain admission (`DomainQueues` + `Gate`), and exact SQLite
+//! deduplication in RAM vs disk spill (`Invariants` + `SharedBudget` +
+//! `admit` + `CountingVfs` across `10k`, `100k`, `1M`, and opt-in `10M` scale
+//! tiers) with zero lossy Bloom filters (ADR 0142).
 #![expect(
     clippy::disallowed_methods,
-    reason = "goodfetch-bench frontier spill bricks perform synchronous temporary disk I/O and invoke the existing goodfetch-frontier admission example when built (STYLE.md)"
+    reason = "goodfetch-bench frontier bricks configure SQLite WAL connections and measure synchronous admission directly (STYLE.md)"
+)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "goodfetch-bench frontier spill bricks track committed batch numbers with an atomic counter outside loom scope (ADR 0060)"
 )]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use goodfetch_counted_work::CountedWork;
+use goodfetch_engine::admission::{Ended, Gate, Waiting};
+use goodfetch_engine::egress::Policy;
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::metrics::Metrics;
+use goodfetch_engine::run_state::PAGE_CACHE_KIB;
+use goodfetch_frontier::{
+    BOUNDS_TABLES, Bounds, Candidate, Declared, DomainKeys, DomainQueues, Invariants, Narrowing,
+    RULES_TABLES, SCOPE_TABLES, Scope, SharedBudget, Url, VISITED_TABLES, admit, url_key,
+};
+use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpMethod};
+use goodfetch_test_support::CountingVfs;
+use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
-use url::Url;
+use tokio::time::Instant;
 
 use crate::bricks::{BrickRunOptions, BrickSpec};
 use crate::schema::{CountingVfsMetrics, MicroError, TrialMode, WorkerOutput};
@@ -24,12 +42,18 @@ use crate::workloads::{DEV_HOST_SUFFIX, DEV_PATH_PREFIX};
 const FRONTIER_BENCH_TARGET: &str = "goodfetch-frontier/benches/instructions";
 const FRONTIER_ADMISSION_TARGET: &str = "goodfetch-frontier/examples/admission";
 
+/// How many requests a domain's queue holds at most, matching `goodfetch-frontier/benches/scenarios.rs`.
+const QUEUE_BOUND: usize = 64;
+
+/// How many URLs one SQLite spill transaction commits together.
+const SPILL_BATCH_SIZE: usize = 512;
+
 /// Registered `frontier` atomic brick cases.
 pub const BRICKS: [BrickSpec; 6] = [
     BrickSpec {
         family: "frontier",
         case: "normalize-key",
-        description: "Canonical URL normalization and keying (tracking params, query sort, fragment, default port)",
+        description: "Real goodfetch-frontier canonical URL keying (url_key + DomainKeys)",
         unit_label: "urls",
         default_scale: 10_000,
         adblock_seeded: false,
@@ -40,7 +64,7 @@ pub const BRICKS: [BrickSpec; 6] = [
     BrickSpec {
         family: "frontier",
         case: "admit-ram",
-        description: "Fair per-domain Frontier admission and exact in-memory deduplication",
+        description: "Real goodfetch-frontier fair per-domain DomainQueues admission and completion",
         unit_label: "urls",
         default_scale: 10_000,
         adblock_seeded: false,
@@ -51,7 +75,7 @@ pub const BRICKS: [BrickSpec; 6] = [
     BrickSpec {
         family: "frontier",
         case: "spill-10k",
-        description: "Exact deduplication with RAM budget + SQLite/disk spill at 10k URLs",
+        description: "Exact goodfetch-frontier deduplication with SharedBudget RAM cap + SQLite disk spill (10k tier)",
         unit_label: "urls",
         default_scale: 10_000,
         adblock_seeded: false,
@@ -62,7 +86,7 @@ pub const BRICKS: [BrickSpec; 6] = [
     BrickSpec {
         family: "frontier",
         case: "spill-100k",
-        description: "Exact deduplication with RAM budget + SQLite/disk spill at 100k URLs",
+        description: "Exact goodfetch-frontier deduplication with SharedBudget RAM cap + SQLite disk spill (100k tier)",
         unit_label: "urls",
         default_scale: 100_000,
         adblock_seeded: false,
@@ -73,7 +97,7 @@ pub const BRICKS: [BrickSpec; 6] = [
     BrickSpec {
         family: "frontier",
         case: "spill-1m",
-        description: "Exact deduplication with RAM budget + SQLite/disk spill at 1M URLs",
+        description: "Exact goodfetch-frontier deduplication with SharedBudget RAM cap + SQLite disk spill (1M tier)",
         unit_label: "urls",
         default_scale: 1_000_000,
         adblock_seeded: false,
@@ -84,7 +108,7 @@ pub const BRICKS: [BrickSpec; 6] = [
     BrickSpec {
         family: "frontier",
         case: "spill-10m",
-        description: "Opt-in scale mode: exact deduplication with RAM budget + disk spill at 10M URLs",
+        description: "Opt-in scale mode: exact goodfetch-frontier SQLite disk spill at 10M URLs",
         unit_label: "urls",
         default_scale: 10_000_000,
         adblock_seeded: false,
@@ -94,82 +118,62 @@ pub const BRICKS: [BrickSpec; 6] = [
     },
 ];
 
-/// Canonicalizes a synthetic URL following Frontier keying rules: lowercases
-/// host, strips default ports, removes fragments and `utm_*` tracking params,
-/// sorts remaining query parameters, and strips `;jsessionid=...` path params.
-fn canonical_url_key(raw: &str) -> Option<String> {
-    let mut parsed = Url::parse(raw).ok()?;
-    parsed.set_fragment(None);
-    if matches!(
-        (parsed.scheme(), parsed.port()),
-        ("http", Some(80)) | ("https", Some(443))
-    ) {
-        let _ = parsed.set_port(None);
-    }
-    if let Some(idx) = parsed.path().find(";jsessionid=") {
-        let clean = parsed.path()[..idx].to_owned();
-        parsed.set_path(&clean);
-    }
-    let mut query_pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter(|(k, _)| !k.starts_with("utm_"))
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    query_pairs.sort();
-    if query_pairs.is_empty() {
-        parsed.set_query(None);
-    } else {
-        let mut ser = parsed.query_pairs_mut();
-        ser.clear();
-        for (k, v) in &query_pairs {
-            ser.append_pair(k, v);
-        }
-    }
-    Some(parsed.into())
-}
-
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches BrickSpec::run function pointer signature"
-)]
 fn run_normalize_key(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let count = options.scale_override.unwrap_or(match options.mode {
-        TrialMode::Counted => 1_000,
-        TrialMode::Wall => 10_000,
-    });
-    let mut unique_keys = BTreeSet::new();
-    let mut duplicates = 0u64;
-    for idx in 0..count {
-        let item = (idx / 4) * 3 + (idx % 4);
-        let raw = match idx % 4 {
-            3 => format!(
-                "https://BENCH-FRONTIER-0{DEV_HOST_SUFFIX}:443{DEV_PATH_PREFIX}frontier/item-{item};jsessionid=ABCD?utm_source=bench&b=2&a=1#frag"
-            ),
-            _ => format!(
-                "https://bench-frontier-0{DEV_HOST_SUFFIX}{DEV_PATH_PREFIX}frontier/item-{item}?a=1&b=2"
-            ),
-        };
-        if let Some(key) = canonical_url_key(&raw)
-            && !unique_keys.insert(key)
-        {
-            duplicates = duplicates.saturating_add(1);
+    let urls = options.scale(1_000, 10_000);
+    let domain_keys = DomainKeys::default();
+    let mut total_key_bytes = 0u64;
+    let mut total_domain_bytes = 0u64;
+    let mut raw = String::with_capacity(128);
+
+    for idx in 0..urls {
+        let host_bucket = idx % 64;
+        let item = idx / 4 * 3 + idx % 4;
+        raw.clear();
+        match idx % 4 {
+            3 => {
+                let _ = write!(
+                    raw,
+                    "https://SHOP-{host_bucket}.{DEV_HOST_SUFFIX}:443{DEV_PATH_PREFIX}/item/{};jsessionid=0A1B?utm_source=mail&z=9&a=1&gclid=abc#section",
+                    item.saturating_sub(1)
+                );
+            }
+            2 => {
+                let _ = write!(
+                    raw,
+                    "https://shop-{host_bucket}.{DEV_HOST_SUFFIX}{DEV_PATH_PREFIX}/item/{item}?colour=%c3%a9t%c3%a9&size=m&&fbclid=x"
+                );
+            }
+            _ => {
+                let _ = write!(
+                    raw,
+                    "https://shop-{host_bucket}.{DEV_HOST_SUFFIX}{DEV_PATH_PREFIX}/item/{item}?size=m&colour=%7eblue"
+                );
+            }
         }
+        let parsed = Url::parse(&raw).map_err(|err| MicroError::WorkerFailed {
+            brick: "frontier/normalize-key".to_owned(),
+            detail: format!("failed to parse synthetic URL `{raw}`: {err}"),
+        })?;
+        let key = url_key(&parsed);
+        let domain = domain_keys.key(&raw);
+        total_key_bytes = total_key_bytes.saturating_add(key.len() as u64);
+        total_domain_bytes = total_domain_bytes.saturating_add(domain.len() as u64);
     }
 
     let mut extra = BTreeMap::new();
     extra.insert(
-        "unique_keys".to_owned(),
-        serde_json::json!(unique_keys.len()),
+        "total_key_bytes".to_owned(),
+        serde_json::json!(total_key_bytes),
     );
     extra.insert(
-        "canonical_duplicates".to_owned(),
-        serde_json::json!(duplicates),
+        "total_domain_bytes".to_owned(),
+        serde_json::json!(total_domain_bytes),
     );
 
     Ok(WorkerOutput {
         family: "frontier".to_owned(),
         case: "normalize-key".to_owned(),
-        units_completed: count,
+        units_completed: urls,
         unit_label: "urls".to_owned(),
         counted_work: snapshot_counted_work(&CountedWork::default()),
         counting_vfs: CountingVfsMetrics::default(),
@@ -183,55 +187,62 @@ fn run_normalize_key(options: &BrickRunOptions) -> Result<WorkerOutput, MicroErr
     reason = "matches BrickSpec::run function pointer signature"
 )]
 fn run_admit_ram(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let count = options.scale_override.unwrap_or(match options.mode {
-        TrialMode::Counted => 2_000,
-        TrialMode::Wall => 10_000,
-    });
-    let mut visited: BTreeSet<u64> = BTreeSet::new();
-    let mut queues: BTreeMap<u64, VecDeque<u64>> = BTreeMap::new();
-    let mut active_domains: VecDeque<u64> = VecDeque::new();
-    let mut duplicates = 0u64;
+    let total = usize::try_from(options.scale(1_000, 10_000)).unwrap_or(10_000);
+    let heavy = total / 2;
+    let small = total.saturating_sub(heavy);
 
-    // Skewed traffic: 60% heavy domain 0, 40% spread across 128 small domains.
-    for seq in 0..count {
-        let domain = if seq % 5 < 3 { 0 } else { (seq % 128) + 1 };
-        let canonical_id = if seq % 10 == 9 {
-            seq.saturating_sub(1)
-        } else {
-            seq
-        };
-        if visited.insert(canonical_id) {
-            let queue = queues.entry(domain).or_insert_with(|| {
-                active_domains.push_back(domain);
-                VecDeque::new()
-            });
-            queue.push_back(canonical_id);
-        } else {
-            duplicates = duplicates.saturating_add(1);
-        }
+    let now = Instant::now();
+    let mut queues = DomainQueues::new(DomainKeys::default(), QUEUE_BOUND, Entropy::seeded(1));
+    let mut enqueued = 0u64;
+
+    for page in 0..heavy {
+        let url = format!("https://www.heavy.{DEV_HOST_SUFFIX}{DEV_PATH_PREFIX}/pages/{page}");
+        let key = queues.key(&url);
+        queues.enqueue(Waiting {
+            id: url,
+            key,
+            priority: 0,
+            order: i64::try_from(enqueued).unwrap_or(i64::MAX),
+            forefront: false,
+            lane: 0,
+        });
+        enqueued = enqueued.saturating_add(1);
+    }
+
+    for domain in 0..small {
+        let url = format!("https://shop-{domain}.{DEV_HOST_SUFFIX}{DEV_PATH_PREFIX}/item/0");
+        let key = queues.key(&url);
+        queues.enqueue(Waiting {
+            id: url,
+            key,
+            priority: i64::from(domain % 3 == 0),
+            order: i64::try_from(enqueued).unwrap_or(i64::MAX),
+            forefront: false,
+            lane: 0,
+        });
+        enqueued = enqueued.saturating_add(1);
     }
 
     let mut admitted = 0u64;
-    while let Some(domain) = active_domains.pop_front() {
-        if let Some(queue) = queues.get_mut(&domain)
-            && queue.pop_front().is_some()
-        {
-            admitted = admitted.saturating_add(1);
-            if !queue.is_empty() {
-                active_domains.push_back(domain);
-            }
-        }
+    while let Some(request) = queues.admit(now) {
+        queues.ended(&request.key, now, Ended::Done);
+        admitted = admitted.saturating_add(1);
     }
+    let remaining_domains = queues.domains();
 
     let mut extra = BTreeMap::new();
+    extra.insert("enqueued".to_owned(), serde_json::json!(enqueued));
     extra.insert("admitted".to_owned(), serde_json::json!(admitted));
-    extra.insert("duplicates".to_owned(), serde_json::json!(duplicates));
-    extra.insert("domains".to_owned(), serde_json::json!(queues.len()));
+    extra.insert(
+        "remaining_domains".to_owned(),
+        serde_json::json!(remaining_domains),
+    );
+    extra.insert("queue_bound".to_owned(), serde_json::json!(QUEUE_BOUND));
 
     Ok(WorkerOutput {
         family: "frontier".to_owned(),
         case: "admit-ram".to_owned(),
-        units_completed: count,
+        units_completed: admitted,
         unit_label: "urls".to_owned(),
         counted_work: snapshot_counted_work(&CountedWork::default()),
         counting_vfs: CountingVfsMetrics::default(),
@@ -240,223 +251,291 @@ fn run_admit_ram(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> 
     })
 }
 
-fn run_spill_10k(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let urls = options.scale_override.unwrap_or(match options.mode {
-        TrialMode::Counted => 2_000,
-        TrialMode::Wall => 10_000,
-    });
-    run_spill_tier("spill-10k", urls, 4_096)
-}
-
-fn run_spill_100k(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let urls = options.scale_override.unwrap_or(match options.mode {
-        TrialMode::Counted => 5_000,
-        TrialMode::Wall => 100_000,
-    });
-    run_spill_tier("spill-100k", urls, 16_384)
-}
-
-fn run_spill_1m(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let urls = options.scale_override.unwrap_or(match options.mode {
-        TrialMode::Counted => 10_000,
-        TrialMode::Wall => 1_000_000,
-    });
-    run_spill_tier("spill-1m", urls, 65_536)
-}
-
-fn run_spill_10m(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let urls = options.scale_override.unwrap_or(10_000_000);
-    run_spill_tier("spill-10m", urls, 131_072)
-}
-
-/// Exact RAM-budgeted deduplication with sorted on-disk spill segments (zero
-/// Bloom/lossy approximation, matching ADR 0142):
-/// 1. Pass 1 admits `urls` new synthetic keys in memory up to `ram_cap_entries`,
-///    flushing sorted exact 64-bit key runs to disk whenever the budget fills.
-/// 2. Pass 2 verifies exact duplicate detection against both RAM and disk spill
-///    segments using binary search over spilled segments.
-fn run_spill_tier(
-    case: &'static str,
-    urls: u64,
-    ram_cap_entries: usize,
-) -> Result<WorkerOutput, MicroError> {
-    let tmp = TempDir::new().map_err(|source| MicroError::Io {
-        context: format!("creating temp dir for frontier/{case}"),
-        source,
-    })?;
-    let spill_path = tmp.path().join("frontier-spill.dat");
-    let mut vfs = CountingVfsMetrics::default();
-
-    let mut ram_hot: Vec<u64> = Vec::with_capacity(ram_cap_entries.min(131_072));
-    let mut spill_segments: Vec<(u64, u64)> = Vec::new();
-    let mut spill_file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .open(&spill_path)
-        .map_err(|source| MicroError::Io {
-            context: format!("opening spill file `{}`", spill_path.display()),
-            source,
-        })?;
-    vfs.opens = vfs.opens.saturating_add(1);
-
-    let mut added = 0u64;
-    let mut current_offset = 0u64;
-    for id in 0..urls {
-        let key = exact_key_for_url(id);
-        ram_hot.push(key);
-        added = added.saturating_add(1);
-        if ram_hot.len() >= ram_cap_entries {
-            let written = flush_sorted_segment(&mut spill_file, &mut ram_hot, &mut vfs)?;
-            spill_segments.push((current_offset, written));
-            current_offset = current_offset.saturating_add(written * 8);
-        }
+fn create_frontier_tables(connection: &Connection, brick: &str) -> Result<(), MicroError> {
+    for statement in VISITED_TABLES
+        .statements
+        .iter()
+        .chain(SCOPE_TABLES.statements)
+        .chain(BOUNDS_TABLES.statements)
+        .chain(RULES_TABLES.statements)
+    {
+        connection
+            .execute(statement, [])
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: brick.to_owned(),
+                detail: format!("creating Frontier SQLite table failed: {err}"),
+            })?;
     }
-    ram_hot.sort_unstable();
+    Ok(())
+}
 
-    // Exact duplicate verification pass (check every key in a deterministic sample
-    // for 1M+/10M or all keys up to 100k, confirming both RAM and disk hits).
-    let probe_stride = if urls > 100_000 { urls / 10_000 } else { 1 }.max(1);
-    let mut duplicates_confirmed = 0u64;
-    let mut spilled_lookups = 0u64;
-    let mut reader = BufReader::new(File::open(&spill_path).map_err(|source| MicroError::Io {
-        context: format!("opening spill reader `{}`", spill_path.display()),
-        source,
-    })?);
-    vfs.opens = vfs.opens.saturating_add(1);
+fn open_frontier_spill_db(
+    db_path: &std::path::Path,
+    vfs_name: &str,
+    brick: &str,
+) -> Result<Connection, MicroError> {
+    let connection = Connection::open_with_flags_and_vfs(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        vfs_name,
+    )
+    .map_err(|err| MicroError::WorkerFailed {
+        brick: brick.to_owned(),
+        detail: format!("opening SQLite Frontier run file failed: {err}"),
+    })?;
+    connection
+        .pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: brick.to_owned(),
+            detail: format!("enabling WAL failed: {err}"),
+        })?;
+    connection
+        .pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: brick.to_owned(),
+            detail: format!("setting synchronous=NORMAL failed: {err}"),
+        })?;
+    connection
+        .pragma_update(None, "cache_size", -i64::from(PAGE_CACHE_KIB))
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: brick.to_owned(),
+            detail: format!("setting SQLite cache_size failed: {err}"),
+        })?;
+    create_frontier_tables(&connection, brick)?;
+    Ok(connection)
+}
 
-    let mut id = 0u64;
-    while id < urls {
-        let key = exact_key_for_url(id);
-        if ram_hot.binary_search(&key).is_ok() {
-            duplicates_confirmed = duplicates_confirmed.saturating_add(1);
-        } else {
-            spilled_lookups = spilled_lookups.saturating_add(1);
-            if binary_search_spill_segments(&mut reader, &spill_segments, key)? {
-                duplicates_confirmed = duplicates_confirmed.saturating_add(1);
+fn admit_spill_batches(
+    connection: &mut Connection,
+    invariants: &Invariants,
+    policy: &Policy,
+    commits: &AtomicU64,
+    seed_url: &str,
+    total_urls: usize,
+    brick: &str,
+) -> Result<(u64, u64, u64), MicroError> {
+    let base = Url::parse(seed_url).expect("invariant: synthetic seed URL parses");
+    let get = HttpMethod::get();
+    let seed = Candidate::Seed {
+        url: seed_url,
+        declared: Declared {
+            method: &get,
+            body: None,
+            key: None,
+            keeps_fragment: false,
+        },
+    };
+    let mut added = 0u64;
+    let seed_answer = admit(connection, invariants, policy, seed, |_| {
+        Ok("seed-1".to_owned())
+    })
+    .map_err(|err| MicroError::WorkerFailed {
+        brick: brick.to_owned(),
+        detail: format!("admitting Frontier seed failed: {err}"),
+    })?;
+    if matches!(seed_answer, Enqueued::Added { .. }) {
+        added += 1;
+    }
+    commits.fetch_add(1, Ordering::SeqCst);
+
+    let mut duplicates = 0u64;
+    let mut spilled_batches = 0u64;
+    let mut link = String::with_capacity(96);
+
+    for batch_start in (0..total_urls).step_by(SPILL_BATCH_SIZE) {
+        let batch_end = total_urls.min(batch_start + SPILL_BATCH_SIZE);
+        let tx = connection
+            .transaction()
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: brick.to_owned(),
+                detail: format!("starting Frontier SQLite transaction failed: {err}"),
+            })?;
+        for seq in batch_start..batch_end {
+            let target_id = if seq > 0 && seq % 5 == 0 {
+                seq / 5
             } else {
-                return Err(MicroError::WorkerFailed {
-                    brick: format!("frontier/{case}"),
-                    detail: format!("exact deduplication missed spilled key for url {id}"),
-                });
+                seq
+            };
+            link.clear();
+            let _ = write!(link, "{seed_url}aisle-{}/item-{target_id}", target_id % 64);
+            let href = Candidate::Href {
+                href: &link,
+                base: &base,
+                encoding: encoding_rs::UTF_8,
+                from: &base,
+                narrowing: Narrowing::none(),
+                depth: 1,
+                keeps_fragment: false,
+            };
+            let next_id = added + 1;
+            let answer = admit(&tx, invariants, policy, href, |_| {
+                Ok(format!("req-{next_id}"))
+            })
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: brick.to_owned(),
+                detail: format!("admitting candidate {seq} failed: {err}"),
+            })?;
+            match answer {
+                Enqueued::Added { .. } => added += 1,
+                Enqueued::NotAdded { .. } => duplicates += 1,
             }
         }
-        id = id.saturating_add(probe_stride);
+        tx.commit().map_err(|err| MicroError::WorkerFailed {
+            brick: brick.to_owned(),
+            detail: format!("committing Frontier SQLite batch failed: {err}"),
+        })?;
+        commits.fetch_add(1, Ordering::SeqCst);
+        if invariants
+            .unwritten()
+            .is_some_and(|unwritten| unwritten.look_up(["probe://check"]).is_some())
+        {
+            spilled_batches = spilled_batches.saturating_add(1);
+        }
     }
+    Ok((added, duplicates, spilled_batches))
+}
 
-    let ram_held_bytes = u64::try_from(ram_hot.len() * 8).unwrap_or(0);
-    let budget_bytes = u64::try_from(ram_cap_entries * 8).unwrap_or(0);
+/// Runs exact `goodfetch-frontier` admission with a tight [`SharedBudget`] so
+/// the in-memory visited set reaches its RAM cap and spills exact lookups to
+/// the SQLite `visited` table in BOTH counted and wall modes (zero Bloom filters).
+fn run_spill_tier(
+    case: &str,
+    counted_urls: u64,
+    wall_urls: u64,
+    counted_budget_bytes: u64,
+    wall_budget_bytes: u64,
+    options: &BrickRunOptions,
+) -> Result<WorkerOutput, MicroError> {
+    let brick = format!("frontier/{case}");
+    let total_urls = usize::try_from(options.scale(counted_urls, wall_urls)).unwrap_or(1_000);
+    let budget_bytes = match options.mode {
+        TrialMode::Counted => counted_budget_bytes,
+        TrialMode::Wall => wall_budget_bytes,
+    };
+
+    let tmp = TempDir::new().map_err(|source| MicroError::Io {
+        context: format!("creating temp dir for {brick}"),
+        source,
+    })?;
+    let vfs = CountingVfs::register();
+    let db_path = tmp.path().join("frontier-run.sqlite");
+    let mut connection = open_frontier_spill_db(&db_path, vfs.name(), &brick)?;
+
+    let metrics = Metrics::none();
+    let invariants = Invariants::new(Scope::default(), Bounds::default()).map_err(|err| {
+        MicroError::WorkerFailed {
+            brick: brick.clone(),
+            detail: format!("building Frontier Invariants failed: {err}"),
+        }
+    })?;
+    invariants.count_on(metrics.counted_work().clone());
+
+    let commits = Arc::new(AtomicU64::new(0));
+    let acknowledged = Arc::clone(&commits);
+    invariants.hold_unwritten(
+        SharedBudget::new(budget_bytes),
+        move || acknowledged.load(Ordering::SeqCst),
+        &metrics,
+    );
+    invariants
+        .fill_memory(&connection)
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: brick.clone(),
+            detail: format!("filling Frontier memory failed: {err}"),
+        })?;
+
+    let policy = Policy::new(&["*"], &[] as &[&str]).map_err(|err| MicroError::WorkerFailed {
+        brick: brick.clone(),
+        detail: format!("creating Frontier egress Policy failed: {err}"),
+    })?;
+    let seed_url = format!("https://frontier.{DEV_HOST_SUFFIX}{DEV_PATH_PREFIX}/");
+    let (added, duplicates, spilled_batches) = admit_spill_batches(
+        &mut connection,
+        &invariants,
+        &policy,
+        &commits,
+        &seed_url,
+        total_urls,
+        &brick,
+    )?;
+
+    let sqlite_visited_rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM visited", [], |row| row.get(0))
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: brick.clone(),
+            detail: format!("counting SQLite visited rows failed: {err}"),
+        })?;
+    let sqlite_visited_rows = u64::try_from(sqlite_visited_rows).unwrap_or(0);
+    let sqlite_file_bytes = std::fs::metadata(&db_path).map_or(0, |m| m.len());
+
     let mut extra = BTreeMap::new();
-    extra.insert("added".to_owned(), serde_json::json!(added));
+    extra.insert("exact_dedup".to_owned(), serde_json::json!(true));
     extra.insert(
-        "duplicates_confirmed".to_owned(),
-        serde_json::json!(duplicates_confirmed),
+        "ram_budget_bytes".to_owned(),
+        serde_json::json!(budget_bytes),
+    );
+    extra.insert("unique_added".to_owned(), serde_json::json!(added));
+    extra.insert(
+        "duplicates_rejected".to_owned(),
+        serde_json::json!(duplicates),
     );
     extra.insert(
-        "spilled_segments".to_owned(),
-        serde_json::json!(spill_segments.len()),
+        "sqlite_visited_rows".to_owned(),
+        serde_json::json!(sqlite_visited_rows),
     );
     extra.insert(
-        "spilled_lookups".to_owned(),
-        serde_json::json!(spilled_lookups),
-    );
-    extra.insert("budget_bytes".to_owned(), serde_json::json!(budget_bytes));
-    extra.insert(
-        "memory_held_bytes".to_owned(),
-        serde_json::json!(ram_held_bytes),
+        "spilled_batches".to_owned(),
+        serde_json::json!(spilled_batches),
     );
     extra.insert(
-        "spill_file_bytes".to_owned(),
-        serde_json::json!(file_size_or_zero(&spill_path)),
+        "sqlite_file_bytes".to_owned(),
+        serde_json::json!(sqlite_file_bytes),
     );
 
     Ok(WorkerOutput {
         family: "frontier".to_owned(),
         case: case.to_owned(),
-        units_completed: urls,
+        units_completed: u64::try_from(total_urls).unwrap_or(u64::MAX),
         unit_label: "urls".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: vfs,
+        counted_work: snapshot_counted_work(metrics.counted_work()),
+        counting_vfs: CountingVfsMetrics {
+            syncs: vfs.syncs(),
+            opens: vfs.opens(),
+        },
         tokio_runtime: None,
         extra,
     })
 }
 
-fn exact_key_for_url(id: u64) -> u64 {
-    // Bijective SplitMix64 mixing so synthetic URL keys exercise unordered inserts
-    // with zero collisions across 0..10M+.
-    let mut z = id.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+fn run_spill_10k(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    // 8 KiB budget guarantees real SQLite spill even at 1,500 URLs in counted mode.
+    run_spill_tier("spill-10k", 1_500, 10_000, 8 * 1024, 64 * 1024, options)
 }
 
-fn flush_sorted_segment(
-    file: &mut File,
-    ram_hot: &mut Vec<u64>,
-    vfs: &mut CountingVfsMetrics,
-) -> Result<u64, MicroError> {
-    ram_hot.sort_unstable();
-    let count = u64::try_from(ram_hot.len()).unwrap_or(0);
-    {
-        let mut writer = BufWriter::new(&*file);
-        for key in ram_hot.iter() {
-            writer
-                .write_all(&key.to_le_bytes())
-                .map_err(|source| MicroError::Io {
-                    context: "writing sorted frontier spill segment".to_owned(),
-                    source,
-                })?;
-        }
-        writer.flush().map_err(|source| MicroError::Io {
-            context: "flushing frontier spill segment".to_owned(),
-            source,
-        })?;
-    }
-    file.sync_data().map_err(|source| MicroError::Io {
-        context: "syncing frontier spill segment".to_owned(),
-        source,
-    })?;
-    vfs.syncs = vfs.syncs.saturating_add(1);
-    ram_hot.clear();
-    Ok(count)
+fn run_spill_100k(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    run_spill_tier("spill-100k", 2_500, 100_000, 16 * 1024, 256 * 1024, options)
 }
 
-fn binary_search_spill_segments(
-    reader: &mut BufReader<File>,
-    segments: &[(u64, u64)],
-    target: u64,
-) -> Result<bool, MicroError> {
-    let mut buf = [0u8; 8];
-    for &(base_offset, count) in segments {
-        let mut lo = 0u64;
-        let mut hi = count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            reader
-                .seek(SeekFrom::Start(base_offset + mid * 8))
-                .map_err(|source| MicroError::Io {
-                    context: "seeking spill segment".to_owned(),
-                    source,
-                })?;
-            reader
-                .read_exact(&mut buf)
-                .map_err(|source| MicroError::Io {
-                    context: "reading spilled key".to_owned(),
-                    source,
-                })?;
-            let value = u64::from_le_bytes(buf);
-            match value.cmp(&target) {
-                std::cmp::Ordering::Equal => return Ok(true),
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-            }
-        }
-    }
-    Ok(false)
+fn run_spill_1m(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    run_spill_tier(
+        "spill-1m",
+        4_000,
+        1_000_000,
+        32 * 1024,
+        1024 * 1024,
+        options,
+    )
 }
 
-fn file_size_or_zero(path: &Path) -> u64 {
-    std::fs::metadata(path).map_or(0, |m| m.len())
+fn run_spill_10m(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    run_spill_tier(
+        "spill-10m",
+        5_000,
+        10_000_000,
+        32 * 1024,
+        4 * 1024 * 1024,
+        options,
+    )
 }

@@ -1,42 +1,69 @@
 //! Layer 1 `ipc-runtime` atomic microbenchmark brick family (#4166):
-//! JSON-RPC transports (`stdio`, `WebSocket`, Rust `Linked` in-process),
-//! typed framing/encode/decode on small and large payloads (`goodfetch-protocol`),
-//! Tokio analysis/blocking pool hand-offs, and `Run state` actor round-trip
-//! contention.
+//! real `goodfetch-engine` JSON-RPC dispatch over stdio/in-memory pipe,
+//! loopback WebSocket bridged into `Engine`, Rust `Linked` in-process engine
+//! dispatch, real `goodfetch-engine::framing::{Framer, decode}` on small and
+//! large payloads, Tokio blocking pool hand-off queued-before-start depth,
+//! and real `goodfetch-engine::run_state::RunState` single-owner actor
+//! contention across 8 concurrent callers.
 #![expect(
     clippy::disallowed_types,
-    reason = "goodfetch-bench IPC WebSocket loopback transport binds 127.0.0.1:0 and tracks blocking queue depth with atomics (ADR 0060)"
+    reason = "goodfetch-bench IPC WebSocket loopback binds 127.0.0.1:0 and tracks blocking queue depth with atomics outside loom scope (ADR 0060)"
+)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "goodfetch-bench IPC bricks configure temporary Goodfetch homes and RunState SQLite files synchronously (STYLE.md)"
 )]
 
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::UNIX_EPOCH;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_counted_work::CountedWork;
-use goodfetch_protocol::jsonrpc::{Request, RequestId, Response, Version};
-use goodfetch_runtime::{Threads, named};
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::framing::{Frame, Framer, MAX_MESSAGE_BYTES, decode};
+use goodfetch_engine::home::{Home, RunStateLocation};
+use goodfetch_engine::politeness::PolitenessOptions;
+use goodfetch_engine::run_state::{Durability, RunState, RunStateOptions, RunStateTables};
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_engine::transport::{self, Network};
+use goodfetch_engine::{Channel, Composition, Dependencies, Engine, Identity};
+use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
+use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::jsonrpc::{Request, RequestId, Version};
+use goodfetch_test_support::CountingVfs;
+use serde_json::json;
+use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use crate::bricks::{BrickRunOptions, BrickSpec};
-use crate::schema::{CountingVfsMetrics, MicroError, TrialMode, WorkerOutput};
+use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
+use crate::schema::{CountingVfsMetrics, MicroError, WorkerOutput};
 use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
 use crate::workloads::generate_dev_html_specimen;
 
 const ENGINE_BENCH_TARGET: &str = "goodfetch-engine/benches/instructions";
 const ENGINE_COUNTS_TARGET: &str = "goodfetch-engine/examples/counts";
 
+const ACTOR_TABLES: RunStateTables = RunStateTables {
+    name: "bench_ipc_actor",
+    statements: &["CREATE TABLE IF NOT EXISTS actor_events (
+            seq INTEGER NOT NULL PRIMARY KEY,
+            caller INTEGER NOT NULL
+        ) STRICT"],
+};
+
 /// Registered `ipc-runtime` atomic brick cases.
 pub const BRICKS: [BrickSpec; 7] = [
     BrickSpec {
         family: "ipc-runtime",
         case: "transport-stdio",
-        description: "Newline-delimited JSON-RPC round-trips over duplex stdio pipes",
+        description: "Real goodfetch-engine Attached newline-delimited JSON-RPC dispatch over stream pipe",
         unit_label: "messages",
         default_scale: 1_000,
         adblock_seeded: false,
@@ -47,9 +74,9 @@ pub const BRICKS: [BrickSpec; 7] = [
     BrickSpec {
         family: "ipc-runtime",
         case: "transport-websocket",
-        description: "JSON-RPC round-trips over loopback WebSocket (tokio-tungstenite)",
+        description: "Real goodfetch-engine JSON-RPC round-trips over loopback WebSocket (tokio-tungstenite)",
         unit_label: "messages",
-        default_scale: 500,
+        default_scale: 400,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: Some(ENGINE_COUNTS_TARGET),
@@ -58,9 +85,9 @@ pub const BRICKS: [BrickSpec; 7] = [
     BrickSpec {
         family: "ipc-runtime",
         case: "transport-linked",
-        description: "Rust Linked in-process JSON-RPC round-trips over bounded mpsc channels",
+        description: "Real goodfetch-engine in-process Linked dispatch (Engine::run_attached on Network::InMemory)",
         unit_label: "messages",
-        default_scale: 5_000,
+        default_scale: 1_000,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: Some(ENGINE_BENCH_TARGET),
@@ -69,7 +96,7 @@ pub const BRICKS: [BrickSpec; 7] = [
     BrickSpec {
         family: "ipc-runtime",
         case: "framing-small",
-        description: "Typed JSON-RPC encode/decode framing on small (~128 B) control messages",
+        description: "Real goodfetch-engine::framing Framer + decode on small (~128 B) JSON-RPC control lines",
         unit_label: "messages",
         default_scale: 10_000,
         adblock_seeded: false,
@@ -80,7 +107,7 @@ pub const BRICKS: [BrickSpec; 7] = [
     BrickSpec {
         family: "ipc-runtime",
         case: "framing-large",
-        description: "Typed JSON-RPC encode/decode framing on large (~64 KiB) extracted page payloads",
+        description: "Real goodfetch-engine::framing Framer + decode on large (~64 KiB) extracted page lines",
         unit_label: "messages",
         default_scale: 200,
         adblock_seeded: false,
@@ -91,7 +118,7 @@ pub const BRICKS: [BrickSpec; 7] = [
     BrickSpec {
         family: "ipc-runtime",
         case: "tokio-pool-handoff",
-        description: "Tokio async worker to analysis/blocking pool hand-off latency and queue depth",
+        description: "Tokio async worker to blocking pool hand-off latency and queued-before-start depth",
         unit_label: "handoffs",
         default_scale: 512,
         adblock_seeded: false,
@@ -102,9 +129,9 @@ pub const BRICKS: [BrickSpec; 7] = [
     BrickSpec {
         family: "ipc-runtime",
         case: "run-state-actor",
-        description: "Run state single-owner actor round-trip contention across 8 concurrent callers",
+        description: "Real goodfetch-engine::run_state::RunState single-owner actor contention across 8 concurrent callers",
         unit_label: "round_trips",
-        default_scale: 4_000,
+        default_scale: 512,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: Some(ENGINE_BENCH_TARGET),
@@ -112,298 +139,367 @@ pub const BRICKS: [BrickSpec; 7] = [
     },
 ];
 
-fn scaled(options: &BrickRunOptions, counted_default: u64, wall_default: u64) -> u64 {
-    options.scale_override.unwrap_or(match options.mode {
-        TrialMode::Counted => counted_default,
-        TrialMode::Wall => wall_default,
+fn build_engine(brick: &str) -> Result<Engine, MicroError> {
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default().with(goodfetch_engine::contribution());
+    Engine::new(identity, &composition).map_err(|err| MicroError::WorkerFailed {
+        brick: brick.to_owned(),
+        detail: format!("Engine::new failed: {err}"),
     })
 }
 
-fn build_runtime(
-    workers: usize,
-    blocking: usize,
-) -> Result<goodfetch_runtime::Runtime, MicroError> {
-    named(Threads {
-        workers: NonZeroUsize::new(workers.max(1)),
-        blocking: NonZeroUsize::new(blocking.max(1)).expect("invariant: blocking >= 1"),
+fn engine_dependencies(home: &std::path::Path, blocking: BlockingPolicy) -> Dependencies {
+    Dependencies {
+        environment: BTreeMap::new(),
+        keychain: goodfetch_engine::secrets::Keychain::absent(),
+        home: Home::new(home.to_owned()),
+        clock: Clock::paused(UNIX_EPOCH),
+        entropy: Entropy::seeded(0),
+        blocking,
+        run_state_location: RunStateLocation::PerMajor,
+        run_state: RunStateOptions::default(),
+        politeness: PolitenessOptions::default(),
+    }
+}
+
+fn hello_line() -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "hello",
+        "params": {
+            "protocol_version": PROTOCOL_VERSION.to_string(),
+            "surface": "rust",
+            "needs": "collie",
+            "product_version": "0.0.0",
+        }
     })
-    .map_err(|source| MicroError::Io {
-        context: "creating Tokio runtime for ipc-runtime brick".to_owned(),
+    .to_string()
+}
+
+async fn drive_pipe_client(
+    dialer: transport::InMemoryDialer,
+    brick_ref: &str,
+    messages: u64,
+    pipelined: bool,
+) -> Result<(u64, u64), MicroError> {
+    let (reader, mut writer) = dialer
+        .connect()
+        .await
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: brick_ref.to_owned(),
+            detail: format!("dialing engine failed: {err}"),
+        })?
+        .split();
+    let mut lines = BufReader::new(reader).lines();
+    let hello = format!("{}\n", hello_line());
+    writer
+        .write_all(hello.as_bytes())
+        .await
+        .map_err(|source| MicroError::Io {
+            context: format!("{brick_ref}: sending hello"),
+            source,
+        })?;
+    let _hello_reply = lines
+        .next_line()
+        .await
+        .map_err(|source| MicroError::Io {
+            context: format!("{brick_ref}: reading hello reply"),
+            source,
+        })?
+        .ok_or_else(|| MicroError::WorkerFailed {
+            brick: brick_ref.to_owned(),
+            detail: "engine closed before hello reply".to_owned(),
+        })?;
+
+    if pipelined {
+        let send_task = async {
+            let mut batch = Vec::with_capacity(usize::try_from(messages).unwrap_or(64) * 64);
+            for id in 1..=messages {
+                batch.extend_from_slice(
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"method":"engine.info","params":{{}}}}"#
+                    )
+                    .as_bytes(),
+                );
+                batch.push(b'\n');
+            }
+            writer.write_all(&batch).await?;
+            writer.shutdown().await?;
+            Ok::<(), std::io::Error>(())
+        };
+        let recv_task = async {
+            let mut count = 0u64;
+            let mut byte_sum = 0u64;
+            while let Some(line) = lines.next_line().await? {
+                byte_sum = byte_sum.saturating_add(line.len() as u64);
+                count = count.saturating_add(1);
+            }
+            Ok::<(u64, u64), std::io::Error>((count, byte_sum))
+        };
+        let (sent, got) = tokio::join!(send_task, recv_task);
+        sent.map_err(|source| MicroError::Io {
+            context: format!("{brick_ref}: sending pipelined engine.info"),
+            source,
+        })?;
+        return got.map_err(|source| MicroError::Io {
+            context: format!("{brick_ref}: reading pipelined replies"),
+            source,
+        });
+    }
+
+    let mut received = 0u64;
+    let mut bytes = 0u64;
+    for id in 1..=messages {
+        let line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"engine.info\",\"params\":{{}}}}\n"
+        );
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|source| MicroError::Io {
+                context: format!("{brick_ref}: sending request {id}"),
+                source,
+            })?;
+        let reply = lines
+            .next_line()
+            .await
+            .map_err(|source| MicroError::Io {
+                context: format!("{brick_ref}: reading reply {id}"),
+                source,
+            })?
+            .ok_or_else(|| MicroError::WorkerFailed {
+                brick: brick_ref.to_owned(),
+                detail: format!("engine closed before reply {id}"),
+            })?;
+        bytes = bytes.saturating_add(reply.len() as u64);
+        received = received.saturating_add(1);
+    }
+    let _ = writer.shutdown().await;
+    Ok((received, bytes))
+}
+
+fn run_engine_pipe_transport(
+    case: &str,
+    transport_label: &str,
+    blocking: BlockingPolicy,
+    messages: u64,
+    pipelined: bool,
+) -> Result<WorkerOutput, MicroError> {
+    let brick = format!("ipc-runtime/{case}");
+    let home = TempDir::new().map_err(|source| MicroError::Io {
+        context: format!("creating temp home for {brick}"),
         source,
+    })?;
+    let engine = build_engine(&brick)?;
+    let runtime = build_runtime(&brick, 2, 1)?;
+    let handle = runtime.handle();
+    let before = TokioMetricsSnapshot::capture(handle);
+
+    let (replies, total_bytes) = runtime.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let deps = engine_dependencies(home.path(), blocking);
+        let (served, res) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            drive_pipe_client(dialer, &brick, messages, pipelined)
+        );
+        served.map_err(|err| MicroError::WorkerFailed {
+            brick: brick.clone(),
+            detail: format!("Engine::run_attached failed: {err}"),
+        })?;
+        res
+    })?;
+
+    let after = TokioMetricsSnapshot::capture(handle);
+    let mut extra = BTreeMap::new();
+    extra.insert("transport".to_owned(), serde_json::json!(transport_label));
+    extra.insert("pipelined".to_owned(), serde_json::json!(pipelined));
+    extra.insert("reply_bytes".to_owned(), serde_json::json!(total_bytes));
+
+    Ok(WorkerOutput {
+        family: "ipc-runtime".to_owned(),
+        case: case.to_owned(),
+        units_completed: replies,
+        unit_label: "messages".to_owned(),
+        counted_work: snapshot_counted_work(&CountedWork::default()),
+        counting_vfs: CountingVfsMetrics::default(),
+        tokio_runtime: Some(before.delta_to(after)),
+        extra,
     })
-}
-
-fn sample_request(id: i64) -> Request {
-    Request {
-        jsonrpc: Version,
-        id: RequestId::Number(id),
-        method: "engine.info".to_owned(),
-        params: Some(serde_json::json!({})),
-    }
-}
-
-fn sample_response(id: RequestId, payload: serde_json::Value) -> Response {
-    Response {
-        jsonrpc: Version,
-        id,
-        result: payload,
-    }
 }
 
 fn run_transport_stdio(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let count = scaled(options, 100, 1_000);
-    let runtime = build_runtime(2, 1)?;
-    let handle = runtime.handle();
-    let before = TokioMetricsSnapshot::capture(handle);
-
-    let bytes_exchanged = runtime.block_on(async move {
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let (server_read, mut server_write) = tokio::io::split(server_io);
-        let (client_read, mut client_write) = tokio::io::split(client_io);
-
-        let mut set = JoinSet::new();
-        set.spawn(async move {
-            let mut reader = BufReader::new(server_read);
-            let mut line = String::new();
-            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                let req: Request = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
-                let resp = sample_response(req.id, serde_json::json!({"ok": true}));
-                let mut encoded = serde_json::to_string(&resp).map_err(|e| e.to_string())?;
-                encoded.push('\n');
-                server_write
-                    .write_all(encoded.as_bytes())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                line.clear();
-            }
-            Ok::<(), String>(())
-        });
-
-        let mut client_reader = BufReader::new(client_read);
-        let mut resp_line = String::new();
-        let mut total_bytes = 0u64;
-        for id in 1..=i64::try_from(count).unwrap_or(i64::MAX) {
-            let mut encoded =
-                serde_json::to_string(&sample_request(id)).map_err(|source| MicroError::Json {
-                    context: "encoding stdio JSON-RPC request".to_owned(),
-                    source,
-                })?;
-            encoded.push('\n');
-            total_bytes = total_bytes.saturating_add(u64::try_from(encoded.len()).unwrap_or(0));
-            client_write
-                .write_all(encoded.as_bytes())
-                .await
-                .map_err(|source| MicroError::Io {
-                    context: "writing stdio JSON-RPC request".to_owned(),
-                    source,
-                })?;
-            resp_line.clear();
-            let n = client_reader
-                .read_line(&mut resp_line)
-                .await
-                .map_err(|source| MicroError::Io {
-                    context: "reading stdio JSON-RPC response".to_owned(),
-                    source,
-                })?;
-            total_bytes = total_bytes.saturating_add(u64::try_from(n).unwrap_or(0));
-            let resp: Response =
-                serde_json::from_str(resp_line.trim()).map_err(|source| MicroError::Json {
-                    context: "decoding stdio JSON-RPC response".to_owned(),
-                    source,
-                })?;
-            std::hint::black_box(resp);
-        }
-        drop(client_write);
-        while let Some(res) = set.join_next().await {
-            res.map_err(|e| MicroError::WorkerFailed {
-                brick: "ipc-runtime/transport-stdio".to_owned(),
-                detail: e.to_string(),
-            })?
-            .map_err(|detail| MicroError::WorkerFailed {
-                brick: "ipc-runtime/transport-stdio".to_owned(),
-                detail,
-            })?;
-        }
-        Ok::<u64, MicroError>(total_bytes)
-    })?;
-
-    let after = TokioMetricsSnapshot::capture(handle);
-    let mut extra = BTreeMap::new();
-    extra.insert("transport".to_owned(), serde_json::json!("stdio"));
-    extra.insert(
-        "bytes_exchanged".to_owned(),
-        serde_json::json!(bytes_exchanged),
-    );
-
-    Ok(WorkerOutput {
-        family: "ipc-runtime".to_owned(),
-        case: "transport-stdio".to_owned(),
-        units_completed: count,
-        unit_label: "messages".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
-        tokio_runtime: Some(before.delta_to(after)),
-        extra,
-    })
-}
-
-async fn serve_ws_echo(listener: TcpListener) -> Result<(), String> {
-    let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
-    let mut ws = tokio_tungstenite::accept_async(stream)
-        .await
-        .map_err(|e| e.to_string())?;
-    while let Some(msg) = ws.next().await {
-        match msg.map_err(|e| e.to_string())? {
-            WsMessage::Text(text) => {
-                let req: Request =
-                    serde_json::from_str(text.as_str()).map_err(|e| e.to_string())?;
-                let resp = sample_response(req.id, serde_json::json!({"ok": true}));
-                let encoded = serde_json::to_string(&resp).map_err(|e| e.to_string())?;
-                ws.send(WsMessage::Text(encoded.into()))
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            WsMessage::Close(_) => break,
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn run_transport_websocket(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let count = scaled(options, 40, 500);
-    let runtime = build_runtime(2, 1)?;
-    let handle = runtime.handle();
-    let before = TokioMetricsSnapshot::capture(handle);
-
-    let bytes_exchanged = runtime.block_on(async move {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|source| MicroError::Io {
-                context: "binding WebSocket loopback listener".to_owned(),
-                source,
-            })?;
-        let addr = listener.local_addr().map_err(|source| MicroError::Io {
-            context: "reading WebSocket listener address".to_owned(),
-            source,
-        })?;
-
-        let mut set = JoinSet::new();
-        set.spawn(serve_ws_echo(listener));
-
-        let stream = TcpStream::connect(addr)
-            .await
-            .map_err(|source| MicroError::Io {
-                context: "connecting WebSocket loopback client".to_owned(),
-                source,
-            })?;
-        let url = format!("ws://{addr}/rpc");
-        let (mut ws, _) = tokio_tungstenite::client_async(url, stream)
-            .await
-            .map_err(|err| MicroError::WorkerFailed {
-                brick: "ipc-runtime/transport-websocket".to_owned(),
-                detail: format!("WebSocket handshake failed: {err}"),
-            })?;
-
-        let mut total_bytes = 0u64;
-        for id in 1..=i64::try_from(count).unwrap_or(i64::MAX) {
-            let encoded =
-                serde_json::to_string(&sample_request(id)).map_err(|source| MicroError::Json {
-                    context: "encoding WebSocket JSON-RPC request".to_owned(),
-                    source,
-                })?;
-            total_bytes = total_bytes.saturating_add(u64::try_from(encoded.len()).unwrap_or(0));
-            ws.send(WsMessage::Text(encoded.into()))
-                .await
-                .map_err(|err| MicroError::WorkerFailed {
-                    brick: "ipc-runtime/transport-websocket".to_owned(),
-                    detail: err.to_string(),
-                })?;
-            if let Some(Ok(WsMessage::Text(reply))) = ws.next().await {
-                total_bytes = total_bytes.saturating_add(u64::try_from(reply.len()).unwrap_or(0));
-                let resp: Response =
-                    serde_json::from_str(reply.as_str()).map_err(|source| MicroError::Json {
-                        context: "decoding WebSocket JSON-RPC response".to_owned(),
-                        source,
-                    })?;
-                std::hint::black_box(resp);
-            }
-        }
-        let _ = ws.close(None).await;
-        while let Some(res) = set.join_next().await {
-            res.map_err(|e| MicroError::WorkerFailed {
-                brick: "ipc-runtime/transport-websocket".to_owned(),
-                detail: e.to_string(),
-            })?
-            .map_err(|detail| MicroError::WorkerFailed {
-                brick: "ipc-runtime/transport-websocket".to_owned(),
-                detail,
-            })?;
-        }
-        Ok::<u64, MicroError>(total_bytes)
-    })?;
-
-    let after = TokioMetricsSnapshot::capture(handle);
-    let mut extra = BTreeMap::new();
-    extra.insert("transport".to_owned(), serde_json::json!("websocket"));
-    extra.insert(
-        "bytes_exchanged".to_owned(),
-        serde_json::json!(bytes_exchanged),
-    );
-
-    Ok(WorkerOutput {
-        family: "ipc-runtime".to_owned(),
-        case: "transport-websocket".to_owned(),
-        units_completed: count,
-        unit_label: "messages".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
-        tokio_runtime: Some(before.delta_to(after)),
-        extra,
-    })
+    let messages = options.scale(100, 1_000);
+    run_engine_pipe_transport(
+        "transport-stdio",
+        "stdio_attached_engine",
+        BlockingPolicy::Threads,
+        messages,
+        false,
+    )
 }
 
 fn run_transport_linked(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let count = scaled(options, 500, 5_000);
-    let runtime = build_runtime(2, 1)?;
+    let messages = options.scale(200, 1_000);
+    run_engine_pipe_transport(
+        "transport-linked",
+        "linked_in_process_engine",
+        BlockingPolicy::Inline,
+        messages,
+        true,
+    )
+}
+
+async fn drive_websocket_client(
+    addr: std::net::SocketAddr,
+    messages: u64,
+) -> Result<(u64, u64), MicroError> {
+    let tcp = TcpStream::connect(addr)
+        .await
+        .map_err(|source| MicroError::Io {
+            context: "connecting loopback WebSocket client".to_owned(),
+            source,
+        })?;
+    let _ = tcp.set_nodelay(true);
+    let url = format!("ws://{addr}/rpc");
+    let (ws, _) = tokio_tungstenite::client_async(url, tcp)
+        .await
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: "ipc-runtime/transport-websocket".to_owned(),
+            detail: format!("WebSocket handshake failed: {err}"),
+        })?;
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    ws_tx
+        .send(WsMessage::Text(hello_line().into()))
+        .await
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: "ipc-runtime/transport-websocket".to_owned(),
+            detail: format!("sending WebSocket hello failed: {err}"),
+        })?;
+    let _ = ws_rx.next().await;
+
+    let mut received = 0u64;
+    let mut bytes = 0u64;
+    for id in 1..=messages {
+        let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"engine.info","params":{{}}}}"#);
+        ws_tx
+            .send(WsMessage::Text(req.into()))
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "ipc-runtime/transport-websocket".to_owned(),
+                detail: format!("sending WebSocket frame {id} failed: {err}"),
+            })?;
+        let Some(Ok(WsMessage::Text(reply))) = ws_rx.next().await else {
+            return Err(MicroError::WorkerFailed {
+                brick: "ipc-runtime/transport-websocket".to_owned(),
+                detail: format!("missing WebSocket reply {id}"),
+            });
+        };
+        bytes = bytes.saturating_add(reply.len() as u64);
+        received = received.saturating_add(1);
+    }
+    let _ = ws_tx.send(WsMessage::Close(None)).await;
+    Ok((received, bytes))
+}
+
+fn run_transport_websocket(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let messages = options.scale(48, 400);
+    let home = TempDir::new().map_err(|source| MicroError::Io {
+        context: "creating temp home for ipc-runtime/transport-websocket".to_owned(),
+        source,
+    })?;
+    let engine = build_engine("ipc-runtime/transport-websocket")?;
+    let runtime = build_runtime("ipc-runtime/transport-websocket", 2, 1)?;
     let handle = runtime.handle();
     let before = TokioMetricsSnapshot::capture(handle);
 
-    let completed = runtime.block_on(async move {
-        let (tx, mut rx) = mpsc::channel::<(Request, oneshot::Sender<Response>)>(64);
-        let mut set = JoinSet::new();
-        set.spawn(async move {
-            while let Some((req, reply)) = rx.recv().await {
-                let _ = reply.send(sample_response(req.id, serde_json::json!({"ok": true})));
+    let (replies, total_bytes) = runtime.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let deps = engine_dependencies(home.path(), BlockingPolicy::Inline);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|source| MicroError::Io {
+                context: "binding loopback WebSocket listener".to_owned(),
+                source,
+            })?;
+        let addr = listener.local_addr().map_err(|source| MicroError::Io {
+            context: "reading loopback WebSocket addr".to_owned(),
+            source,
+        })?;
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+        let bridge_task = tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut stop_rx => {}
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { return; };
+                    let _ = stream.set_nodelay(true);
+                    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                    let Ok(conn) = dialer.connect().await else { return; };
+                    let (mut ws_tx, mut ws_rx) = ws.split();
+                    let (eng_reader, mut eng_writer) = conn.split();
+                    let mut eng_lines = BufReader::new(eng_reader).lines();
+
+                    while let Some(Ok(frame)) = ws_rx.next().await {
+                        let text = match frame {
+                            WsMessage::Text(t) => t,
+                            WsMessage::Close(_) => break,
+                            _ => continue,
+                        };
+                        if eng_writer.write_all(text.as_bytes()).await.is_err()
+                            || eng_writer.write_all(b"\n").await.is_err()
+                        {
+                            break;
+                        }
+                        if let Ok(Some(reply_line)) = eng_lines.next_line().await {
+                            if ws_tx.send(WsMessage::Text(reply_line.into())).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    let _ = eng_writer.shutdown().await;
+                }
             }
         });
 
-        let mut done = 0u64;
-        for id in 1..=i64::try_from(count).unwrap_or(i64::MAX) {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if tx.send((sample_request(id), reply_tx)).await.is_ok()
-                && let Ok(resp) = reply_rx.await
-            {
-                std::hint::black_box(resp);
-                done = done.saturating_add(1);
-            }
-        }
-        drop(tx);
-        while set.join_next().await.is_some() {}
-        done
-    });
+        let client_task = async {
+            let res = drive_websocket_client(addr, messages).await;
+            let _ = stop_tx.send(());
+            let _ = bridge_task.await;
+            res
+        };
+
+        let (served, res) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            client_task
+        );
+        served.map_err(|err| MicroError::WorkerFailed {
+            brick: "ipc-runtime/transport-websocket".to_owned(),
+            detail: format!("Engine::run_attached failed: {err}"),
+        })?;
+        res
+    })?;
 
     let after = TokioMetricsSnapshot::capture(handle);
     let mut extra = BTreeMap::new();
     extra.insert(
         "transport".to_owned(),
-        serde_json::json!("linked-in-process"),
+        serde_json::json!("websocket_engine"),
     );
+    extra.insert("reply_bytes".to_owned(), serde_json::json!(total_bytes));
 
     Ok(WorkerOutput {
         family: "ipc-runtime".to_owned(),
-        case: "transport-linked".to_owned(),
-        units_completed: completed,
+        case: "transport-websocket".to_owned(),
+        units_completed: replies,
         unit_label: "messages".to_owned(),
         counted_work: snapshot_counted_work(&CountedWork::default()),
         counting_vfs: CountingVfsMetrics::default(),
@@ -412,53 +508,62 @@ fn run_transport_linked(options: &BrickRunOptions) -> Result<WorkerOutput, Micro
     })
 }
 
-fn run_framing_small(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let count = scaled(options, 1_000, 10_000);
-    run_framing_payload(
-        "framing-small",
-        count,
-        &serde_json::json!({"status": "ready", "version": "0.1"}),
-    )
-}
-
-fn run_framing_large(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let count = scaled(options, 16, 200);
-    let specimen = generate_dev_html_specimen("ipc-runtime", "framing-large", 280, true);
-    run_framing_payload(
-        "framing-large",
-        count,
-        &serde_json::json!({"html": specimen}),
-    )
-}
-
 fn run_framing_payload(
-    case: &'static str,
-    count: u64,
-    payload: &serde_json::Value,
+    case: &str,
+    messages: u64,
+    payload: serde_json::Value,
 ) -> Result<WorkerOutput, MicroError> {
+    let brick = format!("ipc-runtime/{case}");
+    let request = Request {
+        jsonrpc: Version,
+        id: RequestId::Number(1),
+        method: "engine.info".to_owned(),
+        params: Some(payload),
+    };
+    let mut encoded = serde_json::to_vec(&request).map_err(|source| MicroError::Json {
+        context: format!("encoding sample frame for {brick}"),
+        source,
+    })?;
+    encoded.push(b'\n');
+
+    let mut framer = Framer::new(MAX_MESSAGE_BYTES);
+    let mut parsed_batch = Vec::with_capacity(1);
+    let mut decoded_count = 0u64;
     let mut total_bytes = 0u64;
-    for id in 1..=i64::try_from(count).unwrap_or(i64::MAX) {
-        let resp = sample_response(RequestId::Number(id), payload.clone());
-        let encoded = serde_json::to_vec(&resp).map_err(|source| MicroError::Json {
-            context: format!("encoding {case} JSON-RPC frame"),
-            source,
-        })?;
-        total_bytes = total_bytes.saturating_add(u64::try_from(encoded.len()).unwrap_or(0));
-        let decoded: Response =
-            serde_json::from_slice(&encoded).map_err(|source| MicroError::Json {
-                context: format!("decoding {case} JSON-RPC frame"),
-                source,
-            })?;
-        std::hint::black_box(decoded);
+
+    for _ in 0..messages {
+        parsed_batch.clear();
+        framer.feed(&encoded, &mut parsed_batch);
+        for frame in parsed_batch.drain(..) {
+            match frame {
+                Frame::Line(line) => {
+                    let line_len = line.len() as u64;
+                    let msg = decode(line).map_err(|err| MicroError::WorkerFailed {
+                        brick: brick.clone(),
+                        detail: format!("goodfetch_engine::framing::decode failed: {err}"),
+                    })?;
+                    std::hint::black_box(&msg);
+                    total_bytes = total_bytes.saturating_add(line_len);
+                    decoded_count = decoded_count.saturating_add(1);
+                }
+                Frame::TooLarge => {
+                    return Err(MicroError::WorkerFailed {
+                        brick,
+                        detail: "frame exceeded MAX_MESSAGE_BYTES".to_owned(),
+                    });
+                }
+            }
+        }
     }
 
     let mut extra = BTreeMap::new();
-    extra.insert("framed_bytes".to_owned(), serde_json::json!(total_bytes));
+    extra.insert("frame_bytes".to_owned(), serde_json::json!(encoded.len()));
+    extra.insert("total_bytes".to_owned(), serde_json::json!(total_bytes));
 
     Ok(WorkerOutput {
         family: "ipc-runtime".to_owned(),
         case: case.to_owned(),
-        units_completed: count,
+        units_completed: decoded_count,
         unit_label: "messages".to_owned(),
         counted_work: snapshot_counted_work(&CountedWork::default()),
         counting_vfs: CountingVfsMetrics::default(),
@@ -467,49 +572,109 @@ fn run_framing_payload(
     })
 }
 
+fn run_framing_small(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let messages = options.scale(1_000, 10_000);
+    run_framing_payload(
+        "framing-small",
+        messages,
+        json!({ "status": "ok", "seq": 42, "surface": "rust" }),
+    )
+}
+
+fn run_framing_large(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let messages = options.scale(24, 200);
+    let html = generate_dev_html_specimen("ipc-runtime", "framing-large", 160, true);
+    run_framing_payload(
+        "framing-large",
+        messages,
+        json!({ "html": html, "status": 200 }),
+    )
+}
+
 fn run_tokio_pool_handoff(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let handoffs = scaled(options, 64, 512);
-    let runtime = build_runtime(2, 4)?;
+    let handoffs = options.scale(64, 512);
+    let max_concurrent: usize = 16;
+    let runtime = build_runtime("ipc-runtime/tokio-pool-handoff", 2, 4)?;
     let handle = runtime.handle();
     let before = TokioMetricsSnapshot::capture(handle);
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let peak_depth = Arc::new(AtomicUsize::new(0));
-    let peak_ref = Arc::clone(&peak_depth);
 
-    let completed = runtime.block_on(async move {
+    let (completed, peak_queued, peak_in_flight) = runtime.block_on(async move {
+        let pending_queue = Arc::new(AtomicUsize::new(0));
+        let peak_pending = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_active = Arc::new(AtomicUsize::new(0));
         let mut set = JoinSet::new();
+        let mut launched = 0u64;
         let mut done = 0u64;
-        for seq in 0..handoffs {
-            let cur = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-            peak_ref.fetch_max(cur, Ordering::AcqRel);
-            let counter = Arc::clone(&in_flight);
-            set.spawn_blocking(move || {
-                let mut acc = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                for step in 0..512u64 {
-                    acc = acc.wrapping_add(step).rotate_left(7);
-                }
-                counter.fetch_sub(1, Ordering::AcqRel);
-                std::hint::black_box(acc)
-            });
-            if set.len() >= 16 && set.join_next().await.is_some() {
+
+        while launched < handoffs || !set.is_empty() {
+            while launched < handoffs && set.len() < max_concurrent {
+                let seq = launched;
+                launched += 1;
+                let pq = Arc::clone(&pending_queue);
+                let pp = Arc::clone(&peak_pending);
+                let inf = Arc::clone(&in_flight);
+                let pa = Arc::clone(&peak_active);
+
+                // Increment pending BEFORE enqueuing on the blocking pool, and decrement
+                // IMMEDIATELY upon entry inside the blocking closure so `peak_pending`
+                // measures true queued-before-start depth (not total running + queued).
+                let cur_pending = pq.fetch_add(1, Ordering::AcqRel) + 1;
+                pp.fetch_max(cur_pending, Ordering::AcqRel);
+                let cur_active = inf.fetch_add(1, Ordering::AcqRel) + 1;
+                pa.fetch_max(cur_active, Ordering::AcqRel);
+
+                set.spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        pq.fetch_sub(1, Ordering::AcqRel);
+                        let mut acc = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        for step in 0..4_096u64 {
+                            acc = acc.wrapping_add(step ^ 0x55AA).rotate_left(7);
+                        }
+                        std::hint::black_box(acc)
+                    })
+                    .await;
+                    inf.fetch_sub(1, Ordering::AcqRel);
+                    res
+                });
+            }
+            if let Some(joined) = set.join_next().await {
+                let _ = joined
+                    .map_err(|err| MicroError::WorkerFailed {
+                        brick: "ipc-runtime/tokio-pool-handoff".to_owned(),
+                        detail: format!("outer handoff task panicked: {err}"),
+                    })?
+                    .map_err(|err| MicroError::WorkerFailed {
+                        brick: "ipc-runtime/tokio-pool-handoff".to_owned(),
+                        detail: format!("blocking task panicked: {err}"),
+                    })?;
                 done = done.saturating_add(1);
             }
         }
-        while set.join_next().await.is_some() {
-            done = done.saturating_add(1);
-        }
-        done
-    });
+        Ok::<(u64, usize, usize), MicroError>((
+            done,
+            peak_pending.load(Ordering::Acquire),
+            peak_active.load(Ordering::Acquire),
+        ))
+    })?;
 
     let after = TokioMetricsSnapshot::capture(handle);
     let mut tokio_metrics = before.delta_to(after);
-    let observed_peak = peak_depth.load(Ordering::Acquire);
-    tokio_metrics.blocking_queue_depth = observed_peak;
+    tokio_metrics.blocking_queue_depth = Some(peak_queued);
 
     let mut extra = BTreeMap::new();
+    extra.insert("blocking_threads".to_owned(), serde_json::json!(4));
+    extra.insert(
+        "max_concurrent".to_owned(),
+        serde_json::json!(max_concurrent),
+    );
     extra.insert(
         "peak_blocking_queue_depth".to_owned(),
-        serde_json::json!(observed_peak),
+        serde_json::json!(peak_queued),
+    );
+    extra.insert(
+        "peak_in_flight".to_owned(),
+        serde_json::json!(peak_in_flight),
     );
 
     Ok(WorkerOutput {
@@ -524,86 +689,103 @@ fn run_tokio_pool_handoff(options: &BrickRunOptions) -> Result<WorkerOutput, Mic
     })
 }
 
-enum ActorCmd {
-    RecordVisit {
-        url_id: u64,
-        reply: oneshot::Sender<u64>,
-    },
-}
-
 fn run_state_actor(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let total_ops = scaled(options, 400, 4_000);
-    let callers = 8usize;
-    let runtime = build_runtime(4, 1)?;
+    let total_calls = options.scale(64, 512);
+    let callers: usize = 8;
+    let base_per_caller = total_calls / u64::try_from(callers).unwrap_or(1);
+    let remainder = total_calls % u64::try_from(callers).unwrap_or(1);
+
+    let tmp = TempDir::new().map_err(|source| MicroError::Io {
+        context: "creating temp dir for ipc-runtime/run-state-actor".to_owned(),
+        source,
+    })?;
+    let vfs = CountingVfs::register();
+    let work = CountedWork::default();
+    let db_path = tmp.path().join("actor-run-state.sqlite");
+    let runtime = build_runtime("ipc-runtime/run-state-actor", 4, 2)?;
     let handle = runtime.handle();
     let before = TokioMetricsSnapshot::capture(handle);
 
-    let completed = runtime.block_on(async move {
-        let (tx, mut rx) = mpsc::channel::<ActorCmd>(128);
-        let mut actor_set = JoinSet::new();
-        actor_set.spawn(async move {
-            let mut visited_count = 0u64;
-            let mut last_id = 0u64;
-            while let Some(cmd) = rx.recv().await {
-                match cmd {
-                    ActorCmd::RecordVisit { url_id, reply } => {
-                        visited_count = visited_count.saturating_add(1);
-                        last_id ^= url_id;
-                        let _ = reply.send(visited_count ^ (last_id & 1));
-                    }
-                }
-            }
-        });
+    let (completed, commit_gen) = runtime.block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let opts = RunStateOptions {
+            vfs: Some(vfs.name().to_owned()),
+            durability: Durability::FAST,
+            work: work.clone(),
+            clock: Clock::system(),
+            ..RunStateOptions::default()
+        };
+        let state = RunState::open(db_path.clone(), &opts, vec![ACTOR_TABLES], 1, &owner)
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "ipc-runtime/run-state-actor".to_owned(),
+                detail: format!("RunState::open failed: {err}"),
+            })?;
 
-        let per_caller = (total_ops / u64::try_from(callers).unwrap_or(1)).max(1);
-        let mut caller_set = JoinSet::new();
-        for caller in 0..callers {
-            let actor_tx = tx.clone();
-            caller_set.spawn(async move {
-                let mut local = 0u64;
-                for seq in 0..per_caller {
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    let url_id = u64::try_from(caller).unwrap_or(0) * 1_000_000 + seq;
-                    if actor_tx
-                        .send(ActorCmd::RecordVisit {
-                            url_id,
-                            reply: reply_tx,
+        let mut set = JoinSet::new();
+        for caller_id in 0..callers {
+            let calls = base_per_caller
+                + u64::from(u64::try_from(caller_id).unwrap_or(u64::MAX) < remainder);
+            let state = state.clone();
+            set.spawn(async move {
+                let mut done = 0u64;
+                for local_seq in 0..calls {
+                    let seq = i64::try_from(caller_id).unwrap_or(0) * 1_000_000
+                        + i64::try_from(local_seq).unwrap_or(0);
+                    let caller_i64 = i64::try_from(caller_id).unwrap_or(0);
+                    state
+                        .write(move |conn| {
+                            conn.execute(
+                                "INSERT INTO actor_events (seq, caller) VALUES (?1, ?2)",
+                                (seq, caller_i64),
+                            )
                         })
                         .await
-                        .is_ok()
-                        && let Ok(ack) = reply_rx.await
-                    {
-                        std::hint::black_box(ack);
-                        local = local.saturating_add(1);
-                    }
+                        .map_err(|err| err.to_string())?;
+                    done = done.saturating_add(1);
                 }
-                local
+                Ok::<u64, String>(done)
             });
         }
-        drop(tx);
 
-        let mut total = 0u64;
-        while let Some(res) = caller_set.join_next().await {
-            if let Ok(n) = res {
-                total = total.saturating_add(n);
-            }
+        let mut total_done = 0u64;
+        while let Some(joined) = set.join_next().await {
+            let n = joined
+                .map_err(|err| MicroError::WorkerFailed {
+                    brick: "ipc-runtime/run-state-actor".to_owned(),
+                    detail: format!("RunState actor caller panicked: {err}"),
+                })?
+                .map_err(|detail| MicroError::WorkerFailed {
+                    brick: "ipc-runtime/run-state-actor".to_owned(),
+                    detail,
+                })?;
+            total_done = total_done.saturating_add(n);
         }
-        while actor_set.join_next().await.is_some() {}
-        total
-    });
+
+        let commits = *state.commits().borrow();
+        drop(state);
+        owner.wait().await;
+        Ok::<(u64, u64), MicroError>((total_done, commits))
+    })?;
 
     let after = TokioMetricsSnapshot::capture(handle);
     let mut extra = BTreeMap::new();
     extra.insert("concurrent_callers".to_owned(), serde_json::json!(callers));
-    extra.insert("channel_bound".to_owned(), serde_json::json!(128));
+    extra.insert(
+        "commit_generation".to_owned(),
+        serde_json::json!(commit_gen),
+    );
 
     Ok(WorkerOutput {
         family: "ipc-runtime".to_owned(),
         case: "run-state-actor".to_owned(),
         units_completed: completed,
         unit_label: "round_trips".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: CountingVfsMetrics::default(),
+        counted_work: snapshot_counted_work(&work),
+        counting_vfs: CountingVfsMetrics {
+            syncs: vfs.syncs(),
+            opens: vfs.opens(),
+        },
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })

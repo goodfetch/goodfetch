@@ -12,6 +12,10 @@ pub mod storage_sqlite;
 pub mod synthetic;
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+
+use goodfetch_runtime::{Threads, named};
 
 use crate::schema::{MicroError, TrialMode, WorkerOutput, WorkloadDescriptor};
 use crate::workloads::dev_descriptor;
@@ -23,6 +27,49 @@ pub struct BrickRunOptions {
     pub mode: TrialMode,
     /// Optional scale override (for example `10000`, `100000`, `1000000`, `10000000`).
     pub scale_override: Option<u64>,
+    /// Optional `GOODFETCH_BROWSERS_PATH` root resolved in `main` (never read via
+    /// `std::env::var_os` inside library modules).
+    pub browsers_path: Option<PathBuf>,
+    /// Optional `GOODFETCH_HOME` root resolved in `main` for default Browser cache lookup.
+    pub goodfetch_home: Option<PathBuf>,
+}
+
+impl BrickRunOptions {
+    /// Resolves the workload scale count for the active mode, respecting
+    /// `scale_override` and clamping to at least `1`.
+    #[must_use]
+    pub fn scale(&self, counted_default: u64, wall_default: u64) -> u64 {
+        self.scale_override
+            .unwrap_or(match self.mode {
+                TrialMode::Counted => counted_default,
+                TrialMode::Wall => wall_default,
+            })
+            .max(1)
+    }
+}
+
+/// Builds a named multi-thread Tokio runtime for a microbenchmark brick through
+/// `goodfetch-runtime` (ADR 0081).
+///
+/// # Errors
+///
+/// Returns [`MicroError::WorkerFailed`] if the OS refuses to spawn runtime threads.
+pub fn build_runtime(
+    brick_label: &str,
+    workers: usize,
+    blocking: usize,
+) -> Result<tokio::runtime::Runtime, MicroError> {
+    let worker_count = NonZeroUsize::new(workers.max(1));
+    let blocking_count =
+        NonZeroUsize::new(blocking.max(1)).expect("invariant: max(1) is always non-zero");
+    named(Threads {
+        workers: worker_count,
+        blocking: blocking_count,
+    })
+    .map_err(|err| MicroError::WorkerFailed {
+        brick: brick_label.to_owned(),
+        detail: format!("failed to build Tokio runtime: {err}"),
+    })
 }
 
 /// Static specification of one targetable Layer 1 brick case.

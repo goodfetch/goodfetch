@@ -7,7 +7,7 @@
 )]
 #![expect(
     clippy::disallowed_methods,
-    reason = "goodfetch-bench CLI writes worker output files synchronously (STYLE.md)"
+    reason = "goodfetch-bench CLI is the binary entry point reading environment variables and writing worker files synchronously (STYLE.md)"
 )]
 
 use std::path::PathBuf;
@@ -19,6 +19,14 @@ use goodfetch_bench::runner::{MicroRunRequest, run_micro};
 use goodfetch_bench::schema::{MeasurementMode, TrialMode};
 use goodfetch_bench::types::PageCacheMode;
 use goodfetch_bench::valgrind::ValgrindPolicy;
+use goodfetch_engine::heap::Counting;
+use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
+
+/// Wraps the OS system allocator so `goodfetch_engine::heap::live()` measures
+/// exact live heap bytes in `memory/engine-heap` and `memory/daemon-soak`
+/// while preserving standard `malloc`/`free` calls for Valgrind DHAT.
+#[global_allocator]
+static ALLOCATOR: Counting<std::alloc::System> = Counting::new(std::alloc::System);
 
 #[derive(Parser)]
 #[command(
@@ -74,7 +82,7 @@ impl From<CliWorkerMode> for TrialMode {
 #[derive(Args)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "clap CLI flag struct exposes independent boolean CLI switches (--list, --allow-dev-slot, --require-valgrind, --skip-valgrind, --profile)"
+    reason = "clap CLI flag struct exposes independent boolean CLI switches"
 )]
 struct MicroArgs {
     /// Target brick family or `<family>/<case>` (omit with `--list`).
@@ -88,6 +96,10 @@ struct MicroArgs {
     /// Opt into `dev-isolated` execution class (`publishable = false`).
     #[arg(long)]
     allow_dev_slot: bool,
+    /// Allow `dev-isolated` wall runs to emit an `invalidated_host` artifact
+    /// instead of failing closed when quiet-host gates breach.
+    #[arg(long)]
+    allow_invalidated_artifact: bool,
     /// OS page-cache conditioning mode (`cold`, `warm`, or `unchanged`).
     #[arg(long, value_enum, default_value_t = CliPageCache::Unchanged)]
     page_cache: CliPageCache,
@@ -109,6 +121,9 @@ struct MicroArgs {
     /// Explicit comma-separated quiet-share core indices for `dev-isolated` wall runs.
     #[arg(long, value_delimiter = ',')]
     quiet_cores: Vec<u32>,
+    /// Override exclusive host lock file path (for isolated test invocations).
+    #[arg(long, hide = true)]
+    lock_path: Option<PathBuf>,
     /// Override worker executable path for `counted` mode.
     #[arg(long, hide = true)]
     counted_worker_bin: Option<PathBuf>,
@@ -178,12 +193,14 @@ fn run_micro_cli(args: MicroArgs) -> ExitCode {
         target,
         mode: args.mode,
         allow_dev_slot: args.allow_dev_slot,
+        allow_invalidated_artifact: args.allow_invalidated_artifact,
         page_cache: args.page_cache.into(),
         valgrind_policy,
         profile: args.profile,
         json_out: args.json,
         scale_override: args.scale,
         quiet_cores: args.quiet_cores,
+        lock_path: args.lock_path,
         counted_worker_bin: args.counted_worker_bin,
         wall_worker_bin: args.wall_worker_bin,
         valgrind_bin: args.valgrind_bin,
@@ -240,9 +257,18 @@ fn run_worker_cli(args: &WorkerArgs) -> ExitCode {
         }
     };
 
+    let browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
     let options = BrickRunOptions {
         mode: args.mode.into(),
         scale_override: args.scale,
+        browsers_path,
+        goodfetch_home,
     };
     let output = match (bricks[0].run)(&options) {
         Ok(out) => out,

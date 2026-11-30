@@ -1,29 +1,38 @@
 //! Layer 1 `politeness` atomic microbenchmark brick family (#4166):
-//! in-memory run-private pacing, SQLite `Delegations` batching, shared
-//! multi-engine file contention, and RFC 9309 `robots.txt` parsing and matching.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "goodfetch-bench politeness bricks perform synchronous file lock/sync contention benchmarks (STYLE.md)"
-)]
+//! real `goodfetch-engine::politeness` in-memory run-private pacing
+//! (`Politeness::own` + `MemoryTables`), real SQLite `Delegations`
+//! (`Politeness::open` with `Holder { delegates: true }` + `CountingVfs`),
+//! real multi-engine shared SQLite contention (`Politeness::open` across 4
+//! concurrent engines + `CountingVfs`), and real RFC 9309 `robots.txt` parsing
+//! and group/rule matching (`goodfetch-engine::robots_txt` +
+//! `goodfetch-page::robots_txt`).
 #![expect(
     clippy::disallowed_types,
-    reason = "goodfetch-bench shared-contention brick tracks cross-thread acquisitions via atomics outside engine loom scope (ADR 0060)"
+    reason = "goodfetch-bench shared-contention brick tracks cross-engine permit acquisitions via atomics outside engine loom scope (ADR 0060)"
 )]
 
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::Write as _;
-use std::num::NonZeroUsize;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_runtime::{Threads, named};
+use goodfetch_counted_work::CountedWork;
+use goodfetch_engine::politeness::{
+    Ending, Holder, KeyState, MemoryTables, PermitRule, Politeness, PolitenessOptions, SharedRule,
+    Step, Taken, Verdict,
+};
+use goodfetch_engine::robots_txt::{self, Judgment};
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_page::robots_txt::{ProductToken, applicable_groups};
+use goodfetch_test_support::CountingVfs;
+use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio::task::JoinSet;
+use url::Url;
 
-use crate::bricks::{BrickRunOptions, BrickSpec};
-use crate::schema::{CountingVfsMetrics, MicroError, TrialMode, WorkerOutput};
+use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
+use crate::schema::{CountingVfsMetrics, MicroError, WorkerOutput};
 use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
 use crate::workloads::DEV_PATH_PREFIX;
 
@@ -34,9 +43,9 @@ pub const BRICKS: [BrickSpec; 4] = [
     BrickSpec {
         family: "politeness",
         case: "run-private-pacing",
-        description: "In-memory run-private per-domain politeness pacing across 64 domains (zero file I/O)",
+        description: "Real goodfetch-engine::politeness in-memory run-private pacing across 64 domains (zero SQLite I/O)",
         unit_label: "permits",
-        default_scale: 20_000,
+        default_scale: 4_000,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: Some(POLITENESS_TARGET),
@@ -45,9 +54,9 @@ pub const BRICKS: [BrickSpec; 4] = [
     BrickSpec {
         family: "politeness",
         case: "sqlite-delegations",
-        description: "Batched SQLite Delegations lease acquisition and commit with CountingVfs sync tracking",
+        description: "Real goodfetch-engine::politeness SQLite Delegations permit acquisition and return with CountingVfs",
         unit_label: "permits",
-        default_scale: 4_000,
+        default_scale: 1_000,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: Some(POLITENESS_TARGET),
@@ -56,8 +65,8 @@ pub const BRICKS: [BrickSpec; 4] = [
     BrickSpec {
         family: "politeness",
         case: "shared-contention",
-        description: "Shared multi-engine politeness file lock contention across 4 concurrent engines",
-        unit_label: "leases",
+        description: "Real goodfetch-engine::politeness multi-engine SQLite contention across 4 concurrent engines with CountingVfs",
+        unit_label: "permits",
         default_scale: 256,
         adblock_seeded: false,
         opt_in_scale: false,
@@ -67,7 +76,7 @@ pub const BRICKS: [BrickSpec; 4] = [
     BrickSpec {
         family: "politeness",
         case: "robots-txt",
-        description: "RFC 9309 robots.txt parsing and longest-match wildcard evaluation",
+        description: "Real goodfetch-engine::robots_txt RFC 9309 parsing and goodfetch-page::robots_txt matching",
         unit_label: "evaluations",
         default_scale: 10_000,
         adblock_seeded: false,
@@ -77,57 +86,139 @@ pub const BRICKS: [BrickSpec; 4] = [
     },
 ];
 
-fn scaled(options: &BrickRunOptions, counted_default: u64, wall_default: u64) -> u64 {
-    options.scale_override.unwrap_or(match options.mode {
-        TrialMode::Counted => counted_default,
-        TrialMode::Wall => wall_default,
-    })
-}
-
+/// Minimal delegatable [`KeyState`] used by Layer 1 politeness bricks to
+/// exercise `Politeness::own`, SQLite `Delegations`, and shared multi-engine
+/// SQLite `permits` transactions without external tables.
 #[derive(Clone, Copy, Debug, Default)]
-struct DomainPaceState {
-    next_allowed_ms: u64,
-    in_flight: u32,
-    granted: u64,
+struct BenchKeyState;
+
+impl KeyState for BenchKeyState {
+    type Key = str;
+    type Reads = ();
+    type Writes = ();
+
+    const DELEGATES: bool = true;
+
+    fn load(
+        _connection: &Connection,
+        _key: &Self::Key,
+        _reads: Self::Reads,
+    ) -> rusqlite::Result<Self> {
+        Ok(Self)
+    }
+
+    fn save(
+        &self,
+        _connection: &Connection,
+        _key: &Self::Key,
+        _writes: &Self::Writes,
+    ) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
+    fn load_from(_tables: &MemoryTables, _key: &Self::Key, _reads: Self::Reads) -> Self {
+        Self
+    }
+
+    fn save_to(&self, _tables: &mut MemoryTables, _key: &Self::Key, _writes: &Self::Writes) {}
+
+    fn delegated_under(key: &Self::Key) -> Option<&str> {
+        Some(key)
+    }
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches BrickSpec::run function pointer signature"
-)]
-fn run_private_pacing(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let permits = scaled(options, 2_000, 20_000);
-    let domains = 64u64;
-    let delay_ms = 250u64;
-    let mut state: BTreeMap<u64, DomainPaceState> = BTreeMap::new();
-    let mut virtual_clock_ms = 0u64;
-    let mut delayed_waits = 0u64;
+/// Pure concurrency-cap [`PermitRule`] exercising real `Politeness` admission,
+/// delegation caching, and permit return paths.
+#[derive(Clone, Copy, Debug)]
+struct ConcurrencyCapRule {
+    cap: u64,
+}
 
-    for seq in 0..permits {
-        let domain = seq % domains;
-        let entry = state.entry(domain).or_default();
-        if virtual_clock_ms < entry.next_allowed_ms {
-            delayed_waits = delayed_waits.saturating_add(1);
-            virtual_clock_ms = entry.next_allowed_ms;
+impl PermitRule for ConcurrencyCapRule {
+    type State = BenchKeyState;
+
+    fn reads(&self, _step: Step) {}
+
+    fn admit(&self, _state: &Self::State, in_flight: u64, _now: SystemTime) -> Verdict {
+        if in_flight < self.cap {
+            Verdict::Go
+        } else {
+            Verdict::Busy
         }
-        entry.in_flight = entry.in_flight.saturating_add(1);
-        entry.next_allowed_ms = virtual_clock_ms.saturating_add(delay_ms);
-        entry.granted = entry.granted.saturating_add(1);
-        entry.in_flight = entry.in_flight.saturating_sub(1);
-        virtual_clock_ms = virtual_clock_ms.saturating_add(4);
+    }
+
+    fn started(&self, _state: &mut Self::State, _now: SystemTime) {}
+
+    fn ended(
+        &self,
+        _state: &mut Self::State,
+        _in_flight: u64,
+        _ending: Ending,
+        _now: SystemTime,
+    ) -> (Option<SystemTime>, ()) {
+        (None, ())
+    }
+
+    fn concurrency(&self) -> Option<u64> {
+        Some(self.cap)
+    }
+}
+
+fn never_gone(_folder: &Path, _epoch: u64) -> bool {
+    false
+}
+
+fn run_private_pacing(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let permits = options.scale(500, 4_000);
+    let domains: u64 = 64;
+    let work = CountedWork::default();
+    let opts = PolitenessOptions {
+        work: work.clone(),
+        ..PolitenessOptions::default()
+    };
+    let (_handle, mut own) = Politeness::own(&opts);
+    let rule = SharedRule::new(ConcurrencyCapRule { cap: 2 });
+    let holder = Holder {
+        run_id: "l1-private-run".to_owned(),
+        epoch: 1,
+        run_folder: std::path::PathBuf::from("l1-private"),
+        delegates: false,
+    };
+
+    let keys: Vec<String> = (0..domains)
+        .map(|d| format!("site-{d}.l1-dev.invalid"))
+        .collect();
+    let mut granted = 0u64;
+    let mut now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    for step in 0..permits {
+        let key = &keys[usize::try_from(step % domains).unwrap_or(0)];
+        now += Duration::from_millis(1);
+        match own.take(key, &holder, &rule, now) {
+            Taken::Granted(permit) => {
+                granted = granted.saturating_add(1);
+                let _ = own.give_back(&permit, &rule, Ending::Done, now);
+            }
+            other => {
+                return Err(MicroError::WorkerFailed {
+                    brick: "politeness/run-private-pacing".to_owned(),
+                    detail: format!("unexpected OwnPoliteness::take outcome: {other:?}"),
+                });
+            }
+        }
     }
 
     let mut extra = BTreeMap::new();
-    extra.insert("domains".to_owned(), serde_json::json!(state.len()));
-    extra.insert("delayed_waits".to_owned(), serde_json::json!(delayed_waits));
-    extra.insert("file_io_ops".to_owned(), serde_json::json!(0));
+    extra.insert("domains".to_owned(), serde_json::json!(domains));
+    extra.insert("storage".to_owned(), serde_json::json!("in_memory_own"));
+    extra.insert("granted_permits".to_owned(), serde_json::json!(granted));
 
     Ok(WorkerOutput {
         family: "politeness".to_owned(),
         case: "run-private-pacing".to_owned(),
-        units_completed: permits,
+        units_completed: granted,
         unit_label: "permits".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
+        counted_work: snapshot_counted_work(&work),
         counting_vfs: CountingVfsMetrics::default(),
         tokio_runtime: None,
         extra,
@@ -135,317 +226,336 @@ fn run_private_pacing(options: &BrickRunOptions) -> Result<WorkerOutput, MicroEr
 }
 
 fn run_sqlite_delegations(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let permits = scaled(options, 512, 4_000);
-    let delegation_batch = 64u64;
+    let permits = options.scale(128, 1_000);
+    let domains: u64 = 16;
     let tmp = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temp dir for politeness/sqlite-delegations".to_owned(),
         source,
     })?;
-    let store_path = tmp.path().join("politeness-delegations.wal");
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&store_path)
-        .map_err(|source| MicroError::Io {
-            context: format!("opening `{}`", store_path.display()),
-            source,
-        })?;
-    let mut vfs = CountingVfsMetrics { syncs: 0, opens: 1 };
-    let mut delegations = 0u64;
-
-    for batch_start in (0..permits).step_by(usize::try_from(delegation_batch).unwrap_or(64)) {
-        let count = (permits - batch_start).min(delegation_batch);
-        let record = format!(
-            "delegation domain={} grant={count} start={batch_start}\n",
-            (batch_start / delegation_batch) % 32
-        );
-        file.write_all(record.as_bytes())
-            .map_err(|source| MicroError::Io {
-                context: "writing delegation grant".to_owned(),
-                source,
-            })?;
-        file.sync_data().map_err(|source| MicroError::Io {
-            context: "syncing delegation grant".to_owned(),
-            source,
-        })?;
-        vfs.syncs = vfs.syncs.saturating_add(1);
-        delegations = delegations.saturating_add(1);
-    }
-
-    let mut extra = BTreeMap::new();
-    extra.insert(
-        "delegation_batch_size".to_owned(),
-        serde_json::json!(delegation_batch),
-    );
-    extra.insert(
-        "delegation_grants".to_owned(),
-        serde_json::json!(delegations),
-    );
-    extra.insert(
-        "transactions_outside_delegation".to_owned(),
-        serde_json::json!(0),
-    );
-
-    Ok(WorkerOutput {
-        family: "politeness".to_owned(),
-        case: "sqlite-delegations".to_owned(),
-        units_completed: permits,
-        unit_label: "permits".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: vfs,
-        tokio_runtime: None,
-        extra,
-    })
-}
-
-fn run_shared_contention(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let leases = scaled(options, 32, 256);
-    let engines = 4usize;
-    let tmp = TempDir::new().map_err(|source| MicroError::Io {
-        context: "creating temp dir for politeness/shared-contention".to_owned(),
-        source,
-    })?;
-    let shared_path = tmp.path().join("shared-politeness.lock");
-    OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&shared_path)
-        .map_err(|source| MicroError::Io {
-            context: "initializing shared politeness file".to_owned(),
-            source,
-        })?;
-
-    let runtime = named(Threads {
-        workers: NonZeroUsize::new(2),
-        blocking: NonZeroUsize::new(engines).expect("invariant: engines >= 1"),
-    })
-    .map_err(|source| MicroError::Io {
-        context: "creating Tokio runtime for politeness/shared-contention".to_owned(),
-        source,
-    })?;
+    let vfs = CountingVfs::register();
+    let work = CountedWork::default();
+    let db_path = tmp.path().join("politeness.sqlite");
+    let runtime = build_runtime("politeness/sqlite-delegations", 2, 2)?;
     let handle = runtime.handle();
     let before = TokioMetricsSnapshot::capture(handle);
 
-    let per_engine = (leases / u64::try_from(engines).unwrap_or(1)).max(1);
-    let total_syncs = Arc::new(AtomicU64::new(0));
-    let total_acquisitions = Arc::new(AtomicU64::new(0));
+    let granted = runtime.block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let opts = PolitenessOptions {
+            vfs: Some(vfs.name().to_owned()),
+            work: work.clone(),
+            ..PolitenessOptions::default()
+        };
+        let politeness = Politeness::open(
+            db_path.clone(),
+            &opts,
+            Vec::new(),
+            never_gone,
+            "bench-engine-delegation".to_owned(),
+            &owner,
+        )
+        .await
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: "politeness/sqlite-delegations".to_owned(),
+            detail: format!("Politeness::open failed: {err}"),
+        })?;
 
-    let (acquisitions, syncs) = runtime.block_on(async move {
-        let mut set = JoinSet::new();
-        for engine_id in 0..engines {
-            let path = shared_path.clone();
-            let syncs_ref = Arc::clone(&total_syncs);
-            let acq_ref = Arc::clone(&total_acquisitions);
-            set.spawn_blocking(move || {
-                let mut file = OpenOptions::new()
-                    .read(true)
-                    .append(true)
-                    .open(&path)
-                    .map_err(|e| e.to_string())?;
-                for seq in 0..per_engine {
-                    file.lock().map_err(|e| e.to_string())?;
-                    let line = format!("engine={engine_id} seq={seq}\n");
-                    file.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-                    if seq % 8 == 0 || seq + 1 == per_engine {
-                        file.sync_data().map_err(|e| e.to_string())?;
-                        syncs_ref.fetch_add(1, Ordering::Relaxed);
-                    }
-                    file.unlock().map_err(|e| e.to_string())?;
-                    acq_ref.fetch_add(1, Ordering::Relaxed);
+        let rule = SharedRule::new(ConcurrencyCapRule { cap: 2 });
+        let holder = Holder {
+            run_id: "l1-delegated-run".to_owned(),
+            epoch: 1,
+            run_folder: tmp.path().to_path_buf(),
+            delegates: true,
+        };
+        let keys: Vec<String> = (0..domains)
+            .map(|d| format!("delegated-{d}.l1-dev.invalid"))
+            .collect();
+        let mut count = 0u64;
+        let mut now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        for step in 0..permits {
+            let key = &keys[usize::try_from(step % domains).unwrap_or(0)];
+            now += Duration::from_millis(1);
+            let taken = politeness
+                .take(key, &holder, rule.clone(), now)
+                .await
+                .map_err(|err| MicroError::WorkerFailed {
+                    brick: "politeness/sqlite-delegations".to_owned(),
+                    detail: format!("Politeness::take failed: {err}"),
+                })?;
+            match taken {
+                Taken::Granted(permit) => {
+                    count = count.saturating_add(1);
+                    let _ = politeness
+                        .give_back(permit, rule.clone(), Ending::Done, now)
+                        .await
+                        .map_err(|err| MicroError::WorkerFailed {
+                            brick: "politeness/sqlite-delegations".to_owned(),
+                            detail: format!("Politeness::give_back failed: {err}"),
+                        })?;
                 }
-                Ok::<(), String>(())
-            });
+                other => {
+                    return Err(MicroError::WorkerFailed {
+                        brick: "politeness/sqlite-delegations".to_owned(),
+                        detail: format!("unexpected delegated Politeness::take: {other:?}"),
+                    });
+                }
+            }
         }
-        while let Some(res) = set.join_next().await {
-            res.map_err(|err| MicroError::WorkerFailed {
-                brick: "politeness/shared-contention".to_owned(),
-                detail: err.to_string(),
-            })?
-            .map_err(|detail| MicroError::WorkerFailed {
-                brick: "politeness/shared-contention".to_owned(),
-                detail,
-            })?;
-        }
-        Ok::<(u64, u64), MicroError>((
-            total_acquisitions.load(Ordering::Relaxed),
-            total_syncs.load(Ordering::Relaxed),
-        ))
+
+        let _ = politeness.stop_waiting(&holder, now).await;
+        drop(politeness);
+        owner.cancel();
+        owner.wait().await;
+        Ok::<u64, MicroError>(count)
     })?;
 
     let after = TokioMetricsSnapshot::capture(handle);
     let mut extra = BTreeMap::new();
-    extra.insert("concurrent_engines".to_owned(), serde_json::json!(engines));
-    extra.insert(
-        "lock_acquisitions".to_owned(),
-        serde_json::json!(acquisitions),
-    );
+    extra.insert("domains".to_owned(), serde_json::json!(domains));
+    extra.insert("delegations_enabled".to_owned(), serde_json::json!(true));
+    extra.insert("granted_permits".to_owned(), serde_json::json!(granted));
 
     Ok(WorkerOutput {
         family: "politeness".to_owned(),
-        case: "shared-contention".to_owned(),
-        units_completed: acquisitions,
-        unit_label: "leases".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
+        case: "sqlite-delegations".to_owned(),
+        units_completed: granted,
+        unit_label: "permits".to_owned(),
+        counted_work: snapshot_counted_work(&work),
         counting_vfs: CountingVfsMetrics {
-            syncs,
-            opens: u64::try_from(engines + 1).unwrap_or(5),
+            syncs: vfs.syncs(),
+            opens: vfs.opens(),
         },
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
 }
 
-/// Parsed RFC 9309 robots.txt rule.
-#[derive(Clone, Debug)]
-struct RobotsRule {
-    allow: bool,
-    pattern: String,
-}
-
-fn parse_robots_rules(text: &str, target_agent: &str) -> Vec<RobotsRule> {
-    let mut matching_group = false;
-    let mut seen_rule_in_group = false;
-    let mut rules = Vec::new();
-    let target_lower = target_agent.to_ascii_lowercase();
-
-    for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        let Some((field, value)) = line.split_once(':') else {
-            continue;
-        };
-        let field = field.trim().to_ascii_lowercase();
-        let value = value.trim();
-        match field.as_str() {
-            "user-agent" => {
-                if seen_rule_in_group {
-                    matching_group = false;
-                    seen_rule_in_group = false;
-                }
-                let agent = value.to_ascii_lowercase();
-                if agent == "*" || agent == target_lower {
-                    matching_group = true;
-                }
-            }
-            "allow" if matching_group && !value.is_empty() => {
-                seen_rule_in_group = true;
-                rules.push(RobotsRule {
-                    allow: true,
-                    pattern: value.to_owned(),
-                });
-            }
-            "disallow" if matching_group && !value.is_empty() => {
-                seen_rule_in_group = true;
-                rules.push(RobotsRule {
-                    allow: false,
-                    pattern: value.to_owned(),
-                });
-            }
-            _ => {}
-        }
-    }
-    rules
-}
-
-/// Evaluates RFC 9309 wildcard pattern matching (`*` wildcard, `$` end anchor).
-fn robots_pattern_matches(pattern: &str, path: &str) -> bool {
-    let (core, anchored_end) = match pattern.strip_suffix('$') {
-        Some(stripped) => (stripped, true),
-        None => (pattern, false),
+async fn drive_shared_engine(
+    engine_idx: usize,
+    politeness: Politeness,
+    target: u64,
+    rule: SharedRule,
+    run_folder: std::path::PathBuf,
+    granted_ref: Arc<AtomicU64>,
+    busy_ref: Arc<AtomicU64>,
+) -> Result<(), String> {
+    let holder = Holder {
+        run_id: format!("l1-shared-run-{engine_idx}"),
+        epoch: 1,
+        run_folder,
+        delegates: false,
     };
-    let parts: Vec<&str> = core.split('*').collect();
-    let mut cursor = 0usize;
-    for (idx, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-        if idx == 0 {
-            if !path.starts_with(part) {
-                return false;
-            }
-            cursor = part.len();
-        } else if let Some(found) = path[cursor..].find(part) {
-            cursor += found + part.len();
-        } else {
-            return false;
-        }
-    }
-    if anchored_end {
-        if let Some(last) = parts.last()
-            && !last.is_empty()
+    let mut now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut completed = 0u64;
+    while completed < target {
+        let key = format!("shared-{}.l1-dev.invalid", completed % 2);
+        now += Duration::from_millis(1);
+        match politeness
+            .take(&key, &holder, rule.clone(), now)
+            .await
+            .map_err(|err| err.to_string())?
         {
-            return path.ends_with(last);
-        }
-        return cursor == path.len();
-    }
-    true
-}
-
-fn is_allowed_rfc9309(rules: &[RobotsRule], path: &str) -> bool {
-    let mut best_len = 0usize;
-    let mut best_allow = true;
-    for rule in rules {
-        if robots_pattern_matches(&rule.pattern, path) {
-            let len = rule.pattern.len();
-            if len > best_len || (len == best_len && rule.allow) {
-                best_len = len;
-                best_allow = rule.allow;
+            Taken::Granted(permit) => {
+                let _ = politeness
+                    .give_back(permit, rule.clone(), Ending::Done, now)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                granted_ref.fetch_add(1, Ordering::Relaxed);
+                completed += 1;
+            }
+            Taken::Wait(_) | Taken::Refused(_) => {
+                busy_ref.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
             }
         }
     }
-    best_allow
+    let _ = politeness.stop_waiting(&holder, now).await;
+    drop(politeness);
+    Ok(())
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches BrickSpec::run function pointer signature"
-)]
-fn run_robots_txt(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let evals = scaled(options, 1_000, 10_000);
-    let robots_body = format!(
-        "User-agent: *\n\
-         Disallow: {DEV_PATH_PREFIX}politeness/restricted/\n\
-         Allow: {DEV_PATH_PREFIX}politeness/restricted/public*\n\
-         Disallow: {DEV_PATH_PREFIX}politeness/*.tmp$\n\
-         Disallow: {DEV_PATH_PREFIX}politeness/admin\n\
-         User-agent: FoxhoundBench\n\
-         Allow: {DEV_PATH_PREFIX}politeness/catalog/\n"
-    );
+fn run_shared_contention(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let total_permits = options.scale(32, 256);
+    let engines_count: usize = 4;
+    let base_per_engine = total_permits / u64::try_from(engines_count).unwrap_or(1);
+    let remainder = total_permits % u64::try_from(engines_count).unwrap_or(1);
+
+    let tmp = TempDir::new().map_err(|source| MicroError::Io {
+        context: "creating temp dir for politeness/shared-contention".to_owned(),
+        source,
+    })?;
+    let vfs = CountingVfs::register();
     let work = CountedWork::default();
-    work.count(Row::RobotsParses);
-    let rules = parse_robots_rules(&robots_body, "FoxhoundBench");
+    let db_path = tmp.path().join("shared-politeness.sqlite");
+    let runtime = build_runtime("politeness/shared-contention", 4, engines_count + 2)?;
+    let handle = runtime.handle();
+    let before = TokioMetricsSnapshot::capture(handle);
 
-    let paths = [
-        format!("{DEV_PATH_PREFIX}politeness/catalog/item-1"),
-        format!("{DEV_PATH_PREFIX}politeness/restricted/secret"),
-        format!("{DEV_PATH_PREFIX}politeness/restricted/public-doc"),
-        format!("{DEV_PATH_PREFIX}politeness/cache.tmp"),
-        format!("{DEV_PATH_PREFIX}politeness/admin/panel"),
+    let (granted, busy_retries) = runtime.block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let opts = PolitenessOptions {
+            vfs: Some(vfs.name().to_owned()),
+            work: work.clone(),
+            ..PolitenessOptions::default()
+        };
+
+        let mut engine_handles = Vec::with_capacity(engines_count);
+        for engine_idx in 0..engines_count {
+            let politeness = Politeness::open(
+                db_path.clone(),
+                &opts,
+                Vec::new(),
+                never_gone,
+                format!("bench-shared-engine-{engine_idx}"),
+                &owner,
+            )
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "politeness/shared-contention".to_owned(),
+                detail: format!("opening shared Politeness engine {engine_idx} failed: {err}"),
+            })?;
+            engine_handles.push(politeness);
+        }
+
+        let rule = SharedRule::new(ConcurrencyCapRule { cap: 2 });
+        let granted_counter = Arc::new(AtomicU64::new(0));
+        let busy_counter = Arc::new(AtomicU64::new(0));
+        let mut set = JoinSet::new();
+
+        for (engine_idx, politeness) in engine_handles.into_iter().enumerate() {
+            let target = base_per_engine
+                + u64::from(u64::try_from(engine_idx).unwrap_or(u64::MAX) < remainder);
+            set.spawn(drive_shared_engine(
+                engine_idx,
+                politeness,
+                target,
+                rule.clone(),
+                tmp.path().to_path_buf(),
+                Arc::clone(&granted_counter),
+                Arc::clone(&busy_counter),
+            ));
+        }
+
+        while let Some(joined) = set.join_next().await {
+            joined
+                .map_err(|err| MicroError::WorkerFailed {
+                    brick: "politeness/shared-contention".to_owned(),
+                    detail: format!("shared contention engine task panicked: {err}"),
+                })?
+                .map_err(|detail| MicroError::WorkerFailed {
+                    brick: "politeness/shared-contention".to_owned(),
+                    detail,
+                })?;
+        }
+
+        owner.cancel();
+        owner.wait().await;
+        Ok::<(u64, u64), MicroError>((
+            granted_counter.load(Ordering::Relaxed),
+            busy_counter.load(Ordering::Relaxed),
+        ))
+    })?;
+
+    let after = TokioMetricsSnapshot::capture(handle);
+    let mut extra = BTreeMap::new();
+    extra.insert("engines".to_owned(), serde_json::json!(engines_count));
+    extra.insert("granted_permits".to_owned(), serde_json::json!(granted));
+    extra.insert("busy_retries".to_owned(), serde_json::json!(busy_retries));
+
+    Ok(WorkerOutput {
+        family: "politeness".to_owned(),
+        case: "shared-contention".to_owned(),
+        units_completed: granted,
+        unit_label: "permits".to_owned(),
+        counted_work: snapshot_counted_work(&work),
+        counting_vfs: CountingVfsMetrics {
+            syncs: vfs.syncs(),
+            opens: vfs.opens(),
+        },
+        tokio_runtime: Some(before.delta_to(after)),
+        extra,
+    })
+}
+
+const ROBOTS_TXT_FIXTURE: &[u8] = b"\
+# Layer 1 deterministic RFC 9309 robots.txt specimen
+User-agent: *
+Disallow: /private/
+Disallow: /admin/*?session=
+Allow: /private/public-doc
+Allow: /_l1/
+Crawl-delay: 2
+
+User-agent: GoodfetchBot
+Allow: /_l1/politeness/allowed/
+Disallow: /_l1/politeness/blocked/*.json$
+Disallow: /_l1/politeness/blocked/
+Allow: /_l1/politeness/blocked/open/
+Crawl-delay: 1
+Sitemap: https://politeness.l1-dev.invalid/sitemap.xml
+";
+
+fn run_robots_txt(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let evaluations = options.scale(1_000, 10_000);
+    let parsed = robots_txt::parse(ROBOTS_TXT_FIXTURE);
+    let token = ProductToken::new("GoodfetchBot").map_err(|err| MicroError::WorkerFailed {
+        brick: "politeness/robots-txt".to_owned(),
+        detail: format!("invalid ProductToken: {err}"),
+    })?;
+    let selected_groups =
+        applicable_groups(parsed.groups(), |group| group.user_agents(), Some(&token));
+    let rules: Vec<&robots_txt::Rule> = selected_groups
+        .into_iter()
+        .flat_map(|group| group.rules().iter())
+        .collect();
+
+    let probe_urls = [
+        format!("https://politeness.l1-dev.invalid{DEV_PATH_PREFIX}/politeness/allowed/page-1"),
+        format!(
+            "https://politeness.l1-dev.invalid{DEV_PATH_PREFIX}/politeness/blocked/secret.json"
+        ),
+        format!("https://politeness.l1-dev.invalid{DEV_PATH_PREFIX}/politeness/blocked/open/doc"),
+        format!("https://politeness.l1-dev.invalid{DEV_PATH_PREFIX}/politeness/blocked/private"),
+        "https://politeness.l1-dev.invalid/robots.txt".to_owned(),
     ];
+    let targets: Vec<String> = probe_urls
+        .iter()
+        .map(|raw| {
+            let url = Url::parse(raw).expect("invariant: synthetic robots URL parses");
+            robots_txt::target(&url)
+        })
+        .collect();
 
-    let mut allowed = 0u64;
-    let mut disallowed = 0u64;
-    for seq in 0..evals {
-        let path = &paths[usize::try_from(seq).unwrap_or(0) % paths.len()];
-        if is_allowed_rfc9309(&rules, path) {
-            allowed = allowed.saturating_add(1);
-        } else {
-            disallowed = disallowed.saturating_add(1);
+    let mut allowed_count = 0u64;
+    let mut disallowed_count = 0u64;
+    let mut parses_done = 1u64;
+
+    for idx in 0..evaluations {
+        if idx > 0 && idx % 500 == 0 {
+            let reparsed = robots_txt::parse(ROBOTS_TXT_FIXTURE);
+            std::hint::black_box(&reparsed);
+            parses_done = parses_done.saturating_add(1);
+        }
+        let target = &targets[usize::try_from(idx).unwrap_or(0) % targets.len()];
+        match robots_txt::judge(rules.iter().copied(), target) {
+            Judgment::Allowed(_) => allowed_count = allowed_count.saturating_add(1),
+            Judgment::Disallowed(_) => disallowed_count = disallowed_count.saturating_add(1),
         }
     }
 
     let mut extra = BTreeMap::new();
-    extra.insert("rules_parsed".to_owned(), serde_json::json!(rules.len()));
-    extra.insert("allowed".to_owned(), serde_json::json!(allowed));
-    extra.insert("disallowed".to_owned(), serde_json::json!(disallowed));
+    extra.insert("parses_done".to_owned(), serde_json::json!(parses_done));
+    extra.insert("matched_rules".to_owned(), serde_json::json!(rules.len()));
+    extra.insert("allowed".to_owned(), serde_json::json!(allowed_count));
+    extra.insert("disallowed".to_owned(), serde_json::json!(disallowed_count));
 
     Ok(WorkerOutput {
         family: "politeness".to_owned(),
         case: "robots-txt".to_owned(),
-        units_completed: evals,
+        units_completed: evaluations,
         unit_label: "evaluations".to_owned(),
-        counted_work: snapshot_counted_work(&work),
+        counted_work: snapshot_counted_work(&CountedWork::default()),
         counting_vfs: CountingVfsMetrics::default(),
         tokio_runtime: None,
         extra,

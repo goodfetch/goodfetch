@@ -41,6 +41,9 @@ pub struct MicroRunRequest {
     pub mode: MeasurementMode,
     /// Opt-in `dev-isolated` execution class (`publishable = false`).
     pub allow_dev_slot: bool,
+    /// Allow a `dev-isolated` wall run to continue with `invalidated_host` when
+    /// quiet-host gates fail (never allowed to mark `publishable = true`).
+    pub allow_invalidated_artifact: bool,
     /// Requested OS page-cache conditioning mode.
     pub page_cache: PageCacheMode,
     /// Policy governing Valgrind Callgrind/DHAT execution on counted runs.
@@ -53,7 +56,9 @@ pub struct MicroRunRequest {
     pub scale_override: Option<u64>,
     /// Explicit reserved quiet-share core indices for `dev-isolated` wall runs.
     pub quiet_cores: Vec<u32>,
-    /// Optional override for the worker executable used in `counted` mode (defaults to `current_exe`).
+    /// Optional override for the exclusive host lock file path (defaults to OS temp dir).
+    pub lock_path: Option<PathBuf>,
+    /// Optional override for the worker executable used in `counted` mode (defaults to isolated `bench` profile build).
     pub counted_worker_bin: Option<PathBuf>,
     /// Optional override for the worker executable used in `wall` mode (defaults to `current_exe`).
     pub wall_worker_bin: Option<PathBuf>,
@@ -72,7 +77,7 @@ pub struct MicroRunRequest {
 /// # Errors
 ///
 /// Returns [`MicroError`] on unknown targets, unsupported OS capabilities,
-/// lock contention, quiet-host breaches in `strict-exclusive`, or worker failures.
+/// lock contention, quiet-host breaches, or worker failures.
 pub fn run_micro(request: &MicroRunRequest) -> Result<TrialArtifact, MicroError> {
     #[cfg(target_os = "linux")]
     let backend = crate::platform::linux::LinuxHostBackend::new();
@@ -101,8 +106,6 @@ pub fn run_micro_with_backend(
     };
 
     let logical_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let reserved_quiet_cores =
-        resolve_reserved_cores(logical_cpus, execution_class, &request.quiet_cores);
     let caps = backend.capabilities();
 
     let needs_wall = matches!(request.mode, MeasurementMode::Wall | MeasurementMode::Both);
@@ -111,8 +114,14 @@ pub fn run_micro_with_backend(
         MeasurementMode::Counted | MeasurementMode::Both
     );
 
-    let _host_lock = if needs_wall && execution_class == ExecutionClass::StrictExclusive {
-        let lock_path = HostLockManager::lock_path_in(&std::env::temp_dir());
+    // Per `docs/testing/benchmarking-host-contract.md`, the exclusive host lock is
+    // required for timed wall runs in BOTH `strict-exclusive` and `dev-isolated`,
+    // and skipped on deterministic counted-only runs.
+    let _host_lock = if needs_wall {
+        let lock_path = request
+            .lock_path
+            .clone()
+            .unwrap_or_else(|| HostLockManager::lock_path_in(&std::env::temp_dir()));
         Some(HostLockManager::acquire(
             &lock_path,
             &format!("micro:{}", request.target),
@@ -127,7 +136,7 @@ pub fn run_micro_with_backend(
         request,
         execution_class,
         logical_cpus,
-        &reserved_quiet_cores,
+        &request.quiet_cores,
         needs_wall,
     )?;
 
@@ -201,7 +210,7 @@ fn execute_brick_trials(
         source,
     })?;
     let (counted_bin, counted_profile) = if needs_counted {
-        resolve_counted_worker(&current_exe, request)
+        resolve_counted_worker(&current_exe, request)?
     } else {
         (current_exe.clone(), build_profile.to_owned())
     };
@@ -270,24 +279,6 @@ fn write_artifact_json(path: &Path, artifact: &TrialArtifact) -> Result<(), Micr
     })
 }
 
-fn resolve_reserved_cores(
-    logical_cpus: usize,
-    execution_class: ExecutionClass,
-    explicit: &[u32],
-) -> Vec<u32> {
-    if !explicit.is_empty() {
-        return explicit.to_vec();
-    }
-    if execution_class != ExecutionClass::DevIsolated || logical_cpus == 0 {
-        return Vec::new();
-    }
-    let count = logical_cpus.min(2);
-    let start = logical_cpus.saturating_sub(count);
-    (start..logical_cpus)
-        .filter_map(|idx| u32::try_from(idx).ok())
-        .collect()
-}
-
 fn evaluate_gate_for_run(
     backend: &dyn HostBackend,
     caps: &crate::types::HostCapabilities,
@@ -315,7 +306,8 @@ fn evaluate_gate_for_run(
         network_shaper: NetworkShaperMode::None,
         logical_cpus,
         reserved_quiet_cores: reserved_quiet_cores.to_vec(),
-        allow_invalidated_artifact: execution_class == ExecutionClass::DevIsolated,
+        allow_invalidated_artifact: execution_class == ExecutionClass::DevIsolated
+            && request.allow_invalidated_artifact,
     };
 
     let mut thresholds = QuietThresholds::default();
@@ -370,7 +362,7 @@ fn build_run_identity(
         env!("CARGO_PKG_VERSION").to_owned(),
     );
     let ctx = IdentityContext {
-        allocator: "system/mimalloc-target".to_owned(),
+        allocator: "system".to_owned(),
         build_profile: build_profile.to_owned(),
         pgo: PgoDisclosure::Disabled,
         symbol_ordering: OptimizationFlag::Disabled,
@@ -384,10 +376,9 @@ fn build_run_identity(
     Ok(backend.build_identity(&ctx)?)
 }
 
-fn worker_cli_args(
+fn worker_cli_args_without_out(
     brick_id: &str,
     mode: TrialMode,
-    out_file: &Path,
     scale_override: Option<u64>,
 ) -> Vec<String> {
     let mode_label = match mode {
@@ -400,13 +391,23 @@ fn worker_cli_args(
         brick_id.to_owned(),
         "--mode".to_owned(),
         mode_label.to_owned(),
-        "--out".to_owned(),
-        out_file.display().to_string(),
     ];
     if let Some(scale) = scale_override {
         args.push("--scale".to_owned());
         args.push(scale.to_string());
     }
+    args
+}
+
+fn worker_cli_args(
+    brick_id: &str,
+    mode: TrialMode,
+    out_file: &Path,
+    scale_override: Option<u64>,
+) -> Vec<String> {
+    let mut args = worker_cli_args_without_out(brick_id, mode, scale_override);
+    args.push("--out".to_owned());
+    args.push(out_file.display().to_string());
     args
 }
 
@@ -448,13 +449,8 @@ fn run_counted_brick(
     }
     let worker = read_worker_output(&brick_id, &out_file)?;
 
-    let valgrind_out_file = tmp.path().join("worker-valgrind.json");
-    let valgrind_worker_args = worker_cli_args(
-        &brick_id,
-        TrialMode::Counted,
-        &valgrind_out_file,
-        request.scale_override,
-    );
+    let valgrind_worker_args =
+        worker_cli_args_without_out(&brick_id, TrialMode::Counted, request.scale_override);
     let valgrind_config = ValgrindConfig {
         policy: request.valgrind_policy,
         valgrind_bin: request.valgrind_bin.clone(),
@@ -488,6 +484,20 @@ fn run_counted_brick(
         workspace_target: spec.workspace_target.map(ToOwned::to_owned),
         extra: worker.extra,
     })
+}
+
+fn persistent_profile_dir(json_out: Option<&Path>) -> Result<PathBuf, MicroError> {
+    if let Some(parent) = json_out
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return Ok(parent.to_path_buf());
+    }
+    let cwd = std::env::current_dir().map_err(|source| MicroError::Io {
+        context: "resolving current working directory for persistent --profile output".to_owned(),
+        source,
+    })?;
+    Ok(cwd.join("target").join("bench-profiles"))
 }
 
 fn run_wall_brick(
@@ -535,12 +545,7 @@ fn run_wall_brick(
     let mut wall_metrics = build_wall_metrics(run.usage, worker.tokio_runtime);
 
     if request.profile {
-        let profile_dir = request
-            .json_out
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| tmp.path());
+        let profile_dir = persistent_profile_dir(request.json_out.as_deref())?;
         let profile_out = tmp.path().join("worker-profile.json");
         let profile_args = worker_cli_args(
             &brick_id,
@@ -552,7 +557,7 @@ fn run_wall_brick(
             &brick_id,
             worker_bin,
             &profile_args,
-            profile_dir,
+            &profile_dir,
         ));
     }
 
@@ -569,57 +574,99 @@ fn run_wall_brick(
     })
 }
 
-fn resolve_counted_worker(current_exe: &Path, request: &MicroRunRequest) -> (PathBuf, String) {
+/// Resolves the isolated `[profile.bench]` worker binary for counted/Valgrind
+/// runs. Cargo writes `--profile bench` outputs into `<target-dir>/release/`,
+/// so we build into an isolated `<target-dir>/bench-worker` directory and read
+/// `<target-dir>/bench-worker/release/<exe>` to avoid overwriting the running
+/// `target/release/goodfetch-bench` executable (Windows locking & `--mode both`).
+fn resolve_counted_worker(
+    current_exe: &Path,
+    request: &MicroRunRequest,
+) -> Result<(PathBuf, String), MicroError> {
     if let Some(explicit) = request.counted_worker_bin.as_ref() {
         let profile = request
             .build_profile
             .clone()
             .unwrap_or_else(|| "bench".to_owned());
-        return (explicit.clone(), profile);
+        return Ok((explicit.clone(), profile));
     }
     if cfg!(debug_assertions) {
         let profile = request
             .build_profile
             .clone()
             .unwrap_or_else(|| "dev".to_owned());
-        return (current_exe.to_path_buf(), profile);
+        return Ok((current_exe.to_path_buf(), profile));
     }
-    // Under a release `just bench micro` invocation, locate or build the sibling
-    // `bench`-profile worker so Callgrind/DHAT always have line tables (`[profile.bench]`).
-    if let Some(profile_dir) = current_exe.parent()
-        && let Some(target_dir) = profile_dir.parent()
-        && let Some(exe_name) = current_exe.file_name()
-    {
-        let bench_exe = target_dir.join("bench").join(exe_name);
-        if bench_exe.exists() {
-            return (bench_exe, "bench".to_owned());
-        }
-        let status = Command::new("cargo")
-            .args([
-                "build",
-                "--profile",
-                "bench",
-                "-p",
-                "goodfetch-bench",
-                "--bin",
-                "goodfetch-bench",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output();
-        if let Ok(out) = status
-            && out.status.success()
-            && bench_exe.exists()
-        {
-            return (bench_exe, "bench".to_owned());
-        }
+
+    let profile_dir = current_exe
+        .parent()
+        .ok_or_else(|| MicroError::WorkerFailed {
+            brick: request.target.clone(),
+            detail: format!(
+                "cannot resolve target dir from executable `{}`",
+                current_exe.display()
+            ),
+        })?;
+    let target_dir = profile_dir
+        .parent()
+        .ok_or_else(|| MicroError::WorkerFailed {
+            brick: request.target.clone(),
+            detail: format!(
+                "cannot resolve parent target dir from `{}`",
+                profile_dir.display()
+            ),
+        })?;
+    let exe_name = current_exe
+        .file_name()
+        .ok_or_else(|| MicroError::WorkerFailed {
+            brick: request.target.clone(),
+            detail: format!(
+                "cannot resolve executable name from `{}`",
+                current_exe.display()
+            ),
+        })?;
+
+    let bench_target_dir = target_dir.join("bench-worker");
+    let bench_exe = bench_target_dir.join("release").join(exe_name);
+    if bench_exe.exists() {
+        return Ok((bench_exe, "bench".to_owned()));
     }
-    let fallback = request
-        .build_profile
-        .clone()
-        .unwrap_or_else(|| "release".to_owned());
-    (current_exe.to_path_buf(), fallback)
+
+    let output = Command::new("cargo")
+        .args([
+            "build",
+            "--profile",
+            "bench",
+            "-p",
+            "goodfetch-bench",
+            "--bin",
+            "goodfetch-bench",
+            "--target-dir",
+        ])
+        .arg(&bench_target_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|source| MicroError::Io {
+            context: "building isolated [profile.bench] worker binary".to_owned(),
+            source,
+        })?;
+
+    if !output.status.success() || !bench_exe.exists() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.lines().take(8).collect::<Vec<_>>().join(" | ");
+        return Err(MicroError::WorkerFailed {
+            brick: request.target.clone(),
+            detail: format!(
+                "failed to build isolated [profile.bench] worker at `{}` ({}): {detail}",
+                bench_exe.display(),
+                output.status
+            ),
+        });
+    }
+
+    Ok((bench_exe, "bench".to_owned()))
 }
 
 fn read_worker_output(brick_id: &str, path: &Path) -> Result<WorkerOutput, MicroError> {

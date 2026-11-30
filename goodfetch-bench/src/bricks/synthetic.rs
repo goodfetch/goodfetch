@@ -3,14 +3,12 @@
 //! stable Tokio `RuntimeMetrics` (spec #4142, #4163).
 
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use goodfetch_counted_work::CountedWork;
-use goodfetch_runtime::{Threads, named};
 use tokio::sync::mpsc;
 
-use crate::bricks::{BrickRunOptions, BrickSpec};
+use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
 use crate::schema::{CountingVfsMetrics, MicroError, TrialMode, WorkerOutput};
 use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
 
@@ -42,19 +40,8 @@ pub const BRICKS: [BrickSpec; 2] = [
 
 fn run_cpu_bound(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
     // Keep counted mode fast under Valgrind while wall mode runs ~200 ms of real CPU work.
-    let iterations = options.scale_override.unwrap_or(match options.mode {
-        TrialMode::Counted => 200_000,
-        TrialMode::Wall => 45_000_000,
-    });
-
-    let runtime = named(Threads {
-        workers: NonZeroUsize::new(1),
-        blocking: NonZeroUsize::new(1).expect("invariant: 1 is non-zero"),
-    })
-    .map_err(|source| MicroError::Io {
-        context: "creating Tokio runtime for synthetic/cpu-bound".to_owned(),
-        source,
-    })?;
+    let iterations = options.scale(200_000, 45_000_000);
+    let runtime = build_runtime("synthetic/cpu-bound", 1, 1)?;
 
     let handle = runtime.handle();
     let before = TokioMetricsSnapshot::capture(handle);
@@ -88,23 +75,13 @@ fn run_cpu_bound(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> 
 }
 
 fn run_async_wait(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let waits = options.scale_override.unwrap_or(match options.mode {
-        TrialMode::Counted => 4,
-        TrialMode::Wall => 12,
-    });
+    let waits = options.scale(4, 12);
     let per_wait_ms: u64 = match options.mode {
         TrialMode::Counted => 1,
         TrialMode::Wall => 25,
     };
 
-    let runtime = named(Threads {
-        workers: NonZeroUsize::new(2),
-        blocking: NonZeroUsize::new(1).expect("invariant: 1 is non-zero"),
-    })
-    .map_err(|source| MicroError::Io {
-        context: "creating Tokio runtime for synthetic/async-wait".to_owned(),
-        source,
-    })?;
+    let runtime = build_runtime("synthetic/async-wait", 2, 1)?;
 
     let handle = runtime.handle();
     let before = TokioMetricsSnapshot::capture(handle);

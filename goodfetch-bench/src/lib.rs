@@ -37,13 +37,13 @@ pub use platform::windows::WindowsHostBackend;
 pub use runner::{MicroRunRequest, run_micro, run_micro_with_backend};
 pub use schema::{
     BenchmarkLayer, BrickTrialRecord, CallgrindAggregation, CallgrindMetrics, CountedMetrics,
-    CountingVfsMetrics, DhatMetrics, MeasurementMode, MicroError, ProfileArtifact,
+    CountingVfsMetrics, DhatMetrics, MeasurementMode, MicroError, ProfileArtifact, ProfileStatus,
     TRIAL_SCHEMA_VERSION, TokioRuntimeMetrics, TrialArtifact, TrialMode, ValgrindStatus,
     WallMetrics, WorkerOutput, WorkloadDescriptor,
 };
 pub use types::{
     CommandSpec, CoreAssignment, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities,
     HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkShaperMode, OptimizationFlag,
-    PageCacheMode, PgoDisclosure, ProcessTreeUsage, RunTermination, ThermalState,
-    TransparentHugePagesState, WorkloadKind, WorkloadRun,
+    OptionalCapabilities, OptionalCapabilityState, PageCacheMode, PgoDisclosure, ProcessTreeUsage,
+    RunTermination, ThermalState, TransparentHugePagesState, WorkloadKind, WorkloadRun,
 };

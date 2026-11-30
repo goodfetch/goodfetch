@@ -186,25 +186,39 @@ pub struct TokioRuntimeMetrics {
     pub worker_park_count: u64,
     /// Point-in-time global injection queue depth observed at completion.
     pub global_queue_depth: usize,
-    /// Point-in-time blocking thread-pool queue depth observed at completion.
-    pub blocking_queue_depth: usize,
+    /// Observed blocking thread-pool queued-before-start depth when instrumented
+    /// (`None` on stable Tokio 1.53 where `RuntimeMetrics::blocking_queue_depth`
+    /// requires `tokio_unstable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_queue_depth: Option<usize>,
     /// Point-in-time alive task count observed at completion.
     pub num_alive_tasks: usize,
+}
+
+/// Closed status for an optional on-demand Flame Graph / profiler capture.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProfileStatus {
+    /// Profile was written to a persistent artifact path on disk.
+    Captured {
+        /// Persistent output path of the captured profile/Flame Graph artifact.
+        path: String,
+    },
+    /// Profiler was unavailable on this host or denied by the OS kernel.
+    Unavailable {
+        /// Diagnostic detail explaining why capture did not succeed.
+        detail: String,
+    },
 }
 
 /// Optional on-demand Flame Graph / profiler capture artifact (`--profile`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileArtifact {
-    /// Profiler backend (`samply` or platform tool).
+    /// Profiler backend (`samply`, `perf`, or `xctrace`).
     pub profiler: String,
-    /// Capture status (`captured` or `unavailable`).
-    pub status: String,
-    /// Output path of the captured profile/Flame Graph artifact, when captured.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    /// Diagnostic detail when unavailable or supplementary notes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+    /// Closed capture status (`captured` with persistent `path`, or `unavailable` with `detail`).
+    #[serde(flatten)]
+    pub outcome: ProfileStatus,
 }
 
 /// All timed wall-clock, sync-vs-async, memory, and Tokio metrics collected
@@ -327,6 +341,49 @@ impl TrialArtifact {
             return Err(MicroError::InvalidArtifact(
                 "trial artifact must contain at least one trial record".to_owned(),
             ));
+        }
+        for (index, trial) in self.trials.iter().enumerate() {
+            trial.validate().map_err(|reason| {
+                MicroError::InvalidArtifact(format!(
+                    "trial[{index}] ({}/{}): {reason}",
+                    trial.family, trial.case
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl BrickTrialRecord {
+    /// Validates that `mode` agrees strictly with `counted` and `wall` payloads
+    /// and that required labels are non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason when any invariant is violated.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.family.is_empty() || self.case.is_empty() || self.unit_label.is_empty() {
+            return Err("family, case, and unit_label must be non-empty".to_owned());
+        }
+        match self.mode {
+            TrialMode::Counted => {
+                if self.counted.is_none() || self.wall.is_some() {
+                    return Err("counted trial must populate `counted` and omit `wall`".to_owned());
+                }
+                if let Some(counted) = &self.counted
+                    && counted.quiet_wait_seconds != 0
+                {
+                    return Err(format!(
+                        "counted trial must have quiet_wait_seconds=0, got {}",
+                        counted.quiet_wait_seconds
+                    ));
+                }
+            }
+            TrialMode::Wall => {
+                if self.wall.is_none() || self.counted.is_some() {
+                    return Err("wall trial must populate `wall` and omit `counted`".to_owned());
+                }
+            }
         }
         Ok(())
     }

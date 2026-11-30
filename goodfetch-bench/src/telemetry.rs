@@ -17,7 +17,7 @@ pub struct TokioMetricsSnapshot {
     worker_busy_duration_ns: u64,
     worker_park_count: u64,
     global_queue_depth: usize,
-    blocking_queue_depth: usize,
+    blocking_queue_depth: Option<usize>,
     num_alive_tasks: usize,
 }
 
@@ -41,10 +41,9 @@ impl TokioMetricsSnapshot {
             worker_busy_duration_ns,
             worker_park_count,
             global_queue_depth: metrics.global_queue_depth(),
-            // `RuntimeMetrics::blocking_queue_depth` requires `tokio_unstable`; bricks that
-            // exercise blocking-pool hand-offs record observed peak queue depth explicitly via
-            // `with_blocking_queue_depth`.
-            blocking_queue_depth: 0,
+            // Stable Tokio 1.53 gates `blocking_queue_depth` behind `tokio_unstable`;
+            // bricks that instrument blocking-pool queuing set this field directly.
+            blocking_queue_depth: None,
             num_alive_tasks: metrics.num_alive_tasks(),
         }
     }

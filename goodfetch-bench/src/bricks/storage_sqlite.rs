@@ -1,46 +1,61 @@
 //! Layer 1 `storage-sqlite` atomic microbenchmark brick family (#4165):
-//! `run_state` WAL durability levels (`off`, `fast`, `batch`, `periodic`,
-//! `full`), batch sizing, `fsync` count and latency (`CountingVfs` contract +
-//! real disk), and concurrent read-only readers (ADR 0138, ADR 0140).
+//! real `goodfetch-engine::run_state::RunState` SQLite WAL durability levels
+//! (`off`, `fast`, `batch`, `periodic`, `full`), batch sizing, real SQLite
+//! `fsync` count (`goodfetch-test-support::CountingVfs`) and latency, and
+//! concurrent read-only SQLite WAL snapshot readers (ADRs 0138, 0140, 0142).
 #![expect(
     clippy::disallowed_methods,
-    reason = "goodfetch-bench storage-sqlite bricks measure real disk WAL append, fsync latency, and concurrent readers synchronously (STYLE.md)"
+    reason = "goodfetch-bench storage-sqlite bricks time real SQLite WAL commits and run concurrent SQLite read-only snapshot connections (STYLE.md)"
 )]
 #![expect(
     clippy::disallowed_types,
-    reason = "goodfetch-bench concurrent reader benchmark uses atomic counters/flags outside engine loom scope (ADR 0060)"
+    reason = "goodfetch-bench concurrent SQLite reader benchmark tracks reader completion with atomics outside engine loom scope (ADR 0060)"
 )]
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use goodfetch_counted_work::CountedWork;
-use goodfetch_runtime::{Threads, named};
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::run_state::{
+    BatchSync, Durability, RunState, RunStateOptions, RunStateTables,
+};
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_protocol::run::durability::BatchThreshold;
+use goodfetch_test_support::CountingVfs;
+use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
 use tokio::task::JoinSet;
 
-use crate::bricks::{BrickRunOptions, BrickSpec};
-use crate::schema::{CountingVfsMetrics, MicroError, TrialMode, WorkerOutput};
+use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
+use crate::schema::{CountingVfsMetrics, MicroError, WorkerOutput};
 use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
 
 const COUNTS_TARGET: &str = "goodfetch-foxhound/examples/counts";
 const DATASET_TARGET: &str = "goodfetch-dataset/benches/instructions";
 
+const BENCH_TABLES: RunStateTables = RunStateTables {
+    name: "bench_storage_sqlite",
+    statements: &["CREATE TABLE IF NOT EXISTS bench_rows (
+            seq INTEGER NOT NULL PRIMARY KEY,
+            payload TEXT NOT NULL
+        ) STRICT"],
+};
+
 /// Registered `storage-sqlite` atomic brick cases covering all 5 Durability
-/// levels plus batch sizing, `fsync` latency, and concurrent read-only readers.
+/// presets plus batch sizing, `fsync` latency, and concurrent read-only WAL
+/// snapshot readers over real `goodfetch-engine::run_state::RunState` and
+/// `goodfetch-test-support::CountingVfs`.
 pub const BRICKS: [BrickSpec; 8] = [
     BrickSpec {
         family: "storage-sqlite",
         case: "durability-off",
-        description: "run_state WAL writes at Durability::Off (zero fsyncs)",
+        description: "Real RunState SQLite WAL writes at Durability::OFF with CountingVfs",
         unit_label: "commits",
-        default_scale: 256,
+        default_scale: 128,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: Some(COUNTS_TARGET),
@@ -49,9 +64,9 @@ pub const BRICKS: [BrickSpec; 8] = [
     BrickSpec {
         family: "storage-sqlite",
         case: "durability-fast",
-        description: "run_state WAL writes at Durability::Fast (WAL append + final checkpoint sync)",
+        description: "Real RunState SQLite WAL writes at Durability::FAST with CountingVfs",
         unit_label: "commits",
-        default_scale: 256,
+        default_scale: 128,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: Some(COUNTS_TARGET),
@@ -60,9 +75,9 @@ pub const BRICKS: [BrickSpec; 8] = [
     BrickSpec {
         family: "storage-sqlite",
         case: "durability-batch",
-        description: "run_state WAL group-commit batching at Durability::Batch (1 fsync per batch)",
+        description: "Real RunState SQLite WAL group-commit batching at Durability::BATCH with CountingVfs",
         unit_label: "commits",
-        default_scale: 256,
+        default_scale: 128,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: Some(COUNTS_TARGET),
@@ -71,9 +86,9 @@ pub const BRICKS: [BrickSpec; 8] = [
     BrickSpec {
         family: "storage-sqlite",
         case: "durability-periodic",
-        description: "run_state WAL periodic interval flush/sync at Durability::Periodic",
+        description: "Real RunState SQLite WAL timed BatchSync::Interval at Durability::periodic with CountingVfs",
         unit_label: "commits",
-        default_scale: 256,
+        default_scale: 128,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: Some(COUNTS_TARGET),
@@ -82,9 +97,9 @@ pub const BRICKS: [BrickSpec; 8] = [
     BrickSpec {
         family: "storage-sqlite",
         case: "durability-full",
-        description: "run_state WAL per-commit durable sync at Durability::Full (1 fsync per commit)",
+        description: "Real RunState SQLite WAL per-commit durable sync at Durability::FULL with CountingVfs",
         unit_label: "commits",
-        default_scale: 32,
+        default_scale: 24,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: Some(COUNTS_TARGET),
@@ -93,7 +108,7 @@ pub const BRICKS: [BrickSpec; 8] = [
     BrickSpec {
         family: "storage-sqlite",
         case: "batch-sizing",
-        description: "WAL batch-size sweep (1, 16, 64, 256) measuring fsync reduction and write amplification",
+        description: "Real RunState SQLite WAL batch-size sweep (1, 16, 64, 256) measuring CountingVfs fsync reduction",
         unit_label: "commits",
         default_scale: 256,
         adblock_seeded: false,
@@ -104,7 +119,7 @@ pub const BRICKS: [BrickSpec; 8] = [
     BrickSpec {
         family: "storage-sqlite",
         case: "fsync-latency",
-        description: "Real disk WAL frame append and fsync latency distribution (min/median/p95/max us)",
+        description: "Real RunState Durability::FULL SQLite WAL fsync latency distribution (min/median/p95/max us)",
         unit_label: "fsyncs",
         default_scale: 24,
         adblock_seeded: false,
@@ -115,9 +130,9 @@ pub const BRICKS: [BrickSpec; 8] = [
     BrickSpec {
         family: "storage-sqlite",
         case: "concurrent-readers",
-        description: "WAL writer alongside 4 concurrent read-only snapshot readers",
+        description: "Real RunState SQLite WAL writer alongside 4 concurrent read-only SQLite WAL snapshot readers",
         unit_label: "operations",
-        default_scale: 128,
+        default_scale: 96,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: Some(DATASET_TARGET),
@@ -125,410 +140,456 @@ pub const BRICKS: [BrickSpec; 8] = [
     },
 ];
 
-/// SQLite-compatible 4 KiB WAL page size matching Goodfetch's run file.
-const WAL_FRAME_BYTES: usize = 4_096;
+/// Drop guard that unconditionally signals reader threads to exit on normal
+/// return, early `?` error propagation, or unwinding.
+struct DoneGuard(Arc<AtomicBool>);
 
-#[derive(Clone, Copy, Debug)]
-enum DurabilityLevel {
-    Off,
-    Fast,
-    Batch { batch_size: u64 },
-    Periodic { interval_commits: u64 },
-    Full,
-}
-
-impl DurabilityLevel {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Fast => "fast",
-            Self::Batch { .. } => "batch",
-            Self::Periodic { .. } => "periodic",
-            Self::Full => "full",
-        }
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
-fn scaled(options: &BrickRunOptions, counted_default: u64, wall_default: u64) -> u64 {
-    options.scale_override.unwrap_or(match options.mode {
-        TrialMode::Counted => counted_default,
-        TrialMode::Wall => wall_default,
-    })
+fn open_run_state_options(
+    vfs: &CountingVfs,
+    durability: Durability,
+    work: CountedWork,
+) -> RunStateOptions {
+    RunStateOptions {
+        vfs: Some(vfs.name().to_owned()),
+        durability,
+        work,
+        clock: Clock::system(),
+        ..RunStateOptions::default()
+    }
 }
 
-fn run_durability_off(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    run_wal_durability(
-        "durability-off",
-        DurabilityLevel::Off,
-        scaled(options, 32, 256),
-    )
-}
-
-fn run_durability_fast(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    run_wal_durability(
-        "durability-fast",
-        DurabilityLevel::Fast,
-        scaled(options, 32, 256),
-    )
-}
-
-fn run_durability_batch(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    run_wal_durability(
-        "durability-batch",
-        DurabilityLevel::Batch { batch_size: 32 },
-        scaled(options, 32, 256),
-    )
-}
-
-fn run_durability_periodic(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    run_wal_durability(
-        "durability-periodic",
-        DurabilityLevel::Periodic {
-            interval_commits: 64,
-        },
-        scaled(options, 32, 256),
-    )
-}
-
-fn run_durability_full(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    run_wal_durability(
-        "durability-full",
-        DurabilityLevel::Full,
-        scaled(options, 8, 32),
-    )
-}
-
-fn write_wal_frame(
-    file: &mut File,
-    seq: u64,
-    frame_buf: &mut [u8; WAL_FRAME_BYTES],
-) -> Result<(), MicroError> {
-    frame_buf[..8].copy_from_slice(&seq.to_le_bytes());
-    frame_buf[8..16].copy_from_slice(&(seq ^ 0x5741_4C5F_4652_414D).to_le_bytes());
-    file.write_all(frame_buf).map_err(|source| MicroError::Io {
-        context: "appending WAL frame".to_owned(),
-        source,
-    })
-}
-
-fn run_wal_durability(
-    case: &'static str,
-    level: DurabilityLevel,
+fn run_real_durability(
+    case: &str,
+    label: &str,
+    durability: Durability,
     commits: u64,
+    group_size: usize,
 ) -> Result<WorkerOutput, MicroError> {
+    let brick = format!("storage-sqlite/{case}");
     let tmp = TempDir::new().map_err(|source| MicroError::Io {
-        context: format!("creating temp dir for storage-sqlite/{case}"),
+        context: format!("creating temp dir for {brick}"),
         source,
     })?;
-    let wal_path = tmp.path().join("run_state.sqlite-wal");
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .read(true)
-        .open(&wal_path)
-        .map_err(|source| MicroError::Io {
-            context: format!("opening WAL file `{}`", wal_path.display()),
-            source,
-        })?;
-    let mut vfs = CountingVfsMetrics { syncs: 0, opens: 1 };
-    let mut frame = [0xA5u8; WAL_FRAME_BYTES];
-    let mut fsync_latencies_us: Vec<u64> = Vec::new();
+    let vfs = CountingVfs::register();
+    let work = CountedWork::default();
+    let db_path = tmp.path().join("run_state.sqlite");
+    let runtime = build_runtime(&brick, 2, 2)?;
+    let handle = runtime.handle();
+    let before = TokioMetricsSnapshot::capture(handle);
 
-    for seq in 1..=commits {
-        write_wal_frame(&mut file, seq, &mut frame)?;
-        let should_sync = match level {
-            DurabilityLevel::Off | DurabilityLevel::Fast => false,
-            DurabilityLevel::Batch { batch_size } => seq % batch_size.max(1) == 0 || seq == commits,
-            DurabilityLevel::Periodic { interval_commits } => {
-                seq % interval_commits.max(1) == 0 || seq == commits
-            }
-            DurabilityLevel::Full => true,
-        };
-        if should_sync {
-            let started = Instant::now();
-            file.sync_data().map_err(|source| MicroError::Io {
-                context: format!("fsyncing WAL for storage-sqlite/{case}"),
-                source,
+    let (written, commit_gen) = runtime.block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let opts = open_run_state_options(&vfs, durability, work.clone());
+        let state = RunState::open(db_path.clone(), &opts, vec![BENCH_TABLES], 1, &owner)
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: brick.clone(),
+                detail: format!("RunState::open failed: {err}"),
             })?;
-            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            fsync_latencies_us.push(elapsed_us);
-            vfs.syncs = vfs.syncs.saturating_add(1);
+
+        let mut total_written = 0u64;
+        let step = u64::try_from(group_size.max(1)).unwrap_or(1);
+        let mut seq = 0u64;
+        while seq < commits {
+            let end = commits.min(seq.saturating_add(step));
+            let mut set = JoinSet::new();
+            for row_id in seq..end {
+                let state = state.clone();
+                set.spawn(async move {
+                    state
+                        .write(move |conn| {
+                            conn.execute(
+                                "INSERT INTO bench_rows (seq, payload) VALUES (?1, ?2)",
+                                (
+                                    i64::try_from(row_id).unwrap_or(i64::MAX),
+                                    "layer1-run-state-wal-benchmark-record-payload",
+                                ),
+                            )
+                        })
+                        .await
+                        .map_err(|err| err.to_string())
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                let _ = joined
+                    .map_err(|err| MicroError::WorkerFailed {
+                        brick: brick.clone(),
+                        detail: format!("RunState write task panicked: {err}"),
+                    })?
+                    .map_err(|detail| MicroError::WorkerFailed {
+                        brick: brick.clone(),
+                        detail,
+                    })?;
+                total_written = total_written.saturating_add(1);
+            }
+            seq = end;
         }
-    }
 
-    if matches!(level, DurabilityLevel::Fast) {
-        let started = Instant::now();
-        file.sync_data().map_err(|source| MicroError::Io {
-            context: "final checkpoint sync for Durability::Fast".to_owned(),
-            source,
-        })?;
-        fsync_latencies_us.push(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
-        vfs.syncs = vfs.syncs.saturating_add(1);
-    }
+        let commit_gen = *state.commits().borrow();
+        drop(state);
+        owner.wait().await;
+        Ok::<(u64, u64), MicroError>((total_written, commit_gen))
+    })?;
 
+    let after = TokioMetricsSnapshot::capture(handle);
     let mut extra = BTreeMap::new();
-    extra.insert("durability".to_owned(), serde_json::json!(level.label()));
+    extra.insert("durability".to_owned(), serde_json::json!(label));
+    extra.insert("group_size".to_owned(), serde_json::json!(group_size));
     extra.insert(
-        "wal_bytes_written".to_owned(),
-        serde_json::json!(commits.saturating_mul(u64::try_from(WAL_FRAME_BYTES).unwrap_or(4096))),
+        "commit_generation".to_owned(),
+        serde_json::json!(commit_gen),
     );
-    extra.insert("fsync_count".to_owned(), serde_json::json!(vfs.syncs));
-    if !fsync_latencies_us.is_empty() {
-        fsync_latencies_us.sort_unstable();
-        extra.insert(
-            "fsync_median_us".to_owned(),
-            serde_json::json!(fsync_latencies_us[fsync_latencies_us.len() / 2]),
-        );
-    }
+    extra.insert("vfs_syncs".to_owned(), serde_json::json!(vfs.syncs()));
+    extra.insert("vfs_opens".to_owned(), serde_json::json!(vfs.opens()));
 
     Ok(WorkerOutput {
         family: "storage-sqlite".to_owned(),
         case: case.to_owned(),
-        units_completed: commits,
+        units_completed: written,
         unit_label: "commits".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: vfs,
-        tokio_runtime: None,
+        counted_work: snapshot_counted_work(&work),
+        counting_vfs: CountingVfsMetrics {
+            syncs: vfs.syncs(),
+            opens: vfs.opens(),
+        },
+        tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
 }
 
+fn run_durability_off(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let commits = options.scale(32, 128);
+    run_real_durability("durability-off", "off", Durability::OFF, commits, 16)
+}
+
+fn run_durability_fast(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let commits = options.scale(32, 128);
+    run_real_durability("durability-fast", "fast", Durability::FAST, commits, 16)
+}
+
+fn run_durability_batch(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let commits = options.scale(32, 128);
+    let batch_durability = Durability {
+        per_attempt: false,
+        pages: BatchThreshold::At(NonZeroU64::new(32).expect("invariant: 32 > 0")),
+        interval: BatchThreshold::At(NonZeroU64::new(1_000).expect("invariant: 1000 > 0")),
+        bytes: BatchThreshold::At(NonZeroU64::new(8 * 1024 * 1024).expect("invariant: > 0")),
+        sync: BatchSync::Each,
+    };
+    run_real_durability("durability-batch", "batch", batch_durability, commits, 16)
+}
+
+fn run_durability_periodic(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let commits = options.scale(32, 128);
+    let periodic = Durability::periodic(Duration::from_millis(10));
+    run_real_durability("durability-periodic", "periodic", periodic, commits, 8)
+}
+
+fn run_durability_full(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let commits = options.scale(8, 24);
+    run_real_durability("durability-full", "full", Durability::FULL, commits, 1)
+}
+
 fn run_batch_sizing(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let commits_per_tier = scaled(options, 16, 64);
+    let commits_per_size = options.scale(16, 64);
     let batch_sizes: [u64; 4] = [1, 16, 64, 256];
-    let mut total_vfs = CountingVfsMetrics::default();
-    let mut sweep = serde_json::Map::new();
+    let mut syncs_by_batch = BTreeMap::new();
+    let mut total_syncs = 0u64;
+    let mut total_opens = 0u64;
+    let mut total_commits = 0u64;
+    let mut aggregate_work = BTreeMap::new();
 
     for batch_size in batch_sizes {
-        let out = run_wal_durability(
+        let durability = if batch_size == 1 {
+            Durability::FULL
+        } else {
+            Durability {
+                per_attempt: false,
+                pages: BatchThreshold::At(
+                    NonZeroU64::new(batch_size).expect("invariant: batch_size >= 1"),
+                ),
+                interval: BatchThreshold::At(NonZeroU64::new(5_000).expect("invariant: > 0")),
+                bytes: BatchThreshold::At(
+                    NonZeroU64::new(8 * 1024 * 1024).expect("invariant: > 0"),
+                ),
+                sync: BatchSync::Each,
+            }
+        };
+        let group = usize::try_from(batch_size.min(commits_per_size)).unwrap_or(1);
+        let out = run_real_durability(
             "batch-sizing",
-            DurabilityLevel::Batch { batch_size },
-            commits_per_tier,
+            &format!("batch-{batch_size}"),
+            durability,
+            commits_per_size,
+            group,
         )?;
-        total_vfs.syncs = total_vfs.syncs.saturating_add(out.counting_vfs.syncs);
-        total_vfs.opens = total_vfs.opens.saturating_add(out.counting_vfs.opens);
-        sweep.insert(
-            format!("batch_{batch_size}"),
-            serde_json::json!({
-                "commits": commits_per_tier,
-                "syncs": out.counting_vfs.syncs,
-            }),
-        );
+        syncs_by_batch.insert(batch_size.to_string(), out.counting_vfs.syncs);
+        total_syncs = total_syncs.saturating_add(out.counting_vfs.syncs);
+        total_opens = total_opens.saturating_add(out.counting_vfs.opens);
+        total_commits = total_commits.saturating_add(out.units_completed);
+        for (k, v) in out.counted_work {
+            *aggregate_work.entry(k).or_insert(0) += v;
+        }
     }
 
     let mut extra = BTreeMap::new();
-    extra.insert("batch_sweep".to_owned(), serde_json::Value::Object(sweep));
+    extra.insert("batch_sizes".to_owned(), serde_json::json!(batch_sizes));
+    extra.insert(
+        "syncs_by_batch_size".to_owned(),
+        serde_json::json!(syncs_by_batch),
+    );
 
     Ok(WorkerOutput {
         family: "storage-sqlite".to_owned(),
         case: "batch-sizing".to_owned(),
-        units_completed: commits_per_tier.saturating_mul(4),
+        units_completed: total_commits,
         unit_label: "commits".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
-        counting_vfs: total_vfs,
+        counted_work: aggregate_work,
+        counting_vfs: CountingVfsMetrics {
+            syncs: total_syncs,
+            opens: total_opens,
+        },
         tokio_runtime: None,
         extra,
     })
 }
 
 fn run_fsync_latency(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let count = scaled(options, 8, 24);
+    let samples_count = options.scale(8, 24);
     let tmp = TempDir::new().map_err(|source| MicroError::Io {
-        context: "creating temp dir for fsync-latency".to_owned(),
+        context: "creating temp dir for storage-sqlite/fsync-latency".to_owned(),
         source,
     })?;
-    let wal_path = tmp.path().join("fsync-probe.sqlite-wal");
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&wal_path)
-        .map_err(|source| MicroError::Io {
-            context: format!("opening `{}`", wal_path.display()),
-            source,
-        })?;
-    let mut frame = [0x5Au8; WAL_FRAME_BYTES];
-    let mut latencies_us = Vec::with_capacity(usize::try_from(count).unwrap_or(24));
+    let vfs = CountingVfs::register();
+    let work = CountedWork::default();
+    let db_path = tmp.path().join("fsync-latency.sqlite");
+    let runtime = build_runtime("storage-sqlite/fsync-latency", 1, 2)?;
 
-    for seq in 0..count {
-        write_wal_frame(&mut file, seq, &mut frame)?;
-        let started = Instant::now();
-        file.sync_data().map_err(|source| MicroError::Io {
-            context: "measuring disk fsync latency".to_owned(),
-            source,
-        })?;
-        latencies_us.push(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
-    }
+    let mut latencies_us: Vec<u64> = runtime.block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let opts = open_run_state_options(&vfs, Durability::FULL, work.clone());
+        let state = RunState::open(db_path.clone(), &opts, vec![BENCH_TABLES], 1, &owner)
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "storage-sqlite/fsync-latency".to_owned(),
+                detail: format!("RunState::open failed: {err}"),
+            })?;
+
+        let mut samples = Vec::with_capacity(usize::try_from(samples_count).unwrap_or(16));
+        for seq in 0..samples_count {
+            let started = Instant::now();
+            state
+                .write(move |conn| {
+                    conn.execute(
+                        "INSERT INTO bench_rows (seq, payload) VALUES (?1, ?2)",
+                        (
+                            i64::try_from(seq).unwrap_or(i64::MAX),
+                            "fsync-latency-probe-row",
+                        ),
+                    )
+                })
+                .await
+                .map_err(|err| MicroError::WorkerFailed {
+                    brick: "storage-sqlite/fsync-latency".to_owned(),
+                    detail: format!("RunState write {seq} failed: {err}"),
+                })?;
+            let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            samples.push(us);
+        }
+
+        drop(state);
+        owner.wait().await;
+        Ok::<Vec<u64>, MicroError>(samples)
+    })?;
 
     latencies_us.sort_unstable();
-    let len = latencies_us.len().max(1);
     let min_us = latencies_us.first().copied().unwrap_or(0);
-    let median_us = latencies_us.get(len / 2).copied().unwrap_or(0);
-    let p95_idx = ((len - 1) * 95) / 100;
-    let p95_us = latencies_us.get(p95_idx).copied().unwrap_or(0);
+    let median_us = latencies_us
+        .get(latencies_us.len() / 2)
+        .copied()
+        .unwrap_or(0);
+    let p95_idx = (latencies_us.len().saturating_mul(95)) / 100;
+    let p95_us = latencies_us
+        .get(p95_idx.min(latencies_us.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(0);
     let max_us = latencies_us.last().copied().unwrap_or(0);
 
     let mut extra = BTreeMap::new();
-    extra.insert("fsync_min_us".to_owned(), serde_json::json!(min_us));
-    extra.insert("fsync_median_us".to_owned(), serde_json::json!(median_us));
-    extra.insert("fsync_p95_us".to_owned(), serde_json::json!(p95_us));
-    extra.insert("fsync_max_us".to_owned(), serde_json::json!(max_us));
+    extra.insert("min_us".to_owned(), serde_json::json!(min_us));
+    extra.insert("median_us".to_owned(), serde_json::json!(median_us));
+    extra.insert("p95_us".to_owned(), serde_json::json!(p95_us));
+    extra.insert("max_us".to_owned(), serde_json::json!(max_us));
 
     Ok(WorkerOutput {
         family: "storage-sqlite".to_owned(),
         case: "fsync-latency".to_owned(),
-        units_completed: count,
+        units_completed: samples_count,
         unit_label: "fsyncs".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
+        counted_work: snapshot_counted_work(&work),
         counting_vfs: CountingVfsMetrics {
-            syncs: count,
-            opens: 1,
+            syncs: vfs.syncs(),
+            opens: vfs.opens(),
         },
         tokio_runtime: None,
         extra,
     })
 }
 
-fn read_wal_snapshots_until_done(
-    path: &PathBuf,
+fn read_sqlite_snapshots_until_done(
+    db_path: &std::path::Path,
+    vfs_name: &str,
     done: &AtomicBool,
-    read_counter: &AtomicU64,
+    reads_counter: &AtomicU64,
 ) -> Result<(), String> {
-    let mut reader = File::open(path).map_err(|e| e.to_string())?;
-    let mut buf = [0u8; WAL_FRAME_BYTES];
-    let mut local = 0u64;
-    while !done.load(Ordering::Acquire) || local < 8 {
-        let _ = reader.seek(SeekFrom::Start(0));
-        if reader.read_exact(&mut buf).is_ok() {
-            local = local.saturating_add(1);
-        }
-        if local >= 256 && done.load(Ordering::Acquire) {
-            break;
-        }
+    let conn = Connection::open_with_flags_and_vfs(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        vfs_name,
+    )
+    .map_err(|err| format!("opening read-only SQLite WAL reader failed: {err}"))?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    let mut stmt = conn
+        .prepare("SELECT COUNT(*) FROM bench_rows")
+        .map_err(|err| format!("preparing reader statement failed: {err}"))?;
+    while !done.load(Ordering::Acquire) {
+        let _rows: i64 = stmt
+            .query_row([], |row| row.get(0))
+            .map_err(|err| format!("reading WAL snapshot failed: {err}"))?;
+        reads_counter.fetch_add(1, Ordering::Relaxed);
+        std::thread::yield_now();
     }
-    read_counter.fetch_add(local, Ordering::Relaxed);
     Ok(())
 }
 
-fn write_wal_batches_and_finish(
-    path: &PathBuf,
-    commits: u64,
-    done: &AtomicBool,
-    sync_counter: &AtomicU64,
-) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .append(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    let mut frame = [0xC3u8; WAL_FRAME_BYTES];
-    for seq in 1..=commits {
-        frame[..8].copy_from_slice(&seq.to_le_bytes());
-        file.write_all(&frame).map_err(|e| e.to_string())?;
-        if seq % 16 == 0 || seq == commits {
-            file.sync_data().map_err(|e| e.to_string())?;
-            sync_counter.fetch_add(1, Ordering::Relaxed);
-        }
+async fn write_concurrent_wal_rows(
+    state: &RunState,
+    writer_commits: u64,
+    done: Arc<AtomicBool>,
+) -> Result<u64, MicroError> {
+    // Guard guarantees reader threads terminate even if a write returns Err or unwinds.
+    let _guard = DoneGuard(done);
+    let mut completed = 0u64;
+    for seq in 1..=writer_commits {
+        state
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO bench_rows (seq, payload) VALUES (?1, ?2)",
+                    (
+                        i64::try_from(seq).unwrap_or(i64::MAX),
+                        "concurrent-wal-snapshot-row",
+                    ),
+                )
+            })
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "storage-sqlite/concurrent-readers".to_owned(),
+                detail: format!("concurrent writer commit {seq} failed: {err}"),
+            })?;
+        completed = completed.saturating_add(1);
     }
-    std::thread::sleep(Duration::from_millis(5));
-    done.store(true, Ordering::Release);
-    Ok(())
+    Ok(completed)
 }
 
 fn run_concurrent_readers(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let commits = scaled(options, 16, 64);
-    let reader_count = 4usize;
+    let writer_commits = options.scale(32, 96);
+    let reader_threads: usize = 4;
     let tmp = TempDir::new().map_err(|source| MicroError::Io {
-        context: "creating temp dir for concurrent-readers".to_owned(),
+        context: "creating temp dir for storage-sqlite/concurrent-readers".to_owned(),
         source,
     })?;
-    let wal_path = tmp.path().join("concurrent.sqlite-wal");
-
-    {
-        let mut init = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&wal_path)
-            .map_err(|source| MicroError::Io {
-                context: "initializing WAL file".to_owned(),
-                source,
-            })?;
-        let mut frame = [0x3Cu8; WAL_FRAME_BYTES];
-        write_wal_frame(&mut init, 0, &mut frame)?;
-        init.sync_data().map_err(|source| MicroError::Io {
-            context: "syncing initial WAL frame".to_owned(),
-            source,
-        })?;
-    }
-
-    let runtime = named(Threads {
-        workers: NonZeroUsize::new(2),
-        blocking: NonZeroUsize::new(6).expect("invariant: 6 is non-zero"),
-    })
-    .map_err(|source| MicroError::Io {
-        context: "creating Tokio runtime for storage-sqlite/concurrent-readers".to_owned(),
-        source,
-    })?;
+    let vfs = CountingVfs::register();
+    let work = CountedWork::default();
+    let db_path = tmp.path().join("concurrent-wal.sqlite");
+    let runtime = build_runtime("storage-sqlite/concurrent-readers", 2, reader_threads + 2)?;
     let handle = runtime.handle();
     let before = TokioMetricsSnapshot::capture(handle);
 
-    let done = Arc::new(AtomicBool::new(false));
-    let total_reads = Arc::new(AtomicU64::new(0));
-    let total_syncs = Arc::new(AtomicU64::new(1));
+    let (writes_done, snapshot_reads) = runtime.block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let opts = open_run_state_options(&vfs, Durability::FAST, work.clone());
+        let state = RunState::open(db_path.clone(), &opts, vec![BENCH_TABLES], 1, &owner)
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "storage-sqlite/concurrent-readers".to_owned(),
+                detail: format!("RunState::open failed: {err}"),
+            })?;
 
-    let (writer_commits, reader_ops, syncs) = runtime.block_on(async move {
-        let mut set = JoinSet::new();
-        for _ in 0..reader_count {
-            let path = wal_path.clone();
+        state
+            .write(|conn| {
+                conn.execute(
+                    "INSERT INTO bench_rows (seq, payload) VALUES (0, 'seed')",
+                    [],
+                )
+            })
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "storage-sqlite/concurrent-readers".to_owned(),
+                detail: format!("seeding WAL row failed: {err}"),
+            })?;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicU64::new(0));
+        let mut readers = JoinSet::new();
+        for _ in 0..reader_threads {
+            let path = db_path.clone();
+            let vfs_name = vfs.name().to_owned();
             let done_flag = Arc::clone(&done);
-            let read_counter = Arc::clone(&total_reads);
-            set.spawn_blocking(move || {
-                read_wal_snapshots_until_done(&path, &done_flag, &read_counter)
+            let reads_counter = Arc::clone(&reads);
+            readers.spawn_blocking(move || {
+                read_sqlite_snapshots_until_done(&path, &vfs_name, &done_flag, &reads_counter)
             });
         }
-        let writer_path = wal_path.clone();
-        let done_writer = Arc::clone(&done);
-        let sync_counter = Arc::clone(&total_syncs);
-        set.spawn_blocking(move || {
-            write_wal_batches_and_finish(&writer_path, commits, &done_writer, &sync_counter)
-        });
 
-        while let Some(res) = set.join_next().await {
-            res.map_err(|err| MicroError::WorkerFailed {
+        let writer_result =
+            write_concurrent_wal_rows(&state, writer_commits, Arc::clone(&done)).await;
+
+        while let Some(joined) = readers.join_next().await {
+            let reader_outcome = joined.map_err(|err| MicroError::WorkerFailed {
                 brick: "storage-sqlite/concurrent-readers".to_owned(),
-                detail: err.to_string(),
-            })?
-            .map_err(|detail| MicroError::WorkerFailed {
-                brick: "storage-sqlite/concurrent-readers".to_owned(),
-                detail,
+                detail: format!("SQLite reader task panicked: {err}"),
             })?;
+            if let Err(detail) = reader_outcome {
+                return Err(MicroError::WorkerFailed {
+                    brick: "storage-sqlite/concurrent-readers".to_owned(),
+                    detail,
+                });
+            }
         }
-        Ok::<(u64, u64, u64), MicroError>((
-            commits,
-            total_reads.load(Ordering::Relaxed),
-            total_syncs.load(Ordering::Relaxed),
-        ))
+
+        drop(state);
+        owner.wait().await;
+        let writes = writer_result?;
+        Ok::<(u64, u64), MicroError>((writes, reads.load(Ordering::Relaxed)))
     })?;
 
     let after = TokioMetricsSnapshot::capture(handle);
     let mut extra = BTreeMap::new();
     extra.insert(
-        "writer_commits".to_owned(),
-        serde_json::json!(writer_commits),
+        "reader_threads".to_owned(),
+        serde_json::json!(reader_threads),
     );
-    extra.insert("reader_count".to_owned(), serde_json::json!(reader_count));
-    extra.insert("reader_snapshots".to_owned(), serde_json::json!(reader_ops));
+    extra.insert("writer_commits".to_owned(), serde_json::json!(writes_done));
+    extra.insert(
+        "snapshot_reads".to_owned(),
+        serde_json::json!(snapshot_reads),
+    );
 
     Ok(WorkerOutput {
         family: "storage-sqlite".to_owned(),
         case: "concurrent-readers".to_owned(),
-        units_completed: writer_commits.saturating_add(reader_ops),
+        units_completed: writes_done.saturating_add(snapshot_reads),
         unit_label: "operations".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
+        counted_work: snapshot_counted_work(&work),
         counting_vfs: CountingVfsMetrics {
-            syncs,
-            opens: u64::try_from(reader_count + 2).unwrap_or(6),
+            syncs: vfs.syncs(),
+            opens: vfs.opens(),
         },
         tokio_runtime: Some(before.delta_to(after)),
         extra,

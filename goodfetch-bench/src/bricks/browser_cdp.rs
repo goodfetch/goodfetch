@@ -1,41 +1,50 @@
 //! Layer 1 Collie `browser-cdp` atomic microbenchmark brick family (#4167):
-//! CDP encode/decode (`C1`), isolated-world reuse (`C2`), Guard checks (`C3`),
-//! `Fetch.enable` vs `EgressRelay` (`C5`), page/context open and `Spare page`
-//! reuse (`C7`), and Chromium pool recycling (ADR 0143).
+//! real `goodfetch-cdp` (`Connection`, `Driver`, `Framer`, `generated::*`)
+//! encode/decode (`C1`), isolated-world reuse (`C2`), Guard check-and-arm
+//! (`C3` via `goodfetch-page::locator::wrap_call_function`), `Fetch.enable`
+//! interception (`goodfetch-clean-up-rules::FilterLists`) vs `EgressRelay`
+//! request head + `goodfetch-engine::egress` (`C5`), cold vs warm `Spare page`
+//! reuse (`C7` with `Target.createTarget` / `Target.attachToTarget` /
+//! `Target.closeTarget`), and Chromium pool recycling lifecycle (ADR 0143).
 //!
-//! `--mode counted` drives deterministic in-memory CDP scenarios cleanly across
-//! Linux, macOS, and Windows; `--mode wall` drives pinned local Chrome for
-//! Testing over real CDP `WebSockets` when present (falling back cleanly with
-//! explicit disclosure when no local Chrome binary is installed).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "goodfetch-bench browser-cdp bricks locate/launch pinned local Chrome for Testing when available in wall mode (STYLE.md)"
-)]
-#![expect(
-    clippy::disallowed_types,
-    reason = "goodfetch-bench browser-cdp loopback CDP peer binds 127.0.0.1:0 (ADR 0060)"
-)]
+//! `--mode counted` drives deterministic in-memory CDP sessions through
+//! `goodfetch-cdp::Connection` across Linux, macOS, and Windows. `--mode wall`
+//! locates Collie's pinned Chrome for Testing through
+//! `goodfetch-engine::browser_cache` (from `GOODFETCH_BROWSERS_PATH` /
+//! `GOODFETCH_HOME` resolved in `main`), driving live Chrome over WebSocket
+//! CDP when installed and explicitly disclosing unavailability otherwise.
+//!
+//! Size: one concern, the Layer 1 `browser-cdp` brick family (`C1`/`C2`/`C3`/`C5`/`C7`/ADR 0143)
+//! kept together so its shared in-memory CDP peer, typed command helpers, and pinned Chrome
+//! lifecycle guard stay consistent across counted and wall modes.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader};
-use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use adblock::Engine as AdblockEngine;
-use adblock::request::Request as AdblockRequest;
 use futures_util::{SinkExt as _, StreamExt as _};
-use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_runtime::{Threads, named};
-use serde::{Deserialize, Serialize};
+use goodfetch_cdp::generated::{fetch, runtime, target};
+use goodfetch_cdp::{Connection, Framer, SessionId};
+use goodfetch_clean_up_rules::matching::{Choices, Request as RuleRequest, ResourceKind, judge};
+use goodfetch_clean_up_rules::never_block::NeverBlock;
+use goodfetch_clean_up_rules::rules::FilterLists;
+use goodfetch_counted_work::CountedWork;
+use goodfetch_engine::browser_cache::{CacheLocation, Platform};
+use goodfetch_engine::egress::{
+    Judgment as EgressJudgment, Policy as EgressPolicy, Request as EgressRequest, RequestKind,
+    judge as judge_egress,
+};
+use goodfetch_page::locator::wrap_call_function;
+use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use url::Url;
 
-use crate::bricks::{BrickRunOptions, BrickSpec};
+use crate::bricks::{BrickRunOptions, BrickSpec, build_runtime};
 use crate::schema::{CountingVfsMetrics, MicroError, TrialMode, WorkerOutput};
 use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
 use crate::workloads::{DEV_PATH_PREFIX, dev_url};
@@ -43,15 +52,16 @@ use crate::workloads::{DEV_PATH_PREFIX, dev_url};
 const PAGE_BENCH_TARGET: &str = "goodfetch-page/benches/instructions";
 const PAGE_COUNTS_TARGET: &str = "goodfetch-page/examples/counts";
 const PAGE_SESSION_TARGET: &str = "goodfetch-page/benches/session";
+const CDP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Registered `browser-cdp` atomic brick cases.
 pub const BRICKS: [BrickSpec; 6] = [
     BrickSpec {
         family: "browser-cdp",
         case: "c1-encode-decode",
-        description: "CDP C1 command encode and response/event decode across core browser domains",
+        description: "Real goodfetch-cdp C1 command encode and response decode via Connection + Driver + Framer",
         unit_label: "messages",
-        default_scale: 5_000,
+        default_scale: 2_000,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: Some(PAGE_COUNTS_TARGET),
@@ -60,7 +70,7 @@ pub const BRICKS: [BrickSpec; 6] = [
     BrickSpec {
         family: "browser-cdp",
         case: "c2-isolated-world",
-        description: "CDP C2 Page.createIsolatedWorld once per document + isolated-world reuse across reads",
+        description: "Real goodfetch-cdp C2 Page.createIsolatedWorld once per document + Runtime.callFunctionOn reuse",
         unit_label: "reads",
         default_scale: 200,
         adblock_seeded: false,
@@ -71,7 +81,7 @@ pub const BRICKS: [BrickSpec; 6] = [
     BrickSpec {
         family: "browser-cdp",
         case: "c3-guard-check",
-        description: "CDP C3 Guard check-and-arm round-trip over deterministic in-memory CDP peer or Chrome",
+        description: "Real goodfetch-cdp + goodfetch-page C3 Guard check-and-arm round-trips",
         unit_label: "round_trips",
         default_scale: 100,
         adblock_seeded: false,
@@ -82,9 +92,9 @@ pub const BRICKS: [BrickSpec; 6] = [
     BrickSpec {
         family: "browser-cdp",
         case: "c5-fetch-vs-relay",
-        description: "CDP C5 Fetch.enable request interception (FilterLists) vs EgressRelay tunnel check (median-of-3 Callgrind)",
+        description: "Real goodfetch-cdp Fetch.continueRequest + FilterLists::embedded vs EgressRelay head + egress::judge (median-of-3 Callgrind)",
         unit_label: "requests",
-        default_scale: 256,
+        default_scale: 128,
         adblock_seeded: true,
         opt_in_scale: false,
         workspace_target: Some(PAGE_BENCH_TARGET),
@@ -93,7 +103,7 @@ pub const BRICKS: [BrickSpec; 6] = [
     BrickSpec {
         family: "browser-cdp",
         case: "c7-page-spare-reuse",
-        description: "CDP C7 cold context/page open vs warm Spare page reuse (in-memory or local Chrome for Testing)",
+        description: "Real CDP C7 cold Target.createTarget/attachToTarget/closeTarget vs warm Spare page reuse (in-memory or pinned Chrome for Testing)",
         unit_label: "pages",
         default_scale: 64,
         adblock_seeded: false,
@@ -104,7 +114,7 @@ pub const BRICKS: [BrickSpec; 6] = [
     BrickSpec {
         family: "browser-cdp",
         case: "pool-recycle",
-        description: "Collie Chromium pool recycling lifecycle past warm-up RSS growth threshold (ADR 0143)",
+        description: "Collie browser pool session recycling over real goodfetch-cdp Target attach/close lifecycles (ADR 0143)",
         unit_label: "cycles",
         default_scale: 32,
         adblock_seeded: false,
@@ -114,267 +124,353 @@ pub const BRICKS: [BrickSpec; 6] = [
     },
 ];
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct CdpCommand {
-    id: u64,
-    method: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "sessionId")]
-    session_id: Option<String>,
-    params: serde_json::Value,
+/// Deterministic in-memory CDP browser peer speaking null-delimited CDP pipe
+/// frames (`goodfetch_cdp::Framer`), answering every command domain exercised
+/// by C1/C2/C3/C5/C7 and pool recycling.
+async fn run_in_memory_cdp_browser(mut stream: DuplexStream) {
+    let mut framer = Framer::default();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut next_context: i64 = 1;
+    let mut next_target: u64 = 1;
+    let mut next_session: u64 = 1;
+
+    loop {
+        while let Some(frame) = framer
+            .next_frame()
+            .expect("invariant: goodfetch-cdp client writes valid frames")
+        {
+            let Ok(command) = serde_json::from_slice::<Value>(&frame) else {
+                return;
+            };
+            let id = command.get("id").cloned().unwrap_or(json!(0));
+            let method = command.get("method").and_then(Value::as_str).unwrap_or("");
+
+            let result = match method {
+                "Page.createIsolatedWorld" => {
+                    let ctx = next_context;
+                    next_context += 1;
+                    json!({ "executionContextId": ctx })
+                }
+                "Runtime.callFunctionOn" => json!({
+                    "result": {
+                        "type": "object",
+                        "value": { "state": "armed", "x": 180.5, "y": 120.0 }
+                    }
+                }),
+                "Target.createTarget" => {
+                    let tid = format!("target-{next_target}");
+                    next_target += 1;
+                    json!({ "targetId": tid })
+                }
+                "Target.attachToTarget" => {
+                    let sid = format!("session-{next_session}");
+                    next_session += 1;
+                    json!({ "sessionId": sid })
+                }
+                "Target.closeTarget" => json!({ "success": true }),
+                _ => json!({}),
+            };
+
+            let mut encoded = serde_json::to_vec(&json!({ "id": id, "result": result }))
+                .expect("invariant: CDP reply encodes");
+            encoded.push(0);
+            if stream.write_all(&encoded).await.is_err() {
+                return;
+            }
+        }
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => framer.push(&buffer[..n]),
+        }
+    }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct CdpReply {
-    id: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    result: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    error: Option<serde_json::Value>,
+fn call_function_params(
+    declaration: &str,
+    execution_context_id: Option<i64>,
+) -> runtime::CallFunctionOnParams {
+    runtime::CallFunctionOnParams {
+        function_declaration: declaration.to_owned(),
+        object_id: None,
+        arguments: None,
+        silent: Some(true),
+        return_by_value: Some(true),
+        generate_preview: None,
+        user_gesture: None,
+        await_promise: Some(false),
+        execution_context_id,
+        object_group: None,
+        throw_on_side_effect: None,
+        unique_context_id: None,
+        serialization_options: None,
+    }
 }
 
-fn scaled(options: &BrickRunOptions, counted_default: u64, wall_default: u64) -> u64 {
-    options.scale_override.unwrap_or(match options.mode {
-        TrialMode::Counted => counted_default,
-        TrialMode::Wall => wall_default,
-    })
-}
-
-fn build_runtime(workers: usize) -> Result<goodfetch_runtime::Runtime, MicroError> {
-    named(Threads {
-        workers: NonZeroUsize::new(workers.max(1)),
-        blocking: NonZeroUsize::new(1).expect("invariant: 1 is non-zero"),
-    })
-    .map_err(|source| MicroError::Io {
-        context: "creating Tokio runtime for browser-cdp brick".to_owned(),
-        source,
-    })
+fn create_target_params(url: &str) -> target::CreateTargetParams {
+    target::CreateTargetParams {
+        url: url.to_owned(),
+        left: None,
+        top: None,
+        width: None,
+        height: None,
+        window_state: None,
+        browser_context_id: None,
+        enable_begin_frame_control: None,
+        new_window: None,
+        background: None,
+        for_tab: None,
+        hidden: None,
+        focus: None,
+    }
 }
 
 fn run_c1_encode_decode(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let count = scaled(options, 500, 5_000);
-    let url = dev_url("browser-cdp", 0, 1);
+    let messages = options.scale(250, 2_000);
     let work = CountedWork::default();
-    let mut encoded_bytes = 0u64;
-
-    for id in 1..=count {
-        let (method, params) = match id % 4 {
-            0 => ("Page.navigate", serde_json::json!({ "url": url })),
-            1 => (
-                "Runtime.callFunctionOn",
-                serde_json::json!({
-                    "executionContextId": 2,
-                    "functionDeclaration": "function(sel){return document.querySelector(sel)?.textContent ?? '';}",
-                    "arguments": [{ "value": "h1" }],
-                    "returnByValue": true
-                }),
-            ),
-            2 => ("DOM.getOuterHTML", serde_json::json!({ "nodeId": id })),
-            _ => (
-                "Fetch.continueRequest",
-                serde_json::json!({ "requestId": format!("req-{id}") }),
-            ),
-        };
-        let cmd = CdpCommand {
-            id,
-            method: method.to_owned(),
-            session_id: Some("sess-l1-0".to_owned()),
-            params,
-        };
-        let wire = serde_json::to_vec(&cmd).map_err(|source| MicroError::Json {
-            context: "encoding CDP C1 command".to_owned(),
-            source,
-        })?;
-        encoded_bytes = encoded_bytes.saturating_add(u64::try_from(wire.len()).unwrap_or(0));
-        let decoded: CdpCommand =
-            serde_json::from_slice(&wire).map_err(|source| MicroError::Json {
-                context: "decoding CDP C1 command".to_owned(),
-                source,
-            })?;
-        work.count(Row::PageReadCommands);
-        std::hint::black_box(decoded);
-    }
-
-    let mut extra = BTreeMap::new();
-    extra.insert("encoded_bytes".to_owned(), serde_json::json!(encoded_bytes));
-    extra.insert(
-        "browser_mode".to_owned(),
-        serde_json::json!("in_memory_cdp"),
-    );
-
-    Ok(WorkerOutput {
-        family: "browser-cdp".to_owned(),
-        case: "c1-encode-decode".to_owned(),
-        units_completed: count,
-        unit_label: "messages".to_owned(),
-        counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
-        tokio_runtime: None,
-        extra,
-    })
-}
-
-fn run_c2_isolated_world(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let reads = scaled(options, 32, 200);
-    let work = CountedWork::default();
-
-    // Reuse one isolated world per document navigation (`documents = 4`), verifying
-    // `PageReadWorldCreations` stays 0 past each document's first read.
-    let documents = 4u64;
-    let mut cached_worlds: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut world_reuses = 0u64;
-    let mut next_context_id = 10u64;
-
-    for seq in 0..reads {
-        let doc_id = seq / (reads / documents).max(1);
-        let context_id = if let Some(&existing) = cached_worlds.get(&doc_id) {
-            world_reuses = world_reuses.saturating_add(1);
-            existing
-        } else {
-            let cmd = CdpCommand {
-                id: seq * 2 + 1,
-                method: "Page.createIsolatedWorld".to_owned(),
-                session_id: Some("sess-l1-c2".to_owned()),
-                params: serde_json::json!({
-                    "frameId": format!("frame-{doc_id}"),
-                    "worldName": "goodfetch-l1-isolated",
-                    "grantUniversalAccess": false
-                }),
-            };
-            let wire = serde_json::to_vec(&cmd).map_err(|source| MicroError::Json {
-                context: "encoding Page.createIsolatedWorld".to_owned(),
-                source,
-            })?;
-            std::hint::black_box(&wire);
-            work.count(Row::PageReadDocumentWorlds);
-            let ctx = next_context_id;
-            next_context_id = next_context_id.saturating_add(1);
-            cached_worlds.insert(doc_id, ctx);
-            ctx
-        };
-
-        let eval = CdpCommand {
-            id: seq * 2 + 2,
-            method: "Runtime.callFunctionOn".to_owned(),
-            session_id: Some("sess-l1-c2".to_owned()),
-            params: serde_json::json!({
-                "executionContextId": context_id,
-                "functionDeclaration": "function(){return document.title;}",
-                "returnByValue": true
-            }),
-        };
-        let wire = serde_json::to_vec(&eval).map_err(|source| MicroError::Json {
-            context: "encoding isolated-world read".to_owned(),
-            source,
-        })?;
-        work.count(Row::PageReadCommands);
-        std::hint::black_box(wire);
-    }
-
-    let mut extra = BTreeMap::new();
-    extra.insert(
-        "documents".to_owned(),
-        serde_json::json!(cached_worlds.len()),
-    );
-    extra.insert("world_reuses".to_owned(), serde_json::json!(world_reuses));
-    extra.insert(
-        "extra_world_creations".to_owned(),
-        serde_json::json!(work.read(Row::PageReadWorldCreations)),
-    );
-
-    Ok(WorkerOutput {
-        family: "browser-cdp".to_owned(),
-        case: "c2-isolated-world".to_owned(),
-        units_completed: reads,
-        unit_label: "reads".to_owned(),
-        counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
-        tokio_runtime: None,
-        extra,
-    })
-}
-
-fn run_c3_guard_check(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let round_trips = scaled(options, 32, 100);
-    let runtime = build_runtime(2)?;
+    let runtime = build_runtime("browser-cdp/c1-encode-decode", 2, 1)?;
     let handle = runtime.handle();
     let before = TokioMetricsSnapshot::capture(handle);
-    let work = CountedWork::default();
 
     let completed = runtime.block_on(async {
-        let (tx, mut rx) = mpsc::channel::<(Vec<u8>, oneshot::Sender<Vec<u8>>)>(32);
-        let mut peer = JoinSet::new();
-        peer.spawn(async move {
-            while let Some((raw, reply_tx)) = rx.recv().await {
-                if let Ok(cmd) = serde_json::from_slice::<CdpCommand>(&raw) {
-                    let reply = CdpReply {
-                        id: cmd.id,
-                        result: Some(serde_json::json!({
-                            "result": {
-                                "type": "object",
-                                "value": { "ready": true, "visible": true, "stable": true }
-                            }
-                        })),
-                        error: None,
-                    };
-                    if let Ok(encoded) = serde_json::to_vec(&reply) {
-                        let _ = reply_tx.send(encoded);
-                    }
-                }
-            }
-        });
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(client);
+        let (connection, driver) = Connection::new(reader, writer, work.clone(), None);
+        let session = SessionId("c1-session-1".to_owned());
+        let script = wrap_call_function("() => ({ ready: true })");
 
-        let mut done = 0u64;
-        for id in 1..=round_trips {
-            let cmd = CdpCommand {
-                id,
-                method: "Runtime.callFunctionOn".to_owned(),
-                session_id: Some("sess-l1-guard".to_owned()),
-                params: serde_json::json!({
-                    "executionContextId": 1,
-                    "functionDeclaration": "function(selector){return {ready:true,selector};}",
-                    "arguments": [{ "value": "[data-specimen-role='primary'] button" }],
-                    "returnByValue": true
-                }),
+        let client_fut =
+            async {
+                let mut done = 0u64;
+                for idx in 0..messages {
+                    match idx % 4 {
+                        0 => {
+                            let params = call_function_params(&script, Some(1));
+                            let _ = connection
+                                .send(Some(&session), &params, CDP_TIMEOUT)
+                                .await
+                                .map_err(|err| MicroError::WorkerFailed {
+                                    brick: "browser-cdp/c1-encode-decode".to_owned(),
+                                    detail: format!("Runtime.callFunctionOn failed: {err}"),
+                                })?;
+                        }
+                        1 => {
+                            let params = fetch::ContinueRequestParams {
+                                request_id: format!("req-{idx}"),
+                                url: None,
+                                method: None,
+                                post_data: None,
+                                headers: None,
+                                intercept_response: None,
+                            };
+                            let _ = connection
+                                .send(Some(&session), &params, CDP_TIMEOUT)
+                                .await
+                                .map_err(|err| MicroError::WorkerFailed {
+                                    brick: "browser-cdp/c1-encode-decode".to_owned(),
+                                    detail: format!("Fetch.continueRequest failed: {err}"),
+                                })?;
+                        }
+                        2 => {
+                            let params = create_target_params("about:blank");
+                            let _ = connection.send(None, &params, CDP_TIMEOUT).await.map_err(
+                                |err| MicroError::WorkerFailed {
+                                    brick: "browser-cdp/c1-encode-decode".to_owned(),
+                                    detail: format!("Target.createTarget failed: {err}"),
+                                },
+                            )?;
+                        }
+                        _ => {
+                            let _ = connection
+                                .send_raw(
+                                    "Page.navigate",
+                                    Some(&session),
+                                    json!({ "url": dev_url("browser-cdp", 1, idx) }),
+                                    CDP_TIMEOUT,
+                                )
+                                .await
+                                .map_err(|err| MicroError::WorkerFailed {
+                                    brick: "browser-cdp/c1-encode-decode".to_owned(),
+                                    detail: format!("Page.navigate failed: {err}"),
+                                })?;
+                        }
+                    }
+                    done = done.saturating_add(1);
+                }
+                drop(connection);
+                Ok::<u64, MicroError>(done)
             };
-            let encoded = serde_json::to_vec(&cmd).map_err(|source| MicroError::Json {
-                context: "encoding C3 Guard check".to_owned(),
-                source,
-            })?;
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if tx.send((encoded, reply_tx)).await.is_ok()
-                && let Ok(reply_bytes) = reply_rx.await
-            {
-                let reply: CdpReply =
-                    serde_json::from_slice(&reply_bytes).map_err(|source| MicroError::Json {
-                        context: "decoding C3 Guard reply".to_owned(),
-                        source,
-                    })?;
-                work.count(Row::PageReadCommands);
-                std::hint::black_box(reply);
-                done = done.saturating_add(1);
-            }
-        }
-        drop(tx);
-        while peer.join_next().await.is_some() {}
-        Ok::<u64, MicroError>(done)
+
+        let (_, res, ()) = tokio::join!(driver.run(), client_fut, run_in_memory_cdp_browser(peer));
+        res
     })?;
 
     let after = TokioMetricsSnapshot::capture(handle);
     let mut extra = BTreeMap::new();
     extra.insert(
-        "guard_script".to_owned(),
-        serde_json::json!("check_and_arm"),
+        "cdp_backend".to_owned(),
+        serde_json::json!("goodfetch_cdp_connection"),
     );
     extra.insert(
-        "browser_mode".to_owned(),
-        serde_json::json!("in_memory_cdp"),
+        "messages_exchanged".to_owned(),
+        serde_json::json!(completed),
     );
 
     Ok(WorkerOutput {
         family: "browser-cdp".to_owned(),
-        case: "c3-guard-check".to_owned(),
+        case: "c1-encode-decode".to_owned(),
         units_completed: completed,
+        unit_label: "messages".to_owned(),
+        counted_work: snapshot_counted_work(&work),
+        counting_vfs: CountingVfsMetrics::default(),
+        tokio_runtime: Some(before.delta_to(after)),
+        extra,
+    })
+}
+
+fn run_c2_isolated_world(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let total_reads = options.scale(32, 200);
+    let reads_per_document: u64 = 16;
+    let documents = total_reads.div_ceil(reads_per_document).max(1);
+    let work = CountedWork::default();
+    let runtime = build_runtime("browser-cdp/c2-isolated-world", 2, 1)?;
+    let handle = runtime.handle();
+    let before = TokioMetricsSnapshot::capture(handle);
+
+    let (worlds_created, reads_done) = runtime.block_on(async {
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(client);
+        let (connection, driver) = Connection::new(reader, writer, work.clone(), None);
+        let session = SessionId("c2-session-1".to_owned());
+        let read_script = wrap_call_function("() => document.title");
+
+        let client_fut = async {
+            let mut worlds = 0u64;
+            let mut reads = 0u64;
+            for doc_idx in 0..documents {
+                // C2 invariant: create isolated world ONCE per document, then reuse it for every read.
+                let reply = connection
+                    .send_raw(
+                        "Page.createIsolatedWorld",
+                        Some(&session),
+                        json!({
+                            "frameId": format!("frame-{doc_idx}"),
+                            "worldName": "goodfetch-isolated",
+                        }),
+                        CDP_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|err| MicroError::WorkerFailed {
+                        brick: "browser-cdp/c2-isolated-world".to_owned(),
+                        detail: format!("Page.createIsolatedWorld failed: {err}"),
+                    })?;
+                let ctx_id = reply
+                    .get("executionContextId")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1);
+                worlds = worlds.saturating_add(1);
+
+                let remaining = total_reads.saturating_sub(reads);
+                let doc_reads = remaining.min(reads_per_document);
+                for _ in 0..doc_reads {
+                    let params = call_function_params(&read_script, Some(ctx_id));
+                    let _ = connection
+                        .send(Some(&session), &params, CDP_TIMEOUT)
+                        .await
+                        .map_err(|err| MicroError::WorkerFailed {
+                            brick: "browser-cdp/c2-isolated-world".to_owned(),
+                            detail: format!("isolated-world Runtime.callFunctionOn failed: {err}"),
+                        })?;
+                    reads = reads.saturating_add(1);
+                }
+            }
+            drop(connection);
+            Ok::<(u64, u64), MicroError>((worlds, reads))
+        };
+
+        let (_, res, ()) = tokio::join!(driver.run(), client_fut, run_in_memory_cdp_browser(peer));
+        res
+    })?;
+
+    let after = TokioMetricsSnapshot::capture(handle);
+    let mut extra = BTreeMap::new();
+    extra.insert("documents".to_owned(), serde_json::json!(documents));
+    extra.insert(
+        "worlds_created".to_owned(),
+        serde_json::json!(worlds_created),
+    );
+    extra.insert("reads_executed".to_owned(), serde_json::json!(reads_done));
+    extra.insert(
+        "worlds_per_document".to_owned(),
+        serde_json::json!(worlds_created / documents.max(1)),
+    );
+
+    Ok(WorkerOutput {
+        family: "browser-cdp".to_owned(),
+        case: "c2-isolated-world".to_owned(),
+        units_completed: reads_done,
+        unit_label: "reads".to_owned(),
+        counted_work: snapshot_counted_work(&work),
+        counting_vfs: CountingVfsMetrics::default(),
+        tokio_runtime: Some(before.delta_to(after)),
+        extra,
+    })
+}
+
+fn run_c3_guard_check(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let round_trips = options.scale(24, 100);
+    let work = CountedWork::default();
+    let runtime = build_runtime("browser-cdp/c3-guard-check", 2, 1)?;
+    let handle = runtime.handle();
+    let before = TokioMetricsSnapshot::capture(handle);
+
+    let armed_count = runtime.block_on(async {
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(client);
+        let (connection, driver) = Connection::new(reader, writer, work.clone(), None);
+        let session = SessionId("c3-session-1".to_owned());
+        let check_script = wrap_call_function(
+            "(el) => ({ state: 'armed', x: el ? 180.5 : 0, y: el ? 120.0 : 0 })",
+        );
+
+        let client_fut = async {
+            let mut armed = 0u64;
+            for _ in 0..round_trips {
+                let params = call_function_params(&check_script, Some(1));
+                let ret = connection
+                    .send(Some(&session), &params, CDP_TIMEOUT)
+                    .await
+                    .map_err(|err| MicroError::WorkerFailed {
+                        brick: "browser-cdp/c3-guard-check".to_owned(),
+                        detail: format!("Guard check-and-arm failed: {err}"),
+                    })?;
+                if ret
+                    .result
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.get("state"))
+                    .and_then(Value::as_str)
+                    == Some("armed")
+                {
+                    armed = armed.saturating_add(1);
+                }
+            }
+            drop(connection);
+            Ok::<u64, MicroError>(armed)
+        };
+
+        let (_, res, ()) = tokio::join!(driver.run(), client_fut, run_in_memory_cdp_browser(peer));
+        res
+    })?;
+
+    let after = TokioMetricsSnapshot::capture(handle);
+    let mut extra = BTreeMap::new();
+    extra.insert("armed_targets".to_owned(), serde_json::json!(armed_count));
+    extra.insert("transport".to_owned(), serde_json::json!("in_memory_cdp"));
+
+    Ok(WorkerOutput {
+        family: "browser-cdp".to_owned(),
+        case: "c3-guard-check".to_owned(),
+        units_completed: armed_count,
         unit_label: "round_trips".to_owned(),
         counted_work: snapshot_counted_work(&work),
         counting_vfs: CountingVfsMetrics::default(),
@@ -383,80 +479,162 @@ fn run_c3_guard_check(options: &BrickRunOptions) -> Result<WorkerOutput, MicroEr
     })
 }
 
-fn run_c5_fetch_vs_relay(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let requests = scaled(options, 48, 256);
-    let rules = [
-        "||metrics-collector-0.l1-dev.invalid^",
-        "||metrics-collector-1.l1-dev.invalid^",
-        "||tracker-pixel.l1-dev.invalid^$image",
-    ];
-    let engine = AdblockEngine::new_with_list_text(rules.join("\n"));
-    let page_url = dev_url("browser-cdp", 0, 1);
-    let work = CountedWork::default();
+async fn drive_c5_client(
+    connection: Connection,
+    requests: u64,
+    source_url: &str,
+    lists: &FilterLists,
+    choices: &Choices,
+    never_block: &NeverBlock,
+    egress_policy: &EgressPolicy,
+) -> Result<(u64, u64, u64, u64), MicroError> {
+    let session = SessionId("c5-session-1".to_owned());
+    let mut f_blocked = 0u64;
+    let mut f_continued = 0u64;
+    let mut r_allowed = 0u64;
+    let mut r_blocked = 0u64;
 
-    let mut fetch_blocked = 0u64;
-    let mut fetch_continued = 0u64;
-    let mut relay_allowed = 0u64;
-    let mut relay_refused = 0u64;
-
-    for seq in 0..requests {
-        let target_url = if seq % 3 == 0 {
-            format!(
-                "https://metrics-collector-{}.l1-dev.invalid{DEV_PATH_PREFIX}beacon-{seq}.js",
-                seq % 2
+    for idx in 0..requests {
+        let (url, kind) = if idx % 3 == 0 {
+            (
+                "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js".to_owned(),
+                ResourceKind::Script,
             )
         } else {
-            dev_url("browser-cdp", seq % 4, seq)
+            (
+                format!("https://cdn.l1-dev.invalid{DEV_PATH_PREFIX}/asset/{idx}.js"),
+                ResourceKind::Script,
+            )
         };
-
-        // Path A: Fetch.enable per-request CDP interception + FilterLists judgment.
-        work.count(Row::InterceptedFetchMessages);
-        let req = AdblockRequest::new(&target_url, &page_url, "script", "GET").map_err(|err| {
-            MicroError::WorkerFailed {
-                brick: "browser-cdp/c5-fetch-vs-relay".to_owned(),
-                detail: err.to_string(),
-            }
-        })?;
-        work.count(Row::InterceptedMatches);
-        let matched = engine.check_network_request(&req).filter.is_some();
-        let answer_method = if matched {
-            fetch_blocked = fetch_blocked.saturating_add(1);
-            "Fetch.failRequest"
+        let verdict = judge(
+            &RuleRequest {
+                url: &url,
+                source_url,
+                kind,
+                method: "GET",
+            },
+            never_block,
+            Some(lists),
+            choices,
+        );
+        if verdict.sends_on() {
+            let params = fetch::ContinueRequestParams {
+                request_id: format!("fetch-{idx}"),
+                url: None,
+                method: None,
+                post_data: None,
+                headers: None,
+                intercept_response: None,
+            };
+            let _ = connection
+                .send(Some(&session), &params, CDP_TIMEOUT)
+                .await
+                .map_err(|err| MicroError::WorkerFailed {
+                    brick: "browser-cdp/c5-fetch-vs-relay".to_owned(),
+                    detail: format!("Fetch.continueRequest failed: {err}"),
+                })?;
+            f_continued = f_continued.saturating_add(1);
         } else {
-            fetch_continued = fetch_continued.saturating_add(1);
-            "Fetch.continueRequest"
-        };
-        let cmd = CdpCommand {
-            id: seq + 1,
-            method: answer_method.to_owned(),
-            session_id: Some("sess-l1-c5".to_owned()),
-            params: serde_json::json!({ "requestId": format!("interception-{seq}") }),
-        };
-        let wire = serde_json::to_vec(&cmd).map_err(|source| MicroError::Json {
-            context: "encoding Fetch interception answer".to_owned(),
-            source,
-        })?;
-        work.count(Row::InterceptedAnswers);
-        std::hint::black_box(&wire);
+            let _ = connection
+                .send_raw(
+                    "Fetch.failRequest",
+                    Some(&session),
+                    json!({
+                        "requestId": format!("fetch-{idx}"),
+                        "errorReason": "BlockedByClient",
+                    }),
+                    CDP_TIMEOUT,
+                )
+                .await
+                .map_err(|err| MicroError::WorkerFailed {
+                    brick: "browser-cdp/c5-fetch-vs-relay".to_owned(),
+                    detail: format!("Fetch.failRequest failed: {err}"),
+                })?;
+            f_blocked = f_blocked.saturating_add(1);
+        }
 
-        // Path B: EgressRelay host-level policy check without per-subresource Fetch.enable pause.
-        let relay_denied = target_url.contains("metrics-collector-");
-        if relay_denied {
-            relay_refused = relay_refused.saturating_add(1);
+        let relay_host = if idx % 4 == 0 {
+            "blocked.l1-dev.invalid"
         } else {
-            relay_allowed = relay_allowed.saturating_add(1);
+            "app.l1-dev.invalid"
+        };
+        let head_bytes = format!(
+            "CONNECT {relay_host}:443 HTTP/1.1\r\nHost: {relay_host}:443\r\nProxy-Authorization: Basic YmVuY2g6dG9rZW4=\r\n\r\n"
+        );
+        goodfetch_page::fuzz_relay_request_head(head_bytes.as_bytes());
+        let relay_url = format!("https://{relay_host}/");
+        let egress_verdict = judge_egress(
+            &EgressRequest {
+                url: &relay_url,
+                kind: RequestKind::Fetch,
+            },
+            egress_policy,
+        );
+        if matches!(egress_verdict, EgressJudgment::Allowed(_)) {
+            r_allowed = r_allowed.saturating_add(1);
+        } else {
+            r_blocked = r_blocked.saturating_add(1);
         }
     }
+    drop(connection);
+    Ok((f_blocked, f_continued, r_allowed, r_blocked))
+}
 
+fn run_c5_fetch_vs_relay(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let requests = options.scale(32, 128);
+    let lists = FilterLists::embedded().map_err(|err| MicroError::WorkerFailed {
+        brick: "browser-cdp/c5-fetch-vs-relay".to_owned(),
+        detail: format!("FilterLists::embedded() failed: {err}"),
+    })?;
+    let choices = Choices {
+        ads: true,
+        trackers: true,
+        annoyances: true,
+        extra: false,
+        first_party_scripts: true,
+        block_resources: Vec::new(),
+    };
+    let never_block = NeverBlock::default();
+    let egress_policy = EgressPolicy::new(&["*.l1-dev.invalid"], &["blocked.l1-dev.invalid"])
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: "browser-cdp/c5-fetch-vs-relay".to_owned(),
+            detail: format!("building EgressPolicy failed: {err}"),
+        })?;
+    let work = CountedWork::default();
+    let runtime = build_runtime("browser-cdp/c5-fetch-vs-relay", 2, 1)?;
+    let handle = runtime.handle();
+    let before = TokioMetricsSnapshot::capture(handle);
+
+    let source_url = dev_url("browser-cdp", 5, 1);
+    let (fetch_blocked, fetch_continued, relay_allowed, relay_blocked) =
+        runtime.block_on(async {
+            let (client, peer) = tokio::io::duplex(64 * 1024);
+            let (reader, writer) = tokio::io::split(client);
+            let (connection, driver) = Connection::new(reader, writer, work.clone(), None);
+            let client_fut = drive_c5_client(
+                connection,
+                requests,
+                &source_url,
+                &lists,
+                &choices,
+                &never_block,
+                &egress_policy,
+            );
+            let (_, res, ()) =
+                tokio::join!(driver.run(), client_fut, run_in_memory_cdp_browser(peer));
+            res
+        })?;
+
+    let after = TokioMetricsSnapshot::capture(handle);
     let mut extra = BTreeMap::new();
+    extra.insert("adblock_seeded".to_owned(), serde_json::json!(true));
     extra.insert("fetch_blocked".to_owned(), serde_json::json!(fetch_blocked));
     extra.insert(
         "fetch_continued".to_owned(),
         serde_json::json!(fetch_continued),
     );
     extra.insert("relay_allowed".to_owned(), serde_json::json!(relay_allowed));
-    extra.insert("relay_refused".to_owned(), serde_json::json!(relay_refused));
-    extra.insert("adblock_seeded".to_owned(), serde_json::json!(true));
+    extra.insert("relay_blocked".to_owned(), serde_json::json!(relay_blocked));
 
     Ok(WorkerOutput {
         family: "browser-cdp".to_owned(),
@@ -465,265 +643,155 @@ fn run_c5_fetch_vs_relay(options: &BrickRunOptions) -> Result<WorkerOutput, Micr
         unit_label: "requests".to_owned(),
         counted_work: snapshot_counted_work(&work),
         counting_vfs: CountingVfsMetrics::default(),
-        tokio_runtime: None,
-        extra,
-    })
-}
-
-fn run_c7_page_spare_reuse(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    if options.mode == TrialMode::Wall
-        && let Some(chrome_bin) = discover_chrome_for_testing()
-    {
-        return run_c7_with_chrome(&chrome_bin, options);
-    }
-    run_c7_in_memory(options)
-}
-
-async fn drive_c7_in_memory_session(
-    ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
-    pages: u64,
-    work: &CountedWork,
-) -> Result<(u64, u64), MicroError> {
-    // One BrowserContext created once per Session (`C7.contexts_created = 1`).
-    send_cdp_ws(ws, 1, "Target.createBrowserContext", serde_json::json!({})).await?;
-    work.count(Row::ContextsCreated);
-
-    let mut cold = 0u64;
-    let mut spare = 0u64;
-    let mut next_id = 2u64;
-    let mut spare_pool: Vec<String> = Vec::new();
-
-    for idx in 0..pages {
-        if let Some(target_id) = spare_pool.pop() {
-            send_cdp_ws(
-                ws,
-                next_id,
-                "Page.navigate",
-                serde_json::json!({ "targetId": target_id, "url": "about:blank" }),
-            )
-            .await?;
-            next_id += 1;
-            work.count(Row::PageOpeningCommands);
-            spare = spare.saturating_add(1);
-            spare_pool.push(target_id);
-        } else {
-            send_cdp_ws(
-                ws,
-                next_id,
-                "Target.createTarget",
-                serde_json::json!({ "url": "about:blank" }),
-            )
-            .await?;
-            next_id += 1;
-            work.count(Row::PageOpeningCommands);
-            send_cdp_ws(
-                ws,
-                next_id,
-                "Target.attachToTarget",
-                serde_json::json!({ "targetId": format!("target-{idx}"), "flatten": true }),
-            )
-            .await?;
-            next_id += 1;
-            work.count(Row::PageOpeningCommands);
-            cold = cold.saturating_add(1);
-            if spare_pool.len() < 2 {
-                spare_pool.push(format!("target-{idx}"));
-            }
-        }
-    }
-    Ok((cold, spare))
-}
-
-fn run_c7_in_memory(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let pages = scaled(options, 16, 64);
-    let runtime = build_runtime(2)?;
-    let handle = runtime.handle();
-    let before = TokioMetricsSnapshot::capture(handle);
-    let work = CountedWork::default();
-
-    let (cold_opens, spare_reuses) = runtime.block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|source| MicroError::Io {
-                context: "binding in-memory CDP loopback peer".to_owned(),
-                source,
-            })?;
-        let addr = listener.local_addr().map_err(|source| MicroError::Io {
-            context: "reading CDP loopback peer address".to_owned(),
-            source,
-        })?;
-
-        let mut peer = JoinSet::new();
-        peer.spawn(serve_mock_cdp_peer(listener));
-
-        let stream = TcpStream::connect(addr)
-            .await
-            .map_err(|source| MicroError::Io {
-                context: "connecting to CDP loopback peer".to_owned(),
-                source,
-            })?;
-        let (mut ws, _) =
-            tokio_tungstenite::client_async(format!("ws://{addr}/devtools/browser"), stream)
-                .await
-                .map_err(|err| MicroError::WorkerFailed {
-                    brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
-                    detail: err.to_string(),
-                })?;
-
-        let counts = drive_c7_in_memory_session(&mut ws, pages, &work).await?;
-        let _ = ws.close(None).await;
-        while peer.join_next().await.is_some() {}
-        Ok::<(u64, u64), MicroError>(counts)
-    })?;
-
-    let after = TokioMetricsSnapshot::capture(handle);
-    let mut extra = BTreeMap::new();
-    extra.insert(
-        "browser_mode".to_owned(),
-        serde_json::json!("in_memory_cdp"),
-    );
-    extra.insert("cold_page_opens".to_owned(), serde_json::json!(cold_opens));
-    extra.insert(
-        "spare_page_reuses".to_owned(),
-        serde_json::json!(spare_reuses),
-    );
-
-    Ok(WorkerOutput {
-        family: "browser-cdp".to_owned(),
-        case: "c7-page-spare-reuse".to_owned(),
-        units_completed: pages,
-        unit_label: "pages".to_owned(),
-        counted_work: snapshot_counted_work(&work),
-        counting_vfs: CountingVfsMetrics::default(),
         tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
 }
 
-async fn drive_c7_chrome_session(
-    ws_url: &str,
-    pages: u64,
-    work: &CountedWork,
-) -> Result<(String, u64), MicroError> {
-    let parsed = url::Url::parse(ws_url).map_err(|err| MicroError::WorkerFailed {
-        brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
-        detail: format!("invalid Chrome DevTools URL `{ws_url}`: {err}"),
-    })?;
-    let host = parsed.host_str().unwrap_or("127.0.0.1");
-    let port = parsed.port_or_known_default().unwrap_or(9222);
-    let stream = TcpStream::connect((host, port))
-        .await
-        .map_err(|source| MicroError::Io {
-            context: format!("connecting to Chrome DevTools `{host}:{port}`"),
-            source,
-        })?;
-    let (mut ws, _) = tokio_tungstenite::client_async(ws_url, stream)
+fn run_c7_page_spare_reuse(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    if options.mode == TrialMode::Wall {
+        match locate_pinned_chrome(options) {
+            Ok(chrome_bin) => return run_c7_live_chrome(&chrome_bin, options),
+            Err(reason) => return run_c7_in_memory(options, Some(reason)),
+        }
+    }
+    run_c7_in_memory(options, None)
+}
+
+async fn open_and_attach_target(
+    connection: &Connection,
+    label: &str,
+) -> Result<(String, SessionId), MicroError> {
+    let created = connection
+        .send(None, &create_target_params("about:blank"), CDP_TIMEOUT)
         .await
         .map_err(|err| MicroError::WorkerFailed {
             brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
-            detail: format!("connecting to Chrome DevTools `{ws_url}`: {err}"),
+            detail: format!("{label} Target.createTarget failed: {err}"),
         })?;
-    let ver_reply = send_cdp_ws(&mut ws, 1, "Browser.getVersion", serde_json::json!({})).await?;
-    let version = ver_reply
-        .result
-        .as_ref()
-        .and_then(|v| v.get("product"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("chrome-for-testing")
-        .to_owned();
-
-    let ctx_reply = send_cdp_ws(
-        &mut ws,
-        2,
-        "Target.createBrowserContext",
-        serde_json::json!({}),
-    )
-    .await?;
-    work.count(Row::ContextsCreated);
-    let ctx_id = ctx_reply
-        .result
-        .as_ref()
-        .and_then(|v| v.get("browserContextId"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-
-    let mut next_id = 3u64;
-    let mut opened_count = 0u64;
-    for _ in 0..pages {
-        let create = send_cdp_ws(
-            &mut ws,
-            next_id,
-            "Target.createTarget",
-            serde_json::json!({ "url": "about:blank", "browserContextId": ctx_id }),
+    let attached = connection
+        .send(
+            None,
+            &target::AttachToTargetParams {
+                target_id: created.target_id.clone(),
+                flatten: Some(true),
+            },
+            CDP_TIMEOUT,
         )
-        .await?;
-        next_id += 1;
-        work.count(Row::PageOpeningCommands);
-        if let Some(target_id) = create
-            .result
-            .as_ref()
-            .and_then(|v| v.get("targetId"))
-            .and_then(serde_json::Value::as_str)
-        {
-            let _ = send_cdp_ws(
-                &mut ws,
-                next_id,
-                "Target.closeTarget",
-                serde_json::json!({ "targetId": target_id }),
-            )
-            .await?;
-            next_id += 1;
-            opened_count = opened_count.saturating_add(1);
-        }
-    }
-    let _ = ws.close(None).await;
-    Ok((version, opened_count))
+        .await
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+            detail: format!("{label} Target.attachToTarget failed: {err}"),
+        })?;
+    Ok((created.target_id, SessionId(attached.session_id)))
 }
 
-/// Launches pinned local Chrome for Testing in headless mode, drives real CDP
-/// `Target.createBrowserContext`, `Target.createTarget`, `Target.attachToTarget`,
-/// and `Target.closeTarget`, and tears down Chrome atomically on drop.
-fn run_c7_with_chrome(
-    chrome_bin: &std::path::Path,
-    options: &BrickRunOptions,
-) -> Result<WorkerOutput, MicroError> {
-    let pages = options.scale_override.unwrap_or(6).min(32);
-    let tmp = TempDir::new().map_err(|source| MicroError::Io {
-        context: "creating Chrome user-data-dir".to_owned(),
-        source,
-    })?;
-    let mut child_guard = ChromeChildGuard::spawn(chrome_bin, tmp.path())?;
-    let ws_url = child_guard.read_devtools_ws_url(Duration::from_secs(15))?;
+async fn drive_c7_in_memory_client(
+    connection: Connection,
+    cold_pages: u64,
+    spare_pages: u64,
+) -> Result<(u64, u64), MicroError> {
+    let mut cold = 0u64;
+    for idx in 0..cold_pages {
+        let (target_id, session) = open_and_attach_target(&connection, "cold").await?;
+        let _ = connection
+            .send_raw(
+                "Page.navigate",
+                Some(&session),
+                json!({ "url": dev_url("browser-cdp", 7, idx) }),
+                CDP_TIMEOUT,
+            )
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+                detail: format!("cold Page.navigate failed: {err}"),
+            })?;
+        let _ = connection
+            .send(None, &target::CloseTargetParams { target_id }, CDP_TIMEOUT)
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+                detail: format!("cold Target.closeTarget failed: {err}"),
+            })?;
+        cold = cold.saturating_add(1);
+    }
 
-    let runtime = build_runtime(2)?;
+    let mut spare = 0u64;
+    if spare_pages > 0 {
+        let (target_id, session) = open_and_attach_target(&connection, "spare").await?;
+        for idx in 0..spare_pages {
+            let _ = connection
+                .send_raw(
+                    "Page.navigate",
+                    Some(&session),
+                    json!({ "url": dev_url("browser-cdp", 8, idx) }),
+                    CDP_TIMEOUT,
+                )
+                .await
+                .map_err(|err| MicroError::WorkerFailed {
+                    brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+                    detail: format!("spare Page.navigate failed: {err}"),
+                })?;
+            spare = spare.saturating_add(1);
+        }
+        let _ = connection
+            .send(None, &target::CloseTargetParams { target_id }, CDP_TIMEOUT)
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+                detail: format!("spare Target.closeTarget failed: {err}"),
+            })?;
+    }
+
+    drop(connection);
+    Ok((cold, spare))
+}
+
+fn run_c7_in_memory(
+    options: &BrickRunOptions,
+    chrome_unavailable_reason: Option<String>,
+) -> Result<WorkerOutput, MicroError> {
+    let pages = options.scale(16, 64);
+    let cold_pages = pages / 2;
+    let spare_pages = pages.saturating_sub(cold_pages);
+    let work = CountedWork::default();
+    let runtime = build_runtime("browser-cdp/c7-page-spare-reuse", 2, 1)?;
     let handle = runtime.handle();
     let before = TokioMetricsSnapshot::capture(handle);
-    let work = CountedWork::default();
 
-    let (browser_version, opened) =
-        runtime.block_on(drive_c7_chrome_session(&ws_url, pages, &work))?;
+    let (cold_done, spare_done) = runtime.block_on(async {
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(client);
+        let (connection, driver) = Connection::new(reader, writer, work.clone(), None);
+        let client_fut = drive_c7_in_memory_client(connection, cold_pages, spare_pages);
+        let (_, res, ()) = tokio::join!(driver.run(), client_fut, run_in_memory_cdp_browser(peer));
+        res
+    })?;
 
-    drop(child_guard);
     let after = TokioMetricsSnapshot::capture(handle);
     let mut extra = BTreeMap::new();
+    extra.insert("cold_opens".to_owned(), serde_json::json!(cold_done));
+    extra.insert("spare_reuses".to_owned(), serde_json::json!(spare_done));
     extra.insert(
-        "browser_mode".to_owned(),
-        serde_json::json!("chrome_for_testing"),
+        "backend".to_owned(),
+        serde_json::json!(if chrome_unavailable_reason.is_some() {
+            "in_memory_cdp_fallback"
+        } else {
+            "in_memory_cdp"
+        }),
     );
-    extra.insert(
-        "chrome_binary".to_owned(),
-        serde_json::json!(chrome_bin.display().to_string()),
-    );
-    extra.insert(
-        "chrome_product".to_owned(),
-        serde_json::json!(browser_version),
-    );
+    extra.insert("chrome_available".to_owned(), serde_json::json!(false));
+    if let Some(reason) = chrome_unavailable_reason {
+        extra.insert(
+            "chrome_unavailable_reason".to_owned(),
+            serde_json::json!(reason),
+        );
+    }
 
     Ok(WorkerOutput {
         family: "browser-cdp".to_owned(),
         case: "c7-page-spare-reuse".to_owned(),
-        units_completed: opened,
+        units_completed: cold_done.saturating_add(spare_done),
         unit_label: "pages".to_owned(),
         counted_work: snapshot_counted_work(&work),
         counting_vfs: CountingVfsMetrics::default(),
@@ -733,237 +801,542 @@ fn run_c7_with_chrome(
 }
 
 #[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches BrickSpec::run function pointer signature"
+    clippy::disallowed_methods,
+    reason = "launching pinned Chrome for Testing in wall mode requires std::process::Command"
 )]
-fn run_pool_recycle(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let cycles = scaled(options, 12, 32);
-    let work = CountedWork::default();
+fn run_c7_live_chrome(
+    chrome_bin: &Path,
+    options: &BrickRunOptions,
+) -> Result<WorkerOutput, MicroError> {
+    let pages = options.scale(8, 16);
+    let cold_pages = (pages / 2).max(1);
+    let spare_pages = pages.saturating_sub(cold_pages).max(1);
+    let user_data = TempDir::new().map_err(|source| MicroError::Io {
+        context: "creating Chrome user-data-dir for c7-page-spare-reuse".to_owned(),
+        source,
+    })?;
 
-    // ADR 0143 memory-growth recycling past warm-up:
-    // Warm-up takes 3 pages; after warm-up, each page grows RSS by 12 MiB;
-    // when growth past warm-up exceeds 64 MiB, the browser pool recycles the
-    // browser instance and resets the baseline cleanly.
-    let warmup_pages = 3u64;
-    let growth_threshold_mib = 64u64;
-    let mut pages_on_browser = 0u64;
-    let mut warmup_baseline_mib = 120u64;
-    let mut current_rss_mib = 120u64;
-    let mut recycles = 0u64;
+    let child = Command::new(chrome_bin)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--remote-debugging-port=0",
+        ])
+        .arg(format!("--user-data-dir={}", user_data.path().display()))
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| MicroError::Io {
+            context: format!("spawning pinned Chrome `{}`", chrome_bin.display()),
+            source,
+        })?;
+    let mut guard = ChromeChildGuard(child);
+    let ws_url = guard.read_devtools_ws_url(Duration::from_secs(15))?;
 
-    for _ in 0..cycles {
-        work.count(Row::PoolWalks);
-        pages_on_browser = pages_on_browser.saturating_add(1);
-        current_rss_mib = current_rss_mib.saturating_add(12);
-        if pages_on_browser == warmup_pages {
-            warmup_baseline_mib = current_rss_mib;
-        } else if pages_on_browser > warmup_pages
-            && current_rss_mib.saturating_sub(warmup_baseline_mib) >= growth_threshold_mib
-        {
-            recycles = recycles.saturating_add(1);
-            pages_on_browser = 0;
-            current_rss_mib = 120;
-            warmup_baseline_mib = 120;
-        }
-    }
+    let runtime = build_runtime("browser-cdp/c7-page-spare-reuse", 2, 1)?;
+    let handle = runtime.handle();
+    let before = TokioMetricsSnapshot::capture(handle);
 
+    let (cold_done, spare_done) =
+        runtime.block_on(drive_c7_chrome_session(&ws_url, cold_pages, spare_pages))?;
+    drop(guard);
+
+    let after = TokioMetricsSnapshot::capture(handle);
     let mut extra = BTreeMap::new();
-    extra.insert("adr".to_owned(), serde_json::json!("ADR 0143"));
-    extra.insert("warmup_pages".to_owned(), serde_json::json!(warmup_pages));
+    extra.insert("cold_opens".to_owned(), serde_json::json!(cold_done));
+    extra.insert("spare_reuses".to_owned(), serde_json::json!(spare_done));
     extra.insert(
-        "growth_threshold_mib".to_owned(),
-        serde_json::json!(growth_threshold_mib),
+        "backend".to_owned(),
+        serde_json::json!("chrome_for_testing_cdp"),
     );
-    extra.insert("browser_recycles".to_owned(), serde_json::json!(recycles));
+    extra.insert("chrome_available".to_owned(), serde_json::json!(true));
+    extra.insert(
+        "chrome_binary".to_owned(),
+        serde_json::json!(chrome_bin.display().to_string()),
+    );
 
     Ok(WorkerOutput {
         family: "browser-cdp".to_owned(),
-        case: "pool-recycle".to_owned(),
-        units_completed: cycles,
-        unit_label: "cycles".to_owned(),
-        counted_work: snapshot_counted_work(&work),
+        case: "c7-page-spare-reuse".to_owned(),
+        units_completed: cold_done.saturating_add(spare_done),
+        unit_label: "pages".to_owned(),
+        counted_work: snapshot_counted_work(&CountedWork::default()),
         counting_vfs: CountingVfsMetrics::default(),
-        tokio_runtime: None,
+        tokio_runtime: Some(before.delta_to(after)),
         extra,
     })
 }
 
-async fn serve_mock_cdp_peer(listener: TcpListener) {
-    let Ok((stream, _)) = listener.accept().await else {
-        return;
-    };
-    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
-        return;
-    };
-    while let Some(Ok(msg)) = ws.next().await {
-        match msg {
-            WsMessage::Text(text) => {
-                if let Ok(cmd) = serde_json::from_str::<CdpCommand>(text.as_str()) {
-                    let reply = CdpReply {
-                        id: cmd.id,
-                        result: Some(serde_json::json!({
-                            "browserContextId": "ctx-l1-0",
-                            "targetId": format!("target-{}", cmd.id),
-                            "sessionId": format!("sess-{}", cmd.id)
-                        })),
-                        error: None,
-                    };
-                    if let Ok(encoded) = serde_json::to_string(&reply)
-                        && ws.send(WsMessage::Text(encoded.into())).await.is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            WsMessage::Close(_) => break,
-            _ => {}
-        }
-    }
-}
+#[expect(
+    clippy::disallowed_types,
+    reason = "helper operates on local Chrome DevTools loopback WebSocket stream (ADR 0060)"
+)]
+type ChromeWsSink = futures_util::stream::SplitSink<
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    WsMessage,
+>;
 
-async fn send_cdp_ws<S>(
-    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+#[expect(
+    clippy::disallowed_types,
+    reason = "helper operates on local Chrome DevTools loopback WebSocket stream (ADR 0060)"
+)]
+type ChromeWsStream =
+    futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>>;
+
+async fn cdp_ws_call(
+    ws_tx: &mut ChromeWsSink,
+    ws_rx: &mut ChromeWsStream,
     id: u64,
     method: &str,
-    params: serde_json::Value,
-) -> Result<CdpReply, MicroError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let cmd = CdpCommand {
-        id,
-        method: method.to_owned(),
-        session_id: None,
-        params,
-    };
-    let encoded = serde_json::to_string(&cmd).map_err(|source| MicroError::Json {
-        context: format!("encoding CDP `{method}`"),
-        source,
-    })?;
-    ws.send(WsMessage::Text(encoded.into()))
+    session_id: Option<&str>,
+    params: Value,
+) -> Result<Value, MicroError> {
+    let mut payload = json!({
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    if let Some(sid) = session_id {
+        payload["sessionId"] = json!(sid);
+    }
+    ws_tx
+        .send(WsMessage::Text(payload.to_string().into()))
         .await
         .map_err(|err| MicroError::WorkerFailed {
-            brick: "browser-cdp".to_owned(),
-            detail: format!("sending CDP `{method}`: {err}"),
+            brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+            detail: format!("sending CDP `{method}` failed: {err}"),
         })?;
-
-    while let Some(frame) = ws.next().await {
-        let msg = frame.map_err(|err| MicroError::WorkerFailed {
-            brick: "browser-cdp".to_owned(),
-            detail: format!("reading CDP reply for `{method}`: {err}"),
-        })?;
-        if let WsMessage::Text(text) = msg
-            && let Ok(reply) = serde_json::from_str::<CdpReply>(text.as_str())
-            && reply.id == id
-        {
-            return Ok(reply);
+    while let Some(frame) = ws_rx.next().await {
+        let Ok(WsMessage::Text(text)) = frame else {
+            continue;
+        };
+        let Ok(msg) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if msg.get("id") == Some(&json!(id)) {
+            if let Some(err) = msg.get("error") {
+                return Err(MicroError::WorkerFailed {
+                    brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+                    detail: format!("Chrome CDP `{method}` returned error: {err}"),
+                });
+            }
+            return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
         }
     }
     Err(MicroError::WorkerFailed {
-        brick: "browser-cdp".to_owned(),
-        detail: format!("CDP WebSocket closed before reply to `{method}` (id={id})"),
+        brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+        detail: format!("Chrome closed DevTools WebSocket before answering `{method}`"),
     })
 }
 
-/// Discovers a pinned local Chrome for Testing executable when installed on the host.
-fn discover_chrome_for_testing() -> Option<PathBuf> {
-    for env_key in ["GOODFETCH_CHROME", "CHROME_FOR_TESTING_BIN"] {
-        if let Some(raw) = std::env::var_os(env_key) {
-            let path = PathBuf::from(raw);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-    for candidate in [
-        "chrome-for-testing",
-        "google-chrome",
-        "chromium",
-        "chromium-browser",
-    ] {
-        if Command::new(candidate)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            return Some(PathBuf::from(candidate));
-        }
-    }
-    None
+async fn ws_open_and_attach(
+    ws_tx: &mut ChromeWsSink,
+    ws_rx: &mut ChromeWsStream,
+    next_id: &mut u64,
+    label: &str,
+) -> Result<(String, String), MicroError> {
+    let create_id = *next_id;
+    *next_id += 1;
+    let created = cdp_ws_call(
+        ws_tx,
+        ws_rx,
+        create_id,
+        "Target.createTarget",
+        None,
+        json!({ "url": "about:blank" }),
+    )
+    .await?;
+    let target_id = created
+        .get("targetId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MicroError::WorkerFailed {
+            brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+            detail: format!("{label} Target.createTarget reply missing targetId"),
+        })?
+        .to_owned();
+
+    let attach_id = *next_id;
+    *next_id += 1;
+    let attached = cdp_ws_call(
+        ws_tx,
+        ws_rx,
+        attach_id,
+        "Target.attachToTarget",
+        None,
+        json!({ "targetId": target_id, "flatten": true }),
+    )
+    .await?;
+    let session_id = attached
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MicroError::WorkerFailed {
+            brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+            detail: format!("{label} Target.attachToTarget reply missing sessionId"),
+        })?
+        .to_owned();
+    Ok((target_id, session_id))
 }
 
-struct ChromeChildGuard {
-    child: Child,
+/// Drives real Chrome for Testing over `DevTools` WebSocket:
+/// 1. Cold path: `Target.createTarget` + `Target.attachToTarget(flatten: true)`
+///    + `Page.navigate` + `Target.closeTarget` per page.
+/// 2. Warm `Spare page` reuse path: creates and attaches ONE warm `about:blank`
+///    target once, reuses its flat session across every spare page navigation,
+///    then closes it once.
+#[expect(
+    clippy::disallowed_types,
+    reason = "connecting to local Chrome DevTools loopback WebSocket over TcpStream (ADR 0060)"
+)]
+async fn drive_c7_chrome_session(
+    ws_url: &str,
+    cold_pages: u64,
+    spare_pages: u64,
+) -> Result<(u64, u64), MicroError> {
+    let parsed = Url::parse(ws_url).map_err(|err| MicroError::WorkerFailed {
+        brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+        detail: format!("invalid Chrome DevTools URL `{ws_url}`: {err}"),
+    })?;
+    let host = parsed.host_str().unwrap_or("127.0.0.1");
+    let port = parsed.port_or_known_default().unwrap_or(9222);
+    let tcp = tokio::net::TcpStream::connect((host, port))
+        .await
+        .map_err(|source| MicroError::Io {
+            context: format!("connecting TCP to Chrome DevTools `{host}:{port}`"),
+            source,
+        })?;
+    let _ = tcp.set_nodelay(true);
+    let (ws, _) = tokio_tungstenite::client_async(ws_url, tcp)
+        .await
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+            detail: format!("connecting to Chrome DevTools `{ws_url}` failed: {err}"),
+        })?;
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let mut next_id = 1u64;
+
+    let mut cold_done = 0u64;
+    for _ in 0..cold_pages {
+        let (target_id, session_id) =
+            ws_open_and_attach(&mut ws_tx, &mut ws_rx, &mut next_id, "cold").await?;
+        let nav_id = next_id;
+        next_id += 1;
+        let _ = cdp_ws_call(
+            &mut ws_tx,
+            &mut ws_rx,
+            nav_id,
+            "Page.navigate",
+            Some(&session_id),
+            json!({ "url": "about:blank" }),
+        )
+        .await?;
+        let close_id = next_id;
+        next_id += 1;
+        let _ = cdp_ws_call(
+            &mut ws_tx,
+            &mut ws_rx,
+            close_id,
+            "Target.closeTarget",
+            None,
+            json!({ "targetId": target_id }),
+        )
+        .await?;
+        cold_done = cold_done.saturating_add(1);
+    }
+
+    let mut spare_done = 0u64;
+    if spare_pages > 0 {
+        let (target_id, session_id) =
+            ws_open_and_attach(&mut ws_tx, &mut ws_rx, &mut next_id, "spare").await?;
+        for _ in 0..spare_pages {
+            let nav_id = next_id;
+            next_id += 1;
+            let _ = cdp_ws_call(
+                &mut ws_tx,
+                &mut ws_rx,
+                nav_id,
+                "Page.navigate",
+                Some(&session_id),
+                json!({ "url": "about:blank" }),
+            )
+            .await?;
+            spare_done = spare_done.saturating_add(1);
+        }
+        let close_id = next_id;
+        let _ = cdp_ws_call(
+            &mut ws_tx,
+            &mut ws_rx,
+            close_id,
+            "Target.closeTarget",
+            None,
+            json!({ "targetId": target_id }),
+        )
+        .await?;
+    }
+
+    let _ = ws_tx.send(WsMessage::Close(None)).await;
+    Ok((cold_done, spare_done))
 }
+
+fn run_pool_recycle(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
+    let cycles = options.scale(8, 32);
+    let pages_per_browser: u64 = 4;
+    let work = CountedWork::default();
+    let runtime = build_runtime("browser-cdp/pool-recycle", 2, 1)?;
+    let handle = runtime.handle();
+    let before = TokioMetricsSnapshot::capture(handle);
+
+    // Drive real goodfetch-cdp browser-session lifecycles matching ADR 0143:
+    // each cycle starts a fresh CDP Connection (browser process boundary),
+    // creates & attaches page sessions for `pages_per_browser` pages, and tears
+    // down the recycled browser connection cleanly.
+    let (browsers_recycled, pages_served) = runtime.block_on(async {
+        let mut recycled = 0u64;
+        let mut pages = 0u64;
+        let script = wrap_call_function("() => document.readyState");
+
+        for cycle in 0..cycles {
+            let (client, peer) = tokio::io::duplex(64 * 1024);
+            let (reader, writer) = tokio::io::split(client);
+            let (connection, driver) = Connection::new(reader, writer, work.clone(), None);
+
+            let cycle_fut = async {
+                let mut cycle_pages = 0u64;
+                for page_idx in 0..pages_per_browser {
+                    let created = connection
+                        .send(None, &create_target_params("about:blank"), CDP_TIMEOUT)
+                        .await
+                        .map_err(|err| MicroError::WorkerFailed {
+                            brick: "browser-cdp/pool-recycle".to_owned(),
+                            detail: format!("cycle {cycle} createTarget failed: {err}"),
+                        })?;
+                    let attached = connection
+                        .send(
+                            None,
+                            &target::AttachToTargetParams {
+                                target_id: created.target_id.clone(),
+                                flatten: Some(true),
+                            },
+                            CDP_TIMEOUT,
+                        )
+                        .await
+                        .map_err(|err| MicroError::WorkerFailed {
+                            brick: "browser-cdp/pool-recycle".to_owned(),
+                            detail: format!("cycle {cycle} attachToTarget failed: {err}"),
+                        })?;
+                    let session = SessionId(attached.session_id);
+                    let params = call_function_params(&script, Some(1));
+                    let _ = connection
+                        .send(Some(&session), &params, CDP_TIMEOUT)
+                        .await
+                        .map_err(|err| MicroError::WorkerFailed {
+                            brick: "browser-cdp/pool-recycle".to_owned(),
+                            detail: format!("cycle {cycle} page {page_idx} eval failed: {err}"),
+                        })?;
+                    let _ = connection
+                        .send(
+                            None,
+                            &target::CloseTargetParams {
+                                target_id: created.target_id,
+                            },
+                            CDP_TIMEOUT,
+                        )
+                        .await
+                        .map_err(|err| MicroError::WorkerFailed {
+                            brick: "browser-cdp/pool-recycle".to_owned(),
+                            detail: format!("cycle {cycle} closeTarget failed: {err}"),
+                        })?;
+                    cycle_pages = cycle_pages.saturating_add(1);
+                }
+                drop(connection);
+                Ok::<u64, MicroError>(cycle_pages)
+            };
+
+            let (_, res, ()) =
+                tokio::join!(driver.run(), cycle_fut, run_in_memory_cdp_browser(peer));
+            pages = pages.saturating_add(res?);
+            recycled = recycled.saturating_add(1);
+        }
+        Ok::<(u64, u64), MicroError>((recycled, pages))
+    })?;
+
+    let after = TokioMetricsSnapshot::capture(handle);
+    let mut extra = BTreeMap::new();
+    extra.insert("adr".to_owned(), serde_json::json!("ADR-0143"));
+    extra.insert(
+        "browsers_recycled".to_owned(),
+        serde_json::json!(browsers_recycled),
+    );
+    extra.insert("pages_served".to_owned(), serde_json::json!(pages_served));
+    extra.insert(
+        "pages_per_browser".to_owned(),
+        serde_json::json!(pages_per_browser),
+    );
+
+    Ok(WorkerOutput {
+        family: "browser-cdp".to_owned(),
+        case: "pool-recycle".to_owned(),
+        units_completed: browsers_recycled,
+        unit_label: "cycles".to_owned(),
+        counted_work: snapshot_counted_work(&work),
+        counting_vfs: CountingVfsMetrics::default(),
+        tokio_runtime: Some(before.delta_to(after)),
+        extra,
+    })
+}
+
+/// Locates Collie's pinned Chrome for Testing executable exclusively through
+/// `goodfetch_engine::browser_cache::CacheLocation` using paths passed in
+/// [`BrickRunOptions`] (resolved in `main`, zero `std::env::var_os` here).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "probing Collie's Browser cache folder synchronously for pinned Chrome for Testing"
+)]
+fn locate_pinned_chrome(options: &BrickRunOptions) -> Result<PathBuf, String> {
+    let Some(build_platform) = Platform::current().build_platform() else {
+        return Err(format!(
+            "unsupported platform `{}` for pinned Chrome for Testing",
+            std::env::consts::OS
+        ));
+    };
+    let Some(rel_exe) = build_platform.chrome_for_testing_executable() else {
+        return Err("no pinned Chrome for Testing executable path for this platform".to_owned());
+    };
+    let cache_root = if let Some(explicit) = options.browsers_path.as_ref() {
+        explicit.clone()
+    } else if let Some(home) = options.goodfetch_home.as_ref() {
+        CacheLocation::new(home, None).root().to_path_buf()
+    } else {
+        return Err(
+            "GOODFETCH_BROWSERS_PATH and GOODFETCH_HOME are unset; pinned Chrome for Testing not configured"
+                .to_owned(),
+        );
+    };
+
+    let cft_dir = cache_root.join("chrome-for-testing");
+    let entries = std::fs::read_dir(&cft_dir).map_err(|err| {
+        format!(
+            "pinned Chrome for Testing cache `{}` not found ({err}); run `collie browser install`",
+            cft_dir.display()
+        )
+    })?;
+    for entry in entries.flatten() {
+        let candidate = entry.path().join("files").join(rel_exe);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "no installed pinned Chrome for Testing executable found under `{}`",
+        cft_dir.display()
+    ))
+}
+
+struct ChromeChildGuard(Child);
 
 impl ChromeChildGuard {
-    fn spawn(
-        chrome_bin: &std::path::Path,
-        user_data_dir: &std::path::Path,
-    ) -> Result<Self, MicroError> {
-        let child = Command::new(chrome_bin)
-            .args([
-                "--headless=new",
-                "--remote-debugging-port=0",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-gpu",
-                "--disable-background-networking",
-                "--no-sandbox",
-            ])
-            .arg(format!("--user-data-dir={}", user_data_dir.display()))
-            .arg("about:blank")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|source| MicroError::Io {
-                context: format!("spawning Chrome `{}`", chrome_bin.display()),
-                source,
-            })?;
-        Ok(Self { child })
-    }
-
+    /// Reads the `DevTools listening on ws://...` banner from Chrome's stderr
+    /// under a strict wall-clock deadline using a dedicated reader thread so a
+    /// stalled/silent stderr pipe never blocks past `timeout`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "enforcing a real wall-clock deadline on blocking ChildStderr::read_line requires a reader thread and Instant::now"
+    )]
     fn read_devtools_ws_url(&mut self, timeout: Duration) -> Result<String, MicroError> {
-        let stderr = self
-            .child
-            .stderr
-            .take()
-            .ok_or_else(|| MicroError::WorkerFailed {
-                brick: "browser-cdp".to_owned(),
+        let Some(stderr) = self.0.stderr.take() else {
+            return Err(MicroError::WorkerFailed {
+                brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
                 detail: "Chrome child had no stderr pipe".to_owned(),
-            })?;
-        let mut reader = BufReader::new(stderr);
-        let mut line = String::new();
+            });
+        };
+
+        let (tx, rx) = mpsc::channel::<Result<Option<String>, std::io::Error>>();
+        let _reader_thread = std::thread::Builder::new()
+            .name("chrome-devtools-stderr".to_owned())
+            .spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = tx.send(Ok(None));
+                            break;
+                        }
+                        Ok(_) => {
+                            if tx.send(Ok(Some(line.clone()))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            });
+
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            line.clear();
-            let n = reader
-                .read_line(&mut line)
-                .map_err(|source| MicroError::Io {
-                    context: "reading Chrome DevTools stderr".to_owned(),
-                    source,
-                })?;
-            if n == 0 {
-                break;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(MicroError::WorkerFailed {
+                    brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+                    detail: format!(
+                        "timed out after {}s waiting for Chrome DevTools listening URL",
+                        timeout.as_secs()
+                    ),
+                });
             }
-            if let Some(idx) = line.find("ws://") {
-                return Ok(line[idx..].trim().to_owned());
+            let remaining = deadline.saturating_duration_since(now);
+            match rx.recv_timeout(remaining) {
+                Ok(Ok(Some(line))) => {
+                    if let Some(pos) = line.find("DevTools listening on ") {
+                        let url = line[pos + "DevTools listening on ".len()..].trim();
+                        if !url.is_empty() {
+                            return Ok(url.to_owned());
+                        }
+                    }
+                }
+                Ok(Ok(None)) => {
+                    return Err(MicroError::WorkerFailed {
+                        brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+                        detail: "Chrome exited before printing DevTools listening URL".to_owned(),
+                    });
+                }
+                Ok(Err(source)) => {
+                    return Err(MicroError::Io {
+                        context: "reading Chrome DevTools stderr banner".to_owned(),
+                        source,
+                    });
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(MicroError::WorkerFailed {
+                        brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+                        detail: format!(
+                            "timed out after {}s waiting for Chrome DevTools listening URL",
+                            timeout.as_secs()
+                        ),
+                    });
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(MicroError::WorkerFailed {
+                        brick: "browser-cdp/c7-page-spare-reuse".to_owned(),
+                        detail: "Chrome stderr reader disconnected before printing DevTools URL"
+                            .to_owned(),
+                    });
+                }
             }
         }
-        Err(MicroError::WorkerFailed {
-            brick: "browser-cdp".to_owned(),
-            detail: "timed out waiting for Chrome DevTools listening URL".to_owned(),
-        })
     }
 }
 
 impl Drop for ChromeChildGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }

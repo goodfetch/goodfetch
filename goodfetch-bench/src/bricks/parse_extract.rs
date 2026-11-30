@@ -1,12 +1,16 @@
 //! Layer 1 `parse-extract` atomic microbenchmark brick family (#4164):
-//! streaming `lol_html` vs full `dom_query` tree, `adblock` clean-up (`FilterLists`
-//! and `host_cache` hit/miss with median-of-3 Callgrind), `dom_smoothie` vs
-//! `rs-trafilatura`, and HTML/Markdown serialization through `goodfetch-extractor`.
+//! streaming `lol_html` vs full `dom_query` tree, real `goodfetch-clean-up-rules`
+//! (`FilterLists::embedded`, `matching::judge`, `removal::remove`, and
+//! `HostCache` hit/miss with median-of-3 Callgrind and `CountedWork`),
+//! `dom_smoothie` vs `rs-trafilatura`, and HTML/Markdown serialization through
+//! `goodfetch-extractor`.
 
 use std::collections::BTreeMap;
 
-use adblock::Engine as AdblockEngine;
-use adblock::request::Request as AdblockRequest;
+use goodfetch_clean_up_rules::matching::{Choices, Request as RuleRequest, ResourceKind, judge};
+use goodfetch_clean_up_rules::never_block::NeverBlock;
+use goodfetch_clean_up_rules::removal::{HostCache, Rules, remove};
+use goodfetch_clean_up_rules::rules::FilterLists;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_extractor::{
     Attempts, BuiltIn, Chosen, Context, Document, Query, Serialization, StreamSelector, Streaming,
@@ -17,7 +21,7 @@ use goodfetch_protocol::page::{
 };
 
 use crate::bricks::{BrickRunOptions, BrickSpec};
-use crate::schema::{CountingVfsMetrics, MicroError, TrialMode, WorkerOutput};
+use crate::schema::{CountingVfsMetrics, MicroError, WorkerOutput};
 use crate::telemetry::snapshot_counted_work;
 use crate::workloads::{dev_url, generate_dev_html_specimen};
 
@@ -51,9 +55,9 @@ pub const BRICKS: [BrickSpec; 7] = [
     BrickSpec {
         family: "parse-extract",
         case: "adblock-cleanup",
-        description: "FilterLists network + cosmetic clean-up via adblock::Engine (median-of-3 Callgrind)",
-        unit_label: "requests",
-        default_scale: 200,
+        description: "Real FilterLists::embedded network matching and cosmetic DOM removal via goodfetch-clean-up-rules (median-of-3 Callgrind)",
+        unit_label: "pages",
+        default_scale: 24,
         adblock_seeded: true,
         opt_in_scale: false,
         workspace_target: Some(COUNTS_EXTRACTION_TARGET),
@@ -62,9 +66,9 @@ pub const BRICKS: [BrickSpec; 7] = [
     BrickSpec {
         family: "parse-extract",
         case: "adblock-host-cache",
-        description: "FilterLists host_cache hit vs miss lookup cost via adblock::Engine (median-of-3 Callgrind)",
-        unit_label: "lookups",
-        default_scale: 256,
+        description: "Real goodfetch-clean-up-rules HostCache hit (bounded) vs miss (bound=0) with CountedWork F1.rule_list_builds (median-of-3 Callgrind)",
+        unit_label: "pages",
+        default_scale: 24,
         adblock_seeded: true,
         opt_in_scale: false,
         workspace_target: Some(COUNTS_EXTRACTION_TARGET),
@@ -105,15 +109,8 @@ pub const BRICKS: [BrickSpec; 7] = [
     },
 ];
 
-fn scaled(options: &BrickRunOptions, counted_default: u64, wall_default: u64) -> u64 {
-    options.scale_override.unwrap_or(match options.mode {
-        TrialMode::Counted => counted_default,
-        TrialMode::Wall => wall_default,
-    })
-}
-
 fn run_lol_html_stream(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let pages = scaled(options, 12, 80);
+    let pages = options.scale(12, 80);
     let html = generate_dev_html_specimen("parse-extract", "lol-html-stream", 40, true);
     let work = CountedWork::default();
     let streaming = Streaming::new(&work);
@@ -148,6 +145,7 @@ fn run_lol_html_stream(options: &BrickRunOptions) -> Result<WorkerOutput, MicroE
     }
 
     let mut extra = BTreeMap::new();
+    extra.insert("engine".to_owned(), serde_json::json!("lol_html"));
     extra.insert(
         "matched_elements".to_owned(),
         serde_json::json!(matched_elements),
@@ -167,7 +165,7 @@ fn run_lol_html_stream(options: &BrickRunOptions) -> Result<WorkerOutput, MicroE
 }
 
 fn run_dom_query_tree(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let pages = scaled(options, 10, 60);
+    let pages = options.scale(8, 60);
     let html = generate_dev_html_specimen("parse-extract", "dom-query-tree", 40, true);
     let work = CountedWork::default();
     let heading_matcher = work
@@ -187,7 +185,7 @@ fn run_dom_query_tree(options: &BrickRunOptions) -> Result<WorkerOutput, MicroEr
     for _ in 0..pages {
         #[expect(
             clippy::disallowed_methods,
-            reason = "ADR 0138/0140: Layer 1 dom-query-tree microbenchmark explicitly measures CountedWork::parse_html"
+            reason = "Layer 1 dom-query-tree microbenchmark explicitly measures CountedWork::parse_html (ADR 0138)"
         )]
         let parsed = work.parse_html(Row::PageParses, &html);
         let h1_count = parsed.select_matcher(&heading_matcher).length();
@@ -198,6 +196,7 @@ fn run_dom_query_tree(options: &BrickRunOptions) -> Result<WorkerOutput, MicroEr
     }
 
     let mut extra = BTreeMap::new();
+    extra.insert("engine".to_owned(), serde_json::json!("dom_query"));
     extra.insert(
         "matched_elements".to_owned(),
         serde_json::json!(matched_elements),
@@ -216,108 +215,200 @@ fn run_dom_query_tree(options: &BrickRunOptions) -> Result<WorkerOutput, MicroEr
     })
 }
 
-fn build_dev_adblock_engine() -> AdblockEngine {
-    let rules = [
-        "||metrics-collector-0.l1-dev.invalid^",
-        "||metrics-collector-1.l1-dev.invalid^",
-        "||metrics-collector-2.l1-dev.invalid^",
-        "||metrics-collector-3.l1-dev.invalid^",
-        "||telemetry-beacon.l1-dev.invalid^$script",
-        "l1-dev.invalid##.l1-promo-box",
-        "##aside[data-promo-id]",
-    ];
-    AdblockEngine::new_with_list_text(rules.join("\n"))
+fn default_cleanup_choices() -> Choices {
+    Choices {
+        ads: true,
+        trackers: true,
+        annoyances: true,
+        extra: false,
+        first_party_scripts: true,
+        block_resources: Vec::new(),
+    }
+}
+
+fn load_embedded_lists(brick: &str) -> Result<FilterLists, MicroError> {
+    FilterLists::embedded().map_err(|err| MicroError::WorkerFailed {
+        brick: brick.to_owned(),
+        detail: format!("FilterLists::embedded() failed: {err}"),
+    })
 }
 
 fn run_adblock_cleanup(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let requests = scaled(options, 40, 200);
-    let engine = build_dev_adblock_engine();
-    let source_url = dev_url("parse-extract", 0, 0);
-    let mut blocked = 0u64;
-    let mut cosmetic_hits = 0u64;
+    let pages = options.scale(4, 24);
+    let lists = load_embedded_lists("parse-extract/adblock-cleanup")?;
+    let choices = default_cleanup_choices();
+    let never_block = NeverBlock::default();
+    let host_cache = HostCache::new(64);
+    let work = CountedWork::default();
+    let html = generate_dev_html_specimen("parse-extract", "adblock-cleanup", 20, true);
+    let source_url = dev_url("parse-extract", 1, 1);
 
-    for seq in 0..requests {
-        let candidate = if seq % 2 == 0 {
-            format!(
-                "https://metrics-collector-{}.l1-dev.invalid/l1-micro/beacon-{seq}.js",
-                seq % 4
-            )
-        } else {
-            dev_url("parse-extract", seq % 8, seq)
-        };
-        let req = AdblockRequest::new(&candidate, &source_url, "script", "GET").map_err(|err| {
-            MicroError::WorkerFailed {
-                brick: "parse-extract/adblock-cleanup".to_owned(),
-                detail: format!("invalid adblock request: {err}"),
+    let subresources = [
+        (
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            ResourceKind::Script,
+        ),
+        (
+            "https://www.google-analytics.com/analytics.js",
+            ResourceKind::Script,
+        ),
+        (
+            "https://cdn.l1-dev.invalid/assets/style.css",
+            ResourceKind::Stylesheet,
+        ),
+        (
+            "https://cdn.l1-dev.invalid/images/hero.webp",
+            ResourceKind::Image,
+        ),
+    ];
+
+    let mut blocked_requests = 0u64;
+    let mut removed_elements = 0u64;
+    for idx in 0..pages {
+        for (url, kind) in subresources {
+            let verdict = judge(
+                &RuleRequest {
+                    url,
+                    source_url: &source_url,
+                    kind,
+                    method: "GET",
+                },
+                &never_block,
+                Some(&lists),
+                &choices,
+            );
+            if !verdict.sends_on() {
+                blocked_requests = blocked_requests.saturating_add(1);
             }
-        })?;
-        let result = engine.check_network_request(&req);
-        if result.filter.is_some() {
-            blocked = blocked.saturating_add(1);
         }
-        let cosmetic = engine.url_cosmetic_resources(&source_url);
-        if !cosmetic.hide_selectors.is_empty() {
-            cosmetic_hits = cosmetic_hits.saturating_add(1);
-        }
-        std::hint::black_box(result.filter.is_some());
+        let page_url = dev_url("parse-extract", 1, idx);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Layer 1 adblock-cleanup microbenchmark explicitly parses HTML for removal::remove (ADR 0138)"
+        )]
+        let parsed = work.parse_html(Row::PageParses, &html);
+        let removal = remove(
+            &parsed,
+            &page_url,
+            Rules {
+                lists: &lists,
+                version: "embedded-l1",
+                choices: &choices,
+                hosts: &host_cache,
+            },
+            &work,
+        );
+        removed_elements = removed_elements.saturating_add(removal.removed.len() as u64);
     }
 
     let mut extra = BTreeMap::new();
-    extra.insert("blocked_requests".to_owned(), serde_json::json!(blocked));
-    extra.insert("cosmetic_hits".to_owned(), serde_json::json!(cosmetic_hits));
     extra.insert("adblock_seeded".to_owned(), serde_json::json!(true));
+    extra.insert(
+        "blocked_requests".to_owned(),
+        serde_json::json!(blocked_requests),
+    );
+    extra.insert(
+        "removed_elements".to_owned(),
+        serde_json::json!(removed_elements),
+    );
+    extra.insert(
+        "host_cache_entries".to_owned(),
+        serde_json::json!(host_cache.entries()),
+    );
 
     Ok(WorkerOutput {
         family: "parse-extract".to_owned(),
         case: "adblock-cleanup".to_owned(),
-        units_completed: requests,
-        unit_label: "requests".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
+        units_completed: pages,
+        unit_label: "pages".to_owned(),
+        counted_work: snapshot_counted_work(&work),
         counting_vfs: CountingVfsMetrics::default(),
         tokio_runtime: None,
         extra,
     })
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches BrickSpec::run function pointer signature"
-)]
 fn run_adblock_host_cache(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let lookups = scaled(options, 64, 256);
-    let engine = build_dev_adblock_engine();
-    let mut host_cache: BTreeMap<String, usize> = BTreeMap::new();
-    let mut hits = 0u64;
-    let mut misses = 0u64;
+    let pages = options.scale(4, 24);
+    let lists = load_embedded_lists("parse-extract/adblock-host-cache")?;
+    let choices = default_cleanup_choices();
+    let html = generate_dev_html_specimen("parse-extract", "adblock-host-cache", 12, true);
+    let page_url = dev_url("parse-extract", 2, 0);
 
-    for seq in 0..lookups {
-        // Alternate between 4 hot hosts (cache hits) and distinct cold hosts (cache misses).
-        let shard = if seq % 4 == 0 { seq } else { seq % 4 };
-        let url = dev_url("parse-extract", shard, seq);
-        let host = format!("bench-parse-extract-{shard}.l1-dev.invalid");
-        if let Some(&selector_count) = host_cache.get(&host) {
-            hits = hits.saturating_add(1);
-            std::hint::black_box(selector_count);
-        } else {
-            misses = misses.saturating_add(1);
-            let resources = engine.url_cosmetic_resources(&url);
-            let count = resources.hide_selectors.len();
-            host_cache.insert(host, count);
-            std::hint::black_box(count);
-        }
+    // Bounded cache (`host_cache = 64`): builds rule list once for the host, then hits every page.
+    let work_hit = CountedWork::default();
+    let bounded_cache = HostCache::new(64);
+    for _ in 0..pages {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Layer 1 adblock-host-cache microbenchmark explicitly parses HTML for HostCache comparison (ADR 0138)"
+        )]
+        let parsed = work_hit.parse_html(Row::PageParses, &html);
+        let _ = remove(
+            &parsed,
+            &page_url,
+            Rules {
+                lists: &lists,
+                version: "embedded-l1",
+                choices: &choices,
+                hosts: &bounded_cache,
+            },
+            &work_hit,
+        );
     }
 
+    // Disabled cache (`host_cache = 0`): rebuilds rule list on every single page.
+    let work_miss = CountedWork::default();
+    let uncached = HostCache::new(0);
+    for _ in 0..pages {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Layer 1 adblock-host-cache microbenchmark explicitly parses HTML for uncached comparison (ADR 0138)"
+        )]
+        let parsed = work_miss.parse_html(Row::PageParses, &html);
+        let _ = remove(
+            &parsed,
+            &page_url,
+            Rules {
+                lists: &lists,
+                version: "embedded-l1",
+                choices: &choices,
+                hosts: &uncached,
+            },
+            &work_miss,
+        );
+    }
+
+    let hit_counts = snapshot_counted_work(&work_hit);
+    let miss_counts = snapshot_counted_work(&work_miss);
+    let hit_rule_list_builds = hit_counts.get("F1.rule_list_builds").copied().unwrap_or(0);
+    let miss_rule_list_builds = miss_counts.get("F1.rule_list_builds").copied().unwrap_or(0);
+
     let mut extra = BTreeMap::new();
-    extra.insert("host_cache_hits".to_owned(), serde_json::json!(hits));
-    extra.insert("host_cache_misses".to_owned(), serde_json::json!(misses));
     extra.insert("adblock_seeded".to_owned(), serde_json::json!(true));
+    extra.insert(
+        "hit_rule_list_builds".to_owned(),
+        serde_json::json!(hit_rule_list_builds),
+    );
+    extra.insert(
+        "miss_rule_list_builds".to_owned(),
+        serde_json::json!(miss_rule_list_builds),
+    );
+    extra.insert(
+        "host_cache_entries".to_owned(),
+        serde_json::json!(bounded_cache.entries()),
+    );
+    extra.insert(
+        "host_cache_bytes".to_owned(),
+        serde_json::json!(bounded_cache.bytes()),
+    );
 
     Ok(WorkerOutput {
         family: "parse-extract".to_owned(),
         case: "adblock-host-cache".to_owned(),
-        units_completed: lookups,
-        unit_label: "lookups".to_owned(),
-        counted_work: snapshot_counted_work(&CountedWork::default()),
+        units_completed: pages.saturating_mul(2),
+        unit_label: "pages".to_owned(),
+        counted_work: hit_counts,
         counting_vfs: CountingVfsMetrics::default(),
         tokio_runtime: None,
         extra,
@@ -329,7 +420,7 @@ fn run_extractor_builtin(
     built_in: BuiltIn,
     options: &BrickRunOptions,
 ) -> WorkerOutput {
-    let pages = scaled(options, 4, 24);
+    let pages = options.scale(4, 24);
     let html = generate_dev_html_specimen("parse-extract", case, 48, true);
     let url = dev_url("parse-extract", 0, 1);
     let work = CountedWork::default();
@@ -412,7 +503,7 @@ fn run_rs_trafilatura(options: &BrickRunOptions) -> Result<WorkerOutput, MicroEr
     reason = "matches BrickSpec::run function pointer signature"
 )]
 fn run_serialize_html_md(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    let pages = scaled(options, 4, 24);
+    let pages = options.scale(4, 24);
     let html = generate_dev_html_specimen("parse-extract", "serialize-html-md", 48, true);
     let url = dev_url("parse-extract", 0, 2);
     let work = CountedWork::default();

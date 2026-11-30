@@ -265,12 +265,12 @@ pub(crate) fn select_filters(
     Ok(filters)
 }
 
-fn parse_product(text: &str) -> Result<Product, String> {
+pub(crate) fn parse_product(text: &str) -> Result<Product, String> {
     Product::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(text))
         .map_err(|_| format!("`{text}` is not collie or foxhound"))
 }
 
-fn parse_milestone(text: &str) -> Result<Milestone, String> {
+pub(crate) fn parse_milestone(text: &str) -> Result<Milestone, String> {
     Milestone::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(text))
         .map_err(|_| format!("`{text}` is not M1, M2, M3 or M4"))
 }

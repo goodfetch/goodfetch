@@ -85,7 +85,47 @@ pub(crate) fn check(root: &Path, cargo: &OsStr) -> Result<Vec<Finding>> {
     let nextest_toml = std::fs::read_to_string(&config_path)
         .with_context(|| format!("reading {}", config_path.display()))?;
     let workspace_modules = discover_workspace_it_modules(root, cargo)?;
-    check_workspace(&nextest_toml, &workspace_modules)
+    let smoke_ids = discover_smoke_journey_ids(root)?;
+    check_workspace_with_smoke(&nextest_toml, &workspace_modules, smoke_ids.as_ref())
+}
+
+/// Discovers active `smoke = true` Journey IDs (canonicalized as `jNNN`) from
+/// `journeys/J-*.toml` when the repository has a `journeys/` directory.
+fn discover_smoke_journey_ids(root: &Path) -> Result<Option<BTreeSet<String>>> {
+    let dir = root.join("journeys");
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut ids = BTreeSet::new();
+    for entry in std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if !name.starts_with("J-")
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let table: Table =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let active = table
+            .get("status")
+            .and_then(Value::as_str)
+            .is_none_or(|status| status == "active");
+        let smoke = table.get("smoke").and_then(Value::as_bool).unwrap_or(false);
+        if active
+            && smoke
+            && let Some(id) = table.get("id").and_then(Value::as_str)
+        {
+            ids.insert(id.to_ascii_lowercase().replace('-', ""));
+        }
+    }
+    Ok(Some(ids))
 }
 
 /// Discovers every workspace package with a `tests/it/main.rs` integration test
@@ -126,9 +166,21 @@ fn discover_workspace_it_modules(
 
 /// Pure validation core comparing `.config/nextest.toml` against the workspace
 /// `tests/it/main.rs` module inventory.
+#[cfg(test)]
 pub(crate) fn check_workspace(
     nextest_toml: &str,
     workspace_modules: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<Vec<Finding>> {
+    check_workspace_with_smoke(nextest_toml, workspace_modules, None)
+}
+
+/// Pure validation core comparing `.config/nextest.toml` against the workspace
+/// `tests/it/main.rs` module inventory, `[profile.t2]`/`[profile.hermetic]`
+/// parity, and optional `[profile.smoke]` Journey ID parity.
+pub(crate) fn check_workspace_with_smoke(
+    nextest_toml: &str,
+    workspace_modules: &BTreeMap<String, BTreeSet<String>>,
+    smoke_journey_ids: Option<&BTreeSet<String>>,
 ) -> Result<Vec<Finding>> {
     let config: Table =
         toml::from_str(nextest_toml).context("parsing .config/nextest.toml as TOML")?;
@@ -150,6 +202,7 @@ pub(crate) fn check_workspace(
     }
 
     let mut assigned: BTreeMap<(String, String), CostTier> = BTreeMap::new();
+    let mut hermetic_raw: BTreeSet<(String, String)> = BTreeSet::new();
     for tier in CostTier::ALL {
         let Some(filter) = profile_default_filter(profiles, tier.name()) else {
             findings.push(Finding::new(
@@ -176,6 +229,9 @@ pub(crate) fn check_workspace(
         for (pkg, modules) in parsed {
             for module in modules {
                 let key = (pkg.clone(), module.clone());
+                if tier == CostTier::Hermetic {
+                    hermetic_raw.insert(key.clone());
+                }
                 if let Some(previous) = assigned.insert(key, tier) {
                     findings.push(Finding::new(
                         "overlapping-it-module",
@@ -218,7 +274,99 @@ pub(crate) fn check_workspace(
         }
     }
 
+    check_t2_hermetic_parity(profiles, &hermetic_raw, &mut findings);
+    if let Some(expected_smoke) = smoke_journey_ids {
+        check_smoke_profile_parity(profiles, expected_smoke, &mut findings);
+    }
+
     Ok(findings)
+}
+
+/// Verifies that `[profile.t2]`'s `tests/it/` modules match `[profile.hermetic]`
+/// exactly so adding or reclassifying a hermetic module cannot drift out of T2.
+fn check_t2_hermetic_parity(
+    profiles: &Table,
+    hermetic_set: &BTreeSet<(String, String)>,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(t2_filter) = profile_default_filter(profiles, "t2") else {
+        return;
+    };
+    let stripped = t2_filter
+        .find("(binary_id(")
+        .map_or(t2_filter, |idx| &t2_filter[idx..]);
+    let parsed_t2 = match parse_tier_filter(stripped) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            findings.push(Finding::new(
+                "t2-hermetic-drift",
+                format!("{NEXTEST_CONFIG}#profile.t2"),
+                format!("could not parse [profile.t2] tests/it/ terms: {error:#}"),
+            ));
+            return;
+        }
+    };
+    let t2_set: BTreeSet<(String, String)> = parsed_t2
+        .into_iter()
+        .flat_map(|(pkg, mods)| mods.into_iter().map(move |m| (pkg.clone(), m)))
+        .collect();
+    for (pkg, module) in hermetic_set.difference(&t2_set) {
+        findings.push(Finding::new(
+            "t2-hermetic-drift",
+            format!("{pkg}::it::{module}"),
+            format!(
+                "classified in [profile.hermetic] but missing from [profile.t2] in {NEXTEST_CONFIG}"
+            ),
+        ));
+    }
+    for (pkg, module) in t2_set.difference(hermetic_set) {
+        findings.push(Finding::new(
+            "t2-hermetic-drift",
+            format!("{pkg}::it::{module}"),
+            format!(
+                "listed in [profile.t2] but not classified in [profile.hermetic] in {NEXTEST_CONFIG}"
+            ),
+        ));
+    }
+}
+
+/// Verifies that `[profile.smoke]`'s Journey ID alternation matches the active
+/// `smoke = true` Journeys in `journeys/J-*.toml`.
+fn check_smoke_profile_parity(
+    profiles: &Table,
+    expected: &BTreeSet<String>,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(smoke_filter) = profile_default_filter(profiles, "smoke") else {
+        return;
+    };
+    let parsed = parse_smoke_journey_ids(smoke_filter);
+    if parsed != *expected {
+        let missing: Vec<&str> = expected.difference(&parsed).map(String::as_str).collect();
+        let extra: Vec<&str> = parsed.difference(expected).map(String::as_str).collect();
+        findings.push(Finding::new(
+            "smoke-profile-drift",
+            format!("{NEXTEST_CONFIG}#profile.smoke"),
+            format!(
+                "[profile.smoke] journey IDs drifted from active `smoke = true` journeys (missing: {missing:?}, extra: {extra:?})"
+            ),
+        ));
+    }
+}
+
+fn parse_smoke_journey_ids(filter: &str) -> BTreeSet<String> {
+    let Some((_, after)) = filter.split_once("journeys::(") else {
+        return BTreeSet::new();
+    };
+    let Some((group, _)) = after.split_once(')') else {
+        return BTreeSet::new();
+    };
+    group
+        .split('|')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
 }
 
 fn profile_default_filter<'a>(profiles: &'a Table, name: &str) -> Option<&'a str> {
@@ -527,6 +675,41 @@ mod inline {
         assert_eq!(
             mods,
             BTreeSet::from(["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()])
+        );
+    }
+
+    #[test]
+    fn t2_profile_drift_from_hermetic_produces_finding() {
+        let toml = valid_nextest_toml().replace(
+            "kind(lib) | (binary_id(crate-a::it) & test(/^(alpha|beta)::/))",
+            "kind(lib) | (binary_id(crate-a::it) & test(/^alpha::/))",
+        );
+        let findings = check_workspace(&toml, &sample_modules()).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == "t2-hermetic-drift" && f.subject == "crate-a::it::beta"),
+            "expected t2-hermetic-drift for missing beta, got {:?}",
+            findings
+                .iter()
+                .map(|f| (&f.kind, &f.subject))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn smoke_profile_drift_from_journeys_produces_finding() {
+        let expected = BTreeSet::from(["j001".to_owned(), "j002".to_owned()]);
+        let findings =
+            check_workspace_with_smoke(valid_nextest_toml(), &sample_modules(), Some(&expected))
+                .unwrap();
+        assert!(
+            findings.iter().any(|f| f.kind == "smoke-profile-drift"),
+            "expected smoke-profile-drift, got {:?}",
+            findings
+                .iter()
+                .map(|f| (&f.kind, &f.subject))
+                .collect::<Vec<_>>()
         );
     }
 }

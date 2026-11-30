@@ -235,6 +235,11 @@ pub(crate) enum Command {
         /// unless `--observe-t2` is set.
         #[arg(long, default_value_t = 0)]
         exit_status: i32,
+        /// Whether a non-JUnit sub-step (such as doctests or a compile/crash
+        /// exit) failed alongside JUnit-producing runners; always fails closed
+        /// unless `--observe-t2` is set.
+        #[arg(long)]
+        non_test_failure: bool,
     },
 }
 
@@ -402,13 +407,56 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             junit,
             observe_t2,
             exit_status,
+            non_test_failure,
         } => {
             let paths: Vec<std::path::PathBuf> =
                 junit.iter().map(|path| environment.path(path)).collect();
-            return verdict::evaluate_ratchet(root, &paths, observe_t2, exit_status);
+            return verdict::evaluate_ratchet(
+                root,
+                &paths,
+                observe_t2,
+                exit_status,
+                non_test_failure,
+            );
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Collects `.xml` files from explicit file or directory paths (recursively),
+/// returning a deterministically sorted, deduplicated list.
+pub(super) fn collect_xml_files(inputs: &[std::path::PathBuf]) -> Result<Vec<std::path::PathBuf>> {
+    fn walk(path: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        if path.is_file() {
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+            {
+                out.push(path.to_path_buf());
+            }
+            return Ok(());
+        }
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path)
+                .with_context(|| format!("reading JUnit directory {}", path.display()))?
+            {
+                let entry = entry?;
+                walk(&entry.path(), out)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    for path in inputs {
+        walk(path, &mut files)?;
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 fn plan_run(environment: &Environment, options: &PlanArguments) -> Result<()> {

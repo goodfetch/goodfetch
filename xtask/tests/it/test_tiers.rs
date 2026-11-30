@@ -75,7 +75,7 @@ default-filter = "none()"
 [profile.heavy]
 default-filter = "none()"
 [profile.t2]
-default-filter = "kind(lib)"
+default-filter = "kind(lib) | (binary_id(sample::it) & test(/^fast::/))"
 [profile.smoke]
 default-filter = "none()"
 [profile.t3]
@@ -113,65 +113,65 @@ fn repository_test_tiers_and_nextest_profiles_pass_and_parse() {
         String::from_utf8_lossy(&xtask.stdout),
         String::from_utf8_lossy(&xtask.stderr)
     );
+}
 
-    // Verify every cost-tier profile and suite profile parses cleanly under
-    // `cargo nextest list` and resolves the expected tests on `xtask` and
-    // `goodfetch-counted-work`.
-    let cases = [
-        ("hermetic", "xtask", Some("test_tiers::")),
-        ("container", "xtask", Some("release_oci_helm::")),
-        ("heavy", "xtask", Some("codegen::")),
-        ("heavy", "goodfetch-counted-work", Some("compile_fail::")),
-        ("browser", "xtask", None),
-        ("t2", "xtask", Some("test_tiers::")),
-        ("smoke", "xtask", None),
-        ("t3", "xtask", Some("test_tiers::")),
-    ];
-    for (profile, package, expected_substring) in cases {
-        let output = Command::new("cargo")
-            .current_dir(repo_root)
-            .env("GOODFETCH_TEST_TOOLS", "")
-            .env("NEXTEST_NO_PAGER", "1")
-            .args([
-                "nextest",
-                "list",
-                "--no-pager",
-                "--cargo-quiet",
-                "-P",
-                profile,
-                "-p",
-                package,
-            ])
-            .output()
-            .unwrap_or_else(|e| {
-                panic!("running cargo nextest list -P {profile} -p {package}: {e}")
-            });
-        assert!(
-            output.status.success(),
-            "cargo nextest list -P {profile} -p {package} failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        match expected_substring {
-            Some(substr) => assert!(
-                stdout.contains(substr),
-                "expected `{substr}` in `cargo nextest list -P {profile} -p {package}`:\n{stdout}"
-            ),
-            None => assert!(
-                !stdout.contains("test_tiers::"),
-                "did not expect `test_tiers::` in `cargo nextest list -P {profile} -p {package}`:\n{stdout}"
-            ),
-        }
+#[rstest::rstest]
+#[case::hermetic_xtask("hermetic", "xtask", Some("test_tiers::"))]
+#[case::container_xtask("container", "xtask", Some("release_oci_helm::"))]
+#[case::heavy_xtask("heavy", "xtask", Some("codegen::"))]
+#[case::heavy_counted_work("heavy", "goodfetch-counted-work", Some("compile_fail::"))]
+#[case::browser_xtask("browser", "xtask", None)]
+#[case::t2_xtask("t2", "xtask", Some("test_tiers::"))]
+#[case::smoke_xtask("smoke", "xtask", None)]
+#[case::t3_xtask("t3", "xtask", Some("test_tiers::"))]
+fn nextest_cost_and_suite_profiles_resolve_expected_tests(
+    #[case] profile: &str,
+    #[case] package: &str,
+    #[case] expected_substring: Option<&str>,
+) {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits directly under the workspace root");
+    let output = Command::new("cargo")
+        .current_dir(repo_root)
+        .env("GOODFETCH_TEST_TOOLS", "")
+        .env("NEXTEST_NO_PAGER", "1")
+        .args([
+            "nextest",
+            "list",
+            "--no-pager",
+            "--cargo-quiet",
+            "-P",
+            profile,
+            "-p",
+            package,
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("running cargo nextest list -P {profile} -p {package}: {e}"));
+    assert!(
+        output.status.success(),
+        "cargo nextest list -P {profile} -p {package} failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match expected_substring {
+        Some(substr) => assert!(
+            stdout.contains(substr),
+            "expected `{substr}` in `cargo nextest list -P {profile} -p {package}`:\n{stdout}"
+        ),
+        None => assert!(
+            !stdout.contains("test_tiers::"),
+            "did not expect `test_tiers::` in `cargo nextest list -P {profile} -p {package}`:\n{stdout}"
+        ),
     }
 }
 
 #[test]
-fn test_slice_and_journeys_aligned_flags_resolve_expected_commands() {
+fn test_slice_dry_run_resolves_foxhound_ts_hermetic_command() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask sits directly under the workspace root");
-
     let slice = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .current_dir(repo_root)
         .args([
@@ -196,7 +196,13 @@ fn test_slice_and_journeys_aligned_flags_resolve_expected_commands() {
         slice_out.contains("vitest\tpnpm exec vitest run --project unit sdks/typescript/foxhound"),
         "unexpected test-slice output:\n{slice_out}"
     );
+}
 
+#[test]
+fn test_slice_conformance_dry_run_resolves_nextest_conformance_command() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits directly under the workspace root");
     let conf = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .current_dir(repo_root)
         .args([
@@ -220,7 +226,13 @@ fn test_slice_and_journeys_aligned_flags_resolve_expected_commands() {
         conf_out.contains("nextest\tcargo nextest run -P hermetic -p goodfetch-conformance"),
         "unexpected conformance slice output:\n{conf_out}"
     );
+}
 
+#[test]
+fn journeys_select_test_flag_resolves_single_variant_filter() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits directly under the workspace root");
     let journey = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .current_dir(repo_root)
         .args([

@@ -400,12 +400,14 @@ fn collect_local_junit_files(root: &Path, explicit: &[PathBuf]) -> Result<Vec<Pa
         let mut defaults = vec![
             root.join("target/nextest/quick/junit.xml"),
             root.join("target/nextest/default/junit.xml"),
+            root.join("target/smoke-junit"),
             root.join("target/junit"),
         ];
         if has_chunk_xmls {
             defaults.push(t2_junit_dir);
         } else {
             defaults.push(root.join("target/nextest/ci/junit.xml"));
+            defaults.push(root.join("target/nextest/t2/junit.xml"));
         }
         defaults
     } else {
@@ -511,6 +513,35 @@ mod tests {
                 "target/junit/vitest.xml",
                 "target/t2-junit/chunk-1.xml",
                 "target/t2-junit/chunk-2.xml",
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_local_junit_includes_unchunked_t2_and_smoke_junit_xml() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in [
+            "target/nextest/t2/junit.xml",
+            "target/smoke-junit/nextest.xml",
+            "target/junit/vitest.xml",
+        ] {
+            let full = root.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, "<testsuites/>").unwrap();
+        }
+
+        let files = collect_local_junit_files(root, &[]).unwrap();
+        let rels: Vec<String> = files
+            .iter()
+            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                "target/junit/vitest.xml",
+                "target/nextest/t2/junit.xml",
+                "target/smoke-junit/nextest.xml",
             ]
         );
     }

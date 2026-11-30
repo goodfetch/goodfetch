@@ -41,6 +41,7 @@ pub(crate) enum Step {
     /// under `--cfg tokio_unstable`, so no suite's tests hold them (issue
     /// 359).
     Simulation,
+    Windows,
     /// Early cross-compile guard (ADR 0135; spec #4185, issue 4195): compiles
     /// every workspace test binary (`tests/it/` included) without running
     /// tests, checks benchmark targets, and runs `cargo check` for Windows and
@@ -133,10 +134,10 @@ pub(crate) enum Reach {
 impl Step {
     /// Every step, in strict ordered stage sequence (`pre-filter` ->
     /// `cross-compile` -> `quick-and-lint` -> `t2-integration`; spec #4186,
-    /// #4202). Local Wine execution (`Windows`) was retired in spec #4187 /
-    /// #4210 (`D6`) in favor of early Windows cross-compile (`CrossCompile`)
-    /// plus native Windows `Release suite` certification.
-    pub(crate) const ALL: [Self; 32] = [
+    /// #4202). Local Wine execution (`Windows`) stays in full gates until
+    /// native `windows-x64` Release suite certification passes green (`D6`,
+    /// `#4210`).
+    pub(crate) const ALL: [Self; 33] = [
         // Stage 1: pre-filter
         Self::Dco,
         Self::CommitMessages,
@@ -173,6 +174,7 @@ impl Step {
         Self::Stress,
         Self::SmokeJourneys,
         Self::Kennel,
+        Self::Windows,
     ];
 
     /// The ordered gate stage this step belongs to (#4202).
@@ -209,7 +211,8 @@ impl Step {
             | Self::T2Suite
             | Self::Stress
             | Self::SmokeJourneys
-            | Self::Kennel => Stage::T2Integration,
+            | Self::Kennel
+            | Self::Windows => Stage::T2Integration,
         }
     }
 
@@ -246,6 +249,7 @@ impl Step {
             Self::Miri => "miri",
             Self::Loom => "loom",
             Self::Simulation => "simulation",
+            Self::Windows => "windows",
             Self::Kennel => "kennel",
             Self::CodegenTests => "codegen-tests",
         }
@@ -283,10 +287,10 @@ impl Step {
             Self::Linux | Self::SmokeJourneys => Reach::Job(Job::PreMerge),
             Self::Visual => Reach::Job(Job::Visual),
             Self::Tlc => Reach::Job(Job::Tlc),
+            Self::Miri => Reach::Job(Job::Miri),
+            Self::Loom => Reach::Job(Job::Loom),
             Self::Kennel => Reach::Job(Job::Kennel),
-            Self::CrossCompile | Self::Msrv | Self::Miri | Self::Loom | Self::Simulation => {
-                Reach::Crates
-            }
+            Self::CrossCompile | Self::Msrv | Self::Simulation | Self::Windows => Reach::Crates,
             Self::Quick | Self::PreMerge | Self::T2Suite | Self::Stress => Reach::Members,
         }
     }
@@ -344,11 +348,12 @@ impl Step {
     }
 
     /// Whether the step runs once every other step of its form has ended,
-    /// those beside the host's with them. Empty since local Wine execution
-    /// (`Windows`) was retired in spec `#4187` / `#4210` (`D6`).
+    /// those beside the host's with them, so no other step of the gate loads
+    /// the host while it runs: the Windows build, whose tests under Wine
+    /// miss their start deadline beside the other steps ([`Self::beside`],
+    /// #3780). It is the form's last entry.
     pub(crate) const fn after(self) -> bool {
-        let _ = self;
-        false
+        matches!(self, Self::Windows)
     }
 
     /// The step whose units hold this one's, member by member: the Pre-merge
@@ -501,6 +506,7 @@ impl Owner {
                     | Step::T2Suite
                     | Step::SmokeJourneys
                     | Step::Linux
+                    | Step::Windows
                     | Step::Tlc
                     | Step::FuzzCheck
                     | Step::FeatureCombinations
@@ -613,9 +619,10 @@ const fn runs_in_unfiltered(step: Step, form: Form) -> bool {
 
 /// The calibrated `T2` merge-gate form (`D2`, spec `#4187` / `#4212`):
 /// `pre-filter`, `cross-compile`, `lint`, `counts-fast`, `journeys-tasks`,
-/// path-triggered formal checks (`tlc`, `miri`, `loom`), affected `t2` suite
-/// (hermetic Rust `tests/it/` + non-Rust TS/Python/conformance/docs),
-/// PR-scoped lightweight stress, and the 8-Journey E2E Smoke Core.
+/// `codegen-tests`, path-triggered formal checks (`tlc`, `miri`, `loom`),
+/// affected `t2` suite (hermetic Rust `tests/it/` + non-Rust
+/// TS/Python/conformance/docs), PR-scoped lightweight stress, and the
+/// 8-Journey E2E Smoke Core.
 const fn in_the_t2_form(step: Step) -> bool {
     step.judges_the_whole_change()
         || matches!(
@@ -624,6 +631,7 @@ const fn in_the_t2_form(step: Step) -> bool {
                 | Step::Lint
                 | Step::CountsFast
                 | Step::JourneysTasks
+                | Step::CodegenTests
                 | Step::Tlc
                 | Step::Miri
                 | Step::Loom
@@ -662,7 +670,7 @@ fn just(step: Step, form: Form) -> Vec<&'static str> {
         Step::Quick => vec!["_suite", "quick"],
         Step::PreMerge => vec!["_suite", "pre-merge"],
         Step::T2Suite => vec!["_suite", "t2"],
-        Step::SmokeJourneys => return vec!["journeys", "--smoke"],
+        Step::SmokeJourneys => return vec!["journeys", "--smoke", "--junit", "target/smoke-junit"],
         Step::Tlc => vec!["_tlc"],
         Step::Kennel => vec!["_kennel"],
         // The counted rows are a recipe of their own, apart from `just

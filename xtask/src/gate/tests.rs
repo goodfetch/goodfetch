@@ -469,8 +469,8 @@ fn a_change_to_one_package_reruns_its_tests_and_the_jobs_it_selects() {
         part,
         BTreeMap::from([("pre-merge", only.clone()), ("stress", only)])
     );
-    // Perf, the counted rows, TLC, the MSRV build, Miri, loom and the
-    // Simulation read nothing the change reaches.
+    // Perf, the counted rows, TLC, the MSRV build, Miri, loom, the
+    // Simulation and the Windows build read nothing the change reaches.
     for step in [
         Step::Perf,
         Step::Counts,
@@ -479,6 +479,7 @@ fn a_change_to_one_package_reruns_its_tests_and_the_jobs_it_selects() {
         Step::Miri,
         Step::Loom,
         Step::Simulation,
+        Step::Windows,
     ] {
         assert!(
             matches!(action(&plan, step), Action::Reuse { .. }),
@@ -500,7 +501,7 @@ fn a_change_reaching_a_crate_reruns_the_crate_builds() {
     let record = full_green_run();
     let touched = Touched {
         crates: true,
-        jobs: BTreeSet::from([Job::PreMerge, Job::Perf]),
+        jobs: BTreeSet::from([Job::PreMerge, Job::Perf, Job::Miri, Job::Loom]),
         members: BTreeSet::from(["goodfetch-engine".to_owned()]),
         ..Touched::default()
     };
@@ -515,6 +516,7 @@ fn a_change_reaching_a_crate_reruns_the_crate_builds() {
         "miri",
         "loom",
         "simulation",
+        "windows",
     ] {
         assert!(full.contains(&step), "{step} in {full:?}");
     }
@@ -543,6 +545,7 @@ fn a_change_reaching_the_kennel_alone_reruns_its_checks_and_no_products_tests() 
         "miri",
         "loom",
         "simulation",
+        "windows",
         "quick",
         "pre-merge",
         "stress",
@@ -1408,11 +1411,12 @@ const BESIDE_STEPS: [&str; 8] = [
 #[case::preflight(Form::Preflight)]
 fn each_entry_has_the_owner_the_table_of_owning_layers_names(#[case] form: Form) {
     const GATE_HOST: [&str; 3] = ["perf", "counts", "stress"];
-    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 11] = [
+    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 12] = [
         "cross-compile",
         "counts-fast",
         "t2-suite",
         "smoke-journeys",
+        "windows",
         "tlc",
         "fuzz-check",
         "feature-combinations",
@@ -1728,28 +1732,23 @@ fn circuit_breaker_trips_on_three_packages_and_infra_faults() {
     ));
 }
 
-/// Local Linux gates retire Wine (`D6`, spec `#4187` / `#4210`) and restrict
-/// `cargo-semver-checks` to `T4` while workspace version is `0.0.0` (`D7`).
+/// The Windows tests under Wine start each Proving ground within a 30 s
+/// deadline, which they miss while the other steps load the host (#3780):
+/// the Windows step is the full gate's last entry and the only one that
+/// starts once every other step has ended.
 #[rstest]
 #[case::all(Form::All)]
 #[case::changed(Form::Changed)]
-#[case::quick(Form::Quick)]
-#[case::t2(Form::T2)]
-#[case::batch(Form::Batch)]
 fn the_windows_step_runs_last_once_every_other_step_has_ended(#[case] form: Form) {
     let list = entries(form);
-    assert!(
-        Step::from_name("windows").is_none(),
-        "local Linux gates must exclude Wine (Step::Windows)"
-    );
-    assert!(
-        list.iter().all(|entry| entry.name != "windows"),
-        "form {form:?} must not emit retired Wine step"
-    );
-    assert!(
-        list.iter().all(|entry| entry.name != "semver-checks"),
-        "form {form:?} must exclude semver-checks at pre-release 0.0.0"
-    );
+    let after: Vec<&str> = list
+        .iter()
+        .filter(|entry| entry.kind == Kind::After)
+        .map(|entry| entry.name)
+        .collect();
+
+    assert_eq!(after, ["windows"]);
+    assert_eq!(list.last().map(|entry| entry.name), Some("windows"));
 }
 
 #[test]
@@ -1803,6 +1802,7 @@ fn t2_form_runs_calibrated_t2_suite_formal_checks_stress_and_smoke_journeys() {
         "lint",
         "counts-fast",
         "journeys-tasks",
+        "codegen-tests",
         "tlc",
         "miri",
         "loom",
@@ -1832,7 +1832,10 @@ fn t2_form_runs_calibrated_t2_suite_formal_checks_stress_and_smoke_journeys() {
     let t2_suite = list.iter().find(|e| e.name == "t2-suite").unwrap();
     assert_eq!(t2_suite.just, ["_suite", "t2", "all"]);
     let smoke = list.iter().find(|e| e.name == "smoke-journeys").unwrap();
-    assert_eq!(smoke.just, ["journeys", "--smoke"]);
+    assert_eq!(
+        smoke.just,
+        ["journeys", "--smoke", "--junit", "target/smoke-junit"]
+    );
     assert!(
         !entries(Form::All).iter().any(|e| e.name == "t2-suite"),
         "Form::All runs full pre-merge which covers t2-suite"

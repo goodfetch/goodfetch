@@ -79,48 +79,26 @@ pub(super) fn verify(
                 let label = member.map_or_else(String::new, |member| format!(" for {member}"));
                 let name = step.name();
                 let key_name = unit(step, member);
-                let (checked_key, outcome) = match record.units.get(&key_name) {
-                    Some(outcome) => (key_name, Some(outcome)),
-                    None => {
-                        if let Some(covering) = step.covered_by() {
-                            let covering_member = if covering.per_member() {
-                                member.or(Some("xtask"))
-                            } else {
-                                None
-                            };
-                            let cov_key = unit(covering, covering_member);
-                            match record.units.get(&cov_key) {
-                                Some(outcome) => (cov_key, Some(outcome)),
-                                None => (key_name, None),
-                            }
-                        } else {
-                            (key_name, None)
-                        }
-                    }
-                };
-                match outcome {
-                    None => problems.push(format!("{name} has no result{label}")),
-                    Some(outcome) if !outcome.green => problems.push(format!(
-                        "{name} is red on {}{label}",
-                        short(&outcome.origin)
-                    )),
-                    Some(outcome) if outcome.origin == head => {
-                        if outcome.tree != tree {
-                            problems.push(format!(
-                                "{name}{label} ran on the tree {}, not {head}'s",
-                                outcome.tree
-                            ));
-                        }
-                    }
-                    Some(outcome) => match earlier.holds(&head, &checked_key, outcome) {
-                        Ok(()) => {
-                            origins.insert(outcome.origin.clone());
-                        }
-                        Err(why) => problems.push(format!(
-                            "{name}{label} reuses the run on {}: {why}",
-                            outcome.origin
-                        )),
-                    },
+                if let Some(outcome) = record.units.get(&key_name) {
+                    check_outcome(
+                        &mut problems,
+                        &mut origins,
+                        &mut earlier,
+                        (&head, &tree),
+                        (name, &label, &key_name),
+                        outcome,
+                    );
+                } else if let Some(covering) = step.covered_by() {
+                    verify_covered_unit(
+                        &mut problems,
+                        &mut origins,
+                        &mut earlier,
+                        (&head, &tree),
+                        (&record.units, &members),
+                        (step, covering, member, &label),
+                    );
+                } else {
+                    problems.push(format!("{name} has no result{label}"));
                 }
             }
         }
@@ -135,6 +113,95 @@ pub(super) fn verify(
         output::line(&format!("origin\t{origin}"));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Verifies a missing unit via `step.covered_by()`, requiring every workspace
+/// member to hold a valid green covering unit when a non-per-member step other
+/// than `CodegenTests` is covered by a per-member step (e.g. `smoke-journeys`
+/// covered by `pre-merge`).
+fn verify_covered_unit(
+    problems: &mut Vec<String>,
+    origins: &mut BTreeSet<String>,
+    earlier: &mut Earlier<'_>,
+    (head, tree): (&str, &str),
+    (units, members): (&BTreeMap<String, Outcome>, &BTreeSet<String>),
+    (step, covering, member, label): (Step, Step, Option<&str>, &str),
+) {
+    let name = step.name();
+    if !step.per_member() && covering.per_member() && step != Step::CodegenTests {
+        if members.is_empty() {
+            problems.push(format!("{name} has no result{label}"));
+            return;
+        }
+        for cov_member in members {
+            let cov_key = unit(covering, Some(cov_member));
+            let cov_label = format!(" (covered by {} for {cov_member})", covering.name());
+            match units.get(&cov_key) {
+                None => problems.push(format!("{name} has no result{cov_label}")),
+                Some(outcome) => check_outcome(
+                    problems,
+                    origins,
+                    earlier,
+                    (head, tree),
+                    (name, &cov_label, &cov_key),
+                    outcome,
+                ),
+            }
+        }
+        return;
+    }
+    let covering_member = if covering.per_member() {
+        member.or(Some("xtask"))
+    } else {
+        None
+    };
+    let cov_key = unit(covering, covering_member);
+    match units.get(&cov_key) {
+        None => problems.push(format!("{name} has no result{label}")),
+        Some(outcome) => check_outcome(
+            problems,
+            origins,
+            earlier,
+            (head, tree),
+            (name, label, &cov_key),
+            outcome,
+        ),
+    }
+}
+
+/// Checks a single recorded unit outcome against `head`, `tree`, and signed
+/// ancestor records.
+fn check_outcome(
+    problems: &mut Vec<String>,
+    origins: &mut BTreeSet<String>,
+    earlier: &mut Earlier<'_>,
+    (head, tree): (&str, &str),
+    (name, label, checked_key): (&str, &str, &str),
+    outcome: &Outcome,
+) {
+    if !outcome.green {
+        problems.push(format!(
+            "{name} is red on {}{label}",
+            short(&outcome.origin)
+        ));
+    } else if outcome.origin == head {
+        if outcome.tree != tree {
+            problems.push(format!(
+                "{name}{label} ran on the tree {}, not {head}'s",
+                outcome.tree
+            ));
+        }
+    } else {
+        match earlier.holds(head, checked_key, outcome) {
+            Ok(()) => {
+                origins.insert(outcome.origin.clone());
+            }
+            Err(why) => problems.push(format!(
+                "{name}{label} reuses the run on {}: {why}",
+                outcome.origin
+            )),
+        }
+    }
 }
 
 /// The earlier runs' records, each read and signature-verified once.
@@ -281,12 +348,10 @@ pub(super) fn evaluate_ratchet(
     junit_paths: &[PathBuf],
     observe_t2: bool,
     exit_status: i32,
+    non_test_failure: bool,
 ) -> Result<ExitCode> {
     let known = known_failures::read(root)?;
-    let mut xml_files = Vec::new();
-    for path in junit_paths {
-        collect_xml_files(path, &mut xml_files)?;
-    }
+    let xml_files = super::collect_xml_files(junit_paths)?;
     let mut outcomes = Vec::new();
     for file in &xml_files {
         let text = std::fs::read_to_string(file)
@@ -313,7 +378,7 @@ pub(super) fn evaluate_ratchet(
     let verdict = evaluate_no_new_red(&outcomes, &known);
     for entry in &verdict.newly_passing {
         output::line(&format!(
-            "note[ratchet-cleanup] {} {}: listed in {} ({:?}) but now passes — remove it from the ratchet",
+            "note[ratchet-cleanup] {} {}: listed in {} ({}) but now passes — remove it from the ratchet",
             entry.runner,
             entry.id,
             known_failures::MANIFEST,
@@ -322,7 +387,7 @@ pub(super) fn evaluate_ratchet(
     }
     for entry in &verdict.known_failures_hit {
         output::line(&format!(
-            "note[known-failure] {} {}: accounted for in {} ({:?}); non-blocking under no-new-red T2 mode",
+            "note[known-failure] {} {}: accounted for in {} ({}); non-blocking under no-new-red T2 mode",
             entry.runner,
             entry.id,
             known_failures::MANIFEST,
@@ -341,18 +406,18 @@ pub(super) fn evaluate_ratchet(
             ));
         }
     }
-    let unaccounted_exit = exit_status != 0
-        && verdict.known_failures_hit.is_empty()
-        && verdict.new_failures.is_empty();
+    let unaccounted_exit = non_test_failure
+        || (exit_status != 0
+            && verdict.known_failures_hit.is_empty()
+            && verdict.new_failures.is_empty());
     if unaccounted_exit {
         if observe_t2 {
             output::line(&format!(
-                "note[observe-t2] step exited {exit_status} with no JUnit failure matching {}; non-blocking during --observe-t2 ramp",
-                known_failures::MANIFEST
+                "note[observe-t2] step exited {exit_status} with unaccounted non-JUnit failure; non-blocking during --observe-t2 ramp"
             ));
         } else {
             output::error(&format!(
-                "error[unaccounted-failure] step exited {exit_status} with no JUnit failure accounted for in {}; blocks T2 merge",
+                "error[unaccounted-failure] step exited {exit_status} with a non-JUnit or crash failure not accounted for in {}; blocks T2 merge",
                 known_failures::MANIFEST
             ));
         }
@@ -362,30 +427,6 @@ pub(super) fn evaluate_ratchet(
     } else {
         Ok(ExitCode::SUCCESS)
     }
-}
-
-fn collect_xml_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    if !path.exists() {
-        return Ok(());
-    }
-    if path.is_file() {
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
-        {
-            out.push(path.to_path_buf());
-        }
-        return Ok(());
-    }
-    if path.is_dir() {
-        for entry in std::fs::read_dir(path)
-            .with_context(|| format!("reading directory {}", path.display()))?
-        {
-            let entry = entry?;
-            collect_xml_files(&entry.path(), out)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

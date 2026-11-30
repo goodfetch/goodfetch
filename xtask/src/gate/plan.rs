@@ -103,13 +103,14 @@ const NARROWED: [Narrowed; 45] = [
             Step::Counts,
             Step::Linux,
             Step::Visual,
+            Step::Windows,
         ],
     ),
     read_by("ci/msrv.sh", &[Step::Msrv]),
     read_by("ci/miri.toml", &[Step::Miri]),
     read_by("ci/loom.toml", &[Step::Loom]),
-    read_by("ci/windows.sh", &[]),
-    read_by("ci/windows", &[Step::CrossCompile]),
+    read_by("ci/windows.sh", &[Step::Windows]),
+    read_by("ci/windows", &[Step::CrossCompile, Step::Windows]),
     read_by("ci/cross-compile.sh", &[Step::CrossCompile]),
     // What only the checks every run on another tree reruns read.
     read_by("ci/gitleaks.toml", &[]),
@@ -214,10 +215,18 @@ impl Touched {
         let named = || paths.iter().filter_map(narrowed);
         Self {
             gate_input: gate_input(paths).map(|path| path.as_str().to_owned()),
-            jobs: [Job::PreMerge, Job::Perf, Job::Visual, Job::Tlc, Job::Kennel]
-                .into_iter()
-                .filter(|job| selection.selects(*job))
-                .collect(),
+            jobs: [
+                Job::PreMerge,
+                Job::Perf,
+                Job::Visual,
+                Job::Tlc,
+                Job::Miri,
+                Job::Loom,
+                Job::Kennel,
+            ]
+            .into_iter()
+            .filter(|job| selection.selects(*job))
+            .collect(),
             steps: named()
                 .flat_map(|entry| entry.steps.iter().copied())
                 .collect(),

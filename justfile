@@ -952,9 +952,13 @@ test suite *packages:
         # A quarantined test that owns an insta snapshot does not run, so its
         # snapshot looks unreferenced: while nextest skips any quarantined
         # test, unreferenced snapshots warn instead of failing (TESTING.md,
-        # Snapshots).
+        # Snapshots). Under `t2` (partial `[profile.t2]` excluding non-hermetic
+        # `tests/it/` modules that own committed snapshots), unreferenced
+        # snapshots are ignored and judged only in full `pre-merge`/`release`.
         unreferenced=reject
-        if [[ ${#skip_nextest[@]} -gt 0 ]]; then
+        if [[ "{{ suite }}" == t2 ]]; then
+          unreferenced=ignore
+        elif [[ ${#skip_nextest[@]} -gt 0 ]]; then
           unreferenced=warn
           echo "insta: unreferenced snapshots warn while the quarantine list skips a nextest test"
         fi
@@ -1070,6 +1074,8 @@ test suite *packages:
             cleanup_doc_env
             trap - EXIT
             if [[ $doc_status -ne 0 ]]; then
+              mkdir -p target
+              echo "doctests:$doc_status" >> target/non-junit-failure.txt
               runner_failed doctests "$doc_status"
             fi
           else
@@ -1077,6 +1083,10 @@ test suite *packages:
           fi
         fi
         if [[ $nextest -ne 0 ]]; then
+          if [[ $nextest -ne 100 ]]; then
+            mkdir -p target
+            echo "nextest-crash:$nextest" >> target/non-junit-failure.txt
+          fi
           if [[ -z "${GOODFETCH_TEST_KEEP_GOING:-}" ]]; then
             echo "nextest failed with status $nextest; Vitest, Playwright and pytest do not run after it" >&2
             exit 100
@@ -1095,7 +1105,7 @@ test suite *packages:
           uv run pytest "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
             || { code=$?; [[ $code -eq 5 ]] || runner_failed pytest "$code"; }
         fi
-        if [[ ${#failed_runners[@]} -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
+        if [[ -f "target/docs-samples/manifest.json" ]] && ! printf '%s\n' "${failed_runners[@]-}" | grep -qxE 'doctests|Vitest'; then
           docs_check_args=()
           if [[ -f "target/docs-site/language-check.json" ]]; then
             docs_check_args+=(--language-check target/docs-site/language-check.json)
@@ -1107,7 +1117,7 @@ test suite *packages:
           done
           if [[ ${#docs_check_args[@]} -gt 0 ]]; then
             cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}" \
-              || runner_failed docs-samples-check $?
+              || { code=$?; mkdir -p target; echo "docs-samples-check:$code" >> target/non-junit-failure.txt; runner_failed docs-samples-check "$code"; }
           fi
         fi
         if [[ ${#failed_runners[@]} -gt 0 ]]; then
@@ -2587,7 +2597,7 @@ _test-tools *arguments:
 # Removes the exercise records and the nextest JUnit file of an earlier
 # Pre-merge, T2 or Release run, which `just features-audit` would read.
 _clear-exercise-records:
-    rm -rf target/test-records target/nextest/ci/junit.xml target/nextest/t2/junit.xml
+    rm -rf target/test-records target/nextest/ci/junit.xml target/nextest/t2/junit.xml target/non-junit-failure.txt
 
 # One suite's tests over the whole workspace with `all`, else over what changed.
 _suite suite all="":

@@ -224,7 +224,7 @@ impl Subject {
             if message["method"] == "crawl_request.handle" {
                 let request = message["id"].clone();
                 self.client
-                    .send(&json!({ "jsonrpc": "2.0", "id": request, "result": { "records": [] } }));
+                    .send(&json!({ "jsonrpc": "2.0", "id": request, "result": {} }));
             }
         }
     }

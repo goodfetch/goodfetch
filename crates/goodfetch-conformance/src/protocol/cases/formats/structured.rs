@@ -7,7 +7,6 @@
 //! link or from text, and one on a page whose tag has a region gets it
 //! (G1).
 
-use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::page::{PAGE_FORMATS, PageFormats, PageId, Phone};
 use goodfetch_protocol::result_document::OracleOutcome;
 use serde_json::json;
@@ -15,7 +14,6 @@ use serde_json::json;
 use super::super::{Checks, Site, finish_run, new_page, start_run};
 use super::{formats, goto, origin_of, task_pages};
 use crate::protocol::connection::{Connection, Gone};
-use crate::proving_ground::Submission;
 
 /// The task whose pages and oracle judge the metadata and contacts.
 const TASK: &str = "extraction/10";
@@ -101,13 +99,7 @@ fn metadata_and_contacts_match_the_oracle(
                 "contacts": read.contacts,
             }));
         }
-        let task =
-            TaskId::try_from(TASK.to_owned()).expect("invariant: the structured task's ID is one");
-        let answer = site.proving_ground.judge(&Submission {
-            task: &task,
-            status: "success",
-            records: &records,
-        });
+        let answer = site.judge(TASK, "success", &records);
         checks.check(
             format!(
                 "the oracle verifies the metadata and contacts of every page ({:?})",

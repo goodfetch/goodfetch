@@ -2602,7 +2602,7 @@ impl Pages {
             judging,
             response,
             recovery::DetectionPlan {
-                markers: &block_plan.markers,
+                markers: block_plan.markers,
                 check_consent: ConsentHandling::of(&page.run.identity) != ConsentHandling::Off,
                 read_encoding,
             },
@@ -2729,7 +2729,7 @@ impl Pages {
             &judging,
             &response,
             recovery::DetectionPlan {
-                markers: &block_plan.markers,
+                markers: block_plan.markers,
                 check_consent: false,
                 read_encoding: false,
             },

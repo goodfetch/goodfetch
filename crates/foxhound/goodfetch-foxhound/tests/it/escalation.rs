@@ -133,7 +133,7 @@ fn a_challenge_met_over_http_moves_its_request_to_the_browser_and_its_domain_sta
         &crawl_settings(&proving_ground, "auto"),
         &mut |_, handle| {
             handled_by.push(seen(handle));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, "moved");
@@ -201,7 +201,7 @@ fn a_challenge_under_a_forced_http_tier_ends_its_request_blocked_and_never_moves
         &crawl_settings(&proving_ground, "http"),
         &mut |_, handle| {
             handled_by.push(seen(handle));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, "forced");
@@ -270,7 +270,7 @@ fn with_block_classification_off_a_challenge_page_is_handled_as_it_is() {
         ),
         &mut |_, handle| {
             handled_by.push(seen(handle));
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, "unclassified");
@@ -327,7 +327,7 @@ fn a_challenge_the_programs_code_names_moves_its_request_to_the_browser_as_a_det
                     "code": "blocked", "retryable": false, "cause": "challenge",
                 } } })
             } else {
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             }
         },
     );
@@ -398,7 +398,7 @@ fn a_challenge_a_handlers_goto_meets_over_http_moves_its_request_to_the_browser(
                     &json!({ "page_id": handle["page_id"], "url": challenge }),
                 );
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let ended = ended(&mut engine, "navigated");
@@ -571,7 +571,8 @@ fn under_transport_a_call_only_the_browser_serves_runs_again_in_a_browser_sessio
                     return json!({ "error": reply["error"] });
                 }
             }
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "path": path } }] } })
+            inside.push(handle, "pages", json!({ "path": path }));
+            json!({ "result": {} })
         },
     );
     let outcomes = engine.call(
@@ -670,7 +671,7 @@ fn under_transport_a_challenge_moves_its_request_to_a_browser_session(#[case] pl
                     "code": "blocked", "retryable": false, "cause": "challenge",
                 } } })
             } else {
-                json!({ "result": { "records": [] } })
+                json!({ "result": {} })
             }
         },
     );
@@ -772,7 +773,8 @@ fn a_discarded_escalated_http_run_teaches_the_frontier_nothing() {
                     return json!({ "error": reply["error"] });
                 }
             }
-            json!({ "result": { "records": [{ "dataset": "pages", "data": { "path": path } }] } })
+            inside.push(handle, "pages", json!({ "path": path }));
+            json!({ "result": {} })
         },
     );
     let run = json!({ "run_id": "escalated-teaches-nothing" });

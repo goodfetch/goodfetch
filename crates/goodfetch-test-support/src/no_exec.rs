@@ -119,8 +119,8 @@ impl Launch {
             strings.push(c_string(arg.as_bytes())?);
         }
         let arg_count = strings.len();
-        for (name, value) in env.env() {
-            strings.push(c_string(format!("{name}={value}").as_bytes())?);
+        for assignment in env.env_assignments() {
+            strings.push(c_string(assignment.as_bytes())?);
         }
         let pointers = |range: &[CString]| {
             let mut pointers: Vec<*const c_char> = range.iter().map(|text| text.as_ptr()).collect();

@@ -235,6 +235,23 @@ impl Inside<'_> {
         reply
     }
 
+    /// Pushes one Record into `dataset` from the attempt `handle` gave,
+    /// asserting that `crawl_request.push` succeeded.
+    pub(crate) fn push(&mut self, handle: &Value, dataset: &str, data: Value) {
+        let records = Value::Array(vec![data]);
+        let reply = self.call(
+            "crawl_request.push",
+            &json!({
+                "run_id": handle["run_id"],
+                "crawl_request_id": handle["crawl_request"]["id"],
+                "lease_epoch": handle["lease_epoch"],
+                "dataset": dataset,
+                "records": records,
+            }),
+        );
+        assert!(reply.get("result").is_some(), "push failed: {reply}");
+    }
+
     /// `ctx.enqueue(url, label)` from the attempt `handle` gave, on the
     /// page `page_id` when given; answers its `Enqueued` or its error.
     pub(crate) fn enqueue(
@@ -312,7 +329,7 @@ fn each_seed_is_answered_as_an_enqueue_is_and_run_seeds_lists_the_answers() {
             enqueued.push(inside.enqueue(handle, seed["url"].as_str().unwrap(), "shelf", None));
         }
         assert_eq!(page.status, 200);
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     });
     let answers = engine.call(
         "seeds",
@@ -379,7 +396,7 @@ fn a_crawl_whose_every_seed_is_refused_finishes_at_once_and_says_why() {
     let mut handled = 0;
     let report = crawl(&mut engine, "nothing", &seeds, &mut |_, _| {
         handled += 1;
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     });
     let answers = engine.call(
         "seeds",
@@ -440,13 +457,14 @@ fn an_enqueue_resolves_against_its_documents_base_href_and_the_url_it_was_redire
             );
             if handle["crawl_request"]["label"] == "book" {
                 let id = attributes(&page.body, "data-id");
-                return json!({ "result": { "records": [{ "dataset": "books", "data": { "id": id, "status": page.status } }] } });
+                inside.push(handle, "books", json!({ "id": id, "status": page.status }));
+                return json!({ "result": {} });
             }
             for href in attributes(&page.body, "a href") {
                 let answer = inside.enqueue(handle, &href, "book", Some(&handle["page_id"]));
                 enqueued.push(answer["url"].as_str().unwrap().to_owned());
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let observations = proving_ground.observations().unwrap();
@@ -493,7 +511,7 @@ fn an_enqueue_from_an_attempt_that_ended_fails_with_attempt_ended() {
         stale["lease_epoch"] = json!(handle["lease_epoch"].as_u64().unwrap() + 1);
         answers.push(inside.enqueue(&stale, &site.page("/b"), "page", None));
         handles.push(handle.clone());
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     });
     let after = engine.call(
         "late",
@@ -541,7 +559,7 @@ fn tracking_parameters_order_sessions_and_fragments_never_split_a_page_fetched_a
     let mut enqueued = Vec::new();
     let report = crawl(&mut engine, "keys", &seeds, &mut |inside, handle| {
         enqueued.push(inside.enqueue(handle, &linked, "guide", None));
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     });
     let answers = engine.call(
         "seeds",
@@ -612,7 +630,7 @@ fn a_post_with_two_bodies_is_two_requests_and_a_declared_key_replaces_the_identi
     crawl(&mut engine, "bodies", &seeds, &mut |_, handle| {
         let request = &handle["crawl_request"];
         handled.push(json!([request["url"], request["method"], request["body"]]));
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     });
     let answers = engine.call(
         "seeds",
@@ -686,7 +704,7 @@ fn priority_and_forefront_order_a_domains_requests_and_never_the_domains_turns()
             }
         }
         handled.push(url);
-        json!({ "result": { "records": [] } })
+        json!({ "result": {} })
     });
     assert!(engine.finished());
 

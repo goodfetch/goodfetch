@@ -358,7 +358,7 @@ fn dataset_erase_is_refused_to_every_surface_but_a_persons() {
         &mut |_| None,
     );
 
-    let mut answer = |_: &Value| Some(json!({ "result": { "records": [] } }));
+    let mut answer = |_: &Value| Some(json!({ "result": {} }));
     let started = person.call(
         "live",
         "crawl.start",

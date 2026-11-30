@@ -108,9 +108,15 @@ pub(crate) fn keys(env: &TestEnv, run_id: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The handler's answer that commits one Record naming its page.
-pub(crate) fn record_the_page(handle: &Value) -> Value {
-    json!({ "result": { "records": [{ "dataset": "pages", "data": { "page": handle["crawl_request"]["url"] } }] } })
+/// Pushes one Record naming the attempt's page via `crawl_request.push` and
+/// returns the empty handler answer.
+pub(crate) fn record_the_page(inside: &mut crate::frontier::Inside<'_>, handle: &Value) -> Value {
+    inside.push(
+        handle,
+        "pages",
+        json!({ "page": handle["crawl_request"]["url"] }),
+    );
+    json!({ "result": {} })
 }
 
 /// A crawl conformance case (ADR 0093): the first attempt of the seed
@@ -137,13 +143,13 @@ fn a_failed_attempts_enqueues_seeds_and_keys_are_discarded_and_its_retry_commits
         &mut |inside, handle| {
             handled.push(handle["crawl_request"]["url"].clone());
             if handle["crawl_request"]["url"] != seed {
-                return record_the_page(handle);
+                return record_the_page(inside, handle);
             }
             staged.push(stage(&site, inside, handle));
             if handle["attempt"] == 1 {
                 json!({ "error": { "code": -32003, "message": "try again", "data": { "code": "retry_requested", "retryable": true } } })
             } else {
-                record_the_page(handle)
+                record_the_page(inside, handle)
             }
         },
     );
@@ -237,7 +243,7 @@ fn a_failed_attempts_bytes_inline_or_kept_are_discarded_and_its_retry_commits_it
             if handle["attempt"] == 1 {
                 json!({ "error": { "code": -32003, "message": "try again", "data": { "code": "retry_requested", "retryable": true } } })
             } else {
-                record_the_page(handle)
+                record_the_page(inside, handle)
             }
         },
     );
@@ -329,7 +335,7 @@ fn an_escalated_attempts_first_run_leaves_none_of_what_it_staged() {
         ),
         &mut |inside, handle| {
             if handle["crawl_request"]["label"] != "page" {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             }
             let tier = handle["tier"].as_str().unwrap().to_owned();
             let enqueued = inside.enqueue(handle, &format!("/feed?from={tier}"), "child", None);
@@ -343,7 +349,7 @@ fn an_escalated_attempts_first_run_leaves_none_of_what_it_staged() {
             );
             match waited.get("error") {
                 Some(error) => json!({ "error": error }),
-                None => json!({ "result": { "records": [] } }),
+                None => json!({ "result": {} }),
             }
         },
     );
@@ -487,7 +493,7 @@ fn staging_inside_a_declared_effects_body_is_refused_and_commits_after_effect_cl
         &mut |inside, handle| {
             handled.push(handle["crawl_request"]["url"].clone());
             if handle["crawl_request"]["url"] != seed {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             }
             let entry = open_effect(inside, handle, "order");
             inside_refusals = stage_four(&site, inside, handle, "inside")
@@ -505,7 +511,7 @@ fn staging_inside_a_declared_effects_body_is_refused_and_commits_after_effect_cl
                 .iter()
                 .map(answer_of)
                 .collect();
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -575,7 +581,7 @@ fn nested_effect_keeps_staging_refused_until_outer_effect_closes() {
         &json!({}),
         &mut |inside, handle| {
             if handle["crawl_request"]["url"] != seed {
-                return json!({ "result": { "records": [] } });
+                return json!({ "result": {} });
             }
             let run_id = &handle["run_id"];
             let attempt = attempt_of(handle);
@@ -617,7 +623,7 @@ fn nested_effect_keeps_staging_refused_until_outer_effect_closes() {
             let outer_closed = close_effect(inside, handle, &outer, &json!({ "ended": "threw" }));
             outer_judged = outer_closed["judged"].clone();
             after_enqueue = inside.enqueue(handle, &site.page("/after-nested"), "page", None);
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());

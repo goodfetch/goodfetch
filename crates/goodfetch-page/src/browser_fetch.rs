@@ -571,6 +571,9 @@ struct Load<'a> {
     recording_request: Option<CacheRequest>,
     /// Raw response header list of `answered`, for `mode: "record"` capture.
     recording_headers: Vec<(String, String)>,
+    /// Monotonic send instant of the active hop for `NavigationGate::answered`
+    /// (#1621).
+    sent_at: Option<tokio::time::Instant>,
 }
 
 impl<'a> Load<'a> {
@@ -601,6 +604,7 @@ impl<'a> Load<'a> {
             permit: None,
             recording_request: None,
             recording_headers: Vec::new(),
+            sent_at: None,
         }
     }
 
@@ -809,6 +813,12 @@ impl<'a> Load<'a> {
                     return Some(Err(refused));
                 }
                 self.capture_outgoing_request(&paused, &navigation, &command);
+                self.sent_at = self
+                    .driver
+                    .value()
+                    .gate()
+                    .and_then(|_| self.driver.clock())
+                    .map(|clock| clock.now());
                 went(self.page.continue_request(command).await);
                 // The gate that admitted it hears it leave (ADR 0086).
                 self.driver.sent(&navigation.url).await;
@@ -1106,11 +1116,17 @@ impl<'a> Load<'a> {
         paused: PausedRequest,
     ) -> Option<Result<FollowOutcome, CallError>> {
         if !paused.responded() {
+            self.sent_at = None;
             // The browser reports how it failed as the load fails.
             self.continue_as_it_came(paused.id()).await;
             return None;
         }
         let response = self.response_of(&paused);
+        if let (Some(sent), Some(clock)) = (self.sent_at.take(), self.driver.clock()) {
+            self.driver
+                .answered(&response.url, clock.now().duration_since(sent))
+                .await;
+        }
         let raw_headers = paused.response_header_list();
         let redirect = redirects(response.status) && response.headers.contains_key("location");
         if redirect {
@@ -1348,6 +1364,12 @@ impl<'a> Load<'a> {
         // The load's hop leaves only now, with the credentials: its gate
         // hears that send too (ADR 0086).
         if challenged.credentials_given {
+            self.sent_at = self
+                .driver
+                .value()
+                .gate()
+                .and_then(|_| self.driver.clock())
+                .map(|clock| clock.now());
             self.driver.sent(challenge.url()).await;
         }
         challenged.refused

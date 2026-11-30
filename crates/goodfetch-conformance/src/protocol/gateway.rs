@@ -13,8 +13,6 @@
 //! evidence, a token redacted, and the writer turns the log into one
 //! `conformance` document for the target.
 
-use std::fmt;
-
 use goodfetch_protocol::case_log::CaseLogEntry;
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product, ProtocolVersion};
 use goodfetch_protocol::connection::{
@@ -26,14 +24,12 @@ use goodfetch_protocol::result_document::{
 };
 use goodfetch_protocol::run::{RUN_CONFLICT, RUN_START, RUN_USAGE};
 use goodfetch_protocol::settings::SETTING_LOCKED;
-use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use url::{Host, Url};
 
 use super::connection::{Connection, Gone, code_of};
 use super::foxhound::{CRAWL_MAX_REQUESTS, CRAWL_START, RUN_SEEDS};
-use super::target::{StartError, Started};
+use super::target::{GatewayTarget, StartError, Started};
 use super::{ProtocolSuiteError, SuiteError, hello_as};
 use crate::case_list::{CaseList, DeclaredCase};
 use crate::host::{RUNTIME, platform};
@@ -123,111 +119,6 @@ impl GatewaySuite {
     /// Its declared case list.
     pub fn case_list(&self) -> &CaseList {
         &self.cases
-    }
-}
-
-/// A gateway, reached by address.
-#[derive(Clone, Debug)]
-pub struct GatewayTarget {
-    /// Its name in the result document, such as `goodfetch-stub-gateway`.
-    pub name: String,
-    /// Where it is.
-    pub address: GatewayAddress,
-    /// The token a program presents in its `hello`, which only that
-    /// `hello` carries and its `Debug` never shows.
-    pub token: SecretString,
-    /// The certificates (DER) its TLS may chain to besides Mozilla's roots,
-    /// such as a staging gateway's private authority; none for most.
-    pub trusted_certificates: Vec<Vec<u8>>,
-}
-
-/// A gateway's address: its `http` or `https` origin, such as
-/// `https://gateway.example` or `http://127.0.0.1:4100`, under whose path
-/// its WebSocket sits at `protocol`, `ws` or `wss` as the scheme says.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GatewayAddress(Url);
-
-/// Text that is no gateway's address.
-#[derive(Debug, thiserror::Error)]
-#[error("`{text}` is no gateway's address: {reason}")]
-pub struct GatewayAddressError {
-    text: String,
-    reason: String,
-}
-
-impl GatewayAddress {
-    /// Reads `text`, an `http` or `https` URL with a host, and no
-    /// credentials, query or fragment.
-    ///
-    /// # Errors
-    ///
-    /// When `text` is no such URL.
-    pub fn parse(text: &str) -> Result<Self, GatewayAddressError> {
-        let refused = |reason: &str| GatewayAddressError {
-            text: text.to_owned(),
-            reason: reason.to_owned(),
-        };
-        let mut url = Url::parse(text).map_err(|error| refused(&error.to_string()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(refused("its scheme is neither `http` nor `https`"));
-        }
-        if url.host().is_none() {
-            return Err(refused("it names no host"));
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(refused("it carries credentials: the token goes in `hello`"));
-        }
-        if url.query().is_some() || url.fragment().is_some() {
-            return Err(refused("it carries a query or a fragment"));
-        }
-        if !url.path().ends_with('/') {
-            let path = format!("{}/", url.path());
-            url.set_path(&path);
-        }
-        Ok(Self(url))
-    }
-
-    /// Whether the gateway speaks TLS.
-    pub(crate) fn is_tls(&self) -> bool {
-        self.0.scheme() == "https"
-    }
-
-    /// Its host, as a name or an address to connect to.
-    pub(crate) fn host(&self) -> String {
-        match self
-            .0
-            .host()
-            .expect("invariant: a read gateway address names a host")
-        {
-            Host::Domain(name) => name.to_owned(),
-            Host::Ipv4(address) => address.to_string(),
-            Host::Ipv6(address) => address.to_string(),
-        }
-    }
-
-    /// Its port, the scheme's own when it names none.
-    pub(crate) fn port(&self) -> u16 {
-        self.0
-            .port_or_known_default()
-            .expect("invariant: `http` and `https` have known ports")
-    }
-
-    /// The URL of its WebSocket.
-    pub(crate) fn websocket(&self) -> Url {
-        let mut websocket = self
-            .0
-            .join("protocol")
-            .expect("invariant: `protocol` joins any gateway address");
-        websocket
-            .set_scheme(if self.is_tls() { "wss" } else { "ws" })
-            .expect("invariant: `ws` and `wss` replace `http` and `https`");
-        websocket
-    }
-}
-
-impl fmt::Display for GatewayAddress {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.0.as_str())
     }
 }
 
@@ -384,7 +275,7 @@ impl<'a> CaseRun<'a> {
         };
         let (mut connection, hello) =
             open(self.target, product, surface).map_err(|error| Gone::Failed(error.to_string()))?;
-        self.messages.extend(connection.take_exchanged());
+        connection.flush_into(&mut self.checks, &mut self.messages);
         let refused = match hello {
             Ok(_) => {
                 self.connections.push(connection);
@@ -425,7 +316,7 @@ impl<'a> CaseRun<'a> {
         let answer = connection
             .request(HELLO, &params)
             .and_then(|id| connection.first_answer(id));
-        self.messages.extend(connection.take_exchanged());
+        connection.flush_into(&mut self.checks, &mut self.messages);
         connection.close();
         Ok(answer?.message)
     }
@@ -435,7 +326,7 @@ impl<'a> CaseRun<'a> {
         let connection = &mut self.connections[client.0];
         let id = connection.request(method, params)?;
         let answer = connection.first_answer(id);
-        self.messages.extend(connection.take_exchanged());
+        connection.flush_into(&mut self.checks, &mut self.messages);
         Ok(answer?.message)
     }
 
@@ -483,7 +374,7 @@ impl<'a> CaseRun<'a> {
 
     fn finish(mut self) -> (Vec<CaseCheck>, Vec<Value>) {
         for mut connection in self.connections.drain(..) {
-            self.messages.extend(connection.take_exchanged());
+            connection.flush_into(&mut self.checks, &mut self.messages);
             connection.close();
         }
         (self.checks, self.messages)

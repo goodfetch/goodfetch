@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use goodfetch_engine::CallError;
 use goodfetch_protocol::connection::ClosedValue;
 use goodfetch_protocol::governor::{GovernorLevel, PressureSource, WorkKind};
 use goodfetch_protocol::page::{PageId, SessionId};
@@ -437,7 +438,8 @@ impl Sessions {
         value: &PageValue,
         reader: Option<Reader>,
         observer: Option<Observer>,
-    ) -> Option<PageId> {
+    ) -> Result<Option<PageId>, CallError> {
+        let page_check = open.checking(value.page_check())?;
         while let Some(spare) = open.spares.take_newest() {
             spare.cancel.cancel();
             spare.page.admission().set_spare(false);
@@ -469,7 +471,7 @@ impl Sessions {
             let owner = spare.page.owner.for_request(&next);
             let renamed = OpenPage {
                 owner: owner.clone(),
-                page_check: open.checking(value.page_check()),
+                page_check: Arc::clone(&page_check),
                 ..spare.page.clone()
             };
             owner.request_part().replace_request(next.clone());
@@ -485,18 +487,18 @@ impl Sessions {
             if !open.pages.hold(next.clone(), renamed) {
                 self.page_owners.close(std::slice::from_ref(&next));
                 Self::close_spare_page(open, spare, Some(SpareCloseReason::SessionRetired), None);
-                return None;
+                return Ok(None);
             }
             if !self.index.kept(&next, (session, open)) {
                 self.page_owners.close(std::slice::from_ref(&next));
                 let _ = self.index.remove_page(&next);
                 Self::close_spare_page(open, spare, Some(SpareCloseReason::SessionRetired), None);
-                return None;
+                return Ok(None);
             }
             spare.page.in_browser.record_request_served();
-            return Some(next);
+            return Ok(Some(next));
         }
-        None
+        Ok(None)
     }
 
     /// Closes a Spare page that was already removed from its Session's

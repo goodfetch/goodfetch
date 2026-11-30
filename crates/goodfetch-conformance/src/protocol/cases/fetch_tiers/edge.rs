@@ -26,8 +26,8 @@ use super::{Checks, Connection, Gone, Site};
 use crate::protocol::cases::consent::walls;
 use crate::protocol::cases::{finish_run, start_run, user_configuration};
 use crate::protocol::foxhound::{
-    CRAWL_REQUEST_ENQUEUE, CRAWL_REQUEST_HANDLE, CRAWL_START, RUN_FAILED_REQUESTS, RUN_OUTCOMES,
-    RUN_RETRY_FAILED,
+    CRAWL_REQUEST_ENQUEUE, CRAWL_REQUEST_HANDLE, CRAWL_REQUEST_PUSH, CRAWL_START,
+    RUN_FAILED_REQUESTS, RUN_OUTCOMES, RUN_RETRY_FAILED,
 };
 use crate::proving_ground::ObservedRequest;
 use goodfetch_protocol::page::{PAGE_FORMATS, RESPONSE_TRUNCATED};
@@ -103,7 +103,7 @@ fn start_urls(
     checks: &mut Checks,
 ) -> Result<Option<Started>, Gone> {
     settings["fetch"] = json!({ "tier": "http" });
-    let settings = site.mapped(&settings, connection.acts_for_model());
+    let settings = site.mapped(&settings, connection);
     let seeds: Vec<Value> = urls
         .iter()
         .map(|url| json!({ "url": url, "label": "page" }))
@@ -277,7 +277,7 @@ pub(super) fn cut_body_http2(
     let major = home.and_then(|home| walls::major_of(home, first));
     let authority = checks.needs(
         "the Proving ground serves its certificate authority",
-        site.proving_ground.certificate_authority(),
+        site.certificate_authority(),
     );
     let (Some(major), Some(authority)) = (major, authority) else {
         checks.check(
@@ -361,7 +361,7 @@ pub(super) fn close_delimited(
         "its page holds the whole body, to its last line",
         markdown.contains("Line 40 of the fetch edge page at /close-delimited."),
     );
-    connection.reply(&handle["id"], &json!({ "records": [] }))?;
+    connection.reply(&handle["id"], &json!({}))?;
     let finish = connection.request(RUN_FINISH.name, &json!({ "run_id": run_id }))?;
     let finished = connection.answer(finish)?.message;
     checks.check(
@@ -416,7 +416,7 @@ pub(super) fn resent(
         "the handler enqueues the page the site closes its reused connection for",
         enqueued.message.get("result").is_some(),
     );
-    connection.reply(&first["id"], &json!({ "records": [] }))?;
+    connection.reply(&first["id"], &json!({}))?;
     let second = match enqueued
         .others
         .into_iter()
@@ -431,7 +431,7 @@ pub(super) fn resent(
             && second["params"]["crawl_request"]["url"] == json!(reused_url)
             && second["params"]["attempt"] == json!(1),
     );
-    connection.reply(&second["id"], &json!({ "records": [] }))?;
+    connection.reply(&second["id"], &json!({}))?;
     let finish = connection.request(RUN_FINISH.name, &json!({ "run_id": run_id }))?;
     let finished = connection.answer(finish)?.message;
     checks.check(
@@ -520,7 +520,7 @@ pub(super) fn held_past_the_bound(
     wait_until_back(&failed);
     let mut settings = settings;
     settings["fetch"] = json!({ "tier": "http" });
-    let settings = site.mapped(&settings, connection.acts_for_model());
+    let settings = site.mapped(&settings, connection);
     let retry = connection.request(
         RUN_RETRY_FAILED,
         &json!({ "run_id": run_id, "settings": settings }),
@@ -658,10 +658,21 @@ fn served(
                     "the site is failing for now",
                 )?;
             }
-            _ => connection.reply(
-                &message["id"],
-                &json!({ "records": [{ "dataset": "pages", "data": { "url": request["url"] } }] }),
-            )?,
+            _ => {
+                let push_id = connection.request(
+                    CRAWL_REQUEST_PUSH,
+                    &json!({
+                        "run_id": params["run_id"],
+                        "crawl_request_id": request["id"],
+                        "lease_epoch": params["lease_epoch"],
+                        "dataset": "pages",
+                        "records": [{ "url": request["url"] }],
+                    }),
+                )?;
+                let pushed = connection.answer(push_id)?;
+                queued.extend(pushed.others);
+                connection.reply(&message["id"], &json!({}))?;
+            }
         }
     }
 }

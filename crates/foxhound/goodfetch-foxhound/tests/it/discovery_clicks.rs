@@ -204,7 +204,7 @@ fn pitfall_u14_crawls_script_only_links_whole_escalating_from_http_under_auto() 
             } else {
                 push_room(inside, handle);
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
 
@@ -305,7 +305,7 @@ fn discovery_clicks_abort_unsafe_post_and_report_guard_refusal_without_navigatin
                 click_answer = answer["result"].clone();
                 received_during_clicks = site.snapshot();
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(attached.finished());
@@ -394,7 +394,7 @@ fn forced_http_tier_refuses_discovery_clicks_with_browser_required() {
         &mut |inside: &mut Inside<'_>, handle: &Value| {
             let answer = click_call(inside, handle, "button", "room");
             error_code = answer["error"]["data"]["code"].clone();
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(attached.finished());
@@ -520,7 +520,7 @@ fn browser_links_enqueue_links_and_discovery_clicks_honor_composed_locator_steps
             if handle["crawl_request"]["label"].as_str() == Some("home") {
                 answers = Some(call_composed_link_ops(inside, handle));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(attached.finished());

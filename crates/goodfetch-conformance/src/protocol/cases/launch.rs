@@ -88,8 +88,7 @@ pub(super) fn reports_once(
         REPORT_WAIT,
         POLL,
         || {
-            site.proving_ground
-                .observations()
+            site.try_observations()
                 .map(|observations| reports(&observations, path))
         },
         |seen| done(seen),
@@ -161,8 +160,7 @@ fn headless_identity(
     });
     finish_run(connection, run_id)?;
     let read = reported.and_then(|reported| {
-        site.proving_ground
-            .received_requests()
+        site.try_received_requests()
             .map(|requests| (reported, requests))
     });
     let Some((reported, requests)) =
@@ -242,16 +240,17 @@ fn background_timer(
     checks: &mut Checks,
 ) -> Result<(), Gone> {
     let run_id = "conformance-background-timer";
+    let timer_url = site.access_url("/timer");
     checks.check(
         "the Proving ground serves the access family",
-        site.access_origin.is_some(),
+        timer_url.is_some(),
     );
-    let (Some(origin), Some(front_url)) = (site.access_origin.clone(), site.page_url.clone())
+    let (Some(timer_url), Some(front_url)) = (timer_url, site.catalog_url().map(ToOwned::to_owned))
     else {
         return Ok(());
     };
     start_run(connection, site, run_id, &json!({}), checks)?;
-    let behind = open_at(connection, run_id, &format!("{origin}/timer"), checks)?;
+    let behind = open_at(connection, run_id, &timer_url, checks)?;
     let front = open_at(connection, run_id, &front_url, checks)?;
     checks.check(
         "the timer page and a page in front of it load",

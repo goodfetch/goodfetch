@@ -38,14 +38,12 @@ fn records_match(cheaper: &[Value], browser: &[Value], removed: &[&str]) -> bool
     weigh(
         &StagedRun {
             pushed: &cheaper,
-            answered: &[],
             enqueues: &none,
             ended_at: Some(PAGE),
             encoding: Some("UTF-8"),
         },
         &StagedRun {
             pushed: &browser,
-            answered: &[],
             enqueues: &none,
             ended_at: Some(PAGE),
             encoding: Some("UTF-8"),
@@ -115,7 +113,6 @@ fn enqueues_match_as_sets_of_frontier_identities(
     let (cheaper, browser) = (identities(cheaper), identities(browser));
     let staged = |enqueues| StagedRun {
         pushed: &[],
-        answered: &[],
         enqueues,
         ended_at: Some(PAGE),
         encoding: None,
@@ -150,7 +147,6 @@ fn a_browser_run_on_another_url_or_in_another_encoding_never_matches(
     let none = BTreeSet::new();
     let staged = |ended_at, encoding| StagedRun {
         pushed: &same,
-        answered: &[],
         enqueues: &none,
         ended_at,
         encoding,
@@ -163,31 +159,4 @@ fn a_browser_run_on_another_url_or_in_another_encoding_never_matches(
         ),
         matched
     );
-}
-
-/// Pushed and answered Records combine as one multiset without copying them
-/// into a combined vector (issue 1637).
-#[test]
-fn pushed_and_answered_records_combine_as_one_multiset() {
-    let pushed = records(&[json!({ "n": 1 })]);
-    let answered = records(&[json!({ "n": 2 })]);
-    let combined = records(&[json!({ "n": 2 }), json!({ "n": 1 })]);
-    let none = BTreeSet::new();
-    assert!(weigh(
-        &StagedRun {
-            pushed: &pushed,
-            answered: &answered,
-            enqueues: &none,
-            ended_at: Some(PAGE),
-            encoding: Some("UTF-8"),
-        },
-        &StagedRun {
-            pushed: &[],
-            answered: &combined,
-            enqueues: &none,
-            ended_at: Some(PAGE),
-            encoding: Some("UTF-8"),
-        },
-        &none,
-    ));
 }

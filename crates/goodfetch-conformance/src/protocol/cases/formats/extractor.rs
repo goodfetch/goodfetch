@@ -81,14 +81,6 @@ impl Case {
     }
 }
 
-/// A Run's settings that choose `extractor`, or the default when none.
-pub(in crate::protocol::cases) fn run_settings(extractor: Option<&str>) -> Value {
-    extractor.map_or_else(
-        || json!({}),
-        |name| json!({ "content": { "extractor": name } }),
-    )
-}
-
 /// `content.extractor` set to `name` in a scope's own settings.
 fn choosing(name: &str) -> Value {
     json!({ "content": { "extractor": name } })
@@ -163,7 +155,7 @@ fn chosen_at_each_scope(
         connection,
         site,
         run_id,
-        &run_settings(Some("trafilatura")),
+        &super::run_settings(Some("trafilatura")),
         checks,
     )?;
     let answer = connection.call(RUN_NEW_PAGE.name, &json!({ "run_id": run_id }))?;

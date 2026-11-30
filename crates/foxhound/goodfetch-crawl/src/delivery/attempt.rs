@@ -125,7 +125,7 @@ use goodfetch_protocol::foxhound::provenance::{
 };
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::foxhound::settings::{
-    POLITENESS_DOMAIN_ADAPTIVE_DELAY, POLITENESS_DOMAIN_DELAY,
+    POLITENESS_DOMAIN_ADAPTIVE_DELAY, POLITENESS_DOMAIN_CONCURRENCY, POLITENESS_DOMAIN_DELAY,
 };
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::{NAVIGATION_FAILED, PageId, PageResponse};
@@ -556,6 +556,7 @@ pub(super) async fn run_hand_over(
                 .unwrap_or_default()
         },
         adaptive_delay: !replaying && settings.get(&POLITENESS_DOMAIN_ADAPTIVE_DELAY),
+        domain_concurrency: settings.get(&POLITENESS_DOMAIN_CONCURRENCY),
         pace: goodfetch_frontier::Pace::of(settings),
         site_preferences,
         robots_txt,
@@ -1763,15 +1764,10 @@ impl On<'_> {
             {
                 Some(Weighed::Walled)
             }
-            Answer::Handled(CrawlRequestHandled {
-                records,
-                skipped: None,
-                ..
-            }) => {
+            Answer::Handled(CrawlRequestHandled { skipped: None, .. }) => {
                 let not_compared = self.not_compared();
                 let browser_run = StagedRun {
                     pushed: browser_pushed,
-                    answered: records,
                     enqueues: &browser_enqueues,
                     ended_at: browser.ended_at.as_deref(),
                     encoding: browser.encoding.as_deref(),
@@ -3236,16 +3232,8 @@ fn blocking_differs(
     }
     match (&on.answer, &off.answer) {
         (
-            Answer::Handled(CrawlRequestHandled {
-                records: on_records,
-                skipped: None,
-                ..
-            }),
-            Answer::Handled(CrawlRequestHandled {
-                records: off_records,
-                skipped: None,
-                ..
-            }),
+            Answer::Handled(CrawlRequestHandled { skipped: None, .. }),
+            Answer::Handled(CrawlRequestHandled { skipped: None, .. }),
         ) => {
             let on_enqueues = on_staged
                 .map(crate::staging::SetAside::enqueues)
@@ -3257,14 +3245,12 @@ fn blocking_differs(
             !weighing::weigh(
                 &StagedRun {
                     pushed: on_staged.map_or(&[][..], crate::staging::SetAside::records),
-                    answered: on_records,
                     enqueues: &on_enqueues,
                     ended_at: on.ended_at.as_deref(),
                     encoding: on.encoding.as_deref(),
                 },
                 &StagedRun {
                     pushed: off_staged.map_or(&[][..], crate::staging::SetAside::records),
-                    answered: off_records,
                     enqueues: &off_enqueues,
                     ended_at: off.ended_at.as_deref(),
                     encoding: off.encoding.as_deref(),
@@ -3289,10 +3275,10 @@ fn blocking_differs(
 /// Whether the cheaper run `run`, which staged `staged`, staged what the
 /// browser's run `browser` did: it answered and skipped nothing, never
 /// escalated, and the weighing matched what each staged, the Records it
-/// pushed then those of its answer and the requests it enqueued, before
-/// any Hook (ADR 0103), the URL each ended on and the encoding each read
-/// in (ADRs 0118 and 0119), the fields `not_compared` and the extraction's
-/// removal report name left out of every Record without cloning Records.
+/// pushed and the requests it enqueued, before any Hook (ADR 0103), the
+/// URL each ended on and the encoding each read in (ADRs 0118 and 0119),
+/// the fields `not_compared` and the extraction's removal report name
+/// left out of every Record without cloning Records.
 fn matches_browser(
     run: &HttpRun,
     staged: &SoFar,
@@ -3300,12 +3286,7 @@ fn matches_browser(
     not_compared: &BTreeSet<String>,
 ) -> bool {
     let HttpRun {
-        answer:
-            Answer::Handled(CrawlRequestHandled {
-                records,
-                skipped: None,
-                ..
-            }),
+        answer: Answer::Handled(CrawlRequestHandled { skipped: None, .. }),
         escalated: None,
         removed_fields,
         ..
@@ -3317,7 +3298,6 @@ fn matches_browser(
     weighing::weigh(
         &StagedRun {
             pushed: staged.records.records(),
-            answered: records,
             enqueues: &staged.enqueues,
             ended_at: run.url.as_deref(),
             encoding: run.encoding.as_deref(),
@@ -3613,12 +3593,9 @@ async fn late(run: Arc<CrawlRun>, lease: WorkItemLease, mut sent: Sent<CrawlRequ
         biased;
         () = run.browser.identity.owner().cancelled() => {}
         answer = sent.answer() => {
-            if let Ok(handled) = answer {
-                match lease.commit(&run.browser.state, run.browser.keys.secrets().mask().masks(), handled.records, run.browser.identity.point_in_time()).await {
+            if answer.is_ok() {
+                match lease.commit(&run.browser.state, run.browser.keys.secrets().mask().masks(), run.browser.identity.point_in_time()).await {
                     Err(CommitError::LeaseLost) => record_outcome(&run.browser.identity, LEASE_LOST.name),
-                    Err(CommitError::Refused(refused)) => {
-                        tracing::debug!(code = refused.code(), run_id = %run.browser.identity.id(), "a late answer's Records were refused");
-                    }
                     Err(CommitError::RunState(error)) => {
                         tracing::debug!(%error, run_id = %run.browser.identity.id(), "a late answer was not written");
                     }
@@ -3659,27 +3636,51 @@ pub(super) fn effect(answer: &Answer) -> Effect {
 #[cfg(test)]
 mod blocking_sample_tests {
     use std::collections::BTreeSet;
+    use std::sync::Arc;
 
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_dataset::Datasets;
     use goodfetch_fetch_tier::{BrowserSampleFacts, RemovedFields};
-    use goodfetch_protocol::foxhound::crawl::{CrawlRequestHandled, PushedRecord};
-    use goodfetch_protocol::foxhound::dataset::RecordData;
+    use goodfetch_protocol::foxhound::crawl::CrawlRequestHandled;
+    use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
     use goodfetch_protocol::page::FormatsRequest;
+    use goodfetch_protocol::run::CrawlRequestRef;
     use serde_json::{Map, Value, json};
 
     use super::{Answer, AttemptFailure, BrowserRun, blocking_differs};
+    use crate::staging::{SetAside, Staging};
+    use crate::work_items::AttemptKey;
 
-    fn handled(records: &[Value]) -> Answer {
-        Answer::Handled(CrawlRequestHandled {
-            records: records
-                .iter()
-                .map(|value| PushedRecord {
-                    dataset: "pages".to_owned(),
-                    data: RecordData::of(value).unwrap(),
-                })
-                .collect(),
-            skipped: None,
-            expected_records: None,
-        })
+    fn handled() -> Answer {
+        Answer::Handled(CrawlRequestHandled::default())
+    }
+
+    fn staged(records: &[Value]) -> SetAside {
+        let datasets = Datasets::declare(&[DatasetDeclaration {
+            name: "pages".to_owned(),
+            schema: None,
+            key: Vec::new(),
+        }])
+        .unwrap();
+        let checked = datasets
+            .check_pushed(
+                "pages",
+                records
+                    .iter()
+                    .map(|value| RecordData::of(value).unwrap())
+                    .collect(),
+                &CountedWork::default(),
+            )
+            .unwrap();
+        let staging = Staging::default();
+        let request = Arc::new(CrawlRequestRef {
+            id: "1".to_owned(),
+            url: "http://clean-up.test/needs-script".to_owned(),
+            label: "page".to_owned(),
+        });
+        staging.open(request, 1);
+        staging.push("1", 1, checked).unwrap().unwrap();
+        staging.set_aside(AttemptKey::new("1", 1)).unwrap()
     }
 
     fn run(answer: Answer, removed_fields: RemovedFields) -> BrowserRun {
@@ -3710,30 +3711,27 @@ mod blocking_sample_tests {
     #[test]
     fn differs_when_blocking_off_adds_content_and_ignores_removed_fields() {
         let none = BTreeSet::new();
-        let on = run(
-            handled(&[json!({ "title": "Article", "text": "" })]),
-            RemovedFields::EMPTY,
-        );
-        let off = run(
-            handled(&[json!({ "title": "Article", "text": "Rendered by script" })]),
-            RemovedFields::EMPTY,
-        );
-        assert!(blocking_differs((&on, None), (&off, None), &none, false));
+        let on = run(handled(), RemovedFields::EMPTY);
+        let on_staged = staged(&[json!({ "title": "Article", "text": "" })]);
+        let off = run(handled(), RemovedFields::EMPTY);
+        let off_staged = staged(&[json!({ "title": "Article", "text": "Rendered by script" })]);
+        assert!(blocking_differs(
+            (&on, Some(&on_staged)),
+            (&off, Some(&off_staged)),
+            &none,
+            false
+        ));
 
         // When extraction's removal report lists `text`, a difference confined
         // to `text` is ignored by weighing (issue 1637).
         let text_request: FormatsRequest = serde_json::from_value(json!({ "text": true })).unwrap();
-        let on_removed = run(
-            handled(&[json!({ "title": "Article", "text": "Clean" })]),
-            RemovedFields::of_request(&text_request),
-        );
-        let off_removed = run(
-            handled(&[json!({ "title": "Article", "text": "Clean + ad" })]),
-            RemovedFields::EMPTY,
-        );
+        let on_removed = run(handled(), RemovedFields::of_request(&text_request));
+        let on_removed_staged = staged(&[json!({ "title": "Article", "text": "Clean" })]);
+        let off_removed = run(handled(), RemovedFields::EMPTY);
+        let off_removed_staged = staged(&[json!({ "title": "Article", "text": "Clean + ad" })]);
         assert!(!blocking_differs(
-            (&on_removed, None),
-            (&off_removed, None),
+            (&on_removed, Some(&on_removed_staged)),
+            (&off_removed, Some(&off_removed_staged)),
             &none,
             false
         ));
@@ -3742,19 +3740,17 @@ mod blocking_sample_tests {
     #[test]
     fn wall_domains_ignores_wall_only_difference_while_outside_keeps_blocking_off() {
         let none = BTreeSet::new();
-        let on = run(
-            handled(&[json!({ "title": "Article" })]),
-            RemovedFields::EMPTY,
-        );
+        let on = run(handled(), RemovedFields::EMPTY);
+        let on_staged = staged(&[json!({ "title": "Article" })]);
         let off_wall = run(wall_failure("consent_required"), RemovedFields::EMPTY);
         assert!(!blocking_differs(
-            (&on, None),
+            (&on, Some(&on_staged)),
             (&off_wall, None),
             &none,
             true
         ));
         assert!(blocking_differs(
-            (&on, None),
+            (&on, Some(&on_staged)),
             (&off_wall, None),
             &none,
             false

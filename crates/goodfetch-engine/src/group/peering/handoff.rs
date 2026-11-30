@@ -349,6 +349,7 @@ impl Peering {
                 settings: resume_settings,
                 retry_failed: false,
                 redeclared: false,
+                detached: false,
                 accept_plugin_change: Vec::new(),
                 accepted_by: None,
             })
@@ -590,6 +591,7 @@ impl Peering {
                     settings: resume_settings.clone(),
                     retry_failed: false,
                     redeclared: false,
+                    detached: false,
                     accept_plugin_change: Vec::new(),
                     accepted_by: None,
                 })

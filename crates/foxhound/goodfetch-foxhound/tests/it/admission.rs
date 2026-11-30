@@ -66,9 +66,7 @@ fn in_flight_at_once(
         {
             turns.push(held.iter().map(url_of).collect());
             for request in held.drain(..) {
-                engine.send(
-                    &json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "records": [] } }),
-                );
+                engine.send(&json!({ "jsonrpc": "2.0", "id": request["id"], "result": {} }));
             }
             progress = None;
         }
@@ -255,7 +253,7 @@ fn an_operator_policy_cap_bounds_the_rate_of_a_crawl_that_set_none() {
             break message;
         }
     };
-    engine.send(&json!({ "jsonrpc": "2.0", "id": first["id"], "result": { "records": [] } }));
+    engine.send(&json!({ "jsonrpc": "2.0", "id": first["id"], "result": {} }));
 
     let group = wait_group(&mut engine, "paced", "rate_cap");
     let held = json!([

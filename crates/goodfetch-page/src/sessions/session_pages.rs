@@ -494,6 +494,11 @@ impl Sessions {
                 run,
             )) as Arc<dyn CharsetRefetch>
         });
+        let bodies = taken_in
+            .events
+            .as_ref()
+            .map(PageEvents::bodies)
+            .unwrap_or_default();
         let held = self
             .interception
             .start(
@@ -504,6 +509,7 @@ impl Sessions {
                 settings,
                 PageHooks {
                     refusals,
+                    bodies,
                     on_document: reader,
                     charset_refetch: refetch,
                 },

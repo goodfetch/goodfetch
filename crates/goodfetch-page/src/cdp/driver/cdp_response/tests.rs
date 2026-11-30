@@ -11,7 +11,10 @@ use goodfetch_cdp::generated::fetch::HeaderEntry;
 use goodfetch_engine::net_error::NetError;
 use rstest::rstest;
 
-use super::{cut_after_sent_on, cut_by, cut_though_finished, declared_length, paused_headers};
+use super::{
+    coded, cut_after_sent_on, cut_by, cut_though_finished, declared_length, headers_of_list,
+    paused_headers, short_of_declared,
+};
 
 fn entry(name: &str, value: &str) -> HeaderEntry {
     HeaderEntry {
@@ -118,4 +121,48 @@ fn a_load_finished_whole_is_never_cut(
         from_the_network,
         encoded
     ));
+}
+
+#[rstest]
+#[case::absent(None, false)]
+#[case::empty(Some(""), false)]
+#[case::whitespace(Some(" , "), false)]
+#[case::identity(Some("identity"), false)]
+#[case::identity_mixed_case(Some(" IDENTITY "), false)]
+#[case::repeated_identity(Some("identity\nidentity"), false)]
+#[case::gzip(Some("gzip"), true)]
+#[case::stacked_with_identity(Some("identity, gzip"), true)]
+fn content_encoding_treats_identity_and_empty_as_uncoded(
+    #[case] value: Option<&str>,
+    #[case] expected: bool,
+) {
+    let headers = value
+        .map(|value| BTreeMap::from([("content-encoding".to_owned(), value.to_owned())]))
+        .unwrap_or_default();
+    assert_eq!(coded(&headers), expected);
+}
+
+#[test]
+fn short_of_declared_agrees_across_identity_empty_coding_and_repeated_length() {
+    let identity = headers_of_list(&[
+        ("Content-Encoding".to_owned(), "identity".to_owned()),
+        ("Content-Length".to_owned(), "10".to_owned()),
+    ]);
+    assert!(short_of_declared(Some("GET"), 200, &identity, 5));
+    assert!(!short_of_declared(Some("GET"), 200, &identity, 10));
+    assert!(!short_of_declared(Some("HEAD"), 200, &identity, 0));
+    assert!(!short_of_declared(Some("GET"), 204, &identity, 0));
+
+    let empty_coding = headers_of_list(&[
+        ("Content-Encoding".to_owned(), String::new()),
+        ("Content-Length".to_owned(), "10".to_owned()),
+    ]);
+    assert!(short_of_declared(Some("GET"), 200, &empty_coding, 5));
+
+    let repeated_length = headers_of_list(&[
+        ("Content-Length".to_owned(), "10".to_owned()),
+        ("Content-Length".to_owned(), "10".to_owned()),
+    ]);
+    assert_eq!(declared_length(&repeated_length), None);
+    assert!(!short_of_declared(Some("GET"), 200, &repeated_length, 5));
 }

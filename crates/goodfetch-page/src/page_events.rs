@@ -74,8 +74,10 @@
 //! so each event changes that state in one place, under one lock.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
 
 use crate::sync::{Mutex, MutexGuard};
 
@@ -121,10 +123,12 @@ mod waiters;
 
 pub(crate) use self::document::WaitDeadline;
 use self::document::{Document, InFlight, UrlWaiter};
-use self::latest::Latest;
+use self::latest::{BoundedBytes, Latest};
 use self::requests::Requests;
 use self::waiters::{Armed, answer_armed};
-use crate::cdp::driver::cdp_response::{cut_by, declared_length};
+use crate::cdp::driver::cdp_response::{
+    PastAMessage, cut_by, cut_though_finished, declared_length, short_of_declared,
+};
 use crate::cdp::driver::{PageDriver, browser_id, hop_id};
 use crate::cdp::{
     CdpPage, FollowedEvent, FollowedEvents, LoadingFailed, RequestSent, SocketFrame, TargetSession,
@@ -196,6 +200,87 @@ impl Refusals {
                 }
             }
         }
+    }
+}
+
+/// A response body read at the browser's response stage (after content
+/// coding, before the renderer's charset decoding) and staged for
+/// [`PageEvents`] until its request ends or the page navigates away
+/// (ADRs 0118 and 0119, issue #2919).
+#[derive(Clone)]
+pub(crate) enum StagedBody {
+    /// The whole content-decoded body bytes, verified within the Run's
+    /// response limits.
+    Whole(Bytes),
+    /// The body broke off before its declared length at the response stage:
+    /// `response_truncated`.
+    Cut,
+    /// The body passed the Run's response limits (or one CDP message's
+    /// size), so its bytes were not kept: `response_limit_exceeded`.
+    PastLimit(CallError),
+}
+
+impl StagedBody {
+    /// The byte weight this entry holds in memory.
+    fn byte_weight(&self) -> usize {
+        match self {
+            Self::Whole(bytes) => bytes.len(),
+            Self::Cut | Self::PastLimit(_) => 0,
+        }
+    }
+}
+
+/// The interception's handle into a page's events for response-stage wire
+/// bodies: tells whether a non-document request's response should be paused
+/// at the response stage (because a waiter, observer or listener matches its
+/// URL), and stages a response-stage body under its browser `network_id`.
+#[derive(Clone, Default)]
+pub(crate) struct PageBodies(Weak<Shared>);
+
+impl PageBodies {
+    /// Whether this handle is attached to a live [`PageEvents`].
+    pub(crate) fn is_attached(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Whether any armed waiter, response observer or response/finished
+    /// listener on the page wants the response body of `url`.
+    pub(crate) fn wants_response_body(&self, url: &str) -> bool {
+        let Some(shared) = self.0.upgrade() else {
+            return false;
+        };
+        if shared
+            .observing
+            .as_ref()
+            .is_some_and(|(kept, _)| kept.urls.iter().any(|pattern| pattern.matches(url)))
+        {
+            return true;
+        }
+        let state = lock(&shared.state);
+        state.listeners.contains_key(&PageEventName::Response)
+            || state
+                .listeners
+                .contains_key(&PageEventName::RequestFinished)
+            || state.waiters.iter().any(|waiter| {
+                !waiter.answer.is_closed()
+                    && waiter
+                        .pattern
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.matches(url))
+            })
+            || state
+                .response_waiters
+                .iter()
+                .any(|waiter| waiter.matches_open(url))
+    }
+
+    /// Stages `body` for the request hop identified by `network_id`.
+    pub(crate) fn stage(&self, network_id: String, body: StagedBody) {
+        let Some(shared) = self.0.upgrade() else {
+            return;
+        };
+        let weight = body.byte_weight();
+        lock(&shared.state).staged.keep(network_id, body, weight);
     }
 }
 
@@ -278,6 +363,7 @@ struct Shared {
 struct ObserveJob {
     response: PageResponse,
     received: Option<u64>,
+    staged: Option<StagedBody>,
 }
 
 impl Shared {
@@ -350,6 +436,12 @@ struct State {
     /// The bodies kept for the latest responses `page.request` answered
     /// from the page's Session, whole or cut.
     requested: Latest<Requested, REQUESTED_LIMIT>,
+    /// Wire-byte bodies read at the browser's response stage by interception,
+    /// keyed by the browser's `network_id`, bounded by both entry count and
+    /// the Run's `network.max_body_size` total byte budget, kept until the
+    /// page navigates away, its request is replaced, or the request
+    /// fails/persists/evicts (ADRs 0118 and 0119, issue #2919).
+    staged: BoundedBytes<StagedBody, ENDED_LIMIT>,
     waiters: Vec<Waiter>,
     /// The `page.wait_for_request` waiters.
     request_waiters: Vec<Armed<PageRequest>>,
@@ -385,6 +477,9 @@ struct Tracked {
     answered_at: Option<SystemTime>,
     /// The bytes of its body that arrived, decoded.
     received: u64,
+    /// Whether the response came from the network rather than a cache or
+    /// service worker.
+    from_the_network: bool,
     ended: Option<Ended>,
 }
 
@@ -405,6 +500,7 @@ pub(crate) enum Requested {
 #[derive(Clone)]
 enum Ended {
     Finished,
+    Cut,
     Failed(NetError),
 }
 
@@ -597,6 +693,13 @@ async fn enable_runtime_on_frames(shared: &Shared) {
 }
 
 impl PageEvents {
+    /// Returns a weak handle for the page's interception to check whether a
+    /// request's response body is wanted and to stage wire bytes read at the
+    /// response stage.
+    pub(crate) fn bodies(&self) -> PageBodies {
+        PageBodies(Arc::downgrade(&self.shared))
+    }
+
     /// Starts reading the events of the page whose request's Page ID
     /// `page_id` holds, which `driver` drives for `run`, from now,
     /// publishing on `events`; its waiters wait at most `wait`, and each
@@ -625,6 +728,9 @@ impl PageEvents {
             }
             None => (None, None),
         };
+        let staged_byte_limit =
+            usize::try_from(Limits::of_run(run.identity.settings()).max_body_size)
+                .unwrap_or(usize::MAX);
         let shared = Arc::new(Shared {
             page_id,
             cdp,
@@ -638,6 +744,7 @@ impl PageEvents {
                 State {
                     url: "about:blank".to_owned(),
                     work: run.identity.metrics().counted_work().clone(),
+                    staged: BoundedBytes::new(staged_byte_limit),
                     ..State::default()
                 },
                 state_owner,
@@ -881,6 +988,7 @@ impl PageEvents {
         state.url_waiters.clear();
         state.kept = Latest::default();
         state.requested = Latest::default();
+        state.staged.clear();
         state.runtime_since = None;
         page_id.send_replace(next);
     }
@@ -1021,12 +1129,13 @@ impl PageEvents {
             .get(browser_id(request_id))
             .is_some_and(|tracked| tracked.response.is_some());
         match ended {
+            Ended::Cut => Err(cut(&url, received, expected)),
             Ended::Failed(error) if responded && cut_by(&error) => {
                 Err(cut(&url, received, expected))
             }
             Ended::Failed(_) => Err(unavailable(&url, request_id, form)),
             Ended::Finished => {
-                match read_body(shared, request_id, &url, (received, expected)).await {
+                match read_body(shared, request_id, &url, (received, expected), None).await {
                     Ok(handle) => Ok(handle),
                     Err(Unread::PastLimit(exceeded)) => Err(exceeded),
                     Err(Unread::Gone) => Err(unavailable(&url, request_id, form)),
@@ -1062,16 +1171,18 @@ enum Unread {
 }
 
 /// Reads the body of the finished request `request_id` to `url` from the
-/// browser and stores it in the Run's folder, once the Run's limits allow
-/// it (ticket #644).
+/// staged wire bytes (`preloaded` or `state.staged`) or the browser, and
+/// stores it in the Run's folder, once the Run's limits allow it
+/// (ticket #644).
 async fn read_body(
     shared: &Shared,
     request_id: &str,
     url: &str,
     counted: (u64, Option<u64>),
+    preloaded: Option<StagedBody>,
 ) -> Result<BodyHandle, Unread> {
-    let bytes = judged_body(shared, request_id, url, counted).await?;
-    match shared.run.files.store_body(bytes.into()).await {
+    let bytes = judged_body(shared, request_id, url, counted, preloaded).await?;
+    match shared.run.files.store_body(bytes).await {
         Ok(handle) => Ok(handle),
         Err(error) => {
             tracing::warn!(%error, "a response's body was not stored");
@@ -1080,23 +1191,40 @@ async fn read_body(
     }
 }
 
-/// The body of the finished request `request_id` to `url`, read from the
-/// browser once the Run's limits allow it (ticket #644): `received`
-/// decoded bytes the browser counted, from the `Content-Length` it
-/// declared, if any, are judged before the body is read, and the bytes
-/// read after.
+/// The body of the finished request `request_id` to `url`, from its staged
+/// wire bytes (`preloaded`, captured before a later navigation can evict
+/// `state.staged`, or read from `state.staged`) or from the browser once
+/// the Run's limits allow it (ticket #644): `received` decoded bytes the
+/// browser counted, from the `Content-Length` it declared, if any, are
+/// judged before the body is read, and the bytes read after.
 async fn judged_body(
     shared: &Shared,
     request_id: &str,
     url: &str,
     (received, declared): (u64, Option<u64>),
-) -> Result<Vec<u8>, Unread> {
+    preloaded: Option<StagedBody>,
+) -> Result<Bytes, Unread> {
     let limits = Limits::of_run(shared.run.identity.settings());
     let past = |exceeded: LimitExceeded| Unread::PastLimit(exceeded.error());
     limits
         .judge_decoded(url, received, declared)
         .map_err(past)?;
-    let bytes = body_bytes(shared, request_id).await.ok_or(Unread::Gone)?;
+    let staged = preloaded.or_else(|| {
+        lock(&shared.state)
+            .staged
+            .get(browser_id(request_id))
+            .cloned()
+    });
+    let bytes = match staged {
+        Some(StagedBody::Whole(bytes)) => bytes,
+        Some(StagedBody::PastLimit(error)) => return Err(Unread::PastLimit(error)),
+        Some(StagedBody::Cut) => return Err(Unread::Gone),
+        None => match body_bytes(shared, request_id).await {
+            Ok(Some(bytes)) => Bytes::from(bytes),
+            Ok(None) => return Err(Unread::Gone),
+            Err(PastAMessage) => return Err(Unread::PastLimit(limits.past_the_size(url).error())),
+        },
+    };
     limits
         .judge_decoded(
             url,
@@ -1109,8 +1237,9 @@ async fn judged_body(
 
 /// The body of the finished request's hop `request_id`, after any content
 /// coding, as the browser holds it, read on the session the request's
-/// events came on; none when it no longer does.
-async fn body_bytes(shared: &Shared, request_id: &str) -> Option<Vec<u8>> {
+/// events came on; `Ok(None)` when it no longer does, and
+/// `Err(PastAMessage)` when the browser's answer exceeded one CDP message.
+async fn body_bytes(shared: &Shared, request_id: &str) -> Result<Option<Vec<u8>>, PastAMessage> {
     let browser = browser_id(request_id);
     let session = lock(&shared.state)
         .requests
@@ -1121,8 +1250,13 @@ async fn body_bytes(shared: &Shared, request_id: &str) -> Option<Vec<u8>> {
 
 /// Queues `response` for the page's response observer when it keeps its URL
 /// (ADR 0110): handled sequentially on the page's single observer task with
-/// no task spawned per response (ADR 0140).
-fn observe(shared: &Arc<Shared>, response: &PageResponse, received: Option<u64>) {
+/// no task spawned per response (ADR 0140), carrying any `staged` wire bytes.
+fn observe(
+    shared: &Arc<Shared>,
+    response: &PageResponse,
+    received: Option<u64>,
+    staged: Option<StagedBody>,
+) {
     let Some((kept, sender)) = &shared.observing else {
         return;
     };
@@ -1137,6 +1271,7 @@ fn observe(shared: &Arc<Shared>, response: &PageResponse, received: Option<u64>)
         let _ = tx.send(ObserveJob {
             response: response.clone(),
             received,
+            staged,
         });
     }
 }
@@ -1149,15 +1284,26 @@ async fn run_observer(
     byte_cap: usize,
     mut rx: mpsc::UnboundedReceiver<ObserveJob>,
 ) {
-    while let Some(ObserveJob { response, received }) = rx.recv().await {
+    while let Some(ObserveJob {
+        response,
+        received,
+        staged,
+    }) = rx.recv().await
+    {
         let body = match received {
             Some(received) => {
                 let counted = (received, declared_length(&response.headers));
-                judged_body(&shared, &response.request_id, &response.url, counted)
-                    .await
-                    .ok()
+                judged_body(
+                    &shared,
+                    &response.request_id,
+                    &response.url,
+                    counted,
+                    staged,
+                )
+                .await
+                .ok()
             }
-            None => Some(Vec::new()),
+            None => Some(Bytes::new()),
         };
         let headers: Vec<(String, String)> = response
             .headers
@@ -1169,7 +1315,7 @@ async fn run_observer(
             page_id: &page_id,
             request_id: &response.request_id,
             url: &response.url,
-            body_length: body.as_ref().map_or(0, Vec::len),
+            body_length: body.as_ref().map_or(0, Bytes::len),
             status: response.status,
             status_text: &response.status_text,
             headers: &headers,
@@ -1426,6 +1572,7 @@ fn take_in(shared: &Arc<Shared>, event: FollowedEvent, session: Option<&TargetSe
     let how = failure_of(shared, &failed);
     let mut guard = lock(&shared.state);
     let state = &mut *guard;
+    state.staged.remove(failed.network_id());
     failed_request(shared, state, &failed, how);
     ended(shared, state, failed.network_id());
     document::ended(shared, state, failed.network_id());
@@ -1447,6 +1594,7 @@ fn take_in_locked(
                 return;
             };
             let response = received.response().of(&tracked.request.request_id);
+            tracked.from_the_network = received.response().came_from_the_network();
             tracked.response = Some(response.clone());
             tracked.answered_at = Some(shared.clock.wall());
             let exchange = PageExchange {
@@ -1466,14 +1614,45 @@ fn take_in_locked(
                 tracked.received += length;
             }
         }
-        FollowedEvent::LoadingFinished { network_id } => {
-            if let Some(tracked) = state.requests.get_mut(&network_id) {
+        FollowedEvent::LoadingFinished {
+            network_id,
+            encoded_length,
+        } => {
+            let cut = state.requests.get(&network_id).is_some_and(|tracked| {
+                tracked.response.as_ref().is_some_and(|response| {
+                    cut_though_finished(
+                        Some(&tracked.request.method),
+                        response.status,
+                        tracked.from_the_network,
+                        encoded_length,
+                    ) || match state.staged.get(&network_id) {
+                        Some(StagedBody::Cut) => true,
+                        Some(StagedBody::Whole(bytes)) => short_of_declared(
+                            Some(&tracked.request.method),
+                            response.status,
+                            &response.headers,
+                            bytes.len(),
+                        ),
+                        Some(StagedBody::PastLimit(_)) | None => false,
+                    }
+                })
+            });
+            if cut {
+                state.staged.remove(&network_id);
+                if let Some(tracked) = state.requests.get_mut(&network_id) {
+                    tracked.ended = Some(Ended::Cut);
+                }
+            } else if let Some(tracked) = state.requests.get_mut(&network_id) {
                 tracked.ended = Some(Ended::Finished);
                 let (request, response, received) = (
                     tracked.request.clone(),
                     tracked.response.clone(),
                     tracked.received,
                 );
+                // Snapshot the staged wire bytes while holding `state` so a
+                // main-frame `FrameNavigated` arriving before spawned tasks
+                // run cannot evict them out from under `observe` / waiters.
+                let staged = state.staged.get(&network_id).cloned();
                 emit(
                     state,
                     PageEventName::RequestFinished,
@@ -1481,8 +1660,8 @@ fn take_in_locked(
                     &request,
                 );
                 if let Some(response) = response {
-                    observe(shared, &response, Some(received));
-                    answer_waiters(shared, state, request, response, Some(received));
+                    observe(shared, &response, Some(received), staged.clone());
+                    answer_waiters(shared, state, request, response, Some(received), staged);
                 }
             }
             ended(shared, state, &network_id);
@@ -1494,6 +1673,18 @@ fn take_in_locked(
         | FollowedEvent::Lifecycle { .. }) => {
             // An out-of-process frame's own document is no page's document.
             if session.is_none() {
+                if let FollowedEvent::FrameNavigated(navigated) = &event
+                    && navigated.main
+                {
+                    let loader = navigated.loader.clone();
+                    let requests = &state.requests;
+                    state.staged.retain(|id| {
+                        id == loader
+                            || requests
+                                .get(id)
+                                .is_some_and(|tracked| tracked.ended.is_none())
+                    });
+                }
                 document::take_in(shared, state, event);
             }
         }
@@ -1522,7 +1713,7 @@ fn sent_request(
         chain.clone_from(&exchange.request.redirect_chain);
         chain.push(exchange.request.url.clone());
         from = Some(exchange.request.request_id.clone());
-        observe(shared, &exchange.response, None);
+        observe(shared, &exchange.response, None, None);
         answer_armed(
             &mut state.response_waiters,
             &exchange.request.url,
@@ -1541,7 +1732,7 @@ fn sent_request(
             exchange.request.url.clone(),
         );
         let (request, response) = (exchange.request, exchange.response);
-        answer_waiters(shared, state, request, response, None);
+        answer_waiters(shared, state, request, response, None, None);
     }
     let request = PageRequest {
         page_id: shared.page_id(),
@@ -1572,6 +1763,7 @@ fn sent_request(
             response: None,
             answered_at: None,
             received: 0,
+            from_the_network: false,
             ended: None,
         },
     );
@@ -1731,15 +1923,16 @@ fn take_in_other(shared: &Shared, state: &mut State, event: FollowedEvent) {
 }
 
 /// Answers each waiter whose pattern matches the finished `request`, once
-/// its body is read and kept, from the `received` decoded bytes the browser
-/// counted; at once for a hop a redirect ended (`received` none), whose
-/// response has no body.
+/// its body is read and kept, from `staged` or the `received` decoded bytes
+/// the browser counted; at once for a hop a redirect ended (`received`
+/// none), whose response has no body.
 fn answer_waiters(
     shared: &Arc<Shared>,
     state: &mut State,
     request: PageRequest,
     response: PageResponse,
     received: Option<u64>,
+    staged: Option<StagedBody>,
 ) {
     let paused = state.human_pause_depth > 0;
     let (matched, waiting): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut state.waiters)
@@ -1772,18 +1965,25 @@ fn answer_waiters(
     let identity = shared.run.identity.clone();
     identity.spawn(async move {
         let request_id = request.request_id.clone();
-        let kept = read_body(&shared, &request_id, &request.url, (received, declared)).await;
+        let kept = read_body(
+            &shared,
+            &request_id,
+            &request.url,
+            (received, declared),
+            staged,
+        )
+        .await;
         let gone = matches!(kept, Err(Unread::Gone));
         match kept {
             Ok(handle) => {
-                lock(&shared.state)
-                    .kept
-                    .keep(request_id.clone(), Ok(handle));
+                let mut state = lock(&shared.state);
+                state.kept.keep(request_id.clone(), Ok(handle));
+                state.staged.remove(browser_id(&request_id));
             }
             Err(Unread::PastLimit(exceeded)) => {
-                lock(&shared.state)
-                    .kept
-                    .keep(request_id.clone(), Err(exceeded));
+                let mut state = lock(&shared.state);
+                state.kept.keep(request_id.clone(), Err(exceeded));
+                state.staged.remove(browser_id(&request_id));
             }
             Err(Unread::Gone) => {}
         }

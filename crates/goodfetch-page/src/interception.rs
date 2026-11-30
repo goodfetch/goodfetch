@@ -150,7 +150,7 @@ use crate::cdp::{
 };
 use crate::clean_up_versions::{ListsRun, Versions};
 use crate::page_children::{Child, ChildKind, OnChild};
-use crate::page_events::Refusals;
+use crate::page_events::{PageBodies, Refusals};
 use crate::page_value::{BrowserSampleFacts, OwnFetch, RemovedFields};
 use crate::placeholders::HeaderPlaceholders;
 use crate::url_pattern::UrlPattern;
@@ -598,6 +598,9 @@ pub(super) struct PageState {
     /// document on the charset path (ADR 0118, D13, #1783); present only on
     /// pages carrying a document reader.
     charset_refetch: Option<Arc<dyn CharsetRefetch>>,
+    /// Handle into the page's events for staging response-stage wire bytes
+    /// and checking whether a non-document request's response is wanted.
+    pub(super) bodies: PageBodies,
     /// Active discovery-click capture (issue 1087): when set, main-frame
     /// navigations, popup first requests and unsafe requests (`method` not
     /// `GET`/`HEAD`/`OPTIONS`) are recorded and aborted unsent inline on the
@@ -1125,6 +1128,7 @@ pub(crate) trait CharsetRefetch: Send + Sync {
 /// Per-page document hooks wired into interception when a page opens.
 pub(crate) struct PageHooks {
     pub(crate) refusals: Refusals,
+    pub(crate) bodies: PageBodies,
     pub(crate) on_document: Option<Arc<dyn OnDocument>>,
     pub(crate) charset_refetch: Option<Arc<dyn CharsetRefetch>>,
 }
@@ -1572,6 +1576,7 @@ impl Interception {
     ) -> (Arc<PageState>, Option<Arc<Lookups>>) {
         let PageHooks {
             refusals: _,
+            bodies,
             on_document,
             charset_refetch,
         } = hooks;
@@ -1609,6 +1614,7 @@ impl Interception {
             has_hook_blocks: AtomicBool::new(false),
             on_document,
             charset_refetch,
+            bodies,
             discovery: Mutex::owned(None, owner.clone()),
             caching: session.caching.clone(),
             pending_cache: Mutex::owned(None, owner.clone()),
@@ -1775,6 +1781,7 @@ impl Interception {
                         has_hook_blocks: AtomicBool::new(false),
                         on_document: None,
                         charset_refetch: None,
+                        bodies: PageBodies::default(),
                         discovery: Mutex::owned(None, owner.clone()),
                         caching: session.caching.clone(),
                         pending_cache: Mutex::owned(None, owner.clone()),

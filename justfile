@@ -1172,6 +1172,18 @@ repeat count *selection:
     {{ just_executable() }} _test-tools
     {{ just_executable() }} _repeat "$@"
 
+# Fast diagnostic 5x isolated replay of one failing test across nextest,
+# vitest, playwright, or pytest under locked `retries = 0` (ADR 0064;
+# spec #4186, #4204): reports pass/fail split and exact seeds without ever
+# altering a gate verdict or gate record.
+flake-check runner test_id *args:
+    cargo run --quiet --bin xtask -- flake-check --runner "{{ runner }}" --test "{{ test_id }}" {{ args }}
+
+# Produces (or appends with `--write`) a validated `quarantine.toml` entry
+# linked to an open `flaky-test` issue using captured flake evidence (#4204).
+quarantine-triage runner test_id issue *args:
+    cargo run --quiet --bin xtask -- quarantine triage --runner "{{ runner }}" --id "{{ test_id }}" --issue "{{ issue }}" {{ args }}
+
 # `just repeat` once the test tool manifest is built: the stress run builds
 # it once for all its counts.
 [positional-arguments]

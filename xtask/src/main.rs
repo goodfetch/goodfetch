@@ -41,6 +41,7 @@ mod evict_caches;
 mod existing_code;
 mod features;
 mod fixture_size;
+mod flake_check;
 mod floor_guard;
 mod foxhound_module;
 mod foxhound_side;
@@ -247,6 +248,10 @@ enum Command {
     },
     /// Fails on a dependency against the workspace's enforced directions.
     DependencyDirection,
+    /// Fast 5x isolated replay of a single failing test under locked zero-retry
+    /// (`just flake-check`; spec #4186, #4204): reports pass/fail split and
+    /// exact seeds without modifying any gate verdict or record.
+    FlakeCheck(flake_check::Arguments),
     /// Renders deployment templates from `packaging/deploy/` through the same
     /// function `init --deploy` calls, for docs guides and smoke runs
     /// (spec #583, issue 1262; ADR 0049).
@@ -833,6 +838,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::EvictCaches(arguments) => evict_caches::run(&arguments, environment),
         Command::ExistingCode { command } => existing_code::run(command, environment),
         Command::Features { command } => features::run(command, environment),
+        Command::FlakeCheck(arguments) => flake_check::run(&arguments, environment),
         Command::LoadProofs { command } => load_proofs::run(command, environment),
         Command::Gate { command } => gate::run(command, environment),
         Command::FixtureSize => Ok(check::report(&fixture_size::check(root)?)),

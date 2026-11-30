@@ -291,9 +291,13 @@ struct AblationWorkerArgs {
     #[arg(long)]
     row: String,
     #[arg(long)]
+    page: Option<String>,
+    #[arg(long)]
     proving_ground_addr: SocketAddr,
     #[arg(long, default_value_t = 10)]
     pages: u64,
+    #[arg(long)]
+    browsers_root: Option<PathBuf>,
     #[arg(long)]
     out: Option<PathBuf>,
 }
@@ -345,6 +349,13 @@ fn run_ablation_cli(args: AblationArgs) -> ExitCode {
         (false, true) => ValgrindPolicy::Skip,
         (false, false) => ValgrindPolicy::Auto,
     };
+    let browsers_path = std::env::var_os(BROWSERS_PATH_VARIABLE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let goodfetch_home = std::env::var_os("GOODFETCH_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let user_cache_dir = resolve_default_browser_cache_dir();
     let reproduction_command = std::env::args().collect::<Vec<_>>().join(" ");
     let request = AblationRequest {
         product: args.product,
@@ -363,6 +374,9 @@ fn run_ablation_cli(args: AblationArgs) -> ExitCode {
         proving_ground_addr: args.proving_ground_addr,
         valgrind_bin: args.valgrind_bin,
         valgrind_container_image: args.valgrind_container_image,
+        browsers_path,
+        goodfetch_home,
+        user_cache_dir,
         json_out: args.json,
         reproduction_command,
     };
@@ -389,6 +403,24 @@ fn run_ablation_cli(args: AblationArgs) -> ExitCode {
     }
 }
 
+fn resolve_default_browser_cache_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|root| PathBuf::from(root).join("goodfetch"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("goodfetch"));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join(".cache").join("goodfetch"))
+    }
+}
+
 fn run_ablation_worker_cli(args: &AblationWorkerArgs) -> ExitCode {
     let current_exe = match std::env::current_exe() {
         Ok(exe) => exe,
@@ -400,8 +432,10 @@ fn run_ablation_worker_cli(args: &AblationWorkerArgs) -> ExitCode {
     let output = match run_ablation_worker(
         args.product,
         &args.row,
+        args.page.as_deref(),
         args.proving_ground_addr,
         args.pages,
+        args.browsers_root.as_deref(),
         &current_exe,
     ) {
         Ok(out) => out,

@@ -2811,6 +2811,7 @@ dependencies = [
  "futures-util",
  "goodfetch-cdp",
  "goodfetch-clean-up-rules",
+ "goodfetch-collie",
  "goodfetch-counted-work",
  "goodfetch-dev-workspace-hack",
  "goodfetch-encoding",

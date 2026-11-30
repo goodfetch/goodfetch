@@ -2781,8 +2781,12 @@ mcp-inspector artifact="all":
     node --experimental-strip-types conformance/mcp/run-inspector.mjs "{{ artifact }}"
 
 # Unified cross-platform benchmarking harness (ADRs 0025, 0071, 0087; specs #4140-#4145).
-# Dispatches Layer 1 atomic microbenchmarks without affecting `just quick` or `just merge`:
+# Dispatches Layer 1 atomic microbenchmarks and Layer 2 ablation/open-loop/extraction
+# benchmarks without affecting `just quick` or `just merge`:
 #   just bench micro <family>[/<case>] [--mode counted|wall|both] [--allow-dev-slot] [--page-cache cold|warm] [--require-valgrind] [--profile] [--json <path>]
+#   just bench extraction [--pages <n>] [--seed <seed>] [--local-corpus <dir>] [--json <path>]
+#   just bench open-loop [--target daemon-rpc|goodfetch-mcp|live-view|collie-pool|politeness-jitter] [--schedule constant-rate|poisson] [--rate <rps>] [--requests <n>] [--trials <n>] [--json <path>]
+#   just bench ablation --product foxhound|collie [--feature <name>] [--mode wall|counted|both] [--allow-dev-slot] [--dry-run] [--json <path>]
 bench *args:
     cargo run --release -p goodfetch-bench --bin goodfetch-bench -- {{ args }}
 

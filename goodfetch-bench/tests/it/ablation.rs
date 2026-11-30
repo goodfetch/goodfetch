@@ -159,3 +159,143 @@ fn foxhound_ablation_executes_representative_toggles_end_to_end_against_proving_
             >= 5
     );
 }
+
+#[test]
+fn collie_ablation_dry_run_verifies_row0_six_toggles_pending_guard_and_both_pages() {
+    let dir = TempDir::new().expect("temp dir");
+    let json_path = dir.path().join("collie-dry-run.json");
+    let out = run_cli(&[
+        "ablation",
+        "--product",
+        "collie",
+        "--dry-run",
+        "--json",
+        json_path.to_str().expect("utf-8"),
+    ]);
+    assert!(
+        out.status.success(),
+        "collie --dry-run failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: AblationReport =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read collie dry-run"))
+            .expect("parse collie dry-run");
+    assert_eq!(report.schema_version, ABLATION_REPORT_SCHEMA_VERSION);
+    assert_eq!(report.product, AblationProduct::Collie);
+    assert!(report.dry_run);
+    assert_eq!(report.execution_class, ExecutionClass::StrictExclusive);
+    // 8 rows (`row0` + 6 toggles + `default`) x 2 pages (`/plain` + `/ads`) = 16 planned entries.
+    assert_eq!(report.rows.len(), 16);
+
+    for page in ["/plain", "/ads"] {
+        let page_rows: Vec<_> = report
+            .rows
+            .iter()
+            .filter(|r| r.plan.page.as_deref() == Some(page))
+            .collect();
+        assert_eq!(page_rows.len(), 8);
+
+        let row0 = &page_rows[0].plan;
+        assert_eq!(row0.name, "row0");
+        assert_eq!(row0.kind, AblationRowKind::Core);
+        assert_eq!(
+            row0.resolved_settings["filter_lists"],
+            serde_json::json!({ "ads": false, "trackers": false, "annoyances": false })
+        );
+        assert_eq!(
+            row0.resolved_settings["consent.handling"],
+            serde_json::json!("off")
+        );
+        assert_eq!(
+            row0.resolved_settings["live_view.hiding"],
+            serde_json::json!("off")
+        );
+        assert_eq!(
+            row0.resolved_settings["session.page_check"],
+            serde_json::json!({ "off": true })
+        );
+        assert_eq!(
+            row0.resolved_settings["security.raw_cdp_egress_proxy"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            row0.resolved_settings["guard"]["ticket"],
+            serde_json::json!("#2440")
+        );
+
+        let toggles: Vec<_> = page_rows
+            .iter()
+            .filter(|r| r.plan.kind == AblationRowKind::SingleFeatureToggle)
+            .collect();
+        assert_eq!(toggles.len(), 6);
+        for toggle in toggles {
+            assert_eq!(
+                toggle.plan.diff_from_core.len(),
+                1,
+                "Collie toggle `{}` on `{page}` must flip strictly ONE control, got {:?}",
+                toggle.plan.name,
+                toggle.plan.diff_from_core
+            );
+            if toggle.plan.name == "+guard" {
+                assert!(matches!(
+                    toggle.plan.status,
+                    goodfetch_bench::ablation::AblationRowStatus::Pending { ref ticket, .. }
+                    if ticket == "#2440"
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn collie_ablation_executes_representative_rows_across_plain_and_ads_when_chrome_installed() {
+    let dir = TempDir::new().expect("temp dir");
+    let json_path = dir.path().join("collie-live.json");
+    let out = run_cli(&[
+        "ablation",
+        "--product",
+        "collie",
+        "--feature",
+        "+filter_lists",
+        "--mode",
+        "counted",
+        "--skip-valgrind",
+        "--allow-dev-slot",
+        "--json",
+        json_path.to_str().expect("utf-8"),
+    ]);
+    assert!(
+        out.status.success(),
+        "collie live ablation failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: AblationReport =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read collie live json"))
+            .expect("parse collie live report");
+    // 2 rows (`row0`, `+filter_lists`) x 2 pages (`/plain`, `/ads`) = 4 entries.
+    assert_eq!(report.rows.len(), 4);
+
+    // If pinned Chrome for Testing is installed on this host, verify real metrics AND
+    // net byte savings on `/ads` when `+filter_lists` blocks EasyList ad hosts!
+    if matches!(
+        report.rows[0].plan.status,
+        goodfetch_bench::ablation::AblationRowStatus::Active
+    ) {
+        let ads_filter = report
+            .rows
+            .iter()
+            .find(|r| r.plan.name == "+filter_lists" && r.plan.page.as_deref() == Some("/ads"))
+            .expect("ads +filter_lists row");
+        let ads_delta = ads_filter
+            .marginal
+            .as_ref()
+            .expect("marginal delta on /ads");
+        assert!(
+            ads_delta.delta_bytes_transferred < 0,
+            "enabling +filter_lists on /ads must save network bytes vs Row 0, got delta_bytes={}",
+            ads_delta.delta_bytes_transferred
+        );
+    }
+}

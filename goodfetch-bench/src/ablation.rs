@@ -10,6 +10,7 @@
     reason = "goodfetch-bench orchestrates isolated worker subprocesses and JSON artifacts synchronously (STYLE.md)"
 )]
 
+pub mod collie;
 pub mod foxhound;
 
 use std::collections::BTreeMap;
@@ -23,6 +24,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::TempDir;
 
+use crate::ablation::collie::{
+    ColliePage, CollieRow, locate_pinned_chrome_cache, run_collie_worker,
+};
 use crate::ablation::foxhound::{FoxhoundRow, run_foxhound_worker};
 use crate::backend::{HostBackend, IdentityContext};
 use crate::gate::{
@@ -486,6 +490,12 @@ pub struct AblationRequest {
     pub valgrind_bin: Option<PathBuf>,
     /// Optional Linux container image for off-Linux Valgrind routing.
     pub valgrind_container_image: Option<String>,
+    /// Optional `GOODFETCH_BROWSERS_PATH` resolved in `main` for Collie pinned Chrome lookup.
+    pub browsers_path: Option<PathBuf>,
+    /// Optional `GOODFETCH_HOME` resolved in `main` for Collie pinned Chrome lookup.
+    pub goodfetch_home: Option<PathBuf>,
+    /// Optional OS user cache dir (`~/.cache/goodfetch` / `%LOCALAPPDATA%\goodfetch`) resolved in `main`.
+    pub user_cache_dir: Option<PathBuf>,
     /// Optional JSON output path.
     pub json_out: Option<PathBuf>,
     /// Exact reproduction command line.
@@ -511,6 +521,9 @@ impl Default for AblationRequest {
             proving_ground_addr: None,
             valgrind_bin: None,
             valgrind_container_image: None,
+            browsers_path: None,
+            goodfetch_home: None,
+            user_cache_dir: None,
             json_out: None,
             reproduction_command: "goodfetch-bench ablation".to_owned(),
         }
@@ -550,10 +563,316 @@ pub fn run_ablation_with_backend(
 
     match request.product {
         AblationProduct::Foxhound => run_foxhound_ablation(request, backend, execution_class),
-        AblationProduct::Collie => Err(MicroError::InvalidArgument(
-            "Collie ablation lands in ticket #4171".to_owned(),
-        )),
+        AblationProduct::Collie => run_collie_ablation(request, backend, execution_class),
     }
+}
+
+/// Builds the selected Collie rows for `feature_filter` (always including `Row0`
+/// first so marginal deltas can be computed on both `/plain` and `/ads`).
+///
+/// # Errors
+///
+/// Returns [`MicroError::UnknownTarget`] if `feature_filter` is unrecognized.
+pub fn select_collie_rows(feature_filter: Option<&str>) -> Result<Vec<CollieRow>, MicroError> {
+    match feature_filter {
+        None => Ok(CollieRow::all().to_vec()),
+        Some(raw) => {
+            let row = CollieRow::parse(raw)?;
+            if row == CollieRow::Row0 {
+                Ok(vec![CollieRow::Row0])
+            } else {
+                Ok(vec![CollieRow::Row0, row])
+            }
+        }
+    }
+}
+
+fn collie_dry_run_row(row: CollieRow, page: ColliePage) -> AblationDryRunRow {
+    AblationDryRunRow {
+        name: row.name().to_owned(),
+        page: Some(page.path().to_owned()),
+        kind: row.kind(),
+        status: row.status(),
+        description: row.description().to_owned(),
+        resolved_settings: row.resolved_settings(),
+        diff_from_core: row.diff_from_row0(),
+    }
+}
+
+fn run_collie_ablation(
+    request: &AblationRequest,
+    backend: &dyn HostBackend,
+    execution_class: ExecutionClass,
+) -> Result<AblationReport, MicroError> {
+    let selected = select_collie_rows(request.feature.as_deref())?;
+    let cost_model = CostModel::default();
+
+    if request.dry_run {
+        let mut plans = Vec::with_capacity(selected.len() * 2);
+        for page in ColliePage::all() {
+            for &row in &selected {
+                plans.push(collie_dry_run_row(row, page));
+            }
+        }
+        return build_dry_run_report(
+            AblationProduct::Collie,
+            request,
+            execution_class,
+            plans,
+            cost_model,
+        );
+    }
+
+    let needs_wall = matches!(request.mode, MeasurementMode::Wall | MeasurementMode::Both);
+    let _host_lock = if needs_wall {
+        let lock_path = request
+            .lock_path
+            .clone()
+            .unwrap_or_else(|| HostLockManager::lock_path_in(&std::env::temp_dir()));
+        Some(HostLockManager::acquire(&lock_path, "ablation:collie")?)
+    } else {
+        None
+    };
+
+    let (host_identity, core_assignment, host_warnings) =
+        prepare_ablation_host(request, backend, execution_class, needs_wall)?;
+
+    let chrome_cache = locate_pinned_chrome_cache(
+        request.browsers_path.as_deref(),
+        request.goodfetch_home.as_deref(),
+        request.user_cache_dir.as_deref(),
+    );
+
+    let rows = match chrome_cache {
+        Err(reason) => build_unavailable_collie_rows(&selected, &reason),
+        Ok(browsers_root) => execute_collie_rows(
+            &selected,
+            &browsers_root,
+            backend,
+            request,
+            core_assignment.as_ref(),
+            &cost_model,
+        )?,
+    };
+
+    let report = AblationReport {
+        schema_version: ABLATION_REPORT_SCHEMA_VERSION.to_owned(),
+        product: AblationProduct::Collie,
+        mode: request.mode,
+        dry_run: false,
+        execution_class,
+        publishable: host_identity.is_publishable(),
+        host_identity: Some(host_identity),
+        host_warnings,
+        cost_model,
+        rows,
+        interaction_overhead: None,
+    };
+    maybe_write_ablation_json(request.json_out.as_deref(), &report)?;
+    Ok(report)
+}
+
+fn build_unavailable_collie_rows(selected: &[CollieRow], reason: &str) -> Vec<AblationRowResult> {
+    let mut rows = Vec::with_capacity(selected.len() * 2);
+    for page in ColliePage::all() {
+        for &row in selected {
+            let mut plan = collie_dry_run_row(row, page);
+            if matches!(plan.status, AblationRowStatus::Active) {
+                plan.status = AblationRowStatus::Unavailable {
+                    reason: reason.to_owned(),
+                };
+            }
+            rows.push(AblationRowResult {
+                plan,
+                metrics: None,
+                marginal: None,
+            });
+        }
+    }
+    rows
+}
+
+fn execute_collie_rows(
+    selected: &[CollieRow],
+    browsers_root: &Path,
+    backend: &dyn HostBackend,
+    request: &AblationRequest,
+    core_assignment: Option<&CoreAssignment>,
+    cost_model: &CostModel,
+) -> Result<Vec<AblationRowResult>, MicroError> {
+    let pg = match request.proving_ground_addr {
+        Some(addr) => ProvingGroundHandle::connect(addr),
+        None => ProvingGroundHandle::start(request.seed, request.proving_ground_bin.as_deref())?,
+    };
+    let current_exe = std::env::current_exe().map_err(|source| MicroError::Io {
+        context: "resolving current goodfetch-bench executable".to_owned(),
+        source,
+    })?;
+    let pinned_cores = core_assignment
+        .map(|a| a.tool_cores.clone())
+        .unwrap_or_default();
+
+    let mut rows = Vec::with_capacity(selected.len() * 2);
+    for page in ColliePage::all() {
+        let mut baseline: Option<AblationMetrics> = None;
+        for &row in selected {
+            let plan = collie_dry_run_row(row, page);
+            if !matches!(plan.status, AblationRowStatus::Active) {
+                rows.push(AblationRowResult {
+                    plan,
+                    metrics: None,
+                    marginal: None,
+                });
+                continue;
+            }
+            let metrics = measure_collie_row(
+                row,
+                page,
+                pg.address(),
+                browsers_root,
+                &current_exe,
+                backend,
+                request,
+                &pinned_cores,
+                cost_model,
+            )?;
+            let marginal = if row == CollieRow::Row0 {
+                baseline = Some(metrics.clone());
+                None
+            } else {
+                baseline
+                    .as_ref()
+                    .map(|base| MarginalDelta::between(&metrics, base))
+            };
+            rows.push(AblationRowResult {
+                plan,
+                metrics: Some(metrics),
+                marginal,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "measuring one Collie (row, page) needs explicit host, browser cache, and request context"
+)]
+fn measure_collie_row(
+    row: CollieRow,
+    page: ColliePage,
+    pg_addr: SocketAddr,
+    browsers_root: &Path,
+    worker_bin: &Path,
+    backend: &dyn HostBackend,
+    request: &AblationRequest,
+    pinned_cores: &[u32],
+    cost_model: &CostModel,
+) -> Result<AblationMetrics, MicroError> {
+    let needs_wall = matches!(request.mode, MeasurementMode::Wall | MeasurementMode::Both);
+    let tmp = TempDir::new().map_err(|source| MicroError::Io {
+        context: format!("creating temp dir for Collie row `{}`", row.name()),
+        source,
+    })?;
+    let out_file = tmp.path().join("collie-worker.json");
+    let worker_args = vec![
+        "__ablation-worker".to_owned(),
+        "--product".to_owned(),
+        "collie".to_owned(),
+        "--row".to_owned(),
+        row.name().to_owned(),
+        "--page".to_owned(),
+        page.path().to_owned(),
+        "--proving-ground-addr".to_owned(),
+        pg_addr.to_string(),
+        "--browsers-root".to_owned(),
+        browsers_root.display().to_string(),
+        "--out".to_owned(),
+        out_file.display().to_string(),
+    ];
+
+    let (worker, host_usage) = if needs_wall {
+        let cmd = CommandSpec {
+            program: worker_bin.to_path_buf(),
+            args: worker_args,
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(120),
+            page_cache: request.page_cache,
+            pinned_cores: pinned_cores.to_vec(),
+            sample_interval: Duration::from_millis(25),
+        };
+        let run = backend.run_workload(&cmd)?;
+        match run.termination {
+            RunTermination::Exited { code: Some(0) } => {}
+            other => {
+                return Err(MicroError::WorkerFailed {
+                    brick: format!("ablation/collie/{}{}", row.name(), page.path()),
+                    detail: format!("Collie wall ablation worker did not exit cleanly: {other:?}"),
+                });
+            }
+        }
+        (
+            read_ablation_worker(&out_file, row.name())?,
+            Some(run.usage),
+        )
+    } else {
+        let output = Command::new(worker_bin)
+            .args(&worker_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|source| MicroError::Io {
+                context: format!("spawning Collie ablation worker `{}`", row.name()),
+                source,
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(MicroError::WorkerFailed {
+                brick: format!("ablation/collie/{}{}", row.name(), page.path()),
+                detail: format!("exited with {}: {}", output.status, stderr.trim()),
+            });
+        }
+        (read_ablation_worker(&out_file, row.name())?, None)
+    };
+
+    let (wall_ms, cpu_s, ram_gb_s, memory_peak_bytes) = if let Some(usage) = host_usage {
+        (
+            usage.wall_seconds * 1_000.0,
+            usage.cpu.user_seconds + usage.cpu.system_seconds,
+            usage.ram_gb_seconds,
+            usage.peak_memory_bytes,
+        )
+    } else {
+        (
+            worker.wall_ms,
+            worker.cpu_user_s + worker.cpu_sys_s,
+            worker.ram_gb_s,
+            worker.memory_peak_bytes,
+        )
+    };
+
+    let usd_per_1k_verified =
+        normalized_usd_per_1k(cpu_s, ram_gb_s, worker.verified_results, cost_model);
+
+    Ok(AblationMetrics {
+        verified_results: worker.verified_results,
+        wall_ms,
+        cpu_s,
+        ram_gb_s,
+        memory_peak_bytes,
+        bytes_transferred: worker.bytes_transferred,
+        marginal_ir: None,
+        allocs: None,
+        fsyncs: worker.counting_vfs.syncs,
+        usd_per_1k_verified,
+        callgrind_n1: None,
+        callgrind_n2: None,
+        dhat: None,
+        valgrind_status: None,
+        counted_work: worker.counted_work,
+    })
 }
 
 /// Builds the selected Foxhound rows for `feature_filter` (always including
@@ -1126,8 +1445,10 @@ pub(crate) fn signed_diff_u64(a: u64, b: u64) -> i64 {
 pub fn run_ablation_worker(
     product: AblationProduct,
     row_name: &str,
+    page: Option<&str>,
     pg_addr: SocketAddr,
     pages: u64,
+    browsers_root: Option<&Path>,
     sidecar_bin: &Path,
 ) -> Result<AblationWorkerOutput, MicroError> {
     match product {
@@ -1135,9 +1456,16 @@ pub fn run_ablation_worker(
             let row = FoxhoundRow::parse(row_name)?;
             run_foxhound_worker(row, pg_addr, pages, sidecar_bin)
         }
-        AblationProduct::Collie => Err(MicroError::InvalidArgument(
-            "Collie ablation worker lands in ticket #4171".to_owned(),
-        )),
+        AblationProduct::Collie => {
+            let row = CollieRow::parse(row_name)?;
+            let collie_page = ColliePage::parse(page.unwrap_or("/plain"))?;
+            let root = browsers_root.ok_or_else(|| {
+                MicroError::InvalidArgument(
+                    "Collie ablation worker requires `--browsers-root <path>`".to_owned(),
+                )
+            })?;
+            run_collie_worker(row, collie_page, pg_addr, root)
+        }
     }
 }
 
@@ -1273,5 +1601,75 @@ mod tests {
         assert_eq!(overhead.marginal_ir, Some(50_000));
         assert_eq!(overhead.allocs, Some(250));
         assert_eq!(overhead.fsyncs, 4);
+    }
+
+    #[test]
+    fn collie_ablation_row0_disables_all_five_active_controls_and_marks_guard_pending() {
+        assert_eq!(CollieRow::single_toggles().len(), 6);
+        assert_eq!(CollieRow::all().len(), 8);
+
+        let row0 = CollieRow::Row0.resolved_settings();
+        assert_eq!(
+            row0["filter_lists"],
+            serde_json::json!({ "ads": false, "trackers": false, "annoyances": false })
+        );
+        assert_eq!(row0["consent.handling"], serde_json::json!("off"));
+        assert_eq!(row0["live_view.hiding"], serde_json::json!("off"));
+        assert_eq!(
+            row0["session.page_check"],
+            serde_json::json!({ "off": true })
+        );
+        assert_eq!(
+            row0["security.raw_cdp_egress_proxy"],
+            serde_json::json!(false)
+        );
+        assert_eq!(row0["guard"]["state"], serde_json::json!("pending_off"));
+        assert_eq!(row0["guard"]["ticket"], serde_json::json!("#2440"));
+
+        for toggle in CollieRow::single_toggles() {
+            let diffs = toggle.diff_from_row0();
+            assert_eq!(
+                diffs.len(),
+                1,
+                "Collie toggle `{}` must flip strictly ONE control relative to Row 0, got {diffs:?}",
+                toggle.name()
+            );
+            assert_eq!(
+                CollieRow::parse(toggle.name()).expect("parse with +"),
+                toggle
+            );
+            assert_eq!(
+                CollieRow::parse(toggle.name().trim_start_matches('+')).expect("parse without +"),
+                toggle
+            );
+        }
+
+        assert!(matches!(
+            CollieRow::Guard.status(),
+            AblationRowStatus::Pending { ref ticket, .. } if ticket == "#2440"
+        ));
+
+        let row0_json = CollieRow::Row0.run_settings_json("127.0.0.1");
+        assert_eq!(row0_json["consent"]["handling"], serde_json::json!("off"));
+        assert_eq!(row0_json["live_view"]["hiding"], serde_json::json!("off"));
+        assert_eq!(
+            row0_json["session"]["page_check"],
+            serde_json::json!({ "off": true })
+        );
+        assert_eq!(
+            row0_json["security"]["raw_cdp_egress_proxy"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            row0_json["network"]["resolve"]["page-load.test"],
+            serde_json::json!(["127.0.0.1"])
+        );
+        assert_eq!(
+            row0_json["network"]["resolve"]["ib.adnxs.com"],
+            serde_json::json!(["127.0.0.1"])
+        );
+
+        let page_check_on = CollieRow::PageCheck.run_settings_json("127.0.0.1");
+        assert!(page_check_on.get("session").is_none());
     }
 }

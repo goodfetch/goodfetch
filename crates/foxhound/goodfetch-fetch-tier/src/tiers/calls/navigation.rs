@@ -32,7 +32,7 @@ use goodfetch_protocol::page::{
 };
 use url::Url;
 
-use super::super::{FetchTiers, History, Opened, ServedPage};
+use super::super::{History, Opened, Served, ServedPage};
 use super::{answered, leased, page_response, refused};
 use crate::chain::{Following, Gating, HopGate, Skip, Stop, follow};
 use crate::driver::{Fetched, Hop, fetch};
@@ -81,7 +81,7 @@ fn resolve_step(page: &ServedPage, step: Step) -> Option<(String, History)> {
 }
 
 pub(super) async fn navigate(
-    tiers: &FetchTiers,
+    tiers: &Served,
     page_id: &PageId,
     page: Arc<ServedPage>,
     step: Step,

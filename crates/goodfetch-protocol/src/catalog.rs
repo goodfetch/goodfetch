@@ -225,7 +225,7 @@ pub enum OperationKind {
 
 impl OperationKind {
     /// Its `snake_case` name.
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::RoundTrip => "round_trip",
             Self::Query => "query",
@@ -523,7 +523,7 @@ pub enum EventClass {
 
 impl EventClass {
     /// Its `snake_case` name.
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::Lossless => "lossless",
             Self::Telemetry => "telemetry",
@@ -741,7 +741,7 @@ pub enum Instrument {
 
 impl Instrument {
     /// Its `snake_case` name.
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::Counter => "counter",
             Self::UpDownCounter => "up_down_counter",

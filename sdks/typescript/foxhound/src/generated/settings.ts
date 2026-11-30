@@ -38,6 +38,12 @@ export interface FoxhoundSettings {
      */
     readonly backend?: string | null;
     /**
+     * Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+     *
+     * `browser.block_classification`.
+     */
+    readonly blockClassification?: boolean;
+    /**
      * The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
      *
      * `browser.block_resources`.
@@ -1961,6 +1967,12 @@ export interface CrawlSettings {
      * `browser.backend`.
      */
     readonly backend?: string | null;
+    /**
+     * Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+     *
+     * `browser.block_classification`.
+     */
+    readonly blockClassification?: boolean;
     /**
      * The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
      *
@@ -4025,6 +4037,7 @@ const SPELLING: Spelling = {
   browser: ["browser", {
     accessMode: "access_mode",
     backend: "backend",
+    blockClassification: "block_classification",
     blockResources: "block_resources",
     cdpCommandLog: "cdp_command_log",
     colorScheme: "color_scheme",

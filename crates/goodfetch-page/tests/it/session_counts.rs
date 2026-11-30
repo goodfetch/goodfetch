@@ -795,3 +795,52 @@ fn stealth_with_human_input_on_counts_on_its_own_c3_action_kind() {
     assert_eq!(human_marks.len(), 1, "{human_marks:?}");
     assert_eq!(human_marks[0]["scope"], json!("engine_actions_only"));
 }
+
+/// With `browser.block_classification` off, no navigation reads its document
+/// for Block markers: `C4.detection_reads` counts zero on a fresh pool Session
+/// with `consent.handling: "off"` (against one per navigation when on), and
+/// drops by one per navigation on a Borrowed browser Session (`3 * navigations`
+/// instead of `4 * navigations`) (ADR 0138, ADR 0140, #857).
+///
+/// Covers: setting:browser.block_classification
+#[test]
+fn browser_block_classification_off_makes_no_block_detection_reads() {
+    let pool_on = run_in(
+        Browsers::Pool,
+        Map::from_iter([("consent".to_owned(), json!({ "handling": "off" }))]),
+        None,
+    );
+    let pool_off = run_in(
+        Browsers::Pool,
+        Map::from_iter([
+            ("consent".to_owned(), json!({ "handling": "off" })),
+            (
+                "browser".to_owned(),
+                json!({ "block_classification": false }),
+            ),
+        ]),
+        None,
+    );
+    let borrowed_off = run_with(
+        Map::from_iter([(
+            "browser".to_owned(),
+            json!({ "block_classification": false }),
+        )]),
+        None,
+    );
+
+    assert_eq!(
+        pool_on.work.read(Row::NavigationDetectionReads),
+        pool_on.navigations
+    );
+    assert_eq!(pool_off.work.read(Row::NavigationDetectionReads), 0);
+    assert_eq!(
+        judged(&borrowed_off.work),
+        [
+            3 * borrowed_off.navigations,
+            0,
+            0,
+            borrowed_off.navigations + 1
+        ]
+    );
+}

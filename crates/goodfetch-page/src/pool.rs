@@ -45,14 +45,13 @@ use std::time::Duration;
 
 use crate::sync::{Mutex as SyncMutex, MutexGuard};
 
-use goodfetch_counted_work::Row;
 use goodfetch_engine::CALLER;
 use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{
     BrowserChoice, BrowserSource, Pins, Platform, browser_source,
 };
 use goodfetch_engine::dns::{Dns, HostMapping, ResolverConfiguration};
-use goodfetch_engine::governor::{BrowserUse, GovernedBrowser, PageHold, footprint_of};
+use goodfetch_engine::governor::{BrowserUse, GovernedBrowser, PageHold};
 use goodfetch_engine::home::Home;
 use goodfetch_engine::host_name;
 use goodfetch_engine::local_addresses::{self, BlockSizes, LocalAddresses, Rotation, Unavailable};
@@ -334,6 +333,7 @@ impl Pool {
                 losses,
             }),
         };
+        pool.follow_samples();
         (pool, lost)
     }
 
@@ -963,55 +963,62 @@ impl Pool {
         true
     }
 
-    /// Where the browser `number` is once judged: recycled if it was
-    /// already, or if it reached its pages, grew past its warm-up or passed
-    /// its memory cap, measured now; closing once it left the pool.
-    async fn judged(&self, number: u64) -> Stage {
-        let (process, served) = {
-            let mut browsers = lock(&self.shared.browsers);
-            let Some(pooled) = browsers.list.get(&number) else {
-                return Stage::Closing;
-            };
-            if pooled.stage != Stage::Serving {
-                return pooled.stage;
+    /// Judges each serving browser's memory on every governor sample, using
+    /// the governor's last measure per browser with no process walk of its own
+    /// (ADRs 0040, 0143).
+    fn follow_samples(&self) {
+        let pool = self.clone();
+        let mut samples = self.shared.run.governor.share().samples();
+        let stopping = self.shared.run.identity.owner().child_token();
+        self.shared.run.identity.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stopping.cancelled() => return,
+                    changed = samples.changed() => if changed.is_err() { return },
+                }
+                let _ = *samples.borrow_and_update();
+                pool.judge_on_sample();
             }
-            if self.judge_pages(&mut browsers, number) {
-                return Stage::Retiring;
-            }
-            let pooled = browsers
-                .list
-                .get(&number)
-                .expect("invariant: the browser was just checked");
-            (pooled.browser.process(), pooled.usage.served())
-        };
-        let footprint = match process {
-            Some(process) if served > 0 => {
-                self.shared
-                    .run
-                    .identity
-                    .metrics()
-                    .counted_work()
-                    .count(Row::PoolWalks);
-                Some(
-                    self.shared
-                        .run
-                        .identity
-                        .owner()
-                        .blocking(move || footprint_of(process))
-                        .await,
-                )
-            }
-            _ => None,
-        };
+        });
+    }
+
+    /// Records the governor's latest measured footprint for each serving
+    /// browser that has served at least one request and retires any that now
+    /// meets its recycle rule.
+    fn judge_on_sample(&self) {
         let mut browsers = lock(&self.shared.browsers);
-        let draining = Self::draining(&browsers);
+        let numbers: Vec<u64> = browsers.list.keys().copied().collect();
+        for number in numbers {
+            let _ = self.judge_in(&mut browsers, number);
+        }
+    }
+
+    /// Where the browser `number` is once judged on its request count and
+    /// the governor's latest measured footprint, with no process walk of its
+    /// own: recycled if it was already, or if it reached its pages, grew past
+    /// its warm-up or passed its memory cap; closing once it left the pool.
+    fn judged(&self, number: u64) -> Stage {
+        let mut browsers = lock(&self.shared.browsers);
+        self.judge_in(&mut browsers, number)
+    }
+
+    /// Evaluates browser `number` under `browsers`, recording the governor's
+    /// latest measured footprint once it has served a request and retiring it
+    /// if its recycle rule triggers.
+    fn judge_in(&self, browsers: &mut Browsers, number: u64) -> Stage {
+        let draining = Self::draining(browsers);
         let Some(pooled) = browsers.list.get_mut(&number) else {
             return Stage::Closing;
         };
         if pooled.stage != Stage::Serving {
             return pooled.stage;
         }
-        if let Some(footprint) = footprint {
+        if pooled.usage.served() > 0
+            && let Some(footprint) = pooled
+                .governed
+                .as_ref()
+                .and_then(GovernedBrowser::footprint)
+        {
             pooled
                 .usage
                 .record_footprint(footprint, &self.shared.limits);
@@ -1024,8 +1031,7 @@ impl Pool {
         ) else {
             return pooled.stage;
         };
-        // The asker's `Opening` keeps it from closing here.
-        self.retire(&mut browsers, number, why);
+        self.retire(browsers, number, why);
         Stage::Retiring
     }
 
@@ -1820,7 +1826,7 @@ impl SeatShared {
             let Some(opens) = opens.filter(|_| self.borrowed.is_none()) else {
                 return Ok((number, driver, opening));
             };
-            if !rules::leaves(opens, self.pool.judged(number).await) {
+            if !rules::leaves(opens, self.pool.judged(number)) {
                 return Ok((number, driver, opening));
             }
             drop(opening);

@@ -1490,6 +1490,64 @@ impl Client {
             .expect("invariant: the engine reads its Connection");
     }
 
+    /// Subscribes to `engine.system_info` and waits for a governor sample
+    /// whose `memory.browsers` is at least `min_bytes`, then cancels the
+    /// subscription so later calls see no leftover event notifications.
+    #[cfg(test)]
+    async fn wait_for_browser_sample(&mut self, min_bytes: u64) -> u64 {
+        let id = self
+            .start("events.subscribe", &json!({ "system_info": true }))
+            .await;
+        self.write(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/credit",
+            "params": { "id": id, "credits": 1 },
+        }))
+        .await;
+        let measured = loop {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .expect("invariant: the engine's lines read")
+                .expect("invariant: the engine sends the governor sample");
+            let message: Value =
+                serde_json::from_str(&line).expect("invariant: the engine writes JSON");
+            assert!(
+                message.get("error").is_none(),
+                "events.subscribe failed: {message}"
+            );
+            if message["method"] != "$/events" {
+                continue;
+            }
+            let browsers = message["params"]["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|event| event["event"] == "engine.system_info")
+                .and_then(|event| event["data"]["memory"]["browsers"].as_u64());
+            if let Some(browsers) = browsers
+                && browsers >= min_bytes
+            {
+                break browsers;
+            }
+            self.write(&json!({
+                "jsonrpc": "2.0",
+                "method": "$/credit",
+                "params": { "id": id, "credits": 1 },
+            }))
+            .await;
+        };
+        self.write(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancel",
+            "params": { "id": id },
+        }))
+        .await;
+        let _ = self.answer(id).await;
+        measured
+    }
+
     /// Closes its end and waits for the engine to close its own.
     pub(crate) async fn close(&mut self) {
         self.writer.shutdown().await.expect("invariant: in memory");
@@ -2314,6 +2372,100 @@ pub(crate) fn alive_around_a_recycle(home: &Path, metrics: Metrics) -> (u64, u64
         };
         engine_ended.expect("invariant: the engine got its Connection");
         alive
+    })
+}
+
+/// Runs a browser pool against a governor reading `proc`, a stand-in `/proc`
+/// directory, for a scripted browser process `browser_pid` (not in the real
+/// `/proc`), with `memory_cap`: opens page 1, waits for a sample below the
+/// cap, opens page 2 (staying in browser 1), calls `grow_memory` to raise
+/// the browser's footprint in the stand-in `/proc` above `memory_cap`, waits
+/// for the governor sample to read at least `min_grown_bytes`, then opens
+/// page 3 (moving to browser 2). Returns `(browsers_before_growth,
+/// browsers_after_growth, pool_walks)`.
+#[cfg(test)]
+pub(crate) fn recycle_on_governor_sample(
+    home: &Path,
+    proc: std::path::PathBuf,
+    browser_pid: u32,
+    memory_cap: u64,
+    min_grown_bytes: u64,
+    grow_memory: impl FnOnce(),
+) -> (usize, usize, u64) {
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let settings = Map::from_iter([
+        (
+            "egress".to_owned(),
+            json!({ "private_ranges": [PAGES_RANGE] }),
+        ),
+        (
+            "governor".to_owned(),
+            json!({ "browser": { "memory_cap": memory_cap } }),
+        ),
+    ]);
+    let (launcher, mut started) = Launcher::scripted(Some(browser_pid));
+    let engine = engine(metrics, launcher)
+        .with_governor(goodfetch_engine::governor::System::linux_files(proc));
+    let heard = Heard::default();
+    let launched_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: the runtime starts");
+    runtime.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let count_for_ends = Arc::clone(&launched_count);
+        let served = async {
+            let mut browsers = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    pipe = started.next() => match pipe {
+                        Some(pipe) => {
+                            count_for_ends.fetch_add(1, Ordering::SeqCst);
+                            browsers.push(browser(Wire::pipe(pipe), heard.clone(), None));
+                        }
+                        None => break,
+                    },
+                    Some(()) = browsers.next(), if !browsers.is_empty() => {}
+                }
+            }
+            while browsers.next().await.is_some() {}
+        };
+        let client = async {
+            let mut client = Client::connected(&dialer).await;
+            client.start_run(settings).await;
+            let open = |url: &str| json!({ "run_id": RUN, "url": url });
+            client.call(OPEN_POOL_PAGE.name, &open(PAGES[0])).await;
+            // Wait for a governor sample measuring the browser below the cap.
+            client.wait_for_browser_sample(1).await;
+            client.call(OPEN_POOL_PAGE.name, &open(PAGES[1])).await;
+            let before_growth = launched_count.load(Ordering::SeqCst);
+
+            // Raise the stand-in /proc footprint past memory_cap and wait for
+            // the governor sample to observe it.
+            grow_memory();
+            client.wait_for_browser_sample(min_grown_bytes).await;
+            client.call(OPEN_POOL_PAGE.name, &open(PAGES[2])).await;
+            let after_growth = launched_count.load(Ordering::SeqCst);
+            let walks = work.read(Row::PoolWalks);
+            client.close().await;
+            (before_growth, after_growth, walks)
+        };
+        let dependencies = dependencies(home);
+        let ran = async {
+            tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                client,
+            )
+        };
+        tokio::pin!(ran);
+        let (engine_ended, result) = tokio::select! {
+            ran = &mut ran => ran,
+            () = served => ran.await,
+        };
+        engine_ended.expect("invariant: the engine got its Connection");
+        result
     })
 }
 

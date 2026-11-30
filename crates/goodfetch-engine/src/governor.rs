@@ -62,7 +62,7 @@ pub use shares::{Permit, RunShare};
 pub use storage::{
     Filesystem, FilesystemInodes, FilesystemReading, FilesystemSource, Held, StorageSample,
 };
-pub use system::{System, footprint_of};
+pub use system::System;
 
 use plugins::Plugins;
 use storage::{Disks, Folders, Settled};

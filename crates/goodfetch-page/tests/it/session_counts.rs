@@ -659,16 +659,15 @@ fn a_planted_unit_adds_one_to_a_navigation_row_a_command(#[case] row: Row) {
 }
 
 /// In the browser pool (C7), the three pages open one after another in one
-/// Session of the pool, in the one browser it launched: the pool walks that
-/// browser's processes for their memory before each page but the first,
-/// which it has nothing to judge by yet.
+/// Session of the pool, in the one browser it launched: memory is judged on
+/// governor samples, so opening a page walks no browser processes.
 #[test]
-fn a_pool_page_walks_its_browsers_memory_but_before_its_first() {
+fn a_pool_page_walks_no_browsers_memory_when_opening() {
     let Counted {
         pages_opened, work, ..
     } = run_in(Browsers::Pool, Map::new(), None);
 
-    assert_eq!((pages_opened, work.read(Row::PoolWalks)), (3, 2));
+    assert_eq!((pages_opened, work.read(Row::PoolWalks)), (3, 0));
 }
 
 /// A page's opening awaits each of its commands in turn (C7): its target's

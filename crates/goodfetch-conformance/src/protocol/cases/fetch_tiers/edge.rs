@@ -103,7 +103,7 @@ fn start_urls(
     checks: &mut Checks,
 ) -> Result<Option<Started>, Gone> {
     settings["fetch"] = json!({ "tier": "http" });
-    let settings = site.mapped(&settings, connection.acts_for_model());
+    let settings = site.mapped(&settings, connection);
     let seeds: Vec<Value> = urls
         .iter()
         .map(|url| json!({ "url": url, "label": "page" }))
@@ -520,7 +520,7 @@ pub(super) fn held_past_the_bound(
     wait_until_back(&failed);
     let mut settings = settings;
     settings["fetch"] = json!({ "tier": "http" });
-    let settings = site.mapped(&settings, connection.acts_for_model());
+    let settings = site.mapped(&settings, connection);
     let retry = connection.request(
         RUN_RETRY_FAILED,
         &json!({ "run_id": run_id, "settings": settings }),

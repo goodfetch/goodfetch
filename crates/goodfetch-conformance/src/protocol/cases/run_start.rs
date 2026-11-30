@@ -192,7 +192,7 @@ fn killed(
     } else {
         None
     };
-    connection.keep(other.take_exchanged());
+    connection.absorb(&mut other);
     let Some(first) = first else {
         other.close();
         return Ok(());
@@ -352,10 +352,7 @@ fn crawl_counting(
         .iter()
         .map(|page| json!({ "url": site.named_url(PLAIN_HOST, page), "label": "page" }))
         .collect();
-    let settings = site.mapped(
-        &json!({ "fetch": { "tier": "http" } }),
-        connection.acts_for_model(),
-    );
+    let settings = site.mapped(&json!({ "fetch": { "tier": "http" } }), connection);
     let id = connection.request(
         CRAWL_START,
         &json!({

@@ -300,7 +300,7 @@ fn cut_http2_stream(
             let observed = checks
                 .needs(
                     "the Proving ground's observations list the HTTP/2 requests",
-                    site.proving_ground.received_requests(),
+                    site.try_received_requests(),
                 )
                 .map(|requests| {
                     requests
@@ -376,7 +376,7 @@ fn file_navigation(
     checks: &mut Checks,
 ) -> Result<(), Gone> {
     let run_id = "conformance-file-navigation";
-    let document = site.page_url.clone();
+    let document = site.catalog_url().map(ToOwned::to_owned);
     let file = url_on(site, "files/2", "/files/report.pdf");
     let Some(page) = open(connection, site, run_id, &[&document, &file], checks)? else {
         return finish_if(connection, run_id, &[&document, &file]);
@@ -436,7 +436,7 @@ fn decoded_encodings(
 ) -> Result<(), Gone> {
     let run_id = "conformance-decoded-encodings";
     let shift_jis = url_on(site, "encodings/1", "/pages/shift-jis");
-    let utf8 = site.page_url.clone();
+    let utf8 = site.catalog_url().map(ToOwned::to_owned);
     let Some(page) = open(connection, site, run_id, &[&shift_jis, &utf8], checks)? else {
         return finish_if(connection, run_id, &[&shift_jis, &utf8]);
     };

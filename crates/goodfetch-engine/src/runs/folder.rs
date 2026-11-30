@@ -515,7 +515,10 @@ pub(super) fn machine_identity(path: &Path, drawn: &str) -> io::Result<String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     durable::create_folder(folder)?;
     match std::fs::OpenOptions::new()
         .write(true)
@@ -527,7 +530,7 @@ pub(super) fn machine_identity(path: &Path, drawn: &str) -> io::Result<String> {
             file.sync_all()?;
             // A Run bound to this machine (ADR 0056) names it: its name
             // outlasts a power cut as the run file does.
-            durable::sync_folder(folder);
+            durable::sync_folder(folder)?;
             Ok(drawn.to_owned())
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read(path),

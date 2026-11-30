@@ -378,7 +378,11 @@ impl Temporary {
         std::fs::rename(&self.path, destination)
             .map_err(|error| storage(&error, "rename it into place"))?;
         self.persisted = true;
-        durable::sync_folder(destination.parent().unwrap_or(Path::new(".")));
+        let folder = destination
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        durable::sync_folder(folder).map_err(|error| storage(&error, "sync its folder"))?;
         Ok(())
     }
 }

@@ -201,7 +201,7 @@ fn publish(folder: &Path, path: &Path, bytes: &[u8], replace: bool) -> Result<()
             Err(error) => return Err(failed(error.error)),
         }
     }
-    durable::sync_folder(folder);
+    durable::sync_folder(folder).map_err(|error| translate_io(&error, folder))?;
     Ok(())
 }
 

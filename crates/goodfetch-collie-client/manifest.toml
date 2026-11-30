@@ -4212,3 +4212,269 @@ reason = "Declares the Effect and blocks the calling thread until it settles (AD
 only = "Rust's blocking builder terminal method (ADR 0081)."
 words = ["send"]
 form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "TextMatch"
+entry = "none"
+reason = "Text matched by a locator constructor or declarative filter: substring, exact, or engine-evaluated regular expression (ADRs 0081, 0085)."
+words = ["text", "match"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "TextMatch"
+member = "exact"
+entry = "none"
+reason = "Matches the whole normalized text case-sensitively (ADR 0085)."
+only = "Rust builds exact and regex TextMatch values with constructors; TypeScript and Python accept options or regex values directly."
+words = ["exact"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "TextMatch"
+member = "regex"
+entry = "none"
+reason = "Matches against a regular expression evaluated in the engine (ADRs 0081, 0085)."
+only = "Rust builds exact and regex TextMatch values with constructors; TypeScript and Python accept RegExp / re.Pattern directly."
+words = ["regex"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "TextMatch"
+member = "regex_with_flags"
+entry = "none"
+reason = "Matches against a regular expression with flags evaluated in the engine (ADRs 0081, 0085)."
+only = "Rust builds regex TextMatch values with constructors; TypeScript and Python carry flags on RegExp / re.Pattern."
+words = ["regex", "with", "flags"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "ByRole"
+entry = "none"
+reason = "ARIA role and optional accessible-name / state filters for `get_by_role` (ADR 0085)."
+only = "Rust builder for `get_by_role` filters; TypeScript uses `GetByRoleOptions` and Python uses keyword arguments."
+words = ["by", "role"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ByRole"
+member = "new"
+entry = "none"
+reason = "Starts a role matcher with no extra filters (ADR 0085)."
+only = "Rust builder constructor for `ByRole`."
+words = ["new"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ByRole"
+member = "name"
+entry = "none"
+reason = "Filters `get_by_role` by accessible name (ADR 0085)."
+only = "Rust builder setter on `ByRole`."
+words = ["name"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ByRole"
+member = "exact"
+entry = "none"
+reason = "Sets whether accessible-name matching is exact and case-sensitive (ADR 0085)."
+only = "Rust builder setter on `ByRole`."
+words = ["exact"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ByRole"
+member = "checked"
+entry = "none"
+reason = "Filters `get_by_role` by checked state (ADR 0085)."
+only = "Rust builder setter on `ByRole`."
+words = ["checked"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ByRole"
+member = "disabled"
+entry = "none"
+reason = "Filters `get_by_role` by disabled state (ADR 0085)."
+only = "Rust builder setter on `ByRole`."
+words = ["disabled"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ByRole"
+member = "expanded"
+entry = "none"
+reason = "Filters `get_by_role` by `aria-expanded` state (ADR 0085)."
+only = "Rust builder setter on `ByRole`."
+words = ["expanded"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ByRole"
+member = "include_hidden"
+entry = "none"
+reason = "Includes elements hidden from the accessibility tree in `get_by_role` (ADR 0085)."
+only = "Rust builder setter on `ByRole`."
+words = ["include", "hidden"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ByRole"
+member = "level"
+entry = "none"
+reason = "Filters headings by level in `get_by_role` (ADR 0085)."
+only = "Rust builder setter on `ByRole`."
+words = ["level"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ByRole"
+member = "pressed"
+entry = "none"
+reason = "Filters `get_by_role` by `aria-pressed` state (ADR 0085)."
+only = "Rust builder setter on `ByRole`."
+words = ["pressed"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ByRole"
+member = "selected"
+entry = "none"
+reason = "Filters `get_by_role` by selected state (ADR 0085)."
+only = "Rust builder setter on `ByRole`."
+words = ["selected"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "Filter"
+entry = "none"
+reason = "Declarative filter passed to `locator.filter`, resolved in the engine in one page evaluation (ADR 0085)."
+only = "Rust builder for `locator.filter`; TypeScript uses `FilterOptions` and Python uses keyword arguments."
+words = ["filter"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Filter"
+member = "new"
+entry = "none"
+reason = "Starts an empty declarative locator filter (ADR 0085)."
+only = "Rust builder constructor for `Filter`."
+words = ["new"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Filter"
+member = "has_text"
+entry = "none"
+reason = "Keeps only elements whose normalized text matches (ADR 0085)."
+only = "Rust builder setter on `Filter`."
+words = ["has", "text"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Filter"
+member = "has_not_text"
+entry = "none"
+reason = "Excludes elements whose normalized text matches (ADR 0085)."
+only = "Rust builder setter on `Filter`."
+words = ["has", "not", "text"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Filter"
+member = "has"
+entry = "none"
+reason = "Keeps only elements containing a match of the child locator (ADR 0085)."
+only = "Rust builder setter on `Filter`."
+words = ["has"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Filter"
+member = "has_not"
+entry = "none"
+reason = "Excludes elements containing a match of the child locator (ADR 0085)."
+only = "Rust builder setter on `Filter`."
+words = ["has", "not"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Filter"
+member = "visible"
+entry = "none"
+reason = "Keeps only visible or only hidden elements (ADR 0085)."
+only = "Rust builder setter on `Filter`."
+words = ["visible"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "SelectOptions"
+entry = "none"
+reason = "One or more `<option>` matchers passed to `locator.select_option` (ADR 0085)."
+only = "Rust input wrapper accepting single or multiple options; TypeScript and Python use `SelectOptionValue` unions."
+words = ["select", "options"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "SecretPlaceholder"
+entry = "none"
+reason = "A named Secret placeholder accepted only by Secret-taking positions such as `fill` and `press_sequentially` (ADR 0092)."
+words = ["secret", "placeholder"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "SecretPlaceholder"
+member = "name"
+entry = "none"
+reason = "The placeholder's name, matching a `secrets.<name>` binding (ADR 0092)."
+only = "Python exposes `name` as a frozen dataclass field; Rust and TypeScript expose it as a member."
+words = ["name"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "secret"
+entry = "none"
+reason = "Constructs a `SecretPlaceholder` naming a bound Secret (ADR 0092)."
+words = ["secret"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "TextInput"
+entry = "none"
+reason = "Text input for `locator.fill` and `locator.press_sequentially`: literal text or a `SecretPlaceholder` (ADRs 0085, 0092)."
+words = ["text", "input"]
+form = "type"

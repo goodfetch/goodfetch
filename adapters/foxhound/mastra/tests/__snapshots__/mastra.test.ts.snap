@@ -49,6 +49,15 @@ exports[`@goodfetch/foxhound-mastra converted tools > snapshots converted Mastra
       "readOnlyHint": false,
     },
     {
+      "description": "Answers immediately, without waiting, how many elements the locator matches (\`0\` when nothing matches). To wait for a count, use \`wait_for_count\` (ADR 0085).",
+      "destructiveHint": false,
+      "hasObjectSchema": true,
+      "id": "locator_count",
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+    },
+    {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until \`timeout.action\` passes; \`force\` skips checks and replay while keeping uniqueness (ADR 0085).",
       "destructiveHint": true,
       "hasObjectSchema": true,
@@ -499,6 +508,15 @@ exports[`@goodfetch/foxhound-mastra converted tools > snapshots converted Mastra
       "idempotentHint": false,
       "openWorldHint": true,
       "readOnlyHint": false,
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator matches (\`0\` when nothing matches). To wait for a count, use \`wait_for_count\` (ADR 0085).",
+      "destructiveHint": false,
+      "hasObjectSchema": true,
+      "id": "locator_count",
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until \`timeout.action\` passes; \`force\` skips checks and replay while keeping uniqueness (ADR 0085).",
@@ -961,6 +979,15 @@ exports[`@goodfetch/foxhound-mastra converted tools > snapshots converted Mastra
       "idempotentHint": false,
       "openWorldHint": true,
       "readOnlyHint": false,
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator matches (\`0\` when nothing matches). To wait for a count, use \`wait_for_count\` (ADR 0085).",
+      "destructiveHint": false,
+      "hasObjectSchema": true,
+      "id": "locator_count",
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until \`timeout.action\` passes; \`force\` skips checks and replay while keeping uniqueness (ADR 0085).",
@@ -1865,6 +1892,15 @@ exports[`@goodfetch/foxhound-mastra converted tools > snapshots converted Mastra
       "idempotentHint": false,
       "openWorldHint": true,
       "readOnlyHint": false,
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator matches (\`0\` when nothing matches). To wait for a count, use \`wait_for_count\` (ADR 0085).",
+      "destructiveHint": false,
+      "hasObjectSchema": true,
+      "id": "locator_count",
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until \`timeout.action\` passes; \`force\` skips checks and replay while keeping uniqueness (ADR 0085).",

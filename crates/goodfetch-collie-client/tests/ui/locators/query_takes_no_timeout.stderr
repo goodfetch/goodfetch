@@ -1,0 +1,23 @@
+error[E0599]: no method named `timeout` found for struct `goodfetch_collie_client::Query<T, P>` in the current scope
+ --> tests/ui/locators/query_takes_no_timeout.rs:6:34
+  |
+6 |     let _ = locator.is_visible().timeout(Duration::from_secs(1));
+  |                                  ^^^^^^^ method not found in `goodfetch_collie_client::Query<bool, goodfetch_protocol::page::LocatorQueryParams>`
+
+error[E0599]: no method named `timeout` found for struct `goodfetch_collie_client::Query<T, P>` in the current scope
+ --> tests/ui/locators/query_takes_no_timeout.rs:7:33
+  |
+7 |     let _ = locator.is_hidden().timeout(Duration::from_secs(1));
+  |                                 ^^^^^^^ method not found in `goodfetch_collie_client::Query<bool, goodfetch_protocol::page::LocatorQueryParams>`
+
+error[E0599]: no method named `timeout` found for struct `goodfetch_collie_client::Query<T, P>` in the current scope
+ --> tests/ui/locators/query_takes_no_timeout.rs:8:29
+  |
+8 |     let _ = locator.count().timeout(Duration::from_secs(1));
+  |                             ^^^^^^^ method not found in `goodfetch_collie_client::Query<u64, goodfetch_protocol::page::LocatorQueryParams>`
+
+error[E0599]: no method named `timeout` found for struct `goodfetch_collie_client::Query<T, P>` in the current scope
+ --> tests/ui/locators/query_takes_no_timeout.rs:9:27
+  |
+9 |     let _ = locator.all().timeout(Duration::from_secs(1));
+  |                           ^^^^^^^ method not found in `goodfetch_collie_client::Query<Vec<goodfetch_collie_client::Locator>, goodfetch_protocol::page::LocatorQueryParams>`

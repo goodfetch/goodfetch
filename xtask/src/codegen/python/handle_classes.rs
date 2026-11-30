@@ -71,7 +71,7 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
 
 use super::super::handles::{
-    Builder, DEPRECATION, Form, Handle, HandleId, Member, Overload, Parameters, Read,
+    self, Builder, DEPRECATION, Form, Handle, HandleId, Member, Overload, Parameters, Read,
 };
 use super::super::layer::{Layer, Stability};
 use super::super::naming::{pascal, snake};
@@ -85,6 +85,7 @@ use super::{CALLER_MODULE, deprecated_decorator, docstring, header, markers_impo
 mod answered;
 mod holders;
 mod listeners;
+mod locators;
 mod setting_values;
 
 use answered::{Returned, answered, returned};
@@ -851,6 +852,8 @@ fn classes(
     layer: &Layer,
     handle: &Handle<'_>,
     mode: Mode,
+    composed_locators: bool,
+    locator_doc: &str,
     imports: &mut Imports,
 ) -> Result<String> {
     let class = format!("{}{}", mode.prefix, pascal(handle.namespace));
@@ -901,7 +904,14 @@ fn classes(
     text.push_str(&holders::members(handle, mode, imports));
     for held in &handle.members {
         text.push('\n');
-        text.push_str(&member(layer, held, &handle.id, mode, imports)?);
+        if composed_locators
+            && handle.namespace == "locator"
+            && let Some(overridden) = locators::override_member(held, mode, imports)
+        {
+            text.push_str(&overridden);
+        } else {
+            text.push_str(&member(layer, held, &handle.id, mode, imports)?);
+        }
     }
     for held in handle.reads() {
         text.push('\n');
@@ -911,9 +921,16 @@ fn classes(
         text.push('\n');
         text.push_str(&listeners::member(layer, handle, mode, imports)?);
     }
-    for built in &handle.builders {
-        text.push('\n');
-        text.push_str(&builder(layer, built, &handle.id, mode, imports)?);
+    if composed_locators && handle.namespace == "page" {
+        text.push_str(&locators::page_members(locator_doc, mode));
+    } else {
+        for built in &handle.builders {
+            text.push('\n');
+            text.push_str(&builder(layer, built, &handle.id, mode, imports)?);
+        }
+    }
+    if composed_locators && handle.namespace == "locator" {
+        text.push_str(&locators::locator_members(locator_doc, mode));
     }
     if handle.closes() {
         let Mode {
@@ -932,20 +949,16 @@ fn classes(
     Ok(text)
 }
 
-/// The handles module: each handle's async classes, then their sync twins.
-pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
-    let mut imports = Imports::default();
-    let mut body = String::new();
-    for mode in [ASYNC, SYNC] {
-        for handle in handles {
-            body.push_str(&classes(layer, handle, mode, &mut imports)?);
-        }
-    }
+/// Emits the header and import block for `generated/handles.py`.
+fn module_header(layer: &Layer, mut imports: Imports, composed_locators: bool) -> String {
     let mut text = header(&format!(
         "The handles a program holds of {}'s values (ADR 0099), each an async class and its sync twin.",
         layer.product.name()
     ));
     text.push('\n');
+    if composed_locators {
+        text.push_str("from collections.abc import Sequence\n");
+    }
     if imports.handle.contains(TIMEOUT_OF) {
         text.push_str("from datetime import timedelta\n");
     }
@@ -969,8 +982,18 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
         text,
         "\nfrom {CALLER_MODULE} import result_of\nfrom {HANDLE_MODULE} import AsyncHandleHost, HandleHost{handle}"
     );
+    if composed_locators {
+        text.push_str(locators::IMPORT_LINE);
+    }
     text.push_str(&markers_import(&imports.markers));
-    let _ = writeln!(text, "from {RAW_CALL_MODULE} import AsyncHandle, Handle");
+    if composed_locators {
+        let _ = writeln!(
+            text,
+            "from {RAW_CALL_MODULE} import AsyncHandle, Handle, carried_id"
+        );
+    } else {
+        let _ = writeln!(text, "from {RAW_CALL_MODULE} import AsyncHandle, Handle");
+    }
     if !imports.response.is_empty() {
         let classes = imports.response.iter().copied().collect::<Vec<_>>();
         let _ = writeln!(text, "from {RESPONSE_MODULE} import {}", classes.join(", "));
@@ -1010,6 +1033,34 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
         let names: Vec<&str> = deprecated.into_iter().chain(types).collect();
         let _ = writeln!(text, "from .settings import {}", names.join(", "));
     }
+    text
+}
+
+/// The handles module: each handle's async classes, then their sync twins.
+pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
+    let mut imports = Imports::default();
+    let composed_locators = handles::has_composed_locator(layer);
+    let locator_doc = handles::locator_description(layer);
+    let mut body = String::new();
+    if composed_locators {
+        body.push_str(&locators::closed_list_aliases(layer, &mut imports));
+    }
+    for mode in [ASYNC, SYNC] {
+        for handle in handles {
+            body.push_str(&classes(
+                layer,
+                handle,
+                mode,
+                composed_locators,
+                &locator_doc,
+                &mut imports,
+            )?);
+        }
+    }
+    if composed_locators {
+        body.push_str(locators::WIRE_HELPER);
+    }
+    let mut text = module_header(layer, imports, composed_locators);
     text.push_str(&body);
     Ok(text)
 }

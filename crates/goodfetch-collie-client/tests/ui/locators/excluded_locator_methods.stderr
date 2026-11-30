@@ -1,0 +1,29 @@
+error[E0599]: no method named `r#type` found for reference `&goodfetch_collie_client::Locator` in the current scope
+ --> tests/ui/locators/excluded_locator_methods.rs:4:21
+  |
+4 |     let _ = locator.r#type("hello");
+  |                     ^^^^^^
+  |
+help: there is a method `type_id` with a similar name, but with different arguments
+ --> $RUST/core/src/any.rs
+  |
+  |     fn type_id(&self) -> TypeId;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no method named `page` found for reference `&goodfetch_collie_client::Locator` in the current scope
+ --> tests/ui/locators/excluded_locator_methods.rs:5:21
+  |
+5 |     let _ = locator.page();
+  |                     ^^^^ method not found in `&goodfetch_collie_client::Locator`
+
+error[E0599]: no method named `highlight` found for reference `&goodfetch_collie_client::Locator` in the current scope
+ --> tests/ui/locators/excluded_locator_methods.rs:6:21
+  |
+6 |     let _ = locator.highlight();
+  |                     ^^^^^^^^^ method not found in `&goodfetch_collie_client::Locator`
+
+error[E0599]: no method named `describe` found for reference `&goodfetch_collie_client::Locator` in the current scope
+ --> tests/ui/locators/excluded_locator_methods.rs:7:21
+  |
+7 |     let _ = locator.describe("button");
+  |                     ^^^^^^^^ method not found in `&goodfetch_collie_client::Locator`

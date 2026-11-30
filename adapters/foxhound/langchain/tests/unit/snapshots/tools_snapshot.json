@@ -95,6 +95,21 @@
       "read_only": false
     },
     {
+      "description": "Answers immediately, without waiting, how many elements the locator matches (`0` when nothing matches). To wait for a count, use `wait_for_count` (ADR 0085).",
+      "name": "locator_count",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
       "name": "locator_dblclick",
       "operation_class": "effect",
@@ -1287,6 +1302,21 @@
         "type": "object"
       },
       "read_only": false
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator matches (`0` when nothing matches). To wait for a count, use `wait_for_count` (ADR 0085).",
+      "name": "locator_count",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
@@ -2571,6 +2601,21 @@
         "type": "object"
       },
       "read_only": false
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator matches (`0` when nothing matches). To wait for a count, use `wait_for_count` (ADR 0085).",
+      "name": "locator_count",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
@@ -5171,6 +5216,21 @@
         "type": "object"
       },
       "read_only": false
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator matches (`0` when nothing matches). To wait for a count, use `wait_for_count` (ADR 0085).",
+      "name": "locator_count",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",

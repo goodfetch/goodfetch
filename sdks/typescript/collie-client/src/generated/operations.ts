@@ -55,6 +55,7 @@ export interface CollieOperationTypes {
   "locator.check": { params: ForceLocatorParams; result: Acted };
   "locator.clear": { params: ForceLocatorParams; result: Acted };
   "locator.click": { params: ClickParams; result: Acted };
+  "locator.count": { params: LocatorQueryParams; result: Counted };
   "locator.dblclick": { params: DblclickParams; result: Acted };
   "locator.drag_to": { params: DragToParams; result: Acted };
   "locator.evaluate_all": { params: LocatorEvaluateAllParams; result: Evaluated };
@@ -219,6 +220,7 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "locator.check": { experimental: true, deprecated: undefined },
   "locator.clear": { experimental: true, deprecated: undefined },
   "locator.click": { experimental: true, deprecated: undefined },
+  "locator.count": { experimental: true, deprecated: undefined },
   "locator.dblclick": { experimental: true, deprecated: undefined },
   "locator.drag_to": { experimental: true, deprecated: undefined },
   "locator.evaluate_all": { experimental: true, deprecated: undefined },
@@ -383,6 +385,7 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "locator.check": "locator.check",
   "locator.clear": "locator.clear",
   "locator.click": "locator.click",
+  "locator.count": "locator.count",
   "locator.dblclick": "locator.dblclick",
   "locator.drag_to": "locator.dragTo",
   "locator.evaluate_all": "locator.evaluateAll",
@@ -547,6 +550,7 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "locator.check": "effect",
   "locator.clear": "effect",
   "locator.click": "effect",
+  "locator.count": "read",
   "locator.dblclick": "effect",
   "locator.drag_to": "effect",
   "locator.evaluate_all": "effect",
@@ -1113,6 +1117,16 @@ export class CollieOperations {
   locatorClick(params: ClickParams, options: CallOptions = {}): Promise<Acted> {
     warnExperimental("locator.click");
     return this.#caller.call("locator.click", params, options);
+  }
+
+  /**
+   * Answers immediately, without waiting, how many elements the locator matches (`0` when nothing matches). To wait for a count, use `wait_for_count` (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorCount(params: LocatorQueryParams, options: CallOptions = {}): Promise<Counted> {
+    warnExperimental("locator.count");
+    return this.#caller.call("locator.count", params, options);
   }
 
   /**

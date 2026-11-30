@@ -1077,6 +1077,24 @@ pub const LOCATOR_IS_HIDDEN: Operation = Operation {
     arrived_in: ARRIVED_IN,
 };
 
+/// `locator.count`.
+pub const LOCATOR_COUNT: Operation = Operation {
+    name: "locator.count",
+    description: "Answers immediately, without waiting, how many elements the locator matches (`0` when nothing matches). To wait for a count, use `wait_for_count` (ADR 0085).",
+    class: OperationClass::Read,
+    kind: OperationKind::Query,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<LocatorQueryParams>,
+    result: schema_of::<waits::Counted>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `locator.click`.
 pub const LOCATOR_CLICK: Operation = Operation {
     name: "locator.click",
@@ -2243,6 +2261,7 @@ pub const ENTRIES: Entries = Entries {
         actions::LOCATOR_SCROLL_INTO_VIEW_IF_NEEDED,
         LOCATOR_IS_VISIBLE,
         LOCATOR_IS_HIDDEN,
+        LOCATOR_COUNT,
         input::PAGE_KEYBOARD_DOWN,
         input::PAGE_KEYBOARD_UP,
         input::PAGE_KEYBOARD_PRESS,

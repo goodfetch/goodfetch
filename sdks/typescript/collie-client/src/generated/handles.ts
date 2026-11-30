@@ -2,6 +2,7 @@
 
 import { typedBy, type TypedBy } from "../field-values.ts";
 import { defined, timeoutOf, type HandleHost, type Listener, type OpenedEvents, type Opens, type Subscription } from "../handle.ts";
+import { byRole, byTestId, byText, locatorByChild, locatorByOnPage, locatorChild, locatorCombine, locatorFilter, locatorOnPage, locatorPick, selectOptionsOnWire, textInputOnWire, type FilterOptions, type GetByRoleOptions, type SelectOptionValue, type TextInput, type TextMatch, type TextOptions } from "../locator.ts";
 import { warnEntry, warnExperimental } from "../markers.ts";
 import { Handle } from "../raw-call.ts";
 import { Response } from "../response.ts";
@@ -864,14 +865,64 @@ export class Page extends Handle implements AsyncDisposable {
    * `xpath=`, never piercing shadow roots), or a semantic `by` constructor
    * (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
    * `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
-   * ordered chain of composition steps resolved in one page read. Whether it
-   * reaches inside a closed shadow root depends on the browser (ADR 0121): CSS
-   * and `getBy*` reach open roots only today.
+   * ordered chain of composition steps resolved in one page read. On Chromium,
+   * CSS and `getBy*` also reach closed author shadow roots (never user-agent
+   * roots, never through XPath), so a locator unique on Firefox or WebKit can
+   * raise `target_not_unique` there (ADR 0121).
    *
    * Built without a call (ADR 0099).
    */
-  locator(selector: types.Locator["selector"]): Locator {
-    return new Locator(this.#host.child<types.Locator>({ pageId: this.#host.id, selector }));
+  locator(selector: string, options?: FilterOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorOnPage(this.#host.id, selector, options, idOfLocator)));
+  }
+
+  /**
+   * Matches elements by explicit or implicit WAI-ARIA role and optional accessible name / state filters (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByRole(role: types.AriaRole, options?: GetByRoleOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByOnPage(this.#host.id, byRole(role, options))));
+  }
+
+  /**
+   * Matches the deepest elements whose normalized text matches `text` (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByText(text: TextMatch, options?: TextOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByOnPage(this.#host.id, byText("text", text, options))));
+  }
+
+  /**
+   * Matches form controls associated with a `<label>`, `aria-labelledby`, or `aria-label` matching `text` (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByLabel(text: TextMatch, options?: TextOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByOnPage(this.#host.id, byText("label", text, options))));
+  }
+
+  /**
+   * Matches elements whose `placeholder` attribute matches `text` (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByPlaceholder(text: TextMatch, options?: TextOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByOnPage(this.#host.id, byText("placeholder", text, options))));
+  }
+
+  /**
+   * Matches elements whose `alt` attribute matches `text` (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByAltText(text: TextMatch, options?: TextOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByOnPage(this.#host.id, byText("alt_text", text, options))));
+  }
+
+  /**
+   * Matches elements whose `title` attribute matches `text` (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByTitle(text: TextMatch, options?: TextOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByOnPage(this.#host.id, byText("title", text, options))));
+  }
+
+  /**
+   * Matches elements whose configured `locator.test_id_attribute` (`data-testid` by default) matches `testId` (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByTestId(testId: TextMatch): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByOnPage(this.#host.id, byTestId(testId))));
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -941,6 +992,16 @@ export class Locator extends Handle {
   }
 
   /**
+   * Answers immediately, without waiting, how many elements the locator matches (`0` when nothing matches). To wait for a count, use `wait_for_count` (ADR 0085).
+   *
+   * @experimental
+   */
+  async count(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Counted["count"]> {
+    warnExperimental("locator.count");
+    return (await this.#host.call("locator.count", { locator: this.#host.id }, { signal: options.signal })).count;
+  }
+
+  /**
    * Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
    *
    * @experimental
@@ -955,9 +1016,9 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async dragTo(target: types.DragToParams["target"], options: { readonly force?: types.DragToParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async dragTo(target: Locator, options: { readonly force?: types.DragToParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.drag_to");
-    return this.#host.call("locator.drag_to", defined({ locator: this.#host.id, target, force: options.force }), { signal: options.signal });
+    return this.#host.call("locator.drag_to", defined({ locator: this.#host.id, target: idOfLocator(target), force: options.force }), { signal: options.signal });
   }
 
   /**
@@ -975,9 +1036,10 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async fill(value: types.FillParams["value"], options: { readonly force?: types.FillParams["force"] | undefined; readonly secret?: types.FillParams["secret"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async fill(value: TextInput, options: { readonly force?: types.FillParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.fill");
-    return this.#host.call("locator.fill", defined({ locator: this.#host.id, value, force: options.force, secret: options.secret }), { signal: options.signal });
+    const [text, secret] = textInputOnWire(value);
+    return this.#host.call("locator.fill", defined({ locator: this.#host.id, value: text, force: options.force, secret }), { signal: options.signal });
   }
 
   /**
@@ -1035,9 +1097,10 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async pressSequentially(text: types.PressSequentiallyParams["text"], options: { readonly delay?: types.PressSequentiallyParams["delay"] | undefined; readonly force?: types.PressSequentiallyParams["force"] | undefined; readonly secret?: types.PressSequentiallyParams["secret"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async pressSequentially(text: TextInput, options: { readonly delay?: types.PressSequentiallyParams["delay"] | undefined; readonly force?: types.PressSequentiallyParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.press_sequentially");
-    return this.#host.call("locator.press_sequentially", defined({ locator: this.#host.id, text, delay: options.delay, force: options.force, secret: options.secret }), { signal: options.signal });
+    const [value, secret] = textInputOnWire(text);
+    return this.#host.call("locator.press_sequentially", defined({ locator: this.#host.id, text: value, delay: options.delay, force: options.force, secret }), { signal: options.signal });
   }
 
   /**
@@ -1065,9 +1128,9 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async selectOption(values: types.SelectOptionParams["values"], options: { readonly force?: types.SelectOptionParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.SelectedOptions["values"]> {
+  async selectOption(values: SelectOptionValue | readonly SelectOptionValue[], options: { readonly force?: types.SelectOptionParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.SelectedOptions["values"]> {
     warnExperimental("locator.select_option");
-    return (await this.#host.call("locator.select_option", defined({ locator: this.#host.id, values, force: options.force }), { signal: options.signal })).values;
+    return (await this.#host.call("locator.select_option", defined({ locator: this.#host.id, values: selectOptionsOnWire(values), force: options.force }), { signal: options.signal })).values;
   }
 
   /**
@@ -1148,6 +1211,123 @@ export class Locator extends Handle {
   async waitForFunction(function_: types.LocatorWaitForFunctionParams["function"], options: { readonly arg?: types.LocatorWaitForFunctionParams["arg"] | undefined; readonly pollingInterval?: types.LocatorWaitForFunctionParams["pollingInterval"] | undefined; readonly timeout?: types.LocatorWaitForFunctionParams["timeout"] | undefined; readonly world?: types.LocatorWaitForFunctionParams["world"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<NonNullable<types.Evaluated["value"]> | null> {
     warnExperimental("locator.wait_for_function");
     return (await this.#host.call("locator.wait_for_function", defined({ locator: this.#host.id, function: function_, arg: options.arg, pollingInterval: options.pollingInterval, timeout: timeoutOf(options.timeout, "timeout.wait"), world: options.world }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } })).value ?? null;
+  }
+
+  /**
+   * A locator (ADR 0085): what an action looks for on a page, resolved
+   * again at each use, never a handle on an element. Carries either a root CSS
+   * selector (piercing open shadow roots), an XPath expression (`//`, `..` or
+   * `xpath=`, never piercing shadow roots), or a semantic `by` constructor
+   * (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
+   * `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
+   * ordered chain of composition steps resolved in one page read. On Chromium,
+   * CSS and `getBy*` also reach closed author shadow roots (never user-agent
+   * roots, never through XPath), so a locator unique on Firefox or WebKit can
+   * raise `target_not_unique` there (ADR 0121).
+   *
+   * Scoped under this locator. Built without a call (ADR 0099).
+   */
+  locator(selector: string, options?: FilterOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorChild(this.#host.id, selector, options, idOfLocator)));
+  }
+
+  /**
+   * Matches descendant elements by explicit or implicit WAI-ARIA role and optional accessible name / state filters (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByRole(role: types.AriaRole, options?: GetByRoleOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByChild(this.#host.id, byRole(role, options))));
+  }
+
+  /**
+   * Matches descendant elements whose normalized text matches `text` (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByText(text: TextMatch, options?: TextOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByChild(this.#host.id, byText("text", text, options))));
+  }
+
+  /**
+   * Matches descendant form controls associated with a label matching `text` (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByLabel(text: TextMatch, options?: TextOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByChild(this.#host.id, byText("label", text, options))));
+  }
+
+  /**
+   * Matches descendant elements whose `placeholder` attribute matches `text` (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByPlaceholder(text: TextMatch, options?: TextOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByChild(this.#host.id, byText("placeholder", text, options))));
+  }
+
+  /**
+   * Matches descendant elements whose `alt` attribute matches `text` (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByAltText(text: TextMatch, options?: TextOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByChild(this.#host.id, byText("alt_text", text, options))));
+  }
+
+  /**
+   * Matches descendant elements whose `title` attribute matches `text` (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByTitle(text: TextMatch, options?: TextOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByChild(this.#host.id, byText("title", text, options))));
+  }
+
+  /**
+   * Matches descendant elements whose configured `locator.test_id_attribute` matches `testId` (ADR 0085). Built without a call (ADR 0099).
+   */
+  getByTestId(testId: TextMatch): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorByChild(this.#host.id, byTestId(testId))));
+  }
+
+  /**
+   * Narrows this locator by text, descendant locator, or visibility, resolved in the engine (ADR 0085). Built without a call (ADR 0099).
+   */
+  filter(options: FilterOptions): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorFilter(this.#host.id, options, idOfLocator)));
+  }
+
+  /**
+   * Keeps only elements matched by both this locator and `locator` (ADR 0085). Built without a call (ADR 0099).
+   */
+  and(locator: Locator): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorCombine(this.#host.id, "and", locator, idOfLocator)));
+  }
+
+  /**
+   * Matches elements from either this locator or `locator`, in document order without duplicates (ADR 0085). Built without a call (ADR 0099).
+   */
+  or(locator: Locator): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorCombine(this.#host.id, "or", locator, idOfLocator)));
+  }
+
+  /**
+   * Opts out of strictness: picks the first matching element (ADR 0085). Built without a call (ADR 0099).
+   */
+  first(): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorPick(this.#host.id, { kind: "first" })));
+  }
+
+  /**
+   * Opts out of strictness: picks the last matching element (ADR 0085). Built without a call (ADR 0099).
+   */
+  last(): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorPick(this.#host.id, { kind: "last" })));
+  }
+
+  /**
+   * Opts out of strictness: picks the zero-based `index`-th matching element, negative counting from the end (ADR 0085). Built without a call (ADR 0099).
+   */
+  nth(index: number): Locator {
+    return new Locator(this.#host.child<types.Locator>(locatorPick(this.#host.id, { kind: "nth", index })));
+  }
+
+  /**
+   * Answers immediately, without waiting, one `Locator` per currently matching element (in one `locator.count` round trip). Takes no timeout (ADR 0085).
+   */
+  async all(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<Locator[]> {
+    const total = await this.count(options);
+    return Array.from({ length: total }, (_, index) => this.nth(index));
   }
 }
 

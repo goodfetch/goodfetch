@@ -4527,3 +4527,119 @@ entry = "none"
 reason = "What a declared Effect answered, narrowed on `source`: performed, journal, reconciled, or unknown (ADR 0106)."
 words = ["effect", "result"]
 form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "TextMatch"
+entry = "none"
+reason = "Text matched by a locator constructor or declarative filter: string or RegExp (ADRs 0081, 0085)."
+words = ["text", "match"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "TextOptions"
+entry = "none"
+reason = "Options for text-matching locator constructors (`exact`) (ADR 0085)."
+only = "TypeScript options object for text-matching constructors; Python uses keyword arguments and Rust uses `TextMatch::exact`."
+words = ["text", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "GetByRoleOptions"
+entry = "none"
+reason = "Options for `getByRole`: accessible name and ARIA state filters (ADR 0085)."
+only = "TypeScript options object for `getByRole`; Python uses keyword arguments and Rust uses `ByRole`."
+words = ["get", "by", "role", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "FilterOptions"
+entry = "none"
+reason = "Declarative filter options for `locator()` and `locator.filter()` (ADR 0085)."
+only = "TypeScript options object for `locator.filter`; Python uses keyword arguments and Rust uses `Filter`."
+words = ["filter", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "SelectOptionValue"
+entry = "none"
+reason = "One `<option>` matcher passed to `locator.selectOption` (ADR 0085)."
+only = "Rust uses `SelectOptions` and protocol `SelectOption` via `From` conversions."
+words = ["select", "option", "value"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "Permission"
+entry = "none"
+reason = "Browser permissions accepted by `browser.permissions`, derived from generated `Settings` (ADRs 0083, 0085)."
+only = "TypeScript derives `Permission` from generated `Settings`; Python generates `Permission` in `generated/handles.py` and Rust re-exports protocol `BrowserPermission`."
+words = ["permission"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "SecretPlaceholder"
+entry = "none"
+reason = "A named Secret placeholder accepted only by Secret-taking positions such as `fill` and `pressSequentially` (ADR 0092)."
+words = ["secret", "placeholder"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "SecretPlaceholder"
+member = "constructor"
+entry = "none"
+reason = "Guarded by a private symbol; construct through `secret()` (ADR 0092)."
+only = "TypeScript class constructor; Rust and Python expose `secret()`."
+words = ["secret", "placeholder"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "SecretPlaceholder"
+member = "name"
+entry = "none"
+reason = "The placeholder's name, matching a `secrets.<name>` binding (ADR 0092)."
+only = "Python exposes `name` as a frozen dataclass field; Rust and TypeScript expose it as a member."
+words = ["name"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "SecretPlaceholder"
+member = "toString"
+entry = "none"
+reason = "Shows only the placeholder's name, never a Secret value (ADR 0092)."
+only = "TypeScript string conversion method; Python defines `__repr__` and Rust implements `Debug`."
+words = ["to", "string"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "secret"
+entry = "none"
+reason = "Constructs a `SecretPlaceholder` naming a bound Secret (ADR 0092)."
+words = ["secret"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "TextInput"
+entry = "none"
+reason = "Text input for `locator.fill` and `locator.pressSequentially`: string or `SecretPlaceholder` (ADRs 0085, 0092)."
+words = ["text", "input"]
+form = "type"

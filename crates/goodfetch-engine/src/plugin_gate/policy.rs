@@ -97,7 +97,8 @@ pub fn classify_page_method(method: &str) -> Option<PluginAction> {
         | "locator.wait_for"
         | "locator.wait_for_count"
         | "locator.is_visible"
-        | "locator.is_hidden" => Some(PluginAction::PageRead),
+        | "locator.is_hidden"
+        | "locator.count" => Some(PluginAction::PageRead),
         _ => None,
     }
 }

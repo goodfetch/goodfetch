@@ -2170,6 +2170,35 @@ impl Pages {
         Ok(LocatorBool { value })
     }
 
+    /// Answers `locator.count` in one page read, never taking a Gesture turn
+    /// and never waiting (ADR 0085).
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %locator.page_id.0, operation = operation, run_id = tracing::field::Empty))]
+    async fn count_locator(
+        &self,
+        operation: &'static str,
+        locator: Locator,
+        context: &CallContext,
+    ) -> Result<goodfetch_protocol::page::waits::Counted, CallError> {
+        let (page, _) = self
+            .open(&locator.page_id, |_| Ok(None), Some(context))
+            .await?;
+        tracing::Span::current().record("run_id", page.run.identity.id().as_str());
+        let count = page
+            .life
+            .call(
+                PageEvent::read(context.surface().acts_for_model()),
+                guard::count(
+                    &page.driver,
+                    &page.owner,
+                    operation,
+                    crate::locator::LocatorRef::of(&locator),
+                    &page.test_id_attribute,
+                ),
+            )
+            .await?;
+        Ok(goodfetch_protocol::page::waits::Counted { count })
+    }
+
     /// Fills `params.locator` with either a literal `value` or a bound
     /// `secret` placeholder (ADR 0092, ticket #733). Literal strings such as
     /// `"%PATH%"` are typed verbatim; Secret placeholders are always passed

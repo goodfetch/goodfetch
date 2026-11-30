@@ -408,6 +408,60 @@ covers = [
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-rust = ["daemon"] }
 
+# Locators by what a user sees, actions that wait for one actionable element,
+# and one obvious way per task (ADRs 0085, 0092 and 0121; issue 1237):
+# - Scripted engine (`locators-wire-and-errors`): semantic constructors,
+#   composition (`filter`, `and`, `or`, `first`, `last`, `nth`), ergonomic
+#   actions (`fill` with `secret()`, `select_option`, `drag_to`, `force`),
+#   immediate queries (`is_visible`, `is_hidden`, `count`, `all`), and
+#   `target_not_unique` / `target_unsupported` / `selector_invalid` errors.
+#   Played attached and daemon in TypeScript and Python (asyncio, Trio, sync),
+#   and as the Daemon Rust's client crate reaches.
+# - Proving ground (`locators-dependent-form-and-actionability`): fills and
+#   reads `quotes/1` without a sleep (oracle verified), verifies
+#   `target_not_unique` in the SDK's spelling, immediate queries, `target_unsupported`
+#   with its three fields, `force` unguarded click, and `selector_invalid` for
+#   `text=` and `:has-text()`. Attached in TypeScript and Python (three ways),
+#   linked in Rust.
+[[capability]]
+name = "locators"
+
+[[capability.case]]
+id = "locators-wire-and-errors"
+covers = [
+  "story:11-78",
+  "story:11-79",
+  "story:11-80",
+  "operation:locator.count",
+  "operation:locator.is_visible",
+  "operation:locator.is_hidden",
+  "operation:locator.select_option",
+  "operation:locator.drag_to",
+  "operation:locator.press_sequentially",
+  "error:selector_invalid",
+  "error:target_not_unique",
+  "error:target_unsupported",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+[[capability.case]]
+id = "locators-dependent-form-and-actionability"
+covers = [
+  "story:11-78",
+  "story:11-79",
+  "story:11-80",
+  "operation:locator.count",
+  "operation:locator.is_visible",
+  "operation:locator.is_hidden",
+  "operation:locator.select_option",
+  "error:selector_invalid",
+  "error:target_not_unique",
+  "error:target_unsupported",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = ["attached", "linked"]
+
 # `page.request` through the page's Session (issue 1303, ADRs 0085 and
 # 0118), on the Proving ground: the request carries the cookie a page of
 # the Session got and leaves through the Run's proxy, as the Proving

@@ -40,6 +40,7 @@
 mod holders;
 mod index;
 mod listeners;
+mod locators;
 pub(crate) mod plugins;
 mod raw_call;
 mod reads;
@@ -134,8 +135,10 @@ pub(super) fn generate(root: &Path, layer: &Layer) -> Result<BTreeMap<String, Ve
         "the Rust client's handles name `goodfetch-protocol`'s types, which the workspace lacks",
     )?;
     let handles = handles::handles(layer)?;
-    let mut asynchronous = Module::new(Twin::Async);
-    let mut blocking = Module::new(Twin::Blocking);
+    let composed_locators = handles::has_composed_locator(layer);
+    let locator_doc = handles::locator_description(layer);
+    let mut asynchronous = Module::new(Twin::Async, composed_locators, locator_doc.clone());
+    let mut blocking = Module::new(Twin::Blocking, composed_locators, locator_doc);
     let mut listeners = Vec::new();
     for handle in &handles {
         let model = HandleModel::new(&index, layer, handle)?;
@@ -843,15 +846,19 @@ impl Twin {
 
 struct Module {
     twin: Twin,
+    composed_locators: bool,
+    locator_doc: String,
     body: String,
     /// The setters of each builder, each type's once.
     setters: BTreeMap<(Builds, String), BTreeMap<String, String>>,
 }
 
 impl Module {
-    fn new(twin: Twin) -> Self {
+    fn new(twin: Twin, composed_locators: bool, locator_doc: String) -> Self {
         Self {
             twin,
+            composed_locators,
+            locator_doc,
             body: String::new(),
             setters: BTreeMap::new(),
         }
@@ -908,7 +915,7 @@ impl Module {
         );
     }
 
-    fn handle(&mut self, model: &HandleModel) {
+    fn record_setters(&mut self, model: &HandleModel) {
         for ((builds, params), setters) in &model.setters {
             let own = self.setters.entry((*builds, params.clone())).or_default();
             for (name, setter) in setters {
@@ -928,6 +935,10 @@ impl Module {
                 });
             }
         }
+    }
+
+    fn handle(&mut self, model: &HandleModel) {
+        self.record_setters(model);
         for sub_object in &model.sub_objects {
             self.open(
                 &comment(&format!(
@@ -997,13 +1008,29 @@ impl Module {
         for built in &model.builders {
             self.builder(built);
         }
+        if self.composed_locators && model.namespace == "page" {
+            self.body.push_str(&locators::page_members(self.twin));
+        }
+        if self.composed_locators && model.namespace == "locator" {
+            self.body
+                .push_str(&locators::locator_members(self.twin, &self.locator_doc));
+        }
         self.body.push_str("}\n");
+        if self.composed_locators && model.namespace == "locator" {
+            self.body.push_str(locators::locator_trait_impls());
+        }
         if let Some(listener) = &model.listener {
             self.body.push_str(&listener.values(self.twin));
         }
     }
 
     fn member(&mut self, member: &MemberModel) {
+        if self.composed_locators
+            && let Some(overridden) = locators::override_member(member, self.twin)
+        {
+            self.body.push_str(&overridden);
+            return;
+        }
         let _ = write!(self.body, "\n{}", indent(&member.doc));
         if let Some(deprecated) = &member.deprecated {
             let _ = write!(self.body, "    {deprecated}");

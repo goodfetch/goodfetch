@@ -42,7 +42,7 @@ async function check(
   // The locator waits' states and non-waiting questions, whose checks arm
   // nothing and leave a gesture's arm in place.
   const WAITS = ["attached", "detached", "visible", "hidden", "count"];
-  const QUESTIONS = ["is_visible", "is_hidden"];
+  const QUESTIONS = ["is_visible", "is_hidden", "count_query"];
   // An arm a cancelled call left behind never outlives the next check.
   if (!WAITS.includes(action) && !QUESTIONS.includes(action)) world[ARM]?.disarm();
   const end = performance.now() + slice;
@@ -220,6 +220,9 @@ async function check(
     }
     if (WAITS.includes(action)) return reached(found);
     if (QUESTIONS.includes(action)) {
+      if (action === "count_query") {
+        return { state: "answer_count", count: found.length };
+      }
       if (found.length > 1) {
         return {
           ...waiting("unique", `${found.length} elements match`),

@@ -88,6 +88,38 @@ pub(super) use self::reads::{Read, Reads};
 use super::layer::{Deprecation, Kind, Layer, Operation, Stability};
 use super::naming;
 
+/// Whether `layer` carries the composed `Locator` wire schema (`by`, `steps`)
+/// and `locator.count`, enabling Playwright-style locator constructors,
+/// composition, `all()`, and ergonomic locator action inputs on `Page` and
+/// `Locator` (ADR 0085). Synthetic test catalogs with a plain `{ page_id,
+/// selector }` locator omit these so their form snapshots stay minimal.
+pub(super) fn has_composed_locator(layer: &Layer) -> bool {
+    let Some(locator) = layer.definitions.get("Locator") else {
+        return false;
+    };
+    let Some(properties) = locator.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    properties.contains_key("by")
+        && properties.contains_key("steps")
+        && layer
+            .operations
+            .iter()
+            .any(|operation| operation.name == "locator.count")
+}
+
+/// The catalog schema description of `Locator`, carried on every `locator()`
+/// constructor so the ADR 0121 closed-root note is never duplicated by hand.
+pub(super) fn locator_description(layer: &Layer) -> String {
+    layer
+        .definitions
+        .get("Locator")
+        .and_then(|definition| definition.get("description"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// The namespaces whose handles the generators write so far; each other
 /// one joins with the ticket that builds its value.
 pub(super) const HANDLES: [&str; 6] = [

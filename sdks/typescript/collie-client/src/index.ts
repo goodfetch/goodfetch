@@ -37,6 +37,17 @@ export {
   type PageEvents,
   type WebSocketEvents,
 } from "./generated/handles.ts";
+export {
+  SecretPlaceholder,
+  secret,
+  type FilterOptions,
+  type GetByRoleOptions,
+  type Permission,
+  type SelectOptionValue,
+  type TextInput,
+  type TextMatch,
+  type TextOptions,
+} from "./locator.ts";
 export type { Listener, Subscription } from "./handle.ts";
 export type { Handle, RawCallOptions, RawParams } from "./raw-call.ts";
 export type { Sequence } from "./sequence.ts";
@@ -92,6 +103,7 @@ export type {
 } from "./generated/plugins.ts";
 export type {
   Acted,
+  AriaRole,
   BlockCause,
   BrowserLaunchParams,
   BrowserLaunchResult,
@@ -116,6 +128,7 @@ export type {
   IdentityExportParams,
   IdentityExported,
   IdentityImportParams,
+  InputFile,
   Lifecycle,
   ModelCompleteParams,
   ModelCompleteResult,
@@ -152,6 +165,7 @@ export type {
   SearchQueryResult,
   SecretResolveParams,
   SecretResolveResult,
+  SelectOption,
   SavedIdentityInfo,
   SessionClosed,
   SettingsExplanation,

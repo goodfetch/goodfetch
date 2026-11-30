@@ -34,6 +34,7 @@ mod handlerless_starts;
 mod interrupt;
 mod key_value_store;
 mod limits;
+mod locators;
 mod logging;
 mod page;
 mod product_and_provisioning;

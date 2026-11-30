@@ -247,6 +247,11 @@ pub(crate) enum Seen {
         /// The boolean answer.
         value: bool,
     },
+    /// A non-waiting count question's immediate answer (`locator.count`).
+    AnswerCount {
+        /// How many elements matched right now (`0` when none matches).
+        count: u64,
+    },
     /// It is not, at the step `step`.
     Waiting {
         /// The condition that did not hold, such as `visible` or `unique`.

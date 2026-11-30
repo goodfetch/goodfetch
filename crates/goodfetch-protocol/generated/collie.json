@@ -8768,7 +8768,7 @@
     },
     "Locator": {
       "additionalProperties": false,
-      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. Carries either a root CSS\nselector (piercing open shadow roots), an XPath expression (`//`, `..` or\n`xpath=`, never piercing shadow roots), or a semantic `by` constructor\n(`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,\n`getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional\nordered chain of composition steps resolved in one page read. Whether it\nreaches inside a closed shadow root depends on the browser (ADR 0121): CSS\nand `getBy*` reach open roots only today.",
+      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. Carries either a root CSS\nselector (piercing open shadow roots), an XPath expression (`//`, `..` or\n`xpath=`, never piercing shadow roots), or a semantic `by` constructor\n(`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,\n`getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional\nordered chain of composition steps resolved in one page read. On Chromium,\nCSS and `getBy*` also reach closed author shadow roots (never user-agent\nroots, never through XPath), so a locator unique on Firefox or WebKit can\nraise `target_not_unique` there (ADR 0121).",
       "properties": {
         "by": {
           "anyOf": [
@@ -29972,6 +29972,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Answers immediately, without waiting, how many elements the locator matches (`0` when nothing matches). To wait for a count, use `wait_for_count` (ADR 0085).",
+      "events": [],
+      "kind": "query",
+      "name": "locator.count",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/Counted"
       },
       "stability": "experimental"
     },

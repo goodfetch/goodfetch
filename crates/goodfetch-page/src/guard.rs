@@ -833,7 +833,10 @@ async fn attempt(
             Seen::Scrolled if matches!(request.action, Action::Scroll) => {
                 return Ok(Acted::default());
             }
-            Seen::Ready { .. } | Seen::Answer { .. } | Seen::Scrolled => {
+            Seen::Ready { .. }
+            | Seen::Answer { .. }
+            | Seen::AnswerCount { .. }
+            | Seen::Scrolled => {
                 return Err(mismatched(&seen));
             }
             Seen::Invalid { selector, message } => {
@@ -1674,9 +1677,8 @@ pub(crate) async fn wait(
             | Seen::Done
             | Seen::Selected { .. }
             | Seen::Unsupported { .. }
-            | Seen::Answer { .. }) => {
-                return Err(mismatched(&seen));
-            }
+            | Seen::Answer { .. }
+            | Seen::AnswerCount { .. }) => return Err(mismatched(&seen)),
             Seen::Invalid { selector, message } => {
                 return Err(locator::unparsed(selector.as_deref(), &message));
             }
@@ -1758,6 +1760,45 @@ pub(crate) async fn ask(
     }
 }
 
+/// Evaluates `locator.count` in one page read through `page_reads::Reads`,
+/// returning `0` immediately when nothing matches and never waiting (ADRs 0085
+/// and 0140).
+///
+/// # Errors
+///
+/// `selector_invalid`, `pattern_unsupported` or `invalid_params` when the
+/// locator is invalid.
+pub(crate) async fn count(
+    page: &PageDriver,
+    owner: &PageOwner,
+    operation: &'static str,
+    locator: LocatorRef<'_>,
+    test_id_attribute: &str,
+) -> Result<u64, CallError> {
+    locator::validate(locator)?;
+    let argument = check::wait_argument(
+        (locator.selector, locator.by, locator.steps),
+        "count_query",
+        (None, None),
+        Duration::ZERO,
+        test_id_attribute,
+    );
+    let reads = owner.reads(CdpPage::of(page)).await?;
+    let Some(seen) = reads
+        .call_guard::<_, Seen>(&GUARD_BUNDLE, CALL_CHECK, &argument, operation)
+        .await?
+    else {
+        return Ok(0);
+    };
+    match seen {
+        Seen::AnswerCount { count } => Ok(count),
+        Seen::Invalid { selector, message } => {
+            Err(locator::unparsed(selector.as_deref(), &message))
+        }
+        other => Err(mismatched(&other)),
+    }
+}
+
 fn target_not_unique_now(form: Form, locator: LocatorRef<'_>, matches: Vec<String>) -> CallError {
     let target = locator::render(form, locator, None);
     let matches: Vec<TargetMatch> = matches
@@ -1822,6 +1863,7 @@ fn at_deadline(asked: Asked<'_>, last: Seen, elapsed: Duration) -> CallError {
         | Seen::Unsupported { .. }
         | Seen::Ready { .. }
         | Seen::Answer { .. }
+        | Seen::AnswerCount { .. }
         | Seen::Invalid { .. } => (
             Step::ReceivesEvents,
             "the target was ready".to_owned(),

@@ -316,9 +316,10 @@ pub enum LocatorBy {
 /// `xpath=`, never piercing shadow roots), or a semantic `by` constructor
 /// (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
 /// `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
-/// ordered chain of composition steps resolved in one page read. Whether it
-/// reaches inside a closed shadow root depends on the browser (ADR 0121): CSS
-/// and `getBy*` reach open roots only today.
+/// ordered chain of composition steps resolved in one page read. On Chromium,
+/// CSS and `getBy*` also reach closed author shadow roots (never user-agent
+/// roots, never through XPath), so a locator unique on Firefox or WebKit can
+/// raise `target_not_unique` there (ADR 0121).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Locator {

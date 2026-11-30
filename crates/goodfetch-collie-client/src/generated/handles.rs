@@ -1529,9 +1529,10 @@ impl Page {
     /// `xpath=`, never piercing shadow roots), or a semantic `by` constructor
     /// (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
     /// `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
-    /// ordered chain of composition steps resolved in one page read. Whether it
-    /// reaches inside a closed shadow root depends on the browser (ADR 0121): CSS
-    /// and `getBy*` reach open roots only today.
+    /// ordered chain of composition steps resolved in one page read. On Chromium,
+    /// CSS and `getBy*` also reach closed author shadow roots (never user-agent
+    /// roots, never through XPath), so a locator unique on Firefox or WebKit can
+    /// raise `target_not_unique` there (ADR 0121).
     ///
     /// Built without a call (ADR 0099).
     #[must_use]
@@ -1543,6 +1544,83 @@ impl Page {
                 by: None,
                 steps: <Vec<::goodfetch_protocol::page::LocatorStep>>::default(),
             }),
+        }
+    }
+
+    /// Matches elements by explicit or implicit WAI-ARIA role and optional accessible name / state filters (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_role(&self, role: impl Into<crate::ByRole>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::page_by(
+                self.host.id().clone(),
+                role.into().into_wire(),
+            )),
+        }
+    }
+
+    /// Matches the deepest elements whose normalized text matches `text` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_text(&self, text: impl Into<crate::TextMatch>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::page_by(
+                self.host.id().clone(),
+                crate::locator::by_text(text.into()),
+            )),
+        }
+    }
+
+    /// Matches form controls associated with a `<label>`, `aria-labelledby`, or `aria-label` matching `text` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_label(&self, text: impl Into<crate::TextMatch>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::page_by(
+                self.host.id().clone(),
+                crate::locator::by_label(text.into()),
+            )),
+        }
+    }
+
+    /// Matches elements whose `placeholder` attribute matches `text` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_placeholder(&self, text: impl Into<crate::TextMatch>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::page_by(
+                self.host.id().clone(),
+                crate::locator::by_placeholder(text.into()),
+            )),
+        }
+    }
+
+    /// Matches elements whose `alt` attribute matches `text` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_alt_text(&self, text: impl Into<crate::TextMatch>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::page_by(
+                self.host.id().clone(),
+                crate::locator::by_alt_text(text.into()),
+            )),
+        }
+    }
+
+    /// Matches elements whose `title` attribute matches `text` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_title(&self, text: impl Into<crate::TextMatch>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::page_by(
+                self.host.id().clone(),
+                crate::locator::by_title(text.into()),
+            )),
+        }
+    }
+
+    /// Matches elements whose configured `locator.test_id_attribute` (`data-testid` by default) matches `test_id` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_test_id(&self, test_id: impl Into<crate::TextMatch>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::page_by(
+                self.host.id().clone(),
+                crate::locator::by_test_id(test_id.into()),
+            )),
         }
     }
 }
@@ -1702,6 +1780,27 @@ impl Locator {
         )
     }
 
+    /// Answers immediately, without waiting, how many elements the locator matches (`0` when nothing matches). To wait for a count, use `wait_for_count` (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn count(&self) -> crate::Query<u64, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.count", true, None);
+        let query: crate::Query<
+            ::goodfetch_protocol::page::waits::Counted,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.query(
+            "locator.count",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        query.map(|result| result.count)
+    }
+
     /// Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -1736,7 +1835,7 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn drag_to(
         &self,
-        target: ::goodfetch_protocol::page::Locator,
+        target: impl Into<::goodfetch_protocol::page::Locator>,
     ) -> crate::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::actions::DragToParams,
@@ -1746,7 +1845,7 @@ impl Locator {
             "locator.drag_to",
             ::goodfetch_protocol::page::actions::DragToParams {
                 locator: self.host.id().clone(),
-                target,
+                target: target.into(),
                 force: None,
             },
         )
@@ -1791,18 +1890,19 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn fill(
         &self,
-        value: impl Into<String>,
+        value: impl Into<crate::TextInput>,
     ) -> crate::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::FillParams,
     > {
         crate::markers::warn("locator.fill", true, None);
+        let (value, secret) = value.into().into_wire();
         self.host.call(
             "locator.fill",
             ::goodfetch_protocol::page::FillParams {
                 locator: self.host.id().clone(),
-                value: value.into(),
-                secret: None,
+                value,
+                secret,
                 force: None,
             },
         )
@@ -1930,18 +2030,19 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn press_sequentially(
         &self,
-        text: impl Into<String>,
+        text: impl Into<crate::TextInput>,
     ) -> crate::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::actions::PressSequentiallyParams,
     > {
         crate::markers::warn("locator.press_sequentially", true, None);
+        let (text, secret) = text.into().into_wire();
         self.host.call(
             "locator.press_sequentially",
             ::goodfetch_protocol::page::actions::PressSequentiallyParams {
                 locator: self.host.id().clone(),
-                text: text.into(),
-                secret: None,
+                text,
+                secret,
                 delay: None,
                 force: None,
             },
@@ -2011,7 +2112,7 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn select_option(
         &self,
-        values: Vec<::goodfetch_protocol::page::actions::SelectOption>,
+        values: impl Into<crate::SelectOptions>,
     ) -> crate::Call<Vec<String>, ::goodfetch_protocol::page::actions::SelectOptionParams> {
         crate::markers::warn("locator.select_option", true, None);
         let call: crate::Call<
@@ -2021,7 +2122,7 @@ impl Locator {
             "locator.select_option",
             ::goodfetch_protocol::page::actions::SelectOptionParams {
                 locator: self.host.id().clone(),
-                values,
+                values: values.into().into_vec(),
                 force: None,
             },
         );
@@ -2228,6 +2329,194 @@ impl Locator {
             },
         );
         call.wire_timeout("timeout.wait").map(|result| result.value)
+    }
+
+    /// A locator (ADR 0085): what an action looks for on a page, resolved
+    /// again at each use, never a handle on an element. Carries either a root CSS
+    /// selector (piercing open shadow roots), an XPath expression (`//`, `..` or
+    /// `xpath=`, never piercing shadow roots), or a semantic `by` constructor
+    /// (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
+    /// `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
+    /// ordered chain of composition steps resolved in one page read. On Chromium,
+    /// CSS and `getBy*` also reach closed author shadow roots (never user-agent
+    /// roots, never through XPath), so a locator unique on Firefox or WebKit can
+    /// raise `target_not_unique` there (ADR 0121).
+    ///
+    /// Scoped under this locator. Built without a call (ADR 0099).
+    #[must_use]
+    pub fn locator(&self, selector: impl Into<String>) -> Locator {
+        Locator {
+            host: self
+                .host
+                .child(crate::locator::child_selector(self.host.id(), selector)),
+        }
+    }
+
+    /// Matches descendant elements by explicit or implicit WAI-ARIA role and optional accessible name / state filters (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_role(&self, role: impl Into<crate::ByRole>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::child_by(
+                self.host.id(),
+                role.into().into_wire(),
+            )),
+        }
+    }
+
+    /// Matches descendant elements whose normalized text matches `text` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_text(&self, text: impl Into<crate::TextMatch>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::child_by(
+                self.host.id(),
+                crate::locator::by_text(text.into()),
+            )),
+        }
+    }
+
+    /// Matches descendant form controls associated with a label matching `text` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_label(&self, text: impl Into<crate::TextMatch>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::child_by(
+                self.host.id(),
+                crate::locator::by_label(text.into()),
+            )),
+        }
+    }
+
+    /// Matches descendant elements whose `placeholder` attribute matches `text` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_placeholder(&self, text: impl Into<crate::TextMatch>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::child_by(
+                self.host.id(),
+                crate::locator::by_placeholder(text.into()),
+            )),
+        }
+    }
+
+    /// Matches descendant elements whose `alt` attribute matches `text` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_alt_text(&self, text: impl Into<crate::TextMatch>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::child_by(
+                self.host.id(),
+                crate::locator::by_alt_text(text.into()),
+            )),
+        }
+    }
+
+    /// Matches descendant elements whose `title` attribute matches `text` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_title(&self, text: impl Into<crate::TextMatch>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::child_by(
+                self.host.id(),
+                crate::locator::by_title(text.into()),
+            )),
+        }
+    }
+
+    /// Matches descendant elements whose configured `locator.test_id_attribute` matches `test_id` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn get_by_test_id(&self, test_id: impl Into<crate::TextMatch>) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::child_by(
+                self.host.id(),
+                crate::locator::by_test_id(test_id.into()),
+            )),
+        }
+    }
+
+    /// Narrows this locator by text, descendant locator, or visibility, resolved in the engine (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn filter(&self, filter: crate::Filter) -> Locator {
+        Locator {
+            host: self
+                .host
+                .child(crate::locator::with_filter(self.host.id(), filter)),
+        }
+    }
+
+    /// Keeps only elements matched by both this locator and `locator` (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn and(&self, locator: &Locator) -> Locator {
+        Locator {
+            host: self
+                .host
+                .child(crate::locator::with_and(self.host.id(), locator.id())),
+        }
+    }
+
+    /// Matches elements from either this locator or `locator`, in document order without duplicates (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn or(&self, locator: &Locator) -> Locator {
+        Locator {
+            host: self
+                .host
+                .child(crate::locator::with_or(self.host.id(), locator.id())),
+        }
+    }
+
+    /// Opts out of strictness: picks the first matching element (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn first(&self) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::with_first(self.host.id())),
+        }
+    }
+
+    /// Opts out of strictness: picks the last matching element (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn last(&self) -> Locator {
+        Locator {
+            host: self.host.child(crate::locator::with_last(self.host.id())),
+        }
+    }
+
+    /// Opts out of strictness: picks the zero-based `index`-th matching element, negative counting from the end (ADR 0085). Built without a call (ADR 0099).
+    #[must_use]
+    pub fn nth(&self, index: i64) -> Locator {
+        Locator {
+            host: self
+                .host
+                .child(crate::locator::with_nth(self.host.id(), index)),
+        }
+    }
+
+    /// Answers immediately, without waiting, one `Locator` per currently matching element (in one `locator.count` round trip). Takes no timeout (ADR 0085).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn all(
+        &self,
+    ) -> crate::Query<Vec<Locator>, ::goodfetch_protocol::page::LocatorQueryParams> {
+        let base = self.clone();
+        self.count().map(move |count| {
+            (0..count)
+                .map(|index| base.nth(i64::try_from(index).unwrap_or(i64::MAX)))
+                .collect()
+        })
+    }
+}
+
+impl AsRef<::goodfetch_protocol::page::Locator> for Locator {
+    fn as_ref(&self) -> &::goodfetch_protocol::page::Locator {
+        self.id()
+    }
+}
+
+impl From<&Locator> for ::goodfetch_protocol::page::Locator {
+    fn from(locator: &Locator) -> Self {
+        locator.id().clone()
+    }
+}
+
+impl From<Locator> for ::goodfetch_protocol::page::Locator {
+    fn from(locator: Locator) -> Self {
+        locator.id().clone()
     }
 }
 

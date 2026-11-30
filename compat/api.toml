@@ -663,3 +663,19 @@ reason = "`crawl_request.handle` retires its answer `records` field in favour of
 [[announced]]
 entry = "typescript @goodfetch/foxhound/generated CrawlRequestHandled"
 reason = "`crawl_request.handle` retires its answer `records` field in favour of `crawl_request.push` (ADR 0103 S2, issue 1626): handlers push Records via `crawl_request.push` before answering."
+
+[[announced]]
+entry = "typescript @goodfetch/collie Page"
+reason = "`Page.locator(selector, options?)` adds optional declarative `FilterOptions` alongside `selector: string` (ADR 0085, issue 1237)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client Page"
+reason = "`Page.locator(selector, options?)` adds optional declarative `FilterOptions` alongside `selector: string` (ADR 0085, issue 1237)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated Page"
+reason = "`Page.locator(selector, options?)` adds optional declarative `FilterOptions` alongside `selector: string` (ADR 0085, issue 1237)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound Page"
+reason = "`Page.locator(selector, options?)` adds optional declarative `FilterOptions` alongside `selector: string` (ADR 0085, issue 1237)."

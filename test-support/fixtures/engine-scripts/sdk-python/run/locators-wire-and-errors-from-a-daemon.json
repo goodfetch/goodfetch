@@ -1,0 +1,436 @@
+{
+  "description": "Python Collie SDK (daemon): composed locators, SecretPlaceholder, immediate queries, and locator errors (`locators-wire-and-errors`, issue 1237).",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "form": "python",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "log_level": "warn",
+          "token": "scripted-daemon-token"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.start",
+        "params": {}
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "running",
+          "needs": "collie",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.new_page",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "session_id": "session-1",
+          "page_id": "page-1"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.click",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "",
+            "by": {
+              "kind": "role",
+              "role": "button",
+              "name": {
+                "pattern": "Search",
+                "flags": "i"
+              }
+            },
+            "steps": [
+              {
+                "kind": "and",
+                "locator": {
+                  "by": {
+                    "kind": "text",
+                    "text": "Search"
+                  }
+                }
+              },
+              {
+                "kind": "filter",
+                "visible": true
+              },
+              {
+                "kind": "first"
+              }
+            ]
+          },
+          "force": true
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.fill",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "",
+            "by": {
+              "kind": "label",
+              "text": "Password"
+            }
+          },
+          "value": "",
+          "secret": "account_pw"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.press_sequentially",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "",
+            "by": {
+              "kind": "placeholder",
+              "text": "Code"
+            }
+          },
+          "text": "",
+          "secret": "account_otp"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.select_option",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "",
+            "by": {
+              "kind": "label",
+              "text": "Author"
+            }
+          },
+          "values": [
+            {
+              "value": "Cleo Marsh"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "values": ["Cleo Marsh"]
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.drag_to",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "",
+            "by": {
+              "kind": "test_id",
+              "test_id": "card"
+            }
+          },
+          "target": {
+            "page_id": "page-1",
+            "selector": "#drop"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.is_visible",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "li.quote"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "value": true
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.is_hidden",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "#gone"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "value": true
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.count",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "li.quote"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "count": 2
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.count",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "li.quote"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "count": 2
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.is_visible",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "li.quote",
+            "steps": [
+              {
+                "kind": "nth",
+                "index": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "value": true
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.is_visible",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "select"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32003,
+          "message": "page.locator(\"select\") matched 2 elements: page.locator(\"select\").nth(0), page.locator(\"select\").nth(1)",
+          "data": {
+            "code": "target_not_unique",
+            "retryable": false,
+            "fix": "Narrow the locator (e.g. page.locator(\"select\").nth(0)).",
+            "target": "page.locator(\"select\")",
+            "matches": [
+              {
+                "element": "<select name=\"author\">",
+                "locator": "page.locator(\"select\").nth(0)"
+              },
+              {
+                "element": "<select name=\"tag\">",
+                "locator": "page.locator(\"select\").nth(1)"
+              }
+            ],
+            "elapsed": 0
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.check",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "",
+            "by": {
+              "kind": "role",
+              "role": "button"
+            }
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32003,
+          "message": "locator.check does not support <button>Search</button>.",
+          "data": {
+            "code": "target_unsupported",
+            "retryable": false,
+            "fix": "Target a checkbox, radio button, or ARIA checkable control.",
+            "action": "locator.check",
+            "accepts": "a checkbox, radio button, or ARIA checkable control",
+            "found": "<button>Search</button>"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.click",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "text=Search"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "Invalid selector `text=Search`: Use `get_by_text(...)` instead of Playwright's `text=` selector engine.",
+          "data": {
+            "code": "selector_invalid",
+            "retryable": false,
+            "fix": "Use `get_by_text(...)` instead of Playwright's `text=` selector engine.",
+            "selector": "text=Search",
+            "reason": "Playwright selector engine `text=` is not supported in `locator()`."
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.close",
+        "params": {
+          "page_id": "page-1"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "expect": {
+        "method": "run.finish",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "finished",
+          "verdict": "verified",
+          "completeness": "complete",
+          "started_at": "2026-01-01T00:00:00Z",
+          "ended_at": "2026-01-01T00:00:00Z",
+          "usage": {
+            "model": {
+              "calls": 0,
+              "tokens": 0,
+              "input_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": 0,
+              "price": null
+            },
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "requests": 0
+          }
+        }
+      }
+    }
+  ]
+}

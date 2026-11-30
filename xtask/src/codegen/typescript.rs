@@ -33,6 +33,7 @@ mod errors;
 mod holders;
 mod intersections;
 mod listeners;
+mod locators;
 mod markers;
 mod mcp_tools;
 mod operation;
@@ -843,7 +844,12 @@ fn member(member: &Member<'_>, id: &HandleId) -> Result<String> {
 /// when a member's result is typed by the fields it declares (ADR 0147),
 /// and the `events` registry only when a handle listens, with the types of
 /// a value an event opens only when one does (ADR 0081).
-fn handles_imports(handles: &[Handle<'_>], operation_types: &str, events: &str) -> Result<String> {
+fn handles_imports(
+    handles: &[Handle<'_>],
+    operation_types: &str,
+    events: &str,
+    composed_locators: bool,
+) -> Result<String> {
     let typed = handles.iter().any(|handle| {
         handle
             .members
@@ -908,8 +914,13 @@ fn handles_imports(handles: &[Handle<'_>], operation_types: &str, events: &str) 
     };
     let settings = settings::handles_import(handles)?;
     let response = response_import(handles);
+    let locator_import = if composed_locators {
+        locators::IMPORT_LINE
+    } else {
+        ""
+    };
     Ok(format!(
-        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
+        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{locator_import}{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
     ))
 }
 
@@ -993,7 +1004,9 @@ fn builder_members(handle: &Handle<'_>) -> String {
 fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
     let operation_types = format!("{}OperationTypes", layer.product.name());
     let events = format!("{}Events", layer.product.name().to_lowercase());
-    let mut text = handles_imports(handles, &operation_types, &events)?;
+    let composed_locators = handles::has_composed_locator(layer);
+    let locator_doc = handles::locator_description(layer);
+    let mut text = handles_imports(handles, &operation_types, &events, composed_locators)?;
     for handle in handles {
         let class = pascal(handle.namespace);
         let host = format!(
@@ -1057,7 +1070,14 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         text.push_str(&holders::members(handle, &operation_types));
         for held in &handle.members {
             text.push('\n');
-            text.push_str(&member(held, &handle.id)?);
+            if composed_locators
+                && handle.namespace == "locator"
+                && let Some(overridden) = locators::override_member(held)
+            {
+                text.push_str(&overridden);
+            } else {
+                text.push_str(&member(held, &handle.id)?);
+            }
         }
         if let Some(reads) = &handle.reads {
             for read in &reads.members {
@@ -1066,7 +1086,14 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
             }
         }
         text.push_str(&on);
-        text.push_str(&builder_members(handle));
+        if composed_locators && handle.namespace == "page" {
+            text.push_str(&locators::page_members(&locator_doc));
+        } else {
+            text.push_str(&builder_members(handle));
+        }
+        if composed_locators && handle.namespace == "locator" {
+            text.push_str(&locators::locator_members(&locator_doc));
+        }
         if handle.closes() {
             text.push_str(
                 "\n  async [Symbol.asyncDispose](): Promise<void> {\n    await this.close();\n  }\n",

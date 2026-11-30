@@ -147,6 +147,50 @@ pub struct SelectOption {
     pub index: Option<u32>,
 }
 
+impl SelectOption {
+    /// Matches an `<option>` whose `value` attribute equals `value`.
+    #[must_use]
+    pub fn value(value: impl Into<String>) -> Self {
+        Self {
+            value: Some(value.into()),
+            label: None,
+            index: None,
+        }
+    }
+
+    /// Matches an `<option>` whose visible label equals `label`.
+    #[must_use]
+    pub fn label(label: impl Into<String>) -> Self {
+        Self {
+            value: None,
+            label: Some(label.into()),
+            index: None,
+        }
+    }
+
+    /// Matches the `<option>` at zero-based `index`.
+    #[must_use]
+    pub const fn index(index: u32) -> Self {
+        Self {
+            value: None,
+            label: None,
+            index: Some(index),
+        }
+    }
+}
+
+impl From<&str> for SelectOption {
+    fn from(value: &str) -> Self {
+        Self::value(value)
+    }
+}
+
+impl From<String> for SelectOption {
+    fn from(value: String) -> Self {
+        Self::value(value)
+    }
+}
+
 /// What `locator.select_option` takes: the locator, the options to select,
 /// and optional `force`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

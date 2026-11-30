@@ -531,3 +531,153 @@ fn attempt_becomes_one_store_file_with_a_record_per_test_run_and_job() {
         ]
     );
 }
+
+/// Local gate ingestion (`xtask results ingest --local`; spec #4186, #4203):
+/// ingests passing and failing JUnit XML across `nextest`, `vitest`,
+/// `playwright`, and `pytest` directly into `GOODFETCH_RESULTS_DIR` without
+/// touching GitHub Actions, persists durably across runs, and indexes every
+/// test outcome by `(test_id, tree_hash, config, order_seed)`.
+fn write_multi_runner_local_junits(workspace: &Workspace) {
+    workspace.write(
+        "target/nextest/ci/junit.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="1">
+  <testsuite name="goodfetch-engine::it" tests="2" failures="1">
+    <testcase classname="goodfetch-engine::it" name="durable::steady" time="0.012"/>
+    <testcase classname="goodfetch-engine::it" name="durable::flaky" time="0.250">
+      <failure message="boom">panicked</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+"#,
+    );
+    workspace.write(
+        "target/junit/vitest.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="0">
+  <testsuite name="sdk.test.ts" tests="1" failures="0">
+    <testcase classname="sdk.test.ts" name="sdk &gt; connects" time="0.4"/>
+  </testsuite>
+</testsuites>
+"#,
+    );
+    workspace.write(
+        "target/junit/playwright.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="1">
+  <testsuite name="e2e/page.spec.ts" tests="1" failures="1">
+    <testcase classname="e2e/page.spec.ts" name="page › loads" time="1.1">
+      <failure message="timeout">timed out</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+"#
+        .as_bytes(),
+    );
+    workspace.write(
+        "target/junit/pytest.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="0">
+  <testsuite name="pytest" tests="1" failures="0">
+    <testcase classname="tests.test_client" name="test_ok" time="0.08"/>
+  </testsuite>
+</testsuites>
+"#,
+    );
+}
+
+#[test]
+fn local_gate_ingest_persists_multi_runner_junit_and_indexes_outcomes() {
+    let workspace = Workspace::from_fixture("empty");
+    let external_store = tempfile::tempdir().expect("external persistent volume");
+    let store_arg = external_store.path().as_os_str();
+    write_multi_runner_local_junits(&workspace);
+
+    let run1 = workspace.xtask_with_env(
+        &[
+            "results",
+            "ingest",
+            "--local",
+            "--form",
+            "all",
+            "--status",
+            "fail",
+            "--commit",
+            "abc1234",
+            "--tree",
+            "treehash-1",
+            "--order-seed",
+            "seed-77",
+        ],
+        &[("GOODFETCH_RESULTS_DIR", store_arg)],
+    );
+    assert_eq!(run1.code, 0, "{}", run1.stderr);
+    assert!(
+        run1.stdout.contains("4 files, 5 test runs"),
+        "{}",
+        run1.stdout
+    );
+
+    workspace.write(
+        "target/nextest/quick/junit.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="0">
+  <testsuite name="goodfetch-engine::it" tests="1" failures="0">
+    <testcase classname="goodfetch-engine::it" name="durable::flaky" time="0.015"/>
+  </testsuite>
+</testsuites>
+"#,
+    );
+    let run2 = workspace.xtask_with_env(
+        &[
+            "results",
+            "ingest",
+            "--local",
+            "--form",
+            "quick",
+            "--status",
+            "pass",
+            "--commit",
+            "abc1234",
+            "--tree",
+            "treehash-1",
+            "--order-seed",
+            "seed-77",
+            "--junit",
+            "target/nextest/quick/junit.xml",
+        ],
+        &[("GOODFETCH_RESULTS_DIR", store_arg)],
+    );
+    assert_eq!(run2.code, 0, "{}", run2.stderr);
+
+    let indexed = workspace.xtask_with_env(
+        &["results", "index", "--tree", "treehash-1"],
+        &[("GOODFETCH_RESULTS_DIR", store_arg)],
+    );
+    assert_eq!(indexed.code, 0, "{}", indexed.stderr);
+    let rows: Vec<Value> = indexed
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid index JSON"))
+        .collect();
+    assert_eq!(rows.len(), 6, "{rows:?}");
+
+    let runners: std::collections::BTreeSet<&str> =
+        rows.iter().map(|r| r["runner"].as_str().unwrap()).collect();
+    assert_eq!(
+        runners,
+        std::collections::BTreeSet::from(["nextest", "vitest", "playwright", "pytest"])
+    );
+    for row in &rows {
+        assert_ne!(row["test_id"].as_str().unwrap(), "");
+        assert_eq!(row["tree_hash"], "treehash-1");
+        assert_ne!(row["config"].as_str().unwrap(), "");
+        assert_eq!(row["order_seed"], "seed-77");
+    }
+    let flaky_outcomes: Vec<&str> = rows
+        .iter()
+        .filter(|r| r["test_id"] == "goodfetch-engine::it durable::flaky")
+        .map(|r| r["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(flaky_outcomes, vec!["failed", "passed"]);
+}

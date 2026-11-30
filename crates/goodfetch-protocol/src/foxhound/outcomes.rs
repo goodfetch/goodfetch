@@ -10,7 +10,7 @@
 //! re-admits them in the same Run and its Datasets, each keeping its ID,
 //! Label, Payload and depth with a fresh `crawl.retry.max`, and answers how
 //! many; on an ended Run it returns the Run to `running` first (ADR 0102).
-//! Foxhound's own.
+//! Also defines `response_unavailable` (ADR 0118). Foxhound's own.
 
 use crate::point_in_time::PointInTime;
 use std::time::SystemTime;
@@ -45,6 +45,28 @@ pub const RESPONSE_UNAVAILABLE: ErrorCodeDefinition = ErrorCodeDefinition {
     exit_code: None,
     arrived_in: ARRIVED_IN,
 };
+
+/// What `response_unavailable` details (ADR 0118).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResponseUnavailableDetails {
+    /// The URL of the request; absent for a request Politeness held unsent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: Option<String>,
+    /// The response's HTTP status; `null` for a request held unsent.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub status: Option<u16>,
+    /// The time the site's `Retry-After` asks for, in RFC 3339, read in
+    /// either of its forms; `null` when it asks for none.
+    #[serde(default, with = "crate::point_in_time::nullable")]
+    #[schemars(with = "Option<String>", extend("format" = "date-time", "arrived_in" = "0.1"))]
+    pub retry_after: Option<SystemTime>,
+    /// What to do about it, such as re-admitting the request once the site
+    /// is back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: Option<String>,
+}
 
 /// How a crawl request ended (ADR 0079).
 #[derive(
@@ -539,7 +561,7 @@ pub const ENTRIES: Entries = Entries {
     operations: &[RUN_OUTCOMES, RUN_FAILED_REQUESTS, RUN_RETRY_FAILED],
     events: &[],
     handler_requests: &[],
-    error_codes: &[],
+    error_codes: &[RESPONSE_UNAVAILABLE],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[],

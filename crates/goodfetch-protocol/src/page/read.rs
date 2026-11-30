@@ -36,7 +36,8 @@ use crate::point_in_time::PointInTime;
 
 /// One named field (ADR 0147): a value field, a list or rows.
 // It reads from an object as serde's untagged enum of the three, with no
-// copy of it first, and from nothing else (`decode`, issue 3324).
+// copy of it first, and from nothing else (hand-written `Deserialize`
+// below, issue 3324).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum PageField {
@@ -160,7 +161,8 @@ impl PageField {
 /// `XPath` expression, each read alike on every tier, a page a fetch tier
 /// serves from its document reading it as a browser reads it.
 // It reads from an object as serde's internally tagged enum, with no copy
-// of it first, and from nothing else (`decode`, issue 3324).
+// of it first, and from nothing else (hand-written `Deserialize` below,
+// issue 3324).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FieldLocator {

@@ -118,11 +118,6 @@ impl Counter {
 
     /// Subtracts `bytes`, returning `(new_current, should_wake)`.
     fn sub(&self, bytes: u64) -> (u64, bool) {
-        self.sub_with_wake(bytes, true)
-    }
-
-    /// Subtracts `bytes`, optionally waking an armed waiter.
-    fn sub_with_wake(&self, bytes: u64, allow_wake: bool) -> (u64, bool) {
         if bytes == 0 {
             return (self.read(), false);
         }
@@ -137,11 +132,7 @@ impl Counter {
                 Err(observed) => cur = observed,
             }
         };
-        let should_wake = if allow_wake {
-            self.waiting.swap(false, Ordering::SeqCst)
-        } else {
-            false
-        };
+        let should_wake = self.waiting.swap(false, Ordering::SeqCst);
         (now, should_wake)
     }
 
@@ -229,10 +220,6 @@ impl AttemptCounter {
     /// Atomically releases up to `bytes` from this attempt's held total and
     /// subtracts the exact amount actually released from `run`.
     fn release(&self, run: &Counter, bytes: u64) -> (u64, u64, bool) {
-        self.release_with_wake(run, bytes, true)
-    }
-
-    fn release_with_wake(&self, run: &Counter, bytes: u64, allow_wake: bool) -> (u64, u64, bool) {
         if bytes == 0 {
             return (0, run.read(), false);
         }
@@ -252,7 +239,7 @@ impl AttemptCounter {
                 Err(observed) => cur = observed,
             }
         };
-        let (now, wake) = run.sub_with_wake(released, allow_wake);
+        let (now, wake) = run.sub(released);
         (released, now, wake)
     }
 
@@ -318,9 +305,6 @@ struct Inner {
     scope: BudgetScope,
     max_pending_bytes: Option<u64>,
     max_body_size: u64,
-    /// Whether settling a completed download under `all_bodies` wakes the actor
-    /// immediately (enabled by #3248).
-    wake_on_download: bool,
 }
 
 /// Per-Run atomic counter of bytes waiting for analysis (spec #2194).
@@ -369,7 +353,6 @@ impl PendingBytes {
             scope,
             max_pending_bytes,
             max_body_size,
-            wake_on_download: false,
         }))
     }
 
@@ -394,7 +377,6 @@ impl PendingBytes {
             scope,
             max_pending_bytes,
             max_body_size,
-            wake_on_download: false,
         }))
     }
 
@@ -604,11 +586,7 @@ impl AttemptBytes {
             let max_body = self.0.max_body_size;
             if actual_len <= max_body {
                 let freed = max_body - actual_len;
-                let (released, _, wake) = self.0.counter.release_with_wake(
-                    &self.0.run.0.counter,
-                    freed,
-                    self.0.run.0.wake_on_download,
-                );
+                let (released, _, wake) = self.0.counter.release(&self.0.run.0.counter, freed);
                 if released > 0 {
                     self.0.run.record_subtracted(released, wake);
                 }

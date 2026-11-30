@@ -2152,6 +2152,7 @@ impl FetchTiers {
                                 trace: &run.trace,
                                 charging: &run.charging,
                                 governor: &run.governor,
+                                pending_bytes: &hand_over.of_run.pending_bytes,
                             },
                             (&hop, Some(own)),
                             requester,

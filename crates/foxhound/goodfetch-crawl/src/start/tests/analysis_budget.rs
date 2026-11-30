@@ -1220,3 +1220,335 @@ fn all_bodies_download_completion_wakes_actor_before_any_attempt_ends() {
         "F3.actor_round_trips must be at most 1 per page (<= 6 for 6 pages), got {trips}"
     );
 }
+
+/// Transport for `#3249` hedging tests: fast warm-up paths answer after 10 ms,
+/// `/slow` holds its 1st copy for 500 ms and answers any 2nd copy in 5 ms, and
+/// `/slow-cancel-hedge` holds its 1st copy for 25 ms and any 2nd copy for 500 ms
+/// (so the 2nd copy is cancelled when the 1st wins).
+struct HedgeTransport {
+    inner: MemorySite,
+    counts: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, usize>>>,
+}
+
+impl goodfetch_fetch_tier::Transport for HedgeTransport {
+    fn send<'a>(
+        &'a self,
+        hop: &'a goodfetch_fetch_tier::Hop,
+        reuse: goodfetch_fetch_tier::Reuse,
+    ) -> goodfetch_fetch_tier::Sending<'a, goodfetch_fetch_tier::Sent> {
+        let path = hop.url.path().to_owned();
+        if path == "/robots.txt" {
+            return self.inner.send(hop, reuse);
+        }
+        let nth = {
+            let mut counts = self.counts.lock().unwrap();
+            let entry = counts.entry(path.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let delay = if path == "/slow" {
+            if nth == 1 {
+                std::time::Duration::from_millis(500)
+            } else {
+                std::time::Duration::from_millis(5)
+            }
+        } else if path == "/slow-cancel-hedge" {
+            if nth == 1 {
+                std::time::Duration::from_millis(25)
+            } else {
+                std::time::Duration::from_millis(500)
+            }
+        } else {
+            std::time::Duration::from_millis(10)
+        };
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            self.inner.send(hop, reuse).await
+        })
+    }
+}
+
+fn run_hedge_under_budget(budget: u64, max_body: usize) -> (usize, usize, f64, f64) {
+    let env = TestEnv::new();
+    let body = html_of_size(1_024);
+    let counts = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let transport = std::sync::Arc::new(HedgeTransport {
+        inner: MemorySite::new(move |_| Page::html(body.clone())),
+        counts: std::sync::Arc::clone(&counts),
+    });
+    let registry = prometheus::Registry::new();
+    let exporter = opentelemetry_prometheus::exporter()
+        .with_registry(registry.clone())
+        .without_target_info()
+        .scope_info_enabled(false)
+        .build()
+        .unwrap();
+    let provider = SdkMeterProvider::builder().with_reader(exporter).build();
+    let engine = engine_with(goodfetch_fetch_tier::FetchTiers::serving(transport))
+        .with_metrics(Metrics::new(&provider.meter(METER)));
+
+    let report = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            // 20 fast warm-up pages so the route's latency tracker reaches its
+            // 20-sample threshold (~10 ms) before `/slow` is fetched.
+            let warm: Vec<_> = (0..20)
+                .map(|i| json!({ "url": format!("https://shop.test/fast/{i}"), "label": "page" }))
+                .collect();
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "all-bodies-hedge",
+                        "seeds": warm,
+                        "settings": {
+                            "crawl": {
+                                "keep_alive": true,
+                                "handler": { "concurrency": 1 },
+                                "analysis": {
+                                    "budget_scope": "all_bodies",
+                                    "max_pending_bytes": budget,
+                                },
+                            },
+                            "fetch": {
+                                "hedge": { "enabled": true, "max_percent": 100 },
+                            },
+                            "network": { "max_body_size": max_body },
+                            "politeness": { "domain": { "concurrency": 8, "delay": 0 } },
+                            "site_preferences": { "respect_robots_txt": false },
+                        },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await;
+            assert!(started["result"].is_object(), "{started}");
+            while client.handled.len() < 20 {
+                let msg = client.next().await.expect("engine closed early");
+                let _ = client
+                    .dispatch_engine_message(msg, &mut |_| {
+                        Reply::Records(vec![json!({ "ok": true })])
+                    })
+                    .await;
+            }
+            for path in ["/slow", "/slow-cancel-hedge"] {
+                let added = client
+                    .call(
+                        "run.add_seed",
+                        json!({
+                            "run_id": "all-bodies-hedge",
+                            "seed": { "url": format!("https://shop.test{path}"), "label": "page" },
+                        }),
+                        &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                    )
+                    .await;
+                assert!(added["result"].is_object(), "{added}");
+            }
+            while client.handled.len() < 22 {
+                let msg = client.next().await.expect("engine closed early");
+                let _ = client
+                    .dispatch_engine_message(msg, &mut |_| {
+                        Reply::Records(vec![json!({ "ok": true })])
+                    })
+                    .await;
+            }
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "all-bodies-hedge" }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await
+        },
+    )
+    .0;
+    assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
+
+    let counts = counts.lock().unwrap();
+    let slow_sends = *counts.get("/slow").unwrap_or(&0);
+    let cancel_sends = *counts.get("/slow-cancel-hedge").unwrap_or(&0);
+    let current =
+        value_of(&registry, "goodfetch_crawl_analysis_pending_bytes_bytes").unwrap_or(-1.0);
+    let peak = value_of(
+        &registry,
+        "goodfetch_crawl_analysis_pending_bytes_peak_bytes",
+    )
+    .unwrap_or(-1.0);
+    (slow_sends, cancel_sends, current, peak)
+}
+
+/// With `fetch.hedge.enabled` on and a 1st copy slower than its threshold:
+/// - at budget 1.5 × `network.max_body_size`, no 2nd copy is sent and pending
+///   bytes never exceed budget;
+/// - at budget 2 × `network.max_body_size`, a 2nd copy IS sent, and both a
+///   winning 2nd copy and a cancelled 2nd copy return pending bytes to 0 (#3249).
+///
+/// Covers: setting:crawl.analysis.budget_scope, setting:fetch.hedge.enabled, operation:crawl.start
+#[test]
+fn all_bodies_hedge_second_copy_respects_budget_room_and_returns_on_cancel() {
+    let max_body: usize = 4_096;
+
+    // 1.5 × max_body_size: 1st copy takes 1.0x, only 0.5x left -> NO hedge sent.
+    let budget_1_5x = (max_body as u64) + (max_body as u64 / 2);
+    let (slow_1_5, cancel_1_5, current_1_5, peak_1_5) =
+        run_hedge_under_budget(budget_1_5x, max_body);
+    assert_eq!(
+        slow_1_5, 1,
+        "at 1.5x budget no second copy may be sent for /slow"
+    );
+    assert_eq!(
+        cancel_1_5, 1,
+        "at 1.5x budget no second copy may be sent for /slow-cancel-hedge"
+    );
+    assert_eq!(current_1_5, 0.0);
+    assert!(
+        peak_1_5 <= budget_1_5x as f64,
+        "peak exceeded 1.5x budget: {peak_1_5} > {budget_1_5x}"
+    );
+
+    // 2 × max_body_size: 1st copy takes 1.0x, 1.0x left -> hedge IS sent.
+    let budget_2x = (max_body as u64) * 2;
+    let (slow_2, cancel_2, current_2, peak_2) = run_hedge_under_budget(budget_2x, max_body);
+    assert_eq!(
+        slow_2, 2,
+        "at 2x budget a second copy must be sent for /slow"
+    );
+    assert_eq!(
+        cancel_2, 2,
+        "at 2x budget a second copy must be sent (and then cancelled) for /slow-cancel-hedge"
+    );
+    assert_eq!(
+        current_2, 0.0,
+        "cancelled second copy must return bytes to 0"
+    );
+    assert!(
+        peak_2 <= budget_2x as f64,
+        "peak exceeded 2x budget: {peak_2} > {budget_2x}"
+    );
+}
+
+/// Transport returning a cut mid-body error (`/cut`), an oversized body refused
+/// by `network.max_body_size` (`/oversized`), a 403 refusal (`/refused`), and a
+/// connection failure (`/failed`), plus a normal page (`/ok`) (#3249).
+struct FailingTransport {
+    inner: MemorySite,
+}
+
+impl goodfetch_fetch_tier::Transport for FailingTransport {
+    fn send<'a>(
+        &'a self,
+        hop: &'a goodfetch_fetch_tier::Hop,
+        reuse: goodfetch_fetch_tier::Reuse,
+    ) -> goodfetch_fetch_tier::Sending<'a, goodfetch_fetch_tier::Sent> {
+        let path = hop.url.path().to_owned();
+        if path == "/cut" {
+            return Box::pin(async move {
+                Err(goodfetch_fetch_tier::TransportFailure::ConnectionReset)
+            });
+        }
+        if path == "/failed" {
+            return Box::pin(async move {
+                Err(goodfetch_fetch_tier::TransportFailure::ConnectionRefused)
+            });
+        }
+        self.inner.send(hop, reuse)
+    }
+}
+
+/// Under `all_bodies`, a cut download, a body refused by `network.max_body_size`,
+/// a 403/500 refusal, a failed connection, and a sampled Label all stay within
+/// the budget and return pending bytes to 0 (#3249).
+///
+/// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes, operation:crawl.start
+#[test]
+fn all_bodies_cut_refused_failed_and_sampled_return_pending_bytes_to_zero() {
+    let env = TestEnv::new();
+    let max_body: usize = 4_096;
+    let budget = (max_body * 2) as u64;
+    let ok_body = html_of_size(1_024);
+    let oversized_body = html_of_size(max_body + 512);
+    let transport = std::sync::Arc::new(FailingTransport {
+        inner: MemorySite::new(move |url| match url.path() {
+            "/oversized" => Page::html(oversized_body.clone()),
+            "/refused" => Page::html("denied").with_status(403),
+            _ => Page::html(ok_body.clone()),
+        }),
+    });
+
+    let registry = prometheus::Registry::new();
+    let exporter = opentelemetry_prometheus::exporter()
+        .with_registry(registry.clone())
+        .without_target_info()
+        .scope_info_enabled(false)
+        .build()
+        .unwrap();
+    let provider = SdkMeterProvider::builder().with_reader(exporter).build();
+    let engine = engine_with(goodfetch_fetch_tier::FetchTiers::serving(transport))
+        .with_metrics(Metrics::new(&provider.meter(METER)));
+
+    let report = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "all-bodies-ends",
+                        "seeds": [
+                            { "url": "https://shop.test/cut", "label": "page" },
+                            { "url": "https://shop.test/oversized", "label": "page" },
+                            { "url": "https://shop.test/refused", "label": "page" },
+                            { "url": "https://shop.test/failed", "label": "page" },
+                            { "url": "https://shop.test/ok", "label": "sampled" },
+                        ],
+                        "settings": {
+                            "crawl": {
+                                "retry": { "max": 0 },
+                                "handler": { "concurrency": 8 },
+                                "analysis": {
+                                    "budget_scope": "all_bodies",
+                                    "max_pending_bytes": budget,
+                                },
+                            },
+                            "fetch": { "tier": "http" },
+                            "network": { "max_body_size": max_body },
+                            "site_preferences": { "respect_robots_txt": false },
+                        },
+                        "labels": {
+                            "page": {},
+                            "sampled": { "settings": { "fetch": { "tier": "auto" } } },
+                        },
+                    }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await;
+            assert!(started["result"].is_object(), "{started}");
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "all-bodies-ends" }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await
+        },
+    )
+    .0;
+
+    assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
+    assert_eq!(
+        value_of(&registry, "goodfetch_crawl_analysis_pending_bytes_bytes"),
+        Some(0.0),
+        "cut, refused, failed, and sampled attempts must return pending bytes to 0"
+    );
+    let peak = value_of(
+        &registry,
+        "goodfetch_crawl_analysis_pending_bytes_peak_bytes",
+    )
+    .expect("peak gauge recorded");
+    assert!(
+        peak <= budget as f64,
+        "peak must never exceed budget ({budget}), got {peak}"
+    );
+}

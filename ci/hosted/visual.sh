@@ -29,6 +29,7 @@ image_key() {
 digest=$(image_key digest)
 
 if [[ "$mode" == install ]]; then
+  mkdir -p "$workspace/target/visual"
   "$here/exec.sh" bash -c \
     "set -euo pipefail && mkdir -p target/visual && exclusions=\$(cargo run --quiet --bin xtask -- quarantine exclude) && for runner in vitest playwright; do jq -r --arg runner \"\$runner\" '.[\$runner][]' <<<\"\$exclusions\" >\"target/visual/quarantine-\$runner.txt\"; done"
   docker rm --force "$visual_container" >/dev/null 2>&1 || true

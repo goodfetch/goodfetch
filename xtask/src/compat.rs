@@ -202,7 +202,8 @@ fn check_format(
             "no-writer",
             format!("{COMPAT}/{}", format.name),
             format!(
-                "a registered format needs a writer: a `{}` example in the package that owns it",
+                "a registered format needs a writer: register it in `{}` or add a `{}` example",
+                writer::CONSOLIDATED,
                 writer::example(format)
             ),
         ));

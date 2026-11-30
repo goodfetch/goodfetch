@@ -3,8 +3,11 @@
 // check` (ADR 0068, ADR 0097).
 import { resolve } from "node:path";
 import { defineDocsSamplesSuite } from "@goodfetch/test-support/docs-samples";
+import { describe } from "vitest";
 
-defineDocsSamplesSuite({
-  product: "foxhound",
-  repoRoot: resolve(import.meta.dirname, "../../../.."),
+describe("Foxhound docs samples", () => {
+  defineDocsSamplesSuite({
+    product: "foxhound",
+    repoRoot: resolve(import.meta.dirname, "../../../.."),
+  });
 });

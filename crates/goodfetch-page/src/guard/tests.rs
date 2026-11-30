@@ -22,7 +22,6 @@ use crate::gesture_order::GestureOrder;
 use crate::human_input::{PageHumanInput, Point, Shapes, Viewport};
 use crate::live_run::played_page;
 use crate::page_reads::Turn;
-use crate::page_worlds::PageWorlds;
 
 /// Every step `check.js` waits on reads as the guard's `Step` of that
 /// name, so a step renamed in the script fails here rather than leave the
@@ -79,7 +78,7 @@ async fn run_press_and_hold(fail_drag: bool) -> (Result<Landed, String>, Vec<(St
     let granted = rx.await.expect("gesture turn granted");
     let mut turn = Turn::granted(
         CdpPage::of(&driver),
-        PageWorlds::default(),
+        driver.worlds().clone(),
         "locator.press_and_hold",
         granted,
     );

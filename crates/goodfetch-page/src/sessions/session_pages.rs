@@ -55,7 +55,6 @@ use crate::page_children::{self, OnChild};
 use crate::page_events::{self, PageEvents, Refusals};
 use crate::page_owner::{BrowserPagePart, PageOwner, PageParts, RequestPart};
 use crate::page_value::{Observer, PageValue, Reader};
-use crate::page_worlds::PageWorlds;
 use crate::pool::InBrowser;
 use crate::recovery::{Checking, Declared};
 
@@ -144,7 +143,7 @@ impl TakenIn {
                 browser: BrowserPagePart {
                     walls: self.walls.clone(),
                     hiding,
-                    worlds: PageWorlds::default(),
+                    worlds: self.driver.worlds().clone(),
                 },
                 request: RequestPart {
                     page_id: Arc::clone(&self.served),

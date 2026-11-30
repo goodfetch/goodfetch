@@ -176,6 +176,7 @@ mod targets;
 mod telemetry;
 mod test_health;
 mod test_recipe;
+mod test_seams;
 mod test_tiers;
 mod test_tools;
 mod tlc;

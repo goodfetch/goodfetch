@@ -45,6 +45,7 @@ mod floor_guard;
 mod foxhound_module;
 mod foxhound_side;
 mod gate;
+mod gate_key;
 mod git;
 mod github;
 mod image_pins;

@@ -22,7 +22,7 @@ use super::{
 /// `full`, which `F2.page_waits`' counter counts in the cells at that level,
 /// and the lease reads past the memory budget, which `F3.lease_reads`'
 /// counter counts in the cell at budget 0.
-const READ_ELSEWHERE: [&str; 19] = [
+const READ_ELSEWHERE: [&str; 23] = [
     "E2.log_prepares",
     "E2.prepares",
     "E3.prepares",
@@ -33,10 +33,14 @@ const READ_ELSEWHERE: [&str; 19] = [
     "F1.clean_up_instructions",
     "F1.generic_set_instructions",
     "F1.selector_compilation_instructions",
+    "F1.selector_compilations.startup",
+    "F2.configuration_reads.engine",
     "F2.learning_off_evidence",
     "F2.page_waits.full",
     "F2.prepares",
     "F2.syncs",
+    "F2.syncs.run",
+    "F2.transactions.run",
     "F3.counted_work_constructions",
     "F3.lease_reads.spilled",
     "F3.prepares",
@@ -198,6 +202,9 @@ fn counter_infra_path_matches_only_counter_infrastructure() {
     ));
     assert!(is_counter_infra_path(
         "crates/goodfetch-engine/examples/counts.rs"
+    ));
+    assert!(is_counter_infra_path(
+        "crates/goodfetch-engine/examples/support/charge_counts.rs"
     ));
     assert!(is_counter_infra_path("xtask/src/counts.rs"));
     assert!(!is_counter_infra_path(

@@ -84,9 +84,9 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     let manifest_path = environment.root.join(MANIFEST);
     let text = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("reading {}", manifest_path.display()))?;
-    let row = QualityRegister::parse(&text)
-        .ok()
-        .and_then(|register| register.row(ROW).cloned());
+    let register = QualityRegister::parse(&text)
+        .with_context(|| format!("parsing {}", manifest_path.display()))?;
+    let row = register.row(ROW).cloned();
     let (reports, mut findings) = read_reports(&environment.path(&arguments.reports))?;
     if row.is_none() {
         findings.push(Finding::new(

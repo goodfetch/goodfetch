@@ -14,11 +14,12 @@ use crate::workspace::Workspace;
 /// The counted rows' calls, in the order the script makes them: fast rows
 /// with conditional `--prove-if-changed`, then deep Callgrind/DHAT/strace rows
 /// with conditional `--prove-if-changed`.
-const COUNTS: [&str; 4] = [
+const COUNTS: [&str; 5] = [
     "counts --fast",
     "counts --fast --prove-if-changed HEAD",
     "counts --deep",
     "counts --deep --prove-if-changed HEAD",
+    "counts --strace --prove-if-changed HEAD",
 ];
 
 /// A folder of stand-ins: Valgrind and gungraun-runner, which the script
@@ -178,6 +179,99 @@ fn without_gungraun_the_counted_rows_list_the_valgrind_rows_as_skipped() {
         "{}",
         run.skipped
     );
+}
+
+/// A local Linux host without Valgrind still runs `counts --fast` (which needs
+/// zero Valgrind) and skips only the deep Callgrind/DHAT/strace rows.
+#[test]
+fn without_valgrind_the_counted_rows_still_run_fast_and_skip_deep() {
+    let workspace = Workspace::from_fixture("empty");
+    let stand_ins = stand_ins(&workspace);
+    std::fs::remove_file(stand_ins.join("valgrind")).unwrap();
+    // Build a PATH without any system `/usr/bin/valgrind` so `command -v valgrind`
+    // misses even on hosts where Valgrind is installed.
+    let bin = workspace.path().join("bin-no-valgrind");
+    std::fs::create_dir_all(&bin).unwrap();
+    for dir in ["/usr/bin", "/bin"] {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name == "valgrind" || bin.join(&name).exists() {
+                    continue;
+                }
+                let _ = std::os::unix::fs::symlink(entry.path(), bin.join(&name));
+            }
+        }
+    }
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for script in ["ci/perf.sh", "ci/container.sh", "ci/output-value.sh"] {
+        workspace.write(script, &std::fs::read(repository.join(script)).unwrap());
+        std::fs::set_permissions(
+            workspace.path().join(script),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    workspace.commit_all();
+    let output = workspace
+        .command(workspace.path().join("ci/perf.sh"))
+        .arg("--counted-rows")
+        .env("PATH", format!("{}:{}", stand_ins.display(), bin.display()))
+        .env("CARGO", stand_ins.join("cargo"))
+        .env_remove("CI")
+        .output()
+        .unwrap();
+    let calls: Vec<String> = std::fs::read_to_string(stand_ins.join("calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let skipped =
+        std::fs::read_to_string(workspace.path().join("target/skipped.txt")).unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(calls, COUNTS[..2], "{stderr}");
+    assert!(
+        skipped.starts_with("just counted-rows: skipped"),
+        "{skipped}"
+    );
+}
+
+/// `xtask perf drift-scan` rejects invalid `--alpha` and `--permutations 0`.
+#[test]
+fn drift_scan_rejects_invalid_alpha_and_zero_permutations() {
+    let workspace = Workspace::from_fixture("empty");
+    let series = workspace.path().join("local-series/checkpoints.jsonl");
+    for args in [
+        &[
+            "perf",
+            "drift-scan",
+            "--series",
+            series.to_str().unwrap(),
+            "--alpha",
+            "0",
+        ][..],
+        &[
+            "perf",
+            "drift-scan",
+            "--series",
+            series.to_str().unwrap(),
+            "--alpha",
+            "1.5",
+        ][..],
+        &[
+            "perf",
+            "drift-scan",
+            "--series",
+            series.to_str().unwrap(),
+            "--permutations",
+            "0",
+        ][..],
+    ] {
+        let outcome = workspace.xtask(args);
+        assert_ne!(outcome.code, 0, "expected rejection for {args:?}");
+    }
 }
 
 /// `ci/perf.sh drift-scan` dispatches directly to `xtask perf drift-scan`

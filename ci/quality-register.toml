@@ -444,7 +444,7 @@ tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 2, text = "≤ 2 per added attempt (marginal slope; fixed Run transactions on F2.transactions.run)" }
-today = { value = 2 }
+today = { value = 1.616 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -777,12 +777,12 @@ family = "B1"
 unit = "hops"
 metric = "statement preparations per redirect hop"
 tier = "telemetry"
-runs_at = "counts_fast"
+runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts --fast`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "F3.prepares.sitemap"
@@ -791,12 +791,12 @@ family = "B1"
 unit = "sitemaps"
 metric = "statement preparations per sitemap read"
 tier = "telemetry"
-runs_at = "counts_fast"
+runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
 today = { value = 0 }
 tolerance = 0
-checked_by = "`just counts --fast`"
+checked_by = "`just counts --deep`"
 
 [[row]]
 id = "F3.transactions"

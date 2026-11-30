@@ -1,26 +1,30 @@
 //! `xtask counts` (ADR 0140): runs a family's benchmark or a path's rows,
 //! reads the Counted work each cell did, divides each count by the units of
-//! the outcome that did the work, reads each row's limit from `TESTING.md`'s
-//! Quality register, prints every figure and fails over a limit, naming the
-//! row, its figure and its limit. It is the "Checked by" of every counted
-//! row, and runs at implementer done (`just counts`) and in the merge gate's
-//! `perf` step.
+//! the outcome that did the work (or computes affine marginal slopes
+//! `(C(N2) - C(N1)) / (N2 - N1)` for `Scaling::MarginalSlope` rows with
+//! baseline points), reads each row's limit and tier from
+//! `ci/quality-register.toml`, prints every figure, fails over a limit on
+//! `tier = "enforced"` rows, and reports non-blocking notes on
+//! `tier = "telemetry"` rows pre-`0.1.0`.
 //!
-//! `--plant <row>` has the benchmark do one extra unit of the row's work, as
-//! `--prove` does for every row and expects the failure: each counter proves
-//! it can fail (the register's rules).
-//!
-//! `--strace` runs B1 and B2 under `strace` and fails when what it sees of
-//! the Run trace's folders and files, and of the syncs of the files a
-//! counting VFS holds, differs from the counters (ADR 0140), so a bypass of
-//! the counted functions fails; `--bypass <work>` plants one.
-//!
-//! `--valgrind` runs the rows read under Valgrind in place of the counted ones
-//! (ADR 0140's "Runs at"): each family's Callgrind and DHAT targets, whose
-//! figure per unit is the difference between a scenario and the run of its
-//! benchmark that sends nothing, so no start-up cost hides a change, and
-//! B1's example in the benchmarks' profile, which runs its handled cell
-//! under Callgrind for `E1.handled_page_wire_share`.
+//! - `--fast`: runs cross-platform deterministic in-memory `CountedWork` and
+//!   `CountingVfs` invariants (`runs_at = "counts_fast"`) across `B1`–`B4`
+//!   with zero Valgrind, zero `strace`, and zero `--prove`.
+//! - `--deep`: runs Callgrind/DHAT rows under the unified `bench` profile
+//!   (including `B4` median-of-3 Callgrind), `E1.handled_page_wire_share`
+//!   under `GOODFETCH_CALLGRIND_NAMES`, and Linux `strace` cross-checks
+//!   (`runs_at = "counts_deep"`).
+//! - `--plant <row>` has the benchmark do one extra unit of the row's work, as
+//!   `--prove` (or conditional `--prove-if-changed <rev>`) does for every row
+//!   and expects the failure: each counter proves it can fail (the register's
+//!   rules).
+//! - `--strace` runs B1 and B2 under `strace` and fails when what it sees of
+//!   the Run trace's folders and files, and of the syncs of the files a
+//!   counting VFS holds, differs from the counters (ADR 0140), so a bypass of
+//!   the counted functions fails; `--bypass <work>` plants one.
+//! - `--valgrind` runs the rows read under Valgrind in place of the counted
+//!   ones (ADR 0140's "Runs at"): each family's Callgrind and DHAT targets and
+//!   B1's `E1.handled_page_wire_share`.
 //!
 //! Size: one concern, the command's one register of counted rows (`ROWS`, a
 //! row per counted work of every family) and the run, verdict and proof that
@@ -257,7 +261,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-const ROWS: [Row; 159] = [
+const ROWS: [Row; 163] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -272,6 +276,10 @@ const ROWS: [Row; 159] = [
         happens: false,
         valgrind: None,
     },
+    b1("F1.selector_compilations.startup", "engines", false),
+    b1("F2.transactions.run", "runs", true),
+    b1("F2.syncs.run", "runs", true),
+    b1("F2.configuration_reads.engine", "engines", true),
     Row {
         name: "F1.readability_runs",
         family: "B1",
@@ -1608,7 +1616,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         return Ok(ExitCode::SUCCESS);
     }
     if arguments.strace {
-        return strace::run(arguments, environment);
+        return strace::run(arguments, should_prove, environment);
     }
     let mode = arguments.mode();
     let root = environment.root.as_path();
@@ -1662,7 +1670,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         environment,
     )?;
     if should_run_deep_strace(arguments, mode)
-        && strace::run(arguments, environment)? != ExitCode::SUCCESS
+        && strace::run(arguments, false, environment)? != ExitCode::SUCCESS
     {
         findings.push(Finding::new(
             "strace-failed",
@@ -1698,6 +1706,7 @@ pub(crate) fn is_counter_infra_path(path: &str) -> bool {
         || normalized.starts_with("crates/goodfetch-test-support/src/callgrind")
         || normalized.starts_with("crates/goodfetch-test-support/src/counting_vfs")
         || normalized.starts_with("crates/goodfetch-engine/benches/")
+        || normalized.starts_with("crates/goodfetch-engine/examples/support/")
         || normalized.starts_with("xtask/src/counts")
         || normalized.ends_with("/examples/counts.rs")
         || normalized.ends_with("/examples/counts-extraction.rs")
@@ -1811,7 +1820,7 @@ fn run_selected_rows(
             arguments,
             environment,
         )?;
-        findings.extend(verdict(&of_group, &cells, register)?);
+        findings.extend(verdict(&of_group, &cells, register, VerdictMode::Normal)?);
         if bucket == RowBucket::Example {
             findings.extend(
                 not_run_yet
@@ -1920,7 +1929,7 @@ fn prove(
             )?;
             planted.insert(key, cells);
         }
-        let caught = verdict(&[row], &planted[&key], register)?
+        let caught = verdict(&[row], &planted[&key], register, VerdictMode::Prove)?
             .iter()
             .any(|finding| finding.kind == "over-limit" && finding.subject == row.name);
         output::line(&format!(
@@ -2423,12 +2432,26 @@ fn one_of(unit: &str) -> &str {
     }
 }
 
+/// Whether `verdict` runs in normal gate/check mode (where `tier = "telemetry"`
+/// rows report non-blocking notes pre-`0.1.0`) or `--prove` mode (where every
+/// counter must report `over-limit` on a planted unit of work).
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum VerdictMode {
+    Normal,
+    Prove,
+}
+
 /// Prints each row's figure in each of `cells` and answers what fails.
-fn verdict(rows: &[&Row], cells: &[Cell], register: &QualityRegister) -> Result<Vec<Finding>> {
+fn verdict(
+    rows: &[&Row],
+    cells: &[Cell],
+    register: &QualityRegister,
+    mode: VerdictMode,
+) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
     for row in rows {
         for cell in cells {
-            if let Some(finding) = verdict_for_cell(row, cell, register)? {
+            if let Some(finding) = verdict_for_cell(row, cell, register, mode)? {
                 findings.push(finding);
             }
         }
@@ -2436,9 +2459,29 @@ fn verdict(rows: &[&Row], cells: &[Cell], register: &QualityRegister) -> Result<
     Ok(findings)
 }
 
+/// Demotes a finding on a `tier = "telemetry"` row to a non-blocking note in
+/// normal runs while keeping it as a finding during `--prove` (ADR 0140, #4159).
+fn tier_outcome(reg_row: &RegisterRow, mode: VerdictMode, finding: Finding) -> Option<Finding> {
+    if mode == VerdictMode::Normal && reg_row.tier == Tier::Telemetry {
+        check::note(&[finding]);
+        None
+    } else {
+        Some(finding)
+    }
+}
+
 /// Evaluates one `(row, cell)` pair against `register`, returning a finding if
 /// the cell fails or is missing counted work.
-fn verdict_for_cell(row: &Row, cell: &Cell, register: &QualityRegister) -> Result<Option<Finding>> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "single cell-row evaluation dispatch across Valgrind transport, affine slopes, zero-unit guards, and tier verdict demotion"
+)]
+fn verdict_for_cell(
+    row: &Row,
+    cell: &Cell,
+    register: &QualityRegister,
+    mode: VerdictMode,
+) -> Result<Option<Finding>> {
     if let Some(UnderValgrind::Benchmark(figure)) = row.valgrind
         && !figure.transport.matches_cell(&cell.name)
     {
@@ -2458,14 +2501,18 @@ fn verdict_for_cell(row: &Row, cell: &Cell, register: &QualityRegister) -> Resul
         .map(|(median, _)| median)
         .or_else(|| cell.counts.get(row.name).copied());
     let (Some(count), Some(units)) = (count_value, cell.units.get(row.unit)) else {
-        return Ok(Some(Finding::new(
-            "row-not-counted",
-            row.name,
-            format!(
-                "the cell `{}` printed no count or no {}",
-                cell.name, row.unit
+        return Ok(tier_outcome(
+            reg_row,
+            mode,
+            Finding::new(
+                "row-not-counted",
+                row.name,
+                format!(
+                    "the cell `{}` printed no count or no {}",
+                    cell.name, row.unit
+                ),
             ),
-        )));
+        ));
     };
     let affine_slope = affine_marginal_slope(reg_row, row, cell, count, *units);
     let (eval_count, eval_units) = match affine_slope {
@@ -2480,29 +2527,37 @@ fn verdict_for_cell(row: &Row, cell: &Cell, register: &QualityRegister) -> Resul
             ));
             return Ok(None);
         }
-        return Ok(Some(Finding::new(
-            "over-limit",
-            row.name,
-            format!(
-                "{eval_count} with no {} in the cell `{}`, over its limit of {limit}",
-                row.unit, cell.name
+        return Ok(tier_outcome(
+            reg_row,
+            mode,
+            Finding::new(
+                "over-limit",
+                row.name,
+                format!(
+                    "{eval_count} with no {} in the cell `{}`, over its limit of {limit}",
+                    row.unit, cell.name
+                ),
             ),
-        )));
+        ));
     }
     // A feature off may take the whole outcome away, which is what its cell shows.
     if eval_units == 0 && cell.name != DEFAULT_CELL {
         output::line(&format!("{} [{}]: no {}", row.name, cell.name, row.unit));
         return Ok(None);
     }
-    if eval_units == 0 || (row.happens && eval_count == 0 && cell.name == DEFAULT_CELL) {
-        return Ok(Some(Finding::new(
-            "work-not-done",
-            row.name,
-            format!(
-                "the cell `{}` did none of the work it counts: {eval_count} over {eval_units} {}",
-                cell.name, row.unit
+    if eval_units == 0 || (row.happens && count == 0 && cell.name == DEFAULT_CELL) {
+        return Ok(tier_outcome(
+            reg_row,
+            mode,
+            Finding::new(
+                "work-not-done",
+                row.name,
+                format!(
+                    "the cell `{}` did none of the work it counts: {count} over {eval_units} {}",
+                    cell.name, row.unit
+                ),
             ),
-        )));
+        ));
     }
     let figure = Limit::figure(eval_count, eval_units);
     print_figure(
@@ -2519,15 +2574,19 @@ fn verdict_for_cell(row: &Row, cell: &Cell, register: &QualityRegister) -> Resul
     );
     let limit_held = effective_limit(row, reg_row, limit);
     if limit_held.exceeded_by(eval_count, eval_units) {
-        return Ok(Some(Finding::new(
-            "over-limit",
-            row.name,
-            format!(
-                "{figure} per {} in the cell `{}`, over its limit of {limit}",
-                one_of(row.unit),
-                cell.name
+        return Ok(tier_outcome(
+            reg_row,
+            mode,
+            Finding::new(
+                "over-limit",
+                row.name,
+                format!(
+                    "{figure} per {} in the cell `{}`, over its limit of {limit}",
+                    one_of(row.unit),
+                    cell.name
+                ),
             ),
-        )));
+        ));
     }
     Ok(None)
 }

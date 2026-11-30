@@ -4,10 +4,12 @@
 //! Records manual and milestone `main` performance checkpoints into a strictly
 //! local, append-only JSONL series outside Git (default
 //! `<target_directory>/perf-checkpoints.jsonl`, zero scheduled crons), and
-//! provides a read-only Matteson & James (2014) E-Divisive change-point scan
-//! (`just perf drift-scan` / `xtask perf drift-scan`) active once at least
-//! [`MIN_CHECKPOINTS`] (15) checkpoints exist to localize slow cumulative step
-//! changes under `+5%` directly to their introducing commit.
+//! provides a read-only Matteson & James (2014) Section 2.2 hierarchical
+//! E-Divisive change-point scan (`just perf drift-scan` / `xtask perf
+//! drift-scan`) partitioned by [`HostFingerprint`] and active once at least
+//! [`MIN_CHECKPOINTS`] (15) checkpoints exist for a `(metric, fingerprint)`
+//! series to localize slow cumulative step changes under `+5%` directly to
+//! their introducing commit.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -29,10 +31,11 @@ pub(crate) const SCHEMA_VERSION: u32 = 1;
 /// Default local checkpoint series filename inside Cargo's `target_directory`.
 pub(crate) const DEFAULT_SERIES_FILE: &str = "perf-checkpoints.jsonl";
 
-/// Minimum number of checkpoints required before E-Divisive activates (#4162).
+/// Minimum number of checkpoints required per `(metric, host_fingerprint)`
+/// series before E-Divisive activates (#4162).
 pub(crate) const MIN_CHECKPOINTS: usize = 15;
 
-/// Default permutation significance threshold (two-sided via permutation max).
+/// Default permutation significance threshold.
 pub(crate) const DEFAULT_ALPHA: f64 = 0.05;
 
 /// Default number of permutations for the E-Divisive significance test.
@@ -129,7 +132,7 @@ pub(crate) fn read_all(path: &Path) -> Result<Vec<Checkpoint>> {
 /// One significant step change localized by E-Divisive.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ChangePoint {
-    /// Zero-based index into the metric's checkpoint series where the new
+    /// Zero-based index into the `(metric, fingerprint)` series where the new
     /// regime begins.
     pub(crate) index: usize,
     /// Commit SHA at `index` (the introducing commit).
@@ -146,15 +149,16 @@ pub(crate) struct ChangePoint {
     pub(crate) p_value: f64,
 }
 
-/// Per-metric scan outcome.
+/// Per-`(metric, host_fingerprint)` scan outcome.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MetricScan {
     pub(crate) metric: String,
+    pub(crate) fingerprint: HostFingerprint,
     pub(crate) checkpoints: usize,
     pub(crate) change_points: Vec<ChangePoint>,
 }
 
-/// Overall read-only drift-scan report across all metrics in a series.
+/// Overall read-only drift-scan report across all `(metric, fingerprint)` series.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ScanReport {
     pub(crate) total_checkpoints: usize,
@@ -165,23 +169,24 @@ pub(crate) struct ScanReport {
     pub(crate) metrics: Vec<MetricScan>,
 }
 
-/// Runs a read-only E-Divisive scan over `checkpoints`. Activates once at least
-/// [`MIN_CHECKPOINTS`] checkpoints exist in the series for a metric.
+/// Runs a read-only E-Divisive scan over `checkpoints`, strictly partitioned by
+/// `(metric, HostFingerprint)` so environment/compiler/CPU transitions never
+/// masquerade as code regressions. Activates once at least one
+/// `(metric, fingerprint)` series reaches [`MIN_CHECKPOINTS`] (15) points.
 pub(crate) fn scan(checkpoints: &[Checkpoint], alpha: f64, permutations: usize) -> ScanReport {
-    let mut by_metric: BTreeMap<&str, Vec<(&str, f64)>> = BTreeMap::new();
+    let mut by_series: BTreeMap<(&str, &HostFingerprint), Vec<(&str, f64)>> = BTreeMap::new();
     for cp in checkpoints {
         for (metric, &value) in &cp.metrics {
             if value.is_finite() {
-                by_metric
-                    .entry(metric.as_str())
+                by_series
+                    .entry((metric.as_str(), &cp.fingerprint))
                     .or_default()
                     .push((cp.commit.as_str(), value));
             }
         }
     }
-    let active = checkpoints.len() >= MIN_CHECKPOINTS;
-    let mut metrics = Vec::with_capacity(by_metric.len());
-    for (metric, series) in by_metric {
+    let mut metrics = Vec::with_capacity(by_series.len());
+    for ((metric, fingerprint), series) in by_series {
         let change_points = if series.len() >= MIN_CHECKPOINTS {
             let commits: Vec<&str> = series.iter().map(|(commit, _)| *commit).collect();
             let values: Vec<f64> = series.iter().map(|(_, value)| *value).collect();
@@ -191,10 +196,12 @@ pub(crate) fn scan(checkpoints: &[Checkpoint], alpha: f64, permutations: usize) 
         };
         metrics.push(MetricScan {
             metric: metric.to_owned(),
+            fingerprint: fingerprint.clone(),
             checkpoints: series.len(),
             change_points,
         });
     }
+    let active = metrics.iter().any(|m| m.checkpoints >= MIN_CHECKPOINTS);
     ScanReport {
         total_checkpoints: checkpoints.len(),
         min_checkpoints: MIN_CHECKPOINTS,
@@ -213,27 +220,31 @@ pub(crate) fn render_report(report: &ScanReport) -> String {
     if !report.active {
         let _ = writeln!(
             out,
-            "perf drift-scan: {} checkpoint(s) recorded (need at least {} to run E-Divisive).",
-            report.total_checkpoints, report.min_checkpoints
+            "perf drift-scan: {} checkpoint(s) recorded across {} series (need at least {} per metric+host series to run E-Divisive).",
+            report.total_checkpoints,
+            report.metrics.len(),
+            report.min_checkpoints
         );
         return out;
     }
+    let active_series = report
+        .metrics
+        .iter()
+        .filter(|m| m.checkpoints >= report.min_checkpoints)
+        .count();
     let total_found: usize = report.metrics.iter().map(|m| m.change_points.len()).sum();
     let _ = writeln!(
         out,
-        "perf drift-scan: scanned {} metric(s) across {} checkpoint(s) (alpha={}, permutations={}): {} step change(s) detected.",
-        report.metrics.len(),
-        report.total_checkpoints,
-        report.alpha,
-        report.permutations,
-        total_found
+        "perf drift-scan: scanned {} active series ({} total checkpoints, alpha={}, permutations={}): {} step change(s) detected.",
+        active_series, report.total_checkpoints, report.alpha, report.permutations, total_found
     );
     for metric in &report.metrics {
         for cp in &metric.change_points {
             let _ = writeln!(
                 out,
-                "  step change: {} at commit {} (index {}): {:.2} -> {:.2} ({:+.2}%, p={:.4})",
+                "  step change: {} [{}] at commit {} (index {}): {:.2} -> {:.2} ({:+.2}%, p={:.4})",
                 metric.metric,
+                metric.fingerprint.cpu_model,
                 cp.commit,
                 cp.index,
                 cp.before_median,
@@ -246,8 +257,14 @@ pub(crate) fn render_report(report: &ScanReport) -> String {
     out
 }
 
-/// Pure hierarchical E-Divisive change-point detector (Matteson & James 2014)
-/// on a 1D series `values` paired with `commits`.
+/// Pure Matteson & James (2014) Section 2.2 hierarchical E-Divisive
+/// change-point detector on a 1D series `values` paired with `commits`.
+///
+/// At each hierarchical iteration, finds the single candidate split maximizing
+/// `Q_hat` across all current segments `[boundaries[k]..boundaries[k+1]]`, then
+/// evaluates significance by permuting observations **within each existing
+/// segment** and taking the global maximum statistic across segments (preserving
+/// FWER across multiple splits).
 pub(crate) fn edivisive_detect(
     values: &[f64],
     commits: &[&str],
@@ -255,31 +272,48 @@ pub(crate) fn edivisive_detect(
     permutations: usize,
 ) -> Vec<ChangePoint> {
     assert_eq!(values.len(), commits.len());
-    if values.len() < 2 * MIN_SEGMENT_LEN {
+    if values.len() < 2 * MIN_SEGMENT_LEN || permutations == 0 {
         return Vec::new();
     }
     let mut rng = SplitMix64::new(PERMUTATION_SEED);
-    let mut split_indices = Vec::new();
-    let mut raw_splits = Vec::new();
-    bisect(
-        values,
-        0,
-        values.len(),
-        alpha,
-        permutations,
-        &mut rng,
-        &mut raw_splits,
-    );
-    raw_splits.sort_by_key(|(idx, _, _)| *idx);
-    for (idx, _, _) in &raw_splits {
-        split_indices.push(*idx);
-    }
-    let mut boundaries = Vec::with_capacity(split_indices.len() + 2);
-    boundaries.push(0);
-    boundaries.extend_from_slice(&split_indices);
-    boundaries.push(values.len());
+    let mut boundaries = vec![0, values.len()];
+    let mut accepted: Vec<(usize, f64, f64)> = Vec::new();
+    let mut scratch = values.to_vec();
 
-    raw_splits
+    while let Some((best_global_index, obs_stat)) = global_best_split(values, &boundaries) {
+        if obs_stat <= 1e-12 {
+            break;
+        }
+        let mut greater_or_equal = 0_usize;
+        for _ in 0..permutations {
+            scratch.copy_from_slice(values);
+            for window in boundaries.windows(2) {
+                rng.shuffle(&mut scratch[window[0]..window[1]]);
+            }
+            if let Some((_, perm_stat)) = global_best_split(&scratch, &boundaries)
+                && perm_stat >= obs_stat
+            {
+                greater_or_equal += 1;
+            }
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "permutation counts are small integers well below 2^52"
+        )]
+        let p_value = (1 + greater_or_equal) as f64 / (1 + permutations) as f64;
+        if p_value <= alpha {
+            accepted.push((best_global_index, obs_stat, p_value));
+            let pos = boundaries
+                .binary_search(&best_global_index)
+                .expect_err("invariant: split index is strictly inside an existing segment");
+            boundaries.insert(pos, best_global_index);
+        } else {
+            break;
+        }
+    }
+
+    accepted.sort_by_key(|(idx, _, _)| *idx);
+    accepted
         .into_iter()
         .enumerate()
         .map(|(pos, (index, statistic, p_value))| {
@@ -305,46 +339,19 @@ pub(crate) fn edivisive_detect(
         .collect()
 }
 
-fn bisect(
-    values: &[f64],
-    start: usize,
-    end: usize,
-    alpha: f64,
-    permutations: usize,
-    rng: &mut SplitMix64,
-    found: &mut Vec<(usize, f64, f64)>,
-) {
-    let segment = &values[start..end];
-    if segment.len() < 2 * MIN_SEGMENT_LEN {
-        return;
-    }
-    let Some((local_tau, obs_stat)) = best_split(segment) else {
-        return;
-    };
-    if obs_stat <= 1e-12 {
-        return;
-    }
-    let mut greater_or_equal = 0_usize;
-    let mut scratch = segment.to_vec();
-    for _ in 0..permutations {
-        rng.shuffle(&mut scratch);
-        if let Some((_, perm_stat)) = best_split(&scratch)
-            && perm_stat >= obs_stat
+/// Finds the single global split `(global_index, max_stat)` maximizing `Q_hat`
+/// across all segments defined by `boundaries`.
+fn global_best_split(values: &[f64], boundaries: &[usize]) -> Option<(usize, f64)> {
+    let mut best: Option<(usize, f64)> = None;
+    for window in boundaries.windows(2) {
+        let (start, end) = (window[0], window[1]);
+        if let Some((local_tau, stat)) = best_split(&values[start..end])
+            && best.is_none_or(|(_, current)| stat > current)
         {
-            greater_or_equal += 1;
+            best = Some((start + local_tau, stat));
         }
     }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "permutation counts are small integers well below 2^52"
-    )]
-    let p_value = (1 + greater_or_equal) as f64 / (1 + permutations) as f64;
-    if p_value <= alpha {
-        let global_index = start + local_tau;
-        found.push((global_index, obs_stat, p_value));
-        bisect(values, start, global_index, alpha, permutations, rng, found);
-        bisect(values, global_index, end, alpha, permutations, rng, found);
-    }
+    best
 }
 
 /// Finds the split index `tau` maximizing the Matteson-James energy-distance
@@ -507,6 +514,40 @@ mod tests {
             detected.is_empty(),
             "stationary A/A series must raise zero false alarms, got {detected:?}"
         );
+    }
+
+    /// Partitioning by `HostFingerprint`: a compiler/host upgrade shifting a
+    /// metric by +20% across two 10-checkpoint fingerprints does NOT fabricate
+    /// a code regression and stays inactive until a single fingerprint has 15+.
+    #[test]
+    fn scan_partitions_by_host_fingerprint_preventing_cross_host_false_alarms() {
+        let fp1 = sample_fingerprint();
+        let fp2 = HostFingerprint {
+            rustc_version: "rustc 2.0.0".to_owned(),
+            ..fp1.clone()
+        };
+        let mut checkpoints = Vec::new();
+        for (i, &noise) in NOISE_20.iter().enumerate() {
+            let (fp, base) = if i < 10 {
+                (fp1.clone(), 1000.0)
+            } else {
+                (fp2.clone(), 1200.0)
+            };
+            checkpoints.push(new_checkpoint(
+                format!("sha-{i:02}"),
+                CheckpointKind::Manual,
+                fp,
+                BTreeMap::from([("engine/dispatch Ir".to_owned(), base + noise)]),
+            ));
+        }
+
+        let report = scan(&checkpoints, DEFAULT_ALPHA, DEFAULT_PERMUTATIONS);
+        assert!(
+            !report.active,
+            "neither host fingerprint series has 15 checkpoints yet"
+        );
+        assert_eq!(report.metrics.len(), 2);
+        assert!(report.metrics.iter().all(|m| m.change_points.is_empty()));
     }
 
     /// Append-only JSONL round-trip and `< 15` checkpoint activation guard.

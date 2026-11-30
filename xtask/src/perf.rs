@@ -430,6 +430,12 @@ fn run_drift_scan(
     permutations: usize,
     json: bool,
 ) -> Result<ExitCode> {
+    if !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0 {
+        anyhow::bail!("--alpha must be a finite number in (0, 1], got {alpha}");
+    }
+    if permutations == 0 {
+        anyhow::bail!("--permutations must be at least 1");
+    }
     let series_path = resolve_series_path(cargo, root, environment, series)?;
     let checkpoints = checkpoint_series::read_all(&series_path)?;
     let report = checkpoint_series::scan(&checkpoints, alpha, permutations);

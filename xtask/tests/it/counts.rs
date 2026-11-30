@@ -54,14 +54,12 @@ fn rows_toml(entries: &[(&str, &str, Option<&str>, &str)]) -> String {
         } else {
             format!("{{ value = {today} }}")
         };
-        out.push_str(&row_toml(
-            id,
-            family,
-            &contract,
-            &today_toml,
-            "telemetry",
-            "0",
-        ));
+        let tier = if today.starts_with("not run yet ") {
+            "telemetry"
+        } else {
+            "enforced"
+        };
+        out.push_str(&row_toml(id, family, &contract, &today_toml, tier, "0"));
     }
     out
 }
@@ -99,7 +97,7 @@ fn register(today: &str) -> String {
             "B1",
             "{ max = 1 }",
             &today_toml,
-            "telemetry",
+            "enforced",
             "0"
         ),
         not_run_yet_toml()
@@ -378,7 +376,10 @@ fn an_enforced_row_with_no_counter_fails_naming_it() {
 #[test]
 fn a_counter_whose_row_the_register_lacks_fails_naming_it() {
     let (workspace, executable) = whole_b1(104, "");
-    let rows = other_b1_rows().replace("\"F1.readability_runs\"", "\"F1.renamed\"");
+    let rows = other_b1_rows().replace(
+        "id = \"F1.readability_runs\"\npath = \"F1\"\nfamily = \"B1\"\nunit = \"units\"\nmetric = \"test metric\"\ntier = \"enforced\"",
+        "id = \"F1.renamed\"\npath = \"F1\"\nfamily = \"B1\"\nunit = \"units\"\nmetric = \"test metric\"\ntier = \"telemetry\"",
+    );
     workspace.write(MANIFEST, format!("{}{rows}", register("8")).as_bytes());
 
     let outcome = workspace.xtask(&["counts", "--executable", &executable]);
@@ -478,7 +479,7 @@ fn b3_register() -> String {
             "B3",
             "{ text = \"1.10 × the figure after #1577 (ADR 0134)\" }",
             &format!("{{ value = {value} }}"),
-            "telemetry",
+            "enforced",
             "0.005",
         ));
     }
@@ -838,6 +839,7 @@ fn a_path_not_built_yet_reports_its_rows_as_not_run(#[case] path: &str) {
 fn other_b1_rows() -> String {
     rows_toml(&[
         ("F1.selector_compilations", "B1", Some("0"), "0"),
+        ("F1.selector_compilations.startup", "B1", Some("1"), "1"),
         ("F1.readability_runs", "B1", Some("1"), "1"),
         ("F1.file_opens", "B1", Some("0"), "0"),
         ("F1.locale_form_builds", "B1", Some("0"), "0"),
@@ -861,7 +863,9 @@ fn other_b1_rows() -> String {
         ("F4.constant_lookups", "B1", Some("0"), "0"),
         ("F4.transactions", "B1", Some("0"), "0"),
         ("F2.transactions", "B1", Some("1"), "1"),
+        ("F2.transactions.run", "B1", Some("4"), "4"),
         ("F2.syncs", "B1", Some("1"), "1"),
+        ("F2.syncs.run", "B1", Some("18"), "18"),
         ("F2.prepares", "B1", Some("1"), "0"),
         ("F2.writer_reads", "B1", Some("1"), "0"),
         ("F2.page_waits", "B1", Some("0"), "0"),
@@ -872,6 +876,7 @@ fn other_b1_rows() -> String {
         ("F2.page_learning", "B1", Some("0"), "0"),
         ("F2.learning_off_evidence", "B1", Some("0"), "0"),
         ("F2.configuration_reads", "B1", Some("1"), "1"),
+        ("F2.configuration_reads.engine", "B1", Some("1"), "1"),
         ("F2.prunes", "B1", Some("1"), "1"),
         ("F2.effect_syncs", "B1", Some("1"), "1"),
         ("F3.invariant_reads", "B1", Some("0"), "1"),
@@ -938,6 +943,7 @@ fn whole_b1(parses: u64, extra: &str) -> (Workspace, String) {
     let counts: Vec<String> = [
         ("F1.parses", parses),
         ("F1.selector_compilations", 0),
+        ("F1.selector_compilations.startup", 1),
         ("F1.readability_runs", 13),
         ("F1.file_opens", 0),
         ("F1.locale_form_builds", 0),
@@ -956,7 +962,9 @@ fn whole_b1(parses: u64, extra: &str) -> (Workspace, String) {
         ("F4.constant_lookups", 0),
         ("F4.transactions", 0),
         ("F2.transactions", 1),
+        ("F2.transactions.run", 4),
         ("F2.syncs", 1),
+        ("F2.syncs.run", 18),
         ("F2.prepares", 0),
         ("F2.writer_reads", 0),
         ("F2.page_waits", 0),
@@ -967,6 +975,7 @@ fn whole_b1(parses: u64, extra: &str) -> (Workspace, String) {
         ("F2.page_learning", 0),
         ("F2.learning_off_evidence", 0),
         ("F2.configuration_reads", 1),
+        ("F2.configuration_reads.engine", 1),
         ("F2.prunes", 0),
         ("F2.effect_syncs", 0),
         ("F3.invariant_reads", 0),
@@ -1019,7 +1028,7 @@ fn whole_b1(parses: u64, extra: &str) -> (Workspace, String) {
     .collect();
     let script = format!(
         "#!/bin/sh\nplant=$2\nplanted() {{ if [ \"$1\" = \"$plant\" ]; then echo 13; else echo 0; fi; }}\n\
-         echo '{{\"cell\":\"default\",\"units\":{{\"pages\":13,\"added_pages\":13,\"records\":13,\"links_batches\":1,\"hops\":1,\"chains\":1,\"sitemaps\":1,\"payloads\":1,\"attempts\":1,\"attempts_ended\":1,\"second_copies\":0,\"runs\":1,\"effects\":0,\"entries\":13,\"permits\":1,\"requests\":1,\"origins\":1,\"off_attempts\":0,\"private_attempts\":0,\"undelegated_attempts\":0,\"delegations\":1,\"shared_attempts\":0,\"learning_off_pages\":0,\"batched_pages\":13,\"batched_leases\":1,\"spilled_leases\":0,\"held_links_batches\":1,\"revisits\":0,\"full_pages\":0}},\"counts\":{{{}{extra}}}}}'\n",
+         echo '{{\"cell\":\"default\",\"units\":{{\"pages\":13,\"added_pages\":13,\"records\":13,\"links_batches\":1,\"hops\":1,\"chains\":1,\"sitemaps\":1,\"payloads\":1,\"attempts\":1,\"attempts_ended\":1,\"second_copies\":0,\"runs\":1,\"engines\":1,\"effects\":0,\"entries\":13,\"permits\":1,\"requests\":1,\"origins\":1,\"off_attempts\":0,\"private_attempts\":0,\"undelegated_attempts\":0,\"delegations\":1,\"shared_attempts\":0,\"learning_off_pages\":0,\"batched_pages\":13,\"batched_leases\":1,\"spilled_leases\":0,\"held_links_batches\":1,\"revisits\":0,\"full_pages\":0}},\"counts\":{{{}{extra}}}}}'\n",
         counts.join(",")
     );
     let path = executable_script(&workspace, "benchmark.sh", &script);
@@ -1469,7 +1478,9 @@ fn page_read_rows_divide_by_their_reads_and_a_ratchet_not_run_yet_passes() {
 fn effectless() -> (Workspace, String) {
     let rows = [
         "F2.transactions",
+        "F2.transactions.run",
         "F2.syncs",
+        "F2.syncs.run",
         "F2.prepares",
         "F2.writer_reads",
         "F2.page_waits",
@@ -1480,6 +1491,7 @@ fn effectless() -> (Workspace, String) {
         "F2.page_learning",
         "F2.learning_off_evidence",
         "F2.configuration_reads",
+        "F2.configuration_reads.engine",
         "F2.prunes",
         "F2.effect_syncs",
     ];
@@ -1488,7 +1500,7 @@ fn effectless() -> (Workspace, String) {
         .map(|row| (*row, "B1", Some("1"), "after #1583"))
         .collect();
     let register = format!("version = 1\n\n{}", rows_toml(&entries));
-    let line = "{\"cell\":\"default\",\"units\":{\"pages\":13,\"added_pages\":6,\"attempts\":13,\"runs\":1,\"effects\":0,\"batched_pages\":13,\"full_pages\":0,\"learning_off_pages\":0},\"counts\":{\"F2.transactions\":13,\"F2.syncs\":13,\"F2.prepares\":0,\"F2.writer_reads\":0,\"F2.page_waits\":0,\"F2.page_waits.full\":0,\"F2.batches\":1,\"F2.evidence_reads\":0,\"F2.admission_evidence\":0,\"F2.page_learning\":0,\"F2.learning_off_evidence\":0,\"F2.configuration_reads\":1,\"F2.prunes\":0,\"F2.effect_syncs\":'$extra'}}";
+    let line = "{\"cell\":\"default\",\"units\":{\"pages\":13,\"added_pages\":6,\"attempts\":13,\"runs\":1,\"engines\":1,\"effects\":0,\"batched_pages\":13,\"full_pages\":0,\"learning_off_pages\":0},\"counts\":{\"F2.transactions\":13,\"F2.transactions.run\":1,\"F2.syncs\":13,\"F2.syncs.run\":1,\"F2.prepares\":0,\"F2.writer_reads\":0,\"F2.page_waits\":0,\"F2.page_waits.full\":0,\"F2.batches\":1,\"F2.evidence_reads\":0,\"F2.admission_evidence\":0,\"F2.page_learning\":0,\"F2.learning_off_evidence\":0,\"F2.configuration_reads\":1,\"F2.configuration_reads.engine\":1,\"F2.prunes\":0,\"F2.effect_syncs\":'$extra'}}";
     let script =
         format!("#!/bin/sh\nextra=0\n[ \"$2\" = F2.effect_syncs ] && extra=13\necho '{line}'\n");
     let (workspace, executable) = workspace("8", &script);
@@ -1660,7 +1672,7 @@ fn extraction_rows() -> String {
             "B4",
             "{ text = \"no cap (ratchet)\" }",
             "{ value = 1000 }",
-            "telemetry",
+            "enforced",
             "0.005",
         ));
     }
@@ -1754,7 +1766,7 @@ fn tree_copies_row() -> String {
         "B1, B4",
         "{ max = 1 }",
         "{ by_family = { B1 = 1, B4 = 1 }, by_cell = { \"B4/single_attempt\" = 2 } }",
-        "telemetry",
+        "enforced",
         "0",
     )
 }
@@ -2251,11 +2263,14 @@ fn marginal_slope_separates_fixed_intercept_from_per_unit_slope(
     let workspace = Workspace::from_fixture("empty");
     let manifest = format!(
         "version = 1\n\n{}",
-        rows_toml(&[("F1.selector_compilations", "B1", Some("0"), "0")])
+        rows_toml(&[
+            ("F1.selector_compilations", "B1", Some("0"), "0"),
+            ("F1.selector_compilations.startup", "B1", Some("1"), "1"),
+        ])
     );
     workspace.write(MANIFEST, manifest.as_bytes());
     let script = format!(
-        "#!/bin/sh\necho '{{\"cell\":\"default\",\"units\":{{\"pages\":{full_pages}}},\"counts\":{{\"F1.selector_compilations\":{full_count}}},\"baseline_units\":{{\"pages\":{base_pages}}},\"baseline_counts\":{{\"F1.selector_compilations\":{base_count}}}}}'\n"
+        "#!/bin/sh\necho '{{\"cell\":\"default\",\"units\":{{\"pages\":{full_pages},\"engines\":1}},\"counts\":{{\"F1.selector_compilations\":{full_count},\"F1.selector_compilations.startup\":1}},\"baseline_units\":{{\"pages\":{base_pages}}},\"baseline_counts\":{{\"F1.selector_compilations\":{base_count}}}}}'\n"
     );
     let path = executable_script(&workspace, "benchmark.sh", &script);
     let executable = format!("B1={}", path.display());
@@ -2294,8 +2309,8 @@ fn dedicated_websocket_ceilings_are_checked_independently_from_stdio() {
     let (workspace, cargo) = valgrind_workspace(&stand_in_cargo(1500, 5000, 0));
     let base = b3_register();
     let register = base.replace(
-        "id = \"E1.instructions.websocket\"\npath = \"E1\"\nfamily = \"B3\"\nunit = \"units\"\nmetric = \"test metric\"\ntier = \"telemetry\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { text = \"1.10 × the figure after #1577 (ADR 0134)\" }\ntoday = { value = 1000 }",
-        "id = \"E1.instructions.websocket\"\npath = \"E1\"\nfamily = \"B3\"\nunit = \"units\"\nmetric = \"test metric\"\ntier = \"telemetry\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { text = \"1.10 × the figure after #1577 (ADR 0134)\" }\ntoday = { value = 2000 }",
+        "id = \"E1.instructions.websocket\"\npath = \"E1\"\nfamily = \"B3\"\nunit = \"units\"\nmetric = \"test metric\"\ntier = \"enforced\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { text = \"1.10 × the figure after #1577 (ADR 0134)\" }\ntoday = { value = 1000 }",
+        "id = \"E1.instructions.websocket\"\npath = \"E1\"\nfamily = \"B3\"\nunit = \"units\"\nmetric = \"test metric\"\ntier = \"enforced\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { text = \"1.10 × the figure after #1577 (ADR 0134)\" }\ntoday = { value = 2000 }",
     );
     assert_ne!(register, base, "replacement must update websocket ceiling");
     workspace.write(MANIFEST, register.as_bytes());
@@ -2399,7 +2414,7 @@ fn deep_mode_compiles_b4_in_bench_profile_and_judges_median_of_three(
             "B4",
             "{ text = \"1.10 × baseline\" }",
             "{ value = 100 }",
-            "telemetry",
+            "enforced",
             "0.005"
         )
         .replace("runs_at = \"counts_fast\"", "runs_at = \"counts_deep\""),
@@ -2540,4 +2555,63 @@ fn prove_if_changed_runs_only_on_counter_infra_edits(
             outcome.stdout
         );
     }
+}
+
+/// Pre-0.1.0 tier split (#4159): a `tier = "telemetry"` row over `today.value`
+/// emits a non-blocking note and exits 0 in normal runs (while still failing on
+/// `--prove`), whereas a `tier = "enforced"` row fails with exit code 1.
+#[rstest]
+#[case::telemetry_is_non_blocking("telemetry", 0)]
+#[case::enforced_blocks_gate("enforced", 1)]
+fn telemetry_row_over_limit_is_non_blocking_while_enforced_fails(
+    #[case] tier: &str,
+    #[case] expected_code: i32,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    let manifest = format!(
+        "version = 1\n\n{}",
+        row_toml("F1.parses", "B1", "{ max = 1 }", "{ value = 1 }", tier, "0")
+    );
+    workspace.write(MANIFEST, manifest.as_bytes());
+    let script = "#!/bin/sh\necho '{\"cell\":\"default\",\"units\":{\"pages\":10},\"counts\":{\"F1.parses\":20}}'\n";
+    let path = executable_script(&workspace, "b1.sh", script);
+    let executable = format!("B1={}", path.display());
+
+    let outcome = workspace.xtask(&[
+        "counts",
+        "--fast",
+        "--row",
+        "F1.parses",
+        "--executable",
+        &executable,
+    ]);
+
+    assert_eq!(
+        outcome.code, expected_code,
+        "{}\n{}",
+        outcome.stdout, outcome.stderr
+    );
+    if tier == "telemetry" {
+        assert_eq!(outcome.findings(), vec![]);
+        assert_eq!(outcome.notes(), vec![finding("over-limit", "F1.parses")]);
+    } else {
+        assert_eq!(outcome.findings(), vec![finding("over-limit", "F1.parses")]);
+    }
+
+    // `--prove` still catches a planted exceedance even on `tier = "telemetry"`.
+    let proved = workspace.xtask(&[
+        "counts",
+        "--fast",
+        "--row",
+        "F1.parses",
+        "--executable",
+        &executable,
+        "--prove",
+    ]);
+    assert_eq!(proved.code, 0, "{}\n{}", proved.stdout, proved.stderr);
+    assert!(
+        proved.stdout.contains("F1.parses: one planted unit fails"),
+        "{}",
+        proved.stdout
+    );
 }

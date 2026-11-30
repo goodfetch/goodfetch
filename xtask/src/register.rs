@@ -330,7 +330,7 @@ fn figures_above_contract(register: &QualityRegister) -> Vec<Finding> {
         .iter()
         .filter_map(|row| {
             let cap = row.contract.max?;
-            let is_waived = row.exception.is_some() || waived.contains(row.id.as_str());
+            let is_waived = waived.contains(row.id.as_str());
             if is_waived {
                 return None;
             }

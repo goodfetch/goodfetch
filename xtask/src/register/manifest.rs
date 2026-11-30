@@ -493,20 +493,37 @@ impl QualityRegister {
                 bail!("row `{}` has invalid tolerance {}", row.id, row.tolerance);
             }
         }
-        let mut seen_exceptions = BTreeSet::new();
+        let mut exceptions_by_id = BTreeMap::new();
         for exception in &self.exceptions {
             if exception.id.trim().is_empty() {
                 bail!("an [[exception]] entry has an empty id");
             }
-            if !seen_exceptions.insert(exception.id.as_str()) {
+            if exceptions_by_id
+                .insert(exception.id.as_str(), exception)
+                .is_some()
+            {
                 bail!("duplicate [[exception]] id `{}`", exception.id);
             }
         }
         for row in &self.rows {
-            if let Some(ex_id) = &row.exception
-                && !seen_exceptions.contains(ex_id.as_str())
-            {
-                bail!("row `{}` references unknown exception `{ex_id}`", row.id);
+            if let Some(ex_id) = &row.exception {
+                let Some(exception) = exceptions_by_id.get(ex_id.as_str()) else {
+                    bail!("row `{}` references unknown exception `{ex_id}`", row.id);
+                };
+                let names_row = exception.rules.iter().any(|rule| {
+                    rule == &row.id
+                        || row
+                            .id
+                            .strip_prefix(rule.as_str())
+                            .is_some_and(|rest| rest.starts_with('.'))
+                });
+                if !names_row {
+                    bail!(
+                        "row `{}` references exception `{ex_id}`, whose rules {:?} do not name it",
+                        row.id,
+                        exception.rules
+                    );
+                }
             }
         }
         Ok(())
@@ -695,43 +712,30 @@ pub(crate) fn render_testing(current: &str, register: &QualityRegister) -> Resul
     ))
 }
 
-/// Updates the `today` figure of `row_id` in `ci/quality-register.toml` text,
-/// preserving comments and formatting of every other line.
+/// Updates the `today` figure of `row_id` in `ci/quality-register.toml` text
+/// via `toml_edit`, preserving comments and formatting of every other entry.
 pub(crate) fn update_row_today_value(
     toml_text: &str,
     row_id: &str,
     value: f64,
     note: Option<&str>,
 ) -> Option<String> {
-    let target_id_line = format!("id = \"{row_id}\"");
-    let mut lines: Vec<String> = toml_text.lines().map(str::to_owned).collect();
-    let mut in_target_row = false;
+    let mut doc: toml_edit::DocumentMut = toml_text.parse().ok()?;
+    let rows = doc.get_mut("row")?.as_array_of_tables_mut()?;
     let mut replaced = false;
-    for line in &mut lines {
-        let trimmed = line.trim();
-        if trimmed == "[[row]]" {
-            in_target_row = false;
+    for table in rows.iter_mut() {
+        if table.get("id").and_then(toml_edit::Item::as_str) != Some(row_id) {
             continue;
         }
-        if trimmed == target_id_line {
-            in_target_row = true;
-            continue;
+        let mut today = toml_edit::InlineTable::new();
+        let formatted: toml_edit::Value = format!("{value:.2}").parse().ok()?;
+        today.insert("value", formatted);
+        if let Some(note) = note {
+            today.insert("note", toml_edit::Value::from(note));
         }
-        if in_target_row && trimmed.starts_with("today =") {
-            *line = match note {
-                Some(note) => format!("today = {{ value = {value:.2}, note = \"{note}\" }}"),
-                None => format!("today = {{ value = {value:.2} }}"),
-            };
-            replaced = true;
-            break;
-        }
+        table.insert("today", toml_edit::value(today));
+        replaced = true;
+        break;
     }
-    if !replaced {
-        return None;
-    }
-    let mut out = lines.join("\n");
-    if toml_text.ends_with('\n') {
-        out.push('\n');
-    }
-    Some(out)
+    replaced.then(|| doc.to_string())
 }

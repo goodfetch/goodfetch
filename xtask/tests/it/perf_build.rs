@@ -614,18 +614,58 @@ fn perf_base_walkback_catches_two_sequential_three_percent_regressions_across_qu
 
     let records = workspace.path().join("gate-records");
     std::fs::create_dir_all(&records).unwrap();
+    // An unsigned `.tsv` record must be ignored per ADR 0135's HMAC-SHA256
+    // signed-record invariant: `perf.base` must NOT walk back to `c0`.
     std::fs::write(
         records.join(format!("{c0}.tsv")),
         format!("base\t{c0}\nhost\ttest\nperf\tpass\t{c0}\ttree\t1\tmerge\n"),
     )
     .unwrap();
-    std::fs::write(
-        records.join(format!("{c1}.tsv")),
-        format!("base\t{c0}\nhost\ttest\nlint\tpass\t{c1}\ttree\t2\tmerge\n"),
-    )
-    .unwrap();
 
     let cargo = walkback_cargo(&workspace);
+    let unsigned_built = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &c1,
+            "--bench-targets",
+            "goodfetch-frontier/instructions",
+            "--records",
+            records.to_str().unwrap(),
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_eq!(unsigned_built.code, 0, "{}", unsigned_built.stderr);
+    let unsigned_plan: Value =
+        serde_json::from_str(&workspace.read_text("target/perf/plan.json")).unwrap();
+    assert_eq!(
+        unsigned_plan["base"], c1,
+        "unsigned gate record must be ignored and never walk back perf.base"
+    );
+
+    // Now write properly HMAC-SHA256 signed records using the host's gate key.
+    crate::gate::write_signed_record(
+        &workspace,
+        &records,
+        &c0,
+        &[
+            &format!("base\t{c0}"),
+            "host\ttest",
+            &format!("perf\tpass\t{c0}\ttree\t1\tmerge"),
+        ],
+    );
+    crate::gate::write_signed_record(
+        &workspace,
+        &records,
+        &c1,
+        &[
+            &format!("base\t{c0}"),
+            "host\ttest",
+            &format!("lint\tpass\t{c1}\ttree\t2\tmerge"),
+        ],
+    );
+
     let built = workspace.xtask_with_env(
         &[
             "perf",
@@ -742,5 +782,112 @@ fn drift_reference_cache_reuses_on_identical_fingerprint_and_invalidates_on_chan
     assert!(
         invalidated_calls > warm_calls,
         "changed fingerprint must invalidate cache"
+    );
+}
+
+/// Verifies that the host-local drift-reference cache:
+/// 1. Records targets absent at `ref_commit` so a post-reference bench target
+///    on HEAD hits the cache on subsequent runs instead of perpetually missing.
+/// 2. Returns an explicit cache-invalidation error during `xtask perf run` if
+///    the cache disappears after a cached `xtask perf build` skipped checkout.
+#[cfg(unix)]
+#[test]
+fn drift_reference_cache_tracks_absent_targets_and_errors_on_mid_run_eviction() {
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    let c0 = workspace.commit_all();
+    workspace.write(
+        "ci/perf-reference.toml",
+        format!("revision = \"{c0}\"\n").as_bytes(),
+    );
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/benches/post_ref_only.rs",
+        b"fn main() {}\n",
+    );
+    let _c1 = workspace.commit_all();
+
+    let (cargo, ref_log) = reference_cache_cargo(&workspace);
+    let cache_file = workspace.path().join("local-cache/ref.json");
+    let fp = r#"{"cpu_model":"AMD EPYC 7763","kernel":"Linux 6.8.0","rustc_version":"rustc 1.99.0","ci_image_digest":"goodfetch-ci:aaaa1111bbbb2222"}"#;
+    let targets = "goodfetch-frontier/instructions goodfetch-frontier/post_ref_only";
+
+    // Cold run: `post_ref_only` does not exist at `c0` and is recorded as absent.
+    let cold_build = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &c0,
+            "--bench-targets",
+            targets,
+            "--reference-cache",
+            cache_file.to_str().unwrap(),
+            "--host-fingerprint",
+            fp,
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_eq!(cold_build.code, 0, "{}", cold_build.stderr);
+    let cold_run = workspace.xtask_with_env(
+        &[
+            "perf",
+            "run",
+            "--reference-cache",
+            cache_file.to_str().unwrap(),
+            "--host-fingerprint",
+            fp,
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_eq!(cold_run.code, 0, "{}", cold_run.stderr);
+    let cold_calls = std::fs::read_to_string(&ref_log).unwrap().lines().count();
+
+    // Warm run with the same post-reference target must hit cache with zero reference calls.
+    let warm_build = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &c0,
+            "--bench-targets",
+            targets,
+            "--reference-cache",
+            cache_file.to_str().unwrap(),
+            "--host-fingerprint",
+            fp,
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_eq!(warm_build.code, 0, "{}", warm_build.stderr);
+    assert!(
+        warm_build.stderr.contains("reusing host-local cache"),
+        "{}",
+        warm_build.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ref_log).unwrap().lines().count(),
+        cold_calls,
+        "post-reference absent target must not trigger a cache miss"
+    );
+
+    // If the cache disappears between a cached `perf build` and `perf run`,
+    // `perf run` must fail with an explicit invalidation error.
+    std::fs::remove_file(&cache_file).unwrap();
+    let evicted_run = workspace.xtask_with_env(
+        &[
+            "perf",
+            "run",
+            "--reference-cache",
+            cache_file.to_str().unwrap(),
+            "--host-fingerprint",
+            fp,
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_ne!(evicted_run.code, 0, "mid-run cache eviction must fail");
+    assert!(
+        evicted_run.stderr.contains("cache invalidated"),
+        "expected explicit cache-invalidation error:\n{}",
+        evicted_run.stderr
     );
 }

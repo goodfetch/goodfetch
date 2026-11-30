@@ -73,8 +73,6 @@ if [[ "$(uname -s)" != Linux ]]; then
     "$CI_IMAGE" ci/perf.sh ${requested:+"$requested"}
 fi
 
-command -v valgrind >/dev/null 2>&1 || skip "$recipe" "Valgrind is not installed on this host"
-
 # The rows of counted work (ADR 0140):
 # 1. `xtask counts --fast`: cross-platform deterministic in-memory CountedWork
 #    and CountingVfs invariants across B1-B4 (zero Valgrind, zero strace, zero
@@ -102,6 +100,7 @@ counted_rows_deep() {
     nice -n 10 cargo run --quiet --bin xtask -- counts --strace --prove
   else
     nice -n 10 cargo run --quiet --bin xtask -- counts --deep --prove-if-changed "$prove_base"
+    nice -n 10 cargo run --quiet --bin xtask -- counts --strace --prove-if-changed "$prove_base"
   fi
 }
 
@@ -111,17 +110,27 @@ counted_rows_deep() {
 if [[ $counting == yes ]]; then
   prove_base=$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse --verify --quiet HEAD~1 2>/dev/null || echo HEAD)
   counted_rows_fast "$prove_base"
+  command -v valgrind >/dev/null 2>&1 ||
+    skip "just counted-rows" "Valgrind is not installed on this host"
   command -v gungraun-runner >/dev/null 2>&1 ||
     skip "just counted-rows" "the rows read under Valgrind need gungraun-runner, which is not installed on this host"
   counted_rows_deep "$prove_base"
   exit 0
 fi
 
+command -v valgrind >/dev/null 2>&1 || skip "$recipe" "Valgrind is not installed on this host"
 command -v gungraun-runner >/dev/null 2>&1 || skip "just perf" "gungraun-runner is not installed on this host"
 
 selection=$(cargo run --quiet --bin xtask -- affected "${change[@]}")
 targets=$(output_value bench-targets "$selection")
-cargo run --quiet --bin xtask -- perf build --base "$base" --bench-targets "$targets"
+records_args=()
+if [[ -z "$requested" && -x "$root/ci/gate-records.sh" ]]; then
+  records_dir=$("$root/ci/gate-records.sh" 2>/dev/null || true)
+  if [[ -n "$records_dir" && -d "$records_dir" ]]; then
+    records_args=(--records "$records_dir")
+  fi
+fi
+cargo run --quiet --bin xtask -- perf build --base "$base" --bench-targets "$targets" "${records_args[@]}"
 
 # `just merge` saves the pull request's acceptance (ci/merge-pr.sh); without
 # it, every figure past its threshold is reported. Until M1's optimization

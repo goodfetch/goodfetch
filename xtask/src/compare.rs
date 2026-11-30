@@ -690,7 +690,8 @@ fn report(
     let register = environment.root.join(crate::register::MANIFEST);
     let manifest_text = match &trials.collie {
         CollieScenario::NotRun { .. } => String::new(),
-        CollieScenario::Measured { .. } => std::fs::read_to_string(&register).unwrap_or_default(),
+        CollieScenario::Measured { .. } => std::fs::read_to_string(&register)
+            .with_context(|| format!("reading {}", register.display()))?,
     };
     let section = collie::section(&trials.collie, &manifest_text);
     let report = report::of(trials);

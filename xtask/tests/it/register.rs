@@ -104,7 +104,6 @@ scaling = "marginal_slope"
 contract = { max = 2, text = "≤ 2 (ADR 0134)" }
 today = { value = 234.45 }
 tolerance = 0
-exception = "X1"
 benchmark = "heap::crawl::in_memory_pages"
 
 [[row]]
@@ -413,7 +412,7 @@ fn a_competitive_ratio_in_the_internal_register_fails(#[case] row_id: &str) {
     "today = { value = 3 }\ntolerance = 0\n\n[[row]]\nid = \"F1.file_opens\"",
     "F1.parses"
 )]
-#[case::the_exception_removed_from_row_above_contract(
+#[case::the_exception_naming_another_row(
     "rules = [\"F1.bytes_allocated\"]",
     "rules = [\"F1.parses\"]",
     "F1.bytes_allocated"
@@ -421,13 +420,33 @@ fn a_competitive_ratio_in_the_internal_register_fails(#[case] row_id: &str) {
 fn a_row_above_its_contract_fails(#[case] from: &str, #[case] to: &str, #[case] row: &str) {
     let workspace = clean();
     workspace.edit(MANIFEST, from, to);
-    if row == "F1.bytes_allocated" {
-        workspace.edit(MANIFEST, "exception = \"X1\"\n", "");
-    }
 
     let outcome = check(&workspace, TODAY);
 
     assert_eq!(outcome.findings(), vec![finding("row-above-contract", row)]);
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn a_row_referencing_an_unrelated_exception_is_rejected() {
+    let workspace = clean();
+    workspace.edit(
+        MANIFEST,
+        "rules = [\"F1.bytes_allocated\"]",
+        "rules = [\"F1.parses\"]",
+    );
+    workspace.edit(
+        MANIFEST,
+        "today = { value = 234.45 }\ntolerance = 0",
+        "today = { value = 234.45 }\ntolerance = 0\nexception = \"X1\"",
+    );
+
+    let outcome = check(&workspace, TODAY);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("register-unreadable", MANIFEST)]
+    );
     assert_eq!(outcome.code, 1);
 }
 
@@ -639,25 +658,42 @@ fn live_register_tiers_affine_scaling_and_websocket_rows() {
         .parent()
         .unwrap();
     let text = std::fs::read_to_string(repository.join(MANIFEST)).unwrap();
-    let enforced = text.matches("tier = \"enforced\"").count();
+    let parsed: toml::Table = toml::from_str(&text).unwrap();
+    let rows = parsed["row"].as_array().unwrap();
+    let enforced = rows
+        .iter()
+        .filter(|row| row.get("tier").and_then(toml::Value::as_str) == Some("enforced"))
+        .count();
     assert!(
         (40..=50).contains(&enforced),
         "expected 40-50 enforced rows pre-0.1.0, found {enforced}"
     );
-    for closed in ["id = \"X1\"", "id = \"X4\"", "id = \"X5\""] {
+    let exceptions = parsed["exception"].as_array().unwrap();
+    let exception_ids: Vec<&str> = exceptions
+        .iter()
+        .filter_map(|ex| ex.get("id").and_then(toml::Value::as_str))
+        .collect();
+    for closed in ["X1", "X4", "X5"] {
         assert!(
-            !text.contains(closed),
+            !exception_ids.contains(&closed),
             "false O(1)/N exception {closed} should be closed"
         );
     }
+    let row_ids: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row.get("id").and_then(toml::Value::as_str))
+        .collect();
     for ws in [
-        "id = \"E1.instructions.websocket\"",
-        "id = \"E1.instructions_large.websocket\"",
-        "id = \"E1.allocations.websocket\"",
-        "id = \"E1.allocations_large.websocket\"",
-        "id = \"E1.bytes_allocated.websocket\"",
-        "id = \"E1.bytes_allocated_large.websocket\"",
+        "E1.instructions.websocket",
+        "E1.instructions_large.websocket",
+        "E1.allocations.websocket",
+        "E1.allocations_large.websocket",
+        "E1.bytes_allocated.websocket",
+        "E1.bytes_allocated_large.websocket",
     ] {
-        assert!(text.contains(ws), "missing dedicated WebSocket row {ws}");
+        assert!(
+            row_ids.contains(&ws),
+            "missing dedicated WebSocket row {ws}"
+        );
     }
 }

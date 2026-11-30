@@ -4,15 +4,15 @@
 //! Stores drift-reference measurements in a strictly host-local JSON file
 //! outside Git (by default `<target_directory>/perf-reference-cache.json`)
 //! keyed by `(cpu_model, kernel, rustc_version, ci_image_digest)` plus the
-//! pinned reference commit and target set. Any mismatch in any fingerprint
-//! field, commit, or target set automatically invalidates the cached entry so
-//! `xtask perf` rebuilds and re-measures on the current host.
+//! pinned reference commit. Entries merge targets additively across runs on the
+//! same `(commit, fingerprint)` and record targets known absent at `commit` so
+//! newly added HEAD benchmarks do not cause perpetual cache misses or thrashing.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs and blocking-process bans target async crates (STYLE.md)"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,14 +22,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 /// Current schema version of the host-local drift-reference cache JSON file.
-pub(crate) const SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCHEMA_VERSION: u32 = 2;
 
 /// Default filename inside Cargo's `target_directory` (git-ignored, host-local).
 pub(crate) const DEFAULT_CACHE_FILE: &str = "perf-reference-cache.json";
 
 /// Strictly host-local fingerprint keying drift-reference cache entries.
 /// Changing any single field invalidates the cache automatically.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HostFingerprint {
     pub(crate) cpu_model: String,
@@ -50,22 +50,53 @@ impl HostFingerprint {
     }
 }
 
-/// One cached host-local drift-reference measurement.
+/// One cached host-local drift-reference measurement store for a given
+/// `(commit, fingerprint)`, supporting additive per-target caching and tracking
+/// targets absent at `commit`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CacheEntry {
     pub(crate) schema_version: u32,
     pub(crate) commit: String,
-    pub(crate) targets: Vec<String>,
     pub(crate) fingerprint: HostFingerprint,
-    /// Raw gungraun JSONL lines for the cached reference build.
-    pub(crate) gungraun_jsonl: String,
+    /// Per-target raw gungraun JSONL lines for targets present at `commit`.
+    #[serde(default)]
+    pub(crate) gungraun_by_target: BTreeMap<String, String>,
+    /// Targets checked against `commit` that do not exist in the reference tree.
+    #[serde(default)]
+    pub(crate) absent_targets: BTreeSet<String>,
     /// Optional raw size-limit JSON report for the cached reference build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) size_json: Option<String>,
     /// Optional raw protocol wire-byte JSON report for the cached reference build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) protocol_json: Option<String>,
+}
+
+impl CacheEntry {
+    /// Concatenated gungraun JSONL lines for the subset of `targets` present at
+    /// `commit`, in `targets` order.
+    pub(crate) fn jsonl_for(&self, targets: &[String]) -> String {
+        let mut out = String::new();
+        for target in targets {
+            if let Some(chunk) = self.gungraun_by_target.get(target) {
+                out.push_str(chunk);
+                if !chunk.is_empty() && !chunk.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
+    /// Subset of `targets` known to exist at `commit` in this cache entry.
+    pub(crate) fn present_targets(&self, targets: &[String]) -> Vec<String> {
+        targets
+            .iter()
+            .filter(|target| self.gungraun_by_target.contains_key(*target))
+            .cloned()
+            .collect()
+    }
 }
 
 /// Why a cache lookup missed or invalidated.
@@ -81,9 +112,9 @@ pub(crate) fn default_path(target_directory: &Path) -> PathBuf {
 }
 
 /// Loads `path` and returns [`Lookup::Hit`] only when schema version,
-/// `commit`, every required target in `targets`, and all four
-/// [`HostFingerprint`] fields match exactly. Any mismatch or unreadable file
-/// returns [`Lookup::Miss`] so the caller re-measures cleanly.
+/// `commit`, all four [`HostFingerprint`] fields match, and every target in
+/// `targets` is either cached in `gungraun_by_target` or recorded in
+/// `absent_targets`. Any mismatch or unreadable file returns [`Lookup::Miss`].
 pub(crate) fn lookup(
     path: &Path,
     commit: &str,
@@ -105,14 +136,59 @@ pub(crate) fn lookup(
     if entry.fingerprint != *fingerprint {
         return Lookup::Miss("host fingerprint mismatch");
     }
-    let cached_targets: BTreeSet<&str> = entry.targets.iter().map(String::as_str).collect();
-    if !targets
-        .iter()
-        .all(|target| cached_targets.contains(target.as_str()))
-    {
+    if !targets.iter().all(|target| {
+        entry.gungraun_by_target.contains_key(target) || entry.absent_targets.contains(target)
+    }) {
         return Lookup::Miss("requested targets not all present in cache");
     }
     Lookup::Hit(Box::new(entry))
+}
+
+/// Merges `measured_by_target` and `absent_targets` additively into any
+/// existing cache entry matching `(commit, fingerprint)` at `path`, or creates
+/// a fresh entry when `(commit, fingerprint)` differs, then writes atomically.
+pub(crate) fn merge_and_save(
+    path: &Path,
+    commit: &str,
+    fingerprint: &HostFingerprint,
+    measured_by_target: BTreeMap<String, String>,
+    absent_targets: BTreeSet<String>,
+    size_json: Option<String>,
+    protocol_json: Option<String>,
+) -> Result<()> {
+    let mut entry = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<CacheEntry>(&bytes).ok())
+        .filter(|existing| {
+            existing.schema_version == SCHEMA_VERSION
+                && existing.commit == commit
+                && existing.fingerprint == *fingerprint
+        })
+        .unwrap_or_else(|| CacheEntry {
+            schema_version: SCHEMA_VERSION,
+            commit: commit.to_owned(),
+            fingerprint: fingerprint.clone(),
+            gungraun_by_target: BTreeMap::new(),
+            absent_targets: BTreeSet::new(),
+            size_json: None,
+            protocol_json: None,
+        });
+    for (target, jsonl) in measured_by_target {
+        entry.absent_targets.remove(&target);
+        entry.gungraun_by_target.insert(target, jsonl);
+    }
+    for target in absent_targets {
+        if !entry.gungraun_by_target.contains_key(&target) {
+            entry.absent_targets.insert(target);
+        }
+    }
+    if size_json.is_some() {
+        entry.size_json = size_json;
+    }
+    if protocol_json.is_some() {
+        entry.protocol_json = protocol_json;
+    }
+    save(path, &entry)
 }
 
 /// Writes `entry` atomically to `path` (via temp file + rename in the same
@@ -202,26 +278,58 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache_path = dir.path().join("perf-reference-cache.json");
         let fp = sample_fingerprint();
-        let entry = CacheEntry {
-            schema_version: SCHEMA_VERSION,
-            commit: "abc123".to_owned(),
-            targets: vec!["goodfetch-engine/instructions".to_owned()],
-            fingerprint: fp.clone(),
-            gungraun_jsonl: "{\"id\":\"bench\"}\n".to_owned(),
-            size_json: None,
-            protocol_json: None,
-        };
-        save(&cache_path, &entry).unwrap();
+        merge_and_save(
+            &cache_path,
+            "abc123",
+            &fp,
+            BTreeMap::from([(
+                "goodfetch-engine/instructions".to_owned(),
+                "{\"id\":\"bench\"}\n".to_owned(),
+            )]),
+            BTreeSet::from(["goodfetch-new/bench".to_owned()]),
+            None,
+            None,
+        )
+        .unwrap();
 
-        assert_eq!(
+        // Hit for cached target AND target recorded absent at ref_commit.
+        let hit = lookup(
+            &cache_path,
+            "abc123",
+            &[
+                "goodfetch-engine/instructions".to_owned(),
+                "goodfetch-new/bench".to_owned(),
+            ],
+            &fp,
+        );
+        assert!(matches!(hit, Lookup::Hit(_)), "{hit:?}");
+
+        // Additive merge preserves earlier targets without thrashing.
+        merge_and_save(
+            &cache_path,
+            "abc123",
+            &fp,
+            BTreeMap::from([(
+                "goodfetch-frontier/heap".to_owned(),
+                "{\"id\":\"heap\"}\n".to_owned(),
+            )]),
+            BTreeSet::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
             lookup(
                 &cache_path,
                 "abc123",
-                &["goodfetch-engine/instructions".to_owned()],
+                &[
+                    "goodfetch-engine/instructions".to_owned(),
+                    "goodfetch-frontier/heap".to_owned(),
+                ],
                 &fp,
             ),
-            Lookup::Hit(Box::new(entry))
-        );
+            Lookup::Hit(_)
+        ));
 
         let variants = [
             HostFingerprint {
@@ -267,10 +375,7 @@ mod tests {
             lookup(
                 &cache_path,
                 "abc123",
-                &[
-                    "goodfetch-engine/instructions".to_owned(),
-                    "goodfetch-engine/heap".to_owned(),
-                ],
+                &["goodfetch-engine/unmeasured".to_owned()],
                 &fp,
             ),
             Lookup::Miss("requested targets not all present in cache")

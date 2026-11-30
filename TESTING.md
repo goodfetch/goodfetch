@@ -144,7 +144,7 @@ Blocking internal invariants (`tier = "enforced"`). Historical per-row measureme
 | `F1.locale_form_builds` | F1 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
 | `F1.rule_list_builds` | F1 | B4 | `per_run` | `counts_fast` | at most one per host the cache misses: on B4's one-host cells, 1 for the crawl (#2186) | 1 | 0 | — |
 | `F1.rule_tests` | F1 | B4 | `marginal_slope` | `counts_fast` | the figure of spec #2164's tuned run | 1 | 0 | — |
-| `F2.transactions` | F2 | B1 | `marginal_slope` | `counts_fast` | ≤ 2 per added attempt (marginal slope; fixed Run transactions on F2.transactions.run) | 2 | 0 | — |
+| `F2.transactions` | F2 | B1 | `marginal_slope` | `counts_fast` | ≤ 2 per added attempt (marginal slope; fixed Run transactions on F2.transactions.run) | 1.616 | 0 | — |
 | `F2.syncs` | F2 | B1 | `marginal_slope` | `counts_fast` | ≤ 1 per added attempt at full (marginal slope; fixed Run syncs on F2.syncs.run) | 1 | 0 | — |
 | `F2.prepares` | F2 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
 | `F2.writer_reads` | F2 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
@@ -215,8 +215,8 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `F3.compilations.hop` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
 | `F3.compilations.sitemap` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
 | `F3.compilations.payload` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.prepares.hop` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
-| `F3.prepares.sitemap` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
+| `F3.prepares.hop` | F3 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
+| `F3.prepares.sitemap` | F3 | B1 | `marginal_slope` | `counts_deep` | 0 | 0 | 0 | — |
 | `F3.transactions.hop` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
 | `F3.transactions.sitemap` | F3 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | 0 | — |
 | `F3.payload_serializations` | F3 | B1 | `marginal_slope` | `counts_fast` | 1 | 1 | 0 | — |

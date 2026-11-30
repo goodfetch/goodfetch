@@ -201,13 +201,18 @@ pub(crate) struct Judging<'a> {
 /// failure no call sees.
 const NEXT_CALL: &str = "page";
 
-/// What the document showed the Page check's read.
+/// What the document showed the navigation's composed detection read.
 #[derive(Default, Deserialize)]
 struct Read {
+    /// Lowercase Block markers found in the document's serialization.
+    #[serde(default)]
+    markers: Vec<String>,
     /// Whether each element or text match found anything, in the order
     /// asked; `None` for one the document refused.
+    #[serde(default)]
     found: Vec<Option<bool>>,
     /// Whether it shows one password field that takes no new password.
+    #[serde(default)]
     password: bool,
     /// The `content` of each of its robots `meta` elements.
     #[serde(default)]
@@ -215,28 +220,165 @@ struct Read {
     /// Wall detection result when `wall.domains` covers this Run (ADR 0052).
     #[serde(default)]
     wall: Option<WallObservation>,
+    /// Where the Consent prompt runner's first pass stands (`"none"` when no
+    /// prompt was found or consent detection was not requested).
+    #[serde(default)]
+    consent: Option<String>,
+    /// The encoding the document was decoded with (`document.characterSet`),
+    /// when requested (ADR 0119).
+    #[serde(default)]
+    encoding: Option<String>,
 }
 
-/// Judges the document `response` answered for `judging`'s navigation:
-/// `logged_out` for a login page, `page_check_failed` for a page that is
-/// neither, nothing for an expected page.
+/// What a navigation asks its composed detection read for (ADR 0140's C4):
+/// Block markers, Consent first-pass state, and `document.characterSet`
+/// alongside the Page check, built-in detector and Wall detection.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DetectionPlan<'a> {
+    pub(crate) markers: &'a [&'a str],
+    pub(crate) check_consent: bool,
+    pub(crate) read_encoding: bool,
+}
+
+/// The result of a navigation's one composed detection read (ADR 0140's C4).
+pub(crate) struct NavigationRead {
+    read: Read,
+    ran: bool,
+}
+
+impl NavigationRead {
+    /// The lowercase Block markers found in the document's serialization.
+    pub(crate) fn markers(&self) -> &[String] {
+        &self.read.markers
+    }
+
+    /// Whether the Consent prompt runner's first pass found a prompt on the
+    /// main document.
+    pub(crate) fn consent_detected(&self) -> bool {
+        self.read
+            .consent
+            .as_deref()
+            .is_some_and(|stands| stands != "none")
+    }
+
+    /// Takes the decoded document encoding (`document.characterSet`) read
+    /// inside the composed read, if requested and available.
+    pub(crate) fn take_encoding(&mut self) -> Option<String> {
+        self.read.encoding.take()
+    }
+}
+
+/// Runs a navigation's one composed detection read for `judging` and
+/// `response` according to `plan` (ADR 0140's C4): Block markers, Page check
+/// matchers (or the built-in detector's password field), robots meta tags,
+/// Wall detection, Consent first-pass detection, and `document.characterSet`
+/// in a single `Runtime.callFunctionOn` in the guard's world.
+///
+/// Counts one `Row::NavigationDetectionReads` when at least one detector
+/// needs to read the document; counts none when only `read_encoding` or
+/// nothing is needed. Keeps the guard world in `judging.owner.worlds()`.
+///
+/// # Cancel safety
+///
+/// Cancel safe: it only reads the page.
+pub(crate) async fn detect(
+    judging: &Judging<'_>,
+    response: &PageResponse,
+    plan: DetectionPlan<'_>,
+) -> Result<NavigationRead, CallError> {
+    let (in_document, check_password): (Vec<&PageMatch>, bool) = match &judging.checking.declared {
+        Some(declared) if declared.check.off => (Vec::new(), false),
+        Some(declared) => {
+            let PageCheck {
+                login_page,
+                expected_page,
+                ..
+            } = &declared.check;
+            let matches = [login_page.as_ref(), expected_page.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|matcher| !is_url(matcher))
+                .collect();
+            (matches, false)
+        }
+        None => (
+            Vec::new(),
+            !login_path(&response.url) && judging.checking.login.holds_login(),
+        ),
+    };
+    let needs_wall_read = wall_detection_active(judging.run)
+        && (judging.checking.declared.is_some() || !login_path(&response.url));
+    let needs_detection = !plan.markers.is_empty()
+        || !in_document.is_empty()
+        || check_password
+        || needs_wall_read
+        || plan.check_consent;
+    if !needs_detection && !plan.read_encoding {
+        return Ok(NavigationRead {
+            read: Read::default(),
+            ran: false,
+        });
+    }
+    if needs_detection {
+        judging
+            .run
+            .identity
+            .metrics()
+            .counted_work()
+            .count(Row::NavigationDetectionReads);
+    }
+    let wall_rules = needs_wall_read.then(|| {
+        let walls = &judging.run.walls;
+        json!({
+            "paywall_selectors": walls.paywall_selectors(),
+            "ad_blocker_wall_selectors": walls.ad_blocker_wall_selectors(),
+        })
+    });
+    let argument = json!({
+        "markers": plan.markers,
+        "matches": in_document,
+        "check_password": check_password,
+        "wall_rules": wall_rules,
+        "check_consent": plan.check_consent,
+        "read_encoding": plan.read_encoding,
+    });
+    // A navigation's judgement, the Page's own work: no call's read.
+    let read = Reads::of(CdpPage::of(judging.driver))
+        .in_page(READ, argument, judging.operation.unwrap_or(NEXT_CALL))
+        .await;
+    let read = match (read, judging.operation) {
+        (Ok(read), _) => read,
+        (Err(failure), Some(_)) => return Err(failure),
+        (Err(_), None) => None,
+    };
+    let read = read
+        .and_then(|value: Value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    Ok(NavigationRead { read, ran: true })
+}
+
+/// Judges the document `response` answered for `judging`'s navigation using
+/// the result of [`detect`] already read for this document, making no extra
+/// detection read (except reading `robots` meta tags if a URL-only Page check
+/// failed when no composed read had run).
 ///
 /// # Cancel safety
 ///
 /// Dropping the future may lose a Provenance entry.
-pub(crate) async fn judge(judging: &Judging<'_>, response: &PageResponse) -> Result<(), CallError> {
+pub(crate) async fn judge_with_read(
+    judging: &Judging<'_>,
+    response: &PageResponse,
+    detected: NavigationRead,
+) -> Result<(), CallError> {
     let verdict = match &judging.checking.declared {
         Some(declared) if declared.check.off => {
-            if wall_detection_active(judging.run) {
-                let read = read(judging, &[]).await?;
-                if let Some(wall) = read.wall.as_ref() {
-                    observe_detected_wall(judging, response, wall).await;
-                }
+            if let Some(wall) = detected.read.wall.as_ref() {
+                observe_detected_wall(judging, response, wall).await;
             }
             Ok(())
         }
-        Some(declared) => by_page_check(judging, declared, response).await,
-        None => by_built_in(judging, response).await,
+        Some(declared) => by_page_check(judging, declared, response, detected).await,
+        None => by_built_in(judging, response, detected).await,
     };
     judging.checking.login.note_document(&response.url);
     verdict
@@ -247,23 +389,13 @@ async fn by_page_check(
     judging: &Judging<'_>,
     declared: &Declared,
     response: &PageResponse,
+    detected: NavigationRead,
 ) -> Result<(), CallError> {
     let PageCheck {
         login_page,
         expected_page,
         ..
     } = &declared.check;
-    let in_document: Vec<&PageMatch> = [login_page.as_ref(), expected_page.as_ref()]
-        .into_iter()
-        .flatten()
-        .filter(|matcher| !is_url(matcher))
-        .collect();
-    let needs_wall_read = wall_detection_active(judging.run);
-    let read = if in_document.is_empty() && !needs_wall_read {
-        Read::default()
-    } else {
-        read(judging, &in_document).await?
-    };
     let mut asked = 0;
     let work = judging.run.identity.metrics().counted_work();
     let compilations = Row::NavigationCompilations;
@@ -277,7 +409,7 @@ async fn by_page_check(
                 Ok(UrlPattern::counted_regex(work, compilations, pattern)?.matches(url))
             }
             PageMatch::Css { .. } | PageMatch::Xpath { .. } | PageMatch::Text { .. } => {
-                let found = read.found.get(asked).copied();
+                let found = detected.read.found.get(asked).copied();
                 asked += 1;
                 match found {
                     Some(Some(found)) => Ok(found),
@@ -294,10 +426,10 @@ async fn by_page_check(
     }
     let expected = expected_page.as_ref().map(&mut matches).transpose()?;
     if expected == Some(false) {
-        let robots = if in_document.is_empty() && !needs_wall_read {
-            self::read(judging, &[]).await?.robots
+        let robots = if detected.ran {
+            detected.read.robots
         } else {
-            read.robots
+            self::read_robots(judging).await?
         };
         return Err(CallError::new(
             &PAGE_CHECK_FAILED,
@@ -312,7 +444,7 @@ async fn by_page_check(
             },
         ));
     }
-    if let Some(wall) = read.wall.as_ref() {
+    if let Some(wall) = detected.read.wall.as_ref() {
         observe_detected_wall(judging, response, wall).await;
     }
     Ok(())
@@ -320,22 +452,18 @@ async fn by_page_check(
 
 /// The verdict of the built-in detector, which Provenance marks as a weak
 /// check.
-async fn by_built_in(judging: &Judging<'_>, response: &PageResponse) -> Result<(), CallError> {
+async fn by_built_in(
+    judging: &Judging<'_>,
+    response: &PageResponse,
+    detected: NavigationRead,
+) -> Result<(), CallError> {
     let holds_login = judging.checking.login.holds_login();
-    let needs_wall_read = wall_detection_active(judging.run);
-    let read_result = if login_path(&response.url) {
-        None
-    } else if holds_login || needs_wall_read {
-        Some(read(judging, &[]).await?)
-    } else {
-        None
-    };
     let login = if login_path(&response.url) {
         judging
             .requested
             .is_some_and(|requested| !same_document(requested, &response.url))
     } else {
-        holds_login && read_result.as_ref().is_some_and(|r| r.password)
+        holds_login && detected.ran && detected.read.password
     };
     trace::counted_provenance(
         judging.run,
@@ -355,7 +483,9 @@ async fn by_built_in(judging: &Judging<'_>, response: &PageResponse) -> Result<(
     if login && holds_login {
         return Err(logged_out(response, JudgedBy::BuiltIn));
     }
-    if let Some(wall) = read_result.as_ref().and_then(|r| r.wall.as_ref()) {
+    if !login_path(&response.url)
+        && let Some(wall) = detected.read.wall.as_ref()
+    {
         observe_detected_wall(judging, response, wall).await;
     }
     Ok(())
@@ -447,27 +577,23 @@ fn is_url(matcher: &PageMatch) -> bool {
     matches!(matcher, PageMatch::Glob { .. } | PageMatch::Regex { .. })
 }
 
-/// Reads the document for `matches`, its element and text matches; a
-/// document gone or not there reads as showing nothing.
-async fn read(judging: &Judging<'_>, matches: &[&PageMatch]) -> Result<Read, CallError> {
+/// Reads only the document's robots `meta` tags when a URL-only Page check
+/// failed and no composed detection read had run for this document.
+async fn read_robots(judging: &Judging<'_>) -> Result<Vec<String>, CallError> {
     judging
         .run
         .identity
         .metrics()
         .counted_work()
         .count(Row::NavigationDetectionReads);
-    let wall_rules = wall_detection_active(judging.run).then(|| {
-        let walls = &judging.run.walls;
-        json!({
-            "paywall_selectors": walls.paywall_selectors(),
-            "ad_blocker_wall_selectors": walls.ad_blocker_wall_selectors(),
-        })
-    });
     let argument = json!({
-        "matches": matches,
-        "wall_rules": wall_rules,
+        "markers": [],
+        "matches": [],
+        "check_password": false,
+        "wall_rules": Value::Null,
+        "check_consent": false,
+        "read_encoding": false,
     });
-    // A navigation's judgement, the Page's own work: no call's read.
     let read = Reads::of(CdpPage::of(judging.driver))
         .in_page(READ, argument, judging.operation.unwrap_or(NEXT_CALL))
         .await;
@@ -477,8 +603,9 @@ async fn read(judging: &Judging<'_>, matches: &[&PageMatch]) -> Result<Read, Cal
         (Err(_), None) => None,
     };
     Ok(read
-        .and_then(|value: Value| serde_json::from_value(value).ok())
-        .unwrap_or_default())
+        .and_then(|value: Value| serde_json::from_value::<Read>(value).ok())
+        .unwrap_or_default()
+        .robots)
 }
 
 /// `logged_out` for the login page `response` answered, judged by `by`.

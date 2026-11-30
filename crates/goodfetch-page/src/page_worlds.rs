@@ -4,8 +4,9 @@
 //! entries without enabling `Runtime` (ADR 0019).
 //!
 //! Each `(session, frame)` holds its own guard isolated world context ID,
-//! created on first read in that frame's document and dropped when the
-//! browser reports `Page.frameNavigated`, `Page.frameDetached`, or
+//! created on first read in that frame's document (including a navigation's
+//! composed detection read) and dropped when the browser reports
+//! `Page.frameNavigated`, `Page.frameDetached`, or
 //! `Target.detachedFromTarget`. Out-of-process frames have their own
 //! sessions and therefore hold independent entries.
 

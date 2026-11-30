@@ -103,20 +103,23 @@ fn killed_at(env: &TestEnv, crawl: &Value, moment: &Moment, log: &mut Observatio
     record_command(env, &["attached-engine"], None).unwrap();
 }
 
-/// Answers a handler request with one Record naming its URL.
-fn handled(params: &Value) -> Value {
-    json!({ "result": { "records": [{ "dataset": "pages", "data": { "url": params["crawl_request"]["url"] } }] } })
-}
-
 /// Runs the crawl `crawl` on the Attached engine `engine` until its Run
 /// ends, and answers its Run report.
 fn crawled_attached(mut engine: Attached, crawl: &Value) -> Value {
     engine.call("start", "crawl.start", crawl, &mut |_| None);
-    let report = engine.call(
+    let report = crate::site::call_handling(
+        &mut engine,
         "finish",
         "run.finish",
         &json!({ "run_id": crawl["run_id"] }),
-        &mut |params| Some(handled(params)),
+        &mut |ctx, params| {
+            ctx.push(
+                params,
+                "pages",
+                json!({ "url": params["crawl_request"]["url"] }),
+            );
+            Some(json!({ "result": {} }))
+        },
     );
     assert!(engine.finished(), "the Attached engine failed");
     report["result"].clone()
@@ -129,9 +132,17 @@ fn crawled_on_the_daemon(endpoint: &DaemonEndpoint, token: &str, crawl: &Value) 
         endpoint,
         &Hello::needing(Product::Foxhound).id("hello").token(token),
     );
-    let mut handler = |params: &Value| Some(handled(params));
-    client.call_handling("start", "crawl.start", crawl, &mut handler);
-    client.call_handling(
+    let mut handler = |ctx: &mut crate::site::DaemonHandlerCtx<'_>, params: &Value| {
+        ctx.push(
+            params,
+            "pages",
+            json!({ "url": params["crawl_request"]["url"] }),
+        );
+        Some(json!({ "result": {} }))
+    };
+    crate::site::call_handling_daemon(&mut client, "start", "crawl.start", crawl, &mut handler);
+    crate::site::call_handling_daemon(
+        &mut client,
         "finish",
         "run.finish",
         &json!({ "run_id": crawl["run_id"] }),

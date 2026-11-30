@@ -140,7 +140,7 @@ fn crawl(
                 .unwrap_or_default()
                 .to_owned(),
         ));
-        connection.reply(&message["id"], &json!({ "records": [] }))?;
+        connection.reply(&message["id"], &json!({}))?;
     }
     let mut outcomes = Vec::new();
     let mut after: Option<u64> = None;
@@ -660,7 +660,7 @@ fn handled_page(
             .as_str()
             .is_some_and(|url| url.ends_with("/redirect/hops/0")),
     );
-    connection.reply(&handle["id"], &json!({ "records": [] }))?;
+    connection.reply(&handle["id"], &json!({}))?;
     Ok(())
 }
 
@@ -1008,7 +1008,7 @@ fn run_redirect_authorization(
                 .unwrap_or_default()
                 .to_owned(),
         );
-        connection.reply(&message["id"], &json!({ "records": [] }))?;
+        connection.reply(&message["id"], &json!({}))?;
     }
     let finish = connection.request(RUN_FINISH.name, &json!({ "run_id": run_id }))?;
     let finished = connection.answer(finish)?.message;

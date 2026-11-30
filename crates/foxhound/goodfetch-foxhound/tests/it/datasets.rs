@@ -297,7 +297,7 @@ fn a_pushed_record_is_checked_against_its_dataset_and_only_one_that_holds_is_sta
                     push(inside, handle, "notes", &json!({ "id": "n1" })),
                 ];
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let read = outcomes(&mut engine, "pushed");
@@ -376,7 +376,7 @@ fn a_push_of_fifty_records_is_one_request_staging_those_that_hold_and_naming_eac
         }),
         &mut |inside, handle| {
             answer = push_all(inside, handle, "books", &books);
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let read = outcomes(&mut engine, "listed");
@@ -431,7 +431,7 @@ fn a_push_of_no_record_is_refused_as_invalid_params() {
         }),
         &mut |inside, handle| {
             answer = push_all(inside, handle, "books", &[]);
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -443,14 +443,13 @@ fn a_push_of_no_record_is_refused_as_invalid_params() {
     );
 }
 
-/// A Record in a handler's answer that does not hold for its Dataset, as
-/// an escaped `record_invalid` would leave it, fails the request with
-/// `record_invalid`, not retried, and nothing the attempt staged commits:
-/// neither the answer's valid Record nor the one it pushed.
+/// A `record_invalid` from `crawl_request.push` that escapes its handler fails
+/// the request with `record_invalid`, not retried, and nothing the attempt
+/// staged commits, even Records it pushed earlier.
 ///
 /// Covers: story:6-267, error:record_invalid, operation:crawl_request.push
 #[test]
-fn an_answer_holding_a_record_that_does_not_hold_fails_its_request_unretried_and_commits_nothing() {
+fn an_escaped_record_invalid_fails_its_request_unretried_and_commits_nothing() {
     let env = TestEnv::new();
     let site = Site::start(&env);
     let mut engine = site.engine(&env);
@@ -467,10 +466,17 @@ fn an_answer_holding_a_record_that_does_not_hold_fails_its_request_unretried_and
         &mut |inside, handle| {
             attempts += 1;
             push(inside, handle, "notes", &json!({ "id": "n1" }));
-            json!({ "result": { "records": [
-                { "dataset": "notes", "data": { "id": "n2" } },
-                { "dataset": "books", "data": { "title": "Emma" } },
-            ] } })
+            let reply = inside.call(
+                "crawl_request.push",
+                &json!({
+                    "run_id": handle["run_id"],
+                    "crawl_request_id": handle["crawl_request"]["id"],
+                    "lease_epoch": handle["lease_epoch"],
+                    "dataset": "books",
+                    "records": [{ "title": "Emma" }],
+                }),
+            );
+            json!({ "error": reply["error"] })
         },
     );
     let read = outcomes(&mut engine, "escaped");
@@ -546,7 +552,7 @@ fn records_of_a_retried_request_commit_once_numbered_from_one_in_commit_order() 
                     &[json!({ "id": "late" })],
                 );
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let read = outcomes(&mut engine, "retried");
@@ -674,7 +680,10 @@ fn a_start_under_its_run_id_refuses_a_dataset_holding_records_dropped_or_keyed_a
             "seeds": [{ "url": site.page("/book"), "label": "page" }],
             "datasets": declared(),
         }),
-        &mut |_, _| json!({ "result": { "records": [{ "dataset": "books", "data": book }] } }),
+        &mut |inside, handle| {
+            inside.push(handle, "books", book.clone());
+            json!({ "result": {} })
+        },
     );
     let answer = start_again((&mut engine, &site), "kept", &datasets);
     assert!(engine.finished());
@@ -713,7 +722,7 @@ fn a_start_under_its_run_id_refuses_a_dataset_holding_only_rejected_records_rena
         }),
         &mut |inside, handle| {
             refused = push(inside, handle, "books", &untitled);
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let answer = start_again(
@@ -830,10 +839,18 @@ fn a_crawl_resumed_after_its_schema_changed_checks_new_records_against_it_and_ea
             started = true;
         } else if message["method"] == "crawl_request.handle" {
             if message["params"]["crawl_request"]["url"] == site.page("/a") {
-                killed.send(&json!({
-                    "jsonrpc": "2.0", "id": message["id"],
-                    "result": { "records": [{ "dataset": "books", "data": first }] },
-                }));
+                let mut interleaved = Vec::new();
+                crate::site::push_and_reply(
+                    &mut killed,
+                    &message,
+                    "push-first",
+                    "books",
+                    first.clone(),
+                    &mut interleaved,
+                );
+                if interleaved.iter().any(|msg| msg["id"] == "start") {
+                    started = true;
+                }
             } else {
                 held = true;
             }
@@ -851,17 +868,20 @@ fn a_crawl_resumed_after_its_schema_changed_checks_new_records_against_it_and_ea
     killed.kill();
 
     let mut resuming = site.engine(&env);
-    let mut answer = |params: &Value| {
+    let mut answer = |ctx: &mut crate::site::HandlerCtx<'_>, params: &Value| {
         assert_eq!(params["crawl_request"]["url"], site.page("/b"));
-        Some(json!({ "result": { "records": [{ "dataset": "books", "data": second }] } }))
+        ctx.push(params, "books", second.clone());
+        Some(json!({ "result": {} }))
     };
-    let again = resuming.call(
+    let again = crate::site::call_handling(
+        &mut resuming,
         "again",
         "crawl.start",
         &start(schema("string")),
         &mut answer,
     );
-    let finished = resuming.call(
+    let finished = crate::site::call_handling(
+        &mut resuming,
         "finish",
         "run.finish",
         &json!({ "run_id": "evolved" }),
@@ -939,7 +959,7 @@ fn a_pushed_record_with_a_top_level_hash_field_is_refused_and_inner_or_nested_ha
                 push(inside, handle, "books", &valid_book),
                 push(inside, handle, "notes", &valid_note),
             ];
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let read = outcomes(&mut engine, "hash_fields");

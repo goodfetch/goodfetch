@@ -1189,9 +1189,27 @@ fn reject(request: &Value) -> Value {
     })
 }
 
+/// A `crawl_request.push` call from `request`'s attempt for `dataset` with
+/// `record`, under JSON-RPC id `id`.
+fn push_record(request: &Value, id: &str, dataset: &str, record: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "crawl_request.push",
+        "params": {
+            "run_id": request["params"]["run_id"],
+            "crawl_request_id": request["params"]["crawl_request"]["id"],
+            "lease_epoch": request["params"]["lease_epoch"],
+            "dataset": dataset,
+            "records": [record],
+        },
+    })
+}
+
 /// What the home page's attempt sends after `received`, the reply to its
-/// enqueue or to its push: the rejected push, then its answer, which ends
-/// the attempt; `None` for any other message.
+/// enqueue or to each push: the rejected push, then its `pages` and `links`
+/// pushes, then its answer, which ends the attempt; `None` for any other
+/// message.
 fn after_enqueue(enqueuing: &mut Option<Value>, received: &Value) -> Result<Option<Value>, String> {
     let Some(request) = enqueuing.as_ref() else {
         return Ok(None);
@@ -1205,6 +1223,28 @@ fn after_enqueue(enqueuing: &mut Option<Value>, received: &Value) -> Result<Opti
     if received["id"] == "reject" {
         if received["error"]["data"]["code"] != "record_invalid" {
             return Err(format!("the push was not rejected: {received}"));
+        }
+        return Ok(Some(push_record(
+            request,
+            "push-pages",
+            "pages",
+            &json!({ "url": "https://shop.test/", "title": "Shop" }),
+        )));
+    }
+    if received["id"] == "push-pages" {
+        if received.get("result").is_none() {
+            return Err(format!("the pages push failed: {received}"));
+        }
+        return Ok(Some(push_record(
+            request,
+            "push-links",
+            "links",
+            &json!({ "href": "https://shop.test/broken" }),
+        )));
+    }
+    if received["id"] == "push-links" {
+        if received.get("result").is_none() {
+            return Err(format!("the links push failed: {received}"));
         }
         return Ok(enqueuing.take().map(|request| handle(&request)));
     }
@@ -1228,10 +1268,7 @@ fn handle(request: &Value) -> Value {
         json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "records": [
-                { "dataset": "pages", "data": { "url": "https://shop.test/", "title": "Shop" } },
-                { "dataset": "links", "data": { "href": "https://shop.test/broken" } },
-            ] },
+            "result": {},
         })
     } else {
         json!({

@@ -43,7 +43,7 @@ use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_DATASET, CODE_FREE_LABEL, CrawlExtraction, CrawlRequestHandleParams,
     CrawlRequestHandled, CrawlStartParams, ExtractionFields, ExtractionFollow, LabelDeclaration,
-    PushedRecord, Seed, SitemapRule, SitemapSeed,
+    Seed, SitemapRule, SitemapSeed,
 };
 use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
 use goodfetch_protocol::foxhound::declaration::{CrawlDeclaration, FollowRule};
@@ -707,29 +707,29 @@ impl CodeFree {
         let Some((formats, values, read)) = read else {
             return Ok(nothing());
         };
-        Ok((
-            CrawlRequestHandled {
-                records: vec![PushedRecord {
-                    dataset: CODE_FREE_DATASET.to_owned(),
-                    data: record_of(
-                        &formats,
-                        status,
-                        fetched_at,
-                        extraction.fields.declared(),
-                        &values,
-                    ),
-                }],
-                skipped: None,
-                expected_records: None,
-            },
-            read,
-        ))
+        let data = record_of(
+            &formats,
+            status,
+            fetched_at,
+            extraction.fields.declared(),
+            &values,
+        );
+        crate::push::stage(
+            &params.run_id,
+            request_id,
+            params.lease_epoch,
+            CODE_FREE_DATASET,
+            vec![data],
+            &self.crawls,
+        )
+        .await?;
+        Ok((CrawlRequestHandled::default(), read))
     }
 
     /// The attempt `params` of the page `page_id`, handled as `handling`,
     /// its Label's, declares: its fields read once, each of its follow
-    /// rules' links staged with the attempt, then one Record per extract,
-    /// unless the crawl keeps no Record.
+    /// rules' links staged with the attempt, then one Record pushed per
+    /// extract, unless the crawl keeps no Record.
     async fn as_declared(
         &self,
         handling: &declared::LabelHandling,
@@ -755,26 +755,23 @@ impl CodeFree {
         let Some((values, read)) = read else {
             return Ok(nothing());
         };
-        let records = handling
-            .extracts
-            .iter()
-            .map(|(dataset, declared)| PushedRecord {
-                dataset: dataset.clone(),
-                data: RecordData::of(&DeclaredValues {
-                    declared,
-                    values: &values,
-                })
-                .expect("invariant: a page's fields encode as JSON"),
+        for (dataset, declared) in &handling.extracts {
+            let data = RecordData::of(&DeclaredValues {
+                declared,
+                values: &values,
             })
-            .collect();
-        Ok((
-            CrawlRequestHandled {
-                records,
-                skipped: None,
-                expected_records: None,
-            },
-            read,
-        ))
+            .expect("invariant: a page's fields encode as JSON");
+            crate::push::stage(
+                &params.run_id,
+                &params.crawl_request.id,
+                params.lease_epoch,
+                dataset,
+                vec![data],
+                &self.crawls,
+            )
+            .await?;
+        }
+        Ok((CrawlRequestHandled::default(), read))
     }
 
     /// Stages with the attempt `params` the links of its page `page_id`
@@ -847,14 +844,7 @@ impl CodeFree {
 
 /// An attempt's answer pushing no Record and reading no field.
 fn nothing() -> (CrawlRequestHandled, FieldsRead) {
-    (
-        CrawlRequestHandled {
-            records: Vec::new(),
-            skipped: None,
-            expected_records: None,
-        },
-        FieldsRead::default(),
-    )
+    (CrawlRequestHandled::default(), FieldsRead::default())
 }
 
 /// The locators of `fields`, in order, when every one is a value field;

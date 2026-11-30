@@ -120,7 +120,8 @@ fn enqueue_links_reports_each_matched_element_and_gives_each_link_its_payload() 
         &mut |inside: &mut Inside<'_>, handle: &Value| {
             if handle["crawl_request"]["label"] == "page" {
                 let page = json!({ "url": handle["crawl_request"]["url"], "payload": handle["crawl_request"]["payload"] });
-                return json!({ "result": { "records": [{ "dataset": "pages", "data": page }] } });
+                inside.push(handle, "pages", page);
+                return json!({ "result": {} });
             }
             let links = inside.call("crawl_request.links", &on_page(handle, "ul.links a"));
             read = links["result"].clone();
@@ -143,7 +144,7 @@ fn enqueue_links_reports_each_matched_element_and_gives_each_link_its_payload() 
                 "ul.links a",
                 &json!({ "label": "page", "payloads": payloads }),
             );
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let observations = proving_ground.observations().unwrap();
@@ -232,7 +233,8 @@ fn one_payload_takes_every_link_include_narrows_and_a_bad_call_adds_nothing() {
         &mut |inside: &mut Inside<'_>, handle: &Value| {
             if handle["crawl_request"]["label"] == "page" {
                 let page = json!({ "url": handle["crawl_request"]["url"], "payload": handle["crawl_request"]["payload"] });
-                return json!({ "result": { "records": [{ "dataset": "pages", "data": page }] } });
+                inside.push(handle, "pages", page);
+                return json!({ "result": {} });
             }
             for (selector, fields) in [
                 ("ul.links a", json!({ "payload": 1, "payloads": [] })),
@@ -255,7 +257,7 @@ fn one_payload_takes_every_link_include_narrows_and_a_bad_call_adds_nothing() {
                 "ul.links a[href]",
                 &json!({ "label": "page", "payload": { "shelf": "answers" }, "include": ["**/answers/3"] }),
             );
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -332,7 +334,7 @@ fn limit_adds_at_most_that_many_links_and_answers_each_link_past_it() {
                     ));
                 }
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let observations = proving_ground.observations().unwrap();
@@ -398,7 +400,7 @@ fn a_shift_jis_pages_link_is_fetched_with_its_query_in_shift_jis() {
             if handle["crawl_request"]["label"] == "index" {
                 answered = enqueue_links(inside, handle, "a", &json!({ "label": "page" }));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let observations = proving_ground.observations().unwrap();
@@ -451,7 +453,7 @@ fn enqueue_links_resolves_against_the_documents_base_url(
             if handle["crawl_request"]["label"] == "shelf" {
                 answered = enqueue_links(inside, handle, "ul.books a", &json!({ "label": "book" }));
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let observations = proving_ground.observations().unwrap();

@@ -47,7 +47,7 @@ fn start(engine: &mut Attached, site: &Site, run_id: &str, hosts: &[&str]) {
             "settings": { "crawl": { "handler": { "concurrency": 3 } } },
             "labels": { "page": {} },
         }),
-        &mut |_| Some(json!({ "result": { "records": [] } })),
+        &mut |_| Some(json!({ "result": {} })),
     );
     assert!(started.get("result").is_some(), "{started}");
 }
@@ -59,7 +59,7 @@ fn progress(engine: &mut Attached, run_id: &str) -> Value {
         "progress",
         "run.progress",
         &json!({ "run_id": run_id }),
-        &mut |_| Some(json!({ "result": { "records": [] } })),
+        &mut |_| Some(json!({ "result": {} })),
     )["result"]
         .clone()
 }
@@ -136,7 +136,7 @@ fn runs(flying: &[(String, String)]) -> Vec<String> {
 
 fn answer(engine: &mut Attached, held: Vec<Value>) {
     for request in held {
-        engine.send(&json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "records": [] } }));
+        engine.send(&json!({ "jsonrpc": "2.0", "id": request["id"], "result": {} }));
     }
 }
 

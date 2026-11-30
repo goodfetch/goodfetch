@@ -118,7 +118,7 @@ pub(super) fn crawl_seed(
             .as_str()
             .unwrap_or_default()
             .clone_into(&mut markdown);
-        connection.reply(&handle["id"], &json!({ "records": [] }))?;
+        connection.reply(&handle["id"], &json!({}))?;
     }
     let finish = connection.request(RUN_FINISH.name, &json!({ "run_id": run_id }))?;
     let finished = connection.answer(finish)?.message;

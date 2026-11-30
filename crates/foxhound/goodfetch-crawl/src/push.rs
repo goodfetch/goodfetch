@@ -17,9 +17,10 @@ use goodfetch_engine::staging::AttemptWrites as _;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_protocol::foxhound::crawl::ATTEMPT_ENDED;
 use goodfetch_protocol::foxhound::dataset::{
-    CRAWL_REQUEST_PUSH, CrawlRequestPushParams, CrawlRequestPushed,
+    CRAWL_REQUEST_PUSH, CrawlRequestPushParams, CrawlRequestPushed, RecordData,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::run::RunId;
 
 use crate::serving::{Crawls, LiveCrawl};
 
@@ -30,18 +31,19 @@ pub(crate) fn handler(crawls: Crawls) -> Handler {
     })
 }
 
-async fn push(
-    params: CrawlRequestPushParams,
-    _context: CallContext,
-    crawls: Crawls,
-) -> Result<CrawlRequestPushed, CallError> {
-    let CrawlRequestPushParams {
-        run_id,
-        crawl_request_id,
-        lease_epoch,
-        dataset,
-        records,
-    } = params;
+/// Checks `records` against `dataset` as the live crawl `run_id` declares it
+/// and stages those that hold with attempt `(crawl_request_id, lease_epoch)`:
+/// the one entry point Records take into `goodfetch-dataset`'s `Datasets`
+/// (ADR 0103 S2, ADR 0140 F4), shared by `crawl_request.push` and code-free
+/// crawls.
+pub(crate) async fn stage(
+    run_id: &RunId,
+    crawl_request_id: &str,
+    lease_epoch: u64,
+    dataset: &str,
+    records: Vec<RecordData>,
+    crawls: &Crawls,
+) -> Result<(), CallError> {
     if records.is_empty() {
         return Err(CallError::protocol(
             ProtocolFailure::InvalidParams,
@@ -62,7 +64,7 @@ async fn push(
         staging,
         datasets,
         ..
-    }) = crawls.live(&run_id).await
+    }) = crawls.live(run_id).await
     else {
         return Err(ended());
     };
@@ -71,7 +73,8 @@ async fn push(
     // either rides that commit or is refused, with no write of its own. Its
     // check is a validation, so it runs off the async workers.
     let work = run.browser.identity.metrics().counted_work().clone();
-    let work_item = crawl_request_id.clone();
+    let work_item = crawl_request_id.to_owned();
+    let dataset = dataset.to_owned();
     let staged = run
         .browser
         .identity
@@ -89,8 +92,32 @@ async fn push(
         })
         .await;
     match staged {
-        Some(Ok(())) => Ok(CrawlRequestPushed {}),
+        Some(Ok(())) => Ok(()),
         Some(Err(refused)) => Err(refused),
         None => Err(ended()),
     }
+}
+
+async fn push(
+    params: CrawlRequestPushParams,
+    _context: CallContext,
+    crawls: Crawls,
+) -> Result<CrawlRequestPushed, CallError> {
+    let CrawlRequestPushParams {
+        run_id,
+        crawl_request_id,
+        lease_epoch,
+        dataset,
+        records,
+    } = params;
+    stage(
+        &run_id,
+        &crawl_request_id,
+        lease_epoch,
+        &dataset,
+        records,
+        &crawls,
+    )
+    .await?;
+    Ok(CrawlRequestPushed {})
 }

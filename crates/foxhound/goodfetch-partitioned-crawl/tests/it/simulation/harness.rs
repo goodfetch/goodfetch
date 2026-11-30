@@ -736,6 +736,35 @@ async fn start_member_crawl_rpc(
                     }
                 }
             }
+            let cid = next_call_id;
+            next_call_id += 1;
+            let _ = send_json_line(
+                &mut write,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": cid,
+                    "method": "crawl_request.push",
+                    "params": {
+                        "run_id": run_id,
+                        "crawl_request_id": crawl_request_id,
+                        "lease_epoch": lease_epoch,
+                        "dataset": "pages",
+                        "records": [plan.record],
+                    }
+                }),
+            )
+            .await;
+            while let Ok(Some(reply_raw)) = lines.next_line().await {
+                let Ok(reply_val) = serde_json::from_str::<Value>(&reply_raw) else {
+                    continue;
+                };
+                if reply_val.get("id") == Some(&json!(cid)) {
+                    break;
+                }
+                if reply_val.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
+                    pending_handles.push_back(reply_val);
+                }
+            }
             if let Some(ref cb) = on_end {
                 cb(&member_owned, &host, &url);
             }
@@ -744,12 +773,7 @@ async fn start_member_crawl_rpc(
                 &json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": {
-                        "records": [{
-                            "dataset": "pages",
-                            "data": plan.record,
-                        }]
-                    }
+                    "result": {},
                 }),
             )
             .await;

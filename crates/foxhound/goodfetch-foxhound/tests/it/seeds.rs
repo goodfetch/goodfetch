@@ -20,9 +20,9 @@ use serde_json::{Value, json};
 use crate::frontier::{added, crawl, not_added};
 use crate::site::Site;
 
-/// The handler of these crawls: one Record naming each page.
-fn record_the_page(params: &Value) -> Value {
-    json!({ "result": { "records": [{ "dataset": "pages", "data": { "url": params["crawl_request"]["url"] } }] } })
+/// The handler of these crawls: completes each page cleanly.
+fn record_the_page(_params: &Value) -> Value {
+    json!({ "result": {} })
 }
 
 /// Starts the keep-alive crawl `run_id` from `seed`.

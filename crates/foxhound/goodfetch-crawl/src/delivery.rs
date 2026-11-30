@@ -154,7 +154,7 @@ use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use crate::attempt_outcome::{self, Outcome, Refusing};
+use crate::attempt_outcome::{self, Outcome};
 use crate::code_free::{self, CodeFree};
 use crate::crawl_run::CrawlRun;
 use crate::hooks::Hooks;
@@ -455,10 +455,7 @@ fn tier_choice_update(
             Answer::Handled(CrawlRequestHandled {
                 skipped: None,
                 expected_records: Some(expected),
-                records,
-            }) if u64::try_from(
-                attempt.lease.staged_record_count().saturating_add(records.len()),
-            ) != Ok(*expected)
+            }) if u64::try_from(attempt.lease.staged_record_count()) != Ok(*expected)
         );
     if attempt.refused || total_mismatch {
         let (label, domain_key) = (
@@ -4145,36 +4142,28 @@ async fn queue_outcome(
         }
         Answer::Unchanged => Unsuccessful::Unchanged,
         Answer::Gone => Unsuccessful::Gone,
-        Answer::Handled(handled) => {
+        Answer::Handled(_) => {
             match lease.committing(
                 &run.browser.state,
                 &masks,
-                handled.records,
                 run.browser.identity.point_in_time(),
             ) {
                 Ok(commit) => {
-                    let warc_files =
-                        if !commit.is_refused() && run.has_warc() && !warc_exchanges.is_empty() {
-                            let Ok(touched) = Box::pin(run.warc_append(warc_exchanges)).await
-                            else {
-                                return Box::pin(release_after_warc_failure(
-                                    on,
-                                    (leased, lease),
-                                    scored,
-                                ))
-                                .await;
-                            };
-                            touched
-                        } else {
-                            Vec::new()
+                    let warc_files = if run.has_warc() && !warc_exchanges.is_empty() {
+                        let Ok(touched) = Box::pin(run.warc_append(warc_exchanges)).await else {
+                            return Box::pin(release_after_warc_failure(
+                                on,
+                                (leased, lease),
+                                scored,
+                            ))
+                            .await;
                         };
+                        touched
+                    } else {
+                        Vec::new()
+                    };
                     commits = true;
-                    let refused: Refusing =
-                        Box::new(move |refusal: goodfetch_engine::CallError| {
-                            let (kept, why, retryable) = refused_commit(&masks, &refusal);
-                            failure(kept, &why, retryable)
-                        });
-                    let ending = attempt_outcome::Ending::Commit { commit, refused };
+                    let ending = attempt_outcome::Ending::Commit(commit);
                     let revisit = revisit.map(|row| (row, (OutcomeKind::Succeeded, String::new())));
                     let discovered_feeds =
                         file.discovered_feeds(discovered_feeds, leased.crawl_request.label.clone());
@@ -4446,7 +4435,7 @@ impl QueuedOutcome {
         match written.answer.ended {
             attempt_outcome::Ended::Committed(committed) => {
                 let committed = lease
-                    .committed(Ok(Some(Ok(committed))))
+                    .committed(Ok(Some(committed)))
                     .expect("invariant: a commit written is committed");
                 lease.release();
                 crate::enqueue::links::mark_suspected(
@@ -4570,23 +4559,6 @@ async fn outcome_lost(
     };
     let answer = (again, changed);
     Ran { answer, commits }
-}
-
-/// The failure of a commit the run file refused with `refusal`, as the
-/// Run's state keeps it, with why and whether it is retryable.
-fn refused_commit(
-    masks: &goodfetch_engine::mask::Masks,
-    refusal: &goodfetch_engine::CallError,
-) -> (Failure, Why, bool) {
-    let refusal = AttemptFailure::entered(
-        refusal.code().to_owned(),
-        refusal.retryable(),
-        refusal.message().to_owned(),
-        refusal.details().cloned().unwrap_or_default(),
-    );
-    let (why, retryable) = (refusal.why().clone(), refusal.retryable);
-    let kept = kept_failure(masks, refusal.code, &refusal.message, refusal.details);
-    (kept, why, retryable)
 }
 
 /// A request the site's preferences refused before its handler ran,

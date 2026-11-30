@@ -12,9 +12,8 @@
 //! reserved for the engine, such as an Export's `#wall` marker) that fits
 //! its Dataset's schema and, for a Dataset with a key and no schema, holds
 //! every field of the key, else `record_invalid` names it by its position
-//! among the Records pushed together, or the first by its position in the
-//! answer, and each issue by its path, a JSON Pointer into the Record
-//! (ADR 0147). Each
+//! among the Records pushed together, and each issue by its path, a JSON
+//! Pointer into the Record (ADR 0147). Each
 //! schema's validator is built once, with the Datasets, as the crawl starts
 //! or resumes, and a Record's check builds none (ADR 0138); a reader of its
 //! Records takes the declarations alone, building none, and a run file no
@@ -304,73 +303,19 @@ impl Datasets {
         ))
     }
 
-    /// `records`, once each holds for the Dataset it names.
-    ///
-    /// # Errors
-    ///
-    /// The first failing Record's: `dataset_unknown` when the crawl does not
-    /// declare its Dataset; `record_invalid`, naming its position in
-    /// `records` and each issue's path, when it is no JSON object, has a
-    /// top-level field whose name starts with `#` (reserved for the engine),
-    /// does not fit its Dataset's schema, or lacks a field of the key of a
-    /// Dataset with no schema.
-    pub fn check(
-        &self,
-        records: Vec<PushedRecord>,
-        work: &CountedWork,
-    ) -> Result<Checked, CallError> {
-        if !self.keeps_records() {
-            for record in &records {
-                self.declared(&record.dataset)?;
-            }
-            return Ok(Checked::default());
-        }
-        let mut schema_hashes = Vec::with_capacity(records.len());
-        for (position, record) in records.iter().enumerate() {
-            let Found {
-                declaration,
-                validator,
-                schema_hash,
-            } = self.declared(&record.dataset)?;
-            let issues = issues(declaration, validator, &record.data, work);
-            if !issues.is_empty() {
-                let message = if records.len() == 1 {
-                    record_message(&record.dataset, &issues)
-                } else {
-                    format!(
-                        "The first Record of the handler's answer that does not hold, at position {position}, of the Dataset `{}`, was not staged: {}",
-                        record.dataset,
-                        described(&issues)
-                    )
-                };
-                return Err(invalid(
-                    &record.dataset,
-                    vec![InvalidRecord {
-                        position: position_of(position),
-                        issues,
-                    }],
-                    message,
-                ));
-            }
-            schema_hashes.push(schema_hash.cloned());
-        }
-        Ok(Checked::new(
-            records.into_iter().zip(schema_hashes).collect(),
-        ))
-    }
-
     /// `records`, pushed together into the Dataset `dataset`, once each
     /// holds for it, as `crawl_request.push` stages them (ADR 0147).
     ///
     /// # Errors
     ///
     /// `dataset_unknown` when the crawl does not declare `dataset`, with
-    /// nothing to stage; `record_invalid` when any Record does not hold, as
-    /// [`check`](Self::check) finds it, naming each such Record by its
-    /// position in `records` and each of its issues by its path, with the
-    /// Records that hold to stage and, in the place of each that does not,
-    /// its rejection: the Record, its own message as the reason, and each
-    /// issue (ADR 0103).
+    /// nothing to stage; `record_invalid` when any Record is no JSON object,
+    /// has a top-level field starting with `#` (reserved for the engine),
+    /// does not fit `dataset`'s schema, or lacks a key field of a Dataset
+    /// with no schema, naming each such Record by its position in `records`
+    /// and each of its issues by its path, with the Records that hold to
+    /// stage and, in the place of each that does not, its rejection: the
+    /// Record, its own message as the reason, and each issue (ADR 0103).
     pub fn check_pushed(
         &self,
         dataset: &str,

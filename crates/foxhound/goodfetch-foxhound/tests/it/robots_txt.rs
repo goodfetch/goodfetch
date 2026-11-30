@@ -79,7 +79,7 @@ fn crawl(
         run_id,
         &seeds,
         &settings(proving_ground, host, &json!({})),
-        &mut |_, _| json!({ "result": { "records": [] } }),
+        &mut |_, _| json!({ "result": {} }),
     );
     assert!(engine.finished());
     assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
@@ -215,7 +215,7 @@ fn crawl_seeds(
             for link in links(&path_of(url)) {
                 inside.enqueue(handle, &link, "page", None);
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let read = engine.call(
@@ -625,7 +625,7 @@ fn the_robots_txt_fetch_counts_in_its_domains_politeness() {
         &settings(&proving_ground, FILE_HOST, &more),
         &mut |_, _| {
             first_page.get_or_insert_with(|| started.elapsed());
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     assert!(engine.finished());
@@ -669,7 +669,7 @@ fn a_document_waiting_for_its_delay_after_robots_txt_keeps_its_lease() {
         &settings(&proving_ground, FILE_HOST, &more),
         &mut |_, _| {
             handled += 1;
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let outcomes = engine.call(
@@ -756,7 +756,7 @@ fn crawl_at_once(env: &TestEnv, proving_ground: &ProvingGround, host: &str, runs
                 .expect("the engine closed before its Run ended");
             if message["method"] == "crawl_request.handle" {
                 engine.send(&json!({
-                    "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+                    "jsonrpc": "2.0", "id": message["id"], "result": {},
                 }));
             } else if message["id"] == "start" {
                 assert_eq!(message["result"]["run_id"], *run, "{message}");

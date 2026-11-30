@@ -51,11 +51,13 @@ fn a_reader_that_stalls_does_not_hold_back_a_crawl_of_the_proving_ground() {
             json!({ "url": proving_ground.url("scale.test", &format!("/items/{item}")), "label": "item" })
         })
         .collect();
-    let mut handler = |params: &Value| {
+    let mut handler = |ctx: &mut crate::site::DaemonHandlerCtx<'_>, params: &Value| {
         let url = params["crawl_request"]["url"].as_str().unwrap();
-        Some(json!({ "result": { "records": [{ "dataset": "items", "data": { "url": url } }] } }))
+        ctx.push(params, "items", json!({ "url": url }));
+        Some(json!({ "result": {} }))
     };
-    crawler.call_handling(
+    crate::site::call_handling_daemon(
+        &mut crawler,
         "start",
         "crawl.start",
         &json!({
@@ -76,7 +78,8 @@ fn a_reader_that_stalls_does_not_hold_back_a_crawl_of_the_proving_ground() {
         }));
     }
 
-    let report = crawler.call_handling(
+    let report = crate::site::call_handling_daemon(
+        &mut crawler,
         "finish",
         "run.finish",
         &json!({ "run_id": "scale" }),
@@ -302,7 +305,7 @@ fn a_live_outcomes_reader_follows_robots_txt_and_blocked_refusals_with_their_rea
     let mut handler = |params: &Value| {
         let url = params["crawl_request"]["url"].as_str().unwrap().to_owned();
         served_urls.push(url);
-        Some(json!({ "result": { "records": [] } }))
+        Some(json!({ "result": {} }))
     };
 
     let (initial_next, initial_outcomes) = start_refusals_crawl(

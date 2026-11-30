@@ -7,7 +7,6 @@
 
 use goodfetch_dataset::{Committing, Datasets, ExportOptions, TABLES, commit, write_export};
 use goodfetch_engine::mask::Masks;
-use goodfetch_protocol::foxhound::crawl::PushedRecord;
 use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
 use goodfetch_protocol::foxhound::export::{ExportCompression, ExportFormat};
 use goodfetch_protocol::foxhound::provenance::RecordProvenance;
@@ -60,11 +59,9 @@ pub(crate) fn commit_all(values: Vec<Value>) -> Connection {
     let masks = Masks::new();
     for (request, value) in values.into_iter().enumerate() {
         let checked = datasets
-            .check(
-                vec![PushedRecord {
-                    dataset: "books".to_owned(),
-                    data: RecordData::of(&value).expect("invariant: a JSON value writes as JSON"),
-                }],
+            .check_pushed(
+                "books",
+                vec![RecordData::of(&value).expect("invariant: a JSON value writes as JSON")],
                 &goodfetch_counted_work::CountedWork::default(),
             )
             .expect("invariant: each Record holds");

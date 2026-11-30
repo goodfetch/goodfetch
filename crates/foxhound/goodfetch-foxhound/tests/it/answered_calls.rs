@@ -14,7 +14,7 @@ use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 
 use crate::seeds::{Came, STREAM, next_for_stream, seed, send_seeds};
-use crate::site::Site;
+use crate::site::{HandlerCtx, Site, call_handling};
 
 /// The Run ID of the crawl the case kills.
 const RUN_ID: &str = "answered";
@@ -24,9 +24,10 @@ const RUN_ID: &str = "answered";
 fn start(
     engine: &mut Attached,
     failing: &str,
-    handler: &mut impl FnMut(&Value) -> Option<Value>,
+    handler: &mut impl FnMut(&mut HandlerCtx<'_>, &Value) -> Option<Value>,
 ) -> Value {
-    engine.call(
+    call_handling(
+        engine,
         "start",
         "crawl.start",
         &json!({
@@ -79,7 +80,7 @@ fn at_batch_a_kill_right_after_an_answer_loses_no_call_that_no_page_will_make_ag
     let (failing, streamed) = (site.page("/failing"), site.page("/streamed"));
 
     let mut killed = site.engine(&env);
-    start(&mut killed, &failing, &mut |_| None);
+    start(&mut killed, &failing, &mut |_, _| None);
     let retried = retry_the_failed_request(&mut killed);
     let set = killed.call(
         "set",
@@ -102,25 +103,29 @@ fn at_batch_a_kill_right_after_an_answer_loses_no_call_that_no_page_will_make_ag
 
     let mut resuming = site.engine(&env);
     let handled = RefCell::new(Vec::new());
-    let mut answer = |params: &Value| {
+    let mut answer = |ctx: &mut HandlerCtx<'_>, params: &Value| {
         let url = params["crawl_request"]["url"].clone();
         handled.borrow_mut().push(url.clone());
-        Some(json!({ "result": { "records": [{ "dataset": "pages", "data": { "url": url } }] } }))
+        ctx.push(params, "pages", json!({ "url": url }));
+        Some(json!({ "result": {} }))
     };
     let again = start(&mut resuming, &failing, &mut answer);
-    let value = resuming.call(
+    let value = call_handling(
+        &mut resuming,
         "get",
         "key_value_store.get",
         &json!({ "run_id": RUN_ID, "key": "cursor" }),
         &mut answer,
     );
-    let listed = resuming.call(
+    let listed = call_handling(
+        &mut resuming,
         "failed",
         "run.failed_requests",
         &json!({ "run_id": RUN_ID }),
         &mut answer,
     );
-    let finished = resuming.call(
+    let finished = call_handling(
+        &mut resuming,
         "finish",
         "run.finish",
         &json!({ "run_id": RUN_ID }),

@@ -80,7 +80,7 @@ fn crawl_scope_with(host: &str, path: &str, settings: &Value) -> (Vec<String>, V
                     );
                 }
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let observations = proving_ground.observations().unwrap();
@@ -361,7 +361,7 @@ fn a_seed_an_added_seed_and_an_enqueue_the_domain_policy_refuses_are_not_added_a
                     seeded.push(reply["result"].clone());
                 }
             }
-            json!({ "result": { "records": [] } })
+            json!({ "result": {} })
         },
     );
     let answers = engine.call(

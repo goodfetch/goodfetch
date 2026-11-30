@@ -100,7 +100,7 @@ fn crawl_at_once(env: &TestEnv, runs: &[(&str, Vec<Value>, Value)], handled: &mu
             if message["method"] == "crawl_request.handle" {
                 handled();
                 engine.send(&json!({
-                    "jsonrpc": "2.0", "id": message["id"], "result": { "records": [] },
+                    "jsonrpc": "2.0", "id": message["id"], "result": {},
                 }));
             } else if message["id"] == "start" {
                 assert_eq!(message["result"]["run_id"], *run, "{message}");

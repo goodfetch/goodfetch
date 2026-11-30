@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_counted_work::CountedWork;
-use goodfetch_dataset::{Checked, Datasets};
+use goodfetch_dataset::Datasets;
 use goodfetch_engine::CallError;
 use goodfetch_engine::admission::Keys;
 use goodfetch_engine::clock::Clock;
@@ -32,7 +32,7 @@ use goodfetch_engine::run_state::{RunState, RunStateError};
 use goodfetch_protocol::connection::EnclosingCall;
 use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::crawl::{
-    ATTEMPT_ENDED, CRAWL_REQUEST_HANDLE, CrawlRequest, PushedRecord, TIMEOUT_HANDLER,
+    ATTEMPT_ENDED, CRAWL_REQUEST_HANDLE, CrawlRequest, TIMEOUT_HANDLER,
 };
 use goodfetch_protocol::foxhound::provenance::RobotsTxtMark;
 use goodfetch_protocol::jsonrpc::RequestId;
@@ -285,32 +285,13 @@ pub(crate) struct Commit {
     masks: Masks,
     clean_up_rules: CleanUpRules,
     folder: std::path::PathBuf,
-    /// Its answer's Records, checked against their Datasets on the page's
-    /// task rather than on the writer's thread, or the first refusal.
-    records: Result<Checked, CallError>,
     ended_at: SystemTime,
 }
 
 impl Commit {
-    /// Its attempt.
-    pub(crate) fn attempt(&self) -> AttemptKey<&str> {
-        AttemptKey::new(&self.work_item, self.epoch)
-    }
-
-    /// When its work item's outcome ends.
-    pub(crate) fn ended_at(&self) -> &SystemTime {
-        &self.ended_at
-    }
-
-    /// Whether record validation already refused this commit.
-    pub(crate) fn is_refused(&self) -> bool {
-        self.records.is_err()
-    }
-
     /// Writes it in `connection`'s transaction: `None` when the run file no
-    /// longer holds its lease, the refusal of a Record that does not hold
-    /// for its Dataset, nothing written then, or what it committed, which
-    /// `changed` counts among the crawl's requests by state.
+    /// longer holds its lease, or what it committed, which `changed` counts
+    /// among the crawl's requests by state.
     ///
     /// # Errors
     ///
@@ -319,7 +300,7 @@ impl Commit {
         self,
         connection: &rusqlite::Connection,
         changed: &mut Changed,
-    ) -> rusqlite::Result<Option<Result<Committed, CallError>>> {
+    ) -> rusqlite::Result<Option<Committed>> {
         let Self {
             work_item,
             epoch,
@@ -330,17 +311,12 @@ impl Commit {
             masks,
             clean_up_rules,
             folder,
-            records,
             ended_at,
         } = self;
         let mut staged = staging.take(&work_item, epoch);
         if work_items::attempt(connection, AttemptKey::new(&work_item, epoch))?.is_none() {
             return Ok(None);
         }
-        let answered = match records {
-            Ok(answered) => answered,
-            Err(refused) => return Ok(Some(Err(refused))),
-        };
         let replayed = staged.admit(connection, keys)?;
         let (writes, not_added, keyed) = (replayed.writes, replayed.not_added, replayed.keyed);
         changed.and(replayed.changed);
@@ -348,8 +324,7 @@ impl Commit {
         let suspected = staged.suspected(connection)?;
         let fetched = staged.fetched().clone();
         let fields = staged.fields().clone();
-        let mut records = staged.records();
-        records.append(answered);
+        let records = staged.records();
         let committed = work_items::Committed {
             records: &records,
             fetched: &fetched,
@@ -366,11 +341,11 @@ impl Commit {
             return Ok(None);
         }
         let keyed = work_items::leasable_added(connection, &keyed)?;
-        Ok(Some(Ok(Committed {
+        Ok(Some(Committed {
             files,
             suspected,
             keyed,
-        })))
+        }))
     }
 }
 
@@ -380,10 +355,6 @@ pub(crate) enum CommitError {
     /// The lease ended first, or the run file holds a later one of its
     /// work item: `lease_lost`.
     LeaseLost,
-    /// A Record of the attempt's answer does not hold for its Dataset
-    /// (`dataset_unknown`, `record_invalid`): nothing is committed, and the
-    /// attempt fails with that error.
-    Refused(CallError),
     /// The run file refused or failed the write.
     RunState(RunStateError),
 }
@@ -656,11 +627,9 @@ impl WorkItemLease {
         }
     }
 
-    /// Commits `records`, its attempt's answer, once, after the Records the
-    /// attempt pushed and with what else it staged and its work item's
-    /// outcome ended at `ended_at`, when it still holds, the run file
-    /// holds it too and each of `records` holds for the Dataset it names,
-    /// each Record naming its Provenance and keeping every value `masks`
+    /// Commits what its attempt staged, once, with its work item's outcome
+    /// ended at `ended_at`, when it still holds and the run file holds it
+    /// too, each Record naming its Provenance and keeping every value `masks`
     /// holds as its `%name%`; answers what it committed: the kept files of
     /// the Run's folder the staged Key-value store writes took out, which
     /// the caller forgets, the requests it added through a link suspected a
@@ -675,9 +644,8 @@ impl WorkItemLease {
     /// # Errors
     ///
     /// `LeaseLost` when it ended first or the run file holds a later lease
-    /// of its work item, and nothing is committed; `Refused` when a Record
-    /// of `records` does not hold, and nothing is committed; `RunState`
-    /// when the write failed or a later writer holds the run file.
+    /// of its work item, and nothing is committed; `RunState` when the write
+    /// failed or a later writer holds the run file.
     ///
     /// # Cancel safety
     ///
@@ -686,17 +654,16 @@ impl WorkItemLease {
         &self,
         state: &RunState,
         masks: &Masks,
-        records: Vec<PushedRecord>,
         ended_at: SystemTime,
     ) -> Result<Committed, CommitError> {
-        let commit = self.committing(state, masks, records, ended_at)?;
+        let commit = self.committing(state, masks, ended_at)?;
         let written = state
             .write(move |connection| commit.write(connection, &mut Changed::default()))
             .await;
         self.committed(written)
     }
 
-    /// What committing `records` writes, as [`WorkItemLease::commit`]
+    /// What committing this attempt writes, as [`WorkItemLease::commit`]
     /// says, for a write of `state` to run with [`Commit::write`], whose
     /// answer [`WorkItemLease::committed`] then reads.
     ///
@@ -707,7 +674,6 @@ impl WorkItemLease {
         &self,
         state: &RunState,
         masks: &Masks,
-        records: Vec<PushedRecord>,
         ended_at: SystemTime,
     ) -> Result<Commit, CommitError> {
         let lease = self.0.state.borrow().lease;
@@ -716,9 +682,6 @@ impl WorkItemLease {
             return Err(CommitError::LeaseLost);
         }
         let leases = &self.0.leases;
-        // A Record is checked here, on the page's task: no Record is
-        // validated on the run file's writer thread.
-        let records = leases.datasets.check(records, &leases.work);
         Ok(Commit {
             work_item: self.0.request.id.clone(),
             epoch: lease.epoch(),
@@ -733,7 +696,6 @@ impl WorkItemLease {
                 .parent()
                 .expect("invariant: a run file lies in its Run's folder")
                 .to_owned(),
-            records,
             ended_at,
         })
     }
@@ -746,15 +708,14 @@ impl WorkItemLease {
     /// As [`WorkItemLease::commit`]'s.
     pub(crate) fn committed(
         &self,
-        written: Result<Option<Result<Committed, CallError>>, RunStateError>,
+        written: Result<Option<Committed>, RunStateError>,
     ) -> Result<Committed, CommitError> {
         let lease = self.0.state.borrow().lease;
         match written {
-            Ok(Some(Ok(committed))) => {
+            Ok(Some(committed)) => {
                 self.trace("commit", &lease, None);
                 Ok(committed)
             }
-            Ok(Some(Err(refused))) => Err(CommitError::Refused(refused)),
             Ok(None) => {
                 self.trace("refuse_commit", &lease, Some("lease_lost"));
                 Err(CommitError::LeaseLost)

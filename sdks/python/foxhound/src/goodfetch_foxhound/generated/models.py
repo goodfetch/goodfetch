@@ -3166,8 +3166,10 @@ class CrawlRequestHandleParams(BaseModel):
 
 class CrawlRequestHandled(BaseModel):
     """
-    What a handler answers once its attempt returned: the outputs it staged,
-    which commit once, under the attempt's lease (ADR 0003), or its skip.
+    What a handler answers once its attempt returned: its skip, or its
+    declared expected Record total (ADR 0020); Records reach the engine
+    through `crawl_request.push` (ADR 0103) and commit once with the
+    attempt under its lease (ADR 0003).
     """
 
     model_config = ConfigDict(
@@ -3176,12 +3178,10 @@ class CrawlRequestHandled(BaseModel):
     expected_records: Annotated[int | None, Field(ge=0)] = None
     """
     The total number of Records this page declared, when the handler read
-    one (ADR 0020): when the Records the attempt staged (pushed plus
-    `records`) do not match it on a learned tier, the Label's tier choice
-    on the domain is invalidated so the next request samples again.
+    one (ADR 0020): when the Records the attempt pushed do not match it on
+    a learned tier, the Label's tier choice on the domain is invalidated so
+    the next request samples again.
     """
-    records: Annotated[list[PushedRecord] | None, Field(validate_default=True)] = []
-    """The Records it pushed, in order."""
     skipped: HandlerSkip | None = None
     """
     Its handler's skip: the request ends `skipped` with the reason

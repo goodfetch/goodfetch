@@ -5229,26 +5229,17 @@
     },
     "CrawlRequestHandled": {
       "additionalProperties": false,
-      "description": "What a handler answers once its attempt returned: the outputs it staged,\nwhich commit once, under the attempt's lease (ADR 0003), or its skip.",
+      "description": "What a handler answers once its attempt returned: its skip, or its\ndeclared expected Record total (ADR 0020); Records reach the engine\nthrough `crawl_request.push` (ADR 0103) and commit once with the\nattempt under its lease (ADR 0003).",
       "properties": {
         "expected_records": {
           "arrived_in": "0.1",
-          "description": "The total number of Records this page declared, when the handler read\none (ADR 0020): when the Records the attempt staged (pushed plus\n`records`) do not match it on a learned tier, the Label's tier choice\non the domain is invalidated so the next request samples again.",
+          "description": "The total number of Records this page declared, when the handler read\none (ADR 0020): when the Records the attempt pushed do not match it on\na learned tier, the Label's tier choice on the domain is invalidated so\nthe next request samples again.",
           "format": "uint64",
           "minimum": 0,
           "type": [
             "integer",
             "null"
           ]
-        },
-        "records": {
-          "arrived_in": "0.1",
-          "default": [],
-          "description": "The Records it pushed, in order.",
-          "items": {
-            "$ref": "#/$defs/PushedRecord"
-          },
-          "type": "array"
         },
         "skipped": {
           "anyOf": [

@@ -12,7 +12,9 @@
 //! `--declaration` reads a reviewed `CrawlDeclaration` JSON object from a
 //! file or `-` (naming it with `--format`, `--field`, `--fields` or `--links`
 //! sends both `declaration` and `extraction`, which the engine refuses with
-//! `setting_invalid`). A crawl given neither a declaration, a format nor a
+//! `setting_invalid`); `--recording` takes a Response recording WARC file path
+//! to replay or a catalog `Recording` JSON object (ADR 0105). A crawl given
+//! neither a declaration, a format nor a
 //! field keeps each page's Markdown. Its help is its own, and it takes no
 //! `--datasets`: a code-free crawl declares its own Datasets itself. Nor does
 //! it take `--hooks`: no program on its Connection answers a Hook's call.
@@ -333,8 +335,12 @@ fn recording(source: &str) -> Result<Value, String> {
     if trimmed.is_empty() {
         return Err("`--recording` needs a WARC path or a Recording JSON object".to_owned());
     }
-    if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed) {
-        return Ok(Value::Object(object));
+    if trimmed.starts_with('{') {
+        return match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Object(object)) => Ok(Value::Object(object)),
+            Ok(_) => Err("`--recording` JSON must be an object".to_owned()),
+            Err(error) => Err(format!("`--recording` is not valid JSON: {error}")),
+        };
     }
     Ok(json!({ "mode": "replay", "path": source }))
 }
@@ -342,7 +348,7 @@ fn recording(source: &str) -> Result<Value, String> {
 /// Resolves a relative `recording.path` against the caller's working directory
 /// so a Daemon (whose working directory is the Goodfetch home) opens the file
 /// the command line named (ADR 0105).
-fn resolve_recording_path(params: &mut Map<String, Value>) {
+pub(super) fn resolve_recording_path(params: &mut Map<String, Value>) {
     let Some(path) = params
         .get_mut(RECORDING)
         .and_then(Value::as_object_mut)
@@ -353,7 +359,8 @@ fn resolve_recording_path(params: &mut Map<String, Value>) {
     let Some(raw) = path.as_str() else {
         return;
     };
-    if std::path::Path::new(raw).is_relative()
+    if !raw.is_empty()
+        && std::path::Path::new(raw).is_relative()
         && let Ok(cwd) = std::env::current_dir()
     {
         *path = Value::from(cwd.join(raw).to_string_lossy().into_owned());

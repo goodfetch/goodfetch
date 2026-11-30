@@ -938,7 +938,9 @@ fn crawl_start_recording_replays_a_recorded_crawl_offline() {
     let replayed = cli(&env, FOXHOUND)
         .args(["crawl", "start", &url, "--run-id", "catalog-replay"])
         .args(["--format", "markdown", "--links", "scope"])
-        .args(["--recording", warc_path.to_str().unwrap()])
+        // Pass a relative path (resolved against the CLI's cwd `env.folder()`
+        // rather than the Daemon's `GOODFETCH_HOME`).
+        .args(["--recording", "catalog.warc"])
         .args(["--set", "fetch.tier=http"])
         .args(["--set", "politeness.domain.delay=5s"])
         .args(["--follow", "--json"])

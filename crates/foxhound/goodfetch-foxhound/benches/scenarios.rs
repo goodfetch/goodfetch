@@ -38,7 +38,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -673,6 +673,20 @@ pub(crate) struct Options {
     pub(crate) origins: Origins,
     /// Whether the site triggers proxy-tier escalation on `/page-0` (issue 1137).
     pub(crate) escalation: Escalation,
+    /// Whether the crawl replays the site from a WARC 1.1 Response recording
+    /// written before the crawl starts (ADR 0105, ADR 0140 `F1.file_opens`,
+    /// #1024).
+    pub(crate) recording: Recording,
+}
+
+/// Whether the scenario crawl runs live or replays a Response recording.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Recording {
+    /// Live against the in-memory [`Site`].
+    #[default]
+    Live,
+    /// Replays a WARC 1.1 recording written under `home` before `crawl.start`.
+    Replay,
 }
 
 /// Whether the scenario site triggers a proxy-tier escalation on `/page-0`.
@@ -850,104 +864,229 @@ fn apply_after_start_settings(
     }
 }
 
+/// Writes a WARC 1.1 Response recording of the scenario site (`/` +
+/// `/page-0..linked` + `/robots.txt`) under `home` and returns its path and
+/// each recorded page's HTML head (ADR 0105, #1024).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fixture setup writes the WARC recording before the engine starts, on no async worker"
+)]
+fn write_replay_warc(
+    home: &Path,
+    linked: usize,
+    small_pages: bool,
+    largest_page: Option<usize>,
+    robots_txt: bool,
+) -> (PathBuf, Vec<String>) {
+    let mut out = Vec::new();
+    let mut seq = 0u64;
+    let mut push_warc = |kind: &str,
+                         id: &str,
+                         headers: &str,
+                         content_type: &str,
+                         payload: &[u8]| {
+        out.extend_from_slice(
+            format!(
+                "WARC/1.1\r\nWARC-Type: {kind}\r\nWARC-Record-ID: {id}\r\nWARC-Date: 2026-01-10T00:00:00Z\r\n{headers}Content-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(payload);
+        out.extend_from_slice(b"\r\n\r\n");
+    };
+    let next_id = |n: &mut u64| {
+        *n += 1;
+        format!("<urn:uuid:00000000-0000-0000-0000-{:012}>", *n)
+    };
+    let info_id = next_id(&mut seq);
+    push_warc(
+        "warcinfo",
+        &info_id,
+        "",
+        "application/warc-fields",
+        b"software: goodfetch-foxhound-bench/0.1\r\n",
+    );
+    let mut add_get = |path: &str, status: u16, content_type: &str, body: &[u8]| {
+        let url = format!("http://{HOST}{path}");
+        let req_id = next_id(&mut seq);
+        let resp_id = next_id(&mut seq);
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+        let mut resp = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(body);
+        push_warc(
+            "request",
+            &req_id,
+            &format!("WARC-Target-URI: {url}\r\nWARC-Concurrent-To: {resp_id}\r\n"),
+            "application/http; msgtype=request",
+            req.as_bytes(),
+        );
+        push_warc(
+            "response",
+            &resp_id,
+            &format!("WARC-Target-URI: {url}\r\nWARC-Concurrent-To: {req_id}\r\n"),
+            "application/http; msgtype=response",
+            &resp,
+        );
+    };
+    if robots_txt {
+        add_get("/robots.txt", 200, "text/plain", ROBOTS_TXT.as_bytes());
+    } else {
+        add_get("/robots.txt", 404, "text/plain", b"");
+    }
+    let mut heads = Vec::with_capacity(linked + 1);
+    for path in std::iter::once("/".to_owned()).chain((0..linked).map(|n| format!("/page-{n}"))) {
+        let mut page = page(&path, linked).expect("invariant: scenario page path exists");
+        if small_pages {
+            page.paragraphs = 0;
+        }
+        if let Some(largest) = largest_page {
+            page.paragraphs = page.paragraphs.min(largest);
+        }
+        heads.push(page.head.clone());
+        let mut body = Vec::with_capacity(page.len());
+        body.extend_from_slice(page.head.as_bytes());
+        let mut left = page.paragraphs * PARAGRAPH;
+        while left > 0 {
+            let chunk = left.min(PARAGRAPHS.len());
+            body.extend_from_slice(&PARAGRAPHS[..chunk]);
+            left -= chunk;
+        }
+        body.extend_from_slice(TAIL);
+        add_get(&path, 200, "text/html; charset=utf-8", &body);
+    }
+    let warc_path = home.join("recording-replay.warc");
+    std::fs::write(&warc_path, &out).expect("invariant: the fixture home is writable");
+    (warc_path, heads)
+}
+
 /// [`crawl`], with `options`.
 pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Options) -> Crawled {
-    let Options {
-        metrics,
-        settings,
-        plant,
-        fields,
-        formats,
-        handler,
-        navigation,
-        frontier,
-        small_pages,
-        run_state_vfs,
-        largest_page,
-        limit,
-        robots_txt,
-        setup_vfs,
-        linked_pages,
-        after_start,
-        second_engine,
-        origins,
-        escalation,
-    } = options;
-    let escalating_403 = escalation == Escalation::FirstPage403;
-    let mut settings = settings;
-    apply_after_start_settings(after_start, &mut settings);
-    let linked = linked_pages.unwrap_or(PAGES.len());
-    if let Some(amount) = limit {
-        set_limit(home, start, amount, setup_vfs);
+    let escalating_403 = options.escalation == Escalation::FirstPage403;
+    let recording_replay = options.recording == Recording::Replay;
+    let mut settings = options.settings;
+    apply_after_start_settings(options.after_start, &mut settings);
+    let linked = options.linked_pages.unwrap_or(PAGES.len());
+    if let Some(amount) = options.limit {
+        set_limit(home, start, amount, options.setup_vfs);
     }
     if escalating_403 {
         write_escalation_list_config(home);
     }
+    let replay = recording_replay.then(|| {
+        write_replay_warc(
+            home,
+            linked,
+            options.small_pages,
+            options.largest_page,
+            options.robots_txt,
+        )
+    });
+    if recording_replay {
+        // Clear `network.resolve` so `HOST` is answered from the recording
+        // rather than bypassed as a loopback-resolved host (ADR 0105).
+        settings.insert("network".to_owned(), json!({ "resolve": {} }));
+    }
+    let (site_plant, replay_plant) = match (&replay, options.plant) {
+        (Some((_, heads)), Some(plant)) => (None, Some((plant, heads.clone()))),
+        (_, plant) => (plant, None),
+    };
     let (sent, attempts) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let (hops, sitemaps) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    let requests = Arc::new(AtomicU64::new(0));
-    let besides = Arc::new(AtomicU64::new(0));
+    let (requests, besides) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let site = Arc::new(Site {
         sent: Arc::clone(&sent),
         attempts: Arc::clone(&attempts),
-        plant,
-        frontier: frontier.map(|frontier| frontier.items_on(linked)),
-        second_hop: frontier.is_some_and(|frontier| frontier.second_hop),
-        small_pages,
+        plant: site_plant,
+        frontier: options.frontier.map(|frontier| frontier.items_on(linked)),
+        second_hop: options.frontier.is_some_and(|frontier| frontier.second_hop),
+        small_pages: options.small_pages,
         hops: Arc::clone(&hops),
         sitemaps: Arc::clone(&sitemaps),
-        largest: largest_page,
-        robots_txt,
+        largest: options.largest_page,
+        robots_txt: options.robots_txt,
         requests: Arc::clone(&requests),
         linked,
         besides: Arc::clone(&besides),
         escalating_403: escalating_403.then(|| Arc::new(AtomicBool::new(true))),
     });
-    let started = crawl_start(
+    let mut started = crawl_start(
         settings,
-        (fields, formats),
-        handler,
-        frontier,
-        (linked, origins),
+        (options.fields, options.formats),
+        options.handler,
+        options.frontier,
+        (linked, options.origins),
     );
+    if let Some((warc_path, _)) = &replay {
+        started["params"]["recording"] = json!({
+            "mode": "replay",
+            "path": warc_path.to_string_lossy(),
+        });
+    }
     let driven = |seed: u64| Driven {
         home,
         start,
         seed,
-        metrics: metrics.clone(),
-        run_state_vfs: run_state_vfs.clone(),
-        handler,
-        navigation,
+        metrics: options.metrics.clone(),
+        run_state_vfs: options.run_state_vfs.clone(),
+        handler: options.handler,
+        navigation: options.navigation,
         credits: CREDITS,
-        after_start,
+        after_start: options.after_start,
     };
-    let (records, handled, unchanged_outcomes, changed_outcomes) = if second_engine {
-        let mut beside = started.clone();
-        beside["params"]["run_id"] = json!(BESIDE_RUN);
-        let site: Arc<dyn Transport> = site;
-        let ((mut records, handled, u1, c1), (more, more_handled, u2, c2)) =
-            goodfetch_test_support::runtime().block_on(async {
-                tokio::join!(
-                    serve(Arc::clone(&site), &started, driven(seed)),
-                    serve(site, &beside, driven(seed + 1)),
-                )
-            });
-        records.extend(more);
-        (records, handled + more_handled, u1 + u2, c1 + c2)
-    } else {
-        drive(site, &started, driven(seed))
-    };
+    let (records, handled, unchanged_outcomes, changed_outcomes) = run_engines(
+        site,
+        &started,
+        driven,
+        seed,
+        options.second_engine,
+        replay_plant.as_ref(),
+    );
     Crawled {
         records,
         handled,
         body_bytes: sent.load(Ordering::Relaxed),
         hops: hops.load(Ordering::Relaxed),
         sitemaps: sitemaps.load(Ordering::Relaxed),
-        attempts: attempts.load(Ordering::Relaxed),
+        attempts: if recording_replay {
+            changed_outcomes
+        } else {
+            attempts.load(Ordering::Relaxed)
+        },
         requests: requests.load(Ordering::Relaxed),
         besides: besides.load(Ordering::Relaxed),
         unchanged_outcomes,
         changed_outcomes,
+    }
+}
+
+fn run_engines<'a>(
+    site: Arc<Site>,
+    started: &Value,
+    driven: impl Fn(u64) -> Driven<'a>,
+    seed: u64,
+    second_engine: bool,
+    replay_plant: Option<&(Plant, Vec<String>)>,
+) -> (Vec<Value>, u64, u64, u64) {
+    let site: Arc<dyn Transport> = site;
+    if second_engine {
+        let mut beside = started.clone();
+        beside["params"]["run_id"] = json!(BESIDE_RUN);
+        let ((mut records, handled, u1, c1), (more, more_handled, u2, c2)) =
+            goodfetch_test_support::runtime().block_on(async {
+                tokio::join!(
+                    serve(Arc::clone(&site), started, driven(seed), replay_plant),
+                    serve(site, &beside, driven(seed + 1), replay_plant),
+                )
+            });
+        records.extend(more);
+        (records, handled + more_handled, u1 + u2, c1 + c2)
+    } else {
+        goodfetch_test_support::runtime().block_on(serve(site, started, driven(seed), replay_plant))
     }
 }
 
@@ -982,7 +1121,15 @@ pub(crate) fn drive(
     crawl_start: &Value,
     on: Driven<'_>,
 ) -> (Vec<Value>, u64, u64, u64) {
-    goodfetch_test_support::runtime().block_on(serve(site, crawl_start, on))
+    goodfetch_test_support::runtime().block_on(serve(site, crawl_start, on, None))
+}
+
+fn invoke_replay_plant(replay_plant: Option<&(Plant, Vec<String>)>) {
+    if let Some((plant, heads)) = replay_plant {
+        for head in heads {
+            plant(head);
+        }
+    }
 }
 
 /// [`drive`]'s crawl, on the runtime it is awaited on: the Run is the one
@@ -991,6 +1138,7 @@ async fn serve(
     site: Arc<dyn Transport>,
     crawl_start: &Value,
     on: Driven<'_>,
+    replay_plant: Option<&(Plant, Vec<String>)>,
 ) -> (Vec<Value>, u64, u64, u64) {
     let Driven {
         home,
@@ -1043,6 +1191,7 @@ async fn serve(
                 send(&mut writer, &finish(run)).await;
             } else if message["id"] == "start" {
                 assert!(message.get("result").is_some(), "{message}");
+                invoke_replay_plant(replay_plant);
                 send(&mut writer, &finish(run)).await;
             } else if message["id"] == "set" || message["id"] == "add" {
                 assert!(message.get("result").is_some(), "{message}");

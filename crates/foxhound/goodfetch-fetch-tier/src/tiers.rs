@@ -2892,9 +2892,10 @@ pub struct HttpTier {
     /// `transport` without `caching`, which a pool Session's own caching
     /// is put over.
     uncached: Arc<dyn Transport>,
-    /// The engine's own HTTP transport (reqwest, `SessionProxies`, or the test
-    /// seam), used for site-preference files (`robots.txt`, AI-use signals) so
-    /// a Fetch backend Plugin is not billed for them.
+    /// The engine's own fallback HTTP transport (reqwest, `SessionProxies`, or
+    /// the test seam), passed to `configured_backend` and `of_session`'s
+    /// `backend.for_session` when no proxy or per-session local transport is
+    /// bound.
     site_transport: Arc<dyn Transport>,
     /// The Run's configured Fetch backend transport (`fetch.backend`), when
     /// set (spec #597; ADRs 0033 and 0104).
@@ -3345,8 +3346,10 @@ impl HttpTier {
     }
 
     /// The Session's engine HTTP transport, bypassing any Fetch backend while
-    /// keeping the Session's cookie jar and Response recording / cache (used by
-    /// `page.request` inside a declared Effect, ADR 0106).
+    /// keeping the Session's cookie jar, Response recording / cache, and
+    /// `warc.content: all` capture: used by `page.request` inside a declared
+    /// Effect (ADR 0106) and by site-level files (`robots.txt`,
+    /// `/.well-known/tdmrep.json`, RSL licenses; ADRs 0086, 0105 and 0122).
     pub(crate) fn engine_transport(&self) -> Arc<dyn Transport> {
         let Some(backend) = &self.backend else {
             return Arc::clone(&self.transport);
@@ -3360,20 +3363,6 @@ impl HttpTier {
             None => fallback,
         };
         wrap_warc_if_all(self.warc.as_ref(), with_jar)
-    }
-
-    /// The transport for site-level files (`robots.txt`, `/.well-known/tdmrep.json`,
-    /// RSL licenses): bypasses any Fetch backend plugin while still answering
-    /// from the Run's Response recording / cache and capturing under
-    /// `warc.content: all` (ADRs 0086, 0105 and 0122).
-    fn site_files_transport(&self) -> Arc<dyn Transport> {
-        match &self.backend {
-            None => Arc::clone(&self.transport),
-            Some(backend) => wrap_warc_if_all(
-                self.warc.as_ref(),
-                answering(self.caching.as_ref(), &backend.fallback()),
-            ),
-        }
     }
 
     /// The tier Provenance names for a document this tier fetched under
@@ -3465,7 +3454,7 @@ impl HttpTier {
     ///
     /// Dropping the future closes the fetch's connection.
     pub async fn robots_txt(&self, run: &RunIdentity, location: &Url) -> Answer {
-        let transport = self.site_files_transport();
+        let transport = self.engine_transport();
         let mut url = location.clone();
         let mut redirects = 0;
         loop {

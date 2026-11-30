@@ -77,8 +77,11 @@ fn run_code_free(
 }
 
 /// Reads all committed Records of Dataset `pages` for `run_id` as a canonical
-/// `url -> markdown` map.
-fn read_pages(connection: &mut Connection, run_id: &str) -> Result<BTreeMap<String, String>, Gone> {
+/// `url -> (status, markdown)` map.
+fn read_pages(
+    connection: &mut Connection,
+    run_id: &str,
+) -> Result<BTreeMap<String, (Option<u64>, String)>, Gone> {
     let id = connection.request(
         RUN_RECORDS,
         &json!({ "run_id": run_id, "dataset": "pages" }),
@@ -95,7 +98,10 @@ fn read_pages(connection: &mut Connection, run_id: &str) -> Result<BTreeMap<Stri
             let value = &message["params"]["record"]["value"];
             (
                 value["url"].as_str().unwrap_or_default().to_owned(),
-                value["markdown"].as_str().unwrap_or_default().to_owned(),
+                (
+                    value["status"].as_u64(),
+                    value["markdown"].as_str().unwrap_or_default().to_owned(),
+                ),
             )
         })
         .collect();
@@ -130,11 +136,32 @@ fn read_outcomes(connection: &mut Connection, run_id: &str) -> Result<Vec<Value>
     clippy::disallowed_methods,
     reason = "the synchronous conformance harness writes WARC fixtures on its own thread"
 )]
-fn recording_path(home: Option<&str>, name: &str) -> PathBuf {
+fn recording_path(home: Option<&str>, name: &str) -> Result<PathBuf, Gone> {
     let base = home.map_or_else(std::env::temp_dir, PathBuf::from);
     let dir = base.join("recordings");
-    let _ = std::fs::create_dir_all(&dir);
-    dir.join(name)
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        Gone::Failed(format!(
+            "failed to create recordings directory {}: {error}",
+            dir.display()
+        ))
+    })?;
+    Ok(dir.join(name))
+}
+
+/// Writes `bytes` to a recording fixture under `home`'s `recordings/` directory.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the synchronous conformance harness writes WARC fixtures on its own thread"
+)]
+fn write_recording_fixture(home: Option<&str>, name: &str, bytes: &[u8]) -> Result<PathBuf, Gone> {
+    let path = recording_path(home, name)?;
+    std::fs::write(&path, bytes).map_err(|error| {
+        Gone::Failed(format!(
+            "failed to write recording fixture {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(path)
 }
 
 /// Snapshots every `politeness.sqlite*` file under `home` so a test can verify
@@ -197,7 +224,7 @@ pub(super) fn replays_proving_ground_crawl(
         { "url": index_url, "label": "page" },
         { "sitemap": sitemap_url, "rules": [{ "pattern": "**", "label": "page" }] },
     ]);
-    let warc_path = recording_path(home, "crawl-replay-proving-ground.warc");
+    let warc_path = recording_path(home, "crawl-replay-proving-ground.warc")?;
     let live_settings = json!({
         "fetch": { "tier": "http" },
         "politeness": { "domain": { "delay": 0 } },
@@ -272,27 +299,42 @@ pub(super) fn replays_proving_ground_crawl(
     Ok(())
 }
 
+/// The WARC bytes and fixture URLs for [`politeness_unchanged_and_robots_from_file`].
+struct PolitenessWarc {
+    bytes: Vec<u8>,
+    sitemap_url: String,
+    fail_url: String,
+    target_url: String,
+    linked_url: String,
+    blocked_url: String,
+    private_allowed_url: String,
+}
+
 /// Builds the WARC fixture for [`politeness_unchanged_and_robots_from_file`].
-fn build_politeness_warc(site: &Site) -> (Vec<u8>, String, String, String, String, String) {
+/// Its recorded `robots.txt` diverges from live `sitemap-seed.test/robots.txt`
+/// in both directions: it disallows `/warc-blocked/` (allowed live) and allows
+/// `/private/` (disallowed live and cached in shared `politeness.sqlite` by
+/// Case 1).
+fn build_politeness_warc(site: &Site) -> PolitenessWarc {
     let robots_url = site.named_url(SITEMAP_HOST, "/robots.txt");
     let sitemap_url = site.named_url(SITEMAP_HOST, "/replay-politeness-sitemap.xml");
     let fail_url = site.named_url(SITEMAP_HOST, "/replay-503");
     let redirect_url = site.named_url(SITEMAP_HOST, "/replay-redirect");
     let target_url = site.named_url(SITEMAP_HOST, "/replay-target");
     let linked_url = site.named_url(SITEMAP_HOST, "/replay-linked");
-    let blocked_url = site.named_url(SITEMAP_HOST, "/private/replay-blocked");
+    let blocked_url = site.named_url(SITEMAP_HOST, "/warc-blocked/replay-blocked");
+    let private_allowed_url = site.named_url(SITEMAP_HOST, "/private/replay-allowed");
 
     let mut warc = WarcBuilder::new("goodfetch-conformance/0.1");
     let date = "2026-01-10T10:00:00Z";
-    warc.exchange(
-        date,
-        "GET",
+    let mut get = |url: &str, status: u16, headers: &[(&str, &str)], body: &[u8]| {
+        warc.exchange(date, "GET", url, &[], b"", status, headers, body);
+    };
+    get(
         &robots_url,
-        &[],
-        b"",
         200,
         &[("Content-Type", "text/plain")],
-        b"User-agent: *\nCrawl-delay: 5\nDisallow: /private/\n",
+        b"User-agent: *\nCrawl-delay: 5\nDisallow: /warc-blocked/\n",
     );
     let sitemap_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -300,34 +342,23 @@ fn build_politeness_warc(site: &Site) -> (Vec<u8>, String, String, String, Strin
          <url><loc>{fail_url}</loc></url>\
          <url><loc>{redirect_url}</loc></url>\
          <url><loc>{blocked_url}</loc></url>\
+         <url><loc>{private_allowed_url}</loc></url>\
          </urlset>"
     );
-    warc.exchange(
-        date,
-        "GET",
+    get(
         &sitemap_url,
-        &[],
-        b"",
         200,
         &[("Content-Type", "application/xml")],
         sitemap_xml.as_bytes(),
     );
-    warc.exchange(
-        date,
-        "GET",
+    get(
         &fail_url,
-        &[],
-        b"",
         503,
         &[("Content-Type", "text/plain"), ("Retry-After", "30")],
         b"busy",
     );
-    warc.exchange(
-        date,
-        "GET",
+    get(
         &redirect_url,
-        &[],
-        b"",
         302,
         &[("Location", &target_url), ("Retry-After", "10")],
         b"",
@@ -335,34 +366,33 @@ fn build_politeness_warc(site: &Site) -> (Vec<u8>, String, String, String, Strin
     let target_html = format!(
         "<!doctype html><html><body><h1>Target</h1><a href=\"{linked_url}\">Next</a></body></html>"
     );
-    warc.exchange(
-        date,
-        "GET",
+    get(
         &target_url,
-        &[],
-        b"",
         200,
         &[("Content-Type", "text/html")],
         target_html.as_bytes(),
     );
-    warc.exchange(
-        date,
-        "GET",
+    get(
         &linked_url,
-        &[],
-        b"",
         200,
         &[("Content-Type", "text/html")],
         b"<!doctype html><html><body><h1>Linked</h1></body></html>",
     );
-    (
-        warc.finish(),
+    get(
+        &private_allowed_url,
+        200,
+        &[("Content-Type", "text/html")],
+        b"<!doctype html><html><body><h1>Allowed By WARC</h1></body></html>",
+    );
+    PolitenessWarc {
+        bytes: warc.finish(),
         sitemap_url,
         fail_url,
         target_url,
         linked_url,
         blocked_url,
-    )
+        private_allowed_url,
+    }
 }
 
 /// Case 2 (`story:6-249`): the replayed crawl's wall time does not include the
@@ -370,7 +400,7 @@ fn build_politeness_warc(site: &Site) -> (Vec<u8>, String, String, String, Strin
 /// Politeness state is unchanged by it; and robots.txt comes from the file.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the synchronous conformance harness writes fixtures and measures wall time on its own thread"
+    reason = "the synchronous conformance harness measures wall time on its own thread"
 )]
 pub(super) fn politeness_unchanged_and_robots_from_file(
     connection: &mut Connection,
@@ -378,10 +408,8 @@ pub(super) fn politeness_unchanged_and_robots_from_file(
     site: &Site,
     checks: &mut Checks,
 ) -> Result<(), Gone> {
-    let (bytes, sitemap_url, fail_url, target_url, linked_url, blocked_url) =
-        build_politeness_warc(site);
-    let warc_path = recording_path(home, "crawl-replay-politeness.warc");
-    std::fs::write(&warc_path, bytes).expect("politeness WARC fixture is writable");
+    let fixture = build_politeness_warc(site);
+    let warc_path = write_recording_fixture(home, "crawl-replay-politeness.warc", &fixture.bytes)?;
 
     let politeness_before = snapshot_politeness(home);
     let requests_before = site.received_requests().every().count();
@@ -401,7 +429,10 @@ pub(super) fn politeness_unchanged_and_robots_from_file(
         connection,
         site,
         "conformance-crawl-replay-politeness",
-        &json!([{ "sitemap": sitemap_url, "rules": [{ "pattern": "**", "label": "page" }] }]),
+        &json!([{
+            "sitemap": fixture.sitemap_url,
+            "rules": [{ "pattern": "**", "label": "page" }],
+        }]),
         &settings,
         ("replay", &warc_path),
         checks,
@@ -428,19 +459,24 @@ pub(super) fn politeness_unchanged_and_robots_from_file(
         politeness_after == politeness_before,
     );
     let blocked_skipped = outcomes.iter().any(|outcome| {
-        outcome["request"]["url"] == json!(blocked_url)
+        outcome["request"]["url"] == json!(fixture.blocked_url)
             && outcome["kind"] == json!("skipped")
             && outcome["reason"] == json!("robots_txt")
     });
-    let backoff_page_ended = outcomes
-        .iter()
-        .any(|outcome| outcome["request"]["url"] == json!(fail_url));
+    let backoff_page_fetched = outcomes.iter().any(|outcome| {
+        outcome["request"]["url"] == json!(fixture.fail_url)
+            && outcome["kind"] == json!("succeeded")
+    }) && pages
+        .get(&fixture.fail_url)
+        .is_some_and(|(status, _)| *status == Some(503));
     checks.check(
-        "robots.txt comes from the recording: disallowed path skipped and allowed pages visited",
+        "robots.txt comes from the recording (not shared Politeness) and the 503 response completes without backoff",
         blocked_skipped
-            && backoff_page_ended
-            && pages.contains_key(&target_url)
-            && pages.contains_key(&linked_url),
+            && !pages.contains_key(&fixture.blocked_url)
+            && pages.contains_key(&fixture.private_allowed_url)
+            && backoff_page_fetched
+            && pages.contains_key(&fixture.target_url)
+            && pages.contains_key(&fixture.linked_url),
     );
     checks.check(
         "replay report records zero misses",
@@ -457,10 +493,6 @@ pub(super) fn politeness_unchanged_and_robots_from_file(
 /// (seed or discovered link) ends `failed` with `response_not_recorded`, is
 /// not retried, never reaches the Proving ground, and is listed in the Run
 /// report.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the synchronous conformance harness writes the WARC fixture on its own thread"
-)]
 pub(super) fn missing_request_fails_not_recorded_and_reports(
     connection: &mut Connection,
     home: Option<&str>,
@@ -497,8 +529,7 @@ pub(super) fn missing_request_fails_not_recorded_and_reports(
         &[("Content-Type", "text/html")],
         html.as_bytes(),
     );
-    let warc_path = recording_path(home, "crawl-replay-missing.warc");
-    std::fs::write(&warc_path, warc.finish()).expect("missing-request WARC fixture is writable");
+    let warc_path = write_recording_fixture(home, "crawl-replay-missing.warc", &warc.finish())?;
 
     let requests_before = site.received_requests().every().count();
     let settings = json!({

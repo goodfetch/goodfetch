@@ -409,7 +409,6 @@ impl LiveRun {
         };
         use goodfetch_protocol::catalog::Product;
         use goodfetch_protocol::connection::ProductVersion;
-        use goodfetch_protocol::run::RunId;
         use serde_json::{Value, json};
         use tokio::io::AsyncBufReadExt as _;
 
@@ -421,28 +420,9 @@ impl LiveRun {
             move |_: Value, context: CallContext| {
                 let slot = Arc::clone(&slot);
                 async move {
-                    let run_id = RunId::parse("test-run").unwrap();
-                    let parts = context.runs().live(run_id.clone()).await.expect("live run");
-                    let resolved = goodfetch_engine::settings::resolve(
-                        &goodfetch_engine::settings::Layers::default(),
-                        Product::Foxhound,
-                        Product::Foxhound,
-                    )
-                    .unwrap();
-                    let admission = goodfetch_engine::admission::of_run(
-                        context.runs().admission_gates(),
-                        (&parts.state, Clock::system()),
-                        &parts.entropy,
-                        &parts.politeness,
-                        &resolved,
-                        false,
-                    )
-                    .await
-                    .expect("admission")
-                    .expect("frontier gate");
-                    let second_copies = admission.second_copies();
+                    let captured = capture_run_parts(&context).await;
                     if let Some(tx) = slot.lock().unwrap().take() {
-                        let _ = tx.send((parts, context.engine().clone(), second_copies));
+                        let _ = tx.send(captured);
                     }
                     Ok::<Value, CallError>(json!({ "ok": true }))
                 }
@@ -525,6 +505,35 @@ impl LiveRun {
         drop(self.lines);
         self.server.await.unwrap();
     }
+}
+
+async fn capture_run_parts(
+    context: &goodfetch_engine::CallContext,
+) -> (
+    goodfetch_engine::runs::RunParts,
+    goodfetch_engine::EngineContext,
+    goodfetch_engine::admission::SecondCopies,
+) {
+    let run_id = goodfetch_protocol::run::RunId::parse("test-run").unwrap();
+    let parts = context.runs().live(run_id).await.expect("live run");
+    let resolved = goodfetch_engine::settings::resolve(
+        &goodfetch_engine::settings::Layers::default(),
+        goodfetch_protocol::catalog::Product::Foxhound,
+        goodfetch_protocol::catalog::Product::Foxhound,
+    )
+    .unwrap();
+    let admission = goodfetch_engine::admission::of_run(
+        context.runs().admission_gates(),
+        (&parts.state, Clock::system()),
+        &parts.entropy,
+        &parts.politeness,
+        &resolved,
+        false,
+    )
+    .await
+    .expect("admission")
+    .expect("frontier gate");
+    (parts, context.engine().clone(), admission.second_copies())
 }
 
 /// [`HttpTier::robots_txt`] treats a `3xx` lacking a valid `Location` header
@@ -621,8 +630,9 @@ async fn robots_txt_distinguishes_redirect_limit_from_3xx_without_valid_location
 mod replayed_tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
+
+    use crate::sync::{AtomicU64, Ordering};
 
     use bytes::Bytes;
     use goodfetch_counted_work::CountedWork;
@@ -721,6 +731,62 @@ mod replayed_tests {
         }
     }
 
+    fn build_test_hand_over(
+        live: &LiveRun,
+        run: &Arc<BrowserRun>,
+        http: &crate::tiers::HttpTier,
+        resolved: &goodfetch_engine::settings::Resolved,
+        kept_config: KeptResponsesConfig,
+    ) -> Arc<HandOver> {
+        let of_run = Arc::new(RunHandOver {
+            run: Arc::clone(run),
+            keys: DomainKeys::of(resolved),
+            politeness: None,
+            crawl_delays: None,
+            domain_delay: Duration::ZERO,
+            domain_concurrency: None,
+            adaptive_delay: false,
+            pace: Pace::of(resolved),
+            site_preferences: SitePreferences::of(resolved),
+            robots_txt: RobotsTxtCopies::of(&run.identity, &run.own_robots_txt),
+            egress: Arc::new(http.egress.clone()),
+            hops: Arc::new(AllowHops),
+            addresses: Some(http.addresses.clone()),
+            following: Following::of(resolved),
+        });
+        let permit = run
+            .governor
+            .share()
+            .try_admit(WorkKind::Http)
+            .expect("test run admits one HTTP permit");
+        Arc::new(HandOver {
+            of_run,
+            crawl_request: "req-1".to_owned(),
+            domain_key: "127.0.0.1".to_owned(),
+            second_copies: live.second_copies.clone(),
+            lease: Arc::new(AlwaysValidLease),
+            fetch_admission: FetchAdmission::holding(permit),
+            reserved_send: ReservedSend::at(None),
+            page_check: None,
+            extractor: None,
+            encoding: None,
+            content_types: ContentTypes::of(&json!(["text/html"])).unwrap(),
+            untouched: Arc::new(UntouchedReaders::of(
+                UntouchedDemand::default(),
+                &CountedWork::default(),
+            )),
+            capture: None,
+            kept_config: Some(kept_config),
+            kept_responses: None,
+            site_files: None,
+            conditional_revisit: None,
+            label_settings: Values::default(),
+            secret_headers: BTreeMap::new(),
+            browser_stop: BrowserStop::default(),
+            browser_chain: BrowserChain::default(),
+        })
+    }
+
     fn open_discovered_api_page(
         live: &LiveRun,
         transport: Arc<dyn Transport>,
@@ -748,53 +814,7 @@ mod replayed_tests {
         http.uncached = Arc::clone(&transport);
         http.site_transport = Arc::clone(&transport);
         let run = BrowserRun::of(&live.parts, &live.engine);
-        let of_run = Arc::new(RunHandOver {
-            run: Arc::clone(&run),
-            keys: DomainKeys::of(&resolved),
-            politeness: None,
-            crawl_delays: None,
-            domain_delay: Duration::ZERO,
-            domain_concurrency: None,
-            adaptive_delay: false,
-            pace: Pace::of(&resolved),
-            site_preferences: SitePreferences::of(&resolved),
-            robots_txt: RobotsTxtCopies::of(&run.identity, &run.own_robots_txt),
-            egress: Arc::new(http.egress.clone()),
-            hops: Arc::new(AllowHops),
-            addresses: Some(http.addresses.clone()),
-            following: Following::of(&resolved),
-        });
-        let permit = run
-            .governor
-            .share()
-            .try_admit(WorkKind::Http)
-            .expect("test run admits one HTTP permit");
-        let hand_over = Arc::new(HandOver {
-            of_run,
-            crawl_request: "req-1".to_owned(),
-            domain_key: "127.0.0.1".to_owned(),
-            second_copies: live.second_copies.clone(),
-            lease: Arc::new(AlwaysValidLease),
-            fetch_admission: FetchAdmission::holding(permit),
-            reserved_send: ReservedSend::at(None),
-            page_check: None,
-            extractor: None,
-            encoding: None,
-            content_types: ContentTypes::of(&json!(["text/html"])).unwrap(),
-            untouched: Arc::new(UntouchedReaders::of(
-                UntouchedDemand::default(),
-                &CountedWork::default(),
-            )),
-            capture: None,
-            kept_config: Some(kept_config),
-            kept_responses: None,
-            site_files: None,
-            conditional_revisit: None,
-            label_settings: Values::default(),
-            secret_headers: BTreeMap::new(),
-            browser_stop: BrowserStop::default(),
-            browser_chain: BrowserChain::default(),
-        });
+        let hand_over = build_test_hand_over(live, &run, &http, &resolved, kept_config);
         let page_id = PageId("document-1".to_owned());
         let document = Arc::new(ServedDocument {
             run,
@@ -840,10 +860,9 @@ mod replayed_tests {
     }
 
     struct StallFirstTransport {
-        stalled: AtomicBool,
         first_started: Arc<Notify>,
         release_first: Arc<Notify>,
-        page1_requests: AtomicUsize,
+        page1_requests: AtomicU64,
     }
 
     impl Transport for StallFirstTransport {
@@ -851,8 +870,7 @@ mod replayed_tests {
             let url = hop.url.as_str().to_owned();
             Box::pin(async move {
                 if url.ends_with("page=1") {
-                    self.page1_requests.fetch_add(1, Ordering::SeqCst);
-                    if !self.stalled.swap(true, Ordering::SeqCst) {
+                    if self.page1_requests.fetch_add(1, Ordering::SeqCst) == 0 {
                         self.first_started.notify_one();
                         self.release_first.notified().await;
                     }
@@ -880,10 +898,9 @@ mod replayed_tests {
         let first_started = Arc::new(Notify::new());
         let release_first = Arc::new(Notify::new());
         let transport = Arc::new(StallFirstTransport {
-            stalled: AtomicBool::new(false),
             first_started: Arc::clone(&first_started),
             release_first: Arc::clone(&release_first),
-            page1_requests: AtomicUsize::new(0),
+            page1_requests: AtomicU64::new(0),
         });
         let doc = Url::parse("http://127.0.0.1/feed").unwrap();
         let plan = infer(

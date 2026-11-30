@@ -139,11 +139,15 @@ fn a_panic_formatted_or_of_no_text_keeps_its_message_or_says_it_has_none() {
     );
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests drive an in-memory JSON-RPC mock peer on tokio::test"
+)]
 mod kept_response_surface {
     use std::future::Future;
     use std::io;
     use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use goodfetch_collie_client::transport::{Dial, Endpoint, Link, Network};
@@ -158,6 +162,7 @@ mod kept_response_surface {
     use super::super::context::Attempt;
     use super::super::{CrawlContext, CrawlId};
     use crate::blocking;
+    use crate::sync::Mutex;
 
     fn glob(pattern: &str) -> UrlMatcher {
         UrlMatcher::Glob {
@@ -169,7 +174,7 @@ mod kept_response_surface {
 
     impl Dial for OnceDial {
         fn dial(&self) -> Pin<Box<dyn Future<Output = io::Result<Link>> + Send + '_>> {
-            let stream = self.0.lock().unwrap().take();
+            let stream = self.0.lock().take();
             Box::pin(async move {
                 let stream = stream.ok_or_else(|| io::Error::other("dialed more than once"))?;
                 let (reader, writer) = tokio::io::split(stream);
@@ -189,6 +194,116 @@ mod kept_response_surface {
         })
     }
 
+    async fn write_line(writer: &mut tokio::io::WriteHalf<DuplexStream>, reply: &Value) {
+        let mut raw = serde_json::to_vec(reply).unwrap();
+        raw.push(b'\n');
+        let _ = writer.write_all(&raw).await;
+        let _ = writer.flush().await;
+    }
+
+    async fn run_mock_peer(
+        server_end: DuplexStream,
+        max_calls_in_flight: Option<u32>,
+        hold_first_kept: bool,
+        recorded: Arc<Mutex<Vec<(String, Value)>>>,
+    ) {
+        let (reader, mut writer) = tokio::io::split(server_end);
+        let mut lines = BufReader::new(reader).lines();
+        let mut held_id: Option<Value> = None;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            let method = msg["method"].as_str().unwrap_or("").to_owned();
+            let id = msg.get("id").cloned();
+            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            match method.as_str() {
+                "hello" => {
+                    let mut result = json!({
+                        "protocol_version": PROTOCOL_VERSION,
+                        "product": "foxhound",
+                        "product_version": "0.1.0",
+                        "engine_instance": "test-engine",
+                    });
+                    if let Some(cap) = max_calls_in_flight {
+                        result["max_calls_in_flight"] = json!(cap);
+                    }
+                    write_line(
+                        &mut writer,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    )
+                    .await;
+                }
+                "run.start" => {
+                    let result = json!({
+                        "run_id": "run-1",
+                        "lifecycle": "running",
+                        "started_as": "new",
+                        "needs": "foxhound",
+                    });
+                    write_line(
+                        &mut writer,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    )
+                    .await;
+                }
+                "$/cancel" => {
+                    if let Some(pending) = held_id.take() {
+                        write_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": pending,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "cancelled",
+                                    "data": {
+                                        "code": "call_cancelled",
+                                        "group": "engine",
+                                        "retryable": false,
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                "crawl_request.kept_response" => {
+                    recorded.lock().push((method, params));
+                    if hold_first_kept && held_id.is_none() {
+                        held_id = id;
+                        continue;
+                    }
+                    write_line(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": sample_response_json("req-1", "https://shop.test/api/items"),
+                        }),
+                    )
+                    .await;
+                }
+                "crawl_request.kept_responses" => {
+                    recorded.lock().push((method, params));
+                    write_line(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "responses": [
+                                    sample_response_json("req-1", "https://shop.test/api/a"),
+                                    sample_response_json("req-2", "https://shop.test/api/b"),
+                                ]
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    }
+
     async fn connect_mock(
         max_calls_in_flight: Option<u32>,
         hold_first_kept: bool,
@@ -199,110 +314,12 @@ mod kept_response_surface {
     ) {
         let (client_end, server_end) = tokio::io::duplex(64 * 1024);
         let recorded: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
-        let recorded_peer = Arc::clone(&recorded);
-        let peer = tokio::spawn(async move {
-            let (reader, mut writer) = tokio::io::split(server_end);
-            let mut lines = BufReader::new(reader).lines();
-            let mut held_id: Option<Value> = None;
-            while let Ok(Some(line)) = lines.next_line().await {
-                let msg: Value = serde_json::from_str(&line).unwrap();
-                let method = msg["method"].as_str().unwrap_or("").to_owned();
-                let id = msg.get("id").cloned();
-                let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                if method == "hello" {
-                    let mut result = json!({
-                        "protocol_version": PROTOCOL_VERSION,
-                        "product": "foxhound",
-                        "product_version": "0.1.0",
-                        "engine_instance": "test-engine",
-                    });
-                    if let Some(cap) = max_calls_in_flight {
-                        result["max_calls_in_flight"] = json!(cap);
-                    }
-                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-                    let mut raw = serde_json::to_vec(&reply).unwrap();
-                    raw.push(b'\n');
-                    writer.write_all(&raw).await.unwrap();
-                    writer.flush().await.unwrap();
-                    continue;
-                }
-                if method == "run.start" {
-                    let reply = json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "run_id": "run-1",
-                            "lifecycle": "running",
-                            "started_as": "new",
-                            "needs": "foxhound",
-                        }
-                    });
-                    let mut raw = serde_json::to_vec(&reply).unwrap();
-                    raw.push(b'\n');
-                    writer.write_all(&raw).await.unwrap();
-                    writer.flush().await.unwrap();
-                    continue;
-                }
-                if method == "$/cancel" {
-                    if let Some(pending) = held_id.take() {
-                        let reply = json!({
-                            "jsonrpc": "2.0",
-                            "id": pending,
-                            "error": {
-                                "code": -32000,
-                                "message": "cancelled",
-                                "data": {
-                                    "code": "call_cancelled",
-                                    "group": "engine",
-                                    "retryable": false,
-                                }
-                            }
-                        });
-                        let mut raw = serde_json::to_vec(&reply).unwrap();
-                        raw.push(b'\n');
-                        let _ = writer.write_all(&raw).await;
-                        let _ = writer.flush().await;
-                    }
-                    continue;
-                }
-                recorded_peer
-                    .lock()
-                    .unwrap()
-                    .push((method.clone(), params.clone()));
-                if method == "crawl_request.kept_response" {
-                    if hold_first_kept && held_id.is_none() {
-                        held_id = id;
-                        continue;
-                    }
-                    let reply = json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": sample_response_json("req-1", "https://shop.test/api/items"),
-                    });
-                    let mut raw = serde_json::to_vec(&reply).unwrap();
-                    raw.push(b'\n');
-                    writer.write_all(&raw).await.unwrap();
-                    writer.flush().await.unwrap();
-                    continue;
-                }
-                if method == "crawl_request.kept_responses" {
-                    let reply = json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "responses": [
-                                sample_response_json("req-1", "https://shop.test/api/a"),
-                                sample_response_json("req-2", "https://shop.test/api/b"),
-                            ]
-                        }
-                    });
-                    let mut raw = serde_json::to_vec(&reply).unwrap();
-                    raw.push(b'\n');
-                    writer.write_all(&raw).await.unwrap();
-                    writer.flush().await.unwrap();
-                }
-            }
-        });
+        let peer = tokio::spawn(run_mock_peer(
+            server_end,
+            max_calls_in_flight,
+            hold_first_kept,
+            Arc::clone(&recorded),
+        ));
 
         let dial = OnceDial(Mutex::new(Some(client_end)));
         let hello: HelloParams = serde_json::from_value(json!({
@@ -378,18 +395,13 @@ mod kept_response_surface {
         let filtered = ctx.kept_responses(Some(glob("**/api/*"))).await.unwrap();
         assert_eq!(filtered.len(), 2);
 
-        let sent = recorded.lock().unwrap().clone();
+        let sent = recorded.lock().clone();
         assert_eq!(sent.len(), 6);
-        // Default: `timeout` omitted on wire.
         assert_eq!(sent[0].0, "crawl_request.kept_response");
         assert!(sent[0].1.get("timeout").is_none(), "{}", sent[0].1);
-        // Sub-ms rounded up via wire_millis (1500us -> 2ms).
         assert_eq!(sent[1].1["timeout"], json!(2));
-        // Duration::ZERO preserved as 0 so engine refuses with setting_invalid.
         assert_eq!(sent[2].1["timeout"], json!(0));
-        // no_timeout() sends explicit null.
         assert_eq!(sent[3].1["timeout"], Value::Null);
-        // kept_responses(None) omits url; kept_responses(Some(..)) includes it.
         assert_eq!(sent[4].0, "crawl_request.kept_responses");
         assert!(sent[4].1.get("url").is_none(), "{}", sent[4].1);
         assert_eq!(sent[5].0, "crawl_request.kept_responses");
@@ -411,7 +423,6 @@ mod kept_response_surface {
             let wait = ctx.kept_response(glob("**/api/first")).no_timeout();
             async move { wait.await }
         });
-        // Give the first call a tick to occupy the single in-flight slot.
         tokio::time::sleep(Duration::from_millis(15)).await;
 
         let err = ctx
@@ -457,7 +468,7 @@ mod kept_response_surface {
 
         assert_eq!(resp_url, "https://shop.test/api/items");
         assert_eq!(listed_len, 2);
-        let sent = recorded.lock().unwrap().clone();
+        let sent = recorded.lock().clone();
         assert_eq!(sent.len(), 3);
         assert_eq!(sent[0].1["timeout"], json!(0));
         assert_eq!(sent[1].1["timeout"], Value::Null);
